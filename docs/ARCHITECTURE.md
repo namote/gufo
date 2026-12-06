@@ -164,13 +164,13 @@ is created when its first kernel moves in:
 | Directory | Contents |
 | --- | --- |
 | `gemm/` | F16/BF16 row dots and tiled WMMA projections, strided and fused stores, and load-prepared hipBLASLt projections. GGUF quant and EXL3 prefill share tile geometry. |
-| `src/core/quant/exl3/` | EXL3 trellis and codebooks, H128 rotations, dense and expert projections, expert row tables, and prepared workspaces. The WMMA projection shares its contraction with `gemm/`. |
+| `src/core/quant/exl3/` | EXL3 trellis and codebooks, H128 rotations, dense projections and prepared workspaces. The WMMA projection shares its contraction with `gemm/`. |
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
 | `norm/` | RMSNorm and its fused forms |
 | `rope/` | RoPE, YaRN scaling |
-| `moe/` | Router top-k, gather, routed GEMM/GEMV, combine |
+| `moe/` | Softmax and biased sigmoid top-k, expert buckets, row-mapped projections and weighted combine. EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
 | `recurrent/` | Gated DeltaNet state update and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
 | `epilogue/` | The add-term (section 5), activations, residual and mixer epilogues |
@@ -194,7 +194,7 @@ is created when its first kernel moves in:
   formula, with a bound stated before measuring.
 
 **Replaces:** `__global__` kernels per model (qwen4exp 159, qwen 136,
-inkling2 116) for RMSNorm, RoPE, argmax and MoE gather, and
+inkling2 116) for RMSNorm, RoPE and argmax, and
 the exact-dimension tables `kFusedHcMixers` and `kMaxHidden`
 in the remaining model paths. Consolidation continues one family per step. The winner of each pair is
 decided by net gain (section 10); the other is deleted.

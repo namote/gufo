@@ -73,6 +73,10 @@ void Proposal(bool bf, bool head) {
 void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
              bool half = true, bool mixed = false) {
   ink::Inkling2Weights w;
+  if (mixed) {
+    w.config.n_expert = 161;
+    w.config.n_expert_used = 5;
+  }
   const auto& c = w.config;
   Names pass{"EmbedRows"_op, "EmbeddingNorm"_op, "InputRows"_op,
              "DenseItems"_op};
@@ -182,7 +186,7 @@ void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
       else
         add({"FfnCtl"_op, "FfnRms"_op});
     }
-    add({"RouterPrefill"_op, "TopkPrefill"_op});
+    add({"RouterPrefill"_op, "RouterTopK"_op});
     if (!terms && !generic) {
       add({"MoeRoute"_op});
       if (f.bmoe)

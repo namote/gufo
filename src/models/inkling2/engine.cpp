@@ -24,6 +24,8 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/moe/dispatch.hpp"
+#include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/models/inkling2/adaptation.hpp"
 #include "src/models/inkling2/decode_plan.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
@@ -45,6 +47,7 @@ using kernels::rocm::adapt::LoraWord;
 
 namespace kk = hip;
 namespace fs = fast;
+namespace moe = ::gufo::hip::moe;
 
 constexpr int kEmbd = 2304;
 constexpr int kQ = 3072;   // 24 heads x 128
@@ -494,8 +497,8 @@ struct Engine::Impl {
       const auto& g = group;
       fs::MoeGemvBf16(
           s, D(t), rows, cols, scale, input, cols, Down ? 0 : k,
-          {g.sorted, g.ue, g.ub, g.un, g.nd}, std::min(experts, n * k), output,
-          rows, f.bmx ? D(Down ? w.ffn_down_mx : w.ffn_gate_up_mx) : nullptr);
+          {g.sorted, g.ue, g.ub, g.un, g.nd}, experts, n * k, output, rows,
+          f.bmx ? D(Down ? w.ffn_down_mx : w.ffn_gate_up_mx) : nullptr);
     } else
       kk::MoeGemm(s, static_cast<int>(t.type), D(t), rows, cols, experts, scale,
                   input, cols, Down ? 0 : k, sorted, offsets, output, rows,
@@ -515,7 +518,8 @@ struct Engine::Impl {
     template<bool Grouped>
     void route() const {
       if constexpr (Grouped)
-        fs::MoeRouteGroup(stream, ids, pairs(), groups);
+        fs::MoeRouteGroup(stream, moe::ExpertRows(n, e.cfg->n_expert, k, ids),
+                          groups);
       else
         fs::RouteBuild(stream, ids, pairs(), e.cfg->n_expert, offsets, sorted);
     }
@@ -614,7 +618,8 @@ struct Engine::Impl {
     lgroups.ub = NewInts(cfg->n_expert);
     lgroups.un = NewInts(cfg->n_expert);
     lgroups.nd = NewInts(1);
-    lgroups.qx = NewRaw(pairs * fs::kMoeQuantBytes);
+    lgroups.qx =
+        NewRaw(fs::MoeQuantBytes(kLoraExpertRows, cfg->n_embd, pairs, ff));
   }
   /// The DSpark proposal head reads the target head's rows: each proposing
   /// session's head delta applies to them (Drafter::SetHeadDelta).
@@ -734,8 +739,7 @@ struct Engine::Impl {
   float* d_qs = nullptr;
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
-  unsigned* d_ccnt;     // fused controller apply + norm: [decode_rows][4]
-  unsigned* d_moe_cnt;  // fused expert gate/up + down: [2][decode_rows * 8]
+  unsigned* d_ccnt;  // fused controller apply + norm: [decode_rows][4]
   fs::SlotEntry* d_tbl;
   const float* d_states[16];
   int d_ns = 0;
@@ -973,15 +977,16 @@ struct Engine::Impl {
     h = NewBuf(u * kEmbd);
     hn = NewBuf(u * kEmbd);
     mixf = NewBuf(u * kEmbd);
-    rlog = NewBuf(u * 128);
-    wts = NewBuf(u * 8);
+    const auto pairs = u * cfg->n_expert_used;
+    rlog = NewBuf(u * cfg->n_expert);
+    wts = NewBuf(pairs);
     dynK = NewBuf(u * 32);
     dynV = NewBuf(u * 32);
-    ye = NewBuf(u * 8 * kEmbd);
-    ids_d = NewInts(u * 8);
+    ye = NewBuf(pairs * cfg->n_embd);
+    ids_d = NewInts(pairs);
     tok_d = NewInts(u);
-    off_d = NewInts(129);
-    sorted_d = NewInts(u * 8);
+    off_d = NewInts(cfg->n_expert + 1);
+    sorted_d = NewInts(pairs);
     logits_d =
         NewBuf(static_cast<std::size_t>(std::max(kLogitChunk, decode_rows)) *
                cfg->n_vocab_text);
@@ -1044,20 +1049,21 @@ struct Engine::Impl {
       p_iv16 = NewRaw(u * kEmbd * 2);
       p_ob16 = NewRaw(u * kQ * 2);
       p_h16 = NewRaw(u * kEmbd * 2);
-      p_act16 = NewRaw(u * 8 * 1152 * 2);
+      const auto pairs = u * cfg->n_expert_used;
+      p_act16 = NewRaw(pairs * cfg->n_ff_expert * 2);
       p_qn16 = NewRaw(u * kQ * 2);
       p_rn = NewBuf(u * kRel);
-      moe_max_items = static_cast<int>(u * 8 / 32 + 128 + 8);
-      mws.cnt = NewInts(128);
-      mws.goff = NewInts(129);
-      mws.fill = NewInts(128);
+      moe_max_items =
+          static_cast<int>(moe::BucketCapacity(pairs, cfg->n_expert, 32));
+      mws.goff = NewInts(cfg->n_expert + 1);
+      mws.fill = NewInts(cfg->n_expert);
       mws.nitems = NewInts(1);
       mws.item_e = NewInts(moe_max_items);
       mws.item_start = NewInts(moe_max_items);
       mws.item_n = NewInts(moe_max_items);
-      mws.postok = NewInts(u * 8);
-      mws.pair = NewInts(u * 8);
-      mws.posw = NewBuf(u * 8);
+      mws.postok = NewInts(pairs);
+      mws.pair = NewInts(pairs);
+      mws.posw = NewBuf(pairs);
       dn_nitems = NewInts(1);
       dn_ie = NewInts(u / 64 + 2);
       dn_is = NewInts(u / 64 + 2);
@@ -1140,25 +1146,27 @@ struct Engine::Impl {
     d_mixf = NewBuf(B * kEmbd);
     d_hn = NewBuf(B * kEmbd);
     d_moe = NewBuf(B * kEmbd);
-    d_rlog = NewBuf(B * 128);
-    d_wts8 = NewBuf(B * 8);
-    d_act8 = NewBuf(B * 8 * 1152);
+    const auto decode_pairs = B * cfg->n_expert_used;
+    d_rlog = NewBuf(B * cfg->n_expert);
+    d_wts8 = NewBuf(decode_pairs);
+    d_act8 = NewBuf(decode_pairs * cfg->n_ff_expert);
     // attention split workspaces: one launch's rows
     d_ws_o = NewBuf(kDecodeTile * kMaxSplit * 8 * 12 * 128);
     d_ws_m = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
     d_ws_l = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
     for (auto& b : d_blk)
       b = NewBuf(B * kEmbd);
-    d_moe_part = NewBuf(B * 8 * kEmbd);
-    d_ids8 = NewInts(B * 8);
+    d_moe_part = NewBuf(decode_pairs * cfg->n_embd);
+    d_ids8 = NewInts(decode_pairs);
     d_qa = NewRaw(B * 3 * fs::kQaBytesPerVector);
     d_qs = NewBuf(B * 3 * fs::kQsFloatsPerVector);
-    d_groups.sorted = NewInts(B * 8);
-    d_groups.ue = NewInts(128);
-    d_groups.ub = NewInts(128);
-    d_groups.un = NewInts(128);
+    d_groups.sorted = NewInts(decode_pairs);
+    d_groups.ue = NewInts(cfg->n_expert);
+    d_groups.ub = NewInts(cfg->n_expert);
+    d_groups.un = NewInts(cfg->n_expert);
     d_groups.nd = NewInts(1);
-    d_groups.qx = NewRaw(B * 8 * fs::kMoeQuantBytes);
+    d_groups.qx = NewRaw(
+        fs::MoeQuantBytes(B, cfg->n_embd, decode_pairs, cfg->n_ff_expert));
     d_step = NewInts(3 * B);  // tokens [B], positions [B], row in session [B]
     d_vcap =
         NewBuf(static_cast<std::size_t>(48) * kConvChannels * fs::kVerifyRows);
@@ -1184,8 +1192,6 @@ struct Engine::Impl {
     Check(hipMemset(d_counter, 0, B * 4), "counter");
     d_ccnt = reinterpret_cast<unsigned*>(NewInts(B * 4));
     Check(hipMemset(d_ccnt, 0, B * 4 * 4), "controller counters");
-    d_moe_cnt = reinterpret_cast<unsigned*>(NewInts(2 * B * 8));
-    Check(hipMemset(d_moe_cnt, 0, 2 * B * 8 * 4), "expert counters");
     d_tbl = static_cast<fs::SlotEntry*>(
         AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
     scratch_allocs.push_back(d_tbl);
@@ -1266,21 +1272,21 @@ struct Engine::Impl {
         p_bpl_v = NewRaw(nt * u * kEmbd * 2);
       }
       if (std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; }))
-        p_apl = NewRaw(nt * u * 8 * 1152 * 2);
+        p_apl = NewRaw(nt * u * cfg->n_expert_used * cfg->n_ff_expert * 2);
     }
     batch_ok = plan.batch_capable;
     // The generic expert kernels stage F32 gate/up and activation rows: a whole
     // ubatch of pairs when a layer's prefill takes them, else only a decode
-    // step's (8 per row; the BF16 / MXFP8 decode experts take up to decode_rows
+    // step's (the BF16 / MXFP8 decode experts take up to decode_rows
     // rows, their prefill runs through the WMMA planes).
     const bool generic_moe = std::ranges::any_of(
         lf, [](const LayerFast& f) { return f.moe < 0 && !f.bmoe; });
     const bool bf16_moe =
         std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; });
-    const std::size_t pairs = generic_moe ? static_cast<std::size_t>(U) * 8
-                              : bf16_moe
-                                  ? static_cast<std::size_t>(decode_rows) * 8
-                                  : 8;
+    const auto rows = generic_moe ? std::size_t(U)
+                      : bf16_moe  ? std::size_t(decode_rows)
+                                  : 1;
+    const std::size_t pairs = rows * cfg->n_expert_used;
     gu = NewBuf(pairs * 2 * static_cast<std::size_t>(ff));
     act = NewBuf(pairs * static_cast<std::size_t>(ff));
     moe = NewBuf((generic_moe ? static_cast<std::size_t>(U) : 1) * kEmbd);
@@ -1500,7 +1506,7 @@ struct Engine::Impl {
               (static_cast<std::size_t>(slot) * kConvChannels + channel) * 3;
           if constexpr (Partial)
             fs::MoeTailStateCapture(e.s, e.ye, history() + channel * 3, dst,
-                                    cp.local_t, kEmbd);
+                                    cp.local_t, e.cfg->n_embd, used());
           else
             kk::ConvStateCapture(e.s, history_input(j), history() + channel * 3,
                                  dst, cp.local_t, j < 2 ? kKV : kEmbd);
@@ -1563,56 +1569,56 @@ struct Engine::Impl {
     int ff() const { return static_cast<int>(e.cfg->n_ff_expert); }
     int tile() const { return e.T >= 512 ? 128 : 32; }
     int items() const {
-      return (e.T * used() + tile() - 1) / tile() + experts();
+      return static_cast<int>(
+          moe::BucketCapacity(std::size_t(e.T) * used(), experts(), tile()));
     }
     const float* scale(bool down) const {
       const auto& t = down ? L.ffn_down_scale : L.ffn_gate_up_scale;
       return t ? e.DF(t) : nullptr;
     }
     void router() {
-      fs::RouterPrefill(e.s, e.HW(L.ffn_gate_inp), e.h, e.rlog, e.T,
-                        e.ctl_half);
+      fs::RouterPrefill(e.s, e.HW(L.ffn_gate_inp), e.h, e.rlog, e.T, experts(),
+                        e.cfg->n_embd, e.ctl_half);
     }
-    template<bool Fast>
     void topk() {
-      if constexpr (Fast)
-        fs::TopkPrefill(e.s, e.rlog, e.DF(L.exp_probs_b), e.ids_d, e.wts, e.T,
-                        e.cfg->expert_weights_scale);
-      else
-        kk::RouterTopK(e.s, e.rlog, e.DF(L.exp_probs_b), e.ids_d, e.wts, e.T,
-                       experts(), used(), e.cfg->expert_weights_scale);
+      kk::RouterTopK(e.s, e.rlog, e.DF(L.exp_probs_b), e.ids_d, e.wts, e.T,
+                     experts(), used(), e.cfg->expert_weights_scale);
     }
     void adapted() {
       e.ExpertProjections(e.s, L, F, e.h, e.ids_d, e.wts, e.T, e.lmoe,
                           {&table, 1});
       expert_rows = e.lmoe;
     }
-    void route() {
-      fs::MoeRoute(e.s, e.ids_d, e.wts, e.T * used(), tile(), e.mws);
+    moe::Rows routed_map() const {
+      return moe::ExpertRows(e.T, experts(), used(), e.ids_d);
     }
+    void route() { fs::MoeRoute(e.s, routed_map(), e.wts, tile(), e.mws); }
     void expert_planes() {
       fs::SplitBf16(e.s, e.h, kEmbd, e.T, kEmbd, pf_terms, e.p_bpl);
     }
     void gate() {
-      fs::MoeGuPrefill(e.s, F.moe, tile(), e.D(L.ffn_gate_up_exps),
-                       scale(false), e.p_h16, e.p_act16, e.mws, items(),
-                       e.cfg->situ_beta, e.cfg->situ_linear_beta, ff());
+      fs::MoeGuPrefill(e.s, F.moe, e.D(L.ffn_gate_up_exps), scale(false),
+                       e.p_h16, e.p_act16, e.mws, routed_map(), items(),
+                       e.cfg->situ_beta, e.cfg->situ_linear_beta, ff(),
+                       e.cfg->n_embd);
     }
     void down() {
-      fs::MoeDownPrefill(e.s, F.moe, tile(), e.D(L.ffn_down_exps), scale(true),
-                         e.p_act16, e.ye, e.mws, items(), kEmbd);
+      fs::MoeDownPrefill(e.s, F.moe, e.D(L.ffn_down_exps), scale(true),
+                         e.p_act16, e.ye, e.mws, routed_map(), items(),
+                         e.cfg->n_embd, ff());
     }
     void bf_gate() {
-      fs::MoeGuBf16Wmma(
-          e.s, e.D(L.ffn_gate_up_exps), F.bmx ? e.D(L.ffn_gate_up_mx) : nullptr,
-          scale(false), e.p_bpl, e.T, pf_terms, e.mws, items(), tile(), e.p_apl,
-          e.U * used(), e.cfg->situ_beta, e.cfg->situ_linear_beta);
+      fs::MoeGuBf16Wmma(e.s, e.D(L.ffn_gate_up_exps),
+                        F.bmx ? e.D(L.ffn_gate_up_mx) : nullptr, scale(false),
+                        e.p_bpl, e.T, pf_terms, e.mws, items(), tile(), e.p_apl,
+                        e.U * used(), e.cfg->situ_beta, e.cfg->situ_linear_beta,
+                        ff(), e.cfg->n_embd, routed_map());
     }
     void bf_down() {
       fs::MoeDownBf16Wmma(e.s, e.D(L.ffn_down_exps),
                           F.bmx ? e.D(L.ffn_down_mx) : nullptr, scale(true),
                           e.p_apl, e.U * used(), pf_terms, e.mws, items(),
-                          tile(), e.ye);
+                          tile(), e.ye, ff(), e.cfg->n_embd, routed_map());
     }
     ExpertView expert_view() const {
       return {{e.h, e.ids_d, e.wts, e.moe, nullptr},
@@ -1635,7 +1641,7 @@ struct Engine::Impl {
     }
     void tail() {
       fs::MoeTail(e.s, e.ye, history() + 3 * kConvOffFfn, e.DF(L.ffn_post_conv),
-                  e.cur, e.T, kEmbd, 1.f / std::sqrt(5.f));
+                  e.cur, e.T, e.cfg->n_embd, used(), 1.f / std::sqrt(5.f));
     }
     void add() { kk::Add(e.s, e.cur, e.AO, e.cur, e.T * kEmbd); }
   };
@@ -2090,7 +2096,7 @@ struct Engine::Impl {
       const auto& v = V(op);
       deferred = {};
       deferred.x = ffn ? (partials ? e.d_moe_part : e.d_moe) : e.d_ao;
-      deferred.nsum = ffn && partials ? 8 : 0;
+      deferred.nsum = ffn && partials ? e.cfg->n_expert_used : 0;
       deferred.w = e.DF(ffn ? l.ffn_post_conv : l.attn_post_conv);
       deferred.slot = v.kv.slot;
       deferred.conv_off = ffn ? kConvOffFfn : kConvOffAttn;
@@ -2118,63 +2124,71 @@ struct Engine::Impl {
       partials = e.lf[op.layer].moe >= 0;
       fs::Router(stream(), e.HW(l.ffn_gate_inp), e.DF(l.exp_probs_b), e.d_h,
                  e.d_rlog, e.d_counter, e.d_ids8, e.d_wts8,
-                 e.cfg->expert_weights_scale, e.nb, e.ctl_half);
+                 e.cfg->expert_weights_scale, e.nb, experts(), e.cfg->n_embd,
+                 e.cfg->n_expert_used, e.ctl_half);
     }
     void SaveResidual(const Op& op) { residual(op, true); }
     families::decoder::ExpertOperands expert_rows() const {
       const families::decoder::ExpertOperands base{e.d_h, e.d_ids8, e.d_wts8,
                                                    e.d_moe, e.d_moe_part};
-      return base.Rows(begin, kEmbd, 8);
+      return base.Rows(begin, e.cfg->n_embd, e.cfg->n_expert_used);
     }
     ExpertView expert_view(const Op& op) const {
-      return {
-          expert_rows(), e,    stream(),   L(op),   e.lf[op.layer], n, 8, e.gu,
-          e.act,         e.ye, e.d_groups, e.off_d, e.sorted_d};
+      return {expert_rows(),
+              e,
+              stream(),
+              L(op),
+              e.lf[op.layer],
+              n,
+              static_cast<int>(e.cfg->n_expert_used),
+              e.gu,
+              e.act,
+              e.ye,
+              e.d_groups,
+              e.off_d,
+              e.sorted_d};
     }
     const float* scale(const TensorRef& wt) const {
       return wt ? e.DF(wt) : nullptr;
     }
-    int slots() const { return std::min(experts(), 8 * n); }
+    moe::Rows routed_map() const {
+      return moe::ExpertRows(n, experts(), e.cfg->n_expert_used,
+                             expert_rows().ids);
+    }
     template<bool Down>
     void quant_expert(const Op& op) {
       fs::MoeQuantGrouped(stream(), e.lf[op.layer].moe,
                           Down ? e.d_act8 : expert_rows().input,
-                          Down ? 8 * n : n, Down ? ff() : kEmbd, e.d_groups);
+                          Down ? routed_map().pairs : n,
+                          Down ? ff() : e.cfg->n_embd, e.d_groups);
     }
     void GroupedGate(const Op& op) {
       const auto& l = L(op);
       fs::MoeGuGrouped(stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
-                       scale(l.ffn_gate_up_scale), e.d_groups, slots(),
-                       e.d_act8, ff(), e.cfg->situ_beta,
+                       scale(l.ffn_gate_up_scale), e.d_groups, routed_map(),
+                       e.d_act8, ff(), e.cfg->n_embd, e.cfg->situ_beta,
                        e.cfg->situ_linear_beta);
     }
     void GroupedDown(const Op& op) {
       const auto& l = L(op);
       fs::MoeDownGrouped(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
-                         scale(l.ffn_down_scale), e.d_groups, slots(),
-                         expert_rows().weights, expert_rows().routed, kEmbd);
-    }
-    bool FusedExperts(const Op& op) {
-      const auto& l = L(op);
-      return fs::MoeGuDown(
-          stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
-          scale(l.ffn_gate_up_scale), e.D(l.ffn_down_exps),
-          scale(l.ffn_down_scale), expert_rows().input, expert_rows().ids,
-          expert_rows().weights, e.d_act8, expert_rows().routed, e.d_moe_cnt,
-          ff(), kEmbd, e.cfg->situ_beta, e.cfg->situ_linear_beta, n);
+                         scale(l.ffn_down_scale), e.d_groups, routed_map(),
+                         expert_rows().weights, expert_rows().routed,
+                         e.cfg->n_embd, ff());
     }
     void ExpertGate(const Op& op) {
       const auto& l = L(op);
       fs::MoeGu(stream(), e.lf[op.layer].moe, e.D(l.ffn_gate_up_exps),
-                scale(l.ffn_gate_up_scale), expert_rows().input,
-                expert_rows().ids, e.d_act8, ff(), e.cfg->situ_beta,
-                e.cfg->situ_linear_beta, n);
+                scale(l.ffn_gate_up_scale), expert_rows().input, routed_map(),
+                e.d_act8, ff(), e.cfg->n_embd, e.cfg->situ_beta,
+                e.cfg->situ_linear_beta);
     }
     void ExpertDown(const Op& op) {
       const auto& l = L(op);
       fs::MoeDownE(stream(), e.lf[op.layer].moe, e.D(l.ffn_down_exps),
-                   scale(l.ffn_down_scale), e.d_act8, expert_rows().ids,
-                   expert_rows().weights, expert_rows().routed, kEmbd, n);
+                   scale(l.ffn_down_scale), e.d_act8, routed_map(),
+                   expert_rows().weights, expert_rows().routed, e.cfg->n_embd,
+                   ff());
     }
     void ExpertRuns(const Op& op) {
       auto split = [&](const Session& ss) {
@@ -2201,13 +2215,16 @@ struct Engine::Impl {
     void ZeroPartials() {
       if (partials)
         Check(hipMemsetAsync(expert_rows().routed, 0,
-                             std::size_t(n) * 8 * kEmbd * sizeof(float),
+                             std::size_t(routed_map().pairs) * e.cfg->n_embd *
+                                 sizeof(float),
                              stream()),
               "expert partials");
     }
     void CopyPartials() {
       if (partials)
-        Check(hipMemcpy2DAsync(expert_rows().routed, 8 * kEmbd * sizeof(float),
+        Check(hipMemcpy2DAsync(expert_rows().routed,
+                               std::size_t(e.cfg->n_expert_used) *
+                                   e.cfg->n_embd * sizeof(float),
                                expert_rows().combined, kEmbd * sizeof(float),
                                kEmbd * sizeof(float), n,
                                hipMemcpyDeviceToDevice, stream()),
@@ -2303,7 +2320,6 @@ struct Engine::Impl {
         {"ExpertSitu", ViewKernel<&F::expert_view, &ExpertView::situ>},
         {"Flush", FamilyKernel<&F::Flush>},
         {"FlushKv", FamilyKernel<&F::FlushKv>},
-        {"FusedExperts", FamilyKernel<&F::FusedExperts>},
         {"GenericExpertDown",
          ViewKernel<&F::expert_view, &ExpertView::matrix<true, false>>},
         {"GenericExpertGate",
@@ -2954,8 +2970,7 @@ struct Engine::Impl {
         {"FfnCtl", FamilyKernel<&L::controller<true, false>>},
         {"FfnRms", FamilyKernel<&L::ffn_rms>},
         {"RouterPrefill", FamilyKernel<&L::router>},
-        {"TopkPrefill", FamilyKernel<&L::topk<true>>},
-        {"RouterTopK", FamilyKernel<&L::topk<false>>},
+        {"RouterTopK", FamilyKernel<&L::topk>},
         {"AdaptedExperts", FamilyKernel<&L::adapted>},
         {"MoeRoute", FamilyKernel<&L::route>},
         {"ExpertPlanes", FamilyKernel<&L::expert_planes>},

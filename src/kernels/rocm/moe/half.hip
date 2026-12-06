@@ -1,8 +1,11 @@
-#include "src/kernels/rocm/ggml/decode.hpp"
-#include "src/kernels/rocm/ggml/indexed_half.hpp"
-#include "src/kernels/rocm/w8a8/indexed_half.hpp"
+#include <stdexcept>
 
-namespace gufo::hip::ggml {
+#include "src/kernels/rocm/ggml/decode.hpp"
+#include "src/kernels/rocm/moe/group.hpp"
+#include "src/kernels/rocm/moe/half.hpp"
+#include "src/kernels/rocm/moe/half_product.hpp"
+
+namespace gufo::hip::moe {
 namespace {
 struct Items {
   const void* weights;
@@ -10,8 +13,14 @@ struct Items {
   const int* input_index;
   std::size_t expert_stride;
   HalfTiles map;
-  __device__ unsigned Size() const { return map.count; }
-  __device__ w8a8::HalfItem operator()(unsigned i) const {
+  __device__ unsigned Size() const {
+    return map.bucket_count ? *map.bucket_count : map.count;
+  }
+  __device__ HalfItem operator()(unsigned i) const {
+    if (map.buckets) {
+      const auto item = map.buckets[i];
+      return {int(item.expert), int(item.first), item.count};
+    }
     const unsigned tile = map.tiles[i];
     const int expert = tile & 0xffff;
     const unsigned first = map.bounds[expert] + (tile >> 16) * map.height;
@@ -25,19 +34,19 @@ template<core::GgmlType Type>
 struct Weights {
   const void* first;
   const void* second;
-  __device__ w8a8::HalfFragment operator()(const void* base, unsigned,
-                                           unsigned col, unsigned k, unsigned b,
-                                           unsigned h, unsigned product) const {
+  __device__ HalfFragment operator()(const void* base, unsigned, unsigned col,
+                                     unsigned k, unsigned b, unsigned h,
+                                     unsigned product) const {
     const auto* bank = static_cast<const std::uint8_t*>(base);
     if (product)
       bank = static_cast<const std::uint8_t*>(second) +
              (bank - static_cast<const std::uint8_t*>(first));
     if constexpr (Type == core::GgmlType::kQ8_0)
-      return w8a8::IndexedQ8Weights{}(bank, 0, col, k, b, h, 0);
+      return IndexedQ8Weights{}(bank, 0, col, k, b, h, 0);
     QuantSub16 group;
     DecodeQuantSub16(Type, bank + col * QuantRowBytes(Type, k), b * 2 + h,
                      group);
-    w8a8::HalfFragment values;
+    HalfFragment values;
 #pragma unroll
     for (unsigned j = 0; j < 16; ++j)
       values[j] = _Float16(group.scale * group.q[j] - group.offset);
@@ -74,8 +83,8 @@ struct Output {
 
 hipError_t PrepareHalfTiles() {
   hipFuncAttributes attr{};
-  const auto kernel = w8a8::IndexedQ8HalfGemm<8, 1, Items, Output<1>,
-                                              Weights<core::GgmlType::kQ4_K>>;
+  const auto kernel =
+      IndexedHalfGemm<8, 1, Items, Output<1>, Weights<core::GgmlType::kQ4_K>>;
   return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel));
 }
 
@@ -84,7 +93,8 @@ bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
                       float* out, __half* half, unsigned channels, unsigned k,
                       hipStream_t stream) {
   const auto qk = QuantBlockQK(type);
-  if (!weights || !input || !tiles.count || !tiles.height || !tiles.tiles ||
+  if (!weights || !input || !tiles.count || !tiles.height ||
+      (!tiles.tiles && !(tiles.buckets && tiles.bucket_count)) ||
       !tiles.bounds || !tiles.gather || !tiles.scatter || !channels || !k ||
       !qk || k % qk || (out == nullptr) == (half == nullptr) ||
       ((up || gate) && !half) || (up && gate))
@@ -94,7 +104,7 @@ bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
   const auto launch = [&]<core::GgmlType T, int Products, unsigned Groups,
                           unsigned TokenTiles>() {
     const dim3 grid((channels + Groups * 32 - 1) / (Groups * 32), tiles.count);
-    w8a8::IndexedQ8HalfGemm<Groups, TokenTiles><<<grid, 256, 0, stream>>>(
+    IndexedHalfGemm<Groups, TokenTiles><<<grid, 256, 0, stream>>>(
         items, Output<Products>{tiles.scatter, channels, gate, out, half},
         channels, k, Weights<T>{weights, up});
   };
@@ -127,4 +137,52 @@ bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
   }
   return hipGetLastError() == hipSuccess;
 }
-}  // namespace gufo::hip::ggml
+namespace {
+
+// Routed expert GEMMs: assignment rows are compacted by expert with every
+// bucket padded to a 16-row tile (`pad_bounds`), so a token tile never
+// straddles experts; `rows_out` maps a compact row to its (token, slot)
+// output row or -1 for padding.
+constexpr std::size_t kRoutedTileTokens = 16;
+
+}  // namespace
+
+std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts) {
+  return slots + (n_experts * (kRoutedTileTokens - 1));
+}
+
+void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, hipStream_t stream) {
+  const auto status =
+      GroupCountedRows(ids, counts, cursors, rows_token, rows_slot, pad_bounds,
+                       n_tokens, n_experts, k, kRoutedTileTokens, stream);
+  if (status != hipSuccess)
+    throw std::invalid_argument(hipGetErrorString(status));
+}
+
+bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
+                   const std::int32_t* tiles, std::uint32_t n_tiles,
+                   std::uint32_t tile_rows, const std::int32_t* pad_bounds,
+                   const std::int32_t* rows_in, const std::int32_t* rows_out,
+                   const float* gate, float* out, __half* half, std::size_t m,
+                   std::size_t k, hipStream_t stream) {
+  return ProjectHalfTiles(
+      static_cast<core::GgmlType>(type), w, nullptr, x,
+      {tiles, pad_bounds, rows_in, rows_out, n_tiles, tile_rows}, gate, out,
+      half, m, k, stream);
+}
+
+bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
+                        const __half* x, const std::int32_t* tiles,
+                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
+                        const std::int32_t* rows_in,
+                        const std::int32_t* rows_out, __half* out,
+                        std::size_t m, std::size_t k, hipStream_t stream) {
+  return ProjectHalfTiles(static_cast<core::GgmlType>(type), gate, up, x,
+                          {tiles, pad_bounds, rows_in, rows_out, n_tiles, 128},
+                          nullptr, nullptr, out, m, k, stream);
+}
+}  // namespace gufo::hip::moe

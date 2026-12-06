@@ -8,6 +8,9 @@
 
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#if defined(__HIPCC__)
+#include "src/kernels/rocm/moe/combine.hpp"
+#endif
 
 namespace gufo::quant::exl3 {
 
@@ -41,13 +44,7 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
                                                unsigned lane, float (&out)[4]) {
   namespace arithmetic = gufo::hip::exl3;
   const unsigned first = segment * 128 + lane * 4;
-  float acc[4];
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    acc[j] = 0.0F;
-    asm volatile("" : "+v"(acc[j]));
-  }
-  for (unsigned slot = 0; slot < m.used; ++slot) {
+  const auto restore = [&](unsigned slot, float (&v)[4]) {
     const unsigned assignment = t * m.used + slot;
     const unsigned packed =
         kPacked ? static_cast<unsigned>(m.inverse[assignment]) : assignment;
@@ -63,7 +60,6 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
     __builtin_memcpy(raw, static_cast<const RawT*>(m.raw) + offset,
                      sizeof(raw));
     __builtin_memcpy(signs, svh + first, sizeof(signs));
-    float v[4];
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j)
       v[j] = static_cast<float>(raw[j]);
@@ -71,26 +67,15 @@ __device__ __forceinline__ void Exl3MoeSegment(const Exl3PrefillMoeRows& m,
     for (unsigned j = 0; j < 4; ++j)
       asm volatile("" : "+v"(v[j]));
     arithmetic::RestoreOutputValues(v, lane, signs);
-    const float w = m.weights[assignment];
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-      float a = acc[j] + w * v[j];
-      asm volatile("" : "+v"(a));
-      acc[j] = a;
-    }
-  }
+  };
+  hip::moe::CombineRow(m.weights + std::size_t{t} * m.used, m.used, restore,
+                       out);
   const float g = m.gate[std::size_t{t} * m.gate_stride];
   const float sig = 1.0f / (1.0f + __expf(-g));
-  float shared[4];
-  __builtin_memcpy(shared, m.shared + std::size_t{t} * m.width + first,
-                   sizeof(shared));
+  hip::moe::AddShared(out, m.shared + std::size_t{t} * m.width + first, sig);
 #pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    float o = acc[j] + sig * shared[j];
-    // Keep the stored sum rounded before the consuming projection.
-    asm volatile("" : "+v"(o));
-    out[j] = o;
-  }
+  for (unsigned j = 0; j < 4; ++j)
+    asm volatile("" : "+v"(out[j]));  // F32 storage boundary before projection.
 }
 
 __device__ __forceinline__ void Exl3PrefillMoeSegment(

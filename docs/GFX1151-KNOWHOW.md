@@ -6392,3 +6392,29 @@ measurement.
 | 27B ragged rows, forked states and verification | Equal active state and output bytes between independent execution schedules | Compare F32 at 1e-4 relative L2. FP16 state allows 0.003 and BF16 0.01 for storage rounding. BF16 gated output can amplify storage noise at RMS normalization and allows 0.02. Check inactive state, pins, raw logs and restored snapshots exactly. |
 | 27B prefill and epilogues | Matched GPU row-split and serial outputs, including exact half values and packed Q8 blocks | F32 output and state are checked against the scalar recurrence at relative L2 ≤ 1e-5. Direct half output allows half rounding plus F32 accumulation; BF16 state uses its existing 0.03 budget. Q8 values allow half a code step plus 1e-4 of the block peak. Padding and integer sums retain their defined values. |
 | Flash-Next GDN verification and EXL3 prefill | Recomputed active recurrent states, split outputs and overlap history matched another device execution byte for byte | Use the scalar model after the same prefix, including accepted rows across the 8-row tile. Operator state/output use the existing 0.001 precision budget, packed activations add half a quantization step. Executor state uses the existing per-row F32 model budget of (4 × layers + 1) / 1024 for the projected inputs. |
+
+### Shared expert routing and combination (stage 8i)
+
+The production control is `0a03e1991`. Matched GPU time, model quality and the
+accepted loss rate await the combined measurement.
+
+The shared EXL3 tile policies retain these shape ranges from earlier measurements.
+
+| Tile operation | Shape and reason |
+| --- | --- |
+| Routed GEMV | Capacities of 1, 2, 4 and 8 assignments share one kernel definition. A 3-row tile uses three live accumulators within the 4-row specialization. For 1–4 rows, two down outputs per wave cut 1,600 waves to 800. The 8-row case keeps one output tile to limit register pressure (B5 routed down tiles). |
+| Prefill buckets | The same descriptor supports 16/32/64-row requests and hot buckets of up to 128. At pp2048, experts with more than 64 assignments accounted for 51–67% of rows in early layers and 80–85% in late layers. The smaller and hot kernels used 97–106 and 150 VGPRs respectively, both with zero scratch. |
+| Activation and input rotation | Packed gate/up rows can share a token rotation and its stores. When raw FP16 output needs a scale, the combined activation and scale previously measured 0.60 ms against 0.67 ms for separate passes. FP32 and traced outputs keep their storage semantics. |
+| Selected head and widened down | Each wave computes 16 trellis outputs. The selected head restores its 128-channel Hadamard segment in the projection block, saving one launch. Down rows that exceed the scaled FP16 range use F32 accumulation. The head fusion has no isolated timing yet. |
+
+At an F32 block peak of `1e-37`, the Q8 step is approximately `7.874e-40`
+and its reciprocal overflows. Fused HC now uses the shared tiled-Q8 ratio
+fallback. The operator fixture covers amplified FP16 subnormal expert inputs
+and tiny normalized Q8 blocks at the 128- and 3072-channel boundaries.
+
+| Operator | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| Flash-Next MoE output and fused HC residual, norm and inject | Scalar, vector, fused, deferred or replayed GPU buffers matched byte for byte | Score the weighted expert sum, sigmoid-gated shared row, residual and per-stream RMS against F32 CPU operands at relative L2 ≤ 1e-5. FP16 norm and its following inject partials allow 2^-10. Decoded Q8 values allow half a quantization step plus 1e-5 of each block's peak. EXL3 prefill restores each packed row with its expert's output Hadamard and signs before the sum. |
+| EXL3 router and routed WMMA | Fused router matched the split router's IDs and some rows' weight bits. Routed WMMA already scored sampled matches and every changed row against decoded F32 products. | Require the CPU top-k IDs with stable tie order and the existing 1e-5 relative-L2 softmax weight budget. Retain the WMMA product and storage error bounds and report the failing CPU product directly. |
+| Inkling NVFP4/Q8 expert prefill and sigmoid routing | NVFP4 compared bytes with a frozen I12 implementation. The Q8 bench reported finite sampled dot errors. | Score gate/up SITU and weighted down against per-format F32 products at 0.003 relative L2, including per-expert scales and route weights. A one-hot down projection covers all 16 E2M1 nibbles and 128 unsigned E4M3 scale codes of the 64-channel block at 1e-5 relative L2. The biased sigmoid router checks exact stable IDs and checks the unbiased normalized weights against F32 at 1e-5. |
+| Inkling BF16/MXFP8 expert projection | Expanded MX weights used the production decoder and end-to-end expert WMMA compared with F64. | Expand each E4M3 code and shared exponent independently on CPU. Evaluate gate, up, SITU, down and route weight in F32 with the existing split-term error bound. Every differing output and interior samples of equal outputs are scored. |

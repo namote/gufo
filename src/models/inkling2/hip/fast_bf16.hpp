@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "src/kernels/rocm/moe/dispatch.hpp"
+
 // The HIP stream type, declared as hip_runtime.h does (the plan test reads
 // this header without HIP).
 typedef struct ihipStream_t* hipStream_t;
@@ -87,23 +89,17 @@ struct Bf16Plan {
 void GemvBf16(hipStream_t s, const Bf16Gemv& g);
 
 /// Pairs grouped by expert (fast::MoeRouteGroup's output).
-struct Bf16MoeGroups {
-  const int* sorted;  // [pairs]
-  const int* ue;      // [128] used experts
-  const int* ub;      // [128] first index into `sorted` of each
-  const int* un;      // [128] pair count of each
-  const int* nd;      // [1] used experts
-};
+using Bf16MoeGroups = ::gufo::hip::moe::ActiveGroups;
 /// out[p * ldo + r] = (scale ? scale[e] : 1) * W_e[r] . x[(gdiv ? p / gdiv
 /// : p) * ldx] for every pair p, e its expert (`w`: experts of `rows` x k BF16
-/// rows, back to back), r < rows; `slots` >= the used experts. The
+/// rows, back to back), r < rows; `pairs` assignment rows. The
 /// arithmetic of kernels.hpp MoeGemm. With `mx_exp`, `w` holds MXFP8 experts
 /// instead (rows of k E4M3 codes; `mx_exp` rows of k / 32 UE8M0 exponents,
 /// mxfp8.hpp): the same outputs as their BF16 expansion, bit for bit.
 void MoeGemvBf16(hipStream_t s, const void* w, int rows, int k,
                  const float* scale, const float* x, int ldx, int gdiv,
-                 const Bf16MoeGroups& g, int slots, float* out, int ldo,
-                 const void* mx_exp = nullptr);
+                 const Bf16MoeGroups& g, int experts, int pairs, float* out,
+                 int ldo, const void* mx_exp = nullptr);
 
 /// ORs into `*bad` (device): 1 when one of the `n` E4M3 codes is NaN, 2 when
 /// one of the `ne` UE8M0 exponents is outside the exact range of mxfp8.hpp.

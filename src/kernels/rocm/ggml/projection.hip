@@ -5,6 +5,10 @@
 #include "src/kernels/rocm/ggml/dispatch.hpp"
 #include "src/kernels/rocm/ggml/grouped.hpp"
 #include "src/kernels/rocm/ggml/projection.hpp"
+#include "src/kernels/rocm/moe/dispatch.hpp"
+#include "src/kernels/rocm/moe/mapped_dot.hpp"
+#include "src/kernels/rocm/moe/nv_weight.hpp"
+#include "src/kernels/rocm/moe/plain.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/kernels/rocm/w8a8/packed_gemm.hpp"
 
@@ -19,41 +23,10 @@ struct WeightFormat {
   __device__ constexpr operator Type() const { return Format; }
 };
 
-struct Pair {
-  unsigned input, output;
-  int expert;
-};
-
-__device__ unsigned InputCount(const Rows& map) {
-  return map.source_rows ? map.source_rows
-                         : 1 + (map.pairs - 1) / map.input_divisor;
-}
-__device__ bool ValidBounds(const Rows& map) {
-  return map.offsets[0] == 0 &&
-         unsigned(map.offsets[map.experts]) <= map.entries;
-}
-
-__device__ Pair Locate(const Rows& map, unsigned i) {
-  int expert = 0;
-  if (map.offsets) {
-    if (!ValidBounds(map) || i >= unsigned(map.offsets[map.experts]))
-      return {0, i, -1};
-    unsigned lo = 0, hi = map.experts;
-    while (lo < hi) {
-      const auto mid = lo + (hi - lo) / 2;
-      if (unsigned(map.offsets[mid + 1]) <= i)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
-    expert = int(lo);
-  } else if (map.ids) {
-    expert = map.ids[std::size_t(i / map.used) * map.ids_stride + i % map.used];
-  }
-  const unsigned dst = map.destination ? unsigned(map.destination[i]) : i;
-  return {map.source ? unsigned(map.source[i]) : dst / map.input_divisor, dst,
-          expert};
-}
+using moe::FiniteOrZero;
+using moe::InputCount;
+using moe::MappedRows;
+using moe::ValidBounds;
 
 struct PackedRows {
   const w8a8::Q8_1Block* x;
@@ -105,49 +78,6 @@ struct DirectRows {
                              threadIdx.x % 32, 0, 1);
   }
 };
-
-__device__ float FiniteOrZero(float value) {
-  return (__float_as_uint(value) & 0x7f800000U) == 0x7f800000U ? 0.F : value;
-}
-
-template<Type Format, class InputRows>
-__global__ __launch_bounds__(256) void MappedRows(const void* w,
-                                                  const void* other,
-                                                  InputRows input, float* y,
-                                                  float* second, unsigned m,
-                                                  unsigned k, Rows map) {
-  const auto r = blockIdx.y * 8 + threadIdx.x / 32;
-  if (r >= m)
-    return;
-  const auto pair = Locate(map, blockIdx.x);
-  if (pair.output >= map.pairs || pair.input >= InputCount(map))
-    return;
-  const bool valid = unsigned(pair.expert) < map.experts;
-  if (!valid && (map.offsets || !map.zero_invalid))
-    return;
-  float first = 0, next = 0;
-  if (valid) {
-    const auto row = std::size_t(pair.expert) * m + r;
-    first = input.Dot(WeightFormat<Format>{}, w, row, k, pair.input, map.ldx);
-    if (other)
-      next =
-          input.Dot(WeightFormat<Format>{}, other, row, k, pair.input, map.ldx);
-    if (map.scale) {
-      first *= map.scale[pair.expert];
-      next *= map.scale[pair.expert];
-    }
-  }
-  if (threadIdx.x % 32 == 0) {
-    if (map.zero_invalid) {
-      first = FiniteOrZero(first);
-      next = FiniteOrZero(next);
-    }
-    const auto off = std::size_t(pair.output) * map.ldy + r;
-    y[off] = other && !second ? (first / (1.F + __expf(-first))) * next : first;
-    if (second)
-      second[off] = next;
-  }
-}
 
 struct ExpertSlice {
   const void* weights;
@@ -304,8 +234,9 @@ bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
         return hipGetLastError() == hipSuccess;
     const Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
     if (!VisitFormat(type, [&]<Type Format>() {
-          MappedRows<Format><<<dim3(t, 1 + (m - 1) / 8), 256, 0, stream>>>(
-              w, nullptr, DirectRows<X>{x}, y, nullptr, m, k, map);
+          MappedRows<WeightFormat<Format>>
+              <<<dim3(t, 1 + (m - 1) / 8), 256, 0, stream>>>(
+                  w, nullptr, DirectRows<X>{x}, y, nullptr, m, k, map);
         }))
       return false;
   }
@@ -318,8 +249,8 @@ hipError_t PrepareProjection() {
     return status;
   hipFuncAttributes attributes{};
   return hipFuncGetAttributes(
-      &attributes,
-      reinterpret_cast<const void*>(MappedRows<Type::kQ4_K, PackedRows>));
+      &attributes, reinterpret_cast<const void*>(
+                       MappedRows<WeightFormat<Type::kQ4_K>, PackedRows>));
 }
 
 bool ProjectRows(Type type, const void* w, const float* x, float* y,
@@ -336,47 +267,58 @@ bool ProjectRows(Type type, const void* w, const hip_bfloat16* x, float* y,
 bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
                     float* out, float* second, unsigned m, unsigned k, Rows map,
                     Input format, hipStream_t stream) {
-  const auto block = QuantBlockQK(type);
-  if (!m || !k || !block || k % block || !w || !x || !out ||
-      (second && !other) || !map.pairs || !map.experts || !map.used ||
-      !map.input_divisor || (map.ids && map.ids_stride < map.used) ||
+  const bool plain =
+      type == Type::kF32 || type == Type::kF16 || type == Type::kBF16;
+  const bool nv = unsigned(type) == moe::NvWeight::gguf_type;
+  const auto block = plain ? 1u : nv ? 64u : QuantBlockQK(type);
+  if (!block || k % block || !w || !x || !out || (second && !other) ||
       (!map.ids && !map.offsets && map.experts != 1))
     return false;
-  if (!map.ldx)
-    map.ldx = k;
-  if (!map.ldy)
-    map.ldy = m;
-  if (map.ldx < k || (map.pairs > 1 && map.ldy < m))
-    return false;
-  if (!map.entries)
-    map.entries = map.pairs;
-  if (!map.offsets && map.entries != map.pairs)
-    return false;
-  const dim3 grid(map.entries, 1 + (m - 1) / 8);
-  switch (format) {
-    case Input::kTiledQ8:
-      return Tiled(type, w, other, x, out, second, m, k, map, stream);
-    case Input::kF32:
-      if (!VisitFormat(type, [&]<Type Format>() {
-            MappedRows<Format><<<grid, 256, 0, stream>>>(
-                w, other, DirectRows<float>{static_cast<const float*>(x)}, out,
-                second, m, k, map);
-          }))
+  return moe::Dispatch(map, m, k, [&](const Rows& map) {
+    const dim3 grid(map.entries, 1 + (m - 1) / 8);
+    if (plain || nv) {
+      if (format != Input::kF32)
         return false;
-      break;
-    case Input::kPackedQ8:
-      if (map.ldx % 32)
+      auto launch = [&](auto weight) {
+        MappedRows<decltype(weight)><<<grid, 256, 0, stream>>>(
+            w, other, moe::FloatInputs{static_cast<const float*>(x)}, out,
+            second, m, k, map, weight);
+      };
+      if (nv)
+        launch(moe::NvWeight{});
+      else if (type == Type::kF32)
+        launch(moe::ScalarWeight<float>{});
+      else if (type == Type::kF16)
+        launch(moe::ScalarWeight<__half>{});
+      else
+        launch(moe::ScalarWeight<hip_bfloat16>{});
+      return hipGetLastError() == hipSuccess;
+    }
+    switch (format) {
+      case Input::kTiledQ8:
+        return Tiled(type, w, other, x, out, second, m, k, map, stream);
+      case Input::kF32:
+        if (!VisitFormat(type, [&]<Type Format>() {
+              MappedRows<WeightFormat<Format>><<<grid, 256, 0, stream>>>(
+                  w, other, DirectRows<float>{static_cast<const float*>(x)},
+                  out, second, m, k, map);
+            }))
+          return false;
+        break;
+      case Input::kPackedQ8:
+        if (map.ldx % 32)
+          return false;
+        if (!VisitFormat(type, [&]<Type Format>() {
+              MappedRows<WeightFormat<Format>><<<grid, 256, 0, stream>>>(
+                  w, other, PackedRows{static_cast<const w8a8::Q8_1Block*>(x)},
+                  out, second, m, k, map);
+            }))
+          return false;
+        break;
+      default:
         return false;
-      if (!VisitFormat(type, [&]<Type Format>() {
-            MappedRows<Format><<<grid, 256, 0, stream>>>(
-                w, other, PackedRows{static_cast<const w8a8::Q8_1Block*>(x)},
-                out, second, m, k, map);
-          }))
-        return false;
-      break;
-    default:
-      return false;
-  }
-  return hipGetLastError() == hipSuccess;
+    }
+    return hipGetLastError() == hipSuccess;
+  });
 }
 }  // namespace gufo::hip::ggml

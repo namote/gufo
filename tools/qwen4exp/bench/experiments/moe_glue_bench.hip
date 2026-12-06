@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 
-#include "src/core/quant/exl3/experts.hip"
+#include "src/kernels/rocm/moe/exl3.hip"
 #include "tools/qwen4exp/bench/exl3_glue_reference.hpp"
 
 namespace fnr = gufo::quant::exl3;
@@ -97,9 +97,10 @@ int main() {
   for (auto** p : {&ga, &ua, &gb, &ub})
     Ck(hipMalloc(p, std::size_t(A) * hidden * 2));
   const auto rot_old = [&] {
-    hipLaunchKernelGGL(fnr::RotateGateUpBuckets, dim3(hidden / 128, A),
-                       dim3(32), 0, nullptr, dg, du, d_x, ga, ua, d_off,
-                       d_slots, experts, hidden, used);
+    const ex::bucket::PackedRows packed{d_off, d_slots, experts};
+    hipLaunchKernelGGL((fnr::RotateExpertRows<true>), dim3(hidden / 128, A),
+                       dim3(32), 0, nullptr, dg, du, packed, d_x, ga, ua,
+                       hidden, used);
   };
   const auto rot_new = [&] {
     hipLaunchKernelGGL((ex::bucket::RotateGateUpTokens<true>),
@@ -133,18 +134,22 @@ int main() {
   Ck(hipMalloc(&ea, A * 4));
   Ck(hipMalloc(&eb, A * 4));
   const auto act_old = [&] {
-    hipLaunchKernelGGL(fnr::RestoreActivateRotateBuckets<_Float16>,
+    const ex::bucket::PackedRows packed{d_off, nullptr, experts};
+    hipLaunchKernelGGL((ex::bucket::ActivateExpertRows<false, false>),
                        dim3(ff / 128, A), dim3(32), 0, nullptr, dg, du, dd,
-                       d_off, experts, reinterpret_cast<_Float16*>(d_gi),
-                       reinterpret_cast<const _Float16*>(d_ui), oa, ff, false);
+                       packed, reinterpret_cast<const _Float16*>(d_gi),
+                       reinterpret_cast<const _Float16*>(d_ui), oa, nullptr, ff,
+                       nullptr);
     hipLaunchKernelGGL(fnr::ScaleDownRows, dim3(A), dim3(256), 0, nullptr, oa,
                        ea, ff);
   };
   const auto act_new = [&] {
-    hipLaunchKernelGGL((ex::bucket::RestoreActivateScaleBuckets<true>), dim3(A),
-                       dim3(32 * (ff / 128)), 0, nullptr, dg, du, dd, d_off,
-                       experts, reinterpret_cast<const _Float16*>(d_gi),
-                       reinterpret_cast<const _Float16*>(d_ui), ob, eb, ff);
+    const ex::bucket::PackedRows packed{d_off, nullptr, experts};
+    hipLaunchKernelGGL((ex::bucket::ActivateExpertRows<true, true>), dim3(A),
+                       dim3(32 * (ff / 128)), 0, nullptr, dg, du, dd, packed,
+                       reinterpret_cast<const _Float16*>(d_gi),
+                       reinterpret_cast<const _Float16*>(d_ui), ob, eb, ff,
+                       nullptr);
   };
   act_old();
   act_new();

@@ -40,9 +40,7 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/abliteration.hip.cpp
     ${QFN_ROCM_DIR}/small_gemm.hip.cpp
     ${QFN_ROCM_DIR}/w8a8.hip.cpp
-    ${QFN_ROCM_DIR}/routed_f16.hip.cpp
     ${QFN_ROCM_DIR}/dense_gemm.hip.cpp
-    ${QFN_ROCM_DIR}/moe_glue.hip.cpp
     ${QFN_ROCM_DIR}/mtp.hip.cpp
     ${QFN_ROCM_DIR}/draft_head.hip.cpp)
   # Host runtime: the device-resident model, the executor by stage and the

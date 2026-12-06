@@ -128,11 +128,8 @@ inline core::plan::LaunchList PrefillVisitList(
       add("FfnRms", {mixed}, {h});
   }
   add("RouterPrefill", {h}, {{"router"}});
-  add(c.n_expert_used == 8 && c.n_expert == 128 ? "TopkPrefill" : "RouterTopK",
-      {{"router"}}, {ids});
+  add("RouterTopK", {{"router"}}, {ids});
   const bool split = key & ExpertDelta, fast = !split && (f.moe >= 0 || f.bmoe);
-  if (f.bmoe && (c.n_expert_used != 8 || c.n_expert > 128))
-    throw std::invalid_argument("inkling2: WMMA experts need 8 of <= 128");
   if (fast) {
     add("MoeRoute", {ids}, {groups});
     if (f.bmoe)

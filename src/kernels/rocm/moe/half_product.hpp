@@ -7,7 +7,7 @@
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 
-namespace gufo::hip::w8a8 {
+namespace gufo::hip::moe {
 
 using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
 using FloatFragment = float __attribute__((ext_vector_type(8)));
@@ -32,6 +32,15 @@ struct HalfItems {
   }
 };
 
+struct DenseRows {
+  static constexpr int kProducts = 1;
+  float* y;
+  int stride;
+  __device__ void Store(int, unsigned t, unsigned c, float value) const {
+    y[std::size_t{t} * stride + c] = value;
+  }
+};
+
 struct IndexedQ8Weights {
   __device__ HalfFragment operator()(const void* base, unsigned channels,
                                      unsigned col, unsigned k, unsigned b,
@@ -48,8 +57,10 @@ struct IndexedQ8Weights {
 // halves use the same stored Q8 scale. The half conversion precedes WMMA.
 template<unsigned ColumnGroups = 2, unsigned TokenTiles = 2, class Items,
          class Output, class Weights = IndexedQ8Weights>
-__global__ __launch_bounds__(256) void IndexedQ8HalfGemm(
-    Items items, Output out, unsigned channels, unsigned k, Weights load) {
+__global__ __launch_bounds__(256) void IndexedHalfGemm(Items items, Output out,
+                                                       unsigned channels,
+                                                       unsigned k,
+                                                       Weights load) {
   static_assert(8 % ColumnGroups == 0 && (TokenTiles == 1 || TokenTiles == 2));
   constexpr unsigned tile_cols = ColumnGroups * 32, wave_rows = TokenTiles * 16;
   const unsigned tiles = (channels + tile_cols - 1) / tile_cols,
@@ -121,4 +132,4 @@ __global__ __launch_bounds__(256) void IndexedQ8HalfGemm(
   }
 }
 
-}  // namespace gufo::hip::w8a8
+}  // namespace gufo::hip::moe

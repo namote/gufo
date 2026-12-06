@@ -29,7 +29,8 @@ template<typename T>
 void CheckRows(std::span<const std::uint8_t> weights,
                std::span<const float> inputs, std::span<const T> first,
                std::span<const T> second, std::size_t rows, std::size_t k,
-               const char* label, bool hc_down = false) {
+               const char* label, bool hc_down = false,
+               std::span<const float> second_inputs = {}) {
   double squared_error = 0, energy = 0;
   float peak_error = 0, peak_reference = 0;
   for (std::size_t i = 0; i < first.size(); ++i) {
@@ -41,15 +42,19 @@ void CheckRows(std::span<const std::uint8_t> weights,
     const auto row = i % rows;
     if (a == b && token != 0 && row != token % rows)
       continue;
-    float ref = quant::DotProductQ8_0(weights.data() + row * (k / 32) * 34,
-                                      inputs.subspan(token * k, k), k);
-    if (hc_down)
-      ref = HcDown(ref);
-    const float error = std::max(std::abs(ref - a), std::abs(ref - b));
+    const auto cpu = [&](std::span<const float> input) {
+      float v = quant::DotProductQ8_0(weights.data() + row * (k / 32) * 34,
+                                      input.subspan(token * k, k), k);
+      return hc_down ? HcDown(v) : v;
+    };
+    const float ref = cpu(inputs),
+                other = second_inputs.empty() ? ref : cpu(second_inputs);
+    const float error = std::max(std::abs(ref - a), std::abs(other - b));
     squared_error += double(error) * error;
-    energy += double(ref) * ref;
+    const float peak = std::max(std::abs(ref), std::abs(other));
+    energy += double(peak) * peak;
     peak_error = std::max(peak_error, error);
-    peak_reference = std::max(peak_reference, std::abs(ref));
+    peak_reference = std::max(peak_reference, peak);
   }
   std::cout << label << " versus F32, relative L2 "
             << std::sqrt(squared_error / std::max(energy, 1e-30)) << '\n';

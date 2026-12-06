@@ -22,6 +22,7 @@
 #include "src/families/decoder/recurrent.hpp"
 #include "src/families/decoder/residual.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/host_reencode.hpp"
@@ -718,6 +719,14 @@ void CheckExecutorShapeRules() {
                 route::HcWideMixerGeometry(c.hc_count, c.hidden_size),
             "every profile geometry takes the vectorized HC routes");
   }
+  Require(!route::HcHalfExpertCombine(4, 0) &&
+              route::HcHalfExpertCombine(4, 128) &&
+              route::HcHalfExpertCombine(4, 2560) &&
+              route::HcHalfExpertCombine(4, 3072) &&
+              !route::HcHalfExpertCombine(4, 3200) &&
+              !route::HcHalfExpertCombine(4, 129) &&
+              !route::HcHalfExpertCombine(3, 128),
+          "four-stream half-expert fragment bounds");
   Require(route::HcFourLaneCombine(4, 2560) &&
               route::HcFourLaneCombine(4, 2048) &&
               !route::HcFourLaneCombine(4, 3072),
@@ -1037,6 +1046,31 @@ void CheckLoraRoutes() {
 }
 
 void CheckMoePlan() {
+  namespace moe = gufo::hip::moe;
+  // Enumerate histograms independently, including empty and hot experts.
+  for (unsigned pairs = 0; pairs < 24; ++pairs)
+    for (unsigned height : {1u, 3u, 8u, 16u}) {
+      unsigned largest = 0;
+      const auto tiles = [&](unsigned n) { return (n + height - 1) / height; };
+      for (unsigned a = 0; a <= pairs; ++a)
+        for (unsigned b = 0; b <= pairs - a; ++b)
+          largest =
+              std::max(largest, tiles(a) + tiles(b) + tiles(pairs - a - b));
+      Require(moe::BucketCapacity(pairs, 3, height) == largest,
+              "expert tile capacity covers every histogram");
+    }
+  const int ids[]{0, 2, 0, 1};
+  auto map = moe::ExpertRows(2, 3, 2, ids);
+  const auto product = [&](const moe::Rows& rows) {
+    return rows.ids == ids && rows.pairs == 4 && rows.entries == 4 &&
+           rows.input_divisor == 2 && rows.ldx == 17 && rows.ldy == 5;
+  };
+  Require(moe::Dispatch(map, 5, 17, product),
+          "bound expert product receives physical rows and matrix strides");
+  map.ids_stride = 1;
+  Require(!moe::Dispatch(map, 5, 17, product),
+          "reject overlapping expert ID rows");
+
   using namespace route;
   using namespace decoder;
   using namespace gufo::core::plan;
@@ -1045,7 +1079,6 @@ void CheckMoePlan() {
                                                       "topk",
                                                       "fused_router",
                                                       "topk_tiles",
-                                                      "expert_counts",
                                                       "shared_gate",
                                                       "shared_down",
                                                       "shared_half",
@@ -1055,8 +1088,6 @@ void CheckMoePlan() {
                                                       "shared_fast",
                                                       "half_input",
                                                       "compact",
-                                                      "tile_map",
-                                                      "wide_map",
                                                       "wide_gate",
                                                       "wmma_gate",
                                                       "wmma_down",
@@ -1140,15 +1171,14 @@ void CheckMoePlan() {
           "decode router rewrite and side join before consuming shared rows");
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | InputHalf | HalfResult) ==
-              V{"router", "topk", "expert_counts", "fork", "shared_gate",
-                "shared_half", "wide_map", "compact", "wide_gate", "wmma_down",
-                "join", "return_half"},
-          "padded WMMA consumes the producer's half rows");
+              V{"router", "topk", "fork", "shared_gate", "shared_half",
+                "compact", "wide_gate", "wmma_down", "join", "return_half"},
+          "grouped WMMA consumes the producer's half rows");
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | HalfResult) ==
-              V{"half_input", "router", "topk", "expert_counts", "fork",
-                "shared_gate", "shared_half", "wide_map", "compact",
-                "wide_gate", "wmma_down", "join", "return_half"},
+              V{"half_input", "router", "topk", "fork", "shared_gate",
+                "shared_half", "compact", "wide_gate", "wmma_down", "join",
+                "return_half"},
           "router publishes narrowed rows before the shared side lane");
   auto adapted = gguf;
   adapted.gate_terms = adapted.down_terms = true;
@@ -1157,9 +1187,8 @@ void CheckMoePlan() {
                                         "routed_down_terms", "epilogue_vec"},
           "adapted batch experts consume existing shared and router rows");
   Require(run(adapted, RoutedOnly | PrefillMoe) ==
-              V{"tile_map", "compact", "half_input", "adapted_wmma_gate",
-                "half_gate_terms", "adapted_wmma_down", "half_down_terms",
-                "epilogue_half"},
+              V{"compact", "half_input", "adapted_wmma_gate", "half_gate_terms",
+                "adapted_wmma_down", "half_down_terms", "epilogue_half"},
           "compacted expert terms bracket the F16 SwiGLU and down GEMM");
   adapted.gate_terms = false;
   Require(run(adapted, RoutedOnly) == V{"pair_vec", "expert_swiglu", "down_vec",

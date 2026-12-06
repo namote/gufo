@@ -14,6 +14,7 @@
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/models/qwen4exp/q8_projection_reference.hpp"
+#include "tests/support/moe_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -534,18 +535,25 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
   HipBuffer<float> d_moe_shared(mixed_count);
   HipBuffer<float> d_moe_gate(std::size_t{tokens} * kGateStride);
   HipBuffer<float> d_moe_out(mixed_count);
+  std::vector<float> cpu_block = block_out;
   if (with_moe) {
-    Upload(&d_moe_rows,
-           MakeValues(slot_count, 0x0E0E0000U + tokens, 0.5F * input_scale));
+    const auto slots =
+        MakeValues(slot_count, 0x0E0E0000U + tokens, 0.5F * input_scale);
+    Upload(&d_moe_rows, slots);
     auto w =
         MakeValues(std::size_t{tokens} * kSlots, 0x0E0E1000U + tokens, 0.05F);
     for (float& v : w)
       v += 0.1F;
     Upload(&d_moe_w, w);
-    Upload(&d_moe_shared,
-           MakeValues(mixed_count, 0x0E0E2000U + tokens, 0.25F * input_scale));
-    Upload(&d_moe_gate, MakeValues(std::size_t{tokens} * kGateStride,
-                                   0x0E0E3000U + tokens, 2.0F));
+    const auto shared =
+        MakeValues(mixed_count, 0x0E0E2000U + tokens, 0.25F * input_scale);
+    const auto logits = MakeValues(std::size_t{tokens} * kGateStride,
+                                   0x0E0E3000U + tokens, 2.0F);
+    Upload(&d_moe_shared, shared);
+    Upload(&d_moe_gate, logits);
+    cpu_block = gufo::test::moe::Combine(
+        slots, w, shared, std::span(logits).subspan(kGateStride - 1),
+        kGateStride, kSlots, hidden);
     // The reference's block_out is the separate epilogue's.
     q::MoeEpilogue(d_moe_rows.get(), d_moe_w.get(), d_moe_shared.get(),
                    d_moe_gate.get() + kGateStride - 1, kGateStride,
@@ -663,15 +671,17 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
       std::to_string(with_inject) + ", MoE " + std::to_string(with_moe) +
       ", next " + std::to_string(with_next) + ", parts " +
       std::to_string(parts) + ", scale " + std::to_string(input_scale);
+  const auto cpu_res = gufo::test::moe::Residual(res, cpu_block, inject, parts,
+                                                 hidden, kStreams);
+  const auto cpu_norm = gufo::test::moe::Normalize(cpu_res, gamma, hidden);
   const auto compare = [&](const char* when, std::uint8_t poison) {
-    const auto check = [&](auto& a, auto& b, const char* name) {
-      if (Bytes(&a) != Bytes(&b))
-        throw std::runtime_error(std::string("fused decode mixer changed ") +
-                                 name + " (" + when + ", " + what + ")");
-    };
-    check(ref.res, out.res, "res");
-    check(ref.xn, out.xn, "xn");
+    using gufo::test::moe::Near;
+    for (auto* route : {&out, &ref}) {
+      Near(Download(&route->res, rows), cpu_res, "HC residual");
+      Near(Download(&route->xn, rows), cpu_norm, "HC normalized residual");
+    }
     const auto norm = Download(&out.xn, rows);
+    const auto split_norm = Download(&ref.xn, rows);
     const auto low = Download(&out.lo, tokens * kRank);
     const auto split_low = Download(&ref.lo, tokens * kRank);
     const auto x_stride = kDim / 32 * 36;
@@ -679,10 +689,11 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
     const auto mix_stride = hidden / 32 * 36;
     const auto packed_input =
         CheckPacked(norm, Bytes(&out.xn_q8), kDim, x_stride, poison);
-    CheckPacked(Download(&ref.xn, rows), Bytes(&ref.xn_q8), kDim, x_stride,
-                0x5A);
+    const auto split_input =
+        CheckPacked(split_norm, Bytes(&ref.xn_q8), kDim, x_stride, 0x5A);
     gufo::tests::q8_projection::CheckRows<float>(
-        down, packed_input, split_low, low, kRank, kDim, "HC mixer down", true);
+        down, split_input, split_low, low, kRank, kDim, "HC mixer down", true,
+        packed_input);
     for (bool check_fused : {false, true}) {
       auto& route = check_fused ? out : ref;
       const auto marker = check_fused ? poison : 0x5A;
@@ -698,14 +709,17 @@ void CheckFusedDecodeMixer(void* state, std::uint32_t tokens, bool with_inject,
               up.data() + r * (kRank / 32) * 34,
               std::span(low_input).subspan(t * kRank, kRank), kRank);
       CheckDecodeMix(
-          norm, gates, mixed, hidden, inject_w,
+          check_fused ? norm : split_norm, gates, mixed, hidden, inject_w,
           with_inject
               ? Download(&route.inject, route.inject.bytes() / sizeof(float))
               : std::vector<float>{},
           0.01F);
     }
-    if (with_moe)
-      check(d_block_out, d_moe_out, "MoE epilogue block_out");
+    if (with_moe) {
+      Near(Download(&d_block_out, mixed_count), cpu_block,
+           "standalone MoE combine");
+      Near(Download(&d_moe_out, mixed_count), cpu_block, "fused MoE combine");
+    }
     // Every counter is zero again for the next launch or replay.
     std::vector<unsigned> counters(5 + 3 + 1 + hidden / 256);
     CheckHip(

@@ -96,9 +96,7 @@ inline core::plan::LaunchList DecodeExperts(const fast::LayerPlan& f,
     experts.gate = op("GroupedGate", {quant, groups}, {act});
     experts.down_input = op("QuantExpertActivation", {act}, {quant});
     experts.down = op("GroupedDown", {quant, groups, ids}, {out});
-  } else if (f.moe == fast::kPlanMoeNvfp4)
-    experts.gate = op("FusedExperts", {h, ids}, {out});
-  else {
+  } else {
     experts.gate = op("ExpertGate", {h, ids}, {act});
     experts.down = op("ExpertDown", {act, ids}, {out});
   }

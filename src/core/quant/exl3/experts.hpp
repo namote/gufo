@@ -53,7 +53,8 @@ constexpr std::uint32_t Exl3RouteTileRows(std::uint32_t rows) {
 /// tiles over them instead of launching a block per assignment.
 constexpr std::uint32_t kExl3RoutedGridRows = 160;
 /// Largest assignment count whose tiles RouterTopKTiles builds.
-constexpr std::uint32_t kExl3FusedTileAssignments = 256;
+constexpr std::uint32_t kExl3FusedTileAssignments =
+    hip::moe::kWaveTileAssignments;
 
 void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
                  std::uint32_t count, std::uint32_t width, hipStream_t stream);
@@ -115,7 +116,7 @@ using Exl3ExpertBucket = gufo::hip::Exl3PrefillBucket;
 /// Valid IDs in [0, experts) are required.
 /// Device-only bucket construction; capacities: offsets[experts + 1],
 /// slots[assignments], buckets[max_buckets], bucket_count[1]. max_buckets
-/// must be >= min(assignments, experts + assignments / tile_rows). Slots
+/// must cover moe::BucketCapacity(assignments, experts, tile_rows). Slots
 /// remain in assignment order within each expert. No host count download.
 /// With tile_rows 64, an expert with more than 64 rows gets an even split
 /// into buckets of at most 128 rows (the X3 128-token tile).

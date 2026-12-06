@@ -9,6 +9,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "src/kernels/rocm/moe/shape.hpp"
+
 namespace gufo::models::inkling2 {
 namespace {
 
@@ -278,19 +280,18 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
     }
   }
   const TensorRef* experts[] = {&layer.ffn_gate_up_exps, &layer.ffn_down_exps};
+  const bool mxfp8 = experts[0]->type == kMxfp8E4m3;
+  if (mxfp8 != (experts[1]->type == kMxfp8E4m3))
+    return b.Fail(Blk(il, "ffn experts") +
+                  ": MXFP8 gate/up and down must both be MXFP8");
+  if (mxfp8 && !::gufo::hip::moe::kMxExperts.Supports(c.n_embd, c.n_ff_expert))
+    return b.Fail(
+        Blk(il, "ffn experts") +
+        ": MXFP8 gate/up and down require whole exponent blocks in every row");
   for (std::size_t i = 0; i < 2; ++i) {
     // NVFP4 needs its per-expert F32 scale (optional for other types), MXFP8
     // its exponents (a stray exponent tensor stays unclaimed and fails).
     const bool nvfp4 = experts[i]->type == kNvfp4;
-    const bool mxfp8 = experts[i]->type == kMxfp8E4m3;
-    // Only the BF16-tier kernels (widths 2304 / 1152) read MXFP8.
-    if (mxfp8 && (c.n_embd != 2304 || c.n_ff_expert != 1152))
-      return b.Fail(Blk(il, "ffn experts") +
-                    ": MXFP8 experts need widths 2304 / 1152");
-    // The MXFP8 kernels take gate/up and down together.
-    if ((experts[0]->type == kMxfp8E4m3) != (experts[1]->type == kMxfp8E4m3))
-      return b.Fail(Blk(il, "ffn experts") +
-                    ": MXFP8 gate/up and down must both be MXFP8");
     const auto& f = kScaleFields[i];
     if (!b.Take(layer.*f.member, Blk(il, f.suffix), f.kind, f.shape(c, false),
                 !nvfp4)) {

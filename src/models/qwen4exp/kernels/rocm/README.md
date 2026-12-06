@@ -14,9 +14,7 @@ translation unit holds one stage:
 | `small_gemm.hip.cpp` | Small-batch GGUF GEMMs and the stable HC down route |
 | `w8a8.hip.cpp`, `w8a8_wave64.hip.cpp` | Q8_0 x Q8 activation GEMMs (wave32 and the wave64 variant), activation tiling |
 | `dense_gemm.hip.cpp` (shared GEMM with model epilogues in `dense_gemm.hpp`) | Dense F16/BF16 WMMA GEMM and its fused epilogues (QKV + norm + RoPE, HC up/mix, SSM projection, EXL3 plain prefill) |
-| `routed_f16.hip.cpp` | Assignment compaction and launchers for shared expert projections |
 | `exl3_moe.cpp` | Host adapter for tensor slices and selection of the shared EXL3 decode launch at load |
-| `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
 | `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |

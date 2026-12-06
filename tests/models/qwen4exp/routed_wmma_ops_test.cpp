@@ -18,6 +18,8 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
+#include "src/kernels/rocm/moe/group.hpp"
+#include "src/kernels/rocm/moe/half.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 
@@ -321,7 +323,7 @@ const char* TypeName(q::WeightType type) {
 Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
            std::size_t experts, std::size_t m, std::size_t k,
            std::uint32_t seed, std::uint32_t tile_rows = 48,
-           float input_scale = 2.0F) {
+           float input_scale = 2.0F, bool device_buckets = false) {
   const Experts w =
       type == q::WeightType::kQ4_K   ? MakeQ4K(experts, m, k, seed)
       : type == q::WeightType::kQ5_K ? MakeQ5K(experts, m, k, seed)
@@ -454,6 +456,49 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   for (__half value : half_tail) {
     if (std::memcmp(&value, &half_guard, sizeof(__half)) != 0)
       throw std::runtime_error("routed F16 output overwrote its guard");
+  }
+
+  if (device_buckets) {
+    namespace moe = gufo::hip::moe;
+    const unsigned capacity =
+        static_cast<unsigned>(slots);  // greater than live tile count
+    auto* buckets = Upload(std::vector<moe::Bucket>(capacity));
+    auto* count = Upload(std::vector<unsigned>{capacity});
+    CheckHip(moe::BuildBuckets(
+                 d_ids, slots, experts, tile_rows,
+                 reinterpret_cast<unsigned*>(d_bounds), d_rows_slot,
+                 {.tiles = buckets, .size = count, .capacity = capacity},
+                 nullptr, nullptr, nullptr, 0, false, used, d_rows_token),
+             "production device bucket plan");
+    const auto live = Download(count, 1)[0];
+    if (!live || live >= capacity)
+      throw std::runtime_error(
+          "device bucket fixture did not cover empty capacity");
+    const ::gufo::hip::moe::HalfTiles map{nullptr,     d_bounds, d_rows_token,
+                                          d_rows_slot, capacity, tile_rows,
+                                          buckets,     count};
+    CheckHip(hipMemset(d_f16, 0xFF, slots * m * sizeof(float)),
+             "poison device-bucket outputs");
+    if (!::gufo::hip::moe::ProjectHalfTiles(
+            static_cast<gufo::core::GgmlType>(type), d_w, nullptr, d_x_half,
+            map, nullptr, d_f16, nullptr, m, k, nullptr))
+      throw std::runtime_error("device bucket projection rejected");
+    const auto via_buckets = Download(d_f16, slots * m);
+    std::vector<float> decoded(k);
+    for (std::size_t slot = 0; slot < slots; ++slot)
+      for (std::size_t c = 0; c < m; ++c) {
+        auto cpu =
+            HalfDot(type, w.packed, std::size_t(ids[slot]) * m + c,
+                    std::span(x_half).subspan(slot / used * k, k), decoded);
+        if (!cpu.Covers(via_buckets[slot * m + c]) ||
+            !cpu.Covers(f16[slot * m + c]))
+          throw std::runtime_error("routed tile product differs from F32");
+      }
+    CheckHip(hipFree(count), "free device bucket count");
+    CheckHip(hipFree(buckets), "free device buckets");
+    // Subsequent legacy tile-map tests use padded (token, slot) positions.
+    q::RoutedCompact(d_ids, d_counts, d_bounds, d_cursors, d_rows_token,
+                     d_rows_slot, n_tokens, used, experts, nullptr);
   }
 
   // Exercise the scattered SwiGLU epilogue with alternating gate signs.
@@ -885,9 +930,16 @@ void CheckVectorGrouping(bool down = false) {
             return gated ? gufo::test::Q8SwiGLU(dot, cpu_dot(1, i, quantized))
                          : dot;
           };
-          if (!expected(false).Covers(scalar_value) ||
-              !expected(packed).Covers(value))
+          const auto scalar_cpu = expected(false),
+                     grouped_cpu = expected(packed);
+          if (!scalar_cpu.Covers(scalar_value) || !grouped_cpu.Covers(value)) {
+            std::cerr << "slot/row=" << i << " scalar=" << scalar_value
+                      << " CPU=" << scalar_cpu.value
+                      << " bound=" << scalar_cpu.error << " grouped=" << value
+                      << " CPU=" << grouped_cpu.value
+                      << " bound=" << grouped_cpu.error << '\n';
             return false;
+          }
         }
         return true;
       };
@@ -963,17 +1015,6 @@ void CheckVectorGrouping(bool down = false) {
           }
           const auto gated = check_output(batch, n);
           if (!matches(gated_reference, gated, n, 0, true)) {
-            for (int i = 0; i < n * used * rows; ++i) {
-              if (std::memcmp(&gated_reference[guard + i], &gated[guard + i],
-                              sizeof(float)) != 0) {
-                std::cerr << "first changed slot/row=" << i
-                          << " expected=" << std::hexfloat
-                          << gated_reference[guard + i]
-                          << " actual=" << gated[guard + i] << std::defaultfloat
-                          << '\n';
-                break;
-              }
-            }
             throw std::runtime_error(
                 "gated vector changed SwiGLU output for format " +
                 std::to_string(f) + " width " + std::to_string(n) +
@@ -1204,10 +1245,9 @@ std::vector<__half> RoutedDown(const Routing& r, const void* w,
 /// it: the wide prefill pass (paired gate/up and down, 128-row tiles over
 /// every token) against short passes over some tokens alone (up to eight
 /// rows: separate 16-row tiles; more: the wide routes again, and the 48-row
-/// separate tiles), and every separate tile height against the paired route,
-/// bit for bit. Model shapes (640 x 2560 gate/up, top-10, ragged buckets
-/// over many experts; 2560 x 640 down).
-/// Model shapes of a routed expert layer.
+/// separate tiles). Each route is checked against decoded F32 products. Model
+/// shapes (640 x 2560 gate/up, top-10, ragged buckets over many experts; 2560 x
+/// 640 down). Model shapes of a routed expert layer.
 struct ExpertShape {
   std::size_t m;     ///< expert ff (gate/up rows, down K)
   std::size_t k;     ///< hidden (gate/up K, down rows)
@@ -1396,7 +1436,8 @@ int main() {
          ok;
     // Odd block count, partial output tile, token gather and masked padding.
     for (auto rows : {16u, 48u, 128u})
-      ok = Ok(Run(q::WeightType::kQ8_0, 17, 3, 8, 65, 96, 0xC0FFEE2U, rows)) &&
+      ok = Ok(Run(q::WeightType::kQ8_0, 17, 3, 8, 65, 96, 0xC0FFEE2U, rows,
+                  2.0F, true)) &&
            ok;
     // Ragged rows against the 128-row tile and a tiny batch.
     ok = Ok(Run(q::WeightType::kQ4_K, 40, 4, 8, 201, 512, 0xDEADBEEFU)) && ok;

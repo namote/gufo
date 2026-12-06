@@ -317,9 +317,11 @@ struct RoutePolicy {
   return hc_count == 4 && hidden % 128 == 0 && hidden <= 2560;
 }
 
-/// Twelve floats per thread fit the combined half expert / HC epilogue.
+/// Three float4 input fragments per lane are reused across four HC streams.
+inline constexpr unsigned kHcHalfExpertChunks = 12;
 constexpr bool HcHalfExpertCombine(unsigned streams, unsigned hidden) {
-  return streams == 4 && hidden % 128 == 0 && hidden <= 12 * 256;
+  return streams == 4 && hidden > 0 && hidden % 128 == 0 &&
+         hidden <= kHcHalfExpertChunks * 256;
 }
 
 /// The vectorized four-stream HC epilogues read and write float4 rows.

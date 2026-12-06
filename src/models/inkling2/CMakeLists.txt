@@ -195,6 +195,9 @@ if (BUILD_TESTING)
     target_link_libraries(inkling2_q8_ops_test PRIVATE gufo_inkling2_hip)
     add_test(NAME inkling2.q8_ops COMMAND inkling2_q8_ops_test)
     set_tests_properties(inkling2.q8_ops PROPERTIES LABELS "gpu;inkling2;quant")
+    add_executable(inkling2_nvfp4_moe_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/bench/inkling2_nvfp4_moe_bench.hip)
+    target_link_libraries(inkling2_nvfp4_moe_bench PRIVATE gufo_core)
     add_executable(inkling2_bf16_test tests/bf16/bf16_test.cpp)
     target_link_libraries(inkling2_bf16_test PRIVATE gufo_inkling2_hip)
     # The KVarN kernels against the host encoder and a double-precision

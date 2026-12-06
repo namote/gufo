@@ -65,7 +65,8 @@ inline BucketLayout PlanBuckets(const WorkspaceShape& s, unsigned rows,
   if (!rows || !s.used || s.used > s.experts || !s.hidden || !s.ff)
     return fail("invalid EXL3 prefill scratch geometry");
   const std::uint64_t pairs = std::uint64_t{rows} * s.used;
-  const auto buckets = std::min(pairs, s.experts + pairs / kPrefillTileRows);
+  const auto buckets =
+      hip::moe::BucketCapacity(pairs, s.experts, kPrefillTileRows);
   // The bucket descriptor is the z coordinate of a HIP launch.
   if (pairs > std::numeric_limits<unsigned>::max() || buckets > 65535)
     return fail("EXL3 prefill scratch exceeds device descriptor limits");

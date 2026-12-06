@@ -1833,7 +1833,6 @@ private:
   /// decode indexer branch), which may run beside a main-stream launch.
   void* indexer_side_fused_state_{nullptr};
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused (upstream #894)
-  hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<gufo::hip::HipblasLtGemm> blaslt_;
 
@@ -1899,14 +1898,13 @@ private:
     // moe
     float* router;
     std::int32_t* ids;
-    std::uint32_t* expert_counts;
     // Routed WMMA route: 16-row padded bucket bounds, scatter cursors, the
     // compact row -> (token, slot) maps and the tiled Q8 gathered rows.
     std::int32_t* routed_bounds;
     std::int32_t* routed_cursors;
     std::int32_t* rows_token;
     std::int32_t* rows_slot;
-    std::int32_t* routed_tiles;  ///< (expert | tile << 16) per launched tile
+    std::int32_t* routed_tiles;  ///< device bucket descriptors
     float* weights;
     float* gate_e;
     float* up_e;
@@ -2201,8 +2199,6 @@ private:
   // Pinned host staging the launched (or captured) work reads and writes.
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
-  std::uint32_t* counts_host_{nullptr};
-  std::int32_t* tiles_host_{nullptr};  ///< routed tile map staging
   float* logits_host_{nullptr};
   /// Scoring passes: max_score_rows() head rows on the device, and
   /// max_batch() targets and results on the device and pinned host.

@@ -88,11 +88,43 @@ struct PackedResidualInput {
   }
 };
 
+struct ResidualBlock {
+  Words codes[2];
+  float scale[2];
+  __device__ float Dot(const Residual16 (&a)[2], int p) const {
+    return scale[0] * a[0].scale[p] * SignedDot16(codes[0], a[0].code[p]) +
+           scale[1] * a[1].scale[p] * SignedDot16(codes[1], a[1].code[p]);
+  }
+};
+struct ResidualQ8Block {
+  Words codes[2];
+  float scale;
+  __device__ float Dot(const Residual16 (&a)[2], int p) const {
+    return ScaledDot32(codes[0], codes[1], scale, a[0].code[p], a[1].code[p],
+                       a[0].scale[p], a[1].scale[p]);
+  }
+};
+struct ResidualQ8Weights {
+  __device__ ResidualQ8Block operator()(const uint8_t* row,
+                                        unsigned block) const {
+    const auto* w = row + size_t(block) * 34;
+    ResidualQ8Block result;
+    __builtin_memcpy(result.codes, w + 2, sizeof(result.codes));
+    result.scale = __half2float(*reinterpret_cast<const __half*>(w));
+    return result;
+  }
+  __host__ __device__ static size_t RowBytes(unsigned k) {
+    return size_t(k / 32) * 34;
+  }
+};
+
 // A wave owns an output channel, each lane streams one K32 block. Reuse
 // the activation strip across 16 channels and both products of a paired bank.
-template<int Tokens, class Matrices, class Input>
+template<int Tokens, class Matrices, class Input,
+         class Weights = ResidualQ8Weights>
 __global__ __launch_bounds__(256) void ResidualGemv(Matrices matrices, Input x,
-                                                    unsigned k) {
+                                                    unsigned k,
+                                                    Weights load = {}) {
   if constexpr (requires { matrices.prefix_tiles; }) {
     if (matrices.template RunAux<Tokens>(blockIdx.x, blockIdx.y * Tokens,
                                          matrices.tokens, x.x, x.stride))
@@ -121,12 +153,9 @@ __global__ __launch_bounds__(256) void ResidualGemv(Matrices matrices, Input x,
         if (r < unsigned(tile.rows) && b < blocks) {
 #pragma unroll
           for (unsigned product = 0; product < tile.kProducts; ++product) {
-            const auto* w =
-                tile.Weights(product) + (std::size_t{r} * blocks + b) * 34;
-            Words w0, w1;
-            __builtin_memcpy(&w0, w + 2, sizeof(Words));
-            __builtin_memcpy(&w1, w + 18, sizeof(Words));
-            const float dw = __half2float(*reinterpret_cast<const __half*>(w));
+            const auto w = load(
+                tile.Weights(product) + std::size_t{r} * Weights::RowBytes(k),
+                b);
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
               if (root + t >= tile.tokens)
@@ -134,9 +163,7 @@ __global__ __launch_bounds__(256) void ResidualGemv(Matrices matrices, Input x,
               const auto& a = activations[t][lane];
 #pragma unroll
               for (int p = 0; p < 2; ++p)
-                sum[product][group][t] +=
-                    ScaledDot32(w0, w1, dw, a[0].code[p], a[1].code[p],
-                                a[0].scale[p], a[1].scale[p]);
+                sum[product][group][t] += w.Dot(a, p);
             }
           }
         }

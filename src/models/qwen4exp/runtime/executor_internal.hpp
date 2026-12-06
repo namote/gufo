@@ -150,26 +150,6 @@ constexpr std::uint32_t kAttnSplits = 8;
 /// indexer and checkpoint pages.
 constexpr std::size_t kWidePassSpare = std::size_t{1} << 30;
 
-/// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
-/// whose buckets pad to one or two 16-row tiles, the wide one when the
-/// mean bucket fills most of it (the weight dequantization is per tile).
-constexpr std::uint32_t kRoutedTileRowsNarrow = 16;
-constexpr std::uint32_t kRoutedTileRowsWide = 48;
-
-inline std::uint32_t RoutedTileRows(std::size_t slots, const Config& c) {
-  return slots >= static_cast<std::size_t>(16) * c.num_experts
-             ? kRoutedTileRowsWide
-             : kRoutedTileRowsNarrow;
-}
-
-/// Upper bound on launched routed tiles: every 16-padded bucket contributes
-/// at most one partial tile beyond its rows.
-inline std::size_t RoutedTileCapacity(std::size_t slots, const Config& c) {
-  return (slots + static_cast<std::size_t>(c.num_experts) * 15) /
-             kRoutedTileRowsNarrow +
-         c.num_experts + 1;
-}
-
 inline std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
                                      std::uint32_t context) {
   return static_cast<std::uint32_t>(std::bit_ceil(std::min<std::uint64_t>(

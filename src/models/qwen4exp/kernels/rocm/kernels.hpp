@@ -14,6 +14,8 @@
 #include "src/families/qwen/vision/rope.hpp"
 #include "src/kernels/rocm/ggml/sketch.hpp"
 #include "src/kernels/rocm/kv/quantize_groups.hpp"
+#include "src/kernels/rocm/moe/half.hpp"
+#include "src/kernels/rocm/moe/route.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -380,8 +382,8 @@ void HcApplyDeferred(float* res, const float* block_out, const float* w,
 /// HcCombineF16 with the MoE epilogue fused in: the block output is
 /// MoeEpilogueVec4F16's result over `expert_out` ([tokens][used][hidden]
 /// F16 rows), `weights`, the gated shared expert; it is formed in
-/// registers and never written. Returns false (launching nothing) for a
-/// geometry the fused kernel does not cover (four 2,560-wide streams).
+/// registers for the four HC streams. HcHalfExpertCombine gives the
+/// supported widths. An unsupported shape returns false before launching.
 /// A null gamma updates only the residual; otherwise xn_q8 is required.
 /// A non-null `prior_out` first applies a deferred HcCombineF16 update
 /// (its block output and `prior_w` stream weights). A non-null `inject_w`
@@ -559,48 +561,10 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      hipStream_t z_stream = nullptr,
                      hipEvent_t z_start = nullptr);
 
-/// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
-/// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
-/// experts) entries, -1 for padding) with every bucket padded to 16 rows
-/// (`pad_bounds`, experts + 1 entries) from the per-expert `counts`; at most
-/// 1024 experts (std::invalid_argument).
-std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts);
-void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
-                   std::int32_t* pad_bounds, std::int32_t* cursors,
-                   std::int32_t* rows_token, std::int32_t* rows_slot,
-                   std::uint32_t n_tokens, std::uint32_t k,
-                   std::uint32_t n_experts, hipStream_t stream);
-
-/// Routed expert GEMM on the F16 WMMA cores over F16 activation rows
-/// `x` ([rows][k]): the weights are dequantized to F16 after the LDS read
-/// and the whole K extent accumulates in F32. `tiles` (n_tiles entries)
-/// packs each launched (expert, 48-row token tile) as expert | tile << 16,
-/// so empty tiles cost nothing. Exactly one of `out` (F32) and `out_half`
-/// (F16) receives the result; a non-null `swiglu_gate` (the gate
-/// projection's F32 output over the same rows) turns it into
-/// silu(gate) * result.
-/// `tile_rows` is the token rows per tile the map was built with: 16 or 48,
-/// or 128 for the prefill down projection (Q5_1/Q8_0, F16 output and no
-/// `swiglu_gate`). Every tile height gives each row the same bits.
-/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
-/// and tile widths return false.
-bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
-                   const std::int32_t* tiles, std::uint32_t n_tiles,
-                   std::uint32_t tile_rows, const std::int32_t* pad_bounds,
-                   const std::int32_t* rows_in, const std::int32_t* rows_out,
-                   const float* swiglu_gate, float* out, __half* out_half,
-                   std::size_t m, std::size_t k, hipStream_t stream);
-
-/// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. Uses the same
-/// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
-/// projections share one launch and never materialize the gate output;
-/// every row equals the separate gate and up launches bit for bit.
-bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
-                        const __half* x, const std::int32_t* tiles,
-                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
-                        const std::int32_t* rows_in,
-                        const std::int32_t* rows_out, __half* out,
-                        std::size_t m, std::size_t k, hipStream_t stream);
+using hip::moe::RoutedCompact;
+using hip::moe::RoutedCompactRows;
+using hip::moe::RoutedF16Gemm;
+using hip::moe::RoutedGatedF16Gemm;
 
 /// Four-stream HC down projection with F32 accumulation and SiLU(dot / 4).
 void HcDownSiluF16(const void* w, const float* x, float* out,
@@ -661,61 +625,14 @@ using hip::attention::UnpackQGate;
 using hip::attention::WmmaCausalAttention;
 using hip::kv::StoreKv;
 
-/// counts[e] = number of (token, slot) pairs routed to expert e.
-void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
-                  std::uint32_t n_tokens, std::uint32_t n_experts,
-                  std::uint32_t k, hipStream_t stream);
-
-/// Softmax over `n_experts` logits per token (rows `stride` apart), top-k
-/// selection, renormalized weights. ids [t][k] int32, weights [t][k] f32.
-/// A row whose softmax is NaN (any NaN or +Inf logit, or all -Inf) takes
-/// the lowest unused experts at weight 0, so every ID is below n_experts
-/// when k <= n_experts. Throws std::invalid_argument unless
-/// 1 <= k <= min(n_experts, 32) and n_experts <= 1024 (also RouterTopKTiles).
-void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
-                float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
-                std::uint32_t k, hipStream_t stream);
-/// RouterTopK, then the routed decode's expert tiles for all n_tokens * k
-/// IDs (Exl3RoutedMlp's BuildTiles grouping: assignment order per expert,
-/// tile_rows per tile) by the last block to finish, with the tile count
-/// stored rather than accumulated. `arrivals` is zero-initialized and
-/// returns to zero. Requires n_tokens * k <= kExl3FusedTileAssignments.
-void RouterTopKTiles(const float* logits, std::uint32_t stride,
-                     std::int32_t* ids, float* weights, std::uint32_t n_tokens,
-                     std::uint32_t n_experts, std::uint32_t k,
-                     Exl3RouteTile* tiles, std::uint32_t* tile_count,
-                     std::uint32_t* arrivals, std::uint32_t tile_rows,
-                     hipStream_t stream);
-/// Bytes of the zeroed device state RouterFused takes.
-std::size_t RouterFusedStateBytes();
-/// SmallGemm of the router rows (logits [t][m], rows `m` apart) and RouterTopK
-/// over their first `n_experts` columns in one launch, with the same values.
-/// Returns false without launching for a shape it does not cover.
-bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
-                 std::int32_t* ids, float* weights, std::uint32_t n_tokens,
-                 std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream);
-
-/// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
-///           + sigmoid(gate[t * gate_stride]) * shared[t][i].
-void MoeEpilogue(const float* expert_out, const float* weights,
-                 const float* shared, const float* gate,
-                 std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
-                 std::uint32_t k, std::uint32_t dim, hipStream_t stream);
-/// Same contract, four adjacent lanes per thread (`dim % 4 == 0`, else the
-/// scalar kernel runs).
-void MoeEpilogueVec4(const float* expert_out, const float* weights,
-                     const float* shared, const float* gate,
-                     std::uint32_t gate_stride, float* out,
-                     std::uint32_t n_tokens, std::uint32_t k, std::uint32_t dim,
-                     hipStream_t stream);
-/// MoeEpilogueVec4 over F16 expert rows. Throws std::invalid_argument unless
-/// dim % 4 == 0, expert_out is 8-byte and shared/out 16-byte aligned.
-void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
-                        const float* shared, const float* gate,
-                        std::uint32_t gate_stride, float* out,
-                        std::uint32_t n_tokens, std::uint32_t k,
-                        std::uint32_t dim, hipStream_t stream);
+using hip::moe::ExpertCounts;
+using hip::moe::MoeEpilogue;
+using hip::moe::MoeEpilogueVec4;
+using hip::moe::MoeEpilogueVec4F16;
+using hip::moe::RouterFused;
+using hip::moe::RouterFusedStateBytes;
+using hip::moe::RouterTopK;
+using hip::moe::RouterTopKTiles;
 
 /// dst[t] = *row < 0 ? alt[t] : base[*row + t] (rows of `width` floats).
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,

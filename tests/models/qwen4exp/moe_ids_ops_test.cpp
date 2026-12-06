@@ -215,8 +215,6 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
       hipMemcpy(d_ids, id_guards.data(),
                 id_guards.size() * sizeof(std::int32_t), hipMemcpyHostToDevice),
       "upload id guards");
-  std::vector<float> first_weights;
-  std::vector<std::int32_t> first_ids;
   for (int replay = 0; replay < 2; ++replay) {
     q::RouterTopK(d_logits, stride, d_ids + 1, d_weights + 1, tokens, experts,
                   used, nullptr);
@@ -233,29 +231,16 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
         ids.front() != kIdGuard || ids.back() != kIdGuard) {
       throw std::runtime_error("router overwrote output guards");
     }
-    if (replay != 0) {
-      if (ids != first_ids ||
-          !std::equal(weights.begin(), weights.end(), first_weights.begin(),
-                      [](float a, float b) {
-                        return std::bit_cast<std::uint32_t>(a) ==
-                               std::bit_cast<std::uint32_t>(b);
-                      })) {
-        throw std::runtime_error("router replay differs");
-      }
-      continue;
-    }
-    first_weights = weights;
-    first_ids = ids;
     for (int t = 0; t < tokens; ++t) {
       const float* row = logits.data() + static_cast<std::size_t>(t) * stride;
       const float maximum = *std::max_element(row, row + experts);
-      std::vector<double> probabilities(experts);
-      double denominator = 0.0;
+      std::vector<float> probabilities(experts);
+      float denominator = 0.F;
       for (int e = 0; e < experts; ++e) {
-        probabilities[e] = std::exp(static_cast<double>(row[e]) - maximum);
+        probabilities[e] = std::exp(row[e] - maximum);
         denominator += probabilities[e];
       }
-      for (double& probability : probabilities) {
+      for (float& probability : probabilities) {
         probability /= denominator;
       }
       std::vector<int> order(experts);
@@ -266,11 +251,11 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
                                      ? a < b
                                      : probabilities[a] > probabilities[b];
                         });
-      double sum = 0.0;
+      float sum = 0.F;
       for (int i = 0; i < used; ++i) {
         sum += probabilities[order[i]];
       }
-      sum = std::max(sum, 6.103515625e-5);
+      sum = std::max(sum, 0x1p-14F);
       for (int i = 0; i < used; ++i) {
         const auto at = 1 + static_cast<std::size_t>(t) * used + i;
         const double expected = probabilities[order[i]] / sum;

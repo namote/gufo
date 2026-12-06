@@ -1,12 +1,14 @@
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
-#include "src/core/quant/exl3/activation.hpp"
 #include "src/core/quant/exl3/experts.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/moe/exl3_activation.hpp"
+#include "src/kernels/rocm/moe/group.hpp"
 
 namespace gufo::quant::exl3 {
 namespace {
@@ -30,47 +32,32 @@ __global__ void ScatterRows(const float* x, const std::int32_t* map, float* y,
   }
 }
 
-__global__ void BuildTiles(const std::int32_t* ids, unsigned assignments,
-                           Exl3RouteTile* tiles, unsigned* count,
-                           unsigned experts, unsigned tile_rows) {
-  const unsigned expert = blockIdx.x * blockDim.x + threadIdx.x;
-  if (expert >= experts)
-    return;
-  Exl3RouteTile tile{};
-  tile.expert = expert;
-  for (unsigned i = 0; i < assignments; ++i) {
-    if (ids[i] != static_cast<int>(expert))
-      continue;
-    tile.slots[tile.count++] = i;
-    if (tile.count == tile_rows) {
-      tiles[atomicAdd(count, 1U)] = tile;
-      tile.count = 0;
-    }
-  }
-  if (tile.count != 0)
-    tiles[atomicAdd(count, 1U)] = tile;
-}
-
-// FP32 scaled input -> FP32 butterfly -> FP16 RNE, matching X2b. Each
-// assignment uses its own expert's scales, including independent gate/up.
-__global__ void RotateAssignments(const ex::DeviceLinear* gate,
-                                  const ex::DeviceLinear* up,
-                                  const std::int32_t* ids, const float* x,
-                                  std::uint16_t* output, unsigned used,
-                                  unsigned width, unsigned assignments) {
-  for (unsigned assignment = blockIdx.y; assignment < assignments;
-       assignment += gridDim.y) {
-    const unsigned projection = blockIdx.z;
-    const auto& l = (projection == 0 ? gate : up)[ids[assignment]];
-    const unsigned lane = threadIdx.x;
-    const unsigned first = blockIdx.x * 128 + lane * 4;
-    const auto* suh = reinterpret_cast<const _Float16*>(l.suh);
-    const auto row = assignment / used;
-    float v[4];
-    __builtin_memcpy(v, x + size_t(row) * width + first, sizeof(v));
-    auto* dest = reinterpret_cast<_Float16*>(output) +
-                 (size_t(projection) * assignments + assignment) * width;
-    arithmetic::RotateInputSegment(v, lane, first, suh, dest, 0, 1, true);
+// The same input rotation feeds one bank or a paired gate/up projection.
+template<bool Paired, class Rows>
+__global__ void RotateExpertRows(const ex::DeviceLinear* gate,
+                                 const ex::DeviceLinear* up, Rows rows,
+                                 const float* input, std::uint16_t* gate_out,
+                                 std::uint16_t* up_out, unsigned width,
+                                 unsigned divisor) {
+  const unsigned lane = threadIdx.x, first = blockIdx.x * 128 + lane * 4;
+  for (unsigned row = blockIdx.y; row < rows.Count(); row += gridDim.y) {
+    const auto e = rows.Expert(row);
+    const auto at = std::size_t{row} * width;
+    float x[4];
+    __builtin_memcpy(
+        x, input + std::size_t{rows.Slot(row) / divisor} * width + first,
+        sizeof(x));
+    const auto rotate = [&](const ex::DeviceLinear* bank,
+                            std::uint16_t* output) {
+      float v[4];
+      __builtin_memcpy(v, x, sizeof(v));
+      arithmetic::RotateInputSegment(
+          v, lane, first, reinterpret_cast<const _Float16*>(bank[e].suh),
+          reinterpret_cast<_Float16*>(output) + at, 0, 1, true);
+    };
+    rotate(gate, gate_out);
+    if constexpr (Paired)
+      rotate(up, up_out);
   }
 }
 
@@ -256,25 +243,8 @@ __device__ __forceinline__ void RoutedGemvBody(
 #pragma unroll
               for (unsigned t = 0; t < Tiles; ++t) {
                 Half2 w[4];
-                if constexpr (arithmetic::CodeCodebook(Bits) ==
-                              arithmetic::kCodebookMul1) {
-                  // The mul1 decode as written before the other codebooks
-                  // (DecodeLaneDwords' values; this spelling keeps the
-                  // kernels' register allocation byte for byte).
-                  std::uint32_t state[8];
-                  arithmetic::LaneStates<Bits>(raw[u][t][0], raw[u][t][1],
-                                               raw[u][t][2], lw.shift, state);
-                  std::uint32_t p[8];
-#pragma unroll
-                  for (int j = 0; j < 8; ++j)
-                    p[j] = (state[j] & 0xffffU) * arithmetic::kMul1Multiplier;
-#pragma unroll
-                  for (int q = 0; q < 4; ++q)
-                    w[q] = arithmetic::DecodePairMul1(p[2 * q], p[2 * q + 1]);
-                } else {
-                  arithmetic::DecodeLaneDwords<Bits>(raw[u][t][0], raw[u][t][1],
-                                                     raw[u][t][2], lw.shift, w);
-                }
+                arithmetic::DecodeLaneDwords<Bits>(raw[u][t][0], raw[u][t][1],
+                                                   raw[u][t][2], lw.shift, w);
         // Fixed row indices keep the accumulators and route slots in VGPRs.
         // A dynamically indexed local array otherwise promotes to 40 KiB LDS
         // per one-wave block on the pinned compiler, starving verification.
@@ -346,8 +316,7 @@ __device__ __forceinline__ void RoutedGemvTile(
     const Exl3RouteTile* tiles, unsigned tile, const std::uint16_t* input,
     float* gate_y, float* up_y, unsigned k, unsigned n, unsigned assignments,
     const std::int32_t* exponents, _Float16* stage) {
-  if constexpr (!FullPrecision &&
-                (MaxRows == 3 || MaxRows == 4 || MaxRows == 8)) {
+  if constexpr (!FullPrecision && MaxRows >= 3) {
     // Each live-row body runs exactly the generic body's arithmetic for the
     // tile's rows; R5-R8 verify tiles (MaxRows 8) mostly hold 1-2 rows.
     const auto exact = [&]<unsigned Rows>() __attribute__((always_inline)) {
@@ -355,53 +324,19 @@ __device__ __forceinline__ void RoutedGemvTile(
           gate, up, tiles, tile, input, gate_y, up_y, k, n, assignments,
           exponents, stage);
     };
-    switch (tiles[tile].count) {
-      case 1:
-        exact.template operator()<1>();
-        return;
-      case 2:
-        exact.template operator()<2>();
-        return;
-      case 3:
-        exact.template operator()<3>();
-        return;
-      case 4:
-        if constexpr (MaxRows >= 4) {
-          exact.template operator()<4>();
-          return;
-        }
-        break;
-      case 5:
-        if constexpr (MaxRows == 8) {
-          exact.template operator()<5>();
-          return;
-        }
-        break;
-      case 6:
-        if constexpr (MaxRows == 8) {
-          exact.template operator()<6>();
-          return;
-        }
-        break;
-      case 7:
-        if constexpr (MaxRows == 8) {
-          exact.template operator()<7>();
-          return;
-        }
-        break;
-      case 8:
-        if constexpr (MaxRows == 8) {
-          exact.template operator()<8>();
-          return;
-        }
-        break;
-      default:
-        break;
-    }
+    const auto rows = min(tiles[tile].count, MaxRows);
+    const auto visit =
+        [&]<unsigned... I>(std::integer_sequence<unsigned, I...>) {
+          return ((rows == I + 1 ? (exact.template operator()<I + 1>(), true)
+                                 : false) ||
+                  ...);
+        };
+    visit(std::make_integer_sequence<unsigned, MaxRows>{});
+  } else {
+    RoutedGemvBody<Bits, FullPrecision, MaxRows, Scaled, false, Tiles>(
+        gate, up, tiles, tile, input, gate_y, up_y, k, n, assignments,
+        exponents, stage);
   }
-  RoutedGemvBody<Bits, FullPrecision, MaxRows, Scaled, false, Tiles>(
-      gate, up, tiles, tile, input, gate_y, up_y, k, n, assignments, exponents,
-      stage);
 }
 
 // Persistent over the route tiles: gridDim.y blocks stride the tile list
@@ -433,25 +368,6 @@ __global__ void RoutedGemv(const ex::DeviceLinear* gate,
         exponents, stage);
 }
 
-__global__ void RestoreDownAssignments(const ex::DeviceLinear* down,
-                                       const std::int32_t* ids, float* output,
-                                       unsigned width, unsigned assignments) {
-  for (unsigned row = blockIdx.y; row < assignments; row += gridDim.y) {
-    const unsigned lane = threadIdx.x;
-    const unsigned first = blockIdx.x * 128 + lane * 4;
-    const auto* svh = reinterpret_cast<const _Float16*>(down[ids[row]].svh);
-    const auto offset = std::size_t{row} * width + first;
-    float v[4];
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j)
-      v[j] = output[offset + j];
-    arithmetic::RestoreOutputValues(v, lane, svh + first);
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j)
-      output[offset + j] = v[j];
-  }
-}
-
 __global__ void ScaleDownRows(std::uint16_t* input, std::int32_t* exponents,
                               unsigned width) {
   const unsigned row = blockIdx.x;
@@ -470,357 +386,6 @@ __global__ void ScaleDownRows(std::uint16_t* input, std::int32_t* exponents,
       auto& value = input[std::size_t{row} * width + i];
       value = bucket::ScaleHalf(value, exponent);
     }
-}
-
-// Keep the same FP32 activation store boundary as RestoreAssignments, then
-// immediately consume that rounded value for the down-input rotation.
-__global__ void RestoreActivateRotate(const ex::DeviceLinear* gate,
-                                      const ex::DeviceLinear* up,
-                                      const ex::DeviceLinear* down,
-                                      const std::int32_t* ids, float* gate_y,
-                                      const float* up_y, std::uint16_t* output,
-                                      unsigned width, unsigned assignments) {
-  const unsigned lane = threadIdx.x;
-  for (unsigned row = blockIdx.y; row < assignments; row += gridDim.y) {
-    const unsigned first = blockIdx.x * 128 + lane * 4;
-    const auto& g = gate[ids[row]];
-    const auto& u = up[ids[row]];
-    const auto& d = down[ids[row]];
-    const auto* gs = reinterpret_cast<const _Float16*>(g.svh);
-    const auto* us = reinterpret_cast<const _Float16*>(u.svh);
-    const auto* ds = reinterpret_cast<const _Float16*>(d.suh);
-    const auto offset = std::size_t{row} * width + first;
-    float gv[4];
-    bucket::RotateActivation(gate_y + offset, up_y + offset, gs, us, ds, lane,
-                             first, gv, gate_y + offset);
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-      float scaled = gv[j];
-      asm volatile("" : "+v"(scaled));
-      reinterpret_cast<_Float16*>(output)[offset + j] =
-          static_cast<_Float16>(scaled);
-    }
-  }
-}
-
-// RestoreActivateRotate and ScaleDownRows in one pass: one block per
-// assignment (a wave per 128-wide segment) forms the FP16 down input in
-// registers with RestoreActivateRotate's expressions, reduces its magnitude
-// range over the row exactly as ScaleDownRows does on the stored halves, and
-// stores the scaled halves once. The FP32 activation has no reader here.
-__global__ __launch_bounds__(1024) void RestoreActivateScale(
-    const ex::DeviceLinear* gate, const ex::DeviceLinear* up,
-    const ex::DeviceLinear* down, const std::int32_t* ids, const float* gate_y,
-    const float* up_y, std::uint16_t* output, std::int32_t* exponents,
-    unsigned width) {
-  const unsigned row = blockIdx.x, lane = threadIdx.x % 32;
-  const unsigned wave = threadIdx.x / 32;
-  const unsigned first = wave * 128 + lane * 4;
-  const auto& g = gate[ids[row]];
-  const auto& u = up[ids[row]];
-  const auto& d = down[ids[row]];
-  const auto* gs = reinterpret_cast<const _Float16*>(g.svh);
-  const auto* us = reinterpret_cast<const _Float16*>(u.svh);
-  const auto* ds = reinterpret_cast<const _Float16*>(d.suh);
-  const auto offset = std::size_t{row} * width + first;
-  float gv[4];
-  bucket::RotateActivation(gate_y + offset, up_y + offset, gs, us, ds, lane,
-                           first, gv);
-  std::uint16_t bits[4];
-  const int exponent = bucket::ScaleRotatedValues(gv, bits);
-  if (threadIdx.x == 0)
-    exponents[row] = exponent;
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j)
-    output[offset + j] =
-        exponent > 0 ? bucket::ScaleHalf(bits[j], exponent) : bits[j];
-}
-
-// Bucket construction, all on the device and atomic-free, so it is
-// deterministic and graph-replay safe. One 256-thread block per expert scans
-// the IDs (L2-resident) to count, then again to emit its slots in assignment
-// order; one block turns the counts into offsets and descriptors and zeroes
-// the inactive tail. (A thread per expert over all IDs, the former shape,
-// left the GPU nearly idle: 0.55 + 0.87 ms per layer at pp2048.)
-__global__ __launch_bounds__(256) void CountBuckets(const std::int32_t* ids,
-                                                    unsigned assignments,
-                                                    unsigned* offsets) {
-  const unsigned expert = blockIdx.x;
-  unsigned count = 0;
-  for (unsigned slot = threadIdx.x; slot < assignments; slot += 256)
-    count += ids[slot] == static_cast<int>(expert);
-  for (unsigned offset = 16; offset != 0; offset >>= 1)
-    count += __shfl_xor(count, offset, 32);
-  __shared__ unsigned partial[8];
-  if (threadIdx.x % 32 == 0)
-    partial[threadIdx.x / 32] = count;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    unsigned total = 0;
-    for (unsigned w = 0; w < 8; ++w)
-      total += partial[w];
-    offsets[expert + 1] = total;
-  }
-}
-
-// A hot expert's rows (more than 64, with 64-row tiles) are split evenly
-// into buckets of at most 128 rows for the 128-token X3 tile: fewer
-// re-decodes of its weights. The bucket a row lands in never changes its
-// value (every tile keeps each output's K order).
-__device__ __forceinline__ unsigned BucketRows(unsigned rows,
-                                               unsigned tile_rows) {
-  return tile_rows == 64 && rows > 64 ? 128 : tile_rows;
-}
-
-__global__ __launch_bounds__(1024) void DescribeBuckets(
-    unsigned* offsets, unsigned experts, unsigned tile_rows,
-    Exl3ExpertBucket* buckets, unsigned* bucket_count, unsigned capacity) {
-  // Exclusive scans of rows and buckets per expert, 1024 experts at a time.
-  __shared__ unsigned rows_scan[1024], tiles_scan[1024];
-  __shared__ unsigned carry_rows, carry_tiles;
-  const unsigned tid = threadIdx.x;
-  if (tid == 0) {
-    carry_rows = 0;
-    carry_tiles = 0;
-  }
-  __syncthreads();
-  for (unsigned base = 0; base < experts; base += 1024) {
-    const unsigned expert = base + tid;
-    const unsigned rows = expert < experts ? offsets[expert + 1] : 0;
-    const unsigned size = BucketRows(rows, tile_rows);
-    const unsigned tiles = (rows + size - 1) / size;
-    rows_scan[tid] = rows;
-    tiles_scan[tid] = tiles;
-    __syncthreads();
-    // Hillis-Steele inclusive scan (exact integer sums).
-    for (unsigned step = 1; step < 1024; step <<= 1) {
-      const unsigned r = tid >= step ? rows_scan[tid - step] : 0;
-      const unsigned t = tid >= step ? tiles_scan[tid - step] : 0;
-      __syncthreads();
-      rows_scan[tid] += r;
-      tiles_scan[tid] += t;
-      __syncthreads();
-    }
-    const unsigned first = carry_rows + rows_scan[tid] - rows;
-    unsigned bucket = carry_tiles + tiles_scan[tid] - tiles;
-    if (expert < experts) {
-      offsets[expert + 1] = first + rows;
-      if (size == tile_rows)
-        for (unsigned row = 0; row < rows; row += tile_rows)
-          buckets[bucket++] = {expert, min(tile_rows, rows - row), first + row};
-      else
-        for (unsigned t = 0, row = 0; t < tiles; ++t) {
-          const unsigned count = (rows - row) / (tiles - t);
-          buckets[bucket++] = {expert, count, first + row};
-          row += count;
-        }
-    }
-    __syncthreads();
-    if (tid == 1023) {
-      carry_rows += rows_scan[1023];
-      carry_tiles += tiles_scan[1023];
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    offsets[0] = 0;
-    *bucket_count = carry_tiles;
-  }
-  for (unsigned i = carry_tiles + tid; i < capacity; i += 1024)
-    buckets[i] = {};
-}
-
-__global__ __launch_bounds__(256) void FillBucketSlots(const std::int32_t* ids,
-                                                       unsigned assignments,
-                                                       const unsigned* offsets,
-                                                       std::int32_t* slots,
-                                                       std::int32_t* inverse) {
-  // Stable compaction of this expert's slots, 256 IDs per step: a wave
-  // ballot ranks the lanes, the eight wave totals rank the waves.
-  const unsigned expert = blockIdx.x, tid = threadIdx.x;
-  const unsigned lane = tid % 32, wave = tid / 32;
-  __shared__ unsigned wave_counts[8];
-  unsigned next = offsets[expert];
-  for (unsigned base = 0; base < assignments; base += 256) {
-    const unsigned slot = base + tid;
-    const bool hit =
-        slot < assignments && ids[slot] == static_cast<int>(expert);
-    const auto mask = static_cast<unsigned>(__ballot(hit));
-    const unsigned before = __popc(mask & ((1U << lane) - 1U));
-    if (lane == 0)
-      wave_counts[wave] = __popc(mask);
-    __syncthreads();
-    unsigned wave_base = 0, total = 0;
-    for (unsigned w = 0; w < 8; ++w) {
-      wave_base += w < wave ? wave_counts[w] : 0;
-      total += wave_counts[w];
-    }
-    if (hit) {
-      const unsigned packed = next + wave_base + before;
-      slots[packed] = static_cast<std::int32_t>(slot);
-      if (inverse != nullptr)
-        inverse[slot] = static_cast<std::int32_t>(packed);
-    }
-    next += total;
-    __syncthreads();
-  }
-}
-
-// The same buckets and slots in O(assignments) work (counting sort), for a
-// caller-supplied scratch of kBucketChunkSlots-slot chunk histograms. Every
-// kernel is atomic-free in its results: LDS atomics only count, and each
-// slot's place is its expert's offset, the expert's rows in earlier chunks
-// and its rank among the chunk's earlier slots, which is the per-expert
-// assignment order FillBucketSlots emits. The per-expert-scan kernels above
-// reread all IDs once per expert (0.08 + 0.26 ms per layer at pp2048).
-constexpr unsigned kBucketChunkSlots = 256;
-constexpr unsigned kBucketChunkMaxExperts = 1024;
-
-__global__ __launch_bounds__(256) void CountBucketChunks(
-    const std::int32_t* ids, unsigned assignments, unsigned experts,
-    unsigned* chunk_counts) {
-  __shared__ unsigned histogram[kBucketChunkMaxExperts];
-  for (unsigned e = threadIdx.x; e < experts; e += 256)
-    histogram[e] = 0;
-  __syncthreads();
-  const unsigned slot = blockIdx.x * kBucketChunkSlots + threadIdx.x;
-  if (slot < assignments) {
-    const int expert = ids[slot];
-    if (expert >= 0 && static_cast<unsigned>(expert) < experts)
-      atomicAdd(&histogram[expert], 1U);
-  }
-  __syncthreads();
-  for (unsigned e = threadIdx.x; e < experts; e += 256)
-    chunk_counts[std::size_t{blockIdx.x} * experts + e] = histogram[e];
-}
-
-// Thread per expert: chunk counts become the expert's rows in earlier
-// chunks (exclusive), and offsets[expert + 1] its total, as CountBuckets
-// leaves it for DescribeBuckets.
-__global__ __launch_bounds__(256) void ScanBucketChunks(unsigned* chunk_counts,
-                                                        unsigned chunks,
-                                                        unsigned experts,
-                                                        unsigned* offsets) {
-  const unsigned expert = blockIdx.x * 256 + threadIdx.x;
-  if (expert >= experts)
-    return;
-  unsigned total = 0;
-  for (unsigned c = 0; c < chunks; ++c) {
-    unsigned* count = chunk_counts + std::size_t{c} * experts + expert;
-    const unsigned rows = *count;
-    *count = total;
-    total += rows;
-  }
-  offsets[expert + 1] = total;
-}
-
-__global__ __launch_bounds__(256) void FillBucketChunks(
-    const std::int32_t* ids, unsigned assignments, unsigned experts,
-    const unsigned* offsets, const unsigned* chunk_counts, std::int32_t* slots,
-    std::int32_t* inverse) {
-  __shared__ int chunk_ids[kBucketChunkSlots];
-  const unsigned first = blockIdx.x * kBucketChunkSlots;
-  const unsigned slot = first + threadIdx.x;
-  chunk_ids[threadIdx.x] = slot < assignments ? ids[slot] : -1;
-  __syncthreads();
-  const int expert = chunk_ids[threadIdx.x];
-  if (slot >= assignments || expert < 0 ||
-      static_cast<unsigned>(expert) >= experts)
-    return;
-  unsigned rank = 0;
-  for (unsigned j = 0; j < threadIdx.x; ++j)
-    rank += chunk_ids[j] == expert;
-  const unsigned packed =
-      offsets[expert] +
-      chunk_counts[std::size_t{blockIdx.x} * experts + expert] + rank;
-  slots[packed] = static_cast<std::int32_t>(slot);
-  if (inverse != nullptr)
-    inverse[slot] = static_cast<std::int32_t>(packed);
-}
-
-__global__ void RotateBuckets(const ex::DeviceLinear* bank, const float* input,
-                              std::uint16_t* output, const unsigned* offsets,
-                              const std::int32_t* slots, unsigned experts,
-                              unsigned width, unsigned used, bool down) {
-  const unsigned packed = blockIdx.y;
-  if (packed >= offsets[experts])
-    return;
-  const unsigned lo = bucket::BucketExpert(offsets, experts, packed);
-  const auto& l = bank[lo];
-  const unsigned row = down ? slots[packed] : slots[packed] / used;
-  const unsigned lane = threadIdx.x, first = blockIdx.x * 128 + lane * 4;
-  const auto* suh = reinterpret_cast<const _Float16*>(l.suh);
-  float v[4];
-  __builtin_memcpy(v, input + size_t(row) * width + first, sizeof(v));
-  arithmetic::RotateInputSegment(
-      v, lane, first, suh,
-      reinterpret_cast<_Float16*>(output) + size_t(packed) * width, 0, 1, true);
-}
-
-// Gate and up rotations of the same gathered rows in one pass: each input
-// element is read once and rotated with both banks' suh, the arithmetic of
-// two RotateBuckets launches.
-__global__ void RotateGateUpBuckets(const ex::DeviceLinear* gate,
-                                    const ex::DeviceLinear* up,
-                                    const float* input, std::uint16_t* gate_out,
-                                    std::uint16_t* up_out,
-                                    const unsigned* offsets,
-                                    const std::int32_t* slots, unsigned experts,
-                                    unsigned width, unsigned used) {
-  const unsigned packed = blockIdx.y;
-  if (packed >= offsets[experts])
-    return;
-  const unsigned lo = bucket::BucketExpert(offsets, experts, packed);
-  const unsigned row = slots[packed] / used;
-  const unsigned lane = threadIdx.x, first = blockIdx.x * 128 + lane * 4;
-  const auto* gs = reinterpret_cast<const _Float16*>(gate[lo].suh);
-  const auto* us = reinterpret_cast<const _Float16*>(up[lo].suh);
-  float g[4], u[4];
-  __builtin_memcpy(g, input + size_t(row) * width + first, sizeof(g));
-  __builtin_memcpy(u, g, sizeof(u));
-  arithmetic::RotateInputSegment(
-      g, lane, first, gs,
-      reinterpret_cast<_Float16*>(gate_out) + size_t(packed) * width, 0, 1,
-      true);
-  arithmetic::RotateInputSegment(
-      u, lane, first, us,
-      reinterpret_cast<_Float16*>(up_out) + size_t(packed) * width, 0, 1, true);
-}
-
-// InT: float (Exl3PrefillExperts) or _Float16 (the FP16 raw path); the
-// activation itself is kept only in the float form.
-template<typename InT>
-__global__ void RestoreActivateRotateBuckets(
-    const ex::DeviceLinear* gate, const ex::DeviceLinear* up,
-    const ex::DeviceLinear* down, const unsigned* offsets, unsigned experts,
-    InT* gate_y, const InT* up_y, std::uint16_t* output, unsigned width,
-    bool keep_activation) {
-  const unsigned row = blockIdx.y, lane = threadIdx.x;
-  if (row >= offsets[experts])
-    return;
-  const unsigned lo = bucket::BucketExpert(offsets, experts, row);
-  const unsigned first = blockIdx.x * 128 + lane * 4;
-  const auto& g = gate[lo];
-  const auto& u = up[lo];
-  const auto& d = down[lo];
-  const auto* gs = reinterpret_cast<const _Float16*>(g.svh);
-  const auto* us = reinterpret_cast<const _Float16*>(u.svh);
-  const auto* ds = reinterpret_cast<const _Float16*>(d.suh);
-  const auto offset = std::size_t{row} * width + first;
-  float gv[4];
-  float* trace = nullptr;
-  if constexpr (std::is_same_v<InT, float>)
-    if (keep_activation)
-      trace = gate_y + offset;
-  bucket::RotateActivation(gate_y + offset, up_y + offset, gs, us, ds, lane,
-                           first, gv, trace);
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    float scaled = gv[j];
-    asm volatile("" : "+v"(scaled));
-    reinterpret_cast<_Float16*>(output)[offset + j] =
-        static_cast<_Float16>(scaled);
-  }
 }
 
 template<int Bits, bool Wide>
@@ -856,80 +421,114 @@ __device__ __forceinline__ void RowTileDot(const ex::DeviceLinear& l,
   b += __shfl_xor(b, 2, 32);
 }
 
-// WMMA returns raw inner dots. Rows with no safe normal FP16 scaling are
-// overwritten by the same widened FMA/reduction order as routed decode.
-// A bounded block grid checks each row before assigning its output tiles to
-// the block's eight waves. The all-safe case launches <= 256 blocks, rather
-// than one block for every (assignment, output tile) pair.
-template<int Bits, typename OutT = float>
-__global__ void BucketDownFallback(const ex::DeviceLinear* bank,
-                                   const unsigned* offsets, unsigned experts,
-                                   const std::int32_t* exponents,
-                                   const std::uint16_t* input, OutT* output,
-                                   unsigned k, unsigned n, unsigned assignments,
-                                   unsigned* counts) {
-  if (counts != nullptr && threadIdx.x == 0)
-    atomicAdd(counts, 1U);
-  const unsigned lane = threadIdx.x % 32;
-
-  for (unsigned row = blockIdx.x; row < assignments; row += gridDim.x) {
-    if (row >= offsets[experts] || exponents[row] >= 0)
-      continue;
-    if (counts != nullptr && threadIdx.x == 0)
-      atomicAdd(counts + 1, 1U);
-    const unsigned expert = bucket::BucketExpert(offsets, experts, row);
-    const auto& l = bank[expert];
-    const auto* x =
-        reinterpret_cast<const _Float16*>(input) + std::size_t{row} * k;
-
-    for (unsigned nt = threadIdx.x / 32; nt < n / 16; nt += blockDim.x / 32) {
+// One wave contracts one decoded trellis tile. Unsafe FP16 down rows widen
+// each product. The selected logit head indexes complete H128 segments
+// of the original N and restores each segment in the same block.
+struct UnsafeRows {
+  const ex::DeviceLinear* bank;
+  bucket::PackedRows rows;
+  const int* exponents;
+  unsigned* counts;
+};
+struct SelectedHead {
+  ex::DeviceLinear linear;
+  const unsigned* selected;
+  float* logits;
+  unsigned prefix_segments;
+};
+template<int Bits, class Layout, class Out>
+__global__ void ProjectRowTiles(Layout layout, const std::uint16_t* input,
+                                Out* output, unsigned row_count) {
+  constexpr bool head = std::is_same_v<Layout, SelectedHead>;
+  const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  __shared__ float segment_values[head ? 128 : 1];
+  if constexpr (!head) {
+    if (layout.counts && threadIdx.x == 0)
+      atomicAdd(layout.counts, 1U);
+  }
+  for (unsigned row = blockIdx.x; row < row_count; row += gridDim.x) {
+    const ex::DeviceLinear* matrix;
+    unsigned segment = 0, in_row = row, width;
+    if constexpr (head) {
+      if (row >= layout.prefix_segments) {
+        const auto extra = row - layout.prefix_segments;
+        if (extra >= layout.selected[0])
+          return;
+        segment = layout.selected[1 + extra];
+      } else
+        segment = row;
+      matrix = &layout.linear;
+      width = 128;
+      in_row = 0;
+    } else {
+      if (row >= layout.rows.Count() || layout.exponents[row] >= 0)
+        continue;
+      if (layout.counts && threadIdx.x == 0)
+        atomicAdd(layout.counts + 1, 1U);
+      matrix = layout.bank + layout.rows.Expert(row);
+      width = matrix->n;
+    }
+    const auto* x = reinterpret_cast<const _Float16*>(input) +
+                    std::size_t{in_row} * matrix->k;
+    for (unsigned tile = wave; tile < width / 16; tile += blockDim.x / 32) {
       float a, b;
-      RowTileDot<Bits, true>(l, x, nt, lane, a, b);
+      RowTileDot<Bits, !head>(*matrix, x, segment * 8 + tile, lane, a, b);
       if (lane % 4 == 0) {
-        output[std::size_t{row} * n + nt * 16 + lane / 4] =
-            static_cast<OutT>(a);
-        output[std::size_t{row} * n + nt * 16 + lane / 4 + 8] =
-            static_cast<OutT>(b);
+        const auto col = tile * 16 + lane / 4;
+        if constexpr (head) {
+          segment_values[col] = a;
+          segment_values[col + 8] = b;
+        } else {
+          auto* dest = output + std::size_t{row} * width;
+          dest[col] = static_cast<Out>(a);
+          dest[col + 8] = static_cast<Out>(b);
+        }
       }
+    }
+    if constexpr (head) {
+      __syncthreads();
+      if (wave == 0) {
+        const auto first = lane * 4;
+        float v[4];
+        __builtin_memcpy(v, segment_values + first, sizeof(v));
+        arithmetic::RestoreOutputValues(
+            v, lane,
+            reinterpret_cast<const _Float16*>(matrix->svh) + segment * 128 +
+                first);
+        const auto at = std::size_t{row} * 128 + first;
+        __builtin_memcpy(output + at, v, sizeof(v));
+        if (row < layout.prefix_segments)
+          __builtin_memcpy(layout.logits + at, v, sizeof(v));
+      }
+      return;
     }
   }
 }
 
-// destination == nullptr restores in place (packed order); otherwise the
-// restored row goes to destination row slots[row] (the bucket scatter fused).
-__global__ void RestoreDownBuckets(const ex::DeviceLinear* bank,
-                                   const unsigned* offsets, unsigned experts,
-                                   const std::int32_t* exponents, float* output,
-                                   unsigned width, float* destination,
-                                   const std::int32_t* slots) {
-  const unsigned row = blockIdx.y, lane = threadIdx.x;
-  if (row >= offsets[experts])
-    return;
-  const unsigned lo = bucket::BucketExpert(offsets, experts, row);
-  const unsigned first = blockIdx.x * 128 + lane * 4;
-  const auto offset = std::size_t{row} * width + first;
-  const auto* svh = reinterpret_cast<const _Float16*>(bank[lo].svh);
-  const int exponent = exponents[row];
-  const float scale =
-      exponent > 0 ? __builtin_bit_cast(float, unsigned(127 - exponent) << 23)
-                   : 1.0F;
-  float v[4];
+template<class Rows>
+__global__ void RestoreExpertRows(const ex::DeviceLinear* bank, Rows rows,
+                                  const int* exponents, float* raw,
+                                  unsigned width, float* scattered) {
+  const unsigned lane = threadIdx.x, first = blockIdx.x * 128 + lane * 4;
+  for (unsigned row = blockIdx.y; row < rows.Count(); row += gridDim.y) {
+    const auto offset = std::size_t{row} * width + first;
+    const auto* svh =
+        reinterpret_cast<const _Float16*>(bank[rows.Expert(row)].svh);
+    const int exponent = exponents ? exponents[row] : 0;
+    const float scale =
+        exponent > 0 ? __builtin_bit_cast(float, unsigned(127 - exponent) << 23)
+                     : 1.F;
+    float v[4];
 #pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    v[j] = output[offset + j] * scale;
-    asm volatile("" : "+v"(v[j]));
+    for (unsigned j = 0; j < 4; ++j)
+      v[j] = raw[offset + j] * scale;
+    arithmetic::RestoreOutputValues(v, lane, svh + first);
+    auto* dest = scattered
+                     ? scattered + std::size_t{rows.Slot(row)} * width + first
+                     : raw + offset;
+    __builtin_memcpy(dest, v, sizeof(v));
   }
-  arithmetic::RestoreOutputValues(v, lane, svh + first);
-  float* target =
-      destination == nullptr
-          ? output + offset
-          : destination +
-                std::size_t{static_cast<unsigned>(slots[row])} * width + first;
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j)
-    target[j] = v[j];
 }
-
 __global__ void SelectSegments(const std::int32_t* ids, unsigned extras,
                                unsigned prefix, unsigned n, unsigned* list) {
   if (threadIdx.x != 0)
@@ -947,54 +546,6 @@ __global__ void SelectSegments(const std::int32_t* ids, unsigned extras,
       list[1 + count++] = segment;
   }
   list[0] = count;
-}
-
-// Prefix and selected segments use the original N stride. Segment grid is
-// bounded by extras, and its inactive blocks read neither weights nor input.
-template<int Bits>
-__global__ void HeadGemv(ex::DeviceLinear l, const std::uint16_t* input,
-                         float* output, unsigned prefix_segments,
-                         const unsigned* selected) {
-  const unsigned index = blockIdx.y;
-  if (index >= prefix_segments && index - prefix_segments >= selected[0])
-    return;
-  const unsigned segment =
-      index < prefix_segments ? index : selected[1 + index - prefix_segments];
-  const unsigned lane = threadIdx.x;
-  const unsigned nt = segment * 8 + blockIdx.x;
-  float a, b;
-  RowTileDot<Bits, false>(l, reinterpret_cast<const _Float16*>(input), nt, lane,
-                          a, b);
-  if (lane % 4 == 0) {
-    const auto offset = std::size_t{index} * 128 + blockIdx.x * 16 + lane / 4;
-    output[offset] = a;
-    output[offset + 8] = b;
-  }
-}
-
-__global__ void RestoreHead(ex::DeviceLinear l, float* values, float* logits,
-                            unsigned prefix, const unsigned* selected) {
-  const unsigned index = blockIdx.x;
-  const unsigned prefix_segments = prefix / 128;
-  if (index >= prefix_segments && index - prefix_segments >= selected[0])
-    return;
-  const unsigned segment =
-      index < prefix_segments ? index : selected[1 + index - prefix_segments];
-  const unsigned lane = threadIdx.x;
-  const auto* svh = reinterpret_cast<const _Float16*>(l.svh);
-  float v[4];
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j)
-    v[j] = values[std::size_t{index} * 128 + lane * 4 + j];
-  arithmetic::RestoreOutputValues(v, lane, svh + segment * 128 + lane * 4);
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    const unsigned col = lane * 4 + j;
-    const float y = v[j];
-    values[std::size_t{index} * 128 + col] = y;
-    if (index < prefix_segments)
-      logits[index * 128 + col] = y;
-  }
 }
 
 __global__ void GatherHead(const float* values, float* logits, unsigned prefix,
@@ -1061,9 +612,7 @@ void LaunchRouted(const ex::DeviceLinear* gate, const ex::DeviceLinear* up,
       launch.template operator()<2>();
       break;
     case 3:
-      launch.template operator()<3>();
-      break;
-    case 4:
+    case 4:  // Live count selects the exact R3 or R4 body within this grid.
       launch.template operator()<4>();
       break;
     default:
@@ -1086,29 +635,28 @@ template<int Bits>
 void Fallback(const ExpertBank& down, unsigned assignments,
               const Exl3PrefillScratch& scratch, bool raw_only,
               unsigned* counts, hipStream_t stream) {
+  const UnsafeRows work{down.device,
+                        {scratch.offsets, nullptr, down.experts},
+                        scratch.down_exponents,
+                        counts};
+  const auto launch = [&](auto* output) {
+    ProjectRowTiles<Bits><<<std::min(assignments, 256U), 256, 0, stream>>>(
+        work, scratch.input, output, assignments);
+  };
   if (raw_only)
-    hipLaunchKernelGGL((BucketDownFallback<Bits, _Float16>),
-                       dim3(std::min(assignments, 256U)), dim3(256), 0, stream,
-                       down.device, scratch.offsets, down.experts,
-                       scratch.down_exponents, scratch.input,
-                       reinterpret_cast<_Float16*>(scratch.out), down.cols,
-                       down.rows, assignments, counts);
+    launch(reinterpret_cast<_Float16*>(scratch.out));
   else
-    hipLaunchKernelGGL((BucketDownFallback<Bits>),
-                       dim3(std::min(assignments, 256U)), dim3(256), 0, stream,
-                       down.device, scratch.offsets, down.experts,
-                       scratch.down_exponents, scratch.input, scratch.out,
-                       down.cols, down.rows, assignments, counts);
+    launch(scratch.out);
 }
 
 template<int Bits>
 void LaunchHead(const DeviceLinear& l, const Exl3Scratch& s, unsigned prefix,
-                unsigned extras, hipStream_t stream) {
-  hipLaunchKernelGGL((HeadGemv<Bits>), dim3(8, prefix / 128 + extras), dim3(32),
-                     0, stream, l, s.projection.fast_input, s.head_values,
-                     prefix / 128, s.head_segments);
+                unsigned extras, float* logits, hipStream_t stream) {
+  const auto rows = prefix / 128 + extras;
+  ProjectRowTiles<Bits><<<rows, 256, 0, stream>>>(
+      SelectedHead{l, s.head_segments, logits, prefix / 128},
+      s.projection.fast_input, s.head_values, rows);
 }
-
 }  // namespace
 
 struct ExpertFormat {
@@ -1215,42 +763,15 @@ void Exl3BuildExpertBuckets(const std::int32_t* ids, std::uint32_t assignments,
                             std::size_t temp_bytes) {
   if (experts == 0 || (tile_rows != 16 && tile_rows != 32 && tile_rows != 64))
     throw std::invalid_argument("EXL3 buckets need experts and 16/32/64 rows");
-  const auto bound = std::min<std::uint64_t>(
-      assignments, std::uint64_t{experts} + assignments / tile_rows);
-  if (max_buckets < bound)
-    throw std::invalid_argument("EXL3 bucket descriptor capacity too small");
-  const unsigned chunks =
-      (assignments + kBucketChunkSlots - 1) / kBucketChunkSlots;
-  if (assignments != 0 && experts <= kBucketChunkMaxExperts &&
-      temp != nullptr &&
-      temp_bytes >= Exl3BucketChunkBytes(assignments, experts)) {
-    auto* chunk_counts = static_cast<unsigned*>(temp);
-    hipLaunchKernelGGL(CountBucketChunks, dim3(chunks), dim3(kBucketChunkSlots),
-                       0, stream, ids, assignments, experts, chunk_counts);
-    hipLaunchKernelGGL(ScanBucketChunks, dim3((experts + 255) / 256), dim3(256),
-                       0, stream, chunk_counts, chunks, experts, offsets);
-    hipLaunchKernelGGL(DescribeBuckets, dim3(1), dim3(1024), 0, stream, offsets,
-                       experts, tile_rows, buckets, bucket_count, max_buckets);
-    hipLaunchKernelGGL(FillBucketChunks, dim3(chunks), dim3(kBucketChunkSlots),
-                       0, stream, ids, assignments, experts, offsets,
-                       chunk_counts, slots, inverse);
-    Check();
-    return;
-  }
-  hipLaunchKernelGGL(CountBuckets, dim3(experts), dim3(256), 0, stream, ids,
-                     assignments, offsets);
-  hipLaunchKernelGGL(DescribeBuckets, dim3(1), dim3(1024), 0, stream, offsets,
-                     experts, tile_rows, buckets, bucket_count, max_buckets);
-  hipLaunchKernelGGL(FillBucketSlots, dim3(experts), dim3(256), 0, stream, ids,
-                     assignments, offsets, slots, inverse);
-  Check();
+  const auto status = hip::moe::BuildBuckets(
+      ids, assignments, experts, tile_rows, offsets, slots,
+      {buckets, nullptr, nullptr, nullptr, bucket_count, max_buckets}, stream,
+      inverse, temp, temp_bytes, true);
+  if (status != hipSuccess)
+    throw std::invalid_argument(hipGetErrorString(status));
 }
-
-std::size_t Exl3BucketChunkBytes(std::uint32_t assignments,
-                                 std::uint32_t experts) {
-  const std::size_t chunks =
-      (std::size_t{assignments} + kBucketChunkSlots - 1) / kBucketChunkSlots;
-  return chunks * experts * sizeof(unsigned);
+std::size_t Exl3BucketChunkBytes(unsigned assignments, unsigned experts) {
+  return hip::moe::BucketChunkBytes(assignments, experts);
 }
 
 void Exl3RotateExpertBuckets(const ex::DeviceLinear* bank, const float* input,
@@ -1264,9 +785,9 @@ void Exl3RotateExpertBuckets(const ex::DeviceLinear* bank, const float* input,
     return;
   if (experts == 0 || used == 0 || width == 0 || width % 128 != 0)
     throw std::invalid_argument("EXL3 bucket rotation has invalid dimensions");
-  hipLaunchKernelGGL(RotateBuckets, dim3(width / 128, assignments), dim3(32), 0,
-                     stream, bank, input, rotated, offsets, slots, experts,
-                     width, used, down);
+  RotateExpertRows<false><<<dim3(width / 128, assignments), 32, 0, stream>>>(
+      bank, nullptr, bucket::PackedRows{offsets, slots, experts}, input,
+      rotated, nullptr, width, down ? 1 : used);
   Check();
 }
 
@@ -1349,10 +870,10 @@ void Exl3PrefillDown(const ExpertBank& down, std::uint32_t assignments,
     Check();
     return;
   }
-  hipLaunchKernelGGL(RestoreDownBuckets, dim3(down.rows / 128, assignments),
-                     dim3(32), 0, stream, down.device, scratch.offsets,
-                     down.experts, scratch.down_exponents, scratch.out,
-                     down.rows, scatter_out, scratch.slots);
+  RestoreExpertRows<<<dim3(down.rows / 128, assignments), 32, 0, stream>>>(
+      down.device,
+      bucket::PackedRows{scratch.offsets, scratch.slots, down.experts},
+      scratch.down_exponents, scratch.out, down.rows, scatter_out);
   Check();
 }
 
@@ -1412,11 +933,12 @@ void Exl3RestoreActivateScale(
     return;
   if (width == 0 || width % 128 != 0 || width > 4096)
     throw std::invalid_argument("EXL3 prefill down width unsupported");
-  hipLaunchKernelGGL(
-      (bucket::RestoreActivateScaleBuckets<true>), dim3(assignments),
-      dim3(32 * (width / 128)), 0, stream, gate, up, down, offsets, experts,
-      reinterpret_cast<const _Float16*>(gate_y),
-      reinterpret_cast<const _Float16*>(up_y), output, exponents, width);
+  bucket::ActivateExpertRows<true, true>
+      <<<assignments, 32 * (width / 128), 0, stream>>>(
+          gate, up, down, bucket::PackedRows{offsets, nullptr, experts},
+          reinterpret_cast<const _Float16*>(gate_y),
+          reinterpret_cast<const _Float16*>(up_y), output, exponents, width,
+          nullptr);
   Check();
 }
 
@@ -1463,10 +985,10 @@ void PrefillExperts(const ExpertMlp& layer, const float* x,
     Exl3RotateGateUpTokens(g.device, u.device, x, scratch.input, up_input, ids,
                            scratch.inverse, rows, g.cols, used, stream);
   else
-    hipLaunchKernelGGL(RotateGateUpBuckets, dim3(g.cols / 128, assignments),
-                       dim3(32), 0, stream, g.device, u.device, x,
-                       scratch.input, up_input, scratch.offsets, scratch.slots,
-                       g.experts, g.cols, used);
+    RotateExpertRows<true><<<dim3(g.cols / 128, assignments), 32, 0, stream>>>(
+        g.device, u.device,
+        bucket::PackedRows{scratch.offsets, scratch.slots, g.experts}, x,
+        scratch.input, up_input, g.cols, used);
   if (trace != nullptr)
     Snapshot(trace->gate_up_input, scratch.input,
              std::size_t{assignments} * g.cols * sizeof(std::uint16_t), stream);
@@ -1493,11 +1015,12 @@ void PrefillExperts(const ExpertMlp& layer, const float* x,
         scratch.down_exponents, static_cast<std::uint32_t>(assignments), d.cols,
         stream);
   } else
-    hipLaunchKernelGGL(RestoreActivateRotateBuckets<float>,
-                       dim3(d.cols / 128, assignments), dim3(32), 0, stream,
-                       g.device, u.device, d.device, scratch.offsets, d.experts,
-                       scratch.gate, scratch.up, scratch.input, d.cols,
-                       trace != nullptr && trace->activation != nullptr);
+    bucket::ActivateExpertRows<false, false>
+        <<<dim3(d.cols / 128, assignments), 32, 0, stream>>>(
+            g.device, u.device, d.device,
+            bucket::PackedRows{scratch.offsets, scratch.slots, d.experts},
+            scratch.gate, scratch.up, scratch.input, nullptr, d.cols,
+            trace && trace->activation ? scratch.gate : nullptr);
   if (trace != nullptr)
     Snapshot(trace->activation, scratch.gate,
              std::size_t{assignments} * g.rows * sizeof(float), stream);
@@ -1564,17 +1087,17 @@ void Exl3RoutedGate(const ExpertMlp& l, const float* x, const std::int32_t* ids,
   const auto& g = l.gate;
   const auto& u = l.up;
   if (!tiles_ready) {
-    if (hipMemsetAsync(s.tile_count, 0, sizeof(unsigned), stream) != hipSuccess)
-      throw std::runtime_error("EXL3 route counter reset failed");
-    hipLaunchKernelGGL(BuildTiles, dim3((g.experts + 63) / 64), dim3(64), 0,
-                       stream, ids, assignments, s.tiles, s.tile_count,
-                       g.experts, tile_rows);
+    const auto status = hip::moe::BuildRouteTiles(
+        ids, assignments, s.tiles, s.tile_count, g.experts, tile_rows, stream);
+    if (status != hipSuccess)
+      throw std::runtime_error(hipGetErrorString(status));
   }
   // The assignment-row launches stride their rows like LaunchRouted.
   const unsigned grid_rows = RoutedGridRows(assignments, s);
-  hipLaunchKernelGGL(RotateAssignments, dim3(g.cols / 128, grid_rows, 2),
-                     dim3(32), 0, stream, g.device, u.device, ids, x,
-                     s.routed_input, used, g.cols, assignments);
+  RotateExpertRows<true><<<dim3(g.cols / 128, grid_rows), 32, 0, stream>>>(
+      g.device, u.device, bucket::AssignedRows{ids, assignments}, x,
+      s.routed_input, s.routed_input + std::size_t{assignments} * g.cols,
+      g.cols, used);
   if (trace != nullptr)
     Snapshot(trace->gate_up_input, s.routed_input,
              std::size_t{2} * assignments * g.cols * sizeof(std::uint16_t),
@@ -1616,14 +1139,17 @@ void Exl3RoutedDown(const ExpertMlp& l, const std::int32_t* ids, float* gate,
                          s.down_exponents != nullptr && g.rows == d.cols &&
                          d.cols % 128 == 0 && d.cols <= 4096;
   if (prescaled)
-    hipLaunchKernelGGL(RestoreActivateScale, dim3(assignments),
-                       dim3(32 * (d.cols / 128)), 0, stream, g.device, u.device,
-                       d.device, ids, gate, up, s.routed_input,
-                       s.down_exponents, d.cols);
+    bucket::ActivateExpertRows<true, false>
+        <<<assignments, 32 * (d.cols / 128), 0, stream>>>(
+            g.device, u.device, d.device,
+            bucket::AssignedRows{ids, assignments}, gate, up, s.routed_input,
+            s.down_exponents, d.cols, nullptr);
   else
-    hipLaunchKernelGGL(RestoreActivateRotate, dim3(g.rows / 128, grid_rows),
-                       dim3(32), 0, stream, g.device, u.device, d.device, ids,
-                       gate, up, s.routed_input, g.rows, assignments);
+    bucket::ActivateExpertRows<false, false>
+        <<<dim3(g.rows / 128, grid_rows), 32, 0, stream>>>(
+            g.device, u.device, d.device,
+            bucket::AssignedRows{ids, assignments}, gate, up, s.routed_input,
+            nullptr, g.rows, gate);
   if (trace != nullptr)
     Snapshot(trace->activation, gate,
              std::size_t{assignments} * g.rows * sizeof(float), stream);
@@ -1653,10 +1179,10 @@ void Exl3RestoreRows(const ExpertMlp& l, const std::int32_t* ids, float* out,
   if (!assignments)
     return;
   const auto& d = l.down;
-  hipLaunchKernelGGL(RestoreDownAssignments,
-                     dim3(d.rows / 128, RoutedGridRows(assignments, s)),
-                     dim3(32), 0, stream, d.device, ids, out, d.rows,
-                     assignments);
+  RestoreExpertRows<<<dim3(d.rows / 128, RoutedGridRows(assignments, s)), 32, 0,
+                      stream>>>(d.device,
+                                bucket::AssignedRows{ids, assignments}, nullptr,
+                                out, d.rows, nullptr);
   Check();
 }
 
@@ -1707,9 +1233,7 @@ void Exl3DraftHead(const ExpertFormat& format, const DeviceLinear& l,
                      prefix, l.n, s.head_segments);
   gufo::hip::LaunchExl3RotateRows(x, l.k, 1, l.k, l.suh,
                                   s.projection.fast_input, stream);
-  format.head(l, s, prefix, extras, stream);
-  hipLaunchKernelGGL(RestoreHead, dim3(prefix / 128 + extras), dim3(32), 0,
-                     stream, l, s.head_values, logits, prefix, s.head_segments);
+  format.head(l, s, prefix, extras, logits, stream);
   if (extras != 0)
     hipLaunchKernelGGL(GatherHead, dim3((extras + 255) / 256), dim3(256), 0,
                        stream, s.head_values, logits, prefix, ids, extras, l.n,
@@ -1719,9 +1243,11 @@ void Exl3DraftHead(const ExpertFormat& format, const DeviceLinear& l,
 
 // Loaded at executor creation (code_objects.hpp).
 hipError_t PrepareExperts() {
+  if (auto status = hip::moe::PrepareGrouping(); status != hipSuccess)
+    return status;
   hipFuncAttributes attributes{};
   return hipFuncGetAttributes(&attributes,
-                              reinterpret_cast<const void*>(BuildTiles));
+                              reinterpret_cast<const void*>(ScaleDownRows));
 }
 
 }  // namespace gufo::quant::exl3

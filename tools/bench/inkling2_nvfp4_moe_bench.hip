@@ -1,394 +1,25 @@
-// Inkling 2 Mini NVFP4 expert prefill kernels (src/models/inkling2/hip/fast.hip
-// k_gu128 / k_g128, the integer tier's F16-WMMA MoE of a 4,096-token ubatch)
-// against the previous production kernels on the same routed items: time per
-// launch. Q8 results are measured against CPU F32 products.
-//
-// I14: k_gu128 runs one k loop per live 16-token tile count (a padding tile
-// costs no WMMAs, LDS fragment reads or gathers; g128_unit already did). A
-// 12-wave variant of both kernels for items of up to 192 pairs was measured
-// here and rejected (docs/GFX1151-KNOWHOW.md, "2026-11-29 Inkling I13–I17")
-// and removed. The I12 kernels (HEAD b8a0dbb9) are copied below as `*_i12`,
-// verbatim but renamed; the NVFP4 cases print "vs I12 bytes IDENTICAL" when all
-// output bytes match (both buffers pre-filled with the same 0xFF pattern, so
-// the written positions match too). The I9/I10 candidates of the I10 bench are
-// gone (results in docs/GFX1151-KNOWHOW.md); the dq_nv16 check stays.
-//
-//   build: build/b1/i14/bench-build.sh (clang -x hip, pinned closure, as I10)
-//   run:   inkling2_nvfp4_moe_bench [reps] [ids.bin]
-//          ids.bin: optional recorded routing, raw int32 expert ids, 8 per
-//          token, at most 32,768
-//
-// Data: 128 experts of random NVFP4 blocks (nibbles uniform, E4M3 block
-// scales 0x30-0x3F) and Q8_0 blocks, per-expert scales 0.75-1.25, 4,096 tokens
-// of N(0, 1) F16 inputs. Routings: uniform (8 distinct uniformly random
-// experts per token, the I10/I12 case), balanced (256 pairs per expert),
-// skewed (log-normal expert popularity), edges (the brief's 1, 16, 17, 31, 33,
-// 64, 127 rows, empty experts, sizes around 16/32/64/128/192), small (0-40
-// pairs per expert), and the optional recorded one.
-#include "src/models/inkling2/hip/fast.hip"
+// Time the native NVFP4 and Q8_0 expert projections for each routed workload.
+// Score both projections against host F32 dots with the model's SITU gate and
+// per-expert scales. An optional file supplies int32 expert IDs, eight per
+// token.
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <utility>
 #include <vector>
 
-namespace gufo::models::inkling2::fast {
+#include "src/kernels/rocm/moe/group.hpp"
+#include "src/kernels/rocm/moe/half_product.hpp"
+#include "src/kernels/rocm/moe/low_bit.hpp"
+#include "src/kernels/rocm/moe/rows.hpp"
+
+namespace moe = gufo::hip::moe;
 namespace {
-
-// ---- I9 dequantisation (the reference of the dq_nv16 check) ----
-__device__ __forceinline__ void nib4_to_half_i9(uint32_t n, uint32_t& a,
-                                             uint32_t& b) {
-  uint32_t m = n & 0x07070707u, t = (n << 4) & 0x80808080u;
-  uint32_t sA = __builtin_amdgcn_perm(m, 0x0C0C0C0Cu, 0x05000400u),
-           sB = __builtin_amdgcn_perm(m, 0x0C0C0C0Cu, 0x07000600u);
-  a = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, sA) |
-      __builtin_amdgcn_perm(t, 0u, 0x050C040Cu);
-  b = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, sB) |
-      __builtin_amdgcn_perm(t, 0u, 0x070C060Cu);
-}
-__device__ __forceinline__ v16h dq_nv16_i9(uint32_t w0, uint32_t w1, float ds) {
-  v8u r;
-  uint32_t a, b;
-  nib4_to_half_i9(w0 & 0x0F0F0F0Fu, a, b);
-  r[0] = a;
-  r[1] = b;
-  nib4_to_half_i9(w1 & 0x0F0F0F0Fu, a, b);
-  r[2] = a;
-  r[3] = b;
-  nib4_to_half_i9((w0 >> 4) & 0x0F0F0F0Fu, a, b);
-  r[4] = a;
-  r[5] = b;
-  nib4_to_half_i9((w1 >> 4) & 0x0F0F0F0Fu, a, b);
-  r[6] = a;
-  r[7] = b;
-  return __builtin_bit_cast(v16h, r) * (_Float16)ds;
-}
-
-// All 2^32 nibble dwords through the I9 and I10 dequantisation, as w0 and as
-// w1 (the other operand a hash of it): count of differing F16 halves. The
-// block scale multiplies the same halves in both, so one scale would do.
-__global__ void k_dq_check(float ds, unsigned long long* bad) {
-  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t w = (uint32_t)i, v = ~w * 2654435761u;
-  const v16h a = dq_nv16(w, v, ds), b = dq_nv16_i9(w, v, ds),
-             c = dq_nv16(v, w, ds), d = dq_nv16_i9(v, w, ds);
-  unsigned n = 0;
-#pragma unroll
-  for (int j = 0; j < 16; ++j)
-    n += (__builtin_bit_cast(uint16_t, a[j]) != __builtin_bit_cast(uint16_t, b[j])) +
-         (__builtin_bit_cast(uint16_t, c[j]) != __builtin_bit_cast(uint16_t, d[j]));
-  if (n)
-    atomicAdd(bad, (unsigned long long)n);
-}
-
-// ---- I12 production kernels (HEAD b8a0dbb9), the I14 reference ----
-// MoE gate/up + SITU for 128-token items: 8 waves, each 32 tokens x (32 gate +
-// 32 up) channels, so six LDS loads feed eight WMMAs (k_gemm4: four feed four).
-// Same dequantisation, WMMA operand order and ascending-k accumulation per
-// output as k_gemm4<FMT, 1, ...>, so the results are identical.
-template<int FMT>
-__global__ void __launch_bounds__(256) k_gu128_i12(GP3 p, int rgn) {
-  constexpr int FF = 1152, STR = 72, BM = 128, K = 2304, NK = K / 64;
-  constexpr size_t RB = (K / 64) * 36;
-  // Only the dequantised weights go through LDS. A WMMA A operand is one token
-  // row of 16 consecutive k values per lane, so each wave loads its activations
-  // from global memory.
-  __shared__ _Float16 Ws[BM * STR];
-  const int total = *p.nitems * rgn;
-  // wave in an SGPR: the live-tile branches are then provably wave-uniform
-  const int tid = threadIdx.x, lane = tid & 31,
-            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
-            hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
-  for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    const int item = unit / rgn, rgi = unit % rgn;
-    const int e = p.item_e[item], start = p.item_start[item],
-              n = p.item_n[item];
-    const uint8_t* We = p.W + (size_t)e * p.wexp;
-    // LDS row wr: 16-channel group h2, gate (sub 0) or up (sub 1), channel r.
-    const int wr = tid >> 1, wh = tid & 1;
-    const int srow =
-        (((wr >> 4) & 1) ? FF : 0) + rgi * 64 + (wr >> 5) * 16 + (wr & 15);
-    const uint8_t* wp = We + (size_t)srow * RB;
-    const _Float16* arow[2];
-#pragma unroll
-    for (int t = 0; t < 2; t++) {
-      const int row = tg * 32 + 16 * t + ln;
-      const int pos = row < n ? start + row : start;
-      arow[t] = p.ah + (size_t)p.actrow[pos] * K;
-    }
-    uint32_t raw[9];
-    auto gload = [&](int kb) {
-      const uint8_t* b = wp + (size_t)kb * 36;
-      raw[0] = *(const uint32_t*)b;
-      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-      raw[1] = q.x;
-      raw[2] = q.y;
-      raw[3] = q.z;
-      raw[4] = q.w;
-    };
-    auto sstore = [&]() {
-      _Float16* dst = &Ws[wr * STR + 32 * wh];
-#pragma unroll
-        for (int s2 = 0; s2 < 2; s2++) {
-          float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-          *(v16h_a16*)(dst + 16 * s2) =
-              dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-        }
-
-    };
-    v8f facc[2][2][2];  // [token tile][channel tile][gate, up]
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int c = 0; c < 2; c++)
-        facc[t][c][0] = facc[t][c][1] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    // 16-token tiles wholly past the item's end are padding: their WMMAs are
-    // skipped.
-    const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
-    // A fragments of the step being computed; each is reloaded with the next
-    // step's values right after its last WMMA, so the gathers stay in flight
-    // over the rest of the step, both barriers and the dequantisation (the
-    // barriers wait for LDS only, not for global loads).
-    // The loads are unconditional (padding tiles read the item's first row):
-    // with loads only on live tiles, the wait for the weight loads before
-    // sstore became vmcnt(0) at the branch join and drained the gathers.
-    v16h a[2][4];
-    gload(0);
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++)
-        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-    sstore();
-    lds_barrier();
-    for (int kb = 0; kb < NK; kb++) {
-      // The weight loads go first: sstore's wait for them then leaves the
-      // later activation loads in flight. The last step reloads its own
-      // values (unused) rather than branch.
-      if (kb + 1 < NK)
-        gload(kb + 1);
-      const int kn = kb + 1 < NK ? kb + 1 : kb;
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++) {
-        v16h bf[2][2];
-#pragma unroll
-        for (int c = 0; c < 2; c++)
-#pragma unroll
-          for (int g = 0; g < 2; g++)
-            bf[c][g] = *(
-                const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g + ln) * STR +
-                                    ks * 16];
-#pragma unroll
-        for (int t = 0; t < 2; t++) {
-          if (live[t])
-#pragma unroll
-            for (int c = 0; c < 2; c++)
-#pragma unroll
-              for (int g = 0; g < 2; g++)
-                facc[t][c][g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    a[t][ks], bf[c][g], facc[t][c][g]);
-          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
-        }
-      }
-      lds_barrier();
-      if (kb + 1 < NK) {
-        sstore();
-        lds_barrier();
-      }
-    }
-    const float esc = p.escale ? p.escale[e] : 1.f;
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int c = 0; c < 2; c++)
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const int pl = tg * 32 + 16 * t + 2 * i + hi;
-          if (pl >= n)
-            continue;
-          const int j = rgi * 64 + (2 * cg + c) * 16 + ln;
-          p.outh[(size_t)(start + pl) * FF + j] =
-              (_Float16)situ(facc[t][c][0][i] * esc, facc[t][c][1][i] * esc);
-        }
-  }
-}
-
-// Dense (EPI 0) and MoE down (EPI 2) products for 128-token items: 8 waves over
-// 128 tokens x 128 rows, each wave 32 tokens x 64 rows (six LDS/global loads
-// feed eight WMMAs). Weights go through LDS, activations straight from global
-// memory. Same dequantisation, WMMA operand order, ascending-k accumulation and
-// epilogue arithmetic per output as k_gemm4<FMT, EPI, ...>.
-template<int FMT, int EPI, int K>
-__device__ __forceinline__ void g128_unit_i12(const GP3& p, int unit, int rgn,
-                                          _Float16* Ws, int* Ps, float* Pw) {
-  constexpr int STR = 72, BM = 128, NK = K / 64;
-  constexpr size_t RB = (K / 64) * 36;
-  // wave in an SGPR: the live-tile branches, and the k loops with their
-  // barriers inside them, are then provably wave-uniform
-  const int tid = threadIdx.x, lane = tid & 31,
-            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
-            hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
-  {
-    const int item = unit / rgn, rgi = unit % rgn;
-    const int e = p.item_e[item], start = p.item_start[item],
-              n = p.item_n[item];
-    const uint8_t* We = p.W + (size_t)e * p.wexp;
-    const int wr = tid >> 1, wh = tid & 1;
-    const uint8_t* wp = We + (size_t)(rgi * BM + wr) * RB;
-    const _Float16* arow[2];
-#pragma unroll
-    for (int t = 0; t < 2; t++) {
-      const int row = tg * 32 + 16 * t + ln;
-      const int pos = row < n ? start + row : start;
-      arow[t] = p.ah + (size_t)(p.actrow ? p.actrow[pos] : pos) * K;
-    }
-    uint32_t raw[9];
-    auto gload = [&](int kb) {
-      const uint8_t* b = wp + (size_t)kb * 36;
-      raw[0] = *(const uint32_t*)b;
-      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-      raw[1] = q.x;
-      raw[2] = q.y;
-      raw[3] = q.z;
-      raw[4] = q.w;
-    };
-    auto sstore = [&]() {
-      _Float16* dst = &Ws[wr * STR + 32 * wh];
-#pragma unroll
-        for (int s2 = 0; s2 < 2; s2++) {
-          float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-          *(v16h_a16*)(dst + 16 * s2) =
-              dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-        }
-
-    };
-    v8f facc[2][4];  // [token tile][16-row tile]
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int r = 0; r < 4; r++)
-        facc[t][r] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    // MoE down: the item's (token, slot) rows and weights for the epilogue,
-    // loaded now instead of beside the stores.
-    if (EPI == 2 && tid < 128) {
-      const int pd = start + (tid < n ? tid : 0);
-      Ps[tid] = p.pair[pd];
-      Pw[tid] = p.posw[pd];
-    }
-    // 16-token tiles wholly past the item's end are padding: their WMMAs are
-    // skipped.
-    const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
-    // A fragments of the step being computed, each reloaded with the next
-    // step's values right after its last WMMA (as in k_gu128_i12): the gathers
-    // stay in flight over the barriers, which wait for LDS only.
-    // Unconditional loads, as in k_gu128_i12 (a static vmcnt for sstore's wait).
-    v16h a[2][4];
-    gload(0);
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++)
-        a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-    sstore();
-    lds_barrier();
-    // The live tiles are wave-uniform: one straight-line body per count, so the
-    // LDS loads of the next k-step overlap the WMMAs of this one.
-    // NTC 1 or 2: that many live tiles, no checks; 0: check each tile.
-    auto step = [&](int kb, auto ntc, const bool* lv) {
-      constexpr int NTC = decltype(ntc)::value, NTL = NTC ? NTC : 2;
-      // the weight loads first, so that sstore's wait leaves the activation
-      // loads in flight
-      if (kb + 1 < NK)
-        gload(kb + 1);
-      const int kn = kb + 1 < NK ? kb + 1 : kb;
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++) {
-        v16h bf[4];
-#pragma unroll
-        for (int r = 0; r < 4; r++)
-          bf[r] =
-              *(const v16h_a16*)&Ws[(cg * 64 + 16 * r + ln) * STR + ks * 16];
-#pragma unroll
-        for (int t = 0; t < NTL; t++) {
-          if (NTC || lv[t])
-#pragma unroll
-            for (int r = 0; r < 4; r++)
-              facc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                  a[t][ks], bf[r], facc[t][r]);
-          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
-        }
-        // keep the reloads behind this sub-step's WMMAs (hoisted, they need
-        // a second set of activation registers: 247 VGPRs against 212)
-        __builtin_amdgcn_sched_barrier(0);
-      }
-    };
-    // One k loop per live-tile count (NTC -1: none, the wave only stages
-    // weights): the activation registers then stay allocated per loop (one
-    // loop with the three bodies inside took 247 VGPRs against 186).
-    auto run = [&](auto ntc) {
-      constexpr int NTC = decltype(ntc)::value;
-      for (int kb = 0; kb < NK; kb++) {
-        if constexpr (NTC >= 0)
-          step(kb, ntc, live);
-        else if (kb + 1 < NK)
-          gload(kb + 1);
-        lds_barrier();
-        if (kb + 1 < NK) {
-          sstore();
-          lds_barrier();
-        }
-      }
-    };
-    // K = 3072 measured faster with the per-tile checks inside one body.
-    constexpr bool kSplit = K != 3072;
-    if (!kSplit)
-      run(std::integral_constant<int, 0>{});
-    else if (live[1])
-      run(std::integral_constant<int, 2>{});
-    else if (live[0])
-      run(std::integral_constant<int, 1>{});
-    else
-      run(std::integral_constant<int, -1>{});
-    const float esc = p.escale ? p.escale[e] : 1.f;
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        const int pl = tg * 32 + 16 * t + 2 * i + hi;
-        if (pl >= n)
-          continue;
-        const int pd = start + pl;
-        const size_t prow = EPI == 2 ? (size_t)Ps[pl] * p.ldo : 0;
-        const float pw = EPI == 2 ? Pw[pl] : 0.f;
-#pragma unroll
-        for (int r = 0; r < 4; r++) {
-          const int row = rgi * BM + cg * 64 + 16 * r + ln;
-          if (EPI == 0) {
-            p.out[(size_t)pd * p.ldo + row] = facc[t][r][i];
-          } else {
-            const float w = pw * esc;
-            p.out[prow + row] = w * facc[t][r][i];
-          }
-        }
-      }
-  }
-}
-
-template<int FMT, int EPI, int K>
-__global__ void __launch_bounds__(256) k_g128_i12(GP3 p, int rgn) {
-  __shared__ _Float16 Ws[128 * 72];
-  __shared__ int Ps[EPI == 2 ? 128 : 1];
-  __shared__ float Pw[EPI == 2 ? 128 : 1];
-  const int total = *p.nitems * rgn;
-  for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    g128_unit_i12<FMT, EPI, K>(p, unit, rgn, Ws, Ps, Pw);
-    __syncthreads();
-  }
-}
 
 void Ck(hipError_t e, const char* w) {
   if (e != hipSuccess) {
@@ -431,37 +62,62 @@ float CpuQ8Dot(const uint8_t* w, const _Float16* x, int k) {
   return sum;
 }
 
+float CpuNvfp4Dot(const uint8_t* w, const _Float16* x, int k) {
+  constexpr float magnitude[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+  float sum = 0;
+  for (int j = 0; j < k; ++j) {
+    const auto* block = w + (j / 64) * 36;
+    const unsigned group = (j % 64) / 16;
+    const unsigned scale = block[group];
+    const int exponent = (scale >> 3) & 15;
+    const float d = scale == 127
+                        ? 0.F
+                        : std::ldexp(float((scale & 7) + (exponent ? 8 : 0)),
+                                     exponent ? exponent - 10 : -9);
+    const unsigned byte = block[4 + group * 8 + j % 8];
+    const unsigned code = (byte >> (4 * ((j / 8) % 2))) & 15;
+    const float value = magnitude[code & 7] * (code >= 8 ? -d : d);
+    sum = std::fma(value, float(x[j]), sum);
+  }
+  return sum;
+}
+
 struct CpuErrors {
-  double squares = 0, maximum = 0;
+  double squares = 0, energy = 0, maximum = 0;
   unsigned count = 0;
   void Sample(float got, float want) {
     if (!std::isfinite(got) || !std::isfinite(want)) {
-      std::fprintf(stderr, "nonfinite Q8 projection CPU %.8g GPU %.8g\n", want,
+      std::fprintf(stderr, "nonfinite projection CPU %.8g GPU %.8g\n", want,
                    got);
       std::exit(1);
     }
     const double delta = std::abs(double(got) - want);
     maximum = std::max(maximum, delta);
     squares += delta * delta;
+    energy += double(want) * want;
     ++count;
   }
-  void Print(const char* op) const {
-    std::printf("%s vs F32 CPU: %u samples, max-abs %.6g RMS %.6g\n", op, count,
-                maximum, std::sqrt(squares / count));
+  void Print(const char* op, bool check = true) const {
+    const double relative = std::sqrt(energy ? squares / energy : squares);
+    std::printf(
+        "%s vs F32 CPU: %u samples, max-abs %.6g RMS %.6g relative L2 %.6g\n",
+        op, count, maximum, std::sqrt(squares / count), relative);
+    if (check && relative > 0.003)
+      std::exit(1);
   }
 };
 }  // namespace
-}  // namespace gufo::models::inkling2::fast
 
 int main(int argc, char** argv) {
-  using namespace gufo::models::inkling2::fast;
   const int reps = argc > 1 ? std::atoi(argv[1]) : 10;
   const char* ids_file = argc > 2 ? argv[2] : nullptr;
   constexpr int E = 128, K = 2304, FF = 1152, T = 4096, P = 8 * T, TILE = 128;
   std::mt19937_64 rng(7);
-  // weights: gate/up [E][2304 rows][2304/64 blocks of 36 B], down [E][2304][1152/64]
+  // weights: gate/up [E][2304 rows][2304/64 blocks of 36 B], down
+  // [E][2304][1152/64]
   const std::size_t rb_gu = K / 64 * 36, rb_dn = FF / 64 * 36;
-  std::vector<uint8_t> wgu((std::size_t)E * 2 * FF * rb_gu), wdn((std::size_t)E * K * rb_dn);
+  std::vector<uint8_t> wgu((std::size_t)E * 2 * FF * rb_gu),
+      wdn((std::size_t)E * K * rb_dn);
   std::uniform_int_distribution<int> byte(0, 255), sc(0x30, 0x3F);
   auto fill = [&](std::vector<uint8_t>& w) {
     for (std::size_t i = 0; i < w.size(); i += 36) {
@@ -484,7 +140,8 @@ int main(int argc, char** argv) {
     }
   };
   const std::size_t rq_gu = K / 32 * 34, rq_dn = FF / 32 * 34;
-  std::vector<uint8_t> qgu((std::size_t)E * 2 * FF * rq_gu), qdn((std::size_t)E * K * rq_dn);
+  std::vector<uint8_t> qgu((std::size_t)E * 2 * FF * rq_gu),
+      qdn((std::size_t)E * K * rq_dn);
   fill_q8(qgu);
   fill_q8(qdn);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -607,23 +264,27 @@ int main(int argc, char** argv) {
   const float* desc = Up(esc);
   int* dids = Zero<int>(P);
   const float* dwts = Up(wts);
-  MoeWs ws{};
-  const int max_items = P / TILE + E;
-  ws.cnt = Zero<int>(128);
-  ws.goff = Zero<int>(129);
-  ws.fill = Zero<int>(128);
-  ws.nitems = Zero<int>(1);
-  ws.item_e = Zero<int>(max_items + 8);
-  ws.item_start = Zero<int>(max_items + 8);
-  ws.item_n = Zero<int>(max_items + 8);
-  ws.postok = Zero<int>(P);
-  ws.pair = Zero<int>(P);
-  ws.posw = Zero<float>(P);
-  _Float16* act0 = Zero<_Float16>((std::size_t)P * FF);
+  const unsigned max_items = P / TILE + E;
+  auto* offsets = Zero<unsigned>(E + 1);
+  auto* cursors = Zero<int>(E);
+  auto* count = Zero<unsigned>(1);
+  auto* expert = Zero<int>(max_items);
+  auto* first = Zero<int>(max_items);
+  auto* rows = Zero<int>(max_items);
+  auto* tokens = Zero<int>(P);
+  auto* pairs = Zero<int>(P);
+  auto* weights = Zero<float>(P);
+  const moe::PackedRows plan{reinterpret_cast<int*>(count),
+                             expert,
+                             first,
+                             rows,
+                             tokens,
+                             pairs,
+                             weights};
   _Float16* act1 = Zero<_Float16>((std::size_t)P * FF);
-  float* ye0 = Zero<float>((std::size_t)P * K);
   float* ye1 = Zero<float>((std::size_t)P * K);
-  const std::size_t abytes = (std::size_t)P * FF * 2, ybytes = (std::size_t)P * K * 4;
+  const std::size_t abytes = (std::size_t)P * FF * 2,
+                    ybytes = (std::size_t)P * K * 4;
 
   hipEvent_t a, b;
   hipEventCreate(&a);
@@ -642,123 +303,104 @@ int main(int argc, char** argv) {
     std::printf("  %-34s %8.3f ms  %6.2f TFLOPS\n", name, ms, flop / ms / 1e9);
     return ms;
   };
-  // Every output byte, with both buffers first filled with the same 0xFF
-  // pattern: identical bytes also mean the same positions were written.
-  auto same = [&](const void* x, const void* y, std::size_t bytes) {
-    std::vector<uint8_t> hx(bytes), hy(bytes);
-    Ck(hipMemcpy(hx.data(), x, bytes, hipMemcpyDeviceToHost), "cmp");
-    Ck(hipMemcpy(hy.data(), y, bytes, hipMemcpyDeviceToHost), "cmp");
-    return std::memcmp(hx.data(), hy.data(), bytes) == 0 ? "IDENTICAL"
-                                                          : "DIFFER";
-  };
   auto poison = [&](void* x, std::size_t bytes) {
     Ck(hipMemset(x, 0xFF, bytes), "poison");
   };
 
-  // One routing: I12 kernels (the reference) against the production entry
-  // points MoeGuPrefill / MoeDownPrefill, NVFP4 and Q8_0, gate/up and down.
-  // Routed once (k_scatter's slot order inside an expert is not fixed), so
-  // both arms see the same items.
+  constexpr float kSituBeta = 4.F, kSituLinearBeta = 25.F;
   auto run_case = [&](const char* name, const std::vector<int>& ids, bool q8) {
     const int np = (int)ids.size();
     Ck(hipMemcpy(dids, ids.data(), np * 4, hipMemcpyHostToDevice), "ids");
-    MoeRoute(nullptr, dids, dwts, np, TILE, ws);
+    Ck(moe::BuildBuckets(dids, np, E, TILE, offsets, pairs,
+                         {nullptr, expert, first, rows, count, max_items},
+                         nullptr, nullptr, nullptr, 0, false, 8, tokens, dwts,
+                         weights, cursors),
+       "build expert rows");
     Ck(hipDeviceSynchronize(), "route");
     int items = 0;
-    Ck(hipMemcpy(&items, ws.nitems, 4, hipMemcpyDeviceToHost), "items");
+    Ck(hipMemcpy(&items, count, 4, hipMemcpyDeviceToHost), "items");
     std::vector<int> in(items);
-    Ck(hipMemcpy(in.data(), ws.item_n, items * 4, hipMemcpyDeviceToHost), "n");
+    Ck(hipMemcpy(in.data(), rows, items * 4, hipMemcpyDeviceToHost), "n");
     int c32 = 0, c64 = 0, c127 = 0;
     for (int n : in)
       c32 += n <= 32, c64 += n > 32 && n <= 64, c127 += n > 64 && n < 128;
-    std::printf("%s: %d pairs, %d items (%d of 1-32 rows, %d of 33-64, %d of 65-127)\n",
-                name, np, items, c32, c64, c127);
+    std::printf(
+        "%s: %d pairs, %d items (%d of 1-32 rows, %d of 33-64, %d of 65-127)\n",
+        name, np, items, c32, c64, c127);
     const double fgu = 4.0 * np * K * FF, fdn = 2.0 * np * K * FF;
-    for (int fmt : {kFmtNvfp4, kFmtQ8}) {
-      if (fmt == kFmtQ8 && !q8)
+    for (auto fmt : {moe::LowBit::NVFP4, moe::LowBit::Q8}) {
+      if (fmt == moe::LowBit::Q8 && !q8)
         continue;
-      const bool nv = fmt == kFmtNvfp4;
+      const bool nv = fmt == moe::LowBit::NVFP4;
       const char* tag = nv ? "NVFP4" : "Q8_0";
-      GP3 p{};
-      p.W = nv ? dgu : dqgu;
-      p.wexp = (nv ? rb_gu : rq_gu) * 2 * FF;
-      p.escale = desc;
-      p.ah = dh;
-      p.actrow = ws.postok;
-      p.nitems = ws.nitems;
-      p.item_e = ws.item_e;
-      p.item_start = ws.item_start;
-      p.item_n = ws.item_n;
-      GP3 d{};
-      d.W = nv ? ddn : dqdn;
-      d.wexp = (nv ? rb_dn : rq_dn) * K;
-      d.escale = desc;
-      d.ah = act0;
-      d.nitems = ws.nitems;
-      d.item_e = ws.item_e;
-      d.item_start = ws.item_start;
-      d.item_n = ws.item_n;
-      d.ldo = K;
-      d.postok = ws.postok;
-      d.pair = ws.pair;
-      d.posw = ws.posw;
-      const dim3 grid(max_items * 18);
+      const auto& gate_weights = nv ? wgu : qgu;
+      const auto& down_weights = nv ? wdn : qdn;
+      const auto gu_bytes = nv ? rb_gu : rq_gu;
+      const auto down_bytes = nv ? rb_dn : rq_dn;
+      const auto dot = nv ? CpuNvfp4Dot : CpuQ8Dot;
       char nm[96];
       auto name = [&](const char* what) {
         std::snprintf(nm, sizeof nm, "%s %s", tag, what);
         return nm;
       };
-      // the I12 reference: gate/up into act0, down of act0 into ye0
-      poison(act0, abytes);
-      poison(ye0, ybytes);
-      p.outh = act0;
-      d.out = ye0;
-      if (nv) {
-        timeit(name("gate/up I12"), fgu,
-               [&] { k_gu128_i12<FMT_NVFP4><<<grid, 256>>>(p, 18); });
-        timeit(name("down I12"), fdn,
-               [&] { k_g128_i12<FMT_NVFP4, 2, 1152><<<grid, 256>>>(d, 18); });
-      }
-      // production (MoeGuPrefill / MoeDownPrefill)
+      const moe::Rows gate_rows{.pairs = unsigned(np),
+                                .experts = E,
+                                .used = 8,
+                                .ids_stride = 8,
+                                .input_divisor = 8};
+      auto down_rows = gate_rows;
+      down_rows.input_divisor = 1;
       poison(act1, abytes);
       poison(ye1, ybytes);
-      timeit(name("gate/up I14 (production)"), fgu, [&] {
-        MoeGuPrefill(nullptr, fmt, TILE, p.W, desc, dh, act1, ws, max_items,
-                     kSituBeta, kSituLinearBeta, FF);
+      timeit(name("gate/up"), fgu, [&] {
+        moe::HalfExperts(nullptr, fmt, true, nv ? dgu : dqgu, desc, dh, act1,
+                         plan, gate_rows, max_items, FF, K, kSituBeta,
+                         kSituLinearBeta);
       });
-      if (nv)
-        std::printf("%s gate/up I14 vs I12 bytes %s\n", tag,
-                    same(act0, act1, abytes));
-      timeit(name("down I14 (production)"), fdn, [&] {
-        MoeDownPrefill(nullptr, fmt, TILE, d.W, desc, nv ? act0 : act1, ye1, ws,
-                       max_items, K);
+      timeit(name("down"), fdn, [&] {
+        moe::HalfExperts(nullptr, fmt, false, nv ? ddn : dqdn, desc, act1, ye1,
+                         plan, down_rows, max_items, K, FF, 0, 0);
       });
-      if (nv) {
-        std::printf("%s down I14 vs I12 bytes %s\n", tag,
-                    same(ye0, ye1, ybytes));
-      } else {
-        const auto sorted = Read(ws.pair, np);
-        const auto tokens = Read(ws.postok, np);
+      {
+        const auto sorted = Read(pairs, np);
+        const auto host_tokens = Read(tokens, np);
+        const auto bounds = Read(offsets, E + 1);
+        std::vector<bool> seen(np);
+        for (int e = 0; e < E; ++e) {
+          if (bounds[e] > bounds[e + 1] || bounds[e + 1] > unsigned(np))
+            std::exit(1);
+          for (unsigned pos = bounds[e]; pos < bounds[e + 1]; ++pos) {
+            const int pair = sorted[pos];
+            if (pair < 0 || pair >= np || seen[pair] || ids[pair] != e ||
+                host_tokens[pos] != pair / 8)
+              std::exit(1);
+            seen[pair] = true;
+          }
+        }
+        if (bounds.front() != 0 || bounds.back() != np)
+          std::exit(1);
         CpuErrors gu, dn;
         for (int pos = 0; pos < np; pos += std::max(1, np / 128)) {
           const int pair = sorted[pos], e = ids[pair], r = pos % FF,
                     c = (37 * pos) % K;
-          const auto* bank = qgu.data() + std::size_t(e) * 2 * FF * rq_gu;
-          const auto* input = h.data() + std::size_t(tokens[pos]) * K;
-          float gate = CpuQ8Dot(bank + r * rq_gu, input, K) * esc[e];
-          float up = CpuQ8Dot(bank + (FF + r) * rq_gu, input, K) * esc[e];
+          const auto* bank =
+              gate_weights.data() + std::size_t(e) * 2 * FF * gu_bytes;
+          const auto* input = h.data() + std::size_t(host_tokens[pos]) * K;
+          float gate = dot(bank + r * gu_bytes, input, K) * esc[e];
+          float up = dot(bank + (FF + r) * gu_bytes, input, K) * esc[e];
           const auto output = Read(act1 + std::size_t(pos) * FF, FF);
           const float want =
               kSituBeta * std::tanh(gate / kSituBeta) / (1 + std::exp(-gate)) *
               (kSituLinearBeta * std::tanh(up / kSituLinearBeta));
           gu.Sample(float(output[r]), want);
-          const float down = CpuQ8Dot(
-              qdn.data() + (std::size_t(e) * K + c) * rq_dn, output.data(), FF);
+          const float down =
+              dot(down_weights.data() + (std::size_t(e) * K + c) * down_bytes,
+                  output.data(), FF);
           dn.Sample(Read(ye1 + std::size_t(pair) * K + c, 1)[0],
                     down * esc[e] * wts[pair]);
         }
-        gu.Print("Q8 gate/up");
-        dn.Print("Q8 down");
+        gu.Print(name("gate/up"));
+        dn.Print(name("down"));
       }
     }
   };
@@ -785,21 +427,18 @@ int main(int argc, char** argv) {
     is[items - 3] = T - 128, in[items - 3] = 17;
     is[items - 2] = T - 111, in[items - 2] = 5;
     is[items - 1] = T - 106, in[items - 1] = 106;
-    GemmItems gi{Up(ni), Up(ie), Up(is), Up(in), items, 128};
-    GP3 g{};
-    g.W = Up(wd);
-    g.ah = Up(x);
-    g.nitems = gi.nitems;
-    g.item_e = gi.item_e;
-    g.item_start = gi.item_start;
-    g.item_n = gi.item_n;
-    g.ldo = M;
+    auto* dense = Up(wd);
+    auto* input = Up(x);
+    const moe::HalfItems gi{dense,  input,  Up(ni),  Up(ie),
+                            Up(is), Up(in), nullptr, 0};
     float* y = Zero<float>((std::size_t)T * M);
     poison(y, (std::size_t)T * M * 4);
     char name[64];
     std::snprintf(name, sizeof name, "dense Q8 K=%d", kd);
-    timeit(name, 2.0 * T * M * kd,
-           [&] { GemmDense(nullptr, g.W, M, kd, g.ah, y, gi); });
+    timeit(name, 2.0 * T * M * kd, [&] {
+      moe::IndexedHalfGemm<<<items*((M + 63) / 64), 256>>>(
+          gi, moe::DenseRows{y, M}, M, kd, moe::IndexedQ8Weights{});
+    });
     CpuErrors scores;
     for (int t = 0; t < T; ++t) {
       const int r = (37 * t) % M;
@@ -807,19 +446,7 @@ int main(int argc, char** argv) {
                     CpuQ8Dot(wd.data() + std::size_t(r) * (kd / 32) * 34,
                              x.data() + std::size_t(t) * kd, kd));
     }
-    scores.Print(name);
-  }
-  // the dequantisation over every nibble dword (I10)
-  {
-    unsigned long long* bad = Zero<unsigned long long>(1);
-    for (float ds : {1.f, 1.f / 512}) {
-      Ck(hipMemset(bad, 0, 8), "memset");
-      k_dq_check<<<dim3(1u << 24), 256>>>(ds, bad);
-      unsigned long long nb = 0;
-      Ck(hipMemcpy(&nb, bad, 8, hipMemcpyDeviceToHost), "dq");
-      std::printf("dq_nv16 I10 vs I9, all 2^32 dwords, ds %g: %llu halves differ\n",
-                  ds, nb);
-    }
+    scores.Print(name, false);
   }
   return 0;
 }

@@ -23,10 +23,10 @@
 #include <cstring>
 #include <vector>
 
-#include "src/core/quant/exl3/activation.hpp"
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/moe/exl3_activation.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "tools/qwen4exp/bench/exl3_glue_reference.hpp"
 
@@ -224,11 +224,13 @@ int main() {
           kHidden, kFf, rate, ex::Codebook::kMul1, nullptr, stream);
     };
     const auto old_restore = [&] {
-      hipLaunchKernelGGL(
-          (ex::bucket::RestoreActivateScaleBuckets<false>), dim3(assignments),
-          dim3(32 * (kFf / 128)), 0, stream, d_gate, d_up, d_down, offsets,
-          kExperts, reinterpret_cast<const _Float16*>(gate_y),
-          reinterpret_cast<const _Float16*>(up_y), old_down_in, old_exp, kFf);
+      const ex::bucket::PackedRows packed{offsets, nullptr, kExperts};
+      hipLaunchKernelGGL((ex::bucket::ActivateExpertRows<true, false>),
+                         dim3(assignments), dim3(32 * (kFf / 128)), 0, stream,
+                         d_gate, d_up, d_down, packed,
+                         reinterpret_cast<const _Float16*>(gate_y),
+                         reinterpret_cast<const _Float16*>(up_y), old_down_in,
+                         old_exp, kFf, nullptr);
       Ck(hipGetLastError(), "old restore");
     };
     const auto new_restore = [&] {

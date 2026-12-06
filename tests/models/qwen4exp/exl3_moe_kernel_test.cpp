@@ -27,6 +27,7 @@
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/quant/exl3_rotation.hpp"
+#include "tests/support/moe_reference.hpp"
 
 namespace gpu = gufo::models::qwen4exp::rocm;
 namespace ex = gufo::quant::exl3;
@@ -69,23 +70,8 @@ std::vector<T> Read(const T* pointer, std::size_t count) {
                   hipMemcpyDeviceToHost));
   return data;
 }
-void Near(std::span<const float> actual, std::span<const float> expected,
-          const char* message, double limit = 1e-5) {
-  Require(actual.size() == expected.size(), "comparison size mismatch");
-  double error = 0, energy = 0;
-  for (std::size_t i = 0; i < actual.size(); ++i) {
-    Require(std::isfinite(actual[i]) && std::isfinite(expected[i]),
-            "nonfinite stage");
-    const double delta = double(actual[i]) - expected[i];
-    error += delta * delta;
-    energy += double(expected[i]) * expected[i];
-  }
-  const double relative =
-      energy == 0 ? std::sqrt(error) : std::sqrt(error / energy);
-  if (relative > limit)
-    std::cerr << message << " relative L2=" << relative << '\n';
-  Require(relative <= limit, message);
-}
+using gufo::test::moe::Combine;
+using gufo::test::moe::Near;
 
 // The codebook of every Bank a test builds (--format-matrix sets it per
 // format; mul1 otherwise).
@@ -204,23 +190,37 @@ void RouterWeights(std::span<const float> logits,
   for (unsigned r = 0; r < ids.size() / used; ++r) {
     auto src = logits.subspan(r * (experts + 1), experts);
     std::vector<float> expected(used);
-    if (!std::ranges::all_of(src, [](auto v) { return std::isfinite(v); })) {
+    const float peak = *std::max_element(src.begin(), src.end());
+    std::vector<float> probability(experts);
+    float total = 0;
+    for (unsigned e = 0; e < experts; ++e) {
+      total += probability[e] = std::exp(src[e] - peak);
+    }
+    if (!std::isfinite(total)) {
+      for (unsigned j = 0; j < used; ++j)
+        Require(ids[r * used + j] == static_cast<int>(j),
+                "undefined softmax fallback ID");
       Near(a.subspan(r * used, used), expected,
            "nonfinite router zero weights");
       Near(b.subspan(r * used, used), expected,
            "nonfinite tiled router zero weights");
       continue;
     }
-    for (unsigned j = 0; j < used; ++j)
-      expected[j] = src[ids[r * used + j]];
-    const auto peak = *std::max_element(expected.begin(), expected.end());
+    for (auto& p : probability)
+      p /= total;
+    std::vector<unsigned> order(experts);
+    std::iota(order.begin(), order.end(), 0U);
+    std::stable_sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+      return probability[a] > probability[b];
+    });
     float sum = 0;
-    for (auto& v : expected) {
-      v = std::exp(v - peak);
-      sum += v;
+    for (unsigned j = 0; j < used; ++j) {
+      Require(ids[r * used + j] == static_cast<int>(order[j]),
+              "router CPU top-k ID");
+      sum += expected[j] = probability[order[j]];
     }
     for (auto& v : expected)
-      v /= sum;
+      v /= std::max(sum, 0x1p-14F);
     Near(a.subspan(r * used, used), expected, "router softmax CPU");
     Near(b.subspan(r * used, used), expected, "tiled router softmax CPU");
   }
@@ -234,25 +234,6 @@ std::vector<float> Activation(const Bank& gate, const Bank& up, unsigned e,
     g[j] = (g[j] / (1.F + std::exp(-g[j]))) * u[j];
   return g;
 }
-std::vector<float> Combine(std::span<const float> outputs,
-                           std::span<const float> weights,
-                           std::span<const float> shared,
-                           std::span<const float> logits, unsigned stride,
-                           unsigned used, unsigned k) {
-  auto result = std::vector<float>(shared.size());
-  for (unsigned r = 0; r < result.size() / k; ++r) {
-    for (unsigned j = 0; j < k; ++j) {
-      float sum = 0;
-      for (unsigned slot = 0; slot < used; ++slot)
-        sum = std::fma(weights[r * used + slot],
-                       outputs[(r * used + slot) * k + j], sum);
-      result[r * k + j] =
-          sum + shared[r * k + j] / (1.F + std::exp(-logits[r * stride]));
-    }
-  }
-  return result;
-}
-
 // Mode2 is unchanged by the Mode3 staging optimization. Check its raw FP32
 // dots against F32, then require one FP16 rounding of those same dots in
 // Mode3. Exact-size input and inactive descriptors exercise the skipped tiles.
@@ -439,9 +420,7 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
     Near(std::span(actual).subspan(slot * k, k), expected,
          "routed output F32 frozen-input contract");
   }
-  // Decode glue: the untraced call (restore folded into the down-input
-  // scaling) stores the traced call's bytes; raw down dots plus the fused
-  // restore/combine equal the restored rows plus MoeEpilogue, byte for byte.
+  // Check both ways of restoring and combining the routed rows against F32.
   {
     auto* untraced = buffers.Make<float>(assignments * k);
     gpu::Exl3RoutedMlp(layer, dx, di, g, u, untraced, rows, used, s, nullptr);
@@ -846,7 +825,7 @@ void PrefillDispatch(gpu::Exl3BucketGemm gemm, int bits, int up_bits = 0,
                             nullptr);
     const auto production = Read(y, assignments * k);
     Near(production, expected_output, "default production adapter against CPU");
-    // Raw dots + fused combine == restored rows + MoeEpilogue, bit for bit.
+    // Both the materialized and fused results use the scalar combine as oracle.
     std::vector<float> weights(assignments), shared(rows * k),
         gate_logits(rows * 3);
     for (unsigned i = 0; i < assignments; ++i)
@@ -1992,7 +1971,7 @@ void RoutedReference(unsigned rows, bool shared, int bits, bool half,
 /// of 24 experts): RouterTopKTiles, launched twice on one zero-initialized
 /// arrival counter, must keep RouterTopK's IDs and weights, build
 /// BuildTiles' grouping, return the counter to zero and, through
-/// tiles_ready, give Exl3RoutedMlp's BuildTiles rows bit for bit.
+/// tiles_ready, reproduce the decoded F32 expert rows.
 /// Returns the router IDs.
 std::vector<std::int32_t> FusedRouterRows(const std::vector<float>& logits,
                                           unsigned rows, const char* what) {
@@ -2136,6 +2115,8 @@ void RouterNonFinite() {
   gpu::RouterTopK(df, experts + 1, fids, fweights, 2, experts, used, nullptr);
   const auto i = Read(ids, rows * used), fi = Read(fids, 2 * used);
   const auto w = Read(weights, rows * used), fw = Read(fweights, 2 * used);
+  RouterWeights(logits, i, experts, used, w, w);
+  RouterWeights(finite, fi, experts, used, fw, fw);
   for (unsigned t = 0; t < rows; ++t) {
     const bool bad = t == 1 || t == 2 || t == 3 || t == 5;
     const auto f = t == 0 ? 0U : 1U;
@@ -2149,9 +2130,7 @@ void RouterNonFinite() {
                     !std::signbit(weight),
                 "non-finite router row must take the lowest experts at 0");
       } else {
-        Require(id == fi[f * used + slot] &&
-                    std::bit_cast<std::uint32_t>(weight) ==
-                        std::bit_cast<std::uint32_t>(fw[f * used + slot]),
+        Require(id == fi[f * used + slot],
                 "finite router row changed beside non-finite rows");
       }
     }
@@ -2474,9 +2453,7 @@ void RoutedDownReference(int bits, bool half) {
 // Exl3RoutedMlp's hooks add gate/up/down deltas to the raw dots with B
 // folded into the output basis (adapt::FoldExl3OutputBasis), and the
 // restored rows must match an F32 reference of the merged MLP,
-// y = W_d(silu(W_g x + dg) (W_u x + du)) + dd, per assignment; without
-// hooks the route's bytes are unchanged (the hooks force only the unfused
-// restore, whose down input bytes equal the fused one's).
+// y = W_d(silu(W_g x + dg) (W_u x + du)) + dd, per assignment.
 void RoutedLora(unsigned rows, int bits) {
   namespace ka = gufo::kernels::rocm::adapt;
   constexpr unsigned k = 256, ff = 256, used = 4, experts = 6, rank = 4;

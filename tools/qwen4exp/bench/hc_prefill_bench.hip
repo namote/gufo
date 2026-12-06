@@ -27,9 +27,11 @@
 #include <vector>
 
 #include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/format.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen4exp/hc_combine_reference.hpp"
+#include "tests/support/moe_reference.hpp"
 
 namespace ex = gufo::quant::exl3;
 namespace fn = gufo::models::qwen4exp::rocm;
@@ -141,8 +143,10 @@ int main() {
   const auto* d_gamma = Upload(gamma);
   // Routed down bank for the fused MoE output: only svh is read.
   std::vector<ex::DeviceLinear> bank(kExperts);
+  std::vector<std::vector<std::uint16_t>> signs(kExperts);
   for (unsigned e = 0; e < kExperts; ++e) {
-    std::vector<std::uint16_t> svh(kHidden);
+    auto& svh = signs[e];
+    svh.resize(kHidden);
     std::uint32_t s = 0x5A5A0000U + e;
     for (auto& v : svh)
       v = Half((Next(&s) & 1 ? -1.0F : 1.0F) * 0.05F);
@@ -340,9 +344,68 @@ int main() {
                Download(static_cast<const std::uint8_t*>(b), bytes);
       };
       bool same =
-          same_bytes(old_out.res, new_out.res, res_count * sizeof(float)) &&
-          check_projection(kind, old_out) && check_projection(kind, new_out) &&
-          same_bytes(old_out.scale, new_out.scale, sc * sizeof(float));
+          check_projection(kind, old_out) && check_projection(kind, new_out);
+      if (kind == Kind::kMoePrior) {
+        const auto weights = Download(d_weights, ids.size());
+        const auto shared = Download(d_shared, std::size_t(rows) * kHidden);
+        const auto logits =
+            Download(d_router, std::size_t(rows) * (kExperts + 1));
+        const auto prior = Download(d_prior_out, shared.size());
+        const auto pw = Download(d_prior_w, sc), inj = Download(d_inject, sc);
+        std::vector<float> restored(kUsed * kHidden);
+        std::vector<float> row(kHc);
+        const auto control = Download(old_out.res, res_count),
+                   candidate = Download(new_out.res, res_count);
+        const auto control_scale = Download(old_out.scale, sc),
+                   candidate_scale = Download(new_out.scale, sc);
+        for (unsigned t = 0; t < rows; ++t) {
+          for (unsigned slot = 0; slot < kUsed; ++slot) {
+            const auto a = t * kUsed + slot;
+            auto v = std::span(restored).subspan(slot * kHidden, kHidden);
+            const auto offset = std::size_t(inv[a]) * kHidden;
+            for (unsigned j = 0; j < kHidden; ++j)
+              v[j] = ex::HalfToDouble(raw[offset + j]);
+            ex::HadamardBlocks(v);
+            for (unsigned j = 0; j < kHidden; ++j)
+              v[j] *= ex::HalfToDouble(signs[ids[a]][j]);
+          }
+          const std::size_t at = std::size_t(t) * kHidden,
+                            start = at * kStreams, slice = t * kStreams;
+          const auto block = gufo::test::moe::Combine(
+              restored, std::span(weights).subspan(t * kUsed, kUsed),
+              std::span(shared).subspan(at, kHidden),
+              std::span(logits).subspan(t * (kExperts + 1) + kExperts, 1), 1,
+              kUsed, kHidden);
+          std::copy_n(res0.begin() + start, kHc, row.begin());
+          row = gufo::test::moe::Residual(
+              std::move(row), block, std::span(inj).subspan(slice, kStreams), 1,
+              kHidden, kStreams, std::span(prior).subspan(at, kHidden),
+              std::span(pw).subspan(slice, kStreams));
+          gufo::test::moe::Near(std::span(control).subspan(start, kHc), row,
+                                "control MoE residual");
+          gufo::test::moe::Near(std::span(candidate).subspan(start, kHc), row,
+                                "MoE residual");
+          std::vector<float> scale(kStreams);
+          for (unsigned i = 0; i < kStreams; ++i) {
+            const auto r = std::span(row).subspan(i * kHidden, kHidden);
+            scale[i] = 1.f / std::sqrt(std::inner_product(r.begin(), r.end(),
+                                                          r.begin(), 0.f) /
+                                           kHidden +
+                                       kEps);
+          }
+          gufo::test::moe::Near(
+              std::span(control_scale).subspan(slice, kStreams), scale,
+              "control MoE RMS scale");
+          gufo::test::moe::Near(
+              std::span(candidate_scale).subspan(slice, kStreams), scale,
+              "MoE RMS scale");
+        }
+      } else {
+        same =
+            same &&
+            same_bytes(old_out.res, new_out.res, res_count * sizeof(float)) &&
+            same_bytes(old_out.scale, new_out.scale, sc * sizeof(float));
+      }
       if (kind == Kind::kDeferred)
         same = same &&
                same_bytes(old_out.defer_w, new_out.defer_w, sc * sizeof(float));

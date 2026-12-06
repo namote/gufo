@@ -135,7 +135,7 @@ inline void CheckDecodeLaunches() {
             expect({"RouteGroup"_op, "QuantExpertInput"_op, "GroupedGate"_op,
                     "QuantExpertActivation"_op, "GroupedDown"_op});
           else
-            expect({"FusedExperts"_op});
+            expect({"ExpertGate"_op, "ExpertDown"_op});
           expect({"SaveResidual"_op});
         }
         layer = 24;

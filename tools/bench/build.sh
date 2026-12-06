@@ -86,14 +86,17 @@ for t in "${targets[@]}"; do
     native_sources+=(
       src/kernels/rocm/attention/split_wave64.hip)
   fi
+  if [[ "$src" -ef tools/bench/inkling2_nvfp4_moe_bench.hip ]]; then
+    wave32_sources+=(src/kernels/rocm/moe/{group,low_bit}.hip)
+  fi
   experiments=tools/qwen4exp/bench/experiments
   case "$relative_src" in
     "$experiments/moe_glue_bench.hip"|"$experiments/moe_combine_bench.hip"|"$experiments/routed_gemv_bench.hip")
       compile+=(-DENGINE_ENABLE_HIP=1)
-      wave32_sources+=(src/core/quant/exl3/{prefill,gemv}.hip)
+      wave32_sources+=(src/core/quant/exl3/{prefill,gemv}.hip src/kernels/rocm/moe/group.hip)
       cpu_sources+=(src/core/quant/exl3/format.cpp)
       if [[ "$relative_src" == "$experiments/moe_combine_bench.hip" ]]; then
-        wave32_sources+=(src/models/qwen4exp/kernels/rocm/moe_glue.hip.cpp)
+        wave32_sources+=(src/kernels/rocm/moe/route.hip)
       fi ;;
     "$experiments/prefill_tile_variants_bench.hip"|"$experiments/dense_decode_verify_bench.hip")
       compile+=(-DENGINE_ENABLE_HIP=1)

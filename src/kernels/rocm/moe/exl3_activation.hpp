@@ -14,7 +14,7 @@ __device__ __forceinline__ void Store(Half4Bits bits, Half4Bits* destination) {
   if constexpr (Streaming)
     __builtin_nontemporal_store(bits, destination);
   else
-    *destination = bits;
+    __builtin_memcpy(destination, &bits, sizeof(bits));
 }
 
 // Scale only the already-rounded FP16 values. min/max are absolute FP16
@@ -118,10 +118,26 @@ __device__ __forceinline__ unsigned BucketExpert(const unsigned* offsets,
   return lo;
 }
 
-// RotateGateUpBuckets per token: each 128-wide segment of a token's row is
-// read once and rotated for each of its `used` assignments (with that
-// expert's suh) into the assignment's packed row, found through the inverse
-// slot map. The same arithmetic per element; 1/used of the gathered reads.
+// The kernels below address either original assignment order or expert-packed
+// order. The inverse map lets token-ordered prefill coalesce the input reads.
+struct AssignedRows {
+  const int* ids;
+  unsigned size;
+  __device__ unsigned Count() const { return size; }
+  __device__ unsigned Expert(unsigned row) const { return ids[row]; }
+  __device__ unsigned Slot(unsigned row) const { return row; }
+};
+struct PackedRows {
+  const unsigned* offsets;
+  const int* slots;
+  unsigned experts;
+  __device__ unsigned Count() const { return offsets[experts]; }
+  __device__ unsigned Expert(unsigned row) const {
+    return BucketExpert(offsets, experts, row);
+  }
+  __device__ unsigned Slot(unsigned row) const { return slots[row]; }
+};
+
 template<bool Streaming>
 __global__ __launch_bounds__(256) void RotateGateUpTokens(
     const DeviceLinear* gate, const DeviceLinear* up,
@@ -172,39 +188,50 @@ __global__ __launch_bounds__(256) void RotateGateUpTokens(
   }
 }
 
-// RestoreActivateRotateBuckets<_Float16> and ScaleDownRows in one pass: one
-// block per packed row (a wave per 128-wide segment) forms the FP16 down
-// input in registers, reduces its magnitude range over the row exactly as
-// ScaleDownRows does on the stored halves, and stores the scaled halves once.
-template<bool Streaming>
-__global__ __launch_bounds__(1024) void RestoreActivateScaleBuckets(
+// A wave restores the two projected H128 segments, computes SwiGLU and
+// rotates into the down projection. Scaling needs one block for the whole
+// row to choose a shared power of two before storing each rounded half.
+template<bool Scale, bool Streaming, class Raw, class Rows>
+__global__ __launch_bounds__(1024) void ActivateExpertRows(
     const DeviceLinear* gate, const DeviceLinear* up, const DeviceLinear* down,
-    const unsigned* offsets, unsigned experts, const _Float16* gate_y,
-    const _Float16* up_y, std::uint16_t* output, std::int32_t* exponents,
-    unsigned width) {
-  const unsigned row = blockIdx.x, lane = threadIdx.x % 32;
-  const unsigned wave = threadIdx.x / 32;
-  if (row >= offsets[experts])
-    return;
-  const unsigned lo = BucketExpert(offsets, experts, row);
-  const unsigned first = wave * 128 + lane * 4;
-  const auto* gs = reinterpret_cast<const _Float16*>(gate[lo].svh);
-  const auto* us = reinterpret_cast<const _Float16*>(up[lo].svh);
-  const auto* ds = reinterpret_cast<const _Float16*>(down[lo].suh);
-  const auto offset = std::size_t{row} * width + first;
-  float gv[4];
-  RotateActivation(gate_y + offset, up_y + offset, gs, us, ds, lane, first, gv);
-  std::uint16_t bits[4];
-  const int exponent = ScaleRotatedValues(gv, bits);
-  if (threadIdx.x == 0)
-    exponents[row] = exponent;
-  Half4Bits scaled_bits;
+    Rows rows, const Raw* gate_y, const Raw* up_y, std::uint16_t* output,
+    std::int32_t* exponents, unsigned width, float* activation) {
+  const unsigned lane = threadIdx.x % 32;
+  const unsigned first =
+      (Scale ? threadIdx.x / 32 : blockIdx.x) * 128 + lane * 4;
+  const auto count = rows.Count();
+  for (unsigned row = Scale ? blockIdx.x : blockIdx.y; row < count;
+       row += Scale ? gridDim.x : gridDim.y) {
+    const auto e = rows.Expert(row);
+    const auto offset = std::size_t{row} * width + first;
+    float values[4];
+    RotateActivation(gate_y + offset, up_y + offset,
+                     reinterpret_cast<const _Float16*>(gate[e].svh),
+                     reinterpret_cast<const _Float16*>(up[e].svh),
+                     reinterpret_cast<const _Float16*>(down[e].suh), lane,
+                     first, values, activation ? activation + offset : nullptr);
+    Half4Bits packed;
+    if constexpr (Scale) {
+      std::uint16_t bits[4];
+      const int exponent = ScaleRotatedValues(values, bits);
+      if (threadIdx.x == 0)
+        exponents[row] = exponent;
 #pragma unroll
-  for (unsigned j = 0; j < 4; ++j)
-    scaled_bits[j] = exponent > 0 ? ScaleHalf(bits[j], exponent) : bits[j];
-  // Streaming store for the down GEMM that reads the rows next (see
-  // RotateGateUpTokens).
-  Store<Streaming>(scaled_bits, reinterpret_cast<Half4Bits*>(output + offset));
+      for (unsigned j = 0; j < 4; ++j)
+        packed[j] = ScaleHalf(bits[j], exponent);
+    } else {
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        float v = values[j];
+        asm volatile("" : "+v"(v));
+        packed[j] = __builtin_bit_cast(uint16_t, static_cast<_Float16>(v));
+      }
+    }
+    Store<Streaming>(packed, reinterpret_cast<Half4Bits*>(output + offset));
+    // Scaling assigns one whole row to each block, without striding rows.
+    if constexpr (Scale)
+      return;
+  }
 }
 
 }  // namespace gufo::quant::exl3::bucket

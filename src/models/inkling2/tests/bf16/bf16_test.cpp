@@ -1,3 +1,4 @@
+#include "src/kernels/rocm/moe/dispatch.hpp"
 // BF16 dense, expert, DSpark and WMMA projections against scalar products
 // of the stored weights and input activations. Use --quick for smaller batches.
 #include <hip/hip_runtime.h>
@@ -20,7 +21,6 @@
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
-#include "src/models/inkling2/mxfp8.hpp"
 
 namespace {
 
@@ -366,10 +366,11 @@ void TestMoe() {
         fs::RouteBuild(nullptr, dids, P, E, off, sorted);
         kk::MoeGemm(nullptr, kk::kTBF16, dw, sh.rows, sh.k, E, sc, dx, sh.k,
                     sh.gdiv, sorted, off, ref, sh.rows, P);
-        fs::MoeRouteGroup(nullptr, dids, P, mg);
+        fs::MoeRouteGroup(nullptr,
+                          ::gufo::hip::moe::ExpertRows(P / 8, E, 8, dids), mg);
         const fs::Bf16MoeGroups bg{mg.sorted, mg.ue, mg.ub, mg.un, mg.nd};
         fs::MoeGemvBf16(nullptr, dw, sh.rows, sh.k, sc, dx, sh.k, sh.gdiv, bg,
-                        std::min(E, P), got, sh.rows);
+                        E, P, got, sh.rows);
         const std::string what = "moe k" + std::to_string(sh.k) + " nb" +
                                  std::to_string(nb) + (scaled ? " scaled" : "");
         CheckDots(
@@ -468,8 +469,12 @@ Mx RandomMx(std::size_t rows, int k) {
     if ((c & 0x7F) == 0x7F)
       c ^= 1;
     m.q[i] = static_cast<std::uint8_t>(c);
-    m.bf[i] = static_cast<std::uint16_t>(gufo::models::inkling2::Mx8Bf16(
-        m.q[i], m.e[(i / k) * (k / 32) + (i % k) / 32]));
+    const int exponent = (c >> 3) & 15, fraction = c & 7;
+    const float value = exponent
+                            ? std::ldexp(1.F + fraction / 8.F, exponent - 7)
+                            : std::ldexp(float(fraction), -9);
+    m.bf[i] =
+        Bf16Bits(std::ldexp(c & 128 ? -value : value, int(m.e[i / 32]) - 127));
   }
   return m;
 }
@@ -498,14 +503,15 @@ void TestMoeMx() {
       mg.ub = Up(std::vector<int>(E, 0));
       mg.un = Up(std::vector<int>(E, 0));
       mg.nd = Up(std::vector<int>(1, 0));
-      fs::MoeRouteGroup(nullptr, dids, P, mg);
+      fs::MoeRouteGroup(nullptr,
+                        ::gufo::hip::moe::ExpertRows(P / 8, E, 8, dids), mg);
       const fs::Bf16MoeGroups bg{mg.sorted, mg.ue, mg.ub, mg.un, mg.nd};
       float* ref = Zeros(static_cast<std::size_t>(P) * rows);
       float* got = Zeros(static_cast<std::size_t>(P) * rows);
-      fs::MoeGemvBf16(nullptr, dbf, rows, k, nullptr, dx, k, gdiv, bg,
-                      std::min(E, P), ref, rows);
-      fs::MoeGemvBf16(nullptr, dq, rows, k, nullptr, dx, k, gdiv, bg,
-                      std::min(E, P), got, rows, de);
+      fs::MoeGemvBf16(nullptr, dbf, rows, k, nullptr, dx, k, gdiv, bg, E, P,
+                      ref, rows);
+      fs::MoeGemvBf16(nullptr, dq, rows, k, nullptr, dx, k, gdiv, bg, E, P, got,
+                      rows, de);
       const std::string what =
           "moe mxfp8 k" + std::to_string(k) + " nb" + std::to_string(nb);
       CheckDots(what, Down(ref, static_cast<std::size_t>(P) * rows),
@@ -688,9 +694,9 @@ void TestWmmaMulti() {
     (void)hipFree(p);
 }
 
-double SituHost(double g, double u) {
-  return 4.0 * std::tanh(g / 4.0) * (1.0 / (1.0 + std::exp(-g))) *
-         (25.0 * std::tanh(u / 25.0));
+float SituHost(float g, float u) {
+  return 4.F * std::tanh(g / 4.F) / (1.F + std::exp(-g)) *
+         (25.F * std::tanh(u / 25.F));
 }
 
 void TestWmmaMoe(bool quick) {
@@ -724,7 +730,6 @@ void TestWmmaMoe(bool quick) {
     fs::MoeWs ws{};
     const int max_items = P / 32 + 128 + 8;
     auto ints = [](std::size_t c) { return static_cast<int*>(Raw(c * 4)); };
-    ws.cnt = ints(128);
     ws.goff = ints(129);
     ws.fill = ints(128);
     ws.nitems = ints(1);
@@ -742,13 +747,17 @@ void TestWmmaMoe(bool quick) {
            {std::pair{32, false}, std::pair{128, false}, std::pair{32, true},
             std::pair{128, true}}) {
         float* ye = Zeros(static_cast<std::size_t>(P) * K);
-        fs::MoeRoute(nullptr, dids, dwt, P, tile, ws);
+        fs::MoeRoute(nullptr, ::gufo::hip::moe::ExpertRows(P / 8, kE, 8, dids),
+                     dwt, tile, ws);
         fs::SplitBf16(nullptr, dx, K, n, K, nt, hpl);
         const int items = (P + tile - 1) / tile + 128;
         fs::MoeGuBf16Wmma(nullptr, mx ? gq : gb, mx ? ge : nullptr, nullptr,
-                          hpl, n, nt, ws, items, tile, apl, P, 4.f, 25.f);
+                          hpl, n, nt, ws, items, tile, apl, P, 4.f, 25.f, 1152,
+                          2304,
+                          ::gufo::hip::moe::ExpertRows(n, kE, 8, nullptr));
         fs::MoeDownBf16Wmma(nullptr, mx ? dq : db, mx ? de : nullptr, nullptr,
-                            apl, P, nt, ws, items, tile, ye);
+                            apl, P, nt, ws, items, tile, ye, 1152, 2304,
+                            ::gufo::hip::moe::ExpertRows(n, kE, 8, nullptr));
         outs.push_back(Down(ye, static_cast<std::size_t>(P) * K));
         (void)hipFree(ye);
       }
@@ -756,37 +765,45 @@ void TestWmmaMoe(bool quick) {
           "wmma moe n" + std::to_string(n) + " nt" + std::to_string(nt);
       std::vector<float> partial;
       {
-        // the per-expert scale path: a scale of 1 gives the same bits
+        // Explicit unit expert scales exercise the stored-scale path.
         const float* ones = Up(std::vector<float>(kE, 1.f));
         float* ye = Zeros(static_cast<std::size_t>(P) * K);
-        fs::MoeRoute(nullptr, dids, dwt, P, 32, ws);
+        fs::MoeRoute(nullptr, ::gufo::hip::moe::ExpertRows(P / 8, kE, 8, dids),
+                     dwt, 32, ws);
         fs::SplitBf16(nullptr, dx, K, n, K, nt, hpl);
         const int items = (P + 31) / 32 + 128;
         fs::MoeGuBf16Wmma(nullptr, gb, nullptr, ones, hpl, n, nt, ws, items, 32,
-                          apl, P, 4.f, 25.f);
+                          apl, P, 4.f, 25.f, 1152, 2304,
+                          ::gufo::hip::moe::ExpertRows(n, kE, 8, nullptr));
         fs::MoeDownBf16Wmma(nullptr, db, nullptr, ones, apl, P, nt, ws, items,
-                            32, ye);
+                            32, ye, 1152, 2304,
+                            ::gufo::hip::moe::ExpertRows(n, kE, 8, nullptr));
         outs.push_back(Down(ye, static_cast<std::size_t>(P) * K));
         (void)hipFree(ye);
         (void)hipFree(const_cast<float*>(ones));
       }
       {
         // tokens [2, n - 1) as their own ubatch (fresh routing, other sorted
-        // positions): each pair row equals the full ubatch's
+        // positions), scored with the original token and slot.
         const int a = 2, m = n - 3, Pm = 8 * m;
         float* ye = Zeros(static_cast<std::size_t>(Pm) * K);
-        fs::MoeRoute(nullptr, dids + 8 * a, dwt + 8 * a, Pm, 32, ws);
+        fs::MoeRoute(nullptr,
+                     ::gufo::hip::moe::ExpertRows(Pm / 8, kE, 8, dids + 8 * a),
+                     dwt + 8 * a, 32, ws);
         fs::SplitBf16(nullptr, dx + static_cast<std::size_t>(a) * K, K, m, K,
                       nt, hpl);
         const int items = (Pm + 31) / 32 + 128;
         fs::MoeGuBf16Wmma(nullptr, gb, nullptr, nullptr, hpl, m, nt, ws, items,
-                          32, apl, Pm, 4.f, 25.f);
+                          32, apl, Pm, 4.f, 25.f, 1152, 2304,
+                          ::gufo::hip::moe::ExpertRows(m, kE, 8, nullptr));
         fs::MoeDownBf16Wmma(nullptr, db, nullptr, nullptr, apl, Pm, nt, ws,
-                            items, 32, ye);
+                            items, 32, ye, 1152, 2304,
+                            ::gufo::hip::moe::ExpertRows(m, kE, 8, nullptr));
         partial = Down(ye, static_cast<std::size_t>(Pm) * K);
         (void)hipFree(ye);
       }
-      // FP64 reference of a few pairs: w * down(situ(gate, up))
+      // F32 reference on sampled pairs and all disagreements: w *
+      // down(situ(gate, up)).
       int bad = 0;
       double worst = 0;
       for (int pr = 0; pr < P; ++pr) {
@@ -806,33 +823,26 @@ void TestWmmaMoe(bool quick) {
         if (channels.empty())
           continue;
         const int t = pr / 8, e = ids[pr];
-        std::vector<double> act(FF);
+        std::vector<float> act(FF);
         double act_abs = 0;
         for (int j = 0; j < FF; ++j) {
-          double g = 0, u = 0;
+          float g = 0, u = 0;
+          const auto at = (std::size_t(e) * 2 * FF + j) * K;
           for (int i = 0; i < K; ++i) {
-            const double xi = x[static_cast<std::size_t>(t) * K + i];
-            g +=
-                Bf16Value(
-                    gu.bf[(static_cast<std::size_t>(e) * 2 * FF + j) * K + i]) *
-                xi;
-            u += Bf16Value(
-                     gu.bf[(static_cast<std::size_t>(e) * 2 * FF + FF + j) * K +
-                           i]) *
-                 xi;
+            const float xi = x[std::size_t(t) * K + i];
+            g = std::fma(Bf16Value(gu.bf[at + i]), xi, g);
+            u = std::fma(Bf16Value(gu.bf[at + FF * K + i]), xi, u);
           }
           act[j] = SituHost(g, u);
           act_abs += std::fabs(act[j]);
         }
         for (const int r : channels) {
-          double a = 0, s = 0;
+          float a = 0;
+          double s = 0;
           for (int j = 0; j < FF; ++j) {
-            const double p =
-                Bf16Value(
-                    dn.bf[(static_cast<std::size_t>(e) * K + r) * FF + j]) *
-                act[j];
-            a += p;
-            s += std::fabs(p);
+            const float w = Bf16Value(dn.bf[(std::size_t(e) * K + r) * FF + j]);
+            a = std::fma(w, act[j], a);
+            s += std::abs(double(w) * act[j]);
           }
           a *= wt[pr];
           s *= wt[pr];
@@ -859,11 +869,11 @@ void TestWmmaMoe(bool quick) {
         ++g_failures;
     }
     for (void* p :
-         {static_cast<void*>(ws.cnt), static_cast<void*>(ws.goff),
-          static_cast<void*>(ws.fill), static_cast<void*>(ws.nitems),
-          static_cast<void*>(ws.item_e), static_cast<void*>(ws.item_start),
-          static_cast<void*>(ws.item_n), static_cast<void*>(ws.postok),
-          static_cast<void*>(ws.pair), static_cast<void*>(ws.posw), hpl, apl,
+         {static_cast<void*>(ws.goff), static_cast<void*>(ws.fill),
+          static_cast<void*>(ws.nitems), static_cast<void*>(ws.item_e),
+          static_cast<void*>(ws.item_start), static_cast<void*>(ws.item_n),
+          static_cast<void*>(ws.postok), static_cast<void*>(ws.pair),
+          static_cast<void*>(ws.posw), hpl, apl,
           static_cast<void*>(const_cast<float*>(dx)),
           static_cast<void*>(const_cast<int*>(dids)),
           static_cast<void*>(const_cast<float*>(dwt))})

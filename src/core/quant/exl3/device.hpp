@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "src/core/quant/exl3/codes.hpp"
+#include "src/kernels/rocm/moe/group_types.hpp"
 
 namespace gufo::quant::exl3 {
 
@@ -68,10 +69,7 @@ struct ExpertBank {
   const ExpertFormat* format;
 };
 
-struct Exl3RouteTile {
-  std::uint32_t expert, count;
-  std::uint32_t slots[8];
-};
+using Exl3RouteTile = hip::moe::RouteTile;
 
 struct ExpertMlp {
   ExpertBank gate, up, down;

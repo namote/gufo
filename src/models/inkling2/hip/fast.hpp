@@ -1,17 +1,17 @@
-// Fast kernels for the Inkling 2 Mini forward pass: the
-// validated lab kernels (ext/lab: GEMV, fused projections, router, SITU MoE,
-// split-K attention, WMMA grouped GEMMs) integrated into the engine, plus the
-// small fused per-visit ops. MIT. Weight formats with a fast path: Q8_0 (dense,
-// experts) and NVFP4 (experts). The engine falls back to the simple kernels of
-// kernels.hpp for every other type.
+// Fast forward launchers for Inkling 2 Mini. The visit-specific mix and
+// controller kernels originate from ext/lab (MIT). MoE routing, expert tiles
+// and output reduction use the shared ROCm MoE operators.
 #pragma once
-
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kernels/rocm/moe/low_bit.hpp"
+
 namespace gufo::models::inkling2::fast {
+using ExpertMap = ::gufo::hip::moe::Rows;
 
 /// Device table entry of one visit slot of a session (KV cache and conv
 /// history). The engine keeps one table on the device that is overwritten from
@@ -59,20 +59,17 @@ void ProjMulti(hipStream_t s, const ProjSpec& p, int k, const float* x,
 /// with k divisible by 32. Batched: x = [nb][k] contiguous, y = [nb][m].
 void GemvQ8(hipStream_t s, int k, const void* w, const float* x, float* y,
             int m, float softcap, int nb = 1);
-/// F32 (or F16 when `half`) [128][2304] router: logits workspace [nb][128],
-/// counter [nb] (zero, self-resetting), ids / wts [nb][8], x [nb][2304].
+/// F32 (or BF16 when `half`) [experts][k] router: logits workspace
+/// [nb][experts], counter [nb] (zero, self-resetting), ids / wts [nb][used], x
+/// [nb][k].
 void Router(hipStream_t s, const void* w, const float* bias, const float* x,
             float* logit_ws, unsigned* counter, int* ids, float* wts,
-            float rscale, int nb = 1, bool half = false);
-/// Batched: x [nb][2304], ids [nb][8], a [nb * 8][ff]. One block row per
+            float rscale, int nb, int experts, int k, int used, bool half);
+/// Batched: x [tokens][k], ids [tokens][used], a [pairs][ff]. One block row per
 /// (token, slot) pair.
 void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
-           const float* x, const int* ids, float* a, int ff, float beta,
-           float lb, int nb = 1);
-/// Same maths with one block row per (token, expert) pair: yp [nb][8][d]
-/// weighted partial outputs that the next ConvResid adds in slot order
-/// (ConvResidArgs::nsum = 8). Smaller blocks (one expert's activations to
-/// quantise).
+           const float* x, ExpertMap map, float* a, int ff, int k, float beta,
+           float lb);
 /// Wide steps (9 to 64 tokens) through int8 WMMA, with the outputs of
 /// ProjMulti / GemvQ8: the inputs are first quantized by
 /// QuantRows (`per` inputs a token, token stride ldt floats) into qa
@@ -89,39 +86,31 @@ void GemvMma(hipStream_t s, int k, const void* w, const void* qa,
 /// Pairs of a step grouped by expert (MoeRouteGroup), for MoeGuGrouped /
 /// MoeDownGrouped: the same outputs as MoeGu / MoeDownE, each expert's
 /// weights read once for all its pairs.
-struct MoeGroups {
-  int* sorted;  // [pairs]
-  int* ue;      // [128] used experts
-  int* ub;      // [128] start of each one's pairs in `sorted`
-  int* un;      // [128] its pair count
-  int* nd;      // [1] used experts
-  void* qx;     // the next grouped kernel's quantized inputs (MoeQuantGrouped)
-};
-void MoeRouteGroup(hipStream_t s, const int* ids, int pairs, MoeGroups g);
-/// Quantizes the nv inputs x [nv][k] (k = 2304: the tokens' MoE inputs; 1152:
-/// the pairs' activations) of the next grouped kernel into g.qx, once for all
-/// the blocks that read them. g.qx holds kMoeQuantBytes per pair.
-inline constexpr std::size_t kMoeQuantBytes = 2 * 1152 + 2 * 72 * 4;
+using MoeGroups = ::gufo::hip::moe::CompactRows;
+void MoeRouteGroup(hipStream_t s, ExpertMap map, MoeGroups g);
+/// The packed gate inputs and down activations share storage. Each row has
+/// two int8 planes and one F32 scale per 16 channels of each plane.
+inline constexpr std::size_t MoeQuantBytes(std::size_t tokens,
+                                           std::size_t hidden,
+                                           std::size_t pairs, std::size_t ff) {
+  const auto row_bytes = [](std::size_t k) {
+    return 2 * k + 2 * (k / 16) * sizeof(float);
+  };
+  return std::max(tokens * row_bytes(hidden), pairs * row_bytes(ff));
+}
 void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
                      MoeGroups g);
-/// a [pair][ff]: SITU(gate, up) of every pair, inputs from MoeQuantGrouped(k
-/// = 2304); `slots` >= used experts.
+/// SITU(gate, up) for every pair, using the packed input in g.qx.
 void MoeGuGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
-                  MoeGroups g, int slots, float* a, int ff, float beta,
-                  float lb);
-/// yp [pair][d]: weighted outputs, inputs from MoeQuantGrouped(k = 1152).
+                  MoeGroups g, ExpertMap map, float* a, int ff, int k,
+                  float beta, float lb);
+/// yp [pair][d]: weighted outputs, inputs from MoeQuantGrouped.
 void MoeDownGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
-                    MoeGroups g, int slots, const float* wts, float* yp, int d);
-/// MoeGu then MoeDownE (same outputs) in one launch for NVFP4 experts; cnt
-/// [2][nb * 8] (zero, self-resetting). False (nothing launched) for other
-/// formats.
-bool MoeGuDown(hipStream_t s, int fmt, const void* wgu, const float* gscale,
-               const void* wd, const float* dscale, const float* x,
-               const int* ids, const float* wts, float* a, float* yp,
-               unsigned* cnt, int ff, int d, float beta, float lb, int nb);
+                    MoeGroups g, ExpertMap map, const float* wts, float* yp,
+                    int d, int k);
 void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale,
-              const float* a, const int* ids, const float* wts, float* yp,
-              int d, int nb = 1);
+              const float* a, ExpertMap map, const float* wts, float* yp, int d,
+              int k);
 
 // ------------------------------------------------------------------ small
 // fused ops
@@ -322,8 +311,7 @@ struct GemmItems {  // work-item list for a dense GEMM over T tokens (built on
   int tile = 64;  // tokens per item: 64 or 128
 };
 struct MoeWs {  // device scratch of the expert grouping
-  int *cnt, *goff, *fill, *nitems, *item_e, *item_start, *item_n, *postok,
-      *pair;
+  int *goff, *fill, *nitems, *item_e, *item_start, *item_n, *postok, *pair;
   float* posw;
 };
 void CvtF16(hipStream_t s, const float* x, void* h, size_t n);
@@ -343,18 +331,18 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
 /// [T][k].
 void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah,
                float* out, const GemmItems& it);
-/// Groups the p = T*8 (token, slot) pairs by expert into work items of `tile`
-/// tokens.
-void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile,
+/// Groups the p = T*used (token, slot) pairs by expert into work items of
+/// `tile` tokens.
+void MoeRoute(hipStream_t s, ExpertMap map, const float* wts, int tile,
               const MoeWs& ws);
-void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w,
-                  const float* escale, const void* ah, void* act16,
-                  const MoeWs& ws, int max_items, float beta, float lb, int ff);
-/// Weighted output rows of every (token, slot) pair into `pairs` [ntok * 8][d];
-/// MoeTail sums them per token in slot order (deterministic).
-void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w,
-                    const float* escale, const void* act16, float* pairs,
-                    const MoeWs& ws, int max_items, int d);
+void MoeGuPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
+                  const void* ah, void* act16, const MoeWs& ws, ExpertMap map,
+                  int max_items, float beta, float lb, int ff, int k);
+/// Weighted output rows of every (token, slot) pair into `pairs` [ntok *
+/// used][d]; MoeTail sums them per token in slot order (deterministic).
+void MoeDownPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
+                    const void* act16, float* pairs, const MoeWs& ws,
+                    ExpertMap map, int max_items, int d, int k);
 
 struct PrefillAttn {
   int n, pos0, cap, swa;
@@ -382,12 +370,12 @@ void AttnPrefill(hipStream_t s, const PrefillAttn& a);
 /// `pairs`, with the convolution history `state` [c][3], which is then advanced
 /// by the t inputs.
 void MoeTail(hipStream_t s, const float* pairs, float* state, const float* w,
-             float* cur, int t, int c, float scale);
+             float* cur, int t, int c, int used, float scale);
 /// Captures the MoE post-convolution history after the first `t` tokens of
-/// `pairs` ([T][8][c]) without modifying `old_state`.
+/// `pairs` ([T][used][c]) without modifying `old_state`.
 void MoeTailStateCapture(hipStream_t s, const float* pairs,
-                         const float* old_state, float* dst_state, int t,
-                         int c);
+                         const float* old_state, float* dst_state, int t, int c,
+                         int used);
 /// cur[t] += post conv of x with the history `state`, which is then advanced
 /// (hip::Conv + ConvStateUpdate + Add in one pass).
 void ConvAdd(hipStream_t s, const float* x, float* state, const float* w,
@@ -426,14 +414,11 @@ struct CtlPJobs {
   int n;
 };
 void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps);
-/// logits[t][r] = W[r] . x[t] for the [128][2304] router (F32, or BF16 when
+/// logits[t][r] = W[r] . x[t] for the [experts][k] router (F32, or BF16 when
 /// `half`).
 void RouterPrefill(hipStream_t s, const void* w, const float* x, float* logits,
-                   int t, bool half = false);
-/// Sigmoid, biased top-8 and renormalisation of router logits [t][128] (wave
-/// per token).
-void TopkPrefill(hipStream_t s, const float* logits, const float* bias,
-                 int* ids, float* wts, int t, float rscale);
+                   int t, int experts, int k, bool half);
+
 /// out[t][r] = W[r] . x[t] (r < rows <= 64, K = 2304, W padded to 64 rows,
 /// F32).
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w,

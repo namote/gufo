@@ -76,7 +76,16 @@ __global__ __launch_bounds__(32 * RowWaves *
                 Tokens % (16 * TokenWaves) == 0);
   const auto tile = map.Get(blockIdx.x, Rows);
   using Tile = std::remove_cv_t<decltype(tile)>;
-  const unsigned t0 = blockIdx.y * Tokens, r0 = tile.first_row;
+  if (!tile.tokens)
+    return;
+  const unsigned t0 =
+                     [&] {
+                       if constexpr (requires { Tile::kGrouped; })
+                         return 0u;
+                       else
+                         return unsigned(blockIdx.y * Tokens);
+                     }(),
+                 r0 = tile.first_row;
   constexpr unsigned pitch = 40;
   __shared__ __attribute__((aligned(16))) std::uint16_t w[Rows][pitch],
       a[Tokens][pitch];

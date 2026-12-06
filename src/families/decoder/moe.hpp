@@ -4,8 +4,25 @@
 #include <compare>
 
 #include "src/families/decoder/blocks.hpp"
+#include "src/kernels/rocm/moe/dispatch.hpp"
 
 namespace gufo::families::decoder {
+
+// Each bound projection has one row-map argument. Its format-specific tile
+// product owns weight decoding; the plan chooses gate/down geometry at load.
+template<auto Product, bool Down = false>
+constexpr core::plan::Kernel ExpertKernel = [](void* context,
+                                               const core::plan::BoundLaunch&) {
+  using Frame = typename decltype(core::plan::MethodOwner(Product))::type;
+  auto& frame = *static_cast<Frame*>(context);
+  auto map = frame.ExpertRows();
+  if constexpr (Down)
+    map.input_divisor = 1;
+  const auto [channels, k] = frame.ExpertShape(Down);
+  return hip::moe::Dispatch(map, channels, k, [&](const hip::moe::Rows& rows) {
+    return (frame.*Product)(rows);
+  });
+};
 
 // Resident weights, available family kernels and workspace geometry.
 struct MoeFeatures {
@@ -65,8 +82,8 @@ struct MoeLayout {
   SharedDown shared_down;
   RoutedMlp routed;
   MoeFinish finish;
-  bool side, count, hints, wide_map, trim, fused_gate, stage_gate, tiled_input,
-      tiled_down, half_input, produce_half, tiles;
+  bool side, wide_map, trim, fused_gate, stage_gate, tiled_input, tiled_down,
+      half_input, produce_half, tiles;
   auto operator<=>(const MoeLayout&) const = default;
 };
 inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
@@ -141,8 +158,6 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
           routed,
           finish,
           side,
-          !only && hints,
-          hints,
           hints && wide_map,
           trim,
           dense && !f.shared_gate_terms,
@@ -186,12 +201,11 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     const core::plan::KernelTable& table) {
   using namespace core::plan;
   const Buffer x{"mix"}, ids{"ids", 0, Format::kI32}, logits{"router"},
-      weights{"weights"}, counts{"counts", 0, Format::kI32},
-      map{"tiles", 0, Format::kI32}, bucket{"bucket", 0, Format::kI32},
-      shared{"shared"}, up{"up"}, gate{"gate"}, act{"activation"},
-      half{"mix_half", 0, Format::kF16}, q8{"mix_q8", 0, Format::kQ8},
-      dh{"down", 0, Format::kF16}, df{"down"}, raw{"raw", 0, Format::kBytes},
-      result{"moe_result", 0, Format::kBytes};
+      weights{"weights"}, map{"tiles", 0, Format::kI32},
+      bucket{"bucket", 0, Format::kI32}, shared{"shared"}, up{"up"},
+      gate{"gate"}, act{"activation"}, half{"mix_half", 0, Format::kF16},
+      q8{"mix_q8", 0, Format::kQ8}, dh{"down", 0, Format::kF16}, df{"down"},
+      raw{"raw", 0, Format::kBytes}, result{"moe_result", 0, Format::kBytes};
   LaunchList graph{{x}, {result}, {}};
   auto add = [&](std::string_view name, std::initializer_list<Buffer> reads,
                  std::initializer_list<Buffer> writes, Lane lane = Lane::kMain,
@@ -203,8 +217,7 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   if (m.shared == SharedMlp::kDedicated)
     add("shared_prefill", {x}, {shared}, lane);
   if (m.router == MoeRouter::kReady) {
-    graph.inputs.insert(graph.inputs.end(),
-                        {ids, logits, weights, shared, counts});
+    graph.inputs.insert(graph.inputs.end(), {ids, logits, weights, shared});
   } else {
     // The decode router's GEMV + top-k fuse only for its eligible shape.
     if (m.produce_half)
@@ -216,8 +229,6 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       add("topk_tiles", {logits}, {ids, weights, map});
     else
       add("topk", {logits}, {ids, weights});
-    if (m.count)
-      add("expert_counts", {ids}, {counts});
     if (m.shared == SharedMlp::kFast)
       add("shared_fast", {x}, {shared}, lane);
     if (m.shared == SharedMlp::kDense) {
@@ -255,12 +266,6 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   }
   if (m.trim)
     add("final_row", {x, ids, weights, shared}, {x, ids, weights, shared});
-  if (m.hints) {
-    // A last-row catch-up starts with the counts of the full router pass.
-    if (!m.count && m.router != MoeRouter::kReady)
-      graph.inputs.push_back(counts);
-    add(m.wide_map ? "wide_map" : "tile_map", {counts}, {map});
-  }
   Mlp experts{};
   Buffer dots = df;
   const RowLaunch op{};
@@ -291,7 +296,7 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     case RoutedMlp::kWmma:
     case RoutedMlp::kWideWmma:
     case RoutedMlp::kAdaptedWmma: {
-      add("compact", {ids, counts}, {bucket});
+      add("compact", {ids}, {bucket, map});
       if (m.half_input && !m.produce_half)
         graph.inputs.push_back(half);
       else if (!m.half_input)

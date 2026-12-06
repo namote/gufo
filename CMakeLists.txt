@@ -366,11 +366,14 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/recurrent/delta_rows.hip
     src/kernels/rocm/recurrent/epilogue.hip
     src/kernels/rocm/kv/store.hip
-    src/kernels/rocm/ggml/indexed_half.hip
     src/kernels/rocm/ggml/projection.hip
     src/kernels/rocm/ggml/rows.hip
     src/kernels/rocm/ggml/sketch.hip
-    src/core/quant/exl3/experts.hip
+    src/kernels/rocm/moe/exl3.hip
+    src/kernels/rocm/moe/group.hip
+    src/kernels/rocm/moe/route.hip
+    src/kernels/rocm/moe/low_bit.hip
+    src/kernels/rocm/moe/half.hip
     src/core/quant/exl3/group_args.hip
     src/core/quant/exl3/prefill.hip
     src/core/quant/exl3/gemv.hip

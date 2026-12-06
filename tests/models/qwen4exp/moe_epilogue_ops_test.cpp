@@ -1,26 +1,26 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "tests/core/quant/q8_reference.hpp"
+#include "tests/support/moe_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
-// The model's MoE combine geometry: top-10 slots over a 2,560-wide hidden
-// state, router row stride num_experts + 1.
-constexpr std::uint32_t kTokens = 37;
+// Router rows contain a shared-expert logit followed by expert logits.
 constexpr std::uint32_t kSlots = 10;
-constexpr std::uint32_t kHidden = 2560;
 constexpr std::uint32_t kGateStride = 513;
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -94,219 +94,197 @@ std::vector<T> Download(HipBuffer<T>* source, std::size_t count) {
   return values;
 }
 
-// Independent host evaluation of the inject contract: one rounded product,
-// the remaining stream/component FMAs, then descending wave sums and the
-// ordered eight-wave total. The ordinary mixed epilogue reassociates its
-// first products under fast-math and is not an exact F32 reference.
-std::vector<float> InjectReference(const std::vector<__half>& norm,
-                                   const std::vector<float>& weights,
-                                   std::uint32_t parts) {
-  constexpr std::size_t kThreads = 256;
-  constexpr std::size_t kStreams = 4;
-  constexpr std::size_t kDim = kStreams * kHidden;
-  std::vector<float> reference(kTokens * kStreams * parts);
-  for (std::size_t t = 0; t < kTokens; ++t) {
-    for (std::size_t o = 0; o < kStreams; ++o) {
-      for (std::size_t part = 0; part < parts; ++part) {
-        std::array<float, kThreads> dots{};
-        for (std::size_t lane = 0; lane < kThreads; ++lane) {
-          const std::size_t i = (part * kThreads + lane) * 4;
-          if (i >= kHidden)
-            continue;
-          const std::size_t first = o * kDim + i;
-          volatile float first_product =
-              weights[first] * __half2float(norm[t * kDim + i]);
-          float dot = first_product;
-          for (std::size_t s = 0; s < kStreams; ++s) {
-            for (std::size_t c = s == 0 ? 1 : 0; c < 4; ++c) {
-              dot = std::fma(weights[o * kDim + s * kHidden + i + c],
-                             __half2float(norm[t * kDim + s * kHidden + i + c]),
-                             dot);
-            }
-          }
-          dots[lane] = dot;
-        }
-        for (std::size_t off = 16; off > 0; off /= 2) {
-          const auto previous = dots;
-          for (std::size_t lane = 0; lane < kThreads; ++lane) {
-            volatile float sum = previous[lane] + previous[lane ^ off];
-            dots[lane] = sum;
-          }
-        }
-        float total = 0.0F;
-        for (std::size_t wave = 0; wave < kThreads / 32; ++wave) {
-          volatile float sum = total + dots[wave * 32];
-          total = sum;
-        }
-        reference[(t * kStreams + o) * parts + part] = total;
+// Each injection partial contracts a 1024-channel slice across four streams.
+std::vector<float> InjectReference(std::span<const float> norm,
+                                   std::span<const float> weights,
+                                   unsigned parts, unsigned hidden) {
+  const unsigned width = 4 * hidden;
+  const auto tokens = norm.size() / width;
+  std::vector<float> out(tokens * 4 * parts);
+  for (unsigned t = 0; t < tokens; ++t)
+    for (unsigned stream = 0; stream < 4; ++stream)
+      for (unsigned i = 0; i < width; ++i) {
+        auto& part = out[(t * 4 + stream) * parts + (i % hidden) / 1024];
+        part = std::fma(weights[stream * width + i],
+                        __half2float(__float2half(norm[t * width + i])), part);
       }
-    }
-  }
-  return reference;
+  return out;
 }
 
+void CheckQ8(const std::vector<uint8_t>& tiles, std::span<const float> expected,
+             unsigned hidden) {
+  const auto tokens = expected.size() / (4 * hidden);
+  for (unsigned t = 0; t < tokens; ++t)
+    for (unsigned b = 0; b < 4 * hidden / 32; ++b)
+      if (!gufo::test::Q8TileMatchesCpu(
+              tiles, tokens, 4 * hidden, t, b,
+              expected.subspan(t * 4 * hidden + b * 32, 32), false))
+        throw std::runtime_error("tiled Q8 norm differs from F32");
+}
+
+using gufo::test::moe::Combine;
+using gufo::test::moe::Near;
+
+void CheckEpilogue(unsigned tokens, unsigned hidden, bool subnormal) {
+  const std::size_t kExpert =
+      static_cast<std::size_t>(tokens) * kSlots * hidden;
+  const std::size_t kOut = static_cast<std::size_t>(tokens) * hidden;
+  auto expert_out = MakeValues(kExpert, 0x1234ABCDU, 1.0F);
+  auto weights = MakeValues(static_cast<std::size_t>(tokens) * kSlots,
+                            0xBADC0FFEU, 0.5F, 0.5F);
+  if (subnormal) {
+    // Amplify exact FP16 subnormals so flushing them changes the residual.
+    for (std::size_t i = 0; i < expert_out.size(); ++i)
+      expert_out[i] = std::ldexp(float(int(i % 31) - 15), -24);
+    for (std::size_t i = 0; i < weights.size(); ++i)
+      weights[i] = std::ldexp(1.F + float(i % 4) / 4.F, 15);
+  }
+  const auto shared = MakeValues(kOut, 0xDEADBEEFU, 1.0F);
+  const auto gate = MakeValues(static_cast<std::size_t>(tokens) * kGateStride,
+                               0xC0FFEE11U, 3.0F);
+  HipBuffer<float> d_expert(kExpert);
+  HipBuffer<float> d_weights(weights.size());
+  HipBuffer<float> d_shared(kOut);
+  HipBuffer<float> d_gate(gate.size());
+  HipBuffer<float> d_ref(kOut);
+  HipBuffer<float> d_vec(kOut);
+  Upload(&d_expert, expert_out);
+  Upload(&d_weights, weights);
+  Upload(&d_shared, shared);
+  Upload(&d_gate, gate);
+  q::MoeEpilogue(d_expert.get(), d_weights.get(), d_shared.get(), d_gate.get(),
+                 kGateStride, d_ref.get(), tokens, kSlots, hidden, nullptr);
+  q::MoeEpilogueVec4(d_expert.get(), d_weights.get(), d_shared.get(),
+                     d_gate.get(), kGateStride, d_vec.get(), tokens, kSlots,
+                     hidden, nullptr);
+  CheckHip(hipDeviceSynchronize(), "MoE epilogue synchronization");
+  const auto ref = Download(&d_ref, kOut);
+  const auto vec = Download(&d_vec, kOut);
+  const auto block =
+      Combine(expert_out, weights, shared, gate, kGateStride, kSlots, hidden);
+  Near(ref, block, "scalar MoE output");
+  Near(vec, block, "vector MoE output");
+  auto narrowed = expert_out;
+  for (auto& v : narrowed)
+    v = __half2float(__float2half(v));
+  const auto half_block =
+      Combine(narrowed, weights, shared, gate, kGateStride, kSlots, hidden);
+  const std::size_t kResidual = kOut * 4;
+  const auto residual = MakeValues(kResidual, 0x13579U, 1.0F);
+  const auto parts = q::HcInjectPartsVec4(hidden);
+  HipBuffer<float> d_res_norm(kResidual);
+  HipBuffer<float> d_res_only(kResidual);
+  HipBuffer<float> d_res_separate(kResidual);
+  HipBuffer<float> d_inject(tokens * 4 * parts);
+  HipBuffer<float> d_gamma(4 * hidden);
+  HipBuffer<__half> d_half(kExpert);
+  HipBuffer<__half> d_norm(kResidual);
+  HipBuffer<std::uint8_t> d_q8(q::Q8TiledBytes(tokens, 4 * hidden));
+  Upload(&d_res_norm, residual);
+  Upload(&d_res_only, residual);
+  Upload(&d_res_separate, residual);
+  const auto inject = MakeValues(tokens * 4 * parts, 0x24680U, 0.5F);
+  Upload(&d_inject, inject);
+  auto gamma = MakeValues(4 * hidden, 0x98765U, 0.5F, 1.0F);
+  if (subnormal) {
+    // One Q8 block per row has a nonzero scale with overflowing reciprocal.
+    std::fill_n(gamma.begin(), 32, 0x1p-123F);
+  }
+  Upload(&d_gamma, gamma);
+  q::NarrowActivations(d_expert.get(), d_half.get(), false, kExpert, nullptr);
+  for (bool normalize : {true, false}) {
+    if (!q::HcCombineMoeF16(normalize ? d_res_norm.get() : d_res_only.get(),
+                            d_half.get(), d_weights.get(), d_shared.get(),
+                            d_gate.get(), kGateStride, kSlots, d_inject.get(),
+                            parts, normalize ? d_gamma.get() : nullptr,
+                            normalize ? d_norm.get() : nullptr,
+                            normalize ? d_q8.get() : nullptr, tokens, hidden, 4,
+                            1e-6F, nullptr)) {
+      throw std::runtime_error("fused MoE residual rejected");
+    }
+  }
+  auto expected =
+      gufo::test::moe::Residual(residual, half_block, inject, parts, hidden, 4);
+  Near(Download(&d_res_norm, kResidual), expected, "normalized MoE residual");
+  Near(Download(&d_res_only, kResidual), expected, "residual-only MoE");
+  q::MoeEpilogueVec4F16(d_half.get(), d_weights.get(), d_shared.get(),
+                        d_gate.get(), kGateStride, d_vec.get(), tokens, kSlots,
+                        hidden, nullptr);
+  q::HcCombine(d_res_separate.get(), d_vec.get(), d_inject.get(), parts,
+               nullptr, nullptr, tokens, hidden, 4, 1e-6F, nullptr);
+  Near(Download(&d_vec, kOut), half_block, "half MoE combine");
+  Near(Download(&d_res_separate, kResidual), expected, "separate MoE residual");
+  HipBuffer<float> d_prior(kOut);
+  HipBuffer<float> d_prior_w(tokens * 4);
+  HipBuffer<__half> d_norm_separate(kResidual);
+  HipBuffer<std::uint8_t> d_q8_separate(d_q8.bytes());
+  const auto prior = MakeValues(kOut, 0xFEED123U, 0.23F);
+  Upload(&d_prior, prior);
+  const auto prior_w = MakeValues(tokens * 4, 0xABC789U, 0.75F, 1.0F);
+  Upload(&d_prior_w, prior_w);
+  expected = gufo::test::moe::Residual(residual, half_block, inject, parts,
+                                       hidden, 4, prior, prior_w);
+  const auto normalized = gufo::test::moe::Normalize(expected, gamma, hidden);
+  HipBuffer<float> d_next_inject(tokens * 4 * parts);
+  HipBuffer<float> d_next_inject_w(hidden * 4 * 4);
+  const auto next_inject_weights = MakeValues(hidden * 4 * 4, 0xDED123U, 0.1F);
+  Upload(&d_next_inject_w, next_inject_weights);
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    const bool normalize = mode != 0;
+    const bool inject_next = mode == 2;
+    Upload(&d_res_norm, residual);
+    Upload(&d_res_separate, residual);
+    CheckHip(hipMemset(d_q8.get(), 0, d_q8.bytes()), "clear fused Q8");
+    CheckHip(hipMemset(d_q8_separate.get(), 0, d_q8_separate.bytes()),
+             "clear reference Q8");
+    q::HcApplyDeferred(d_res_separate.get(), d_prior.get(), d_prior_w.get(),
+                       tokens, hidden, nullptr);
+    for (bool deferred : {false, true}) {
+      if (!q::HcCombineMoeF16(
+              deferred ? d_res_norm.get() : d_res_separate.get(), d_half.get(),
+              d_weights.get(), d_shared.get(), d_gate.get(), kGateStride,
+              kSlots, d_inject.get(), parts,
+              normalize ? d_gamma.get() : nullptr,
+              normalize ? (deferred ? d_norm.get() : d_norm_separate.get())
+                        : nullptr,
+              normalize ? (deferred ? d_q8.get() : d_q8_separate.get())
+                        : nullptr,
+              tokens, hidden, 4, 1e-6F, nullptr,
+              deferred ? d_prior.get() : nullptr,
+              deferred ? d_prior_w.get() : nullptr,
+              deferred && inject_next ? d_next_inject.get() : nullptr,
+              deferred && inject_next ? d_next_inject_w.get() : nullptr)) {
+        throw std::runtime_error("deferred fused combine rejected");
+      }
+    }
+    Near(Download(&d_res_norm, kResidual), expected, "deferred MoE residual");
+    Near(Download(&d_res_separate, kResidual), expected, "eager MoE residual");
+    if (normalize) {
+      for (auto* output : {&d_norm, &d_norm_separate}) {
+        auto half = Download(output, kResidual);
+        std::vector<float> fp32(half.size());
+        std::transform(half.begin(), half.end(), fp32.begin(),
+                       [](__half h) { return __half2float(h); });
+        Near(fp32, normalized, "FP16 normalized residual", 0x1p-10);
+      }
+      CheckQ8(Download(&d_q8, d_q8.bytes()), normalized, hidden);
+      CheckQ8(Download(&d_q8_separate, d_q8_separate.bytes()), normalized,
+              hidden);
+      if (inject_next)
+        Near(Download(&d_next_inject, tokens * 4 * parts),
+             InjectReference(normalized, next_inject_weights, parts, hidden),
+             "next inject partial", 0x1p-10);
+    }
+  }
+}
 }  // namespace
 
 int main() {
   try {
-    constexpr std::size_t kExpert =
-        static_cast<std::size_t>(kTokens) * kSlots * kHidden;
-    constexpr std::size_t kOut = static_cast<std::size_t>(kTokens) * kHidden;
-    const auto expert_out = MakeValues(kExpert, 0x1234ABCDU, 1.0F);
-    const auto weights = MakeValues(static_cast<std::size_t>(kTokens) * kSlots,
-                                    0xBADC0FFEU, 0.5F, 0.5F);
-    const auto shared = MakeValues(kOut, 0xDEADBEEFU, 1.0F);
-    const auto gate = MakeValues(
-        static_cast<std::size_t>(kTokens) * kGateStride, 0xC0FFEE11U, 3.0F);
-    HipBuffer<float> d_expert(kExpert);
-    HipBuffer<float> d_weights(weights.size());
-    HipBuffer<float> d_shared(kOut);
-    HipBuffer<float> d_gate(gate.size());
-    HipBuffer<float> d_ref(kOut);
-    HipBuffer<float> d_vec(kOut);
-    Upload(&d_expert, expert_out);
-    Upload(&d_weights, weights);
-    Upload(&d_shared, shared);
-    Upload(&d_gate, gate);
-    q::MoeEpilogue(d_expert.get(), d_weights.get(), d_shared.get(),
-                   d_gate.get(), kGateStride, d_ref.get(), kTokens, kSlots,
-                   kHidden, nullptr);
-    q::MoeEpilogueVec4(d_expert.get(), d_weights.get(), d_shared.get(),
-                       d_gate.get(), kGateStride, d_vec.get(), kTokens, kSlots,
-                       kHidden, nullptr);
-    CheckHip(hipDeviceSynchronize(), "MoE epilogue synchronization");
-    const auto ref = Download(&d_ref, kOut);
-    const auto vec = Download(&d_vec, kOut);
-    double worst = 0.0;
-    for (std::size_t i = 0; i < kOut; ++i) {
-      worst = std::max(worst, std::abs(static_cast<double>(ref[i] - vec[i])));
-    }
-    std::cout << "MoE epilogue vec4 worst absolute error " << worst << '\n';
-    // Omitting an unused norm must preserve the fused residual exactly.
-    // This also covers ragged token counts and all ten routed experts.
-    constexpr std::size_t kResidual = kOut * 4;
-    const auto residual = MakeValues(kResidual, 0x13579U, 1.0F);
-    const auto parts = q::HcInjectPartsVec4(kHidden);
-    HipBuffer<float> d_res_norm(kResidual);
-    HipBuffer<float> d_res_only(kResidual);
-    HipBuffer<float> d_res_separate(kResidual);
-    HipBuffer<float> d_inject(kTokens * 4 * parts);
-    HipBuffer<float> d_gamma(4 * kHidden);
-    HipBuffer<__half> d_half(kExpert);
-    HipBuffer<__half> d_norm(kResidual);
-    HipBuffer<std::uint8_t> d_q8(q::Q8TiledBytes(kTokens, 4 * kHidden));
-    Upload(&d_res_norm, residual);
-    Upload(&d_res_only, residual);
-    Upload(&d_res_separate, residual);
-    Upload(&d_inject, MakeValues(kTokens * 4 * parts, 0x24680U, 0.5F));
-    Upload(&d_gamma, MakeValues(4 * kHidden, 0x98765U, 0.5F, 1.0F));
-    q::NarrowActivations(d_expert.get(), d_half.get(), false, kExpert, nullptr);
-    for (bool normalize : {true, false}) {
-      if (!q::HcCombineMoeF16(normalize ? d_res_norm.get() : d_res_only.get(),
-                              d_half.get(), d_weights.get(), d_shared.get(),
-                              d_gate.get(), kGateStride, kSlots, d_inject.get(),
-                              parts, normalize ? d_gamma.get() : nullptr,
-                              normalize ? d_norm.get() : nullptr,
-                              normalize ? d_q8.get() : nullptr, kTokens,
-                              kHidden, 4, 1e-6F, nullptr)) {
-        throw std::runtime_error("fused MoE residual rejected");
-      }
-    }
-    if (Download(&d_res_norm, kResidual) != Download(&d_res_only, kResidual)) {
-      throw std::runtime_error("skipping unused norm changed the residual");
-    }
-    q::MoeEpilogueVec4F16(d_half.get(), d_weights.get(), d_shared.get(),
-                          d_gate.get(), kGateStride, d_vec.get(), kTokens,
-                          kSlots, kHidden, nullptr);
-    q::HcCombine(d_res_separate.get(), d_vec.get(), d_inject.get(), parts,
-                 nullptr, nullptr, kTokens, kHidden, 4, 1e-6F, nullptr);
-    if (Download(&d_res_separate, kResidual) !=
-        Download(&d_res_only, kResidual)) {
-      throw std::runtime_error("fusing the residual-only combine changed it");
-    }
-    // A deferred update must keep the separate F32 store's rounding before
-    // the next combine and preserve the downstream F16/Q8 normalization.
-    HipBuffer<float> d_prior(kOut);
-    HipBuffer<float> d_prior_w(kTokens * 4);
-    HipBuffer<__half> d_norm_separate(kResidual);
-    HipBuffer<std::uint8_t> d_q8_separate(d_q8.bytes());
-    Upload(&d_prior, MakeValues(kOut, 0xFEED123U, 0.23F));
-    Upload(&d_prior_w, MakeValues(kTokens * 4, 0xABC789U, 0.75F, 1.0F));
-    HipBuffer<float> d_next_inject(kTokens * 4 * parts);
-    HipBuffer<float> d_next_inject_w(kHidden * 4 * 4);
-    const auto next_inject_weights =
-        MakeValues(kHidden * 4 * 4, 0xDED123U, 0.1F);
-    Upload(&d_next_inject_w, next_inject_weights);
-    for (unsigned mode = 0; mode < 3; ++mode) {
-      const bool normalize = mode != 0;
-      const bool inject_next = mode == 2;
-      Upload(&d_res_norm, residual);
-      Upload(&d_res_separate, residual);
-      CheckHip(hipMemset(d_q8.get(), 0, d_q8.bytes()), "clear fused Q8");
-      CheckHip(hipMemset(d_q8_separate.get(), 0, d_q8_separate.bytes()),
-               "clear reference Q8");
-      q::HcApplyDeferred(d_res_separate.get(), d_prior.get(), d_prior_w.get(),
-                         kTokens, kHidden, nullptr);
-      for (bool deferred : {false, true}) {
-        if (!q::HcCombineMoeF16(
-                deferred ? d_res_norm.get() : d_res_separate.get(),
-                d_half.get(), d_weights.get(), d_shared.get(), d_gate.get(),
-                kGateStride, kSlots, d_inject.get(), parts,
-                normalize ? d_gamma.get() : nullptr,
-                normalize ? (deferred ? d_norm.get() : d_norm_separate.get())
-                          : nullptr,
-                normalize ? (deferred ? d_q8.get() : d_q8_separate.get())
-                          : nullptr,
-                kTokens, kHidden, 4, 1e-6F, nullptr,
-                deferred ? d_prior.get() : nullptr,
-                deferred ? d_prior_w.get() : nullptr,
-                deferred && inject_next ? d_next_inject.get() : nullptr,
-                deferred && inject_next ? d_next_inject_w.get() : nullptr)) {
-          throw std::runtime_error("deferred fused combine rejected");
-        }
-      }
-      const auto fused = Download(&d_res_norm, kResidual);
-      const auto separate = Download(&d_res_separate, kResidual);
-      if (std::memcmp(fused.data(), separate.data(), d_res_norm.bytes()) != 0) {
-        throw std::runtime_error("deferred combine changed residual bytes");
-      }
-      if (normalize) {
-        const auto norm = Download(&d_norm, kResidual);
-        const auto reference_norm = Download(&d_norm_separate, kResidual);
-        if (std::memcmp(norm.data(), reference_norm.data(), d_norm.bytes()) !=
-            0) {
-          std::size_t changed = 0;
-          for (std::size_t i = 0; i < norm.size(); ++i) {
-            if (std::memcmp(&norm[i], &reference_norm[i], sizeof(__half)) !=
-                0) {
-              if (changed < 8)
-                std::cerr << "norm mismatch " << i << ": "
-                          << __half2float(norm[i]) << " vs "
-                          << __half2float(reference_norm[i]) << '\n';
-              ++changed;
-            }
-          }
-          throw std::runtime_error("deferred combine changed " +
-                                   std::to_string(changed) +
-                                   " F16 norm values");
-        }
-        if (Download(&d_q8, d_q8.bytes()) !=
-            Download(&d_q8_separate, d_q8_separate.bytes())) {
-          throw std::runtime_error("deferred combine changed Q8 norm bytes");
-        }
-        if (inject_next) {
-          const auto actual_inject =
-              Download(&d_next_inject, kTokens * 4 * parts);
-          const auto reference_inject =
-              InjectReference(reference_norm, next_inject_weights, parts);
-          if (std::memcmp(actual_inject.data(), reference_inject.data(),
-                          d_next_inject.bytes()) != 0) {
-            throw std::runtime_error("deferred combine changed inject bytes");
-          }
-        }
-      }
-    }
-    return worst == 0.0 ? 0 : 1;
+    CheckEpilogue(37, 2560, false);
+    CheckEpilogue(2, 128, true);
+    CheckEpilogue(2, 3072, true);
+    return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

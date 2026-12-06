@@ -13,207 +13,18 @@
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/kernels/rocm/kv/normalized_store.hpp"
-#include "src/kernels/rocm/w8a8/indexed_half.hpp"
+#include "src/kernels/rocm/moe/combine.hpp"
+#include "src/kernels/rocm/moe/group.hpp"
+#include "src/kernels/rocm/moe/half_product.hpp"
+#include "src/kernels/rocm/moe/low_bit.hpp"
+#include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 
 namespace gufo::models::inkling2::fast {
 namespace {
+namespace moe = ::gufo::hip::moe;
 namespace q8 = ::gufo::hip::w8a8;
-
-constexpr int WS = 32;
-typedef uint32_t v4u __attribute__((ext_vector_type(4)));
-typedef uint32_t v4u_a4 __attribute__((ext_vector_type(4), aligned(4)));
-
-constexpr int FMT_NVFP4 = 1;
-template<int F>
-struct Fm;
-template<>
-struct Fm<FMT_NVFP4> {
-  static constexpr int BYTES = 36, UEL = 64;
-};
-
-__device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int c) {
-  return __builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false);
-}
-__device__ __forceinline__ uint32_t dec4(uint32_t n) {
-  uint32_t sel = n & 0x07070707u;
-  uint32_t pos = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, sel);
-  uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, sel);
-  uint32_t m = ((n >> 3) & 0x01010101u) * 255u;
-  return (neg & m) | (pos & ~m);
-}
-__device__ __forceinline__ float ue4m3(uint32_t x) {
-  uint32_t e = (x >> 3) & 15u, m = x & 7u;
-  float nrm = __uint_as_float(((e + 119u) << 23) | (m << 20));
-  float sub = (float)m * (1.0f / 1024.0f);
-  float r = e ? nrm : sub;
-  return (x == 0x7Fu) ? 0.f : r;
-}
-// Quantize activation vectors (contiguous, K floats each) to int8 with a per-16
-// f32 scale in LDS, plus a second int8 plane holding the quantisation residual
-// (about 14 bit of activation precision in total). Plane 1 lives at aq +
-// NV*CPU*NU and asc + NV*K/16.
-template<int K, int NV, int UEL, int NPER = NV>
-__device__ __forceinline__ void quant_act(const float* __restrict__ x, v4u* aq,
-                                          float* asc, int res, int ldt = 0) {
-  constexpr int NG = K / 16, NU = K / UEL, CPU = UEL / 16, PLQ = NV * CPU * NU,
-                PLS = NV * NG;
-  for (int it = threadIdx.x; it < NV * NG; it += blockDim.x) {
-    int v = it / NG, g = it % NG;
-    const auto q = q8::Quantize16(
-        x + (size_t)(v / NPER) * ldt + (size_t)(v % NPER) * K + g * 16, res);
-    const int index = (v * CPU + g % CPU) * NU + g / CPU;
-    aq[index] = __builtin_bit_cast(v4u, q.code[0]);
-    asc[v * NG + g] = q.scale[0];
-    if (res) {
-      aq[PLQ + index] = __builtin_bit_cast(v4u, q.code[1]);
-      asc[PLS + v * NG + g] = q.scale[1];
-    }
-  }
-  __syncthreads();
-}
-
-// A unit's 64 weights decoded to int8 (l0, l1, h0, h1 per 16-element block)
-// and its four block scales.
-struct NvDec {
-  uint32_t w[16];
-  float ds[4];
-};
-__device__ __forceinline__ void nv_decode(uint32_t sw, v4u q0, v4u q1,
-                                          NvDec& d) {
-  uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-#pragma unroll
-  for (int s = 0; s < 4; s++) {
-    uint32_t w0 = w[2 * s], w1 = w[2 * s + 1];
-    d.w[4 * s] = dec4(w0 & 0x0F0F0F0Fu);
-    d.w[4 * s + 1] = dec4(w1 & 0x0F0F0F0Fu);
-    d.w[4 * s + 2] = dec4((w0 >> 4) & 0x0F0F0F0Fu);
-    d.w[4 * s + 3] = dec4((w1 >> 4) & 0x0F0F0F0Fu);
-    d.ds[s] = ue4m3((sw >> (8 * s)) & 0xFFu);
-  }
-}
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void nv_unit_d(const NvDec& d, const v4u* aq,
-                                          const float* asc, int u, int vb,
-                                          float (&acc)[B]) {
-  constexpr int NU = K / 64, NB16 = K / 16;
-#pragma unroll
-  for (int s = 0; s < 4; s++) {
-    const uint32_t l0 = d.w[4 * s], l1 = d.w[4 * s + 1], h0 = d.w[4 * s + 2],
-                   h1 = d.w[4 * s + 3];
-    const float ds = d.ds[s];
-#pragma unroll
-    for (int b = 0; b < B; b++) {
-      v4u a = aq[((vb + b * VS) * 4 + s) * NU + u];
-      int t = dot4(l0, a.x, 0);
-      t = dot4(l1, a.y, t);
-      t = dot4(h0, a.z, t);
-      t = dot4(h1, a.w, t);
-      acc[b] += ds * asc[(vb + b * VS) * NB16 + u * 4 + s] * (float)t;
-    }
-  }
-}
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void nv_unit_c(uint32_t sw, v4u q0, v4u q1,
-                                          const v4u* aq, const float* asc,
-                                          int u, int vb, float (&acc)[B]) {
-  NvDec d;
-  nv_decode(sw, q0, q1, d);
-  nv_unit_d<B, K, VS>(d, aq, asc, u, vb, acc);
-}
-// Streamed weight reads that bypass last-level-cache (MALL) allocation: buffer
-// loads with DLC. They run at the same rate as plain loads, but do not evict
-// what the decode prefetch placed in the cache. The resource is wave-uniform
-// (an expert's or a matrix's base); offsets stay below 2^31.
-__device__ __forceinline__ __amdgpu_buffer_rsrc_t wrsrc(const void* base) {
-  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), (short)0,
-                                           0x7FFFFFFF, 0x31004000);
-}
-constexpr int kDlc = 4;  // cache policy: DLC (no MALL allocation)
-__device__ __forceinline__ v4u wld16(__amdgpu_buffer_rsrc_t r, int off) {
-  return __builtin_bit_cast(
-      v4u, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, kDlc));
-}
-template<int B, int K, int VS = 1>
-__device__ __forceinline__ void nv_unit_dl(__amdgpu_buffer_rsrc_t r, int off,
-                                           const v4u* aq, const float* asc,
-                                           int u, int vb, float (&acc)[B]) {
-  uint32_t sw = __builtin_amdgcn_raw_buffer_load_b32(r, off, 0, kDlc);
-  v4u q0 = wld16(r, off + 4);
-  v4u q1 = wld16(r, off + 20);
-  nv_unit_c<B, K, VS>(sw, q0, q1, aq, asc, u, vb, acc);
-}
-
-// A lane's units of one weight row, loaded ahead of the products (the same
-// units, products and order as row_dot).
-template<int FMT, int K, int LPR>
-struct RowRegs {
-  static constexpr int NU = K / Fm<FMT>::UEL, NI = (NU + LPR - 1) / LPR;
-  uint32_t h[NI];  // NVFP4 scale words
-  v4u q0[NI], q1[NI];
-};
-// TS (tail split, row_dot_g): every lane loads a last unit, lane lir the
-// unit NFULL * LPR + lir % T of the T left over.
-template<int FMT, int K, int LPR, bool TS = false>
-__device__ __forceinline__ void row_load_dl(__amdgpu_buffer_rsrc_t rs, int roff,
-                                            int lir, RowRegs<FMT, K, LPR>& r) {
-  using R = RowRegs<FMT, K, LPR>;
-  constexpr int BY = Fm<FMT>::BYTES, T = R::NU % LPR;
-#pragma unroll
-  for (int i = 0; i < R::NI; ++i) {
-    const int u = (TS && T > 0 && i == R::NI - 1)
-                      ? (R::NU / LPR) * LPR + lir % (T > 0 ? T : 1)
-                      : i * LPR + lir;
-    if (TS || (R::NU % LPR == 0) || u < R::NU) {
-      const int off = roff + u * BY;
-      r.h[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, off, 0, kDlc);
-      r.q0[i] = wld16(rs, off + 4);
-      r.q1[i] = wld16(rs, off + 20);
-    }
-  }
-}
-// NVFP4 rows decoded once, for all the pairs that read them.
-template<int K, int LPR>
-struct RowDec {
-  static constexpr int NU = K / 64, NI = (NU + LPR - 1) / LPR;
-  NvDec d[NI];
-};
-template<int K, int LPR, bool TS = false>
-__device__ __forceinline__ void row_decode(const RowRegs<FMT_NVFP4, K, LPR>& r,
-                                           int lir, RowDec<K, LPR>& d) {
-  using R = RowDec<K, LPR>;
-#pragma unroll
-  for (int i = 0; i < R::NI; ++i)
-    if (TS || (R::NU % LPR == 0) || i * LPR + lir < R::NU)
-      nv_decode(r.h[i], r.q0[i], r.q1[i], d.d[i]);
-}
-
-template<int FMT, int K, int LPR, int B, int VS = 1>
-__device__ __forceinline__ void row_dot_dl(__amdgpu_buffer_rsrc_t r, int roff,
-                                           const v4u* aq, const float* asc,
-                                           int plq, int pls, int res, int vb,
-                                           int lir, float (&acc)[B]) {
-  constexpr int NU = K / Fm<FMT>::UEL, BY = Fm<FMT>::BYTES;
-#pragma unroll
-  for (int b = 0; b < B; b++)
-    acc[b] = 0.f;
-#pragma unroll
-  for (int u0 = 0; u0 < NU; u0 += LPR) {
-    int u = u0 + lir;
-    if ((NU % LPR == 0) || u < NU) {
-      const int off = roff + u * BY;
-      nv_unit_dl<B, K, VS>(r, off, aq, asc, u, vb, acc);
-      if (res)
-        nv_unit_dl<B, K, VS>(r, off, aq + plq, asc + pls, u, vb, acc);
-    }
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++)
-#pragma unroll
-    for (int off = LPR / 2; off > 0; off >>= 1)
-      acc[b] += __shfl_xor(acc[b], off, WS);
-}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -317,624 +128,6 @@ struct ProjectionTiles {
   }
 };
 
-// ---------------- router: F32 [128][2304] GEMV + sigmoid + biased top-8
-// ----------------
-template<int K, bool H>
-__global__ void __launch_bounds__(256)
-    k_router(const void* __restrict__ Wv, const float* __restrict__ bias,
-             const float* __restrict__ x0, float* __restrict__ logit0,
-             unsigned* __restrict__ counter0, int* __restrict__ ids0,
-             float* __restrict__ wts0, float rscale) {
-  const int tk = blockIdx.y;  // token of the batch
-  const float* x = x0 + (size_t)tk * K;
-  float* logit = logit0 + tk * 128;
-  unsigned* counter = counter0 + tk;
-  int* ids = ids0 + tk * 8;
-  float* wts = wts0 + tk * 8;
-  int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  int row = blockIdx.x * 8 + wave;
-  const float4* xp = (const float4*)x;
-  float s = 0.f;
-  if (H) {
-    const uint2* wp = (const uint2*)((const uint16_t*)Wv + (size_t)row * K);
-    uint2 wv[K / 128];
-#pragma unroll
-    for (int i = 0; i < K / 128; i++)
-      wv[i] = wp[lane + 32 * i];
-#pragma unroll
-    for (int i = 0; i < K / 128; i++) {
-      const float4 b = xp[lane + 32 * i];
-      s += __uint_as_float(wv[i].x << 16) * b.x +
-           __uint_as_float(wv[i].x & 0xFFFF0000u) * b.y +
-           __uint_as_float(wv[i].y << 16) * b.z +
-           __uint_as_float(wv[i].y & 0xFFFF0000u) * b.w;
-    }
-  } else {
-    const float4* wp = (const float4*)((const float*)Wv + (size_t)row * K);
-#pragma unroll
-    for (int i = 0; i < K / 128; i++) {
-      float4 a = wp[lane + 32 * i], b = xp[lane + 32 * i];
-      s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-    s += __shfl_xor(s, o, 32);
-  if (lane == 0)
-    logit[row] = s;
-  __threadfence();
-  __syncthreads();
-  __shared__ unsigned last;
-  if (threadIdx.x == 0) {
-    unsigned t = atomicAdd(&counter[0], 1u);
-    last = (t == gridDim.x - 1);
-  }
-  __syncthreads();
-  if (!last)
-    return;
-  __threadfence();
-  if (wave != 0)
-    return;
-  float sc[4], sel[4];
-#pragma unroll
-  for (int k = 0; k < 4; k++) {
-    int i = lane + 32 * k;
-    float l = __builtin_nontemporal_load(&logit[i]);
-    sc[k] = 1.f / (1.f + expf(-l));
-    sel[k] = sc[k] + bias[i];
-  }
-  float ssum = 0.f;
-  float myw[8];
-  int myi[8];
-#pragma unroll
-  for (int r = 0; r < 8; r++) {
-    float bv = -1e30f;
-    int bi = 0;
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      if (sel[k] > bv) {
-        bv = sel[k];
-        bi = lane + 32 * k;
-      }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      float ov = __shfl_xor(bv, o, 32);
-      int oi = __shfl_xor(bi, o, 32);
-      if (ov > bv || (ov == bv && oi < bi)) {
-        bv = ov;
-        bi = oi;
-      }
-    }
-    float scv = 0.f;
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      if (lane + 32 * k == bi) {
-        scv = sc[k];
-        sel[k] = -1e30f;
-      }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1)
-      scv += __shfl_xor(scv, o, 32);
-    myw[r] = scv;
-    myi[r] = bi;
-    ssum += scv;
-  }
-  if (lane < 8) {
-    float w = 0.f;
-    int id = 0;
-#pragma unroll
-    for (int r = 0; r < 8; r++)
-      if (r == lane) {
-        w = myw[r];
-        id = myi[r];
-      }
-    ids[lane] = id;
-    wts[lane] = w / (ssum + 1e-20f) * rscale;
-  }
-  if (lane == 0)
-    counter[0] = 0;
-}
-
-// ---------------- MoE gate/up + SITU ----------------
-// The SITU constants of Inkling 2 Mini (ParseConfig refuses other values; the
-// host launchers check them). As constants, g / 4 compiles to the multiply by
-// 0.25 that equals it, which makes the MoE gate/up epilogues cheaper.
-constexpr float kSituBeta = 4.f, kSituLinearBeta = 25.f;
-__device__ __forceinline__ float situ(float g, float u) {
-  constexpr float beta = kSituBeta, lb = kSituLinearBeta;
-  return beta * tanhf(g / beta) * (1.f / (1.f + expf(-g))) *
-         (lb * tanhf(u / lb));
-}
-template<int FMT, int K, int LPR, int NIT, int BW>
-__global__ void __launch_bounds__(BW* WS)
-    k_moe_gu(const uint8_t* __restrict__ W, const float* __restrict__ escale,
-             const float* __restrict__ x, const int* __restrict__ ids,
-             float* __restrict__ a, int FF, int res) {
-  constexpr int NU = K / Fm<FMT>::UEL, CPU = Fm<FMT>::UEL / 16,
-                RPP = WS / LPR / 2;
-  __shared__ v4u aq[2 * CPU * NU];
-  __shared__ float asc[2 * (K / 16)];
-  // Grid x is the (token, expert) assignment and y the row block, so the blocks
-  // of different tokens that chose the same expert read its rows at about the
-  // same time (cache hits instead of a second DRAM read).
-  // One session: row blocks of one expert run next to each other (grid x is the
-  // row block).
-  const bool rows_first = gridDim.y == 8;
-  const int p = rows_first ? blockIdx.y : blockIdx.x,
-            rbk = rows_first ? blockIdx.x : blockIdx.y;
-  quant_act<K, 1, Fm<FMT>::UEL>(x + (size_t)(p >> 3) * K, aq, asc, res);
-  int e = ids[p];
-  float sc = escale ? escale[e] : 1.f;
-  size_t rb = (size_t)NU * Fm<FMT>::BYTES;
-  const uint8_t* We = W + (size_t)e * 2 * FF * rb;
-  const __amdgpu_buffer_rsrc_t wr = wrsrc(We);
-  int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-      lir = lane % LPR, isup = g & 1, pg = g >> 1;
-  int base = (rbk * BW + wave) * RPP * NIT;
-#pragma unroll
-  for (int it = 0; it < NIT; it++) {
-    int j = base + it * RPP + pg;
-    int jj = j < FF ? j : FF - 1;
-    float acc[1];
-    row_dot_dl<FMT, K, LPR, 1>(wr, (int)(rb * (isup ? FF + jj : jj)), aq, asc,
-                               CPU * NU, K / 16, res, 0, lir, acc);
-    float other = __shfl_xor(acc[0], LPR, WS);
-    if (!isup && lir == 0 && j < FF)
-      a[(size_t)p * FF + j] = situ(acc[0] * sc, other * sc);
-  }
-}
-
-// ---------------- MoE down, one expert per block row (weighted partial
-// outputs) ----------------
-template<int FMT, int K, int LPR, int NIT, int BW>
-__global__ void __launch_bounds__(BW* WS)
-    k_moe_down_e(const uint8_t* __restrict__ W,
-                 const float* __restrict__ escale, const float* __restrict__ a,
-                 const int* __restrict__ ids, const float* __restrict__ wts,
-                 float* __restrict__ yp, int D, int res) {
-  constexpr int NU = K / Fm<FMT>::UEL, CPU = Fm<FMT>::UEL / 16, RPW = WS / LPR;
-  __shared__ v4u aq[2 * CPU * NU];
-  __shared__ float asc[2 * (K / 16)];
-  // assignment (token * 8 + slot) first, as in k_moe_gu; one session: row
-  // blocks first
-  const bool rows_first = gridDim.y == 8;
-  const int p = rows_first ? blockIdx.y : blockIdx.x,
-            rbk = rows_first ? blockIdx.x : blockIdx.y;
-  quant_act<K, 1, Fm<FMT>::UEL>(a + (size_t)p * K, aq, asc, res);
-  const int e = ids[p];
-  const float ew = wts[p] * (escale ? escale[e] : 1.f);
-  size_t rb = (size_t)NU * Fm<FMT>::BYTES;
-  const __amdgpu_buffer_rsrc_t wr = wrsrc(W + (size_t)e * D * rb);
-  int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-      lir = lane % LPR;
-  int base = (rbk * BW + wave) * RPW * NIT;
-#pragma unroll
-  for (int it = 0; it < NIT; it++) {
-    int row = base + it * RPW + g;
-    int rr = row < D ? row : D - 1;
-    float acc[1];
-    row_dot_dl<FMT, K, LPR, 1>(wr, (int)(rr * rb), aq, asc, CPU * NU, K / 16,
-                               res, 0, lir, acc);
-    if (row < D && lir == 0)
-      yp[(size_t)p * D + row] = ew * acc[0];
-  }
-}
-
-// ---------------- MoE gate/up + SITU and down in one launch ----------------
-// NVFP4 experts, per pair: the first `ngu` blocks are k_moe_gu's (same pair and
-// row block order, same products), the rest k_moe_down_e's. A down block loads
-// its weight units before it waits for the gate/up blocks of its pair (their
-// count in cnt[p]), so its weight stream starts while the gate/up tail runs
-// instead of after a kernel boundary. Blocks dispatch in index order, so every
-// gate/up block is resident or done once a down block waits. The last down
-// block of a pair resets both counters for the next launch.
-template<int K1, int K2, int LPR1, int LPR2, int BW>
-__global__ void __launch_bounds__(BW* WS)
-    k_moe_gu_down(const uint8_t* __restrict__ Wgu,
-                  const float* __restrict__ gscale,
-                  const uint8_t* __restrict__ Wd,
-                  const float* __restrict__ dscale, const float* __restrict__ x,
-                  const int* __restrict__ ids, const float* __restrict__ wts,
-                  float* __restrict__ a, float* __restrict__ yp,
-                  unsigned* __restrict__ cnt, int FF, int D, int npair,
-                  int gu_rb, int dn_rb, int rows_first, int res) {
-  using F = Fm<FMT_NVFP4>;
-  constexpr int UEL = F::UEL, BY = F::BYTES, CPU = UEL / 16;
-  constexpr int NU1 = K1 / UEL, NU2 = K2 / UEL;
-  constexpr int RPP = WS / LPR1 / 2, RPW = WS / LPR2;
-  __shared__ v4u aq[2 * CPU * NU1];
-  __shared__ float asc[2 * (K1 / 16)];
-  const int ngu = npair * gu_rb;
-  const int wave = threadIdx.x / WS, lane = threadIdx.x % WS;
-  if ((int)blockIdx.x < ngu) {
-    const int b = blockIdx.x;
-    const int p = rows_first ? b / gu_rb : b % npair,
-              rbk = rows_first ? b % gu_rb : b / npair;
-    quant_act<K1, 1, UEL>(x + (size_t)(p >> 3) * K1, aq, asc, res);
-    const int e = ids[p];
-    const float sc = gscale ? gscale[e] : 1.f;
-    const size_t rb = (size_t)NU1 * BY;
-    const uint8_t* We = Wgu + (size_t)e * 2 * FF * rb;
-    const __amdgpu_buffer_rsrc_t wr = wrsrc(We);
-    const int g = lane / LPR1, lir = lane % LPR1, isup = g & 1, pg = g >> 1;
-    const int j = (rbk * BW + wave) * RPP + pg;
-    const int jj = j < FF ? j : FF - 1;
-    float acc[1];
-    row_dot_dl<FMT_NVFP4, K1, LPR1, 1>(wr, (int)(rb * (isup ? FF + jj : jj)),
-                                       aq, asc, CPU * NU1, K1 / 16, res, 0, lir,
-                                       acc);
-    const float other = __shfl_xor(acc[0], LPR1, WS);
-    if (!isup && lir == 0 && j < FF)
-      a[(size_t)p * FF + j] = situ(acc[0] * sc, other * sc);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
-    if (threadIdx.x == 0)
-      __hip_atomic_fetch_add(&cnt[p], 1u, __ATOMIC_RELAXED,
-                             __HIP_MEMORY_SCOPE_AGENT);
-    return;
-  }
-  const int b = blockIdx.x - ngu;
-  const int p = rows_first ? b / dn_rb : b % npair,
-            rbk = rows_first ? b % dn_rb : b / npair;
-  const int e = ids[p];
-  const size_t rb = (size_t)NU2 * BY;
-  const __amdgpu_buffer_rsrc_t wr = wrsrc(Wd + (size_t)e * D * rb);
-  const int g = lane / LPR2, lir = lane % LPR2;
-  const int row = (rbk * BW + wave) * RPW + g;
-  const int rr = row < D ? row : D - 1;
-  // this lane's weight units (row_dot's units and order), loaded first
-  constexpr int NI = (NU2 + LPR2 - 1) / LPR2;
-  uint32_t sw[NI];
-  v4u q0[NI], q1[NI];
-#pragma unroll
-  for (int i = 0; i < NI; ++i) {
-    const int u = i * LPR2 + lir;
-    if ((NU2 % LPR2 == 0) || u < NU2) {
-      const int off = (int)(rr * rb) + u * BY;
-      sw[i] = __builtin_amdgcn_raw_buffer_load_b32(wr, off, 0, kDlc);
-      q0[i] = wld16(wr, off + 4);
-      q1[i] = wld16(wr, off + 20);
-    }
-  }
-  if (threadIdx.x == 0)
-    while (__hip_atomic_load(&cnt[p], __ATOMIC_RELAXED,
-                             __HIP_MEMORY_SCOPE_AGENT) < (unsigned)gu_rb)
-      __builtin_amdgcn_s_sleep(1);
-  __syncthreads();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-  quant_act<K2, 1, UEL>(a + (size_t)p * K2, aq, asc, res);
-  const float ew = wts[p] * (dscale ? dscale[e] : 1.f);
-  float acc[1] = {0.f};
-#pragma unroll
-  for (int i = 0; i < NI; ++i) {
-    const int u = i * LPR2 + lir;
-    if ((NU2 % LPR2 == 0) || u < NU2) {
-      nv_unit_c<1, K2>(sw[i], q0[i], q1[i], aq, asc, u, 0, acc);
-      if (res)
-        nv_unit_c<1, K2>(sw[i], q0[i], q1[i], aq + CPU * NU2, asc + K2 / 16, u,
-                         0, acc);
-    }
-  }
-#pragma unroll
-  for (int off = LPR2 / 2; off > 0; off >>= 1)
-    acc[0] += __shfl_xor(acc[0], off, WS);
-  if (row < D && lir == 0)
-    yp[(size_t)p * D + row] = ew * acc[0];
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    const unsigned done = __hip_atomic_fetch_add(
-        &cnt[npair + p], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    if (done == (unsigned)dn_rb - 1) {
-      cnt[p] = 0;
-      cnt[npair + p] = 0;
-    }
-  }
-}
-
-// ---------------- MoE of many rows, grouped by expert ----------------
-// Verification steps of 8 (one session) to 64 rows: the (row, slot) pairs
-// that chose the same expert are processed by one block row, whose lanes keep
-// their weight units in registers for all those pairs, kGrp at a time. Every
-// pair's dot products are k_moe_gu's / k_moe_down_e's (row_dot over the same
-// units, lanes and shuffles), so each output is the one the per-pair kernels
-// write.
-constexpr int kGrp = 4;
-constexpr int kGgBw = 16;  // waves per grouped-kernel block
-// Blocks per row block of the grouped kernels: they loop over the distinct
-// experts (20 to 64 per step), so a grid sized for every possible slot (8 per
-// row) does not launch hundreds of empty blocks (8-row MoE 5% faster, 16-row
-// 10%).
-constexpr int kGgSlotBlocks = 24;
-// Pairs sorted by expert: ue[k] / ub[k] / un[k] = the k-th used expert, the
-// start of its pairs in `sorted` and their count; *nd = used experts.
-__global__ void __launch_bounds__(256)
-    k_route_group(const int* __restrict__ ids, int P, int* __restrict__ sorted,
-                  int* __restrict__ ue, int* __restrict__ ub,
-                  int* __restrict__ un, int* __restrict__ nd) {
-  __shared__ int cnt[128], off[129], cur[128];
-  const int t = threadIdx.x;
-  if (t < 128)
-    cnt[t] = 0;
-  __syncthreads();
-  for (int p = t; p < P; p += blockDim.x)
-    atomicAdd(&cnt[ids[p]], 1);
-  __syncthreads();
-  if (t == 0) {
-    int run = 0, k = 0;
-    for (int e = 0; e < 128; ++e) {
-      off[e] = run;
-      cur[e] = run;
-      if (cnt[e] > 0) {
-        ue[k] = e;
-        ub[k] = run;
-        un[k] = cnt[e];
-        ++k;
-      }
-      run += cnt[e];
-    }
-    *nd = k;
-  }
-  __syncthreads();
-  for (int p = t; p < P; p += blockDim.x)
-    sorted[atomicAdd(&cur[ids[p]], 1)] = p;
-}
-
-// f(B) for the first n (1..MAXB) pairs, B fixed at compile time.
-template<int FMT, int K, int LPR, int MAXB, class F>
-__device__ __forceinline__ void with_rows(int n, F&& f) {
-  if constexpr (MAXB >= 8) {
-    if (n >= 8) {
-      f(std::integral_constant<int, 8>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 7) {
-    if (n == 7) {
-      f(std::integral_constant<int, 7>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 6) {
-    if (n == 6) {
-      f(std::integral_constant<int, 6>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 5) {
-    if (n == 5) {
-      f(std::integral_constant<int, 5>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 4) {
-    if (n == 4) {
-      f(std::integral_constant<int, 4>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 3) {
-    if (n == 3) {
-      f(std::integral_constant<int, 3>{});
-      return;
-    }
-  }
-  if constexpr (MAXB >= 2) {
-    if (n == 2) {
-      f(std::integral_constant<int, 2>{});
-      return;
-    }
-  }
-  f(std::integral_constant<int, 1>{});
-}
-
-// Quantized inputs of the grouped kernels, once per step: vector v's int8
-// planes (quant_act's values, in its LDS order) and then its two planes'
-// scales at qx + v * kQB<K>.
-template<int K>
-constexpr int kQB = 2 * K + 2 * (K / 16) * 4;
-// Products of the grouped kernels. Every pair's quantized input is read from
-// qx (through the vector caches): no LDS staging or barriers, and a wave runs
-// all its expert's pairs, B at a time, with its row's weights decoded once.
-// Each product uses the decoded NVFP4 row and its block scale.
-template<int B, int K>
-__device__ __forceinline__ void nv_unit_g(const NvDec& d,
-                                          const uint8_t* const (&qv)[B],
-                                          int plane, int u, float (&acc)[B]) {
-  constexpr int NU = K / 64, NG = K / 16;
-#pragma unroll
-  for (int s = 0; s < 4; s++) {
-    const uint32_t l0 = d.w[4 * s], l1 = d.w[4 * s + 1], h0 = d.w[4 * s + 2],
-                   h1 = d.w[4 * s + 3];
-    const float ds = d.ds[s];
-#pragma unroll
-    for (int b = 0; b < B; b++) {
-      const v4u a = ((const v4u*)(qv[b] + plane * K))[s * NU + u];
-      const float sc = ((const float*)(qv[b] + 2 * K))[plane * NG + u * 4 + s];
-      int t = dot4(l0, a.x, 0);
-      t = dot4(l1, a.y, t);
-      t = dot4(h0, a.z, t);
-      t = dot4(h1, a.w, t);
-      acc[b] += ds * sc * (float)t;
-    }
-  }
-}
-// row_dot for B pairs. The T units left after the full passes (only T of
-// the LPR lanes have one) are split over the lanes: lane lir continues pairs
-// lir / T + q * (LPR / T) of lane lir % T, its partial sums moved there and
-// back by shuffles, so every lane's sum takes the same terms in the same
-// order and the butterfly is row_dot's.
-template<int K, int LPR, int B>
-__device__ __forceinline__ void row_dot_g(const RowDec<K, LPR>& r,
-                                          const uint8_t* const (&qv)[B],
-                                          int res, int lir, float (&acc)[B]) {
-  using R = RowDec<K, LPR>;
-  constexpr int NF = R::NU / LPR, T = R::NU % LPR, PL = LPR / T,
-                TPL = (B + PL - 1) / PL;  // tail tasks per lane
-  static_assert(T > 0 && LPR % T == 0, "tail split");
-#pragma unroll
-  for (int b = 0; b < B; b++)
-    acc[b] = 0.f;
-#pragma unroll
-  for (int i = 0; i < NF; ++i) {
-    const int u = i * LPR + lir;
-    nv_unit_g<B, K>(r.d[i], qv, 0, u, acc);
-    if (res)
-      nv_unit_g<B, K>(r.d[i], qv, 1, u, acc);
-  }
-  // lane lir continues pairs lir / T + q * PL of lane lir % T
-  const int base = (threadIdx.x % WS) - lir, tl = lir % T, tb = lir / T;
-  float t1[TPL][1];
-  const uint8_t* q1[TPL][1];
-#pragma unroll
-  for (int q = 0; q < TPL; ++q) {
-    t1[q][0] = 0.f;
-    q1[q][0] = qv[0];
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    const float x = __shfl(acc[b], base + tl, WS);
-    if (tb == b % PL) {
-      t1[b / PL][0] = x;
-      q1[b / PL][0] = qv[b];
-    }
-  }
-  const int u = NF * LPR + tl;
-#pragma unroll
-  for (int q = 0; q < TPL; ++q)
-    if (tb + q * PL < B) {
-      nv_unit_g<1, K>(r.d[R::NI - 1], q1[q], 0, u, t1[q]);
-      if (res)
-        nv_unit_g<1, K>(r.d[R::NI - 1], q1[q], 1, u, t1[q]);
-    }
-#pragma unroll
-  for (int b = 0; b < B; b++) {
-    const float x = __shfl(t1[b / PL][0], base + (b % PL) * T + tl, WS);
-    if (lir < T)
-      acc[b] = x;
-  }
-#pragma unroll
-  for (int b = 0; b < B; b++)
-#pragma unroll
-    for (int off = LPR / 2; off > 0; off >>= 1)
-      acc[b] += __shfl_xor(acc[b], off, WS);
-}
-
-template<int FMT, int K, int LPR, int BW>
-__global__ void __launch_bounds__(BW* WS)
-    k_moe_gu_gg(const uint8_t* __restrict__ W, const float* __restrict__ escale,
-                const uint8_t* __restrict__ qx, const int* __restrict__ sorted,
-                const int* __restrict__ ue, const int* __restrict__ ub,
-                const int* __restrict__ un, const int* __restrict__ nd,
-                float* __restrict__ a, int FF, int res) {
-  constexpr int NU = K / Fm<FMT>::UEL, RPP = WS / LPR / 2;
-  // A launch has kGgSlotBlocks blocks per row block, each looping over the
-  // step's distinct experts: most slots of a wide grid would be empty.
-  const int rbk = blockIdx.y, ndv = *nd;
-  for (int k = blockIdx.x; k < ndv; k += gridDim.x) {
-    const int e = ue[k] & 127, b0 = ub[k], n = un[k];
-    const size_t rb = (size_t)NU * Fm<FMT>::BYTES;
-    const uint8_t* We = W + (size_t)e * 2 * FF * rb;
-    const int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-              lir = lane % LPR, isup = g & 1, pg = g >> 1;
-    const int j = (rbk * BW + wave) * RPP + pg;
-    const int jj = j < FF ? j : FF - 1;
-    RowRegs<FMT, K, LPR> wr;
-    row_load_dl<FMT, K, LPR, true>(wrsrc(We), (int)(rb * (isup ? FF + jj : jj)),
-                                   lir, wr);
-    [[maybe_unused]] RowDec<K, LPR> wd;
-    row_decode<K, LPR, true>(wr, lir, wd);
-    const float sc = escale ? escale[e] : 1.f;
-    for (int c0 = 0; c0 < n; c0 += kGrp) {
-      const int cn = min(kGrp, n - c0);
-      int ps[kGrp];
-      const uint8_t* qv[kGrp];
-#pragma unroll
-      for (int b = 0; b < kGrp; ++b) {
-        ps[b] = sorted[b0 + c0 + min(b, cn - 1)];
-        qv[b] = qx + (size_t)(ps[b] >> 3) * kQB<K>;
-      }
-      with_rows<FMT, K, LPR, kGrp>(cn, [&](auto nb_) {
-        constexpr int B = decltype(nb_)::value;
-        const uint8_t* qb[B];
-#pragma unroll
-        for (int b = 0; b < B; ++b)
-          qb[b] = qv[b];
-        float acc[B];
-        row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
-        // after the butterfly every lane of a row holds its sums: gate lane b
-        // takes pair b (one SITU per pair instead of one per pair and lane)
-        float gv = acc[0], uv = __shfl_xor(acc[0], LPR, WS);
-        int pb = ps[0];
-#pragma unroll
-        for (int b = 1; b < B; ++b) {
-          const float o = __shfl_xor(acc[b], LPR, WS);
-          if (lir == b) {
-            gv = acc[b];
-            uv = o;
-            pb = ps[b];
-          }
-        }
-        if (!isup && lir < B && j < FF)
-          a[(size_t)pb * FF + j] = situ(gv * sc, uv * sc);
-      });
-    }
-  }
-}
-
-template<int FMT, int K, int LPR, int BW>
-__global__ void __launch_bounds__(BW* WS)
-    k_moe_down_gg(const uint8_t* __restrict__ W,
-                  const float* __restrict__ escale,
-                  const uint8_t* __restrict__ qx,
-                  const int* __restrict__ sorted, const int* __restrict__ ue,
-                  const int* __restrict__ ub, const int* __restrict__ un,
-                  const int* __restrict__ nd, const float* __restrict__ wts,
-                  float* __restrict__ yp, int D, int res) {
-  constexpr int NU = K / Fm<FMT>::UEL, RPW = WS / LPR;
-  // A launch has kGgSlotBlocks blocks per row block, each looping over the
-  // step's distinct experts: most slots of a wide grid would be empty.
-  const int rbk = blockIdx.y, ndv = *nd;
-  for (int k = blockIdx.x; k < ndv; k += gridDim.x) {
-    const int e = ue[k] & 127, b0 = ub[k], n = un[k];
-    const size_t rb = (size_t)NU * Fm<FMT>::BYTES;
-    const int wave = threadIdx.x / WS, lane = threadIdx.x % WS, g = lane / LPR,
-              lir = lane % LPR;
-    const int row = (rbk * BW + wave) * RPW + g;
-    const int rr = row < D ? row : D - 1;
-    RowRegs<FMT, K, LPR> wr;
-    row_load_dl<FMT, K, LPR, true>(wrsrc(W + (size_t)e * D * rb),
-                                   (int)(rr * rb), lir, wr);
-    [[maybe_unused]] RowDec<K, LPR> wd;
-    row_decode<K, LPR, true>(wr, lir, wd);
-    const float es = escale ? escale[e] : 1.f;
-    for (int c0 = 0; c0 < n; c0 += kGrp) {
-      const int cn = min(kGrp, n - c0);
-      int ps[kGrp];
-      const uint8_t* qv[kGrp];
-#pragma unroll
-      for (int b = 0; b < kGrp; ++b) {
-        ps[b] = sorted[b0 + c0 + min(b, cn - 1)];
-        qv[b] = qx + (size_t)ps[b] * kQB<K>;
-      }
-      with_rows<FMT, K, LPR, kGrp>(cn, [&](auto nb_) {
-        constexpr int B = decltype(nb_)::value;
-        const uint8_t* qb[B];
-#pragma unroll
-        for (int b = 0; b < B; ++b)
-          qb[b] = qv[b];
-        float acc[B];
-        row_dot_g<K, LPR, B>(wd, qb, res, lir, acc);
-        if (row < D && lir == 0)
-#pragma unroll
-          for (int b = 0; b < B; ++b) {
-            const int p = ps[b];
-            yp[(size_t)p * D + row] = (wts[p] * es) * acc[b];
-          }
-      });
-    }
-  }
-}
-
 // ---------------- small ops ----------------
 __device__ __forceinline__ float block_sum(float v, float* red /*[32]*/) {
   const int wid = threadIdx.x / 32, lane = threadIdx.x % 32,
@@ -950,32 +143,20 @@ __device__ __forceinline__ float block_sum(float v, float* red /*[32]*/) {
   return t;
 }
 
+__device__ float CombinedInput(const ConvResidArgs& a, int row, int c) {
+  const unsigned slots = max(a.nsum, 1);
+  float sum[1];
+  moe::CombineRow<1>(a.x + size_t(row) * slots * 2304 + c, nullptr, slots, 2304,
+                     sum);
+  return sum[0];
+}
 // post-conv + residual: out = (x + w . history) * scale; block: blk = cur, cur
 // = out; else cur += out.
 __device__ __forceinline__ void conv_resid_elem(const ConvResidArgs& a, int c,
                                                 int tok = 0) {
   const size_t to = (size_t)tok * 2304;
   float* st = a.slot[tok * 48].conv + (size_t)a.conv_off * 3 + (size_t)c * 3;
-  auto input = [&](int r) {
-    float xc;
-    if (a.nsum == 8) {
-      float v[8];
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        v[e] = a.x[((size_t)r * 8 + e) * 2304 + c];
-      xc = 0.f;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        xc += v[e];
-    } else if (a.nsum > 1) {
-      xc = 0.f;
-      for (int e = 0; e < a.nsum; ++e)
-        xc += a.x[((size_t)r * a.nsum + e) * 2304 + c];
-    } else {
-      xc = a.x[(size_t)r * 2304 + c];
-    }
-    return xc;
-  };
+  auto input = [&](int r) { return CombinedInput(a, r, c); };
   const float xc = input(tok);
   float xin[4] = {st[0], st[1], st[2], xc};
   if (a.cap) {
@@ -1021,22 +202,7 @@ __device__ __forceinline__ void conv_resid_block(const ConvResidArgs& a,
     xin[r][0] = st[0];
     xin[r][1] = st[1];
     xin[r][2] = st[2];
-    auto input = [&](int row) {
-      float xc;
-      if (a.nsum == 8) {
-        float v[8];
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-          v[e] = a.x[((size_t)row * 8 + e) * 2304 + c];
-        xc = 0.f;
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-          xc += v[e];
-      } else {
-        xc = a.x[(size_t)row * 2304 + c];
-      }
-      return xc;
-    };
+    auto input = [&](int row) { return CombinedInput(a, row, c); };
     const float xc = input(tok);
     xin[r][3] = xc;
     if (a.cap) {
@@ -1319,30 +485,6 @@ struct TinyBanks {
       run(static_cast<const hip_bfloat16*>(jobs.w[i]));
   }
 };
-
-// single-block counting sort of (token, slot) pairs by expert
-__global__ void __launch_bounds__(1024)
-    k_route_build(const int* ids, int P, int E, int* off, int* sorted) {
-  __shared__ int cnt[256], cur[256];
-  for (int e = threadIdx.x; e < E; e += blockDim.x)
-    cnt[e] = 0;
-  __syncthreads();
-  for (int p = threadIdx.x; p < P; p += blockDim.x)
-    atomicAdd(&cnt[ids[p]], 1);
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    int run = 0;
-    for (int e = 0; e < E; ++e) {
-      off[e] = run;
-      cur[e] = run;
-      run += cnt[e];
-    }
-    off[E] = run;
-  }
-  __syncthreads();
-  for (int p = threadIdx.x; p < P; p += blockDim.x)
-    sorted[atomicAdd(&cur[ids[p]], 1)] = p;
-}
 
 // ---------------- prefill: tiled SIMT kernels for the skinny F32/BF16 matrices
 // ---------------- out[t][r] = sum_k W[r][k] * in[t][k] with the input read
@@ -1817,73 +959,6 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// sigmoid + biased top-8 + renormalise, one wave per token (router logits
-// [T][128])
-__global__ void __launch_bounds__(256)
-    k_topk_p(const float* __restrict__ logit, const float* __restrict__ bias,
-             int* __restrict__ ids, float* __restrict__ wts, int T,
-             float rscale) {
-  const int lane = threadIdx.x % 32, tok = blockIdx.x * 8 + threadIdx.x / 32;
-  if (tok >= T)
-    return;
-  float sc[4], sel[4];
-#pragma unroll
-  for (int k = 0; k < 4; k++) {
-    int i = lane + 32 * k;
-    float l = logit[(size_t)tok * 128 + i];
-    sc[k] = 1.f / (1.f + expf(-l));
-    sel[k] = sc[k] + bias[i];
-  }
-  float ssum = 0.f;
-  float myw[8];
-  int myi[8];
-#pragma unroll
-  for (int r = 0; r < 8; r++) {
-    float bv = -1e30f;
-    int bi = 0;
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      if (sel[k] > bv) {
-        bv = sel[k];
-        bi = lane + 32 * k;
-      }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      float ov = __shfl_xor(bv, o, 32);
-      int oi = __shfl_xor(bi, o, 32);
-      if (ov > bv || (ov == bv && oi < bi)) {
-        bv = ov;
-        bi = oi;
-      }
-    }
-    float scv = 0.f;
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-      if (lane + 32 * k == bi) {
-        scv = sc[k];
-        sel[k] = -1e30f;
-      }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1)
-      scv += __shfl_xor(scv, o, 32);
-    myw[r] = scv;
-    myi[r] = bi;
-    ssum += scv;
-  }
-  if (lane < 8) {
-    float w = 0.f;
-    int id = 0;
-#pragma unroll
-    for (int r = 0; r < 8; r++)
-      if (r == lane) {
-        w = myw[r];
-        id = myi[r];
-      }
-    ids[(size_t)tok * 8 + lane] = id;
-    wts[(size_t)tok * 8 + lane] = w / (ssum + 1e-20f) * rscale;
-  }
-}
-
 namespace ia {
 constexpr int HD = 128, NH = 24, NKV = 8, RD = 16, CELL = NKV * HD;
 constexpr gufo::hip::kv::ConvCacheShape cache_shape{NKV, HD, 48, 6656};
@@ -1892,678 +967,6 @@ __device__ float tau_of(int pos, float floor, float alpha) {
   return 1.F + alpha * logf(fmaxf(1.F, (pos + 1.F) / floor));
 }
 }  // namespace ia
-
-// ================================================================================================
-// Prefill (T > 1): LDS-tiled f16-WMMA grouped GEMM (lab kern3.h / kern4.h
-// `k_gemm4`), GPU-side expert grouping, and the WMMA flash attention
-// (lab/attn/attn_kernels.h `attn_prefill`).
-// ================================================================================================
-typedef _Float16 v16h __attribute__((ext_vector_type(16)));
-typedef float v8f __attribute__((ext_vector_type(8)));
-typedef _Float16 v16h_a16 __attribute__((ext_vector_type(16), aligned(16)));
-typedef uint32_t v4u_a16 __attribute__((ext_vector_type(4), aligned(16)));
-typedef uint32_t v8u __attribute__((ext_vector_type(8)));
-
-struct GP3 {
-  const uint8_t* W;
-  size_t wexp;
-  const float* escale;
-  const _Float16* ah;
-  const int* actrow;
-  const int* nitems;
-  const int* item_e;
-  const int* item_start;
-  const int* item_n;
-  float* out;
-  _Float16* outh;
-  int ldo;
-  const int* postok;
-  const int* pair;  // EPI 2: (token * 8 + slot) of each sorted position:
-                    // deterministic, non-atomic write
-  const float* posw;
-};
-
-// Barrier for LDS traffic only: global loads in flight stay in flight
-// (__syncthreads() also waits for them, s_waitcnt vmcnt(0)).
-__device__ __forceinline__ void lds_barrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
-// NVFP4 (E2M1) nibbles to F16 times the block scale ds. One v_perm looks up
-// the four magnitudes of a dword's low (or high) nibbles in the F16 high-byte
-// table (2 * E2M1: 0, 1, 2, 3, 4, 6, 8, 12), the nibble's bit 3 becomes the
-// sign, and two more v_perms spread the four bytes into F16 halves. The same
-// halves as the I9 per-dword form (checked on all 2^32 dwords; I10-NOTES.md),
-// in the same element order: r[0..3] the low nibbles of w0, w1, r[4..7] the
-// high ones.
-__device__ __forceinline__ v16h dq_nv16(uint32_t w0, uint32_t w1, float ds) {
-  constexpr uint32_t kHi = 0x4A484644u, kLo = 0x42403C00u;
-  const uint32_t l0 = __builtin_amdgcn_perm(kHi, kLo, w0 & 0x07070707u) |
-                      ((w0 << 4) & 0x80808080u),
-                 l1 = __builtin_amdgcn_perm(kHi, kLo, w1 & 0x07070707u) |
-                      ((w1 << 4) & 0x80808080u),
-                 h0 = __builtin_amdgcn_perm(kHi, kLo, (w0 >> 4) & 0x07070707u) |
-                      (w0 & 0x80808080u),
-                 h1 = __builtin_amdgcn_perm(kHi, kLo, (w1 >> 4) & 0x07070707u) |
-                      (w1 & 0x80808080u);
-  v8u r;
-  r[0] = __builtin_amdgcn_perm(l0, 0u, 0x050C040Cu);
-  r[1] = __builtin_amdgcn_perm(l0, 0u, 0x070C060Cu);
-  r[2] = __builtin_amdgcn_perm(l1, 0u, 0x050C040Cu);
-  r[3] = __builtin_amdgcn_perm(l1, 0u, 0x070C060Cu);
-  r[4] = __builtin_amdgcn_perm(h0, 0u, 0x050C040Cu);
-  r[5] = __builtin_amdgcn_perm(h0, 0u, 0x070C060Cu);
-  r[6] = __builtin_amdgcn_perm(h1, 0u, 0x050C040Cu);
-  r[7] = __builtin_amdgcn_perm(h1, 0u, 0x070C060Cu);
-  return __builtin_bit_cast(v16h, r) * (_Float16)ds;
-}
-// EPI 0: f32 out[pos*ldo+row]; EPI 1: gate/up + SITU -> outh[pos*FF+j]; EPI 2:
-// down, atomicAdd into out[postok[pos]*ldo+row] weighted by posw*expert scale.
-template<int FMT, int EPI, int BN, int K, int RG>
-__global__ void __launch_bounds__(64 * RG) k_gemm4(GP3 p, int rgn) {
-  constexpr int FF = 1152, STR = 72, NT = 64 * RG, BM = 32 * RG, TTW = BN / 32,
-                NK = K / 64, NCH = (BN * 8 + NT - 1) / NT;
-  constexpr size_t RB = (K / 64) * 36;
-  __shared__ _Float16 Ws[2][BM * STR];
-  // GA: activations go straight from global memory into the WMMA A operand (one
-  // token row of 16 consecutive k values per lane) when at most two waves share
-  // a token row; otherwise they are staged in LDS like the weights. Same values
-  // and WMMAs either way.
-  constexpr bool GA = RG <= 2;
-  __shared__ _Float16 As[GA ? 1 : 2][GA ? 8 : BN * STR];
-  const int total = *p.nitems * rgn;
-  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, ln = lane & 15,
-            hi = lane >> 4, rg = wave % RG, th = wave / RG;
-  for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    const int item = unit / rgn, rgi = unit % rgn;
-    const int e = p.item_e[item], start = p.item_start[item],
-              n = p.item_n[item];
-    const uint8_t* We = p.W + (size_t)e * p.wexp;
-    int wr = tid >> 1, wh = tid & 1, srow;
-    if (EPI == 1) {
-      int h2 = wr >> 5, sub = (wr >> 4) & 1, r = wr & 15;
-      srow = (sub ? FF : 0) + rgi * (16 * RG) + h2 * 16 + r;
-    } else {
-      srow = rgi * BM + wr;
-    }
-    const uint8_t* wp = We + (size_t)srow * RB;
-    uint32_t raw[9];
-    v4u areg[NCH];
-    const _Float16* ap[NCH];
-    int arow_l[NCH];
-    bool aok[NCH];
-#pragma unroll
-    for (int i = 0; i < NCH; i++) {
-      int idx = tid + NT * i, row = idx >> 3, ch = idx & 7;
-      aok[i] = !GA && idx < BN * 8;
-      arow_l[i] = row * STR + ch * 8;
-      int pos = row < n ? start + row : start;
-      int ar = p.actrow ? p.actrow[pos] : pos;
-      ap[i] = p.ah + (size_t)ar * K + ch * 8;
-    }
-    const _Float16* garow[GA ? TTW : 1];
-    if constexpr (GA) {
-#pragma unroll
-      for (int t = 0; t < TTW; t++) {
-        const int row = th * (BN / 2) + 16 * t + ln;
-        const int pos = row < n ? start + row : start;
-        garow[t] = p.ah + (size_t)(p.actrow ? p.actrow[pos] : pos) * K;
-      }
-    }
-    auto gload = [&](int kb) {
-      const uint8_t* b = wp + (size_t)kb * 36;
-      raw[0] = *(const uint32_t*)b;
-      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-      raw[1] = q.x;
-      raw[2] = q.y;
-      raw[3] = q.z;
-      raw[4] = q.w;
-
-#pragma unroll
-      for (int i = 0; i < NCH; i++)
-        if (aok[i])
-          areg[i] = *(const v4u*)(ap[i] + kb * 64);
-    };
-    auto sstore = [&](int buf) {
-      _Float16* dst = &Ws[buf][wr * STR + 32 * wh];
-
-#pragma unroll
-      for (int s2 = 0; s2 < 2; s2++) {
-        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-        *(v16h_a16*)(dst + 16 * s2) =
-            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-      }
-
-#pragma unroll
-      for (int i = 0; i < NCH; i++)
-        if (aok[i])
-          *(v4u_a16*)&As[buf][arow_l[i]] = areg[i];
-    };
-    v8f facc[TTW][2];
-#pragma unroll
-    for (int t = 0; t < TTW; t++) {
-      facc[t][0] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-      facc[t][1] = facc[t][0];
-    }
-    gload(0);
-    sstore(0);
-    __syncthreads();
-    // A wave whose 16-token tiles all lie past the item's end computes only
-    // padding: it keeps loading and dequantising its weights but skips the
-    // products (one straight-line body per case).
-    const bool dead = TTW == 1 && th * (BN / 2) >= n;
-    for (int kb = 0; kb < NK; kb++) {
-      int cur = kb & 1;
-      if (dead) {
-        if (kb + 1 < NK) {
-          gload(kb + 1);
-          sstore(cur ^ 1);
-        }
-        __syncthreads();
-        continue;
-      }
-      // A struct per fragment: clang 24 (ROCm 10.1) promotes small plain
-      // fragment arrays to one wide vector and extracts each fragment through
-      // an integer, 16 extra VALU instructions per fragment.
-      struct Fragment {
-        v16h v;
-      } av[GA ? TTW : 1][4];
-      if constexpr (GA) {
-#pragma unroll
-        for (int t = 0; t < TTW; t++)
-#pragma unroll
-          for (int ks = 0; ks < 4; ks++)
-            av[t][ks].v = *(const v16h_a16*)(garow[t] + kb * 64 + ks * 16);
-      }
-      if (kb + 1 < NK)
-        gload(kb + 1);
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++) {
-        Fragment bf[2];
-#pragma unroll
-        for (int r = 0; r < 2; r++)
-          bf[r].v = *(
-              const v16h_a16*)&Ws[cur][(rg * 32 + 16 * r + ln) * STR + ks * 16];
-#pragma unroll
-        for (int t = 0; t < TTW; t++) {
-          v16h a;
-          if constexpr (GA)
-            a = av[t][ks].v;
-          else
-            a = *(const v16h_a16*)&As[cur][(th * (BN / 2) + 16 * t + ln) * STR +
-                                           ks * 16];
-#pragma unroll
-          for (int r = 0; r < 2; r++)
-            facc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bf[r].v,
-                                                                    facc[t][r]);
-        }
-      }
-      if (kb + 1 < NK)
-        sstore(cur ^ 1);
-      __syncthreads();
-    }
-    float esc = p.escale ? p.escale[e] : 1.f;
-#pragma unroll
-    for (int t = 0; t < TTW; t++)
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        int pl = th * (BN / 2) + 16 * t + 2 * i + hi;
-        if (pl >= n)
-          continue;
-        int pd = start + pl;
-        if (EPI == 0) {
-          int row = rgi * BM + rg * 32 + ln;
-          p.out[(size_t)pd * p.ldo + row] = facc[t][0][i];
-          p.out[(size_t)pd * p.ldo + row + 16] = facc[t][1][i];
-        } else if (EPI == 1) {
-          int j = rgi * (16 * RG) + rg * 16 + ln;
-          p.outh[(size_t)pd * FF + j] =
-              (_Float16)situ(facc[t][0][i] * esc, facc[t][1][i] * esc);
-        } else {
-          float w = p.posw[pd] * esc;
-          // One row per (token, slot) pair; MoeTail adds the 8 slots in a fixed
-          // order. (An f32 atomicAdd here made two identical prefills differ in
-          // the last bits.)
-          size_t o = (size_t)p.pair[pd] * p.ldo;
-          int row = rgi * BM + rg * 32 + ln;
-          p.out[o + row] = w * facc[t][0][i];
-          p.out[o + row + 16] = w * facc[t][1][i];
-        }
-      }
-    __syncthreads();
-  }
-}
-
-// MoE gate/up + SITU for items of up to 128 tokens: 8 waves, each 32 tokens x
-// (32 gate + 32 up) channels, so six LDS loads feed eight WMMAs (k_gemm4: four
-// feed four); the 256 threads stage the 128 weight rows. Same dequantisation,
-// WMMA operand order and ascending-k accumulation per output as
-// k_gemm4<FMT, 1, ...>, so the results are identical. A 12-wave variant for
-// items of up to 192 tokens was measured and rejected (docs/GFX1151-KNOWHOW.md,
-// "2026-11-29 Inkling I13–I17").
-template<int FMT>
-__global__ void __launch_bounds__(256) k_gu128(GP3 p, int rgn) {
-  constexpr int FF = 1152, STR = 72, BM = 128, K = 2304, NK = K / 64;
-  constexpr size_t RB = (K / 64) * 36;
-  // Only the dequantised weights go through LDS. A WMMA A operand is one token
-  // row of 16 consecutive k values per lane, so each wave loads its activations
-  // from global memory.
-  __shared__ _Float16 Ws[BM * STR];
-  const int total = *p.nitems * rgn;
-  // wave in an SGPR: the live-tile branches are then provably wave-uniform
-  const int tid = threadIdx.x, lane = tid & 31,
-            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
-            hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
-  for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    const int item = unit / rgn, rgi = unit % rgn;
-    // in SGPRs: the live-tile branches around the barriers stay scalar
-    const int e = __builtin_amdgcn_readfirstlane(p.item_e[item]),
-              start = __builtin_amdgcn_readfirstlane(p.item_start[item]),
-              n = __builtin_amdgcn_readfirstlane(p.item_n[item]);
-    const uint8_t* We = p.W + (size_t)e * p.wexp;
-    // LDS row wr: 16-channel group h2, gate (sub 0) or up (sub 1), channel r.
-    const int wr = (tid >> 1) & 127, wh = tid & 1;
-    const int srow =
-        (((wr >> 4) & 1) ? FF : 0) + rgi * 64 + (wr >> 5) * 16 + (wr & 15);
-    const uint8_t* wp = We + (size_t)srow * RB;
-    const _Float16* arow[2];
-#pragma unroll
-    for (int t = 0; t < 2; t++) {
-      const int row = tg * 32 + 16 * t + ln;
-      const int pos = row < n ? start + row : start;
-      arow[t] = p.ah + (size_t)p.actrow[pos] * K;
-    }
-    uint32_t raw[9];
-    auto gload = [&](int kb) {
-      const uint8_t* b = wp + (size_t)kb * 36;
-      raw[0] = *(const uint32_t*)b;
-      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-      raw[1] = q.x;
-      raw[2] = q.y;
-      raw[3] = q.z;
-      raw[4] = q.w;
-    };
-    auto sstore = [&]() {
-      _Float16* dst = &Ws[wr * STR + 32 * wh];
-
-#pragma unroll
-      for (int s2 = 0; s2 < 2; s2++) {
-        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-        *(v16h_a16*)(dst + 16 * s2) =
-            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-      }
-    };
-    v8f facc[2][2][2];  // [token tile][channel tile][gate, up]
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int c = 0; c < 2; c++)
-        facc[t][c][0] = facc[t][c][1] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    // 16-token tiles wholly past the item's end are padding. The live tiles are
-    // wave-uniform: one k loop per live-tile count (NTC 2, 1, or -1: none, the
-    // wave only stages weights), as in g128_unit, so a padding tile costs no
-    // WMMAs, no LDS fragment reads and no activation gathers.
-    // A fragments of the step being computed; each is reloaded with the next
-    // step's values right after its last WMMA, so the gathers stay in flight
-    // over the rest of the step, both barriers and the dequantisation (the
-    // barriers wait for LDS only, not for global loads).
-    // Within a loop the loads are unconditional (each loop has its own static
-    // load set): with loads behind per-tile branches, the wait for the weight
-    // loads before sstore became vmcnt(0) at the branch join and drained the
-    // gathers.
-    v16h a[2][4];
-    auto run = [&](auto ntc) {
-      constexpr int NTC = decltype(ntc)::value;
-      gload(0);
-#pragma unroll
-      for (int t = 0; t < (NTC > 0 ? NTC : 0); t++)
-#pragma unroll
-        for (int ks = 0; ks < 4; ks++)
-          a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-      sstore();
-      lds_barrier();
-      for (int kb = 0; kb < NK; kb++) {
-        // The weight loads go first: sstore's wait for them then leaves the
-        // later activation loads in flight. The last step reloads its own
-        // values (unused) rather than branch.
-        if (kb + 1 < NK)
-          gload(kb + 1);
-        if constexpr (NTC > 0) {
-          const int kn = kb + 1 < NK ? kb + 1 : kb;
-#pragma unroll
-          for (int ks = 0; ks < 4; ks++) {
-            v16h bf[2][2];
-#pragma unroll
-            for (int c = 0; c < 2; c++)
-#pragma unroll
-              for (int g = 0; g < 2; g++)
-                bf[c][g] =
-                    *(const v16h_a16*)&Ws[(((2 * cg + c) * 32) + 16 * g + ln) *
-                                              STR +
-                                          ks * 16];
-#pragma unroll
-            for (int t = 0; t < NTC; t++) {
-#pragma unroll
-              for (int c = 0; c < 2; c++)
-#pragma unroll
-                for (int g = 0; g < 2; g++)
-                  facc[t][c][g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                      a[t][ks], bf[c][g], facc[t][c][g]);
-              a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
-            }
-            // keep the reloads behind this sub-step's WMMAs (as in g128_unit)
-            __builtin_amdgcn_sched_barrier(0);
-          }
-        }
-        lds_barrier();
-        if (kb + 1 < NK) {
-          sstore();
-          lds_barrier();
-        }
-      }
-    };
-    if (tg * 32 + 16 < n)
-      run(std::integral_constant<int, 2>{});
-    else if (tg * 32 < n)
-      run(std::integral_constant<int, 1>{});
-    else
-      run(std::integral_constant<int, -1>{});
-    const float esc = p.escale ? p.escale[e] : 1.f;
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int c = 0; c < 2; c++)
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const int pl = tg * 32 + 16 * t + 2 * i + hi;
-          if (pl >= n)
-            continue;
-          const int j = rgi * 64 + (2 * cg + c) * 16 + ln;
-          p.outh[(size_t)(start + pl) * FF + j] =
-              (_Float16)situ(facc[t][c][0][i] * esc, facc[t][c][1][i] * esc);
-        }
-  }
-}
-
-// Dense (EPI 0) and MoE down (EPI 2) products for items of up to 128 tokens:
-// 8 waves over 128 tokens x 128 rows, each wave 32 tokens x 64 rows (six
-// LDS/global loads feed eight WMMAs). Weights go through LDS, activations
-// straight from global memory. Same dequantisation, WMMA operand order,
-// ascending-k accumulation and epilogue arithmetic per output as
-// k_gemm4<FMT, EPI, ...>. (A 12-wave variant was measured and rejected, see
-// k_gu128.)
-template<int FMT, int EPI, int K>
-__device__ __forceinline__ void g128_unit(const GP3& p, int unit, int rgn,
-                                          _Float16* Ws, int* Ps, float* Pw) {
-  constexpr int STR = 72, BM = 128, NK = K / 64;
-  constexpr size_t RB = (K / 64) * 36;
-  // wave in an SGPR: the live-tile branches, and the k loops with their
-  // barriers inside them, are then provably wave-uniform
-  const int tid = threadIdx.x, lane = tid & 31,
-            wave = __builtin_amdgcn_readfirstlane(tid >> 5), ln = lane & 15,
-            hi = lane >> 4, cg = wave & 1, tg = wave >> 1;
-  {
-    const int item = unit / rgn, rgi = unit % rgn;
-    // in SGPRs: the live-tile branches around the barriers stay scalar
-    const int e = __builtin_amdgcn_readfirstlane(p.item_e[item]),
-              start = __builtin_amdgcn_readfirstlane(p.item_start[item]),
-              n = __builtin_amdgcn_readfirstlane(p.item_n[item]);
-    const uint8_t* We = p.W + (size_t)e * p.wexp;
-    const int wr = (tid >> 1) & 127, wh = tid & 1;
-    const uint8_t* wp = We + (size_t)(rgi * BM + wr) * RB;
-    const _Float16* arow[2];
-#pragma unroll
-    for (int t = 0; t < 2; t++) {
-      const int row = tg * 32 + 16 * t + ln;
-      const int pos = row < n ? start + row : start;
-      arow[t] = p.ah + (size_t)(p.actrow ? p.actrow[pos] : pos) * K;
-    }
-    uint32_t raw[9];
-    auto gload = [&](int kb) {
-      const uint8_t* b = wp + (size_t)kb * 36;
-      raw[0] = *(const uint32_t*)b;
-      v4u q = *(const v4u_a4*)(b + 4 + 16 * wh);
-      raw[1] = q.x;
-      raw[2] = q.y;
-      raw[3] = q.z;
-      raw[4] = q.w;
-    };
-    auto sstore = [&]() {
-      _Float16* dst = &Ws[wr * STR + 32 * wh];
-
-#pragma unroll
-      for (int s2 = 0; s2 < 2; s2++) {
-        float ds = ue4m3((raw[0] >> (16 * wh + 8 * s2)) & 0xFFu);
-        *(v16h_a16*)(dst + 16 * s2) =
-            dq_nv16(raw[1 + 2 * s2], raw[2 + 2 * s2], ds);
-      }
-    };
-    v8f facc[2][4];  // [token tile][16-row tile]
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int r = 0; r < 4; r++)
-        facc[t][r] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    // MoE down: the item's (token, slot) rows and weights for the epilogue,
-    // loaded now instead of beside the stores.
-    if (EPI == 2 && tid < 128) {
-      const int pd = start + (tid < n ? tid : 0);
-      Ps[tid] = p.pair[pd];
-      Pw[tid] = p.posw[pd];
-    }
-    // 16-token tiles wholly past the item's end are padding: their WMMAs are
-    // skipped.
-    const bool live[2] = {tg * 32 < n, tg * 32 + 16 < n};
-    // A fragments of the step being computed, each reloaded with the next
-    // step's values right after its last WMMA (as in k_gu128): the gathers
-    // stay in flight over the barriers, which wait for LDS only.
-    // Unconditional loads per loop, as in k_gu128 (a static vmcnt for sstore's
-    // wait).
-    v16h a[2][4];
-    // The live tiles are wave-uniform: one straight-line body per count, so the
-    // LDS loads of the next k-step overlap the WMMAs of this one.
-    // NTC 1 or 2: that many live tiles, no checks; 0: check each tile.
-    auto step = [&](int kb, auto ntc, const bool* lv) {
-      constexpr int NTC = decltype(ntc)::value, NTL = NTC ? NTC : 2;
-      // the weight loads first, so that sstore's wait leaves the activation
-      // loads in flight
-      if (kb + 1 < NK)
-        gload(kb + 1);
-      const int kn = kb + 1 < NK ? kb + 1 : kb;
-#pragma unroll
-      for (int ks = 0; ks < 4; ks++) {
-        v16h bf[4];
-#pragma unroll
-        for (int r = 0; r < 4; r++)
-          bf[r] =
-              *(const v16h_a16*)&Ws[(cg * 64 + 16 * r + ln) * STR + ks * 16];
-#pragma unroll
-        for (int t = 0; t < NTL; t++) {
-          if (NTC || lv[t])
-#pragma unroll
-            for (int r = 0; r < 4; r++)
-              facc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                  a[t][ks], bf[r], facc[t][r]);
-          a[t][ks] = *(const v16h_a16*)(arow[t] + kn * 64 + ks * 16);
-        }
-        // keep the reloads behind this sub-step's WMMAs (hoisted, they need
-        // a second set of activation registers: 247 VGPRs against 212)
-        __builtin_amdgcn_sched_barrier(0);
-      }
-    };
-    // One k loop per live-tile count (NTC -1: none, the wave only stages
-    // weights): the activation registers then stay allocated per loop (one
-    // loop with the three bodies inside took 247 VGPRs against 186).
-    auto run = [&](auto ntc) {
-      constexpr int NTC = decltype(ntc)::value;
-      gload(0);
-      // the first step's fragments (NTC 0 checks the tiles in the loop body
-      // only, so it loads both)
-#pragma unroll
-      for (int t = 0; t < (NTC >= 0 ? (NTC ? NTC : 2) : 0); t++)
-#pragma unroll
-        for (int ks = 0; ks < 4; ks++)
-          a[t][ks] = *(const v16h_a16*)(arow[t] + ks * 16);
-      sstore();
-      lds_barrier();
-      for (int kb = 0; kb < NK; kb++) {
-        if constexpr (NTC >= 0)
-          step(kb, ntc, live);
-        else if (kb + 1 < NK)
-          gload(kb + 1);
-        lds_barrier();
-        if (kb + 1 < NK) {
-          sstore();
-          lds_barrier();
-        }
-      }
-    };
-    // K = 3072 measured faster with the per-tile checks inside one body.
-    constexpr bool kSplit = K != 3072;
-    if (!kSplit)
-      run(std::integral_constant<int, 0>{});
-    else if (live[1])
-      run(std::integral_constant<int, 2>{});
-    else if (live[0])
-      run(std::integral_constant<int, 1>{});
-    else
-      run(std::integral_constant<int, -1>{});
-    const float esc = p.escale ? p.escale[e] : 1.f;
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        const int pl = tg * 32 + 16 * t + 2 * i + hi;
-        if (pl >= n)
-          continue;
-        const int pd = start + pl;
-        const size_t prow = EPI == 2 ? (size_t)Ps[pl] * p.ldo : 0;
-        const float pw = EPI == 2 ? Pw[pl] : 0.f;
-#pragma unroll
-        for (int r = 0; r < 4; r++) {
-          const int row = rgi * BM + cg * 64 + 16 * r + ln;
-          if (EPI == 0) {
-            p.out[(size_t)pd * p.ldo + row] = facc[t][r][i];
-          } else {
-            const float w = pw * esc;
-            p.out[prow + row] = w * facc[t][r][i];
-          }
-        }
-      }
-  }
-}
-
-template<int FMT, int EPI, int K>
-__global__ void __launch_bounds__(256) k_g128(GP3 p, int rgn) {
-  __shared__ _Float16 Ws[128 * 72];
-  __shared__ int Ps[EPI == 2 ? 128 : 1];
-  __shared__ float Pw[EPI == 2 ? 128 : 1];
-  const int total = *p.nitems * rgn;
-  for (int unit = blockIdx.x; unit < total; unit += gridDim.x) {
-    g128_unit<FMT, EPI, K>(p, unit, rgn, Ws, Ps, Pw);
-    __syncthreads();
-  }
-}
-
-// MoE tail of a prefill ubatch in one pass: x[t] = sum of the 8 slot rows of
-// token t (slot order, as the old per-token sum), y = post conv of x with the
-// history `state` (as hip::conv_k), cur[t] += y (as hip::add_k). A block takes
-// 16 tokens of 256 channels and keeps the 4-token window in registers.
-// SL = 1: the same with the input rows themselves (hip::conv_k + hip::add_k of
-// the attention output).
-template<int SL>
-__global__ void __launch_bounds__(256)
-    k_moe_tail(const float* __restrict__ pairs, const float* __restrict__ state,
-               const float* __restrict__ w, float* __restrict__ cur, int T,
-               int C, float scale) {
-  const int c = blockIdx.x * 256 + threadIdx.x, t0 = blockIdx.y * 16;
-  if (c >= C)
-    return;
-  auto slot_sum = [&](int t) {
-    float a = pairs[((size_t)t * SL) * C + c];
-#pragma unroll
-    for (int k = 1; k < SL; k++)
-      a += pairs[((size_t)t * SL + k) * C + c];
-    return a;
-  };
-  float xin[4];
-#pragma unroll
-  for (int i = 0; i < 3; ++i) {
-    const int idx = t0 - 3 + i;
-    xin[i + 1] = idx >= 0 ? slot_sum(idx) : state[(size_t)c * 3 + idx + 3];
-  }
-  const float w0 = w[(size_t)c * 4], w1 = w[(size_t)c * 4 + 1],
-              w2 = w[(size_t)c * 4 + 2], w3 = w[(size_t)c * 4 + 3];
-  const int t1 = min(t0 + 16, T);
-  for (int t = t0; t < t1; ++t) {
-    xin[0] = xin[1];
-    xin[1] = xin[2];
-    xin[2] = xin[3];
-    xin[3] = slot_sum(t);
-    float y = 0.f;
-    y += w0 * xin[0];
-    y += w1 * xin[1];
-    y += w2 * xin[2];
-    y += w3 * xin[3];
-    const size_t o = (size_t)t * C + c;
-    {
-      // Rounded product, then rounded sum: the two kernels this replaces could
-      // not contract them.
-      const float out = __fmul_rn(xin[3] + y, scale);
-      cur[o] = cur[o] + out;
-    }
-  }
-}
-
-// The convolution history after the ubatch: its last 3 inputs (as
-// hip::conv_state_k), the inputs being the slot sums of k_moe_tail.
-template<int SL>
-__global__ void k_moe_tail_state(const float* __restrict__ pairs,
-                                 float* __restrict__ state, int T, int C) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= C)
-    return;
-  float old[3] = {state[(size_t)c * 3], state[(size_t)c * 3 + 1],
-                  state[(size_t)c * 3 + 2]};
-  float nw[3];
-  for (int j = 0; j < 3; ++j) {
-    const int idx = T + j;
-    if (idx < 3) {
-      nw[j] = old[idx];
-    } else {
-      const size_t t = idx - 3;
-      float a = pairs[(t * SL) * C + c];
-#pragma unroll
-      for (int k = 1; k < SL; k++)
-        a += pairs[(t * SL + k) * C + c];
-      nw[j] = a;
-    }
-  }
-  for (int j = 0; j < 3; ++j)
-    state[(size_t)c * 3 + j] = nw[j];
-}
-
-template<int SL>
-__global__ void k_moe_tail_state_capture(const float* __restrict__ pairs,
-                                         const float* __restrict__ old_state,
-                                         float* __restrict__ dst_state, int T,
-                                         int C) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= C)
-    return;
-  for (int j = 0; j < 3; ++j) {
-    const int idx = T + j;
-    if (idx < 3) {
-      dst_state[(size_t)c * 3 + j] = old_state[(size_t)c * 3 + idx];
-    } else {
-      const size_t t = idx - 3;
-      float a = pairs[(t * SL) * C + c];
-#pragma unroll
-      for (int k = 1; k < SL; k++)
-        a += pairs[(t * SL + k) * C + c];
-      dst_state[(size_t)c * 3 + j] = a;
-    }
-  }
-}
 
 __global__ void k_cvt_f16(const float* __restrict__ x, _Float16* __restrict__ h,
                           size_t n) {
@@ -2578,54 +981,6 @@ __global__ void k_cvt_f16(const float* __restrict__ x, _Float16* __restrict__ h,
     for (; i < n; ++i)
       h[i] = (_Float16)x[i];
   }
-}
-
-// GPU-side expert grouping (E = 128)
-__global__ void k_hist(const int* __restrict__ ids, int P, int* cnt) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < P)
-    atomicAdd(&cnt[ids[i]], 1);
-}
-__global__ void k_scan_items(const int* cnt, int tile, int* goff, int* fill,
-                             int* nitems, int* ie, int* is, int* in) {
-  __shared__ int sc[128], st[128];
-  int e = threadIdx.x;
-  int c = cnt[e], tiles = (c + tile - 1) / tile;
-  sc[e] = c;
-  st[e] = tiles;
-  __syncthreads();
-  for (int o = 1; o < 128; o <<= 1) {
-    int a = e >= o ? sc[e - o] : 0, b = e >= o ? st[e - o] : 0;
-    __syncthreads();
-    sc[e] += a;
-    st[e] += b;
-    __syncthreads();
-  }
-  int ec = sc[e] - c, et = st[e] - tiles;
-  goff[e] = ec;
-  fill[e] = 0;
-  for (int t = 0; t < tiles; t++) {
-    int idx = et + t;
-    ie[idx] = e;
-    is[idx] = ec + t * tile;
-    in[idx] = min(tile, c - t * tile);
-  }
-  if (e == 127) {
-    *nitems = st[127];
-    goff[128] = sc[127];
-  }
-}
-__global__ void k_scatter(const int* __restrict__ ids,
-                          const float* __restrict__ w, int P, const int* goff,
-                          int* fill, int* postok, int* pair, float* posw) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= P)
-    return;
-  int e = ids[i];
-  int pos = goff[e] + atomicAdd(&fill[e], 1);
-  postok[pos] = i / 8;
-  pair[pos] = i;
-  posw[pos] = w[i];
 }
 
 // ---------------- prefill attention prologue / KV write / flash attention
@@ -2662,8 +1017,6 @@ __global__ __launch_bounds__(128) void k_qr_prep(
     rn[(size_t)gw * RD + lane] = rv * rf;
 }
 
-template<int N>
-using I = std::integral_constant<int, N>;
 void Chk(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess)
@@ -2672,11 +1025,6 @@ void Chk(const char* what) {
 }
 
 }  // namespace
-
-// The fast GEMVs quantise their activations to int8 with a second plane holding
-// the residual.
-constexpr int g_res = 1;
-
 // ---------------------------------------------------------------------------------------------
 namespace {
 
@@ -2746,134 +1094,36 @@ void GemvQ8(hipStream_t s, int k, const void* w, const float* x, float* y,
 
 void Router(hipStream_t s, const void* w, const float* bias, const float* x,
             float* logit_ws, unsigned* counter, int* ids, float* wts,
-            float rscale, int nb, bool half) {
-  if (half)
-    k_router<2304, true><<<dim3(16, nb), 256, 0, s>>>(
-        w, bias, x, logit_ws, counter, ids, wts, rscale);
-  else
-    k_router<2304, false><<<dim3(16, nb), 256, 0, s>>>(
-        w, bias, x, logit_ws, counter, ids, wts, rscale);
+            float rscale, int nb, int experts, int k, int used, bool half) {
+  moe::ProjectSigmoidTopK(half ? moe::WeightType::kBF16 : moe::WeightType::kF32,
+                          w, x, logit_ws, bias, ids, wts, nb, experts, k, used,
+                          rscale, counter, s);
   Chk("router");
 }
 
-// The kernels evaluate SITU with Inkling 2 Mini's constants.
-static void CheckSitu(float beta, float lb) {
-  if (beta != kSituBeta || lb != kSituLinearBeta)
-    throw std::runtime_error("inkling2 fast: unsupported SITU constants");
-}
-
 namespace {
-template<bool Gate>
-struct ExpertTile {
-  static constexpr int kProducts = Gate ? 2 : 1;
-  const uint8_t* weights;
-  size_t bank_bytes;
-  unsigned rows, tokens, input;
-  const int* pairs;
-  int first, c0, channels;
-  float scale;
-  const float* route;
-  float* out;
-  __device__ unsigned Pair(unsigned t) const {
-    return pairs ? pairs[first + t] : first + t;
-  }
-  __device__ unsigned InputToken(unsigned t) const {
-    return Gate ? Pair(t) / 8 : Pair(t);
-  }
-  __device__ const uint8_t* Weights(unsigned bank) const {
-    return weights + bank * bank_bytes;
-  }
-  __device__ void Store(unsigned t, unsigned c, float g, float u) const {
-    out[size_t(Pair(t)) * channels + c0 + c] = situ(g * scale, u * scale);
-  }
-  __device__ void Store(unsigned t, unsigned c, float v) const {
-    const unsigned p = Pair(t);
-    out[size_t(p) * channels + c0 + c] = (route[p] * scale) * v;
-  }
-};
-
-template<bool Gate, bool Grouped>
-struct ExpertTiles {
-  const uint8_t* weights;
-  const float* scales;
-  const int* ids;
-  MoeGroups groups;
-  const float* route;
-  float* out;
-  int channels, k;
-  __device__ ExpertTile<Gate> operator()(unsigned block) const {
-    const unsigned tiles = (channels + 15) / 16;
-    const unsigned assignment = block / tiles, c0 = (block % tiles) * 16;
-    if constexpr (Grouped)
-      if (assignment >= unsigned(*groups.nd))
-        return {};
-    const int e = Grouped ? groups.ue[assignment] : ids[assignment];
-    const unsigned count = Grouped ? unsigned(groups.un[assignment]) : 1;
-    const size_t row_bytes = size_t(k / 32) * 34,
-                 bank_bytes = channels * row_bytes;
-    return {weights + size_t(e) * ExpertTile<Gate>::kProducts * bank_bytes +
-                c0 * row_bytes,
-            bank_bytes,
-            min(16U, unsigned(channels) - c0),
-            count,
-            0,
-            Grouped ? groups.sorted : nullptr,
-            Grouped ? groups.ub[assignment] : int(assignment),
-            int(c0),
-            channels,
-            scales ? scales[e] : 1.0f,
-            route,
-            out};
-  }
-};
-template<bool Gate, bool Grouped>
-void ExpertProjection(hipStream_t s, const void* w, const float* scales,
-                      const int* ids, MoeGroups groups, const float* route,
-                      float* y, int channels, int k, int assignments,
-                      const float* x) {
-  ExpertTiles<Gate, Grouped> tiles{static_cast<const uint8_t*>(w),
-                                   scales,
-                                   ids,
-                                   groups,
-                                   route,
-                                   y,
-                                   channels,
-                                   k};
-  const unsigned blocks =
-      unsigned(assignments) * ((unsigned(channels) + 15) / 16);
-  if (!blocks)
-    return;
-  if constexpr (Grouped)
-    q8::ResidualGemv<4><<<blocks, 256, 0, s>>>(
-        tiles, q8::PackedResidualInput{static_cast<const uint8_t*>(groups.qx)},
-        k);
-  else
-    q8::ResidualGemv<1>
-        <<<blocks, 256, 0, s>>>(tiles, q8::RawResidualInput{x, unsigned(k)}, k);
+moe::LowBit ExpertType(int fmt) {
+  if (fmt == kFmtQ8)
+    return moe::LowBit::Q8;
+  if (fmt == kFmtNvfp4)
+    return moe::LowBit::NVFP4;
+  throw std::invalid_argument("unsupported expert type");
+}
+moe::PackedRows Packed(const MoeWs& ws) {
+  return {ws.nitems, ws.item_e, ws.item_start, ws.item_n,
+          ws.postok, ws.pair,   ws.posw};
+}
+void CheckRoute(hipError_t status) {
+  if (status != hipSuccess)
+    throw std::runtime_error(hipGetErrorString(status));
 }
 }  // namespace
-
 void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
-           const float* x, const int* ids, float* a, int ff, float beta,
-           float lb, int nb) {
-  CheckSitu(beta, lb);
-  const uint8_t* W = static_cast<const uint8_t*>(w);
-  auto run = [&](auto fm, auto lpr, auto nit, auto bw) {
-    constexpr int FM = decltype(fm)::value, LPR = decltype(lpr)::value,
-                  NIT = decltype(nit)::value, BW = decltype(bw)::value;
-    constexpr int RPB = BW * (WS / LPR / 2) * NIT;
-    k_moe_gu<FM, 2304, LPR, NIT, BW>
-        <<<nb == 1 ? dim3((ff + RPB - 1) / RPB, 8)
-                   : dim3(8 * nb, (ff + RPB - 1) / RPB),
-           BW * WS, 0, s>>>(W, escale, x, ids, a, ff, g_res);
-  };
-  if (fmt == kFmtNvfp4) {
-    run(I<FMT_NVFP4>{}, I<16>{}, I<1>{}, I<8>{});
-  } else {
-    ExpertProjection<true, false>(s, w, escale, ids, {}, nullptr, a, ff, 2304,
-                                  nb * 8, x);
-  }
-  Chk("moe_gu");
+           const float* x, ExpertMap map, float* a, int ff, int k, float beta,
+           float lb) {
+  moe::ResidualExperts(s, ExpertType(fmt), true, w, escale, map, {}, nullptr, a,
+                       ff, k, x, beta, lb);
+  Chk("expert gate/up");
 }
 
 void QuantRows(hipStream_t s, int k, const float* x, int per, int ldt, int nb,
@@ -2901,29 +1151,21 @@ void GemvMma(hipStream_t s, int k, const void* w, const void* qa,
   PackedProjection(s, OneMatrix(w, m, k, y, softcap), qa, qs, 1, nb);
 }
 
-void MoeRouteGroup(hipStream_t s, const int* ids, int pairs, MoeGroups g) {
-  k_route_group<<<1, 256, 0, s>>>(ids, pairs, g.sorted, g.ue, g.ub, g.un, g.nd);
-  Chk("route_group");
+void MoeRouteGroup(hipStream_t s, ExpertMap map, MoeGroups g) {
+  if (map.ids_stride != map.used)
+    throw std::invalid_argument("expert group requires contiguous IDs");
+  CheckRoute(moe::GroupCompact(
+      map.ids, map.pairs, map.experts, g.sorted,
+      {nullptr, g.ue, g.ub, g.un, reinterpret_cast<unsigned*>(g.nd),
+       std::min(map.pairs, map.experts)},
+      s));
 }
 void MoeGuGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
-                  MoeGroups g, int slots, float* a, int ff, float beta,
-                  float lb) {
-  CheckSitu(beta, lb);
-  const uint8_t* W = static_cast<const uint8_t*>(w);
-  const uint8_t* qx = static_cast<const uint8_t*>(g.qx);
-  auto run = [&](auto fm) {
-    constexpr int FM = decltype(fm)::value, RPB = kGgBw * (WS / 16 / 2);
-    k_moe_gu_gg<FM, 2304, 16, kGgBw>
-        <<<dim3(std::min(slots, kGgSlotBlocks), (ff + RPB - 1) / RPB),
-           kGgBw * WS, 0, s>>>(W, escale, qx, g.sorted, g.ue, g.ub, g.un, g.nd,
-                               a, ff, g_res);
-  };
-  if (fmt == kFmtNvfp4)
-    run(I<FMT_NVFP4>{});
-  else
-    ExpertProjection<true, true>(s, w, escale, nullptr, g, nullptr, a, ff, 2304,
-                                 slots, nullptr);
-  Chk("moe_gu_grouped");
+                  MoeGroups g, ExpertMap map, float* a, int ff, int k,
+                  float beta, float lb) {
+  moe::ResidualExperts(s, ExpertType(fmt), true, w, escale, map, g, nullptr, a,
+                       ff, k, nullptr, beta, lb);
+  Chk("grouped expert gate/up");
 }
 void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
                      MoeGroups g) {
@@ -2932,68 +1174,23 @@ void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
     throw std::invalid_argument("Invalid grouped activation width");
   if (nv > 0)
     q8::PackResidualRows<true><<<nv, 256, 0, s>>>(
-        x, static_cast<q8::Words*>(g.qx), nullptr, k, 1, k, block_size / 16);
+        x, static_cast<q8::Words*>(g.qx), nullptr, k, 1, k, 2);
   Chk("moe_quant_grouped");
 }
 void MoeDownGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
-                    MoeGroups g, int slots, const float* wts, float* yp,
-                    int d) {
-  const uint8_t* W = static_cast<const uint8_t*>(w);
-  const uint8_t* qx = static_cast<const uint8_t*>(g.qx);
-  auto run = [&](auto fm) {
-    constexpr int FM = decltype(fm)::value, RPB = kGgBw * (WS / 8);
-    k_moe_down_gg<FM, 1152, 8, kGgBw>
-        <<<dim3(std::min(slots, kGgSlotBlocks), (d + RPB - 1) / RPB),
-           kGgBw * WS, 0, s>>>(W, escale, qx, g.sorted, g.ue, g.ub, g.un, g.nd,
-                               wts, yp, d, g_res);
-  };
-  if (fmt == kFmtNvfp4)
-    run(I<FMT_NVFP4>{});
-  else
-    ExpertProjection<false, true>(s, w, escale, nullptr, g, wts, yp, d, 1152,
-                                  slots, nullptr);
-  Chk("moe_down_grouped");
+                    MoeGroups g, ExpertMap map, const float* wts, float* yp,
+                    int d, int k) {
+  moe::ResidualExperts(s, ExpertType(fmt), false, w, escale, map, g, wts, yp, d,
+                       k, nullptr, 0, 0);
+  Chk("grouped expert down");
 }
 
 void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale,
-              const float* a, const int* ids, const float* wts, float* yp,
-              int d, int nb) {
-  const uint8_t* W = static_cast<const uint8_t*>(w);
-  auto run = [&](auto fm, auto lpr, auto nit, auto bw) {
-    constexpr int FM = decltype(fm)::value, LPR = decltype(lpr)::value,
-                  NIT = decltype(nit)::value, BW = decltype(bw)::value;
-    constexpr int RPB = BW * (WS / LPR) * NIT;
-    k_moe_down_e<FM, 1152, LPR, NIT, BW>
-        <<<nb == 1 ? dim3((d + RPB - 1) / RPB, 8)
-                   : dim3(8 * nb, (d + RPB - 1) / RPB),
-           BW * WS, 0, s>>>(W, escale, a, ids, wts, yp, d, g_res);
-  };
-  if (fmt == kFmtNvfp4) {
-    run(I<FMT_NVFP4>{}, I<8>{}, I<1>{}, I<8>{});
-  } else {
-    ExpertProjection<false, false>(s, w, escale, ids, {}, wts, yp, d, 1152,
-                                   nb * 8, a);
-  }
-  Chk("moe_down_e");
-}
-
-bool MoeGuDown(hipStream_t s, int fmt, const void* wgu, const float* gscale,
-               const void* wd, const float* dscale, const float* x,
-               const int* ids, const float* wts, float* a, float* yp,
-               unsigned* cnt, int ff, int d, float beta, float lb, int nb) {
-  if (fmt != kFmtNvfp4 || ff != 1152 || d != 2304)
-    return false;
-  CheckSitu(beta, lb);
-  constexpr int BW = 8, LPR1 = 16, LPR2 = 8;
-  const int gu_rb = ff / (BW * (WS / LPR1 / 2)), dn_rb = d / (BW * (WS / LPR2));
-  const int npair = 8 * nb;
-  k_moe_gu_down<2304, 1152, LPR1, LPR2, BW>
-      <<<npair*(gu_rb + dn_rb), BW * WS, 0, s>>>(
-          static_cast<const uint8_t*>(wgu), gscale,
-          static_cast<const uint8_t*>(wd), dscale, x, ids, wts, a, yp, cnt, ff,
-          d, npair, gu_rb, dn_rb, nb == 1 ? 1 : 0, g_res);
-  Chk("moe_gu_down");
-  return true;
+              const float* a, ExpertMap map, const float* wts, float* yp, int d,
+              int k) {
+  moe::ResidualExperts(s, ExpertType(fmt), false, w, escale, map, {}, wts, yp,
+                       d, k, a, 0, 0);
+  Chk("expert down");
 }
 
 // Reads every range of the list so that a later kernel finds it in the
@@ -3365,8 +1562,8 @@ void CommitVerifyConv(hipStream_t s, const SlotEntry* tbl, const float* cap,
 }
 void RouteBuild(hipStream_t s, const int* ids, int p, int e, int* off,
                 int* sorted) {
-  k_route_build<<<1, 1024, 0, s>>>(ids, p, e, off, sorted);
-  Chk("route_build");
+  CheckRoute(moe::BuildBuckets(ids, p, e, 1, reinterpret_cast<unsigned*>(off),
+                               sorted, {}, s));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3470,46 +1667,15 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
 }
 
 namespace {
-struct DenseRows {
-  static constexpr int kProducts = 1;
-  float* y;
-  int stride;
-  __device__ void Store(int, unsigned t, unsigned c, float value) const {
-    y[std::size_t{t} * stride + c] = value;
-  }
-};
-struct GateUpRows {
-  static constexpr int kProducts = 2;
-  _Float16* y;
-  int ff;
-  const float* scale;
-  __device__ void Store(int expert, unsigned t, unsigned c, float gate,
-                        float up) const {
-    const float sc = scale ? scale[expert] : 1.0f;
-    y[std::size_t{t} * ff + c] =
-        static_cast<_Float16>(situ(gate * sc, up * sc));
-  }
-};
-struct WeightedRows {
-  static constexpr int kProducts = 1;
-  float* y;
-  int stride;
-  const int* pairs;
-  const float* route;
-  const float* scale;
-  __device__ void Store(int expert, unsigned t, unsigned c, float value) const {
-    const float sc = scale ? scale[expert] : 1.0f;
-    y[std::size_t(pairs[t]) * stride + c] = (route[t] * sc) * value;
-  }
-};
 template<class Rows>
-void HalfGemm(hipStream_t stream, q8::HalfItems items, Rows output, int cols,
-              int k, int max_items) {
+void HalfGemm(hipStream_t stream, ::gufo::hip::moe::HalfItems items,
+              Rows output, int cols, int k, int max_items) {
   if (k <= 0 || k % 32 != 0)
     throw std::runtime_error("Q8 rows require full blocks of 32 weights");
   if (cols > 0 && max_items > 0)
-    q8::IndexedQ8HalfGemm<<<max_items*((cols + 63) / 64), 256, 0, stream>>>(
-        items, output, cols, k, q8::IndexedQ8Weights{});
+    ::gufo::hip::moe::
+        IndexedHalfGemm<<<max_items*((cols + 63) / 64), 256, 0, stream>>>(
+            items, output, cols, k, ::gufo::hip::moe::IndexedQ8Weights{});
 }
 }  // namespace
 
@@ -3518,123 +1684,56 @@ void GemmDense(hipStream_t s, const void* w, int m, int k, const void* ah,
   HalfGemm(s,
            {w, static_cast<const _Float16*>(ah), it.nitems, it.item_e,
             it.item_start, it.item_n, nullptr, 0},
-           DenseRows{out, m}, m, k, it.max_items);
+           moe::DenseRows{out, m}, m, k, it.max_items);
   Chk("gemm_dense");
 }
 
-void MoeRoute(hipStream_t s, const int* ids, const float* wts, int p, int tile,
+void MoeRoute(hipStream_t s, ExpertMap map, const float* wts, int tile,
               const MoeWs& ws) {
-  hipMemsetAsync(ws.cnt, 0, 128 * 4, s);
-  k_hist<<<(p + 255) / 256, 256, 0, s>>>(ids, p, ws.cnt);
-  k_scan_items<<<1, 128, 0, s>>>(ws.cnt, tile, ws.goff, ws.fill, ws.nitems,
-                                 ws.item_e, ws.item_start, ws.item_n);
-  k_scatter<<<(p + 255) / 256, 256, 0, s>>>(ids, wts, p, ws.goff, ws.fill,
-                                            ws.postok, ws.pair, ws.posw);
-  Chk("moe_route");
+  if (tile <= 0 || map.ids_stride != map.used)
+    throw std::invalid_argument("invalid compact expert row shape");
+  const unsigned capacity = moe::BucketCapacity(map.pairs, map.experts, tile);
+  CheckRoute(
+      moe::BuildBuckets(map.ids, map.pairs, map.experts, tile,
+                        reinterpret_cast<unsigned*>(ws.goff), ws.pair,
+                        {nullptr, ws.item_e, ws.item_start, ws.item_n,
+                         reinterpret_cast<unsigned*>(ws.nitems), capacity},
+                        s, nullptr, nullptr, 0, false, map.used, ws.postok, wts,
+                        ws.posw, ws.fill));
 }
 
-template<int FMT, int BN, int RG>
-static void gu_launch(hipStream_t s, GP3& p, int max_items) {
-  constexpr int rgn = 1152 / (16 * RG);
-  k_gemm4<FMT, 1, BN, 2304, RG>
-      <<<dim3(max_items * rgn), 64 * RG, 0, s>>>(p, rgn);
-}
-template<int FMT, int BN, int RG>
-static void dn_launch(hipStream_t s, GP3& p, int max_items) {
-  constexpr int rgn = 2304 / (32 * RG);
-  k_gemm4<FMT, 2, BN, 1152, RG>
-      <<<dim3(max_items * rgn), 64 * RG, 0, s>>>(p, rgn);
+void MoeGuPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
+                  const void* ah, void* act16, const MoeWs& ws, ExpertMap map,
+                  int max_items, float beta, float lb, int ff, int k) {
+  moe::HalfExperts(s, ExpertType(fmt), true, w, escale, ah, act16, Packed(ws),
+                   map, max_items, ff, k, beta, lb);
+  Chk("expert gate/up prefill");
 }
 
-void MoeGuPrefill(hipStream_t s, int fmt, int tile, const void* w,
-                  const float* escale, const void* ah, void* act16,
-                  const MoeWs& ws, int max_items, float beta, float lb,
-                  int ff) {
-  GP3 p{};
-  p.W = static_cast<const uint8_t*>(w);
-  p.wexp =
-      (size_t)(fmt == kFmtNvfp4 ? 2304 / 64 * 36 : 2304 / 32 * 34) * 2 * ff;
-  p.escale = escale;
-  p.ah = static_cast<const _Float16*>(ah);
-  p.actrow = ws.postok;
-  p.nitems = ws.nitems;
-  p.item_e = ws.item_e;
-  p.item_start = ws.item_start;
-  p.item_n = ws.item_n;
-  p.outh = static_cast<_Float16*>(act16);
-  CheckSitu(beta, lb);
-  if (fmt == kFmtNvfp4) {
-    if (tile == 32)
-      gu_launch<FMT_NVFP4, 32, 2>(s, p, max_items);
-    else if (tile == 128)
-      k_gu128<FMT_NVFP4><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
-    else
-      gu_launch<FMT_NVFP4, 64, 4>(s, p, max_items);
-  } else {
-    HalfGemm(s,
-             {w, p.ah, ws.nitems, ws.item_e, ws.item_start, ws.item_n,
-              ws.postok, p.wexp},
-             GateUpRows{p.outh, ff, escale}, ff, 2304, max_items);
-  }
-  Chk("moe_gu_prefill");
-}
-
-void MoeDownPrefill(hipStream_t s, int fmt, int tile, const void* w,
-                    const float* escale, const void* act16, float* pairs,
-                    const MoeWs& ws, int max_items, int d) {
-  GP3 p{};
-  p.W = static_cast<const uint8_t*>(w);
-  p.wexp = (size_t)(fmt == kFmtNvfp4 ? 1152 / 64 * 36 : 1152 / 32 * 34) * d;
-  p.escale = escale;
-  p.ah = static_cast<const _Float16*>(act16);
-  p.actrow = nullptr;
-  p.nitems = ws.nitems;
-  p.item_e = ws.item_e;
-  p.item_start = ws.item_start;
-  p.item_n = ws.item_n;
-  p.out = pairs;
-  p.ldo = d;
-  p.postok = ws.postok;
-  p.pair = ws.pair;
-  p.posw = ws.posw;
-  if (fmt == kFmtNvfp4) {
-    if (tile == 128)
-      k_g128<FMT_NVFP4, 2, 1152><<<dim3(max_items * 18), 256, 0, s>>>(p, 18);
-    else if (tile == 32)
-      dn_launch<FMT_NVFP4, 32, 2>(s, p, max_items);
-    else
-      dn_launch<FMT_NVFP4, 64, 4>(s, p, max_items);
-  } else {
-    HalfGemm(s,
-             {w, p.ah, ws.nitems, ws.item_e, ws.item_start, ws.item_n, nullptr,
-              p.wexp},
-             WeightedRows{pairs, d, ws.pair, ws.posw, escale}, d, 1152,
-             max_items);
-  }
-  Chk("moe_down_prefill");
+void MoeDownPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
+                    const void* act16, float* pairs, const MoeWs& ws,
+                    ExpertMap map, int max_items, int d, int k) {
+  moe::HalfExperts(s, ExpertType(fmt), false, w, escale, act16, pairs,
+                   Packed(ws), map, max_items, d, k, 0, 0);
+  Chk("expert down prefill");
 }
 
 void MoeTail(hipStream_t s, const float* pairs, float* state, const float* w,
-             float* cur, int t, int c, float scale) {
-  k_moe_tail<8><<<dim3((c + 255) / 256, (t + 15) / 16), 256, 0, s>>>(
-      pairs, state, w, cur, t, c, scale);
-  k_moe_tail_state<8><<<(c + 127) / 128, 128, 0, s>>>(pairs, state, t, c);
-  Chk("moe_tail");
+             float* cur, int t, int c, int used, float scale) {
+  moe::CombinedConv(s, pairs, state, w, cur, t, c, used, scale);
+  Chk("expert convolution");
 }
 void MoeTailStateCapture(hipStream_t s, const float* pairs,
-                         const float* old_state, float* dst_state, int t,
-                         int c) {
-  k_moe_tail_state_capture<8>
-      <<<(c + 127) / 128, 128, 0, s>>>(pairs, old_state, dst_state, t, c);
-  Chk("moe_tail_state_capture");
+                         const float* old_state, float* dst_state, int t, int c,
+                         int used) {
+  moe::SaveCombinedHistory(s, pairs, old_state, dst_state, t, c, used);
+  Chk("expert convolution history");
 }
 
 void ConvAdd(hipStream_t s, const float* x, float* state, const float* w,
              float* cur, int t, int c, float scale) {
-  k_moe_tail<1><<<dim3((c + 255) / 256, (t + 15) / 16), 256, 0, s>>>(
-      x, state, w, cur, t, c, scale);
-  k_moe_tail_state<1><<<(c + 127) / 128, 128, 0, s>>>(x, state, t, c);
-  Chk("conv_add");
+  moe::CombinedConv(s, x, state, w, cur, t, c, 1, scale);
+  Chk("convolution");
 }
 
 void AttnPrefill(hipStream_t s, const PrefillAttn& a) {
@@ -3700,20 +1799,14 @@ void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps) {
 }
 
 void RouterPrefill(hipStream_t s, const void* w, const float* x, float* logits,
-                   int t, bool half) {
+                   int t, int experts, int k, bool half) {
   if (half)
     ::gufo::hip::gemm::LaunchRows(static_cast<const hip_bfloat16*>(w), x,
-                                  logits, t, 128, 2304, 2304, 128, s);
+                                  logits, t, experts, k, k, experts, s);
   else
     ::gufo::hip::gemm::LaunchRows(static_cast<const float*>(w), x, logits, t,
-                                  128, 2304, 2304, 128, s);
+                                  experts, k, k, experts, s);
   Chk("router_prefill");
-}
-
-void TopkPrefill(hipStream_t s, const float* logits, const float* bias,
-                 int* ids, float* wts, int t, float rscale) {
-  k_topk_p<<<(t + 7) / 8, 256, 0, s>>>(logits, bias, ids, wts, t, rscale);
-  Chk("topk_prefill");
 }
 
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w,

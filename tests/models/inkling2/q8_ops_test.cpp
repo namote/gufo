@@ -4,12 +4,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <numeric>
 #include <vector>
 
+#include "src/kernels/rocm/moe/dispatch.hpp"
+#include "src/kernels/rocm/moe/low_bit.hpp"
+#include "src/kernels/rocm/moe/route.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
+#include "tests/support/moe_reference.hpp"
 
 namespace {
 namespace fs = gufo::models::inkling2::fast;
@@ -130,9 +135,9 @@ bool Projections(int tokens) {
   return true;
 }
 
-bool Routed(bool gate) {
-  constexpr int tokens = 2, pairs = tokens * 8, m = 17, experts = 3;
-  const int k = gate ? 2304 : 1152, n = gate ? tokens : pairs;
+bool Routed(bool gate, int tokens, int slots, int k) {
+  constexpr int m = 17, experts = 3;
+  const int pairs = tokens * slots, n = gate ? tokens : pairs;
   Weights w(experts * m * (gate ? 2 : 1), k);
   std::vector<float> x(n * k), scale{0.7f, 0.3f, 0.5f}, route(pairs);
   std::vector<int> ids(pairs);
@@ -148,29 +153,31 @@ bool Routed(bool gate) {
   const std::vector<float> nan(pairs * m,
                                std::numeric_limits<float>::quiet_NaN());
   DeviceBuffer<float> raw(nan), grouped(nan);
-  DeviceBuffer<int> di(ids), sorted(pairs), used(128), begin(128), size(128),
-      nd(1);
+  DeviceBuffer<int> di(ids), sorted(pairs), used(experts), begin(experts),
+      size(experts), nd(1);
   fs::MoeGroups g{sorted.data(), used.data(), begin.data(),
                   size.data(),   nd.data(),   scratch.data()};
-  fs::MoeRouteGroup(nullptr, di.data(), pairs, g);
+  const auto map =
+      ::gufo::hip::moe::ExpertRows(tokens, experts, slots, di.data());
+  fs::MoeRouteGroup(nullptr, map, g);
   fs::MoeQuantGrouped(nullptr, fs::kFmtQ8, dx.data(), n, k, g);
   if (gate) {
-    fs::MoeGu(nullptr, fs::kFmtQ8, dw.data(), ds.data(), dx.data(), di.data(),
-              raw.data(), m, 4, 25, tokens);
-    fs::MoeGuGrouped(nullptr, fs::kFmtQ8, dw.data(), ds.data(), g, experts,
-                     grouped.data(), m, 4, 25);
+    fs::MoeGu(nullptr, fs::kFmtQ8, dw.data(), ds.data(), dx.data(), map,
+              raw.data(), m, k, 4, 25);
+    fs::MoeGuGrouped(nullptr, fs::kFmtQ8, dw.data(), ds.data(), g, map,
+                     grouped.data(), m, k, 4, 25);
   } else {
-    fs::MoeDownE(nullptr, fs::kFmtQ8, dw.data(), ds.data(), dx.data(),
-                 di.data(), dr.data(), raw.data(), m, tokens);
-    fs::MoeDownGrouped(nullptr, fs::kFmtQ8, dw.data(), ds.data(), g, experts,
-                       dr.data(), grouped.data(), m);
+    fs::MoeDownE(nullptr, fs::kFmtQ8, dw.data(), ds.data(), dx.data(), map,
+                 dr.data(), raw.data(), m, k);
+    fs::MoeDownGrouped(nullptr, fs::kFmtQ8, dw.data(), ds.data(), g, map,
+                       dr.data(), grouped.data(), m, k);
   }
   const auto a = raw.CopyToHost(), b = grouped.CopyToHost();
   double mx = 0;
   for (int t = 0; t < pairs; ++t)
     for (int r = 0; r < m; ++r) {
       const int e = ids[t], row = e * (gate ? 2 : 1) * m + r;
-      const float* input = x.data() + (gate ? t / 8 : t) * k;
+      const float* input = x.data() + (gate ? t / slots : t) * k;
       auto ref = CpuDot(w, row, input, Activation::Residual16);
       ref.f32 *= scale[e];
       ref.bound *= scale[e];
@@ -259,11 +266,143 @@ bool HalfItems() {
   std::printf("indexed half GEMM max F32 absolute error %.6g\n", mx);
   return true;
 }
+// One-hot K inputs expose every E2M1 nibble in its native 64-channel
+// order at every unsigned E4M3 scale. Scatter independently into reversed rows.
+bool Nvfp4Rows() {
+  namespace moe = gufo::hip::moe;
+  constexpr int k = 64, n = 128, pairs = k;
+  std::vector<std::uint8_t> bank(n * 36);
+  std::vector<float> input(k * k), reference(n * pairs);
+  std::vector<int> destinations(pairs);
+  for (int r = 0; r < k; ++r) {
+    input[r * k + r] = 1.F;
+    destinations[r] = pairs - 1 - r;
+  }
+  constexpr float levels[] = {0, .5F, 1, 1.5F, 2, 3, 4, 6};
+  for (int c = 0; c < n; ++c) {
+    auto* block = bank.data() + 36 * c;
+    for (int j = 0; j < k; ++j) {
+      const int group = j / 16, scale = (c + group * 13) % 128;
+      block[group] = scale;
+      const int code = (j % 16 + 3 * c) % 16;
+      block[4 + 8 * group + j % 8] |= code << (4 * ((j / 8) % 2));
+      const int e = scale / 8, m = scale % 8;
+      const float d = scale == 127 ? 0.F
+                      : e          ? std::ldexp(1.F + m / 8.F, e - 7)
+                                   : std::ldexp(float(m), -9);
+      reference[destinations[j] * n + c] =
+          (code & 8 ? -d : d) * levels[code & 7];
+    }
+  }
+  DeviceBuffer<std::uint8_t> dw(bank);
+  DeviceBuffer<float> dx(input),
+      dy(std::vector<float>(n * pairs,
+                            std::numeric_limits<float>::quiet_NaN())),
+      weights(std::vector<float>(pairs, 1.F));
+  DeviceBuffer<std::uint16_t> half(k * k);
+  DeviceBuffer<int> count(std::vector<int>{1}), zero(std::vector<int>{0}),
+      size(std::vector<int>{pairs}), order(destinations);
+  fs::CvtF16(nullptr, dx.data(), half.data(), input.size());
+  moe::HalfExperts(nullptr, moe::LowBit::NVFP4, false, dw.data(), nullptr,
+                   half.data(), dy.data(),
+                   {count.data(), zero.data(), zero.data(), size.data(),
+                    nullptr, order.data(), weights.data()},
+                   {.pairs = pairs}, 1, n, k, 4, 25);
+  const auto result = dy.CopyToHost();
+  for (int t = 0; t < pairs; ++t)
+    gufo::test::moe::Near(std::span(result).subspan(t * n, n),
+                          std::span(reference).subspan(t * n, n),
+                          "NVFP4 one-hot down");
+  return true;
+}
+
+bool SigmoidRouting(int experts) {
+  constexpr int rows = 3, used = 8;
+  constexpr float scale = 1.25F;
+  std::vector<float> logits(rows * experts), bias(experts);
+  for (int e = 0; e < experts; ++e) {
+    // Equal scores across lanes, unequal raw sigmoid for the biased ranking.
+    bias[e] = float((e % 4) - 2) / 8.F;
+    logits[experts + e] = float((e % 5) - 2) / 4.F;
+    logits[2 * experts + e] = float((7 * e) % 19 - 9);
+  }
+  DeviceBuffer<float> dl(logits), db(bias), dw(rows * used);
+  DeviceBuffer<int> di(rows * used);
+  gufo::hip::moe::SigmoidTopK(dl.data(), db.data(), di.data(), dw.data(), rows,
+                              experts, used, scale, nullptr);
+  std::vector<float> scores(experts), expected(rows * used);
+  std::vector<int> selected(rows * used);
+  std::vector<int> order(experts);
+  for (int t = 0; t < rows; ++t) {
+    std::iota(order.begin(), order.end(), 0);
+    for (int e = 0; e < experts; ++e)
+      scores[e] = 1.F / (1.F + std::exp(-logits[t * experts + e]));
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+      return scores[a] + bias[a] > scores[b] + bias[b];
+    });
+    float total = 0.F;
+    for (int slot = 0; slot < used; ++slot) {
+      selected[t * used + slot] = order[slot];
+      total += expected[t * used + slot] = scores[order[slot]];
+    }
+    for (float& w : std::span(expected).subspan(t * used, used))
+      w = scale * w / (total + 1e-20F);
+  }
+  const auto check = [&] {
+    gufo::test::moe::Near(dw.CopyToHost(), expected, "biased sigmoid router");
+    return di.CopyToHost() == selected;
+  };
+  if (!check())
+    return false;
+  if (experts > 1024)
+    return true;
+
+  // Identity input rows select each token's logit column from the bank.
+  constexpr unsigned k = 4;
+  std::vector<float> bank(experts * k), inputs(rows * k);
+  for (int t = 0; t < rows; ++t) {
+    inputs[t * k + t] = 1.F;
+    for (int e = 0; e < experts; ++e)
+      bank[e * k + t] = logits[t * experts + e];
+  }
+  std::vector<std::uint16_t> bf16(bank.size());
+  std::transform(bank.begin(), bank.end(), bf16.begin(), [](float w) {
+    return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(w) >> 16);
+  });
+  DeviceBuffer<float> dx(inputs), df(bank);
+  DeviceBuffer<std::uint16_t> dh(bf16);
+  const std::vector<unsigned> zero(rows);
+  DeviceBuffer<unsigned> counters(zero);
+  namespace moe = gufo::hip::moe;
+  for (const auto type : {moe::WeightType::kF32, moe::WeightType::kBF16}) {
+    const void* w = type == moe::WeightType::kF32
+                        ? static_cast<const void*>(df.data())
+                        : static_cast<const void*>(dh.data());
+    dl.CopyFrom(std::vector<float>(logits.size(), NAN));
+    dw.CopyFrom(std::vector<float>(rows * used, NAN));
+    di.CopyFrom(std::vector<int>(rows * used, -1));
+    moe::ProjectSigmoidTopK(type, w, dx.data(), dl.data(), db.data(), di.data(),
+                            dw.data(), rows, experts, k, used, scale,
+                            counters.data(), nullptr);
+    gufo::test::moe::Near(dl.CopyToHost(), logits, "projected router logits");
+    if (counters.CopyToHost() != zero || !check())
+      return false;
+  }
+  return true;
+}
 }  // namespace
 
 int main() {
   for (const int n : {1, 2, 7, 9, 17})
     if (!Projections(n))
       return 1;
-  return HalfItems() && Drafter() && Routed(true) && Routed(false) ? 0 : 1;
+  for (bool gate : {false, true}) {
+    if (!Routed(gate, 2, 8, gate ? 2304 : 1152) ||
+        !Routed(gate, 3, 2, gate ? 96 : 160))
+      return 1;
+  }
+  return Nvfp4Rows() && SigmoidRouting(37) && SigmoidRouting(192) &&
+                 SigmoidRouting(1031) && HalfItems() && Drafter()
+             ? 0
+             : 1;
 }

@@ -17,6 +17,7 @@
 // how a prompt is chunked. Decode, verification and batched decode keep the
 // exact VALU kernels (fast_bf16.hpp); prefill bits differ from them.
 #pragma once
+#include "src/kernels/rocm/moe/dispatch.hpp"
 
 typedef struct ihipStream_t* hipStream_t;
 
@@ -61,11 +62,13 @@ void GemmBf16WmmaMulti(hipStream_t s, const Bf16WmmaMat* m, int nm, int k,
 void MoeGuBf16Wmma(hipStream_t s, const void* w, const void* mx_exp,
                    const float* escale, const void* hplanes, int n, int nt,
                    const MoeWs& ws, int max_items, int tile, void* act,
-                   int pairs, float beta, float lb);
+                   int pairs, float beta, float lb, int ff, int hidden,
+                   ::gufo::hip::moe::Rows map);
 /// Down: weighted rows of every (token, slot) pair into out [n * 8][2304]
 /// (fast::MoeTail sums them), from the act planes of MoeGuBf16Wmma.
 void MoeDownBf16Wmma(hipStream_t s, const void* w, const void* mx_exp,
                      const float* escale, const void* act, int pairs, int nt,
-                     const MoeWs& ws, int max_items, int tile, float* out);
+                     const MoeWs& ws, int max_items, int tile, float* out,
+                     int ff, int hidden, ::gufo::hip::moe::Rows map);
 
 }  // namespace gufo::models::inkling2::fast

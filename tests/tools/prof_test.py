@@ -46,6 +46,7 @@ for symbol, expected in (
     ("qfn_mmq::mul_mat_vec_q8<7, true>", "dense: quantized vectors"),
     ("MappedRows<(core::GgmlType)12, DirectRows<float>>", "ggml: indexed projections"),
     ("SplitQ8Gemm<4, ExpertTiles<(core::GgmlType)12>>", "moe: int8 projections"),
+    ("IndexedHalfGemm<2, 2, Items>", "moe: f16 projections"),
     ("IndexedQ8HalfGemm<2, 2, Items>", "moe: f16 projections"),
     ("SelectMarkKernel", "attention: exact selection"),
 ):

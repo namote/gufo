@@ -374,11 +374,23 @@ void TestNotBatchCapable() {
     CHECK(!p.batch_capable);
     CHECK(!p.layer[0].tiny && !p.layer[0].btiny);
   }
-  {  // other widths: no fast experts
-    const auto p =
-        fs::PlanDecode(Layout(bf, bf, fs::kPlanNvfp4, bf), bf, 2304, 2048);
-    CHECK(!p.batch_capable);
-    CHECK(p.layer[0].moe == fs::kPlanMoeNone && !p.layer[0].bmoe);
+  {  // Packed expert blocks and BF16 fragment pairs have different alignments.
+    const auto plan = [&](int format, int hidden, int ff) {
+      return fs::PlanDecode(Layout(q8, bf, format, format), q8, hidden, ff);
+    };
+    CHECK(plan(fs::kPlanNvfp4, 2304, 1984).batch_capable);
+    CHECK(!plan(fs::kPlanNvfp4, 2304, 2016).batch_capable);
+    CHECK(plan(q8, 2304, 2016).batch_capable);
+    CHECK(!plan(q8, 2304, 2000).batch_capable);
+    CHECK(plan(fs::kPlanMxfp8, 2304, 2016).layer[0].bmx);
+    CHECK(!plan(fs::kPlanMxfp8, 2304, 2000).layer[0].bmoe);
+    CHECK(plan(bf, 100, 176).layer[0].bmoe);
+    CHECK(!plan(bf, 102, 176).layer[0].bmoe);
+    CHECK(!plan(bf, 100, 177).layer[0].bmoe);
+    CHECK(!plan(bf, 100, 0).layer[0].bmoe);
+    const auto different_hidden = plan(q8, 160, 96);
+    CHECK(different_hidden.layer[0].moe == fs::kPlanMoeQ8);
+    CHECK(!different_hidden.batch_capable);
   }
   {  // a short layer list
     const auto t = Layout(bf, bf, fs::kPlanNvfp4, bf);

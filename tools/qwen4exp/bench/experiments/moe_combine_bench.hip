@@ -2,15 +2,15 @@
 // raw rows) + MoeEpilogue against the fused PrefillCombineKernel on FP16 raw
 // rows (the q6-gated raw path), at 2048 tokens x 10 experts x 2560: time and
 // relative L2.
-#include <cmath>
 #include <hip/hip_fp16.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
-#include "src/core/quant/exl3/experts.hip"
+#include "src/kernels/rocm/moe/exl3.hip"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace fnr = gufo::quant::exl3;
@@ -111,9 +111,10 @@ int main() {
   Ck(hipMalloc(&d_new, sh.size() * 4));
   const auto old_path = [&] {
     Ck(hipMemcpyAsync(d_work, d_raw, raw.size() * 4, hipMemcpyDeviceToDevice));
-    hipLaunchKernelGGL(fnr::RestoreDownBuckets, dim3(width / 128, A), dim3(32),
-                       0, nullptr, d_bank, d_off, experts, d_exp, d_work, width,
-                       d_scatter, d_slots);
+    const ex::bucket::PackedRows packed{d_off, d_slots, experts};
+    hipLaunchKernelGGL(fnr::RestoreExpertRows<ex::bucket::PackedRows>,
+                       dim3(width / 128, A), dim3(32), 0, nullptr, d_bank,
+                       packed, d_exp, d_work, width, d_scatter);
     gufo::models::qwen4exp::rocm::MoeEpilogue(
         d_scatter, d_w, d_sh, d_g + 1, 3, d_ref, rows, used, width, nullptr);
   };

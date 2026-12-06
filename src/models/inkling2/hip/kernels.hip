@@ -1,5 +1,9 @@
+#include "src/kernels/rocm/moe/low_bit.hpp"
+#include "src/kernels/rocm/moe/nv_weight.hpp"
+#include "src/kernels/rocm/moe/route.hpp"
 // Simple HIP kernels for Inkling 2 Mini. See kernels.hpp.
-// MIT. Dequantisation follows llama.cpp ggml-quants.c / the ggml block format definitions (MIT).
+// MIT. Dequantisation follows llama.cpp ggml-quants.c / the ggml block format
+// definitions (MIT).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -40,21 +44,8 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t u) {
   return __uint_as_float(static_cast<uint32_t>(u) << 16);
 }
 
-__constant__ int8_t kFp4[16] = {0, 1,  2,  3,  4,  6,  8,  12,
-                                0, -1, -2, -3, -4, -6, -8, -12};
 __constant__ int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                   1,    13,   25,  38,  53,  69,  89,  113};
-
-// ggml_ue4m3_to_fp32 (includes the 0.5 factor of the doubled e2m1 table).
-__device__ __forceinline__ float ue4m3(uint32_t x) {
-  if (x == 0 || x == 0x7F)
-    return 0.0f;
-  const int e = (x >> 3) & 0xF;
-  const int m = x & 0x7;
-  const float raw = e == 0 ? ldexpf(static_cast<float>(m), -9)
-                           : ldexpf(1.0f + static_cast<float>(m) / 8.0f, e - 7);
-  return raw * 0.5f;
-}
 
 // get_scale_min_k4 of ggml-quants.c.
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q,
@@ -111,12 +102,7 @@ template<>
 struct Q<kTNVFP4> {
   static constexpr int IE = 16, IPB = 4, BB = 36;
   __device__ static void deq(const uint8_t* b, int sub, float* w) {
-    const float d = ue4m3(b[sub]);
-    const uint8_t* qs = b + 4 + sub * 8;
-    for (int j = 0; j < 8; ++j) {
-      w[j] = static_cast<float>(kFp4[qs[j] & 0xF]) * d;
-      w[j + 8] = static_cast<float>(kFp4[qs[j] >> 4]) * d;
-    }
+    ::gufo::hip::moe::NvWeight{}.Read(b, 0, sub, 64, w);
   }
 };
 template<>
@@ -254,59 +240,6 @@ __global__ void gemm_k(const uint8_t* __restrict__ W, size_t row_bytes, int N,
       v += __shfl_xor(v, o, kWave);
     if (lane == 0 && t0 + t < t_count)
       out[static_cast<size_t>(t0 + t) * ldo + row] = v;
-  }
-}
-
-template<int T, int TT>
-__global__ void moe_gemm_k(const uint8_t* __restrict__ W, size_t row_bytes,
-                           int N, int K, const float* __restrict__ scale,
-                           const float* __restrict__ x, int ldx, int gdiv,
-                           const int* __restrict__ sorted,
-                           const int* __restrict__ off, float* __restrict__ out,
-                           int ldo) {
-  const int e = blockIdx.y;
-  const int begin = off[e], cnt = off[e + 1] - begin;
-  if (cnt == 0)
-    return;
-  const int wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
-  const int row = blockIdx.x * kGemmWaves + wave;
-  if (row >= N)
-    return;
-  const uint8_t* wr = W + (static_cast<size_t>(e) * N + row) * row_bytes;
-  const float sc = scale ? scale[e] : 1.0f;
-  constexpr int IE = Q<T>::IE, IPB = Q<T>::IPB, BB = Q<T>::BB;
-  const int nitems = K / IE;
-  for (int base = 0; base < cnt; base += TT) {
-    float acc[TT];
-    const float* xr[TT];
-    int pr[TT];
-    for (int t = 0; t < TT; ++t) {
-      acc[t] = 0.f;
-      pr[t] = base + t < cnt ? sorted[begin + base + t] : -1;
-      xr[t] = pr[t] >= 0
-                  ? x + static_cast<size_t>(gdiv ? pr[t] / gdiv : pr[t]) * ldx
-                  : nullptr;
-    }
-    for (int it = lane; it < nitems; it += kWave) {
-      float w[IE];
-      Q<T>::deq(wr + static_cast<size_t>(it / IPB) * BB, it % IPB, w);
-      for (int t = 0; t < TT; ++t) {
-        if (pr[t] < 0)
-          break;
-        const float* xp = xr[t] + static_cast<size_t>(it) * IE;
-        float s = 0.f;
-        for (int j = 0; j < IE; ++j)
-          s += w[j] * xp[j];
-        acc[t] += s;
-      }
-    }
-    for (int t = 0; t < TT; ++t) {
-      float v = acc[t];
-      for (int o = kWave / 2; o > 0; o >>= 1)
-        v += __shfl_xor(v, o, kWave);
-      if (lane == 0 && pr[t] >= 0)
-        out[static_cast<size_t>(pr[t]) * ldo + row] = v * sc;
-    }
   }
 }
 
@@ -672,68 +605,6 @@ __global__ void add_k(const float* a, const float* b, float* o, int n) {
     o[i] = a[i] + b[i];
 }
 
-__global__ void router_k(const float* __restrict__ logits,
-                         const float* __restrict__ bias, int* __restrict__ ids,
-                         float* __restrict__ wts, int t_count, int E, int K,
-                         float rscale) {
-  const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= t_count)
-    return;
-  const float* lr = logits + static_cast<size_t>(t) * E;
-  int sel[16];
-  float sc[16];
-  float sum = 0.f;
-  for (int k = 0; k < K; ++k) {
-    int best = -1;
-    float bv = -INFINITY;
-    for (int e = 0; e < E; ++e) {
-      bool used = false;
-      for (int j = 0; j < k; ++j)
-        used |= sel[j] == e;
-      if (used)
-        continue;
-      const float s = 1.0f / (1.0f + expf(-lr[e]));
-      const float v = s + bias[e];
-      if (v > bv) {
-        bv = v;
-        best = e;
-      }
-    }
-    sel[k] = best;
-    sc[k] = 1.0f / (1.0f + expf(-lr[best]));
-    sum += sc[k];
-  }
-  for (int k = 0; k < K; ++k) {
-    ids[static_cast<size_t>(t) * K + k] = sel[k];
-    wts[static_cast<size_t>(t) * K + k] = sc[k] / (sum + 1e-20f) * rscale;
-  }
-}
-
-__global__ void situ_k(const float* gu, float* out, int n_ff, int rows,
-                       float beta, float lb) {
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<size_t>(rows) * n_ff)
-    return;
-  const size_t p = i / n_ff;
-  const int c = static_cast<int>(i % n_ff);
-  const float g = gu[p * 2 * n_ff + c], u = gu[p * 2 * n_ff + n_ff + c];
-  const float act = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
-  out[i] = act * (lb * tanhf(u / lb));
-}
-
-__global__ void moe_comb_k(const float* y, const float* wts, float* out,
-                           int dim, int t_count, int K) {
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<size_t>(t_count) * dim)
-    return;
-  const int t = static_cast<int>(i / dim), c = static_cast<int>(i % dim);
-  float a = 0.f;
-  for (int k = 0; k < K; ++k)
-    a += wts[static_cast<size_t>(t) * K + k] *
-         y[(static_cast<size_t>(t) * K + k) * dim + c];
-  out[i] = a;
-}
-
 __global__ void softcap_k(float* x, std::int64_t n, float cap) {
   const std::int64_t i =
       static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -814,39 +685,20 @@ void MoeGemm(hipStream_t s, int type, const void* w, int n, int k, int n_expert,
   const size_t rb = RowBytes(type, k);
   if (rb == 0)
     throw std::runtime_error("inkling2: bad moe gemm shape");
-  DispatchType(type, [&](auto tag) {
-    constexpr int T = decltype(tag)::value;
-    if constexpr (T == kTQ8_0) {
-      ::gufo::hip::LaunchIndexedQ8BlockGemm(w, x, out, n_expert, n, k, ldx, ldo,
-                                            gather_div, sorted_pairs, offsets,
-                                            scale, s);
-    } else if constexpr (T == kTNVFP4 || T == kTF16 || T == kTBF16 || T == kTF32) {
-      const dim3 block(kGemmWaves * kWave);
-      const dim3 grid((n + kGemmWaves - 1) / kGemmWaves, n_expert);
-      if (n_pairs <= 8) {
-        moe_gemm_k<T, 1><<<grid, block, 0, s>>>(
-            static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
-            sorted_pairs, offsets, out, ldo);
-      } else {
-        moe_gemm_k<T, 8><<<grid, block, 0, s>>>(
-            static_cast<const uint8_t*>(w), rb, n, k, scale, x, ldx, gather_div,
-            sorted_pairs, offsets, out, ldo);
-      }
-    } else {
-      ggml::Rows rows{};
-      rows.pairs = n_pairs;
-      rows.experts = n_expert;
-      rows.input_divisor = gather_div ? gather_div : 1;
-      rows.ldx = ldx;
-      rows.ldy = ldo;
-      rows.destination = sorted_pairs;
-      rows.offsets = offsets;
-      rows.scale = scale;
-      if (!ggml::ProjectIndexed(static_cast<core::GgmlType>(T), w, nullptr, x,
-                                out, nullptr, n, k, rows, ggml::Input::kF32, s))
-        throw std::runtime_error("inkling2: GGML expert projection failed");
-    }
-  });
+  namespace moe = ::gufo::hip::moe;
+  const moe::Rows map{.pairs = unsigned(n_pairs),
+                      .experts = unsigned(n_expert),
+                      .input_divisor = unsigned(gather_div ? gather_div : 1),
+                      .ldx = size_t(ldx),
+                      .ldy = size_t(ldo),
+                      .destination = sorted_pairs,
+                      .offsets = offsets,
+                      .scale = scale,
+                      .entries = unsigned(n_pairs)};
+  static_assert(kTNVFP4 == moe::NvWeight::gguf_type);
+  if (!ggml::ProjectIndexed(static_cast<core::GgmlType>(type), w, nullptr, x,
+                            out, nullptr, n, k, map, ggml::Input::kF32, s))
+    throw std::runtime_error("inkling2: expert projection failed");
   Check(hipGetLastError(), "moe_gemm");
 }
 
@@ -925,23 +777,20 @@ void Copy(hipStream_t s, const float* a, float* out, int n) {
 void RouterTopK(hipStream_t s, const float* logits, const float* bias, int* ids,
                 float* wts, int t_count, int n_expert, int n_used,
                 float route_scale) {
-  if (n_used > 16)
-    throw std::runtime_error("inkling2: too many experts used");
-  router_k<<<(t_count + 63) / 64, 64, 0, s>>>(logits, bias, ids, wts, t_count,
-                                              n_expert, n_used, route_scale);
+  ::gufo::hip::moe::SigmoidTopK(logits, bias, ids, wts, t_count, n_expert,
+                                n_used, route_scale, s);
   Check(hipGetLastError(), "router");
 }
 void Situ(hipStream_t s, const float* gu, float* out, int n_ff, int rows,
           float beta, float lb) {
-  const size_t n = static_cast<size_t>(rows) * n_ff;
-  situ_k<<<(n + 255) / 256, 256, 0, s>>>(gu, out, n_ff, rows, beta, lb);
-  Check(hipGetLastError(), "situ");
+  ::gufo::hip::moe::SituPairs(s, gu, out, n_ff, rows, beta, lb);
+  Check(hipGetLastError(), "expert activation");
 }
 void MoeCombine(hipStream_t s, const float* y, const float* wts, float* out,
                 int dim, int t_count, int n_used) {
-  const size_t n = static_cast<size_t>(t_count) * dim;
-  moe_comb_k<<<(n + 255) / 256, 256, 0, s>>>(y, wts, out, dim, t_count, n_used);
-  Check(hipGetLastError(), "moe_combine");
+  ::gufo::hip::moe::MoeEpilogue(y, wts, nullptr, nullptr, 0, out, t_count,
+                                n_used, dim, s);
+  Check(hipGetLastError(), "expert combine");
 }
 void Softcap(hipStream_t s, float* x, std::int64_t n, float cap) {
   softcap_k<<<(n + 255) / 256, 256, 0, s>>>(x, n, cap);

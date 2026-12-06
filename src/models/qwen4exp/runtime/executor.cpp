@@ -6,7 +6,7 @@
 #include <bit>
 #include <iterator>
 
-#include "src/kernels/rocm/ggml/indexed_half.hpp"
+#include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
@@ -887,9 +887,6 @@ Executor::~Executor() {
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
   }
-  if (counts_ready_ != nullptr) {
-    (void)hipEventDestroy(counts_ready_);
-  }
   for (hipEvent_t event : {side_start_, side_done_, weight_prefetch_fork_,
                            weight_prefetch_done_}) {
     if (event != nullptr)
@@ -964,7 +961,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_speculative, 1, e->options_.max_logit_rows);
   // The code objects of this model's kernel translation units, so no
   // request pays a load on its first launch of a kernel prefill did not use.
-  if (!Check(LoadCodeObjects(), "kernel code object load", error_msg) ||
+  if (!Check(hip::moe::PrepareRouterModule(), "MoE router module", error_msg) ||
+      !Check(LoadCodeObjects(), "kernel code object load", error_msg) ||
       !Check(hip::recurrent::PrepareGdnModule(), "recurrent kernel module",
              error_msg))
     return nullptr;
@@ -979,7 +977,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   if (!Check(gufo::hip::ggml::PrepareProjection(), "GGML projection module",
              error_msg) ||
-      !Check(gufo::hip::ggml::PrepareHalfTiles(), "GGML half-input tile module",
+      !Check(gufo::hip::moe::PrepareHalfTiles(), "GGML half-input tile module",
              error_msg) ||
       !Check(gufo::hip::ggml::PrepareRows(), "GGML row module", error_msg) ||
       (model.draft_sketch().codes && !Check(gufo::hip::ggml::PrepareSketch(),
@@ -996,9 +994,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
   }
-  if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
-             "expert counts event", error_msg) ||
-      !Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
+  if (!Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
@@ -1050,7 +1046,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       gufo::hip::HipblasLtGemmOptions{.ignore_environment = true});
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
-  const std::size_t wide_slots = Tw * c.num_experts_used;
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
@@ -1149,9 +1144,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "unsupported KVarN head width for wave32 rotation");
     return nullptr;
   }
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
   s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+  s.routed_cursors =
+      Alloc<std::int32_t>(a, size_t(c.num_experts) + 1, error_msg);
   // Buffers with a row per pass token, whole at the narrow width.
   if (!e->CarveRows(
           s, e->narrow_extras_, static_cast<std::uint32_t>(T),
@@ -1179,21 +1174,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
             "pinned logits buffer", error_msg)) {
       return nullptr;
     }
-    void* counts = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &counts, c.num_experts * sizeof(std::uint32_t)),
-               "pinned expert counts", error_msg)) {
-      return nullptr;
-    }
-    e->counts_host_ = static_cast<std::uint32_t*>(counts);
-    void* tiles = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &tiles, 3 * RoutedTileCapacity(wide_slots, c) *
-                               sizeof(std::int32_t)),
-               "pinned routed tile map", error_msg)) {
-      return nullptr;
-    }
-    e->tiles_host_ = static_cast<std::int32_t*>(tiles);
     e->control_host_ = static_cast<Session::Control*>(control);
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
@@ -1414,7 +1394,6 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   }
   s.router = f32(T * (c.num_experts + 1));
   s.ids = i32(slots);
-  const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   const auto ggml_experts = [](const DeviceLayer& layer) {
     return !layer.ffn_gate_exps.empty() && !layer.ffn_gate_exps.exl3;
   };
@@ -1423,9 +1402,9 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     s.routed_q8t =
         bytes(std::max(gufo::hip::Q8ActTiledBytes(T, hidden),
                        gufo::hip::Q8ActTiledBytes(slots, c.expert_ff)));
-  s.rows_token = i32(compact);
-  s.rows_slot = i32(compact);
-  s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
+  s.rows_token = i32(slots);
+  s.rows_slot = i32(slots);
+  s.routed_tiles = i32(3 * hip::moe::BucketCapacity(slots, c.num_experts, 16));
   s.weights = f32(slots);
   cursor = stage;
   s.ExpertStage(c, bind_stage);

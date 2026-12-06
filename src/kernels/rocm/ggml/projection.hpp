@@ -6,6 +6,7 @@
 #include <cstddef>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/kernels/rocm/moe/rows.hpp"
 
 namespace gufo::hip::ggml {
 
@@ -13,20 +14,7 @@ enum class Input { kF32, kPackedQ8, kTiledQ8 };
 
 hipError_t PrepareProjection();
 
-// A pair produces one output row-vector. Unsorted IDs are [token,slot].
-// Sorted pairs are partitioned by offsets[e:e+1]. In both cases source and
-// destination index their respective row-vectors; missing source gathers
-// destination/input_divisor. ldx and ldy count scalar elements, including
-// padding between packed Q8_1 input rows. Zero stride selects tight rows.
-struct Rows {
-  unsigned pairs, experts = 1, used = 1, ids_stride = 1, input_divisor = 1;
-  std::size_t ldx = 0, ldy = 0;
-  const int *ids{}, *source{}, *destination{}, *offsets{};
-  const float* scale{};
-  bool zero_invalid{};
-  unsigned entries{};      // sorted indices, including padding; zero uses pairs
-  unsigned source_rows{};  // physical input rows; zero uses ceil(pairs/divisor)
-};
+using moe::Rows;
 
 bool ProjectRows(core::GgmlType type, const void* w, const float* x, float* y,
                  std::size_t tokens, std::size_t m, std::size_t k,

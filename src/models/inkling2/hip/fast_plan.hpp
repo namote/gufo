@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <span>
 
+#include "src/kernels/rocm/moe/shape.hpp"
+
 namespace gufo::models::inkling2::fast {
 
 /// ggml type ids the plan distinguishes (the values stored in a GGUF).
@@ -63,12 +65,15 @@ struct DecodePlan {
 }
 
 /// The plan of `layers` (24 entries) with LM head type `output`. `n_embd`
-/// and `n_ff` are the model's widths; the fast experts need 2304 / 1152.
+/// and `n_ff` are the input and activation widths of an expert.
 [[nodiscard]] constexpr DecodePlan PlanDecode(
     std::span<const LayerTypes> layers, int output, int n_embd, int n_ff) {
   DecodePlan p{};
-  const bool widths = n_embd == 2304 && n_ff == 1152;
-  bool all = layers.size() == p.layer.size();
+  namespace moe = ::gufo::hip::moe;
+  // The batched attention/controller layout still uses the model's hidden
+  // stride.
+  const bool batch_hidden = n_embd == 2304;
+  bool all = batch_hidden && layers.size() == p.layer.size();
   for (std::size_t il = 0; il < layers.size() && il < p.layer.size(); ++il) {
     const LayerTypes& t = layers[il];
     LayerPlan& f = p.layer[il];
@@ -76,26 +81,27 @@ struct DecodePlan {
       return t.q == ty && t.k == ty && t.v == ty && t.gate == ty && t.rel == ty;
     };
     f.proj = five(kPlanQ8_0);
-    f.bproj = !f.proj && n_embd == 2304 && five(kPlanBF16);
+    f.bproj = !f.proj && batch_hidden && five(kPlanBF16);
     f.oproj = t.out == kPlanQ8_0;
     f.boproj = !f.oproj && t.out == kPlanBF16;
     f.tiny = PlanSmallType(t.sink) &&
              (!t.global || (PlanSmallType(t.kconv) && PlanSmallType(t.vconv)));
     f.btiny = f.bproj && t.sink == kPlanBF16 &&
               (!t.global || (t.kconv == kPlanBF16 && t.vconv == kPlanBF16));
-    if (t.gate_up == t.down && widths) {
-      if (t.gate_up == kPlanQ8_0)
+    if (t.gate_up == t.down) {
+      if (t.gate_up == kPlanQ8_0 && moe::kQ8Experts.Supports(n_embd, n_ff))
         f.moe = kPlanMoeQ8;
-      if (t.gate_up == kPlanNvfp4)
+      if (t.gate_up == kPlanNvfp4 && moe::kNvfp4Experts.Supports(n_embd, n_ff))
         f.moe = kPlanMoeNvfp4;
-      f.bmoe = t.gate_up == kPlanBF16 || t.gate_up == kPlanMxfp8;
-      f.bmx = t.gate_up == kPlanMxfp8;
+      f.bmx = t.gate_up == kPlanMxfp8 && moe::kMxExperts.Supports(n_embd, n_ff);
+      f.bmoe = f.bmx || (t.gate_up == kPlanBF16 &&
+                         moe::kBf16Experts.Supports(n_embd, n_ff));
     }
     all = all && (f.proj || f.bproj) && (f.oproj || f.boproj) && f.tiny &&
           (f.moe != kPlanMoeNone || f.bmoe);
   }
   p.head_fast = output == kPlanQ8_0;
-  p.head_bf16 = output == kPlanBF16 && n_embd == 2304;
+  p.head_bf16 = output == kPlanBF16 && batch_hidden;
   p.batch_capable = all && (p.head_fast || p.head_bf16);
   return p;
 }

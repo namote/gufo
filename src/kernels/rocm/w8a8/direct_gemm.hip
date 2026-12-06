@@ -61,29 +61,16 @@ void CheckQ8BlockShape(std::size_t m, std::size_t k, std::size_t ldx,
 }
 
 // Decoding a single token streams weight rows without staging a token tile.
-template<bool Indexed, class Input>
+template<class Input>
 __global__ void Q8BlockGemvKernel(const void* weights, const Input* x, float* y,
-                                  std::size_t m, std::size_t k, std::size_t ldx,
-                                  std::size_t ldy, int gather_div = 0,
-                                  const int* sorted = nullptr,
-                                  const int* offsets = nullptr,
-                                  const float* expert_scale = nullptr) {
-  const auto expert = blockIdx.y, lane = threadIdx.x % 32;
-  const std::size_t row =
-      std::size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+                                  size_t m, size_t k) {
+  const unsigned lane = threadIdx.x % 32;
+  const size_t row = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= m)
     return;
-  const auto weight_row = static_cast<std::size_t>(expert) * m + row;
-  const float scale = Indexed && expert_scale ? expert_scale[expert] : 1.0F;
-  const int begin = Indexed ? offsets[expert] : 0;
-  const int end = Indexed ? offsets[expert + 1] : 1;
-  for (int i = begin; i < end; ++i) {
-    const auto pair = Indexed ? static_cast<std::size_t>(sorted[i]) : 0;
-    const auto* input = x + (gather_div ? pair / gather_div : pair) * ldx;
-    const float value = Q8BlockLaneDot(weights, weight_row, input, k, lane);
-    if (lane == 0)
-      y[pair * ldy + row] = value * scale;
-  }
+  const float dot = Q8BlockLaneDot(weights, row, x, k, lane);
+  if (!lane)
+    y[row] = dot;
 }
 
 // Stage each activation vector once for the block's output rows. Ragged token
@@ -100,8 +87,7 @@ void LaunchTiles(const void* w, const Input* x, float* y, std::size_t batch,
         <<<grid, Waves * 32, 0, stream>>>(w, x, y, m, k, batch, ldx, ldy);
   };
   if (batch == 1)
-    Q8BlockGemvKernel<false>
-        <<<(m + 7) / 8, 256, 0, stream>>>(w, x, y, m, k, ldx, ldy);
+    Q8BlockGemvKernel<<<(m + 7) / 8, 256, 0, stream>>>(w, x, y, m, k);
   else if (m <= 96)
     launch.template operator()<1, 8, 1>();
   else if (batch == 2)
@@ -114,18 +100,6 @@ void LaunchTiles(const void* w, const Input* x, float* y, std::size_t batch,
     launch.template operator()<8, 16, 3>();
 }
 }  // namespace
-
-void LaunchIndexedQ8BlockGemm(const void* weights, const float* x, float* y,
-                              int experts, int m, int k, int ldx, int ldy,
-                              int gather_div, const int* sorted,
-                              const int* offsets, const float* expert_scale,
-                              hipStream_t stream) {
-  if (m <= 0 || k <= 0 || experts <= 0)
-    return;
-  CheckQ8BlockShape(m, k, ldx, ldy);
-  Q8BlockGemvKernel<true><<<dim3((m + 7) / 8, experts), 256, 0, stream>>>(
-      weights, x, y, m, k, ldx, ldy, gather_div, sorted, offsets, expert_scale);
-}
 
 template<class Input>
 void LaunchQ8KGemm(const void* w, const Input* x, float* y, std::size_t batch,

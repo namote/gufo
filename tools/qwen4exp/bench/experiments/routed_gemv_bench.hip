@@ -1,5 +1,5 @@
 // Flash-Next routed decode GEMV (W3): RoutedGemv with tiles fetched four
-// ahead (experts.hip) against the former one-tile-per-iteration kernel
+// ahead (moe/exl3.hip) against the former one-tile-per-iteration kernel
 // (RoutedGemvOld). Measures CPU projection error and elapsed time with cold
 // expert banks (512 experts), 10 routed experts, 1..8 tokens.
 #include <hip/hip_fp16.h>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 
-#include "src/core/quant/exl3/experts.hip"
+#include "src/kernels/rocm/moe/exl3.hip"
 #include "tools/qwen4exp/bench/exl3_reference.hpp"
 
 namespace gufo::quant::exl3 {
