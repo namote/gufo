@@ -8,6 +8,12 @@
 //     W + s B A, so quantisation drift common to both cancels;
 //   - stacking two adapters (one at scale 0.5, both on one matrix) on one
 //     session against both merged;
+//   - the scale: a strong change's logit projection on the merged-weight
+//     change lies in (0.75, 1.5), nearer s than 2s or s/2;
+//   - when the session's prompt batch reaches the FP16 prefill (1024+
+//     rows): each kind's change after one 1100-token FP16 prefill against
+//     its change after the same tokens in two FP32 chunks (the deltas read
+//     F16 input rows and add to the fused writers' residual rows there);
 //   - an unadapted session batched with an adapted one (decode batch and a
 //     verification batch; FFN adapters run their own groups, head adapters
 //     share the pass) bit-identical to the same session batched with an
@@ -360,9 +366,16 @@ bool CompareChange(const std::string& what,
     const double kl_gpu_effect = Kl(span(gpu[row]), span(gpu_base[row]));
     const bool strong = kl_effect >= 4 * (kl_base + 2e-5);
     const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
+    // The scale: a strong change must lie nearer the merged-weight change at
+    // s than at 2s or s/2 (projection in (0.75, 1.5)); the KL band admits a
+    // doubled scale at its edge.
+    const double beta = gr / std::max(rr, 1e-300);
+    if (strong)
+      std::printf("     %s row %zu: scale projection %.3f\n", what.c_str(), row,
+                  beta);
     ok = kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
          kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
-         (!strong || cosine >= 0.9);
+         (!strong || (cosine >= 0.9 && beta > 0.75 && beta < 1.5));
   }
   return ok && judged != 0;
 }
@@ -559,6 +572,70 @@ int Run(const Options& opt) {
     const auto ref = ReferenceLogits(*ref_weights, merged, tokens, 3);
     Expect(CompareChange(kinds[k].name, gpu_base, gpu, ref_base, ref),
            "target " + kinds[k].name + " matches the merged weight");
+  }
+
+  // The FP16 prefill (UseQwen27bFp16Prefill: one chunk of 1024+ rows) keeps
+  // its route with adapters: each kind's change there against its change
+  // over the same tokens in two FP32 chunks. Only where the session's
+  // prompt batch reaches it.
+  {
+    constexpr std::size_t kLong = 1100;
+    auto wide = QwenGpuExecutor::Create(model, &error, kLong + 8);
+    Require(wide != nullptr, "GPU session: " + error);
+    if (wide->GetMaxPromptBatch() < kLong || !wide->UsesFp16Prefill(kLong)) {
+      std::cout << "skip the FP16 prefill check (this model's " << kLong
+                << "-row chunk does not take the FP16 route)\n";
+    } else {
+      std::vector<TokenId> long_tokens;
+      std::mt19937 long_rng(23);
+      for (std::size_t i = 0; i < kLong; ++i)
+        long_tokens.push_back(static_cast<TokenId>(1000 + long_rng() % 50000));
+      const auto last = [&](bool one_chunk) {
+        wide->Reset();
+        const std::span<const TokenId> all(long_tokens);
+        if (one_chunk) {
+          (void)wide->ForwardPromptBatch(all);
+        } else {
+          const std::size_t half = kLong / 2;
+          (void)wide->ForwardPromptBatch(all.first(half), 0, false);
+          (void)wide->ForwardPromptBatch(all.subspan(half),
+                                         static_cast<std::uint32_t>(half));
+        }
+        const auto l = wide->CopyLastLogits();
+        return std::vector<float>(l.begin(),
+                                  l.begin() + std::min(vocab, l.size()));
+      };
+      wide->ConfigureLora(nullptr);
+      const auto base_half = last(true);
+      const auto base_f32 = last(false);
+      for (std::size_t k = 0; k < kinds.size(); ++k) {
+        wide->ConfigureLora(select({{kinds[k].name, std::nullopt}}));
+        const auto adapted_half = last(true);
+        const auto adapted_f32 = last(false);
+        double hr = 0, hh = 0, rr = 0, bb = 0;
+        for (std::size_t v = 0; v < base_half.size(); ++v) {
+          const double h = double{adapted_half[v]} - base_half[v];
+          const double r = double{adapted_f32[v]} - base_f32[v];
+          hr += h * r;
+          hh += h * h;
+          rr += r * r;
+          bb += double{base_f32[v]} * base_f32[v];
+        }
+        const double effect = std::sqrt(rr / std::max(bb, 1e-300));
+        const double cosine = hr / std::sqrt(std::max(hh * rr, 1e-300));
+        const double beta = hr / std::max(rr, 1e-300);
+        std::printf(
+            "     %s FP16 prefill vs FP32: effect %.2e cos %.4f "
+            "projection %.3f\n",
+            kinds[k].name.c_str(), effect, cosine, beta);
+        // Below 1e-3 of the logits the routes' own disagreement dominates.
+        if (effect < 1e-3)
+          continue;
+        Expect(cosine >= 0.9 && beta > 0.75 && beta < 1.5,
+               "FP16 prefill change matches FP32: " + kinds[k].name);
+      }
+      wide->ConfigureLora(nullptr);
+    }
   }
 
   {

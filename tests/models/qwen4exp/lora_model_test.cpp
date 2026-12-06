@@ -9,6 +9,11 @@
 //     steps) against the scalar reference's change with the merged weight
 //     W + s B A, so quantisation drift common to both cancels;
 //   - stacking two adapters on one session against both merged;
+//   - the adapter scale: on rows with a strong effect the GPU's change in
+//     logits lies nearer the merged-weight change at s than at 2s or s/2,
+//     and every target's GPU change at run-time scale 2 lies nearer twice
+//     its change at scale 1 than once or four times it (a doubled or a
+//     squared scale fails; the KL band alone admits a doubled one);
 //   - an unadapted session batched with an adapted one (decode batch and a
 //     scoring pack) bit-identical to the same session batched with an
 //     unadapted peer;
@@ -424,10 +429,60 @@ bool DeltaMatches(const std::string& what, const Rows& gpu_base,
     // 4 x (base + 2e-5).
     const bool strong = kl_effect >= 4 * (kl_base + 2e-5);
     const double lo = strong ? 0.5 : 0.2, hi = strong ? 2.0 : 5.0;
+    // The scale: a strong effect's logit change dg must lie nearer the
+    // merged-weight change dr at s than at 2s or s/2, i.e. its projection
+    // beta = <dg, dr> / <dr, dr> in (0.75, 1.5). The KL band above admits
+    // a doubled scale (2x the KL effect at the band's edge).
+    const double beta = dot / std::max(rr, 1e-300);
+    if (strong)
+      std::printf("     %s: scale projection %.3f (merged at s: 1)\n",
+                  what.c_str(), beta);
     ok = ok && kl_adapted <= kl_base + 0.3 * kl_effect + 2e-5 &&
          kl_gpu_effect >= lo * kl_effect && kl_gpu_effect <= hi * kl_effect &&
-         (!strong || cosine >= 0.9);
+         (!strong || (cosine >= 0.9 && beta > 0.75 && beta < 1.5));
   }
+  return ok;
+}
+
+// GPU only: the change at run-time scale 2 (d2) against the change at scale
+// 1 (d1), both against the same base. A linear hook gives d2 = 2 d1; judged
+// on the prompt row where the change is measurable and keeps its direction
+// (cos >= 0.9; a strong late-layer change may bend), d2 must lie nearer 2 d1
+// than d1 or 4 d1: gamma = <d2, d1> / <d1, d1> in (1.5, 3). A scale applied
+// twice (s^2) gives 4, a dropped run-time scale 1.
+bool ScaleLinear(const std::string& what, const Rows& base, const Rows& one,
+                 const Rows& two, bool advisory) {
+  bool ok = true;
+  bool judged = false;
+  for (std::size_t row = 0; row < base.size(); ++row) {
+    double d11 = 0, d12 = 0, d22 = 0, bb = 0;
+    for (std::size_t v = 0; v < base[row].size(); ++v) {
+      const double d1 = double{one[row][v]} - base[row][v];
+      const double d2 = double{two[row][v]} - base[row][v];
+      d11 += d1 * d1;
+      d12 += d1 * d2;
+      d22 += d2 * d2;
+      bb += double{base[row][v]} * base[row][v];
+    }
+    const double effect = std::sqrt(d11 / std::max(bb, 1e-300));
+    const double cosine = d12 / std::sqrt(std::max(d11 * d22, 1e-300));
+    const double gamma = d12 / std::max(d11, 1e-300);
+    std::printf(
+        "     %s row %zu: scale 2 vs 1: effect %.2e cos %.4f gamma "
+        "%.3f\n",
+        what.c_str(), row, effect, cosine, gamma);
+    // The prompt row only, as DeltaMatches: the forced decode rows carry
+    // routing near-ties a doubled change may tip.
+    if (row != 0 || effect < 1e-4 || cosine < 0.9)
+      continue;
+    judged = true;
+    ok = ok && (advisory || (gamma > 1.5 && gamma < 3.0));
+  }
+  if (!judged)
+    std::printf(
+        "     %s: no row with a measurable linear change; scale "
+        "sweep not judged\n",
+        what.c_str());
   return ok;
 }
 
@@ -724,6 +779,24 @@ int main(int argc, char** argv) {
         Expect(DeltaMatches("stacked", gpu_base, gpu, ref_base, ref),
                "stacked " + x.name + " + " + y.name);
       }
+    }
+
+    // The run-time scale of every target (GPU only).
+    for (const auto& t : targets) {
+      std::vector<gufo::adapt::LoraChoice> one{{t.name, 1.0F}};
+      std::vector<gufo::adapt::LoraChoice> two{{t.name, 2.0F}};
+      session->ConfigureLora(std::make_shared<const gufo::adapt::SessionLoras>(
+          model->Loras()->Select(one)));
+      const auto at_one = GpuRows(*session, prompt, forced);
+      session->ConfigureLora(std::make_shared<const gufo::adapt::SessionLoras>(
+          model->Loras()->Select(two)));
+      const auto at_two = GpuRows(*session, prompt, forced);
+      // Not linear by construction: the indexer's top-k selection and the
+      // saturating decay gate (ssm_alpha) are logged, not judged.
+      const bool advisory =
+          t.name.starts_with("indexer.") || t.name == "ssm_alpha";
+      Expect(ScaleLinear(t.name, gpu_base, at_one, at_two, advisory),
+             "run-time scale 2 doubles the change: " + t.name);
     }
 
     // No adapter after an adapted request.
