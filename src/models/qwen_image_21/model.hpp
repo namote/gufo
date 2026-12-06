@@ -9,45 +9,23 @@
 #include <string>
 #include <vector>
 
+#include "src/core/media/image_generation.hpp"
+
 namespace gufo::models::qwen_image_21 {
 
-struct Image {
-  int width{0};
-  int height{0};
-  std::vector<std::uint8_t> rgba;
-};
-
-Image DecodeImage(std::span<const std::uint8_t> bytes);
-std::vector<std::uint8_t> EncodePng(const Image& image);
+using media::image::CancellationCheck;
+using media::image::DecodeImage;
+using media::image::EncodePng;
+using media::image::Image;
+using media::image::Metrics;
+using media::image::Request;
+using media::image::Result;
 Image ResizeImage(const Image& image, int width, int height);
 /// Keep edit noise independent of the noise that generated its references.
 /// Supply the canonical resized RGBA references; generation retains its seed.
 std::uint64_t InitialNoiseSeed(std::uint64_t seed,
                                std::span<const Image> images);
 
-struct Request {
-  std::string prompt;
-  std::vector<Image> images;
-  int width{1024};
-  int height{1024};
-  int steps{40};
-  std::uint64_t seed{0};
-};
-
-struct Metrics {
-  double prompt_ms{0};
-  double denoise_ms{0};
-  double vae_ms{0};
-  double total_ms{0};
-  std::size_t resident_weight_bytes{0};
-};
-
-struct Result {
-  Image image;
-  Metrics metrics;
-};
-
-using CancellationCheck = std::function<bool()>;
 /// Development observer; tensors are FP32 views of the actual BF16 boundary.
 struct Observer {
   std::function<void(std::string_view, std::span<const float>, int, int)> write;

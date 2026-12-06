@@ -4,6 +4,7 @@
 #include <sstream>
 
 #include "src/cache/component_resources.hpp"
+#include "src/cache/slot.hpp"
 #include "src/core/platform/os_info.hpp"
 
 namespace gufo::server {
@@ -228,6 +229,26 @@ TextModelRunner::CreateComponentCacheResources(cache::ResourceLedger&) const {
 std::unique_ptr<TextRunnerState> TextModelRunner::BindComponentState(
     cache::Adapter&, cache::Slot&) const {
   throw std::logic_error("text runner has no component execution facade");
+}
+std::shared_ptr<TextRunnerState> TextModelRunner::OpenLocalState() const {
+  struct Session {
+    explicit Session(const TextModelRunner& runner, std::size_t budget)
+        : ledger({budget, budget, budget, budget}),
+          resources(runner.CreateComponentCacheResources(ledger)),
+          stream(resources->stream()),
+          slot(ledger, *resources->adapter, *stream, cache::SlotId{1}),
+          lease(slot.Acquire()),
+          state(runner.BindComponentState(*resources->adapter,
+                                          lease.Execution())) {}
+    cache::ResourceLedger ledger;
+    std::unique_ptr<ComponentCacheResources> resources;
+    std::unique_ptr<cache::Stream> stream;
+    cache::LeasedSlot slot;
+    cache::SlotLease lease;
+    std::unique_ptr<TextRunnerState> state;
+  };
+  auto session = std::make_shared<Session>(*this, HostSnapshotCeilingBytes());
+  return std::shared_ptr<TextRunnerState>(session, session->state.get());
 }
 void TextModelRunner::ReconcileComponentState(TextRunnerState&,
                                               std::size_t) const {

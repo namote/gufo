@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-#include "src/models/minimax_h3/generation.hpp"
+#include "src/core/media/video.hpp"
 
 namespace gufo::server {
 
@@ -41,7 +41,7 @@ struct VideoJobRequest {
   std::string size{"512x512"};
   std::string seconds{"1"};
   std::string output_format{"mp4"};
-  minimax_h3::GenerationParameters parameters;
+  media::video::GenerationParameters parameters;
   std::uint64_t seed{42};
 };
 
@@ -75,11 +75,7 @@ struct VideoJobServiceOptions {
   bool validate_model_inventory{true};
   std::function<std::string()> id_factory;
   std::function<std::int64_t()> now;
-  std::function<bool(const minimax_h3::GenerationRequest&,
-                     const minimax_h3::CancellationToken*,
-                     minimax_h3::GenerationProgress, void*,
-                     minimax_h3::GenerationTelemetry*, std::string*)>
-      runner;
+  std::function<media::video::Generate> runner;
 };
 
 struct VideoJobCreateResult {
@@ -110,6 +106,7 @@ public:
   VideoJobService(VideoJobService&&) = delete;
   VideoJobService& operator=(VideoJobService&&) = delete;
 
+  const media::video::Factory& factory() const noexcept;
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] std::string initialization_error() const;
   [[nodiscard]] VideoJobCreateResult Create(const VideoJobRequest& request);

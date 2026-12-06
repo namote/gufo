@@ -9,6 +9,7 @@ add_library(gufo_minimax_h3 STATIC
   runtime.cpp
   sampling.cpp
   tokenizer.cpp
+  video_entry.cpp
   video_vae.cpp)
 target_link_libraries(gufo_minimax_h3 PUBLIC gufo_core)
 target_compile_definitions(gufo_minimax_h3 PRIVATE

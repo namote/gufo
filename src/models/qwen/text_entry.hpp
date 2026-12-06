@@ -5,6 +5,8 @@
 #include "src/models/qwen/native_metadata.hpp"
 
 namespace gufo::server::qwen_factory {
+bool OpenCpu(TextModelReader, const TextModelSpec&, LoadedTextModel&,
+             std::string*);
 bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
 inline constexpr TextModelFactory entry{
@@ -14,6 +16,7 @@ inline constexpr TextModelFactory entry{
     .open_native = models::qwen::OpenNativeMetadata,
     .options = {},
     .allow_unsized = false,
+    .load_cpu = OpenCpu,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,
 #endif

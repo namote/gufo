@@ -13,13 +13,11 @@
 
 #include "src/cli/arg_parser.hpp"
 #include "src/core/json.hpp"
-#include "src/models/qwen3_asr/hip/transcription_runtime.hpp"
+#include "src/core/media/transcription.hpp"
 
 namespace gufo::cli {
 namespace {
 
-namespace qwen3_asr = models::qwen3_asr;
-namespace qwen3_asr_hip = models::qwen3_asr::hip;
 namespace json = gufo::json;
 
 constexpr std::uintmax_t kMaximumAudioBytes = 256U << 20U;
@@ -62,7 +60,7 @@ bool ReadAudio(const std::filesystem::path& path,
   return true;
 }
 
-json::Value TimingsJson(const qwen3_asr::TranscriptionTimings& timings,
+json::Value TimingsJson(const media::TranscriptionTimings& timings,
                         double load_ms) {
   json::Value result = json::Value::object();
   result["load_ms"] = load_ms;
@@ -193,8 +191,9 @@ int RunTranscribe(std::span<const char* const> args) {
   }
 
   const auto load_begin = std::chrono::steady_clock::now();
-  auto runtime = qwen3_asr_hip::TranscriptionHipRuntime::Create(
-      model.string(), capacity, &error);
+  const auto* factory = media::FindTranscriptionFactory(model, true, &error);
+  auto runtime = factory ? factory->open(model.string(), capacity, &error)
+                         : media::Transcriber{};
   const auto load_end = std::chrono::steady_clock::now();
   if (runtime == nullptr) {
     std::cerr << "Error loading Qwen3-ASR: " << error << '\n';
@@ -205,24 +204,24 @@ int RunTranscribe(std::span<const char* const> args) {
 
   g_cancel_requested = 0;
   const auto previous_interrupt = std::signal(SIGINT, HandleInterrupt);
-  const qwen3_asr::TranscriptionRequest request{
+  const media::TranscriptionRequest request{
       .wav = wav,
       .context = context,
       .language = language.empty() ? std::nullopt
                                    : std::optional<std::string>(language),
       .max_new_tokens = maximum_tokens,
   };
-  qwen3_asr::TranscriptionResult result;
+  media::TranscriptionResult result;
   bool transcribed = true;
   for (std::size_t run = 0; run < warmup && transcribed; ++run) {
-    transcribed = runtime->Transcribe(
+    transcribed = runtime(
         request, [] { return g_cancel_requested != 0; }, &result, &error);
   }
-  std::vector<qwen3_asr::TranscriptionTimings> run_timings;
+  std::vector<media::TranscriptionTimings> run_timings;
   run_timings.reserve(repeat);
   std::string expected_text;
   for (std::size_t run = 0; run < repeat && transcribed; ++run) {
-    transcribed = runtime->Transcribe(
+    transcribed = runtime(
         request, [] { return g_cancel_requested != 0; }, &result, &error);
     if (!transcribed) {
       break;
@@ -261,7 +260,7 @@ int RunTranscribe(std::span<const char* const> args) {
   report["timings"] = TimingsJson(result.timings, load_ms);
   json::Value runs = json::Value::array();
   double total_ms = 0.0;
-  for (const qwen3_asr::TranscriptionTimings& timings : run_timings) {
+  for (const media::TranscriptionTimings& timings : run_timings) {
     runs.push_back(TimingsJson(timings, 0.0));
     total_ms += timings.total_ms;
   }

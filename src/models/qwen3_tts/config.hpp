@@ -9,14 +9,11 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/media/synthesis.hpp"
+
 namespace gufo::models::qwen3_tts {
 
-enum class ModelVariant : std::uint8_t {
-  kBase,
-  kVoiceDesign,
-  kCustomVoice,
-  kUnsupported,
-};
+using media::ModelVariant;
 
 /// Talker (main decoder) configuration. Mirrors `talker_config` in
 /// Qwen3-TTS config.json.

@@ -26,6 +26,7 @@
 
 #include "src/cli/serve/embedding_service.hpp"
 #include "src/core/json.hpp"
+#include "src/models/embedding_gemma2/hip/encoder_runtime.hpp"
 
 namespace {
 
@@ -91,7 +92,8 @@ struct FakeRunner {
       if (texts[i].starts_with("TOOLONG")) {
         if (request.truncate) {
           batch->embeddings.push_back(FakeEmbedding(texts[i]));
-          batch->token_counts.push_back(EmbeddingService::kMaxInputTokens);
+          batch->token_counts.push_back(
+              gufo::models::embedding_gemma2::hip::kMaxSequenceTokens);
           continue;
         }
         batch->failed_index = i;
@@ -869,7 +871,8 @@ void TestTruncate() {
   const auto body = Parse(cut);
   Check(body.find("data")->items().size() == 2, "both inputs are embedded");
   Check(body.find("usage")->member_size("prompt_tokens") ==
-            FakeTokens("short") + EmbeddingService::kMaxInputTokens,
+            FakeTokens("short") +
+                gufo::models::embedding_gemma2::hip::kMaxSequenceTokens,
         "usage counts the tokens embedded after truncation");
 
   ExpectError(Send(*service, R"({"input":"a","truncate":"yes"})"), 400,

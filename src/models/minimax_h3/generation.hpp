@@ -21,21 +21,7 @@ namespace gufo::minimax_h3 {
 inline constexpr std::string_view kH3GenerationSchema =
     "gufo.minimax-h3-text-generation.v1";
 
-struct GenerationParameters {
-  std::string preset;
-  int internal_width{0};
-  int internal_height{0};
-  int output_width{0};
-  int output_height{0};
-  int frames{0};
-  int evaluations{0};
-  int active_blocks{0};
-  int reuse_interval{0};
-  bool row_parallel_attention{true};
-  bool decode_audio{true};
-  bool mux{true};
-  std::vector<int> selected_frames;
-};
+using media::video::GenerationParameters;
 
 [[nodiscard]] std::optional<GenerationParameters> ResolveGenerationPreset(
     std::string_view name, std::string* error = nullptr);
@@ -61,16 +47,7 @@ struct GenerationParameters {
     std::span<const float> video, std::span<const float> audio,
     const CancellationToken* cancellation, std::string* error = nullptr);
 
-struct GenerationRequest {
-  std::filesystem::path model_root;
-  std::filesystem::path source_manifest;
-  std::filesystem::path output_path;
-  std::filesystem::path frames_directory;
-  std::filesystem::path latents_directory;
-  std::string prompt;
-  std::uint64_t seed{0};
-  GenerationParameters parameters;
-};
+using media::video::GenerationRequest;
 
 struct GenerationTelemetry {
   double inventory_ms{0.0};
@@ -91,8 +68,7 @@ struct GenerationTelemetry {
   MediaMuxTelemetry media;
 };
 
-using GenerationProgress = void (*)(std::string_view phase, int completed,
-                                    int total, void* opaque);
+using media::video::GenerationProgress;
 
 [[nodiscard]] bool GenerateTextVideo(const GenerationRequest& request,
                                      const CancellationToken* cancellation,

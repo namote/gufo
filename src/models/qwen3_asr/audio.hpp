@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/media/audio.hpp"
+
 namespace gufo::models::qwen3_asr {
 
 inline constexpr std::uint32_t kAudioSampleRate = 16000;
@@ -14,12 +16,11 @@ inline constexpr std::size_t kAudioMelBins = 128;
 inline constexpr std::size_t kAudioFftSize = 400;
 inline constexpr std::size_t kAudioHopLength = 160;
 
-struct AudioBuffer {
-  std::uint32_t sample_rate{0};
-  std::uint32_t channels{0};
-  // Interleaved float samples.
-  std::vector<float> samples;
-};
+using media::AudioBuffer;
+[[nodiscard]] inline std::vector<float> ResampleMono16k(
+    const AudioBuffer& audio) {
+  return media::ResampleMono(audio, kAudioSampleRate);
+}
 
 struct LogMelFeatures {
   // Mel-major [kAudioMelBins, frames], matching WhisperFeatureExtractor.
@@ -29,10 +30,6 @@ struct LogMelFeatures {
 
 [[nodiscard]] bool DecodeWav(std::span<const std::byte> bytes,
                              AudioBuffer* output, std::string* error = nullptr);
-
-/// Mixes to mono and resamples to 16 kHz. Input already at 16 kHz is copied
-/// exactly, preserving the official-reference waveform.
-[[nodiscard]] std::vector<float> ResampleMono16k(const AudioBuffer& audio);
 
 /// Exact model frontend: centered periodic-Hann 400-point STFT, 160-sample
 /// hop, squared magnitude, 128-bin Slaney mel bank, and Whisper log scaling.

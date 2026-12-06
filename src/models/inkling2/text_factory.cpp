@@ -11,6 +11,10 @@ namespace gufo::server {
 namespace inkling2_factory {
 bool Open(TextModelReader reader, const TextModelSpec& requested,
           LoadedTextModel& loaded, std::string* error) {
+  if (requested.benchmark) {
+    SetError(error, "Inkling 2 has no standalone benchmark workload");
+    return false;
+  }
   auto spec = requested;
   if (spec.enable_yarn ||
       !adapt::ListAbliterationProfiles(spec.abliteration_profiles).empty()) {

@@ -60,6 +60,7 @@ struct ChatRequest {
       : messages(std::move(chat_messages)) {}
 
   std::vector<tokenization::ChatMessage> messages;
+  std::optional<std::string> raw_prompt;
   std::vector<tokenization::ChatTool> tools;
   std::string client_id{"anonymous"};
   ToolChoice tool_choice{ToolChoice::kAuto};

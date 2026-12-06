@@ -5,6 +5,8 @@
 #include <iostream>
 #include <string>
 
+#include "src/models/minimax_h3/generation.hpp"
+
 namespace {
 
 void Expect(bool condition, const char* message) {

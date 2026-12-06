@@ -12,6 +12,7 @@ namespace gufo::quant::exl3 {
 
 /// GGUF metadata key naming the EXL3 checkpoint directory of a metadata
 /// image.
+inline constexpr char kSourceBytesKey[] = "gufo.exl3.source_bytes";
 inline constexpr std::string_view kCheckpointKey = "gufo.exl3.checkpoint";
 
 /// GGUF metadata key set (true) on metadata built in memory from an EXL3

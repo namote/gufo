@@ -5,9 +5,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
-#include "src/models/qwen_image_21/model.hpp"
+#include "src/core/media/image_generation.hpp"
 
 namespace gufo::server {
 
@@ -16,14 +17,14 @@ struct HttpResponse;
 
 class ImageService {
 public:
-  using Request = models::qwen_image_21::Request;
-  using Result = models::qwen_image_21::Result;
-  using CancellationCheck = models::qwen_image_21::CancellationCheck;
+  using Request = media::image::Request;
+  using Result = media::image::Result;
+  using CancellationCheck = media::image::CancellationCheck;
   using Runner =
       std::function<Result(const Request&, const CancellationCheck&)>;
 
   explicit ImageService(const std::filesystem::path& model_root,
-                        std::string model_id = "Qwen-Image-2.1",
+                        std::optional<std::string> model_id = std::nullopt,
                         Runner runner = {});
   ~ImageService();
   const std::string& model_id() const { return model_id_; }
@@ -32,7 +33,7 @@ public:
 private:
   std::string model_id_;
   Runner runner_;
-  std::unique_ptr<models::qwen_image_21::Model> model_;
+  const media::image::Factory* factory_{};
   std::timed_mutex gate_;
 };
 

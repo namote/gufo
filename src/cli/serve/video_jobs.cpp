@@ -31,28 +31,14 @@
 namespace gufo::server {
 namespace {
 
-bool IsH3Model(std::string_view model) {
-  return model == "minimax-h3" || model == "minimax-h3-exact" ||
-         model == "minimax-h3-fast" || model == "minimax-h3-aggressive" ||
-         model == "minimax-h3-dev" || model == "minimax-h3-fullres";
-}
-
-bool ModelMatchesPreset(std::string_view model, std::string_view preset) {
-  if (model == "minimax-h3") {
-    return true;
-  }
-  return (model == "minimax-h3-exact" && preset == "exact-512") ||
-         (model == "minimax-h3-fast" && preset == "fast-384") ||
-         (model == "minimax-h3-aggressive" && preset == "aggressive-320") ||
-         (model == "minimax-h3-dev" && preset == "development-256") ||
-         (model == "minimax-h3-fullres" && preset == "exact-1344x768");
-}
-
-bool MatchesOutputContract(const VideoJobRequest& request) {
+bool MatchesOutputContract(const VideoJobRequest& request,
+                           const media::video::Factory& factory) {
   const auto& parameters = request.parameters;
-  const auto frames = minimax_h3::ResolveDurationFrames(request.seconds);
-  if (!frames || parameters.frames != *frames ||
-      !ModelMatchesPreset(request.model, parameters.preset)) {
+  const auto frames = factory.duration(request.seconds, nullptr);
+  const auto* alias = factory.FindAlias(request.model);
+  if (!frames || parameters.frames != *frames || !alias ||
+      (!alias->canonical_preset.empty() &&
+       alias->canonical_preset != parameters.preset)) {
     return false;
   }
   if (request.output_format == "mp4") {
@@ -278,7 +264,7 @@ struct VideoJobService::Impl {
     std::filesystem::path directory;
     std::filesystem::path content_path;
     std::string media_type;
-    minimax_h3::CancellationToken cancellation;
+    media::video::CancellationToken cancellation;
     bool deleted{false};
     std::string logged_phase;
     int logged_bucket{-1};
@@ -291,9 +277,6 @@ struct VideoJobService::Impl {
     }
     if (!options.now) {
       options.now = UnixNow;
-    }
-    if (!options.runner) {
-      options.runner = minimax_h3::GenerateTextVideo;
     }
     if (options.model_root.empty() || options.source_manifest.empty() ||
         options.storage_root.empty() || options.queue_capacity == 0 ||
@@ -309,15 +292,18 @@ struct VideoJobService::Impl {
       return;
     }
 #endif
-    if (options.validate_model_inventory) {
-      std::string inspection_error;
-      if (!minimax_h3::ModelInventory::Inspect(
-               options.model_root, options.source_manifest, &inspection_error)
-               .has_value()) {
-        initialization_error = std::move(inspection_error);
-        return;
+    for (const auto& entry : media::video::Entries()) {
+      if (!options.validate_model_inventory ||
+          entry.inspect(options.model_root, options.source_manifest,
+                        &initialization_error)) {
+        factory = &entry;
+        break;
       }
     }
+    if (!factory)
+      return;
+    if (!options.runner)
+      options.runner = factory->generate;
     std::error_code filesystem_error;
     std::filesystem::create_directories(options.storage_root, filesystem_error);
     if (filesystem_error) {
@@ -449,8 +435,8 @@ struct VideoJobService::Impl {
                 static_cast<double>(std::numeric_limits<std::int64_t>::max());
         if (value.member_str("schema") != "gufo.video-job.v1" ||
             !IsVideoId(job->snapshot.id) || job->snapshot.id != directory_id ||
-            !IsH3Model(job->snapshot.model) ||
-            !minimax_h3::ResolveDurationFrames(job->snapshot.seconds) ||
+            !factory->FindAlias(job->snapshot.model) ||
+            !factory->duration(job->snapshot.seconds, nullptr) ||
             !valid_output || !valid_numbers ||
             expires_at <= static_cast<double>(now_value) ||
             value.member_str("status") != "completed") {
@@ -582,7 +568,7 @@ struct VideoJobService::Impl {
               " steps=" + std::to_string(job->request.parameters.evaluations) +
               " seed=" + std::to_string(job->request.seed) + " " +
               Logger::MemoryStatus());
-      minimax_h3::GenerationRequest generation{
+      media::video::GenerationRequest generation{
           .model_root = options.model_root,
           .source_manifest = options.source_manifest,
           .output_path = job->directory / "output.mp4",
@@ -604,11 +590,10 @@ struct VideoJobService::Impl {
           reinterpret_cast<const unsigned char*>(generation.prompt.data()),
           generation.prompt.size()));
       std::string metadata_error;
-      if (!WriteAtomic(
-              job->directory / "parameters.json",
-              minimax_h3::GenerationParametersJson(
-                  job->request.parameters, job->request.seed, prompt_hash),
-              &metadata_error)) {
+      if (!WriteAtomic(job->directory / "parameters.json",
+                       factory->parameters_json(job->request.parameters,
+                                                job->request.seed, prompt_hash),
+                       &metadata_error)) {
         WipeString(&generation.prompt);
         const std::lock_guard<std::mutex> lock(mutex);
         active.reset();
@@ -623,7 +608,7 @@ struct VideoJobService::Impl {
         continue;
       }
       ProgressContext progress{this, job};
-      minimax_h3::GenerationTelemetry telemetry;
+      std::string telemetry;
       std::string error;
       bool success = false;
       try {
@@ -669,8 +654,7 @@ struct VideoJobService::Impl {
       bool storage_failure = false;
       if (output_ready) {
         std::string telemetry_error;
-        if (!WriteAtomic(job->directory / "telemetry.json",
-                         minimax_h3::GenerationTelemetryJson(telemetry),
+        if (!WriteAtomic(job->directory / "telemetry.json", telemetry,
                          &telemetry_error)) {
           output_ready = false;
           storage_failure = true;
@@ -748,6 +732,7 @@ struct VideoJobService::Impl {
     }
   }
 
+  const media::video::Factory* factory{};
   VideoJobServiceOptions options;
   bool ready{false};
   std::string initialization_error;
@@ -765,6 +750,10 @@ VideoJobService::VideoJobService(VideoJobServiceOptions options)
 
 VideoJobService::~VideoJobService() = default;
 
+const media::video::Factory& VideoJobService::factory() const noexcept {
+  return *impl_->factory;
+}
+
 bool VideoJobService::ready() const noexcept {
   return impl_ != nullptr && impl_->ready;
 }
@@ -780,11 +769,11 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
             .job = std::nullopt,
             .error = initialization_error()};
   }
-  if (!IsH3Model(request.model) || request.prompt.empty() ||
+  if (request.prompt.empty() ||
       request.prompt.find('\0') != std::string::npos ||
       (request.output_format != "mp4" && request.output_format != "ppm") ||
-      !minimax_h3::ValidateGenerationParameters(request.parameters, nullptr) ||
-      !MatchesOutputContract(request)) {
+      !impl_->factory->validate(request.parameters, nullptr) ||
+      !MatchesOutputContract(request, *impl_->factory)) {
     return {.result = VideoJobResult::kInvalid,
             .job = std::nullopt,
             .error = "invalid MiniMax H3 video job request"};

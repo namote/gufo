@@ -14,6 +14,7 @@
 namespace {
 
 namespace qwen3_asr = gufo::models::qwen3_asr;
+namespace media = gufo::media;
 using gufo::server::AsrService;
 using gufo::server::AsrServiceOptions;
 using gufo::server::HandleAudioAsrApiRequest;
@@ -33,9 +34,9 @@ void Check(bool condition, const std::string& message) {
 
 class FakeRunner {
 public:
-  bool Run(const qwen3_asr::TranscriptionRequest& request,
-           const qwen3_asr::CancellationCheck&,
-           qwen3_asr::TranscriptionResult* result, std::string* error) {
+  bool Run(const media::TranscriptionRequest& request,
+           const media::CancellationCheck&, media::TranscriptionResult* result,
+           std::string* error) {
     ++calls;
     wav_bytes = request.wav.size();
     context = request.context;
@@ -69,9 +70,9 @@ AsrService MakeService(FakeRunner* runner) {
       .validate_model = false,
       .model_id = "qwen3-asr-1.7b",
       .runner =
-          [runner](const qwen3_asr::TranscriptionRequest& request,
-                   const qwen3_asr::CancellationCheck& cancelled,
-                   qwen3_asr::TranscriptionResult* result, std::string* error) {
+          [runner](const media::TranscriptionRequest& request,
+                   const media::CancellationCheck& cancelled,
+                   media::TranscriptionResult* result, std::string* error) {
             return runner->Run(request, cancelled, result, error);
           },
   });

@@ -1411,9 +1411,15 @@ TextModelBuilder BindTextModel(std::shared_ptr<models::qwen4exp::Model> model) {
       };
 }
 namespace qwen4exp_factory {
+int Benchmark(std::shared_ptr<models::qwen4exp::Model>, TextModelReader,
+              const TextModelSpec&,
+              const std::optional<models::qwen4exp::RopeScaling>&);
+
 bool Open(TextModelReader reader, const TextModelSpec& requested,
           LoadedTextModel& loaded, std::string* error) {
   auto spec = requested;
+  if (spec.benchmark)
+    spec.max_context = spec.benchmark->Context(true);
   if (!spec.max_context)
     spec.max_context =
         reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
@@ -1463,26 +1469,28 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   }
   // The compiled Qwen3.8 or Qwen4 chat template renders through the
   // artifact's own tokenizer (the same vocabulary as Qwen3.8).
-  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
-                                                            &load_error)) {
-    SetError(error, "Unsupported qwen4exp chat template: " + load_error);
-    return false;
-  }
-  // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
-  // the chat template selects must be the one the profile runs with
-  // (ProfileTraits::chat_family). Checked before the heavy model creation;
-  // Model::Load reports a file whose metadata does not parse.
-  if (const auto profile_config =
-          models::qwen4exp::Config::FromGguf(*reader, true);
-      profile_config &&
-      models::qwen4exp::Traits(profile_config->profile).chat_family !=
-          tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
-    SetError(error,
-             "qwen4exp chat template does not match the model geometry (" +
-                 std::string(
-                     models::qwen4exp::ProfileName(profile_config->profile)) +
-                 "): refusing to format prompts with the wrong family");
-    return false;
+  if (spec.uses_chat_template && !spec.benchmark) {
+    if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
+                                                              &load_error)) {
+      SetError(error, "Unsupported qwen4exp chat template: " + load_error);
+      return false;
+    }
+    // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
+    // the chat template selects must be the one the profile runs with
+    // (ProfileTraits::chat_family). Checked before the heavy model creation;
+    // Model::Load reports a file whose metadata does not parse.
+    if (const auto profile_config =
+            models::qwen4exp::Config::FromGguf(*reader, true);
+        profile_config &&
+        models::qwen4exp::Traits(profile_config->profile).chat_family !=
+            tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
+      SetError(error,
+               "qwen4exp chat template does not match the model geometry (" +
+                   std::string(
+                       models::qwen4exp::ProfileName(profile_config->profile)) +
+                   "): refusing to format prompts with the wrong family");
+      return false;
+    }
   }
   const int kv_bits = cli::SymmetricKvBits(spec.kv_cache_type);
   // The model owns prefill geometry for both bulk and scheduled requests.
@@ -1528,6 +1536,12 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   if (model == nullptr) {
     SetError(error, "Failed to create Qwen3.8-Flash-Next model: " + load_error);
     return false;
+  }
+  if (spec.benchmark) {
+    loaded.benchmark = [model, reader, spec, rope_scaling] {
+      return Benchmark(model, reader, spec, rope_scaling);
+    };
+    return true;
   }
   // Wide prompt passes map their scratch only when the host can still pin
   // it: the cgroup-aware reading the snapshot budgets use.

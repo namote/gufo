@@ -19,25 +19,17 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
-#include "src/core/text/model_artifact.hpp"
-#include "src/families/qwen/chat_template.hpp"
-#include "src/families/qwen/tokenizer.hpp"
-#include "src/models/qwen/generator.hpp"
-#include "src/models/qwen/sampling_preset.hpp"
-
+#include "src/core/text/model_load.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "src/core/speculative/verification_loop.hpp"
-#include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen4exp/engine.hpp"
 #endif
 
 namespace gufo::cli {
 
 // Hash emitted IDs in a portable byte order, after the timed generation.
 // Decoded text alone can hide different token sequences.
-static void PrintTokenTrace(std::span<const tokenization::TokenId> tokens) {
+static void PrintTokenTrace(std::span<const server::TextRunnerToken> tokens) {
   std::vector<std::uint8_t> bytes;
   bytes.reserve(tokens.size() * sizeof(std::uint32_t));
   for (const auto token : tokens) {
@@ -118,10 +110,7 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
   RegisterDraftOptions(parser, opt, DraftCommand::kPrompt);
 
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
-  RegisterModelOption(parser, models::qwen4exp::kHcModeOption,
-                      [&opt](std::string_view value) {
-                        opt.hc_mode = models::qwen4exp::ParseHcMode(value);
-                      });
+  RegisterModelOptions(parser, opt.model_options);
   RegisterLoraOption(parser, &opt.lora, "Model");
   parser.AddFlag("", "--cpu",
                  "Force CPU OpenMP execution fallback instead of GPU ROCm",
@@ -207,263 +196,180 @@ ReasoningOptions PromptReasoningOptions(const PromptOptions& options) {
   return reasoning;
 }
 
-void ResolvePromptSampling(const core::GgufReader& reader, PromptOptions* opt) {
-  // Each runtime declares its preset, as the server does; the Qwen dense
-  // runtime declares it through its chat template.
-  const auto artifact_architecture =
-      reader.GetMetadataString("general.architecture");
-  const auto preset = artifact_architecture == "qwen4exp"
-                          ? sampling::TextModelPreset::kQwen38
-                      : artifact_architecture == "inkling2_loop"
-                          ? sampling::TextModelPreset::kInkling2
-                          : models::qwen::SamplingPresetOf(reader);
-  opt->sampling = sampling::ResolveTextSampling(
-      preset, PromptReasoningOptions(*opt).enabled, opt->sampling,
-      opt->sampling_supplied);
-}
+struct PromptModel {
+  bool cpu{};
+  std::vector<server::TextRunnerToken> retained;
+  std::shared_ptr<const server::TextPromptContext> context;
+  server::LoadedTextModel loaded;
+  std::shared_ptr<server::TextRunnerState> state;
+};
 
-// Resolves --kv-cache-type for the artifact before weights load. False:
-// refused, with the reason printed.
-bool ResolvePromptKvCacheType(const core::GgufReader& reader,
-                              const PromptOptions& opt,
-                              std::optional<KvCacheType>* resolved) {
-  std::string error;
-  if (ResolveKvCacheType(
-          reader.GetMetadataString("general.architecture").value_or(""),
-          opt.kv_cache_type, resolved, &error))
-    return true;
-  std::cerr << "Error: " << error << '\n';
-  return false;
-}
-
-// --hc-mode applies only to Flash-Next; --lora to Flash-Next and the GPU
-// Qwen3.5/3.8 dense executor (its DFlash and MTP drafts share the head
-// delta). False: refused, reason printed.
-bool CheckPromptHcMode(const core::GgufReader& reader,
-                       const PromptOptions& opt) {
-  const auto architecture =
-      reader.GetMetadataString("general.architecture").value_or("");
-  if (opt.hc_mode && architecture != "qwen4exp") {
-    std::cerr << "Error: --hc-mode applies only to Qwen3.8-Flash-Next\n";
+bool LoadPromptModel(PromptOptions& opt, PromptModel& model) {
+  const auto start = std::chrono::steady_clock::now();
+  bool cpu = true;
+#if defined(ENGINE_ENABLE_HIP)
+  int devices = 0;
+  cpu = opt.force_cpu || hipGetDeviceCount(&devices) != hipSuccess ||
+        devices == 0;
+#endif
+  model.cpu = cpu;
+  server::TextModelSpec spec{.path = opt.model_path,
+                             .max_context = cpu ? 0u : 4096u,
+                             .speculative_config = StandaloneDraft(opt),
+                             .vision_model_path = opt.vision_model_path,
+                             .kv_cache_type = opt.kv_cache_type,
+                             .model_options = opt.model_options,
+                             .lora = opt.lora,
+                             .cpu = cpu,
+                             .standalone = true,
+                             .uses_chat_template = opt.use_chat_template};
+  std::string why;
+  if (!server::LoadTextModel(spec, model.loaded, &why)) {
+    PrintModelLoadTime(start, false);
+    std::cerr << "Error loading model: " << why << '\n';
     return false;
   }
-  if (opt.lora.empty() || architecture == "qwen4exp")
-    return true;
-  if (architecture != "qwen35" || opt.force_cpu) {
-    std::cerr << "Error: --lora applies only to Qwen3.8-Flash-Next and the "
-                 "GPU Qwen3.8 dense models\n";
-    return false;
+  if (!opt.image_paths.empty() && !model.loaded.supports_images)
+    throw std::invalid_argument(
+        "image input requires a compatible model and vision sidecar");
+  opt.sampling = sampling::ResolveTextSampling(
+      model.loaded.preset, PromptReasoningOptions(opt).enabled, opt.sampling,
+      opt.sampling_supplied);
+  model.state = model.loaded.runner->OpenLocalState();
+#if defined(ENGINE_ENABLE_HIP)
+  if (opt.verbose && !cpu) {
+    int device{};
+    hipDeviceProp_t properties{};
+    if (hipGetDevice(&device) == hipSuccess &&
+        hipGetDeviceProperties(&properties, device) == hipSuccess) {
+      const std::string_view architecture(properties.gcnArchName);
+      std::cout << "[Engine]: " << properties.name << ' '
+                << architecture.substr(0, architecture.find(':'))
+                << " GPU Executor\n";
+    }
   }
+#endif
+  PrintModelLoadTime(start);
   return true;
 }
 
-// The CPU generator keeps FP32 KV (QwenKvCache), so it takes no type, and
-// has no LoRA hooks.
-bool RequireCpuKvCacheType(const PromptOptions& opt) {
-  if (!opt.lora.empty()) {
-    std::cerr << "Error: the CPU Qwen generator does not take --lora\n";
-    return false;
+std::string GenerateResponse(PromptModel& model, const PromptOptions& options,
+                             const server::ChatRequest& request) {
+  auto& runner = *model.loaded.runner;
+  auto& state = *model.state;
+  const auto prompt = runner.PreparePrompt(request);
+  if (!prompt || prompt->tokens.empty())
+    throw std::invalid_argument("empty or invalid prompt");
+  const auto context = runner.Descriptor().max_context;
+  if (prompt->tokens.size() > context ||
+      options.max_tokens > context - prompt->tokens.size())
+    throw std::length_error("prompt and output exceed the model context");
+  const auto reservation = runner.ReserveRequestMemory(prompt->context.get());
+  std::size_t offset = 0;
+  if (!model.retained.empty()) {
+    const auto count = model.retained.size();
+    const auto identity = [count](const auto& context) {
+      return context ? context->CacheIdentity(count)
+                     : std::span<const std::uint8_t>{};
+    };
+    if (count < prompt->tokens.size() && runner.LiveStateReusable(state) &&
+        std::equal(model.retained.begin(), model.retained.end(),
+                   prompt->tokens.begin()) &&
+        std::ranges::equal(identity(model.context),
+                           identity(prompt->context))) {
+      runner.PreparePrefixReuse(state, model.retained);
+      offset = count;
+    } else
+      state.Invalidate();
+  } else if (runner.CheckpointPosition(state))
+    state.Invalidate();
+  runner.SetPromptContext(state, prompt->context);
+  if (options.verbose)
+    std::cout << "Prompt tokens: " << prompt->tokens.size()
+              << "\nMax tokens: " << options.max_tokens
+              << "\n--- Generation Output ---\n";
+  auto start = std::chrono::steady_clock::now();
+  while (offset < prompt->tokens.size()) {
+    const auto remaining = prompt->tokens.size() - offset;
+    const auto step = runner.Prefill(state, prompt->tokens, offset, remaining);
+    if (!step.consumed_tokens || step.consumed_tokens > remaining)
+      throw std::runtime_error("invalid model prefill progress");
+    offset += step.consumed_tokens;
   }
-  if (!opt.kv_cache_type)
-    return true;
-  std::cerr << "Error: the CPU Qwen generator does not take --kv-cache-type "
-               "(its KV cache is FP32)\n";
-  return false;
-}
-
-#if defined(ENGINE_ENABLE_HIP)
-constexpr std::uint32_t kDefaultContext = 4096;
-
-std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
-    const PromptOptions& opt, const core::GgufReader& reader) {
-  if (opt.image_paths.empty() && opt.vision_model_path.empty())
-    return {};
-  if (reader.GetMetadataUint64("qwen35.embedding_length") != 5120) {
-    throw std::invalid_argument(
-        "image input supports Qwen3.8-27B and Flash-Next");
-  }
-  auto encoder = models::qwen::vision::Encoder::Open(
-      opt.model_path, opt.vision_model_path, 5120);
-  if (!encoder)
-    throw std::invalid_argument(
-        "image input requires a matching --mmproj BF16 sidecar");
-  return encoder;
-}
-
-std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
-    const PromptOptions& opt, const tokenization::QwenTokenizer& tokenizer,
-    std::span<const tokenization::ChatMessage> messages,
-    const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    tokenization::ChatTemplateFamily family) {
-  if (!encoder)
-    throw std::invalid_argument(
-        "image input requires a matching --mmproj BF16 sidecar");
-  const auto reasoning = PromptReasoningOptions(opt);
-  return std::make_shared<models::qwen::vision::Prompt>(
-      models::qwen::vision::Prepare(tokenizer, messages, {},
-                                    tokenization::ResolveQwenChatOptions(
-                                        reasoning, opt.add_vision_id, family),
-                                    encoder->identity(), kDefaultContext));
-}
-
-std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
-    const PromptOptions& opt, const core::GgufReader& reader,
-    std::chrono::steady_clock::time_point load_start) {
-  std::string error;
-  if (opt.force_cpu ||
-      (!opt.speculative_backend.empty() && opt.speculative_backend != "mtp" &&
-       opt.speculative_backend != "dflash2") ||
-      (!opt.speculative_backend.empty() && opt.min_draft_tokens != 1)) {
-    std::cerr << "Flash-Next requires ROCm and supports MTP or DFlash2 with "
-                 "--min-draft-tokens 1\n";
-    return nullptr;
-  }
-  if (opt.use_chat_template &&
-      !tokenization::QwenChatTemplate::ValidateGgufTemplate(reader, &error)) {
-    std::cerr << "Unsupported Flash-Next chat template: " << error << '\n';
-    return nullptr;
-  }
-  const int kv_bits = SymmetricKvBits(opt.kv_cache_type);
-  auto model = models::qwen4exp::Model::Load(
-      opt.model_path,
-      {.max_context = kDefaultContext,
-       .mtp_model_path =
-           opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
-       .dflash_model_path =
-           opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
-       .dflash_policy = speculative::ParseDFlashDraftPolicy(opt.draft_policy),
-       .max_draft_tokens = opt.draft_tokens,
-       .vision_model_path = opt.vision_model_path,
-       // ResolvePromptKvCacheType accepted the request before the load.
-       .kvarn = kv_bits != 0,
-       .kvarn_bits = kv_bits ? kv_bits : 4,
-       .lora = opt.lora,
-       .hc_mode = opt.hc_mode.value_or(models::qwen4exp::kDefaultHcMode)},
-      &error);
-  PrintModelLoadTime(load_start, model != nullptr);
-  if (!model)
-    std::cerr << "Flash-Next load failed: " << error << '\n';
-  return model;
-}
-
-int GenerateFlashNextResponse(const PromptOptions& opt,
-                              const models::qwen4exp::Model& model,
-                              models::qwen4exp::Session& session,
-                              std::span<const tokenization::TokenId> prompt,
-                              std::string* reply = nullptr) {
-  if (prompt.empty() || prompt.size() >= session.ContextSize() ||
-      opt.max_tokens > session.ContextSize() - prompt.size()) {
-    std::cerr
-        << "Flash-Next prompt and output exceed the 4096-token CLI context\n";
-    return 1;
-  }
-  const std::vector<std::int32_t> input(prompt.begin(), prompt.end());
-  std::string error;
-  if (!session.Sync(input, &error)) {
-    std::cerr << "Flash-Next prefill failed: " << error << '\n';
-    return 1;
-  }
-  sampling::SamplerState sampler(opt.sampling, prompt);
-  std::vector<tokenization::TokenId> generated;
-  const auto stats_before = session.Statistics();
-  const auto start = std::chrono::steady_clock::now();
-  while (generated.size() < opt.max_tokens) {
-    models::qwen4exp::Session::DecodeResult decoded;
-    if (!session.DecodeStep(opt.max_tokens - generated.size(), sampler,
-                            &decoded, &error)) {
-      std::cerr << "Flash-Next decode failed: " << error << '\n';
-      return 1;
+  const auto before = state.VerificationSteps();
+  sampling::SamplerState sampler(options.sampling, prompt->tokens);
+  std::vector<server::TextRunnerToken> generated;
+  std::string reply;
+  std::size_t rounds = 0, drafted = 0, accepted = 0, lookup = 0,
+              lookup_accepted = 0;
+  while (generated.size() < options.max_tokens) {
+    const auto remaining = options.max_tokens - generated.size();
+    auto step = runner.DecodeStep(state, remaining, sampler);
+    if (step.failure)
+      std::rethrow_exception(step.failure);
+    if (step.selections.size() > remaining ||
+        (step.selections.empty() && !step.stop))
+      throw std::runtime_error("invalid model decode progress");
+    for (const auto& selection : step.selections) {
+      sampler.Accept(selection.token);
+      generated.push_back(selection.token);
+      reply += selection.piece;
+      std::cout << selection.piece << std::flush;
     }
-    for (const auto token : decoded.tokens) {
-      const auto piece = model.TokenText(token);
-      std::cout << piece << std::flush;
-      if (reply)
-        reply->append(piece);
-      generated.push_back(static_cast<tokenization::TokenId>(token));
-    }
-    if (decoded.stop)
+    rounds += step.draft_rounds;
+    drafted += step.draft_tokens;
+    accepted += step.draft_accepted_tokens;
+    lookup += step.lookup_tokens;
+    lookup_accepted += step.lookup_accepted_tokens;
+    if (step.stop)
       break;
   }
-  std::cout << '\n';
-  if (opt.verbose) {
-    const double seconds =
+  const auto tail = runner.HeldText(state, std::nullopt);
+  reply += tail;
+  std::cout << tail << '\n';
+  if (options.verbose) {
+    const auto seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
-    std::cerr << "Generated " << generated.size() << " tokens ("
-              << generated.size() / seconds << " tok/s)\n";
-    const auto& stats = session.Statistics();
-    if (stats.cycles != stats_before.cycles) {
-      std::cerr << "[Speculative]: cycles="
-                << stats.cycles - stats_before.cycles
-                << " drafted=" << stats.drafted - stats_before.drafted
-                << " accepted=" << stats.accepted - stats_before.accepted
-                << " lookup_proposed=" << stats.lookup - stats_before.lookup
-                << " lookup_accepted="
-                << stats.lookup_accepted - stats_before.lookup_accepted << '\n';
-    }
+    std::cout << "Generated " << generated.size() << " tokens on "
+              << (model.cpu ? "CPU" : "GPU") << " in " << seconds << "s ("
+              << (seconds > 0 ? generated.size() / seconds : 0.0)
+              << " tok/s)\n";
+    if (before) {
+      const auto after = state.VerificationSteps().value();
+      std::cerr << "[Speculative]: acceptance="
+                << (drafted ? static_cast<double>(accepted) / drafted : 0.0)
+                << " drafted=" << drafted << " accepted=" << accepted
+                << " verification_steps=" << (after - *before) << '\n';
+    } else if (rounds)
+      std::cerr << "[Speculative]: cycles=" << rounds << " drafted=" << drafted
+                << " accepted=" << accepted << " lookup_proposed=" << lookup
+                << " lookup_accepted=" << lookup_accepted << '\n';
     PrintTokenTrace(generated);
   }
-  return 0;
+  model.retained = prompt->tokens;
+  model.retained.insert(model.retained.end(), generated.begin(),
+                        generated.end());
+  const auto position = runner.CheckpointPosition(state);
+  if (position <= model.retained.size())
+    model.retained.resize(position);
+  else
+    model.retained.clear();
+  model.context = prompt->context;
+  return reply;
 }
 
-std::unique_ptr<core::speculative::VerificationLoop> CreateQwenVerifier(
-    const PromptOptions& opt, hip::QwenGpuExecutor& executor) {
-  return executor
-      .LoadDraft(opt.speculative_backend, opt.mtp_model_path,
-                 opt.dflash_model_path, opt.draft_tokens, opt.min_draft_tokens,
-                 opt.draft_policy, true)
-      .Bind();
+server::ChatRequest PromptRequest(const PromptOptions& options) {
+  server::ChatRequest request;
+  request.reasoning = PromptReasoningOptions(options);
+  request.add_vision_id = options.add_vision_id;
+  if (!options.system_prompt.empty())
+    request.messages.push_back(
+        {tokenization::ChatRole::kSystem, options.system_prompt});
+  for (const auto& lora : options.lora)
+    request.lora.push_back({lora.name, lora.scale});
+  return request;
 }
-
-void GenerateQwenGpuResponse(
-    const PromptOptions& opt, hip::QwenGpuExecutor& executor,
-    core::speculative::VerificationLoop* verifier,
-    std::span<const tokenization::TokenId> prompt_tokens,
-    std::string* reply = nullptr) {
-  models::GenerationOptions generation;
-  generation.max_new_tokens = opt.max_tokens;
-  generation.sampling = opt.sampling;
-  std::size_t generated_count = 0;
-  std::vector<tokenization::TokenId> generated_ids;
-  if (opt.verbose)
-    generated_ids.reserve(opt.max_tokens);
-  const auto on_token = [&](tokenization::TokenId token,
-                            std::string_view piece) {
-    std::cout << piece << std::flush;
-    if (reply != nullptr)
-      reply->append(piece);
-    ++generated_count;
-    if (opt.verbose)
-      generated_ids.push_back(token);
-    return true;
-  };
-  const auto start = std::chrono::steady_clock::now();
-  if (verifier != nullptr) {
-    (void)verifier->Generate(prompt_tokens, generation, on_token);
-  } else {
-    (void)executor.Generate(prompt_tokens, generation, on_token);
-  }
-  const double seconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-          .count();
-  std::cout << '\n';
-  if (opt.verbose) {
-    if (verifier != nullptr) {
-      const auto& stats = verifier->GetStats();
-      std::cerr << "[Speculative]: acceptance=" << stats.AcceptanceRate()
-                << " drafted=" << stats.total_draft_tokens
-                << " accepted=" << stats.total_accepted_tokens
-                << " verification_steps=" << stats.total_verification_steps
-                << '\n';
-    }
-    const double rate = seconds > 0 ? generated_count / seconds : 0;
-    std::cout << "Generated " << generated_count << " tokens on GPU in "
-              << seconds << "s (" << rate << " tok/s)\n";
-    PrintTokenTrace(generated_ids);
-  }
-}
-
-#endif
 
 }  // namespace
 
@@ -616,207 +522,24 @@ int RunPrompt(std::span<const char* const> args) {
     return 0;
   }
 
-  const auto model_load_start = std::chrono::steady_clock::now();
-  std::string err;
-  auto reader_owner = gufo::cli::OpenModelArtifact(opt.model_path, &err);
-  if (!reader_owner) {
-    std::cerr << "Error loading GGUF model '" << opt.model_path << "': " << err
-              << "\n";
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-  const std::shared_ptr<const gufo::core::GgufReader> reader(
-      std::move(reader_owner));
-  ResolvePromptSampling(*reader, &opt);
-  // qwen4exp carries Qwen3.8-Flash-Next and Qwen4: the pinned chat template
-  // selects the prompt formatter.
-  const auto chat_family =
-      tokenization::QwenChatTemplate::FamilyFromGguf(*reader);
-  std::optional<KvCacheType> kv_cache_type;
-  if (!ResolvePromptKvCacheType(*reader, opt, &kv_cache_type) ||
-      !CheckPromptHcMode(*reader, opt)) {
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-
-  std::string rendered_prompt = opt.prompt_text;
-  std::vector<tokenization::ContentSpan> content_spans;
-  std::vector<tokenization::ChatMessage> messages;
-  if (opt.use_chat_template) {
-    if (!opt.system_prompt.empty()) {
-      messages.push_back(
-          {tokenization::ChatRole::kSystem, opt.system_prompt, "", ""});
-    }
-    messages.push_back(
-        {tokenization::ChatRole::kUser, opt.prompt_text, "", ""});
-    const auto reasoning = PromptReasoningOptions(opt);
-    const auto rendered = tokenization::QwenChatTemplate::Render(
-        messages, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
-                                             chat_family),
-        nullptr, nullptr, nullptr, &content_spans);
-    if (rendered.has_value()) {
-      rendered_prompt = *rendered;
+  try {
+    PromptModel model;
+    if (!LoadPromptModel(opt, model))
+      return 1;
+    auto request = PromptRequest(opt);
+    if (opt.use_chat_template) {
+      request.messages.push_back(
+          {tokenization::ChatRole::kUser, opt.prompt_text});
+      AttachImages(opt, request.messages.back());
     } else {
-      std::cerr << "Error formatting chat template.\n";
-      return 1;
+      request.raw_prompt = opt.prompt_text;
     }
-  }
-
-  const auto encode_prompt = [&](const tokenization::QwenTokenizer& tokenizer) {
-    return tokenization::QwenChatTemplate::EncodeRendered(
-        tokenizer, rendered_prompt, 0, rendered_prompt.size(), content_spans,
-        {});
-  };
-
-#if defined(ENGINE_ENABLE_HIP)
-  if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
-    auto model = LoadFlashNextModel(opt, *reader, model_load_start);
-    if (!model)
-      return 1;
-    auto session =
-        model->CreateSession(opt.speculative_backend.empty()
-                                 ? gufo::core::SessionMode::kAutoregressive
-                                 : gufo::core::SessionMode::kSpeculative,
-                             kDefaultContext, &err);
-    if (!session) {
-      std::cerr << "Flash-Next session failed: " << err << '\n';
-      return 1;
-    }
-    try {
-      session->ConfigureLora(model->AllLoras());
-      if (!opt.image_paths.empty()) {
-        AttachImages(opt, messages.back());
-        auto vision = PrepareVision(opt, model->tokenizer(), messages,
-                                    model->VisionEncoder(), chat_family);
-        session->ConfigureVision(vision);
-        return GenerateFlashNextResponse(opt, *model, *session, vision->tokens);
-      }
-      const auto ids = encode_prompt(model->tokenizer());
-      const std::vector<tokenization::TokenId> prompt(ids.begin(), ids.end());
-      return GenerateFlashNextResponse(opt, *model, *session, prompt);
-    } catch (const std::exception& e) {
-      std::cerr << e.what() << '\n';
-      return 1;
-    }
-  }
-  int dev_count = 0;
-  if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
-      dev_count > 0) {
-    auto gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type),
-        opt.lora);
-    if (gpu_exec) {
-      PrintModelLoadTime(model_load_start);
-      auto prompt_tokens = encode_prompt(gpu_exec->GetTokenizer());
-      try {
-        auto encoder = LoadQwenVision(opt, *reader);
-        if (!opt.image_paths.empty()) {
-          AttachImages(opt, messages.back());
-          auto vision = PrepareVision(opt, gpu_exec->GetTokenizer(), messages,
-                                      encoder, chat_family);
-          prompt_tokens = vision->tokens;
-          gpu_exec->ConfigureVision(std::move(vision), std::move(encoder));
-        }
-      } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-      }
-
-      if (opt.verbose) {
-        const auto& config = gpu_exec->GetConfig();
-        std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n"
-                  << "Model: " << config.architecture << " ("
-                  << config.num_layers
-                  << " layers, hidden=" << config.hidden_size
-                  << ", heads=" << config.num_attention_heads << ")\n"
-                  << "Prompt tokens (" << prompt_tokens.size() << "): ";
-        for (const auto t : prompt_tokens) {
-          std::cout << "[" << t << ": '"
-                    << gpu_exec->GetTokenizer().DecodeToken(t) << "'] ";
-        }
-        std::cout << "\nMax tokens: " << opt.max_tokens << "\n"
-                  << "--- Generation Output ---\n";
-      }
-
-      std::unique_ptr<core::speculative::VerificationLoop> verifier;
-      try {
-        if (!opt.speculative_backend.empty()) {
-          verifier = CreateQwenVerifier(opt, *gpu_exec);
-        }
-        GenerateQwenGpuResponse(opt, *gpu_exec, verifier.get(), prompt_tokens);
-      } catch (const std::exception& exception) {
-        std::cerr << exception.what() << '\n';
-        return 1;
-      }
-      return 0;
-    }
-    std::cerr << "Error creating Qwen GPU executor: " << err << '\n';
-    PrintModelLoadTime(model_load_start, false);
+    (void)GenerateResponse(model, opt, request);
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "Generation failed: " << e.what() << '\n';
     return 1;
   }
-#endif
-
-  if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
-    std::cerr << "Image input requires ROCm\n";
-    return 1;
-  }
-  if (!opt.speculative_backend.empty()) {
-    std::cerr << "Qwen speculative decoding requires the ROCm backend\n";
-    return 1;
-  }
-  if (!RequireCpuKvCacheType(opt))
-    return 1;
-  auto generator = models::QwenGenerator::CreateFromGguf(*reader, &err);
-  if (!generator) {
-    std::cerr << "Error creating Qwen generator: " << err << "\n";
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-  PrintModelLoadTime(model_load_start);
-
-  const auto prompt_tokens = encode_prompt(generator->GetTokenizer());
-
-  if (opt.verbose) {
-    const auto& config = generator->GetConfig();
-    std::cout << "[Engine]: CPU (OpenMP Multi-Threaded)\n"
-              << "Model: " << config.architecture << " (" << config.num_layers
-              << " layers, hidden=" << config.hidden_size
-              << ", heads=" << config.num_attention_heads << ")\n"
-              << "Prompt tokens: " << prompt_tokens.size() << "\n"
-              << "Max tokens: " << opt.max_tokens << "\n"
-              << "Temperature: " << opt.sampling.temperature << "\n"
-              << "--- Generation Output ---\n";
-  }
-
-  models::GenerationOptions gen_opts;
-  gen_opts.max_new_tokens = opt.max_tokens;
-  gen_opts.sampling = opt.sampling;
-
-  const auto start_time = std::chrono::steady_clock::now();
-  std::size_t generated_count = 0;
-
-  const auto tokens = generator->Generate(
-      prompt_tokens, gen_opts,
-      [&](tokenization::TokenId, std::string_view piece) -> bool {
-        std::cout << piece << std::flush;
-        ++generated_count;
-        return true;
-      });
-
-  std::cout << "\n";
-
-  if (opt.verbose && generated_count > 0) {
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - start_time);
-    const double sec = static_cast<double>(elapsed.count()) / 1000.0;
-    const double tok_per_sec =
-        (sec > 0.0) ? (static_cast<double>(generated_count) / sec) : 0.0;
-    std::cout << "Generated " << generated_count << " tokens on CPU in " << sec
-              << "s (" << tok_per_sec << " tok/s)\n";
-  }
-
-  return 0;
 }
 
 int RunChat(std::span<const char* const> args) {
@@ -839,214 +562,48 @@ int RunChat(std::span<const char* const> args) {
     return 0;
   }
 
-  const auto model_load_start = std::chrono::steady_clock::now();
-  std::string err;
-  auto reader_owner = gufo::cli::OpenModelArtifact(opt.model_path, &err);
-  if (!reader_owner) {
-    std::cerr << "Error loading GGUF model '" << opt.model_path << "': " << err
-              << "\n";
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-  const std::shared_ptr<const gufo::core::GgufReader> reader(
-      std::move(reader_owner));
-  ResolvePromptSampling(*reader, &opt);
-  // qwen4exp carries Qwen3.8-Flash-Next and Qwen4: the pinned chat template
-  // selects the prompt formatter.
-  const auto chat_family =
-      tokenization::QwenChatTemplate::FamilyFromGguf(*reader);
-  std::optional<KvCacheType> kv_cache_type;
-  if (!ResolvePromptKvCacheType(*reader, opt, &kv_cache_type) ||
-      !CheckPromptHcMode(*reader, opt)) {
-    PrintModelLoadTime(model_load_start, false);
-    return 1;
-  }
-
-  const tokenization::QwenTokenizer* tokenizer = nullptr;
-  std::string architecture;
-  std::unique_ptr<models::QwenGenerator> generator;
-#if defined(ENGINE_ENABLE_HIP)
-  std::unique_ptr<hip::QwenGpuExecutor> gpu_executor;
-  std::shared_ptr<models::qwen::vision::Encoder> vision_encoder;
-  std::unique_ptr<core::speculative::VerificationLoop> verifier;
-  std::shared_ptr<models::qwen4exp::Model> flash_model;
-  std::unique_ptr<models::qwen4exp::Session> flash_session;
-  if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
-    flash_model = LoadFlashNextModel(opt, *reader, model_load_start);
-    if (!flash_model)
+  try {
+    PromptModel model;
+    if (!LoadPromptModel(opt, model))
       return 1;
-    flash_session = flash_model->CreateSession(
-        opt.speculative_backend.empty()
-            ? gufo::core::SessionMode::kAutoregressive
-            : gufo::core::SessionMode::kSpeculative,
-        kDefaultContext, &err);
-    if (!flash_session) {
-      std::cerr << "Flash-Next session failed: " << err << '\n';
-      return 1;
-    }
-    try {
-      flash_session->ConfigureLora(flash_model->AllLoras());
-    } catch (const std::exception& e) {
-      std::cerr << "Flash-Next LoRA: " << e.what() << '\n';
-      return 1;
-    }
-    tokenizer = &flash_model->tokenizer();
-    architecture = "qwen4exp";
-    vision_encoder = flash_model->VisionEncoder();
-  }
-  int device_count = 0;
-  if (tokenizer == nullptr && !opt.force_cpu &&
-      hipGetDeviceCount(&device_count) == hipSuccess && device_count > 0) {
-    gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(
-        reader, &err, kDefaultContext, QwenExecutionPolicyFor(kv_cache_type),
-        opt.lora);
-    if (!gpu_executor) {
-      std::cerr << "Error creating Qwen GPU executor: " << err << '\n';
-      PrintModelLoadTime(model_load_start, false);
-      return 1;
-    }
-    try {
-      vision_encoder = LoadQwenVision(opt, *reader);
-      if (!opt.speculative_backend.empty()) {
-        verifier = CreateQwenVerifier(opt, *gpu_executor);
-      }
-    } catch (const std::exception& exception) {
-      std::cerr << exception.what() << '\n';
-      PrintModelLoadTime(model_load_start, false);
-      return 1;
-    }
-    tokenizer = &gpu_executor->GetTokenizer();
-    architecture = gpu_executor->GetConfig().architecture;
-    if (opt.verbose)
-      std::cout << "[Engine]: AMD Strix Halo gfx1151 GPU Executor\n";
-  }
-#endif
-  if (tokenizer == nullptr) {
-    if (!opt.image_paths.empty() || !opt.vision_model_path.empty()) {
-      std::cerr << "Image input requires ROCm\n";
-      return 1;
-    }
-    if (!opt.speculative_backend.empty()) {
-      std::cerr << "Qwen speculative decoding requires the ROCm backend\n";
-      return 1;
-    }
-    if (!RequireCpuKvCacheType(opt))
-      return 1;
-    generator = models::QwenGenerator::CreateFromGguf(*reader, &err);
-    if (!generator) {
-      std::cerr << "Error creating Qwen generator: " << err << '\n';
-      PrintModelLoadTime(model_load_start, false);
-      return 1;
-    }
-    tokenizer = &generator->GetTokenizer();
-    architecture = generator->GetConfig().architecture;
-    if (opt.verbose)
-      std::cout << "[Engine]: CPU (OpenMP Multi-Threaded)\n";
-  }
-  PrintModelLoadTime(model_load_start);
-
-  std::cout << "=== Gufo Interactive Chat (" << architecture << ") ===\n"
-            << "Type 'exit' or Ctrl+D to quit.\n\n";
-
-  std::vector<tokenization::ChatMessage> history;
-  if (!opt.system_prompt.empty()) {
-    history.push_back(
-        {tokenization::ChatRole::kSystem, opt.system_prompt, "", ""});
-  }
-
-  bool first_turn = true;
-  std::string user_input;
-  while (true) {
-    std::cout << ">>> User: " << std::flush;
-    if (!std::getline(std::cin, user_input)) {
-      break;
-    }
-    if (user_input == "exit" || user_input == "quit") {
-      break;
-    }
-    if (user_input.empty()) {
-      continue;
-    }
-
-    history.push_back({tokenization::ChatRole::kUser, user_input, "", ""});
-    const auto reasoning = PromptReasoningOptions(opt);
-    std::vector<tokenization::ContentSpan> content_spans;
-    const auto rendered_prompt = tokenization::QwenChatTemplate::Render(
-        history, {},
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
-                                             chat_family),
-        nullptr, nullptr, nullptr, &content_spans);
-    if (!rendered_prompt.has_value()) {
-      std::cerr << "Error formatting chat template.\n";
-      return 1;
-    }
-
-    auto prompt_tokens = tokenization::QwenChatTemplate::EncodeRendered(
-        *tokenizer, *rendered_prompt, 0, rendered_prompt->size(), content_spans,
-        {});
-
-    std::cout << "<<< Assistant: ";
-    std::string assistant_reply;
-
-    try {
-#if defined(ENGINE_ENABLE_HIP)
-      if (first_turn)
-        AttachImages(opt, history.back());
-      first_turn = false;
-      if (!opt.image_paths.empty()) {
-        auto vision = PrepareVision(opt, *tokenizer, history, vision_encoder,
-                                    chat_family);
-        prompt_tokens = vision->tokens;
-        if (flash_session)
-          flash_session->ConfigureVision(vision);
-        if (gpu_executor)
-          gpu_executor->ConfigureVision(vision, vision_encoder);
-      }
-      if (flash_model) {
-        if (GenerateFlashNextResponse(opt, *flash_model, *flash_session,
-                                      prompt_tokens, &assistant_reply) != 0)
-          return 1;
-      } else if (gpu_executor != nullptr) {
-        GenerateQwenGpuResponse(opt, *gpu_executor, verifier.get(),
-                                prompt_tokens, &assistant_reply);
+    auto request = PromptRequest(opt);
+    std::cout << "=== Gufo Interactive Chat ("
+              << model.loaded.runner->Descriptor().model_id
+              << ") ===\nType 'exit' or Ctrl+D to quit.\n\n";
+    bool first = true;
+    for (std::string line; std::cout << ">>> User: " << std::flush,
+                           std::getline(std::cin, line);) {
+      if (line == "exit" || line == "quit")
+        break;
+      if (line.empty())
+        continue;
+      request.messages.push_back(
+          {tokenization::ChatRole::kUser, std::move(line)});
+      if (first)
+        AttachImages(opt, request.messages.back());
+      first = false;
+      std::cout << "<<< Assistant: ";
+      auto answer = GenerateResponse(model, opt, request);
+      tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
+      if (model.loaded.runner->InitialOutputState(request) ==
+          server::OutputPhase::kReasoning) {
+        const auto tags = model.loaded.runner->ReasoningBudgetTags();
+        const auto end =
+            tags.ends.empty() ? tags.forced_end : tags.ends.front();
+        const auto boundary = answer.find(end);
+        reply.thought = answer.substr(0, boundary);
+        if (boundary != std::string::npos)
+          reply.content = answer.substr(boundary + end.size());
       } else
-#endif
-      {
-        models::GenerationOptions generation;
-        generation.max_new_tokens = opt.max_tokens;
-        generation.sampling = opt.sampling;
-        (void)generator->Generate(
-            prompt_tokens, generation,
-            [&](tokenization::TokenId, std::string_view piece) {
-              std::cout << piece << std::flush;
-              assistant_reply += piece;
-              return true;
-            });
-        std::cout << '\n';
-      }
-    } catch (const std::exception& exception) {
-      std::cerr << "Generation failed: " << exception.what() << '\n';
-      return 1;
+        reply.content = std::move(answer);
+      request.messages.push_back(std::move(reply));
+      std::cout << '\n';
     }
-
-    std::cout << '\n';
-    tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id,
-                                             chat_family)
-            .enable_thinking) {
-      constexpr std::string_view end = "</think>";
-      const auto boundary = assistant_reply.find(end);
-      reply.thought = assistant_reply.substr(0, boundary);
-      if (boundary != std::string::npos) {
-        reply.content = assistant_reply.substr(boundary + end.size());
-      }
-    } else {
-      reply.content = std::move(assistant_reply);
-    }
-    history.push_back(std::move(reply));
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "Generation failed: " << e.what() << '\n';
+    return 1;
   }
-
-  return 0;
 }
 
 }  // namespace gufo::cli

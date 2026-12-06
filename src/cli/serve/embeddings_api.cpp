@@ -266,7 +266,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
           return BadRequest("'multimodal_data' items must be base64 strings",
                             "invalid_parameter_type");
         if (LooksLikeAudio(file.str())) {
-          if (++audio_count > EmbeddingService::kMaxAudio)
+          if (++audio_count > kEmbeddingAudioLimit)
             return BadRequest(
                 "embedding requests accept at most 32 audio clips",
                 "too_many_audio");
@@ -274,7 +274,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
           parsed.content.push_back(
               {EmbeddingPart::Type::kAudio, std::string(file.str())});
         } else {
-          if (++image_count > EmbeddingService::kMaxImages)
+          if (++image_count > kEmbeddingImageLimit)
             return BadRequest("embedding requests accept at most 32 images",
                               "too_many_images");
           // The image reader identifies PNG, JPEG and WebP by their bytes.
@@ -312,7 +312,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
               url->str().empty() || image->size() != 1)
             return BadRequest("image parts require 'image_url': {'url': '...'}",
                               "invalid_parameter_type");
-          if (++image_count > EmbeddingService::kMaxImages)
+          if (++image_count > kEmbeddingImageLimit)
             return BadRequest("embedding requests accept at most 32 images",
                               "too_many_images");
           parsed.content.push_back({EmbeddingPart::Type::kImage, url->str()});
@@ -336,7 +336,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
           if (!source || source->str().empty())
             return BadRequest("input_audio requires nonempty data or url",
                               "invalid_parameter_type");
-          if (++audio_count > EmbeddingService::kMaxAudio)
+          if (++audio_count > kEmbeddingAudioLimit)
             return BadRequest(
                 "embedding requests accept at most 32 audio clips",
                 "too_many_audio");
@@ -476,7 +476,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
     case EmbeddingStatus::kInputTooLong:
       return BadRequest("input at index " + std::to_string(batch.failed_index) +
                             " exceeds the " +
-                            std::to_string(EmbeddingService::kMaxInputTokens) +
+                            std::to_string(service.max_input_tokens()) +
                             "-token context window",
                         "context_length_exceeded");
     case EmbeddingStatus::kInvalidAudioInput:

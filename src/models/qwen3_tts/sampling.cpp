@@ -7,19 +7,6 @@
 
 namespace gufo::models::qwen3_tts {
 
-bool ValidSamplingOptions(const SamplingOptions& options) {
-  const auto temperature = [](float value) {
-    return std::isfinite(value) && value > 0.0F;
-  };
-  const auto top_p = [](float value) {
-    return std::isfinite(value) && value > 0.0F && value <= 1.0F;
-  };
-  return temperature(options.temperature) &&
-         temperature(options.predictor_temperature) &&
-         temperature(options.repetition_penalty) && top_p(options.top_p) &&
-         top_p(options.predictor_top_p);
-}
-
 std::uint32_t SampleCodec(std::vector<TokenScore>& candidates,
                           std::size_t top_k, float top_p, float temperature,
                           std::mt19937* random) {

@@ -271,18 +271,6 @@ void ForEachRange(std::size_t count, const Body& body) {
   }
 }
 
-constexpr std::int64_t kResamplerRadius = 24;
-constexpr std::size_t kResamplerTaps =
-    2U * static_cast<std::size_t>(kResamplerRadius);
-
-/// One windowed-sinc resampler tap set for a single fractional output phase.
-struct ResamplerPhase {
-  std::array<double, kResamplerTaps> weights{};
-  std::array<std::int64_t, kResamplerTaps> offsets{};
-  std::size_t taps{0U};
-  double normalization{0.0};
-};
-
 }  // namespace
 
 bool DecodeWav(std::span<const std::byte> bytes, AudioBuffer* output,
@@ -299,93 +287,6 @@ bool DecodeWav(std::span<const std::byte> bytes, AudioBuffer* output,
     SetError(error, exception.what());
     return false;
   }
-}
-
-std::vector<float> ResampleMono16k(const AudioBuffer& audio) {
-  if (audio.sample_rate == 0U || audio.channels == 0U ||
-      audio.samples.empty() || audio.samples.size() % audio.channels != 0U) {
-    throw std::invalid_argument("Qwen3-ASR audio buffer is invalid");
-  }
-  const std::size_t input_frames = audio.samples.size() / audio.channels;
-  std::vector<float> mono(input_frames, 0.0F);
-  for (std::size_t frame = 0; frame < input_frames; ++frame) {
-    double sum = 0.0;
-    for (std::uint32_t channel = 0; channel < audio.channels; ++channel) {
-      sum += audio.samples[frame * audio.channels + channel];
-    }
-    mono[frame] = static_cast<float>(sum / audio.channels);
-  }
-  if (audio.sample_rate == kAudioSampleRate) {
-    return mono;
-  }
-
-  // A compact windowed-sinc converter avoids folding ultrasonic energy into
-  // the speech band when validating 24 kHz Qwen3-TTS output. The 16 kHz
-  // reference path above intentionally remains an exact copy.
-  const std::size_t output_frames = static_cast<std::size_t>(
-      (static_cast<std::uint64_t>(input_frames) * kAudioSampleRate +
-       audio.sample_rate - 1U) /
-      audio.sample_rate);
-  std::vector<float> result(output_frames, 0.0F);
-  const double scale = static_cast<double>(audio.sample_rate) /
-                       static_cast<double>(kAudioSampleRate);
-  const double cutoff =
-      std::min(1.0, static_cast<double>(kAudioSampleRate) /
-                        static_cast<double>(audio.sample_rate));
-  // Each tap weight depends only on `position - source`, and with
-  // `source = floor(position) + tap` that difference is the correctly-rounded
-  // value of `frac - tap` where `frac = position - floor(position)`. Two output
-  // frames with a bit-identical `frac` therefore produce bit-identical weights,
-  // so the 48 sine and cosine evaluations per output frame collapse to one
-  // evaluation per distinct fractional phase. A rate that is an exact multiple
-  // of 16 kHz has a single phase; 44.1 kHz has 160.
-  std::unordered_map<std::uint64_t, ResamplerPhase> phases;
-  for (std::size_t frame = 0; frame < output_frames; ++frame) {
-    const double position = static_cast<double>(frame) * scale;
-    const auto center = static_cast<std::int64_t>(std::floor(position));
-    const double fraction = position - static_cast<double>(center);
-    const std::uint64_t key = std::bit_cast<std::uint64_t>(fraction);
-
-    auto entry = phases.find(key);
-    if (entry == phases.end()) {
-      ResamplerPhase phase_taps;
-      for (std::int64_t tap = -kResamplerRadius + 1; tap <= kResamplerRadius;
-           ++tap) {
-        const double distance = position - static_cast<double>(center + tap);
-        const double window_position =
-            std::abs(distance) / static_cast<double>(kResamplerRadius);
-        if (window_position >= 1.0) {
-          continue;
-        }
-        const double phase = std::numbers::pi * cutoff * distance;
-        const double sinc = phase == 0.0 ? 1.0 : std::sin(phase) / phase;
-        const double window =
-            0.5 + 0.5 * std::cos(std::numbers::pi * window_position);
-        const double weight = cutoff * sinc * window;
-        phase_taps.offsets[phase_taps.taps] = tap;
-        phase_taps.weights[phase_taps.taps] = weight;
-        ++phase_taps.taps;
-        phase_taps.normalization += weight;
-      }
-      entry = phases.emplace(key, phase_taps).first;
-    }
-
-    const ResamplerPhase& phase_taps = entry->second;
-    double weighted = 0.0;
-    for (std::size_t tap = 0; tap < phase_taps.taps; ++tap) {
-      const std::int64_t reflected =
-          ReflectIndex(center + phase_taps.offsets[tap],
-                       static_cast<std::int64_t>(input_frames));
-      weighted +=
-          static_cast<double>(mono[static_cast<std::size_t>(reflected)]) *
-          phase_taps.weights[tap];
-    }
-    result[frame] =
-        phase_taps.normalization == 0.0
-            ? 0.0F
-            : static_cast<float>(weighted / phase_taps.normalization);
-  }
-  return result;
 }
 
 LogMelFeatures ComputeLogMelFeatures(std::span<const float> waveform) {

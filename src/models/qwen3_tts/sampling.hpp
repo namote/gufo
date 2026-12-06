@@ -6,27 +6,17 @@
 #include <random>
 #include <vector>
 
+#include "src/core/media/synthesis.hpp"
+
 namespace gufo::models::qwen3_tts {
 
-struct SamplingOptions {
-  bool sample{true};
-  std::uint32_t seed{42};
-  std::size_t top_k{50};
-  float temperature{0.9F};
-  float top_p{1.0F};
-  bool predictor_sample{true};
-  std::size_t predictor_top_k{50};
-  float predictor_temperature{0.9F};
-  float predictor_top_p{1.0F};
-  float repetition_penalty{1.05F};
-};
+using media::SamplingOptions;
+using media::ValidSamplingOptions;
 
 struct TokenScore {
   std::uint32_t token;
   float score;
 };
-
-[[nodiscard]] bool ValidSamplingOptions(const SamplingOptions& options);
 
 /// Applies temperature, top-k (including boundary ties), then nucleus
 /// filtering. top_k=0 disables top-k. A null RNG selects the greedy token.

@@ -9,6 +9,7 @@
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/speculative/draft_policy.hpp"
+#include "src/core/text/benchmark.hpp"
 #include "src/core/text/model_option.hpp"
 #include "src/core/text/profile.hpp"
 #include "src/core/text/storage.hpp"
@@ -55,6 +56,10 @@ struct TextModelSpec {
   std::map<std::string, std::string> model_options;
   std::vector<adapt::LoraSpec> lora;
   bool profile_updates{};
+  bool cpu{};
+  bool standalone{};
+  bool uses_chat_template{true};
+  std::optional<bench::Workload> benchmark;
 };
 
 class CollectionRunner;
@@ -68,6 +73,7 @@ struct LoadedTextModel {
   bool supports_typical_acceptance{};
   bool supports_logit_bias{};
   std::string hc_mode;
+  std::function<int()> benchmark;
   std::vector<AbliterationInfo> abliteration;
   std::shared_ptr<const adapt::LoraRegistry> loras;
   std::function<std::shared_ptr<CollectionRunner>(WhenIdle, BetweenSteps)>
@@ -88,6 +94,8 @@ struct TextModelFactory {
                                                    std::string*){};
   std::span<const TextModelOption> options;
   bool allow_unsized{};
+  bool (*load_cpu)(TextModelReader, const TextModelSpec&, LoadedTextModel&,
+                   std::string*){};
   bool (*load)(TextModelReader, const TextModelSpec&, LoadedTextModel&,
                std::string*){};
 };

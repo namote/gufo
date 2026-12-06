@@ -22,6 +22,8 @@ struct Weight {
 
 json::Value ReadJson(const std::filesystem::path& path);
 
+bool AcceptsPipeline(const std::filesystem::path& root);
+
 class Weights {
 public:
   explicit Weights(const std::filesystem::path& root);

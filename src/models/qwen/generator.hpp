@@ -20,12 +20,22 @@ namespace gufo::models {
 
 using sampling::GenerationOptions;
 
+struct CpuModel {
+  QwenModelWeights weights;
+  std::unique_ptr<tokenization::QwenTokenizer> tokenizer;
+  static std::shared_ptr<const CpuModel> Load(const core::GgufReader&,
+                                              std::string* error);
+};
+
 /// End-to-end Qwen auto-regressive generation engine.
 class QwenGenerator {
 public:
   QwenGenerator(QwenModelWeights weights,
                 std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
                 std::uint32_t max_context = 4096);
+
+  QwenGenerator(std::shared_ptr<const CpuModel> model,
+                std::uint32_t max_context);
 
   /// Creates a generator directly from a loaded GGUF file.
   [[nodiscard]] static std::unique_ptr<QwenGenerator> CreateFromGguf(
@@ -40,21 +50,24 @@ public:
       const std::function<bool(tokenization::TokenId, std::string_view)>&
           on_token = nullptr);
 
+  void Reset() noexcept;
+  void Forward(tokenization::TokenId token, std::uint32_t position);
+  [[nodiscard]] std::span<const float> Logits() const;
+
   /// Helper to generate from raw text prompt.
   [[nodiscard]] std::string GenerateText(std::string_view prompt,
                                          const GenerationOptions& options = {});
 
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer()
       const noexcept {
-    return *tokenizer_;
+    return *model_->tokenizer;
   }
   [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
-    return weights_.config;
+    return model_->weights.config;
   }
 
 private:
-  QwenModelWeights weights_;
-  std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+  std::shared_ptr<const CpuModel> model_;
   QwenKvCache kv_cache_;
   QwenSsmCache ssm_cache_;
   QwenScratchArena arena_;

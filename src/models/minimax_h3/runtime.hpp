@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/media/video.hpp"
 #include "src/core/platform/mapped_file.hpp"
 
 namespace gufo::minimax_h3 {
@@ -112,16 +113,7 @@ private:
   InspectionTelemetry telemetry_;
 };
 
-class CancellationToken {
-public:
-  void Cancel() noexcept { cancelled_.store(true, std::memory_order_release); }
-  [[nodiscard]] bool IsCancelled() const noexcept {
-    return cancelled_.load(std::memory_order_acquire);
-  }
-
-private:
-  std::atomic<bool> cancelled_{false};
-};
+using media::video::CancellationToken;
 
 class FailureInjector {
 public:

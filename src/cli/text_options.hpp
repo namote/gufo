@@ -1,7 +1,7 @@
 #pragma once
 
 #include "src/cli/arg_parser.hpp"
-#include "src/core/text/model_option.hpp"
+#include "src/core/text/model_registry.hpp"
 
 namespace gufo::cli {
 
@@ -75,6 +75,34 @@ void RegisterModelOption(ArgParser& parser,
         set(value);
         return true;
       });
+}
+
+inline void RegisterModelOptions(ArgParser& parser,
+                                 std::map<std::string, std::string>& values) {
+  for (const auto& entry : server::TextModelEntries())
+    for (const auto& option : entry.options)
+      RegisterModelOption(
+          parser, option,
+          [&values, flag = option.flag](std::string_view value) {
+            values[std::string(flag.substr(2))] = value;
+          });
+}
+
+inline server::TextSpeculativeConfig StandaloneDraft(
+    const TextDraftOptions<>& options) {
+  server::TextSpeculativeConfig draft;
+  if (options.speculative_backend == "mtp") {
+    draft.backend = server::TextSpeculativeBackend::kMtp;
+    draft.draft_model_path = options.mtp_model_path;
+  } else if (options.speculative_backend == "dflash2") {
+    draft.backend = server::TextSpeculativeBackend::kDFlash;
+    draft.draft_model_path = options.dflash_model_path;
+    draft.dflash_policy =
+        speculative::ParseDFlashDraftPolicy(options.draft_policy);
+  }
+  draft.max_draft_tokens = options.draft_tokens;
+  draft.min_draft_tokens = options.min_draft_tokens;
+  return draft;
 }
 
 enum class DraftCommand { kBench, kPrompt, kServe };

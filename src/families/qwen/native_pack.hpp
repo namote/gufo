@@ -20,11 +20,12 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/quant/exl3/layout.hpp"
 
 namespace gufo::models::qwen {
 
 /// Total bytes of the distinct source files stamped for this pack.
-inline constexpr char kSourceBytesKey[] = "gufo.exl3.source_bytes";
+using quant::exl3::kSourceBytesKey;
 
 inline constexpr char kGenerationVocabKey[] = "gufo.exl3.generation_vocab_size";
 

@@ -211,7 +211,7 @@ std::string PromptSha256(std::string_view prompt) {
 }
 
 struct CliProgress {
-  minimax_h3::CancellationToken* cancellation{nullptr};
+  media::video::CancellationToken* cancellation{nullptr};
   bool profile{false};
 };
 
@@ -263,8 +263,20 @@ std::optional<VideoCliOptions> ParseVideoOptions(
   if (!parser.Parse(args, error) || parser.IsHelpRequested()) {
     return std::nullopt;
   }
-  auto parameters =
-      minimax_h3::ResolveGenerationPreset(overrides.preset, error);
+  // Argument parsing also supports offline preset inspection. Only inspect
+  // an inventory here when more than one linked factory could own it.
+  const auto entries = media::video::Entries();
+  for (const auto& entry : entries) {
+    if (entries.size() == 1 ||
+        entry.inspect(options.request.model_root,
+                      options.request.source_manifest, error)) {
+      options.factory = &entry;
+      break;
+    }
+  }
+  if (!options.factory)
+    return std::nullopt;
+  auto parameters = options.factory->preset(overrides.preset, error);
   if (!parameters)
     return std::nullopt;
   auto& p = *parameters;
@@ -311,8 +323,7 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     SetError(error, "the selected H3 preset requires --output");
     return std::nullopt;
   }
-  if (!minimax_h3::ValidateGenerationParameters(options.request.parameters,
-                                                error)) {
+  if (!options.factory->validate(options.request.parameters, error)) {
     return std::nullopt;
   }
   const std::filesystem::path report_base =
@@ -340,7 +351,7 @@ int RunVideo(std::span<const char* const> args) {
     return 2;
   }
   if (!WriteAtomic(options->parameters_path,
-                   minimax_h3::GenerationParametersJson(
+                   options->factory->parameters_json(
                        options->request.parameters, options->request.seed,
                        PromptSha256(options->request.prompt)),
                    &error)) {
@@ -354,7 +365,7 @@ int RunVideo(std::span<const char* const> args) {
     interrupt_guard.emplace(HandleInterrupt);
   } catch (const std::system_error&) {
   }
-  minimax_h3::CancellationToken cancellation;
+  media::video::CancellationToken cancellation;
   std::jthread interrupt_watcher([&cancellation](const std::stop_token& stop) {
     while (!stop.stop_requested()) {
       if (g_cancel_requested != 0) {
@@ -365,10 +376,10 @@ int RunVideo(std::span<const char* const> args) {
     }
   });
   CliProgress progress{&cancellation, options->profile};
-  minimax_h3::GenerationTelemetry telemetry;
-  const bool generated = minimax_h3::GenerateTextVideo(
-      options->request, &cancellation, PrintProgress, &progress, &telemetry,
-      &error);
+  std::string report;
+  const bool generated =
+      options->factory->generate(options->request, &cancellation, PrintProgress,
+                                 &progress, &report, &error);
   interrupt_watcher.request_stop();
   interrupt_watcher.join();
   interrupt_guard.reset();
@@ -376,7 +387,6 @@ int RunVideo(std::span<const char* const> args) {
     std::cerr << "Error: " << error << '\n';
     return cancellation.IsCancelled() ? 130 : 1;
   }
-  const std::string report = minimax_h3::GenerationTelemetryJson(telemetry);
   if (!WriteAtomic(options->telemetry_path, report, &error)) {
     std::cerr << "Error: " << error << '\n';
     return 1;

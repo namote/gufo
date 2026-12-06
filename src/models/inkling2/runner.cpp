@@ -702,10 +702,13 @@ public:
     for (const auto& e : images)
       counts.push_back(e->count);
     ::inkling2::text::PromptTokens pt;
-    auto tokens = ga::RenderAndTokenize(*tok_, request, &counts, &pt);
+    auto tokens = request.raw_prompt
+                      ? std::optional(Tokenize(*request.raw_prompt))
+                      : ga::RenderAndTokenize(*tok_, request, &counts, &pt);
     if (!tokens)
       return std::nullopt;
-    const std::size_t framing = ga::GenerationFramingTokens(request);
+    const std::size_t framing =
+        request.raw_prompt ? 0 : ga::GenerationFramingTokens(request);
     const std::size_t prefix =
         framing != 0 && tokens->size() > framing ? tokens->size() - framing : 0;
     auto context = std::make_shared<Inkling2PromptContext>();

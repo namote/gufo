@@ -20,6 +20,7 @@
 
 #include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/models/minimax_h3/generation.hpp"
 
 namespace {
 
@@ -55,8 +56,8 @@ public:
 
   bool Run(const h3::GenerationRequest& request,
            const h3::CancellationToken* cancellation,
-           h3::GenerationProgress progress, void* progress_opaque,
-           h3::GenerationTelemetry*, std::string* error) {
+           h3::GenerationProgress progress, void* progress_opaque, std::string*,
+           std::string* error) {
     {
       const std::lock_guard<std::mutex> lock(mutex_);
       ++calls_;
@@ -142,7 +143,7 @@ VideoJobServiceOptions Options(const std::filesystem::path& root,
           [runner](const h3::GenerationRequest& request,
                    const h3::CancellationToken* cancellation,
                    h3::GenerationProgress progress, void* progress_opaque,
-                   h3::GenerationTelemetry* telemetry, std::string* error) {
+                   std::string* telemetry, std::string* error) {
             return runner->Run(request, cancellation, progress, progress_opaque,
                                telemetry, error);
           },

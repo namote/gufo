@@ -7,12 +7,13 @@
 #include <string>
 #include <string_view>
 
-#include "src/models/minimax_h3/generation.hpp"
+#include "src/core/media/video.hpp"
 
 namespace gufo::cli {
 
 struct VideoCliOptions {
-  minimax_h3::GenerationRequest request;
+  const media::video::Factory* factory{};
+  media::video::GenerationRequest request;
   std::filesystem::path parameters_path;
   std::filesystem::path telemetry_path;
   bool profile{false};

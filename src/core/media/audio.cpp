@@ -1,4 +1,4 @@
-#include "src/models/qwen3_tts/audio.hpp"
+#include "src/core/media/audio.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace gufo::models::qwen3_tts {
+namespace gufo::media {
 namespace {
 
 constexpr std::size_t kMaximumEncodedBytes = 12U << 20U;
@@ -91,7 +91,7 @@ std::vector<std::byte> DecodeBase64(std::string_view encoded) {
   }
   if (encoded.empty() || encoded.size() > kMaximumEncodedBytes ||
       encoded.size() % 4 != 0) {
-    throw std::invalid_argument("Qwen3-TTS reference audio base64 is invalid");
+    throw std::invalid_argument("speech reference audio base64 is invalid");
   }
   std::vector<std::byte> output;
   output.reserve((encoded.size() / 4) * 3);
@@ -104,19 +104,19 @@ std::vector<std::byte> DecodeBase64(std::string_view encoded) {
       if (character == '=') {
         if (index < 2 || offset + 4 != encoded.size()) {
           throw std::invalid_argument(
-              "Qwen3-TTS reference audio base64 padding is invalid");
+              "speech reference audio base64 padding is invalid");
         }
         ++padding;
         block <<= 6U;
       } else {
         if (padding != 0) {
           throw std::invalid_argument(
-              "Qwen3-TTS reference audio base64 padding is invalid");
+              "speech reference audio base64 padding is invalid");
         }
         const int value = Base64Value(character);
         if (value < 0) {
           throw std::invalid_argument(
-              "Qwen3-TTS reference audio base64 is invalid");
+              "speech reference audio base64 is invalid");
         }
         block = (block << 6U) | static_cast<std::uint32_t>(value);
       }
@@ -135,7 +135,7 @@ std::vector<std::byte> DecodeBase64(std::string_view encoded) {
 AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
       std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-    throw std::invalid_argument("Qwen3-TTS reference audio must be a RIFF WAV");
+    throw std::invalid_argument("speech reference audio must be a RIFF WAV");
   }
   std::uint16_t format = 0;
   std::uint16_t channels = 0;
@@ -147,11 +147,11 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
     const std::uint32_t chunk_size = ReadU32(bytes, offset + 4);
     const std::size_t data_offset = offset + 8;
     if (chunk_size > bytes.size() - data_offset) {
-      throw std::invalid_argument("Qwen3-TTS reference WAV is truncated");
+      throw std::invalid_argument("speech reference WAV is truncated");
     }
     if (std::memcmp(bytes.data() + offset, "fmt ", 4) == 0) {
       if (chunk_size < 16) {
-        throw std::invalid_argument("Qwen3-TTS reference WAV fmt is invalid");
+        throw std::invalid_argument("speech reference WAV fmt is invalid");
       }
       format = ReadU16(bytes, data_offset);
       channels = ReadU16(bytes, data_offset + 2);
@@ -170,8 +170,7 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   if ((format != 1 && format != 3) || channels == 0 ||
       channels > kMaximumChannels || sample_rate == 0 ||
       sample_rate > kMaximumSampleRate || data.empty()) {
-    throw std::invalid_argument(
-        "Qwen3-TTS reference WAV format is unsupported");
+    throw std::invalid_argument("speech reference WAV format is unsupported");
   }
   const std::size_t bytes_per_sample = bits_per_sample / 8U;
   if ((format == 1 && bits_per_sample != 16) ||
@@ -179,12 +178,11 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
       block_align != channels * bytes_per_sample ||
       data.size() % block_align != 0) {
     throw std::invalid_argument(
-        "Qwen3-TTS supports PCM16 or float32 interleaved WAV");
+        "speech synthesis supports PCM16 or float32 interleaved WAV");
   }
   const std::uint64_t frames = data.size() / block_align;
   if (frames == 0 || frames > kMaximumFrames || frames > 30ULL * sample_rate) {
-    throw std::length_error(
-        "Qwen3-TTS reference WAV must be at most 30 seconds");
+    throw std::length_error("speech reference WAV must be at most 30 seconds");
   }
   AudioBuffer output{
       .sample_rate = sample_rate,
@@ -204,7 +202,7 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
       std::memcpy(&value, &raw, sizeof(value));
       if (!std::isfinite(value)) {
         throw std::invalid_argument(
-            "Qwen3-TTS reference WAV contains non-finite samples");
+            "speech reference WAV contains non-finite samples");
       }
       output.samples[index] = std::clamp(value, -1.0F, 1.0F);
     }
@@ -217,7 +215,7 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
 bool DecodeBase64Wav(std::string_view encoded, AudioBuffer* output,
                      std::string* error) {
   if (output == nullptr) {
-    SetError(error, "Qwen3-TTS reference audio output must not be null");
+    SetError(error, "speech reference audio output must not be null");
     return false;
   }
   *output = {};
@@ -231,10 +229,10 @@ bool DecodeBase64Wav(std::string_view encoded, AudioBuffer* output,
   }
 }
 
-bool DecodeWav(std::span<const std::byte> bytes, AudioBuffer* output,
-               std::string* error) {
+bool DecodeReferenceWav(std::span<const std::byte> bytes, AudioBuffer* output,
+                        std::string* error) {
   if (output == nullptr) {
-    SetError(error, "Qwen3-TTS reference audio output must not be null");
+    SetError(error, "speech reference audio output must not be null");
     return false;
   }
   *output = {};
@@ -251,7 +249,7 @@ std::vector<float> ResampleMono(const AudioBuffer& audio,
                                 std::uint32_t output_sample_rate) {
   if (audio.sample_rate == 0 || audio.channels == 0 || audio.samples.empty() ||
       audio.samples.size() % audio.channels != 0 || output_sample_rate == 0) {
-    throw std::invalid_argument("Qwen3-TTS audio buffer is invalid");
+    throw std::invalid_argument("speech audio buffer is invalid");
   }
   const std::size_t input_frames = audio.samples.size() / audio.channels;
   std::vector<float> mono(input_frames, 0.0F);
@@ -324,4 +322,4 @@ std::vector<float> ResampleMono(const AudioBuffer& audio,
   return result;
 }
 
-}  // namespace gufo::models::qwen3_tts
+}  // namespace gufo::media

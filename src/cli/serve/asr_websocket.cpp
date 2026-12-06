@@ -6,7 +6,7 @@
 #include "src/cli/serve/websocket.hpp"
 #include "src/core/json.hpp"
 #include "src/core/logging.hpp"
-#include "src/models/qwen3_asr/audio.hpp"
+#include "src/core/media/audio.hpp"
 
 namespace gufo::server {
 namespace {
@@ -191,8 +191,7 @@ HttpResponse HandleAsrWebSocket(const HttpRequest& request,
           if (!send(std::move(created)))
             return;
           previous_item = item;
-          models::qwen3_asr::AudioBuffer audio{.sample_rate = 24000,
-                                               .channels = 1};
+          media::AudioBuffer audio{.sample_rate = 24000, .channels = 1};
           audio.samples.resize(audio_bytes.size() / 2);
           for (std::size_t i = 0; i < audio.samples.size(); ++i) {
             const auto bits = static_cast<std::uint16_t>(
@@ -201,8 +200,8 @@ HttpResponse HandleAsrWebSocket(const HttpRequest& request,
             audio.samples[i] = static_cast<std::int16_t>(bits) / 32768.0F;
           }
           audio_bytes.clear();
-          const auto pcm = models::qwen3_asr::ResampleMono16k(audio);
-          models::qwen3_asr::TranscriptionRequest transcription{
+          const auto pcm = media::ResampleMono(audio, 16000);
+          media::TranscriptionRequest transcription{
               .context = prompt, .language = language, .pcm16k = pcm};
           std::string published;
           transcription.on_text = [&](std::string_view text) {
@@ -218,7 +217,7 @@ HttpResponse HandleAsrWebSocket(const HttpRequest& request,
             published = text;
             return send(std::move(delta));
           };
-          models::qwen3_asr::TranscriptionResult result;
+          media::TranscriptionResult result;
           std::string failure;
           const bool ok = service.Transcribe(
               transcription, [&] { return socket.cancelled(); }, &result,

@@ -859,22 +859,15 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     data.push_back(std::move(model));
   }
   if (video_jobs != nullptr && video_jobs->ready()) {
-    json::Value root_model = json::Value::object();
-    root_model["id"] = "minimax-h3";
-    root_model["object"] = "model";
-    root_model["created"] = Now();
-    root_model["owned_by"] = "operator-supplied-minimax";
-    root_model["capability"] = "video";
-    data.push_back(std::move(root_model));
-    for (const std::string_view preset :
-         {"minimax-h3-exact", "minimax-h3-fast", "minimax-h3-aggressive",
-          "minimax-h3-dev", "minimax-h3-fullres"}) {
+    const auto aliases = video_jobs->factory().aliases;
+    for (const auto& alias : aliases) {
       json::Value model = json::Value::object();
-      model["id"] = std::string(preset);
+      model["id"] = std::string(alias.model);
       model["object"] = "model";
       model["created"] = Now();
       model["owned_by"] = "operator-supplied-minimax";
-      model["root"] = "minimax-h3";
+      if (!alias.preset.empty())
+        model["root"] = std::string(aliases.front().model);
       model["capability"] = "video";
       data.push_back(std::move(model));
     }
@@ -2608,7 +2601,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     } else if (images_ != nullptr) {
       body["model"] = images_->model_id();
     } else {
-      body["model"] = "minimax-h3";
+      body["model"] = std::string(video_jobs_->factory().aliases.front().model);
     }
     return Ok(body);
   }

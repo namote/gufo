@@ -78,6 +78,18 @@ bool LoadTextModel(const TextModelSpec& requested, LoadedTextModel& loaded,
       return false;
     }
   }
+  if (requested.cpu) {
+    if (!entry->load_cpu) {
+      SetError(error,
+               std::string(entry->storage.name) + " requires the ROCm backend");
+      return false;
+    }
+    return entry->load_cpu(std::move(reader), requested, loaded, error);
+  }
+  if (!entry->load) {
+    SetError(error, "this text model requires a HIP build");
+    return false;
+  }
   auto spec = requested;
   cli::RecurrentStateType recurrent;
   if (!cli::ResolveKvCacheType(arch, requested.kv_cache_type,

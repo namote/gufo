@@ -66,9 +66,15 @@ json::Value ReadJson(const std::filesystem::path& path) {
   return json::parse(data);
 }
 
-Weights::Weights(const std::filesystem::path& root) {
+bool AcceptsPipeline(const std::filesystem::path& root) {
+  if (!std::filesystem::exists(root / "model_index.json"))
+    return false;
   const auto index = ReadJson(root / "model_index.json");
-  if (index.member_str("_class_name") != "QwenImage21Pipeline")
+  return index.member_str("_class_name") == "QwenImage21Pipeline";
+}
+
+Weights::Weights(const std::filesystem::path& root) {
+  if (!AcceptsPipeline(root))
     throw std::runtime_error("expected a Qwen-Image-2.1 Diffusers directory");
   const auto dit = ReadJson(root / "transformer/config.json");
   for (auto [key, value] : {std::pair{"num_layers", 32},

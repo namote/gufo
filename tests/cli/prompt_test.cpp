@@ -218,18 +218,19 @@ void TestKvCacheTypeFlag() {
 }
 
 void TestHcModeFlag() {
-  using gufo::models::qwen4exp::HcMode;
   const auto absent = gufo::cli::ParsePromptOptions(std::array{"Hello"});
-  assert(absent && !absent->hc_mode.has_value());
+  assert(absent && !absent->model_options.contains("hc-mode"));
   const auto q8 =
       gufo::cli::ParsePromptOptions(std::array{"--hc-mode", "q8", "Hello"});
-  assert(q8 && q8->hc_mode == HcMode::kQ8 && q8->prompt_text == "Hello");
+  assert(q8 && q8->model_options.at("hc-mode") == "q8" &&
+         q8->prompt_text == "Hello");
   const auto calibrated = gufo::cli::ParsePromptOptions(
       std::array{"--hc-mode=q8-calibrated", "Hi"});
-  assert(calibrated && calibrated->hc_mode == HcMode::kQ8Calibrated);
+  assert(calibrated &&
+         calibrated->model_options.at("hc-mode") == "q8-calibrated");
   const auto fp16 =
       gufo::cli::ParsePromptOptions(std::array{"--hc-mode", "fp16", "Hi"});
-  assert(fp16 && fp16->hc_mode == HcMode::kFp16);
+  assert(fp16 && fp16->model_options.at("hc-mode") == "fp16");
   for (const char* bad : {"f16", "Q8", "q8_0", "calibrated"}) {
     std::string err;
     assert(!gufo::cli::ParsePromptOptions(std::array{"--hc-mode", bad, "Hi"},

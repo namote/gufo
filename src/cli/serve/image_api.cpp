@@ -19,7 +19,7 @@
 namespace gufo::server {
 namespace {
 
-namespace image = models::qwen_image_21;
+namespace image = media::image;
 
 json::Value ParseJson(std::string_view text) {
   try {
@@ -258,28 +258,27 @@ std::string String(const json::Value& fields, const char* name,
 }  // namespace
 
 ImageService::ImageService(const std::filesystem::path& root,
-                           std::string model_id, Runner runner)
-    : model_id_(std::move(model_id)), runner_(std::move(runner)) {
-  if (model_id_.empty())
+                           std::optional<std::string> model_id, Runner runner)
+    : runner_(std::move(runner)) {
+  if (model_id && model_id->empty())
     throw std::invalid_argument("image model ID must not be empty");
-  if (!runner_) {
-#if defined(ENGINE_ENABLE_HIP)
-    model_ = std::make_unique<image::Model>(root);
-    runner_ = [this](const Request& request,
-                     const CancellationCheck& cancelled) {
-      return model_->Generate(request, cancelled);
-    };
-#else
-    (void)root;
-    throw std::runtime_error("Qwen-Image requires the HIP build");
-#endif
+  for (const auto& entry : image::Entries()) {
+    if (runner_ || entry.accepts(root)) {
+      factory_ = &entry;
+      model_id_ = model_id ? std::move(*model_id) : std::string(entry.model_id);
+      if (!runner_)
+        runner_ = entry.open(root);
+      return;
+    }
   }
+  throw std::invalid_argument("unsupported image generation model");
 }
 
 ImageService::~ImageService() = default;
 
 ImageService::Result ImageService::Generate(
     const Request& request, const CancellationCheck& cancelled) {
+  factory_->validate(request);
   std::unique_lock<std::timed_mutex> lock(gate_, std::defer_lock);
   while (!lock.try_lock_for(std::chrono::milliseconds(20)))
     if (cancelled && cancelled())
@@ -376,7 +375,6 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
                (static_cast<std::uint64_t>(entropy()) << 21) ^ entropy(), 0,
                (1ULL << 53) - 1);
     const auto count = Number(fields, "n", 1, 1, 10);
-    image::ValidateRequest(generation);
     auto body = json::Value::object();
     body["created"] = static_cast<double>(std::time(nullptr));
     auto data = json::Value::array();

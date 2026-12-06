@@ -5,7 +5,7 @@
 set(QWEN3_TTS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(gufo_qwen3_tts STATIC
-  audio.cpp
+  synthesis_entry.cpp
   config.cpp
   loader.cpp
   prompt.cpp
@@ -23,6 +23,7 @@ add_library(gufo_qwen3_tts STATIC
 target_include_directories(gufo_qwen3_tts PUBLIC ${PROJECT_SOURCE_DIR})
 
 target_link_libraries(gufo_qwen3_tts PUBLIC
+  gufo_core
   ICU::uc
   Threads::Threads)
 

@@ -1,4 +1,4 @@
-add_library(gufo_qwen_image_21 STATIC image.cpp weights.cpp tokenizer.cpp)
+add_library(gufo_qwen_image_21 STATIC image_entry.cpp image.cpp weights.cpp tokenizer.cpp)
 target_include_directories(gufo_qwen_image_21 PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_qwen_image_21 PUBLIC gufo_core ICU::i18n)
 

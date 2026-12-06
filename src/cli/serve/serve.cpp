@@ -50,7 +50,7 @@
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/video/video.hpp"
-#include "src/models/qwen3_tts/audio.hpp"
+#include "src/core/media/audio.hpp"
 
 namespace gufo::cli {
 namespace {
@@ -344,7 +344,7 @@ bool BuildVoicePresets(
 
     server::TtsVoicePreset preset;
     std::string decode_error;
-    if (!models::qwen3_tts::DecodeWav(
+    if (!media::DecodeReferenceWav(
             std::as_bytes(std::span<const char>(wav_bytes)),
             &preset.reference_audio, &decode_error)) {
       *error = wav_path.string() + ": " + decode_error;
@@ -577,14 +577,7 @@ struct TextServeOptions : TextDraftOptions<std::size_t> {
     RegisterKvCacheTypeOption(parser, &spec.kv_cache_type, "Model");
     RegisterRecurrentStateOption(parser, &spec.recurrent_state, "Model");
     RegisterLoraOption(parser, &spec.lora, "Model");
-    for (const auto& entry : server::TextModelEntries()) {
-      for (const auto& option : entry.options) {
-        RegisterModelOption(
-            parser, option, [this, flag = option.flag](std::string_view value) {
-              spec.model_options[std::string(flag.substr(2))] = value;
-            });
-      }
-    }
+    RegisterModelOptions(parser, spec.model_options);
     RegisterMaxTokens(
         parser, max_tokens, "Sampling Defaults",
         "Default new-token limit (default: -1 = until EOS or context full)");
@@ -682,7 +675,7 @@ void PrintServeHelp(std::string_view program_name,
                     std::string_view subcommand) {
   if (subcommand == "image") {
     std::filesystem::path model;
-    std::string name = "Qwen-Image-2.1";
+    std::string name;
     ArgParser parser(std::string(program_name) + " serve image",
                      "Serve Qwen-Image-2.1 generation and editing.");
     parser.AddOption("-m", "--model", "DIR",
@@ -696,7 +689,7 @@ void PrintServeHelp(std::string_view program_name,
   }
   if (subcommand == "embedding") {
     std::filesystem::path model;
-    std::string name = "embeddinggemma-2";
+    std::string name;
     std::string default_prompt_name;
     ArgParser parser(
         std::string(program_name) + " serve embedding",
@@ -968,7 +961,7 @@ int RunServe(std::span<const char* const> args) {
 
   if (subcommand == "embedding") {
     std::filesystem::path model;
-    std::string name = "embeddinggemma-2";
+    std::string name;
     std::string default_prompt_name;
     ArgParser parser(
         "gufo serve embedding",
@@ -1016,12 +1009,11 @@ int RunServe(std::span<const char* const> args) {
                 << embeddings->initialization_error() << '\n';
       return 1;
     }
-    load_log.Complete(
-        "model=" + embeddings->model_id() + " context_tokens=" +
-        std::to_string(server::EmbeddingService::kMaxInputTokens));
+    load_log.Complete("model=" + embeddings->model_id() + " context_tokens=" +
+                      std::to_string(embeddings->max_input_tokens()));
   } else if (subcommand == "image") {
     std::filesystem::path model;
-    std::string name = "Qwen-Image-2.1";
+    std::string name;
     ArgParser parser("gufo serve image",
                      "Serve Qwen-Image-2.1 generation and editing.");
     parser.AddOption("-m", "--model", "DIR",
@@ -1045,12 +1037,15 @@ int RunServe(std::span<const char* const> args) {
     }
     ModelLoadLog load_log("qwen_image_21", model);
     try {
-      images = std::make_shared<server::ImageService>(model, name);
+      images = std::make_shared<server::ImageService>(
+          model, parser.WasSupplied("--served-model-name") ? std::optional(name)
+                                                           : std::nullopt);
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';
       return 1;
     }
-    load_log.Complete("model=" + name + " weights=mapped upload=on_demand");
+    load_log.Complete("model=" + images->model_id() +
+                      " weights=mapped upload=on_demand");
   } else if (subcommand == "video") {
     std::filesystem::path video_model;
     std::filesystem::path video_root = "video-jobs";

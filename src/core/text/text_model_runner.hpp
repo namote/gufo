@@ -304,6 +304,12 @@ class TextRunnerState : public ContinuationState {
 public:
   using CancellationCheck = std::function<bool()>;
 
+  /// Target verification steps completed by this state, when exposed by the
+  /// verifier.
+  [[nodiscard]] virtual std::optional<std::size_t> VerificationSteps() const {
+    return std::nullopt;
+  }
+
   void SetStopAtEos(bool value) noexcept { stop_at_eos_ = value; }
   [[nodiscard]] bool stop_at_eos() const noexcept { return stop_at_eos_; }
 
@@ -577,6 +583,9 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger&) const;
   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter&, cache::Slot&) const;
+  /// A single local request, with private execution storage. Component runners
+  /// use the same adapter, leased slot and state binding as the scheduler.
+  virtual std::shared_ptr<TextRunnerState> OpenLocalState() const;
   virtual void ReconcileComponentState(TextRunnerState&, std::size_t) const;
   /// Whether restored component state can select its next token. A boundary
   /// captured between prefill passes cannot, so it serves only longer prompts.

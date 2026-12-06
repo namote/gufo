@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/core/platform/os_info.hpp"
+#include "src/models/minimax_h3/generation.hpp"
 
 namespace {
 
@@ -48,7 +49,7 @@ struct FakeRunner {
   bool Run(const h3::GenerationRequest& request,
            const h3::CancellationToken* cancellation,
            h3::GenerationProgress progress, void* progress_opaque,
-           h3::GenerationTelemetry* telemetry, std::string* error) {
+           std::string* telemetry, std::string* error) {
     {
       const std::lock_guard<std::mutex> lock(mutex);
       ++calls;
@@ -96,8 +97,10 @@ struct FakeRunner {
       return false;
     }
     if (telemetry != nullptr) {
-      telemetry->prompt_tokens = 6;
-      telemetry->denoiser.forward_ms = {1.0, 2.0};
+      h3::GenerationTelemetry measured;
+      measured.prompt_tokens = 6;
+      measured.denoiser.forward_ms = {1.0, 2.0};
+      *telemetry = h3::GenerationTelemetryJson(measured);
     }
     return true;
   }
@@ -191,7 +194,7 @@ void TestQueueLifecycleAndRecovery(const std::filesystem::path& root) {
           [&](const h3::GenerationRequest& request,
               const h3::CancellationToken* cancellation,
               h3::GenerationProgress progress, void* progress_opaque,
-              h3::GenerationTelemetry* telemetry, std::string* error) {
+              std::string* telemetry, std::string* error) {
             return runner.Run(request, cancellation, progress, progress_opaque,
                               telemetry, error);
           },
@@ -321,7 +324,7 @@ void TestPpmAndExpiry(const std::filesystem::path& root) {
           [&](const h3::GenerationRequest& request,
               const h3::CancellationToken* cancellation,
               h3::GenerationProgress progress, void* progress_opaque,
-              h3::GenerationTelemetry* telemetry, std::string* error) {
+              std::string* telemetry, std::string* error) {
             return runner.Run(request, cancellation, progress, progress_opaque,
                               telemetry, error);
           },
@@ -381,7 +384,7 @@ void TestValidation(const std::filesystem::path& root) {
       .id_factory = NextId,
       .now = {},
       .runner = [](const h3::GenerationRequest&, const h3::CancellationToken*,
-                   h3::GenerationProgress, void*, h3::GenerationTelemetry*,
+                   h3::GenerationProgress, void*, std::string*,
                    std::string*) { return false; },
   });
   Check(service.Create(Mp4Request("")).result == VideoJobResult::kInvalid,
@@ -432,7 +435,7 @@ void TestValidation(const std::filesystem::path& root) {
       .id_factory = [collision_id] { return collision_id; },
       .now = {},
       .runner = [](const h3::GenerationRequest&, const h3::CancellationToken*,
-                   h3::GenerationProgress, void*, h3::GenerationTelemetry*,
+                   h3::GenerationProgress, void*, std::string*,
                    std::string*) { return false; },
   });
   Check(collision_service.ready(), collision_service.initialization_error());
@@ -481,7 +484,7 @@ void TestRecoveryHardening(const std::filesystem::path& root) {
       .id_factory = NextId,
       .now = [] { return 3100; },
       .runner = [](const h3::GenerationRequest&, const h3::CancellationToken*,
-                   h3::GenerationProgress, void*, h3::GenerationTelemetry*,
+                   h3::GenerationProgress, void*, std::string*,
                    std::string*) { return false; },
   });
   Check(service.ready(), service.initialization_error());
@@ -511,7 +514,7 @@ void TestRunnerExceptionRecovery(const std::filesystem::path& root) {
       .runner =
           [&](const h3::GenerationRequest& request,
               const h3::CancellationToken*, h3::GenerationProgress, void*,
-              h3::GenerationTelemetry*, std::string*) {
+              std::string*, std::string*) {
             ++calls;
             if (calls == 1) {
               throw std::runtime_error("injected backend exception");
@@ -563,7 +566,7 @@ void TestRunnerOutputBoundary(const std::filesystem::path& root) {
       .runner =
           [&](const h3::GenerationRequest& request,
               const h3::CancellationToken*, h3::GenerationProgress, void*,
-              h3::GenerationTelemetry*, std::string*) {
+              std::string*, std::string*) {
             std::filesystem::create_directories(
                 request.output_path.parent_path());
             std::error_code link_error;

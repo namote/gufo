@@ -176,6 +176,8 @@ TextPreparedPrompt PrepareQwenPrompt(
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
     tokenization::ChatTemplateFamily family) {
+  if (request.raw_prompt)
+    return {.tokens = tokenizer.Encode(*request.raw_prompt)};
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
   const auto options = QwenChatOptions(request, max_context, family);

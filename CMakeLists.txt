@@ -314,6 +314,10 @@ add_library(gufo_core STATIC
   src/core/chat/tool_dialect.cpp
   src/core/text/collection.cpp
   src/cache/persistence_identity.cpp
+  src/core/media/synthesis.cpp
+  src/core/media/image_generation.cpp
+  src/core/media/embedding.cpp
+  src/core/media/audio.cpp
   src/core/text/text_model_runner.cpp
   src/testing/compare/logit_comparator.cpp
   src/eval/dataset.cpp
@@ -330,7 +334,7 @@ add_library(gufo_core STATIC
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 # gufo_logging: model loads report their EXL3 kernel coverage
 # (src/core/quant/exl3/coverage.cpp).
-target_link_libraries(gufo_core PUBLIC gufo_platform gufo_logging ICU::uc ICU::i18n
+target_link_libraries(gufo_core PUBLIC gufo_cache gufo_platform gufo_logging ICU::uc ICU::i18n
   Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
 
@@ -368,13 +372,16 @@ if (ENGINE_ENABLE_HIP)
 endif()
 
 add_library(gufo_text_models STATIC
+  src/core/text/benchmark.cpp
+  src/core/text/model_load.cpp
+  src/models/qwen/cpu_text_factory.cpp
   src/core/text/model_artifact.cpp
   src/core/text/storage.cpp
   src/cli/kv_cache_type.cpp
   src/models/qwen/execution_policy_for.cpp)
 target_link_libraries(gufo_text_models PUBLIC gufo_core)
 if(ENGINE_ENABLE_HIP)
-  target_sources(gufo_text_models PRIVATE src/core/text/model_load.cpp
+  target_sources(gufo_text_models PRIVATE src/models/qwen/benchmark.cpp src/models/qwen4exp/benchmark.cpp
     src/core/text/hip_text_runner.cpp src/families/qwen/runner_prompt.cpp)
   target_link_libraries(gufo_text_models PUBLIC gufo_cache_hip gufo_verification)
 endif()
@@ -405,6 +412,9 @@ target_include_directories(gufo_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_logging PUBLIC cxx_std_20)
 target_link_libraries(gufo_logging PUBLIC gufo_platform)
 
+add_library(gufo_media_models STATIC src/models/media_registry.cpp src/models/embedding_gemma2/embedding_entry.cpp src/core/media/transcription.cpp)
+target_link_libraries(gufo_media_models PUBLIC gufo_qwen3_asr gufo_qwen3_tts gufo_qwen_image_21 gufo_embedding_gemma2 gufo_minimax_h3)
+
 add_library(gufo_http STATIC
   src/cli/serve/image_api.cpp
   src/cli/serve/audio_asr_api.cpp
@@ -422,7 +432,7 @@ add_library(gufo_http STATIC
   src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
 )
-target_link_libraries(gufo_http PUBLIC gufo_logging gufo_minimax_h3 gufo_qwen3_tts gufo_qwen3_asr gufo_qwen_image_21 gufo_embedding_gemma2
+target_link_libraries(gufo_http PUBLIC gufo_media_models gufo_logging
   gufo_qwen4exp
   # Inkling 2's call scanner (text/tool_dialect.cpp), host-only.
   gufo_inkling2_dialect)
@@ -456,7 +466,6 @@ target_compile_definitions(gufo PRIVATE
 if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo PRIVATE gufo_cache_hip gufo_inkling2_runner)
 endif()
-target_link_libraries(gufo PRIVATE gufo_qwen3_tts gufo_qwen3_asr gufo_embedding_gemma2)
 
 if (NOT WIN32)
   add_custom_target(gufo-server ALL
@@ -479,7 +488,7 @@ if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
   find_path(ROCTX_INCLUDE_DIR rocprofiler-sdk-roctx/roctx.h REQUIRED)
   find_library(ROCTX_LIBRARY NAMES rocprofiler-sdk-roctx REQUIRED)
   add_executable(gufo-kernel-bench
-    src/cli/bench/kernel_bench_main.cpp
+    src/models/qwen/tools/kernel_bench_main.cpp
   )
   target_compile_definitions(gufo-kernel-bench PRIVATE
     GUFO_REVISION="${GUFO_REVISION}")
@@ -930,7 +939,7 @@ if (BUILD_TESTING)
     tests/cli/video_test.cpp
     src/cli/video/video.cpp
   )
-  target_link_libraries(video_cli_test PRIVATE gufo_minimax_h3)
+  target_link_libraries(video_cli_test PRIVATE gufo_media_models)
   add_test(NAME video_cli_test COMMAND video_cli_test)
   set_tests_properties(video_cli_test PROPERTIES
     LABELS "cpu;server;cli;minimax-h3;quality")
@@ -939,7 +948,7 @@ if (BUILD_TESTING)
     tests/cli/video_jobs_test.cpp
     src/cli/serve/video_jobs.cpp
   )
-  target_link_libraries(video_jobs_test PRIVATE gufo_logging gufo_minimax_h3 gufo_cache)
+  target_link_libraries(video_jobs_test PRIVATE gufo_logging gufo_media_models gufo_cache)
   add_test(NAME video_jobs_test COMMAND video_jobs_test)
   set_tests_properties(video_jobs_test PROPERTIES
     LABELS "cpu;server;video;minimax-h3;queue;cancellation;quality")
@@ -949,7 +958,7 @@ if (BUILD_TESTING)
     src/cli/serve/video_api.cpp
     src/cli/serve/video_jobs.cpp
   )
-  target_link_libraries(video_api_test PRIVATE gufo_logging gufo_minimax_h3 gufo_cache)
+  target_link_libraries(video_api_test PRIVATE gufo_logging gufo_media_models gufo_cache)
   add_test(NAME video_api_test COMMAND video_api_test)
   set_tests_properties(video_api_test PROPERTIES
     LABELS "cpu;server;api;video;minimax-h3;quality")
@@ -1099,7 +1108,7 @@ if (BUILD_TESTING)
     tests/models/qwen3_tts/audio_api_test.cpp
     src/cli/serve/audio_tts_api.cpp
     src/cli/serve/tts_service.cpp)
-  target_link_libraries(qwen3_tts_audio_api_test PRIVATE gufo_qwen3_tts)
+  target_link_libraries(qwen3_tts_audio_api_test PRIVATE gufo_media_models)
   add_test(NAME qwen3_tts_audio_api_test COMMAND qwen3_tts_audio_api_test)
   set_tests_properties(qwen3_tts_audio_api_test PROPERTIES
     LABELS "cpu;models;qwen3-tts;server;api;audio;quality")

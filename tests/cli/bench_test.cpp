@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen4exp/rope_scaling.hpp"
+
 namespace {
 
 void Expect(bool condition, const char* message) {
@@ -163,7 +165,7 @@ void TestFlashNextYarnRule() {
   const std::array<const char*, 0> none{};
   auto defaults = gufo::cli::ParseBenchOptions(none);
   Expect(defaults && !defaults->enable_yarn, "YaRN is off by default");
-  Expect(gufo::cli::FlashNextBenchContext(*defaults) == 4096,
+  Expect(defaults->Context(true) == 4096,
          "default workload reserves the 4096-token floor");
 
   const std::array<const char*, 7> within = {
@@ -171,38 +173,42 @@ void TestFlashNextYarnRule() {
       "--n-gen",   "128",    "--enable-yarn"};
   auto options = gufo::cli::ParseBenchOptions(within);
   Expect(options && options->enable_yarn, "--enable-yarn parses");
-  Expect(gufo::cli::FlashNextBenchContext(*options) == 262048,
+  Expect(options->Context(true) == 262048,
          "depth + prompt + 1 sizes the benchmark context");
   std::optional<gufo::models::qwen4exp::RopeScaling> scaling;
   std::string error;
-  Expect(!gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
-                                               &error) &&
+  Expect(!gufo::models::qwen4exp::ResolveRopeScaling(
+             options->Context(true), 262144, options->enable_yarn, &scaling,
+             &error) &&
              error ==
                  "--enable-yarn has no effect: context 262048 is within "
                  "the native 262144 tokens",
          "--enable-yarn is rejected when the benchmark fits natively");
   options->enable_yarn = false;
   error.clear();
-  Expect(gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
-                                              &error) &&
+  Expect(gufo::models::qwen4exp::ResolveRopeScaling(
+             options->Context(true), 262144, options->enable_yarn, &scaling,
+             &error) &&
              !scaling.has_value(),
          "a benchmark within the native context leaves YaRN off");
 
   const std::array<const char*, 6> beyond = {
       "--n-depth", "260000", "--n-prompt", "4096", "--n-gen", "0"};
   options = gufo::cli::ParseBenchOptions(beyond);
-  Expect(options && gufo::cli::FlashNextBenchContext(*options) == 264097,
+  Expect(options && options->Context(true) == 264097,
          "a deep benchmark reserves past the native context");
-  Expect(!gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
-                                               &error) &&
+  Expect(!gufo::models::qwen4exp::ResolveRopeScaling(
+             options->Context(true), 262144, options->enable_yarn, &scaling,
+             &error) &&
              error ==
                  "context above the native 262144 tokens needs static YaRN, "
                  "which applies to every request; pass --enable-yarn "
                  "(requested 264097)",
          "a benchmark past the native context requires --enable-yarn");
   options->enable_yarn = true;
-  Expect(gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling,
-                                              &error) &&
+  Expect(gufo::models::qwen4exp::ResolveRopeScaling(
+             options->Context(true), 262144, options->enable_yarn, &scaling,
+             &error) &&
              scaling && scaling->original_context == 262144 &&
              gufo::models::qwen4exp::ScaledContextLength(*scaling, 262144) >=
                  264097,
@@ -211,11 +217,12 @@ void TestFlashNextYarnRule() {
   const std::array<const char*, 6> generation = {
       "--n-depth", "262000", "--n-prompt", "0", "--n-gen", "512"};
   options = gufo::cli::ParseBenchOptions(generation);
-  Expect(options && gufo::cli::FlashNextBenchContext(*options) == 262513,
+  Expect(options && options->Context(true) == 262513,
          "depth + generation + 1 sizes the benchmark context too");
-  Expect(
-      !gufo::cli::ResolveFlashNextBenchYarn(*options, 262144, &scaling, &error),
-      "depth + generation past the native context requires the flag");
+  Expect(!gufo::models::qwen4exp::ResolveRopeScaling(
+             options->Context(true), 262144, options->enable_yarn, &scaling,
+             &error),
+         "depth + generation past the native context requires the flag");
 }
 
 }  // namespace
@@ -234,17 +241,19 @@ void TestKvCacheTypeOption() {
 }
 
 void TestHcModeOption() {
-  using gufo::models::qwen4exp::HcMode;
   const auto absent = gufo::cli::ParseBenchOptions(std::array{"model.gguf"});
-  Expect(absent && !absent->hc_mode, "no HC mode selects fp16");
+  Expect(absent && !absent->model_options.contains("hc-mode"),
+         "no HC mode selects fp16");
   const auto calibrated = gufo::cli::ParseBenchOptions(
       std::array{"--hc-mode", "q8-calibrated", "model.gguf"});
-  Expect(calibrated && calibrated->hc_mode == HcMode::kQ8Calibrated &&
+  Expect(calibrated &&
+             calibrated->model_options.at("hc-mode") == "q8-calibrated" &&
              calibrated->model_path == "model.gguf",
          "benchmark HC mode parses");
   const auto fp16 =
       gufo::cli::ParseBenchOptions(std::array{"--hc-mode=fp16", "model.gguf"});
-  Expect(fp16 && fp16->hc_mode == HcMode::kFp16, "explicit fp16 parses");
+  Expect(fp16 && fp16->model_options.at("hc-mode") == "fp16",
+         "explicit fp16 parses");
   std::string error;
   Expect(!gufo::cli::ParseBenchOptions(
              std::array{"--hc-mode", "q8_0", "model.gguf"}, &error) &&

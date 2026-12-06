@@ -10,50 +10,9 @@
 #include <string>
 #include <vector>
 
-#include "src/models/embedding_gemma2/hip/encoder_runtime.hpp"
+#include "src/core/media/embedding.hpp"
 
 namespace gufo::server {
-
-/// Embeddings for one request, in input order. Each vector is the model's
-/// full-width, L2-normalized output. The caller applies any Matryoshka
-/// truncation.
-struct EmbeddingBatch {
-  std::vector<std::vector<float>> embeddings;
-  /// Tokens per input including the beginning and end markers, after any
-  /// truncation.
-  std::vector<std::size_t> token_counts;
-  /// Index of the offending input, set only with
-  /// `EmbeddingStatus::kInputTooLong`.
-  std::size_t failed_index{0};
-};
-
-struct EmbeddingPart {
-  enum class Type { kText, kImage, kAudio };
-  Type type{Type::kText};
-  std::string value;
-};
-struct EmbeddingInput {
-  std::vector<EmbeddingPart> content;
-};
-
-enum class EmbeddingStatus {
-  kOk,
-  kCancelled,
-  kInputTooLong,
-  kInvalidInput,
-  kInvalidAudioInput,
-  kFailed,
-  /// The device failed a probe after an error. The service stays lost.
-  kDeviceLost,
-};
-
-/// Per-request choices that change how inputs are encoded.
-struct EmbeddingRequestOptions {
-  /// Cut an input longer than `EmbeddingService::kMaxInputTokens` to its
-  /// first tokens, keeping the end marker, instead of refusing it. An input
-  /// whose images would not fit whole is still refused.
-  bool truncate{false};
-};
 
 struct EmbeddingServiceOptions {
   using Runner =
@@ -74,14 +33,6 @@ struct EmbeddingServiceOptions {
   Runner runner;
 };
 
-/// Cuts `tokens` (an encoding that ends in one `<eos>`) to `max_tokens` by
-/// dropping content tokens before the `<eos>`. Returns false, leaving `tokens`
-/// unchanged, when the cut would drop an `image_token` or the end-of-image
-/// marker right after the last one.
-[[nodiscard]] bool TruncateKeepingImages(std::vector<std::uint32_t>* tokens,
-                                         std::size_t max_tokens,
-                                         std::uint32_t image_token);
-
 /// Reads the `prompts` of `model_root`/config_sentence_transformers.json.
 /// A missing file yields no prompts; a malformed one fails with `error`.
 [[nodiscard]] bool LoadSentenceTransformerPrompts(
@@ -91,12 +42,7 @@ struct EmbeddingServiceOptions {
 /// Native HIP EmbeddingGemma 2 text, image and audio embedding service.
 class EmbeddingService {
 public:
-  /// Longest accepted input in tokens, including the surrounding markers.
-  static constexpr std::size_t kMaxInputTokens =
-      models::embedding_gemma2::hip::kMaxSequenceTokens;
-
-  static constexpr std::size_t kMaxImages = 32;
-  static constexpr std::size_t kMaxAudio = 32;
+  [[nodiscard]] std::size_t max_input_tokens() const noexcept;
 
   explicit EmbeddingService(EmbeddingServiceOptions options);
   ~EmbeddingService();

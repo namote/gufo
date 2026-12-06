@@ -51,6 +51,7 @@ std::string QwenStateAbi(bool speculative, hip::QwenKvCacheStorage kv_storage,
 }
 
 struct QwenSpeculativeOptions : core::speculative::SpeculativeOptions {
+  std::string local_mtp_path;
   speculative::DFlashDraftPolicy dflash_policy{
       speculative::DFlashDraftPolicy::kAdaptive};
 };
@@ -136,8 +137,7 @@ class QwenTextRunnerState final : public TextRunnerState {
 public:
   QwenTextRunnerState(std::shared_ptr<const hip::QwenGpuModel> model,
                       models::qwen::ContinuationAdapter& adapter,
-                      cache::Slot& slot,
-                      core::speculative::SpeculativeOptions options)
+                      cache::Slot& slot, const QwenSpeculativeOptions& options)
       : model_(std::move(model)),
         executor_(&adapter.GetExecutor(slot)),
         draft_backend_(adapter.GetDraftBackend(slot)),
@@ -149,7 +149,13 @@ public:
         resume_tokens_(adapter.GetFrontier(slot).pending) {
     resume_tokens_.reserve(kQwenMaxResumeTokens);
     rollback_tokens_.reserve(kQwenMaxResumeTokens);
-    if (draft_backend_) {
+    if (!options.local_mtp_path.empty()) {
+      auto draft = executor_->LoadDraft("mtp", options.local_mtp_path, {},
+                                        options.max_draft_tokens,
+                                        options.min_draft_tokens, {}, true);
+      draft.options.retain_frontier_logits = true;
+      verifier_ = draft.Bind();
+    } else if (draft_backend_) {
       verifier_ = std::make_unique<core::speculative::VerificationLoop>(
           executor_->MakeVerificationTarget(), *draft_backend_, options);
       executor_->SetPromptHiddenCapture(true,
@@ -157,6 +163,11 @@ public:
     }
   }
 
+  std::optional<std::size_t> VerificationSteps() const override {
+    if (!verifier_)
+      return std::nullopt;
+    return verifier_->GetStats().total_verification_steps;
+  }
   void SetCancellationCheck(const CancellationCheck& check) override {
     executor_->SetCancellationCheck(check);
   }
@@ -1187,7 +1198,8 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
     SetError(error, "DSpark HTTP decoding requires an Inkling 2 Mini model");
     return false;
   }
-  if (spec.speculative_config.backend == TextSpeculativeBackend::kMtp) {
+  if (!spec.standalone &&
+      spec.speculative_config.backend == TextSpeculativeBackend::kMtp) {
     SetError(error, "MTP HTTP decoding requires a Qwen Flash-Next model");
     return false;
   }
@@ -1222,6 +1234,18 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
   try {
     std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model;
     QwenSpeculativeOptions speculative_options;
+    if (spec.speculative_config.backend == TextSpeculativeBackend::kMtp) {
+      if (spec.speculative_config.draft_model_path.empty()) {
+        SetError(error, "MTP requires a draft model");
+        return false;
+      }
+      speculative_options.local_mtp_path =
+          spec.speculative_config.draft_model_path;
+      speculative_options.min_draft_tokens =
+          spec.speculative_config.min_draft_tokens;
+      speculative_options.max_draft_tokens =
+          spec.speculative_config.max_draft_tokens;
+    }
     if (spec.speculative_config.backend == TextSpeculativeBackend::kDFlash) {
       if (spec.speculative_config.draft_model_path.empty()) {
         SetError(error, "DFlash HTTP decoding requires --dflash-model");
@@ -1301,9 +1325,14 @@ TextModelBuilder BindTextModel(std::shared_ptr<const hip::QwenGpuModel> model,
   };
 }
 namespace qwen_factory {
+int Benchmark(std::shared_ptr<const hip::QwenGpuModel>, TextModelReader,
+              const TextModelSpec&, hip::QwenExecutionPolicy);
+
 bool Open(TextModelReader reader, const TextModelSpec& requested,
           LoadedTextModel& loaded, std::string* error) {
   auto spec = requested;
+  if (spec.benchmark)
+    spec.max_context = spec.benchmark->Context(false);
   if (!spec.max_context)
     spec.max_context = static_cast<std::uint32_t>(
         reader->GetMetadataUint64("qwen35.context_length").value_or(0));
@@ -1353,6 +1382,12 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   if (model == nullptr) {
     SetError(error, "Failed to create GPU model: " + load_error);
     return false;
+  }
+  if (spec.benchmark) {
+    loaded.benchmark = [model, reader, spec, execution_policy] {
+      return Benchmark(model, reader, spec, execution_policy);
+    };
+    return true;
   }
   if (DiskCacheEnabled(spec.disk_cache_config) &&
       spec.disk_cache_config.model_artifact_fingerprint.empty() &&

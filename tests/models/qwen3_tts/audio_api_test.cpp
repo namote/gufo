@@ -13,11 +13,12 @@
 #include "src/cli/serve/audio_stream.hpp"
 #include "src/cli/serve/audio_tts_api.hpp"
 #include "src/cli/serve/tts_service.hpp"
-#include "src/models/qwen3_tts/text_stream.hpp"
+#include "src/core/media/text_stream.hpp"
+#include "src/models/qwen3_tts/sampling.hpp"
 
 namespace {
 
-namespace qwen3_tts = gufo::models::qwen3_tts;
+namespace speech = gufo::media;
 using gufo::server::HandleAudioTtsApiRequest;
 using gufo::server::HttpRequest;
 using gufo::server::HttpResponse;
@@ -37,9 +38,9 @@ void Check(bool condition, const std::string& message) {
 
 class FakeRunner {
 public:
-  bool Run(const qwen3_tts::SynthesisRequest& request,
-           const qwen3_tts::CancellationCheck&,
-           qwen3_tts::SynthesisResult* result, std::string* error) {
+  bool Run(const speech::SynthesisRequest& request,
+           const speech::CancellationCheck&, speech::SynthesisResult* result,
+           std::string* error) {
     ++calls;
     latest = request;
     latest.on_audio = {};
@@ -60,7 +61,7 @@ public:
   }
 
   int calls{0};
-  qwen3_tts::SynthesisRequest latest;
+  speech::SynthesisRequest latest;
 };
 
 TtsService MakeService(FakeRunner* runner) {
@@ -70,9 +71,9 @@ TtsService MakeService(FakeRunner* runner) {
       .model_id = "qwen3-tts-12hz-1.7b-customvoice",
       .voices = {"vivian", "ryan"},
       .runner =
-          [runner](const qwen3_tts::SynthesisRequest& request,
-                   const qwen3_tts::CancellationCheck& cancelled,
-                   qwen3_tts::SynthesisResult* result, std::string* error) {
+          [runner](const speech::SynthesisRequest& request,
+                   const speech::CancellationCheck& cancelled,
+                   speech::SynthesisResult* result, std::string* error) {
             return runner->Run(request, cancelled, result, error);
           },
   });
@@ -82,13 +83,13 @@ TtsService MakeVoiceDesignService(FakeRunner* runner) {
   return TtsService(TtsServiceOptions{
       .model_root = {},
       .validate_model = false,
-      .variant = qwen3_tts::ModelVariant::kVoiceDesign,
+      .variant = speech::ModelVariant::kVoiceDesign,
       .model_id = {},
       .voices = {},
       .runner =
-          [runner](const qwen3_tts::SynthesisRequest& request,
-                   const qwen3_tts::CancellationCheck& cancelled,
-                   qwen3_tts::SynthesisResult* result, std::string* error) {
+          [runner](const speech::SynthesisRequest& request,
+                   const speech::CancellationCheck& cancelled,
+                   speech::SynthesisResult* result, std::string* error) {
             return runner->Run(request, cancelled, result, error);
           },
   });
@@ -98,13 +99,13 @@ TtsService MakeBaseService(FakeRunner* runner) {
   return TtsService(TtsServiceOptions{
       .model_root = {},
       .validate_model = false,
-      .variant = qwen3_tts::ModelVariant::kBase,
+      .variant = speech::ModelVariant::kBase,
       .model_id = {},
       .voices = {},
       .runner =
-          [runner](const qwen3_tts::SynthesisRequest& request,
-                   const qwen3_tts::CancellationCheck& cancelled,
-                   qwen3_tts::SynthesisResult* result, std::string* error) {
+          [runner](const speech::SynthesisRequest& request,
+                   const speech::CancellationCheck& cancelled,
+                   speech::SynthesisResult* result, std::string* error) {
             return runner->Run(request, cancelled, result, error);
           },
   });
@@ -200,21 +201,25 @@ void TestSampling() {
 
   std::mt19937 random(42);
   for (int iteration = 0; iteration < 100; ++iteration) {
-    std::vector<qwen3_tts::TokenScore> logits{{0, 0}, {1, -1}, {2, -2}};
-    Check(qwen3_tts::SampleCodec(logits, 0, 0.8F, 0.5F, &random) == 0,
+    std::vector<gufo::models::qwen3_tts::TokenScore> logits{
+        {0, 0}, {1, -1}, {2, -2}};
+    Check(gufo::models::qwen3_tts::SampleCodec(logits, 0, 0.8F, 0.5F,
+                                               &random) == 0,
           "temperature is applied before nucleus filtering");
   }
   bool saw_tied = false;
   for (int iteration = 0; iteration < 100; ++iteration) {
-    std::vector<qwen3_tts::TokenScore> logits{{0, 0}, {1, 0}, {2, -10}};
-    saw_tied |= qwen3_tts::SampleCodec(logits, 1, 1.0F, 1.0F, &random) == 1;
+    std::vector<gufo::models::qwen3_tts::TokenScore> logits{
+        {0, 0}, {1, 0}, {2, -10}};
+    saw_tied |= gufo::models::qwen3_tts::SampleCodec(logits, 1, 1.0F, 1.0F,
+                                                     &random) == 1;
   }
   Check(saw_tied, "top-k preserves all logits tied at the threshold");
-  std::vector<qwen3_tts::TokenScore> invalid{
+  std::vector<gufo::models::qwen3_tts::TokenScore> invalid{
       {0, std::numeric_limits<float>::quiet_NaN()}};
   bool rejected = false;
   try {
-    (void)qwen3_tts::SampleCodec(invalid, 1, 1, 1, &random);
+    (void)gufo::models::qwen3_tts::SampleCodec(invalid, 1, 1, 1, &random);
   } catch (const std::runtime_error&) {
     rejected = true;
   }
@@ -276,13 +281,12 @@ void TestStreaming() {
         "base64 rejects noncanonical padding and oversized audio");
   const std::string text = "Value 3.14 is fine. Next phrase! Then 中文。";
   std::string pending = text;
-  const auto expected =
-      qwen3_tts::TakeSpeechSegments(&pending, "sentence", true);
+  const auto expected = speech::TakeSpeechSegments(&pending, "sentence", true);
   for (std::size_t split = 0; split <= text.size(); ++split) {
     pending = text.substr(0, split);
-    auto actual = qwen3_tts::TakeSpeechSegments(&pending, "sentence", false);
+    auto actual = speech::TakeSpeechSegments(&pending, "sentence", false);
     pending += text.substr(split);
-    auto tail = qwen3_tts::TakeSpeechSegments(&pending, "sentence", true);
+    auto tail = speech::TakeSpeechSegments(&pending, "sentence", true);
     actual.insert(actual.end(), tail.begin(), tail.end());
     Check(actual == expected,
           "text splitting is independent of packet boundaries");
@@ -301,14 +305,14 @@ void TestQueuedCancellation() {
                           return true;
                         }});
   auto active = std::async(std::launch::async, [&] {
-    qwen3_tts::SynthesisResult output;
+    speech::SynthesisResult output;
     std::string error;
     return service.Synthesize({}, {}, &output, &error);
   });
   entered.acquire();
   std::atomic<bool> cancel{false};
   auto queued = std::async(std::launch::async, [&] {
-    qwen3_tts::SynthesisResult output;
+    speech::SynthesisResult output;
     output.samples = {1};
     std::string error;
     Check(!service.Synthesize(

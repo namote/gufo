@@ -446,28 +446,21 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                  "'model', 'prompt', and 'seconds' are required",
                  "missing_required_parameter");
   }
+  if (!service.ready())
+    return Error(503, "Service Unavailable", service.initialization_error(),
+                 "video_service_unavailable");
   std::string duration_error;
   const auto duration_frames =
-      minimax_h3::ResolveDurationFrames(seconds, &duration_error);
+      service.factory().duration(seconds, &duration_error);
   if (!duration_frames) {
     return Error(400, "Bad Request", duration_error, "invalid_seconds");
   }
   std::string preset = size == "1344x768" ? "exact-1344x768" : "exact";
-  std::string model_preset;
-  if (model == "minimax-h3-exact") {
-    model_preset = "exact";
-  } else if (model == "minimax-h3-fast") {
-    model_preset = "fast";
-  } else if (model == "minimax-h3-aggressive") {
-    model_preset = "aggressive";
-  } else if (model == "minimax-h3-dev") {
-    model_preset = "dev";
-  } else if (model == "minimax-h3-fullres") {
-    model_preset = "exact-1344x768";
-  } else if (model != "minimax-h3") {
+  const auto* alias = service.factory().FindAlias(model);
+  if (!alias)
     return Error(400, "Bad Request", "unsupported video model",
                  "invalid_model");
-  }
+  const auto model_preset = alias->preset;
   if (!model_preset.empty()) {
     preset = model_preset;
   }
@@ -531,7 +524,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   }
 
   std::string preset_error;
-  auto parameters = minimax_h3::ResolveGenerationPreset(preset, &preset_error);
+  auto parameters = service.factory().preset(preset, &preset_error);
   if (!parameters.has_value()) {
     return Error(400, "Bad Request", preset_error, "invalid_preset");
   }
@@ -557,8 +550,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                  "invalid_output_format");
   }
   std::string parameter_error;
-  if (!minimax_h3::ValidateGenerationParameters(*parameters,
-                                                &parameter_error)) {
+  if (!service.factory().validate(*parameters, &parameter_error)) {
     return Error(400, "Bad Request", parameter_error, "invalid_frames");
   }
   if (parameters->frames != *duration_frames) {
