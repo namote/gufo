@@ -542,7 +542,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
           kvarn_rows,
           KvarnPrefillHeadsPerGroup(
               start_pos + kvarn_rows, attention_workspace.gate.size_bytes(),
-              attention_workspace.up.size_bytes(), config.num_key_value_heads),
+              attention_workspace.up.size_bytes(), config.num_key_value_heads,
+              config.head_dim),
           config.num_key_value_heads);
   QwenCarry carry{arena_, start_pos, kvarn_rows};
   ExecutePlan(programs_->carry[!kvarn_pass], &carry);

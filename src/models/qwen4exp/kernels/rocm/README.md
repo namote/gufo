@@ -18,7 +18,6 @@ translation unit holds one stage:
 | `exl3_moe.cpp` | Host adapter for tensor slices and selection of the shared EXL3 decode launch at load |
 | `moe_glue.hip.cpp` | Router top-k, expert counts, expert-output epilogues |
 | `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
-| `kvarn_quantize.hip.cpp` | KVarN group and pass-boundary writers with IEEE arithmetic |
 | `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
 | `kernels_internal.hpp` | Private device helpers shared by the TUs above |
 | [Shared attention](../../../../kernels/rocm/attention/) | Dense and selected attention, indexer, input preparation and row rotation |

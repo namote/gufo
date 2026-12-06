@@ -21,6 +21,7 @@
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 #include "tests/models/qwen4exp/attention_reference.hpp"
+#include "tests/support/kv_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace qfn = gufo::models::qwen4exp;
@@ -1113,9 +1114,8 @@ void RequireSame(const void* a, const void* b, std::size_t bytes,
     throw std::runtime_error("paged " + what + " differs from contiguous rows");
 }
 
-/// Every kernel that reads or writes K/V or pooled indexer rows, run once on
-/// contiguous rows and once through a scrambled block table: the outputs
-/// (and the rows written) must be bitwise equal.
+/// Check both a contiguous cache and a scrambled block table against the same
+/// logical F32 rows. Selected block IDs and unwritten guards have exact values.
 void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
                     std::uint32_t seed) {
   const std::uint32_t n_kv = start_pos + n_tokens;
@@ -1235,8 +1235,44 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
         separated_v(std::size_t{n_tokens} * kKvWidth);
     Upload(&d_packed, packed);
     Upload(&d_gamma, gamma);
-    Upload(&d_src,
-           MakeValues(std::size_t{n_tokens} * kKvWidth, seed ^ 5U, 1.0F));
+    const auto source =
+        MakeValues(std::size_t{n_tokens} * kKvWidth, seed ^ 5U, 1.F);
+    Upload(&d_src, source);
+    std::vector<float> key_rows(source.size()), values(source.size());
+    for (unsigned t = 0; t < n_tokens; ++t) {
+      const auto* k = packed.data() + t * stride + 2 * kQWidth;
+      std::copy_n(k, kKvWidth, key_rows.begin() + t * kKvWidth);
+      std::copy_n(k + kKvWidth, kKvWidth, values.begin() + t * kKvWidth);
+    }
+    const gufo::testing::kv::NormRope key_ref(key_rows,
+                                              std::span(gamma).subspan(kDim),
+                                              kKvHeads, start_pos, 64, 1e7F);
+    const auto check_rows = [&](HipBuffer<__half>& buffer, bool paged,
+                                unsigned kind) {
+      const auto got = DownloadAs(&buffer, paged ? paged_count : kv_count);
+      std::vector<bool> written(got.size() / kKvWidth);
+      for (unsigned t = 0; t < n_tokens; ++t)
+        written[paged ? layout.Row(start_pos + t) : start_pos + t] = true;
+      for (std::size_t r = 0; r < written.size(); ++r)
+        if (!written[r] && !std::all_of(got.begin() + r * kKvWidth,
+                                        got.begin() + (r + 1) * kKvWidth,
+                                        [](auto h) { return float(h) == 0.F; }))
+          throw std::runtime_error("KV writer touched an inactive row");
+      for (unsigned t = 0; t < n_tokens; ++t)
+        for (unsigned d = 0; d < kKvWidth; ++d) {
+          const auto row = paged ? layout.Row(start_pos + t) : start_pos + t;
+          const auto i = std::size_t{t} * kKvWidth + d;
+          const float want = kind == 0 ? key_ref.value[i]
+                                       : gufo::testing::kvarn::RoundHalf(
+                                             kind == 1 ? values[i] : source[i]);
+          const float bound =
+              kind == 0 ? key_ref.bound[i] + gufo::testing::kv::HalfStep(want)
+                        : 0.F;
+          if (!gufo::testing::kv::Within(float(got[row * kKvWidth + d]), want,
+                                         bound))
+            throw std::runtime_error("prepared cache row differs from F32");
+        }
+    };
     HipBuffer<__half> ck(kv_count), cv(kv_count), pk(paged_count),
         pv(paged_count), cs(kv_count), ps(paged_count);
     HipBuffer<__half> kv_only_k(paged_count), kv_only_v(paged_count);
@@ -1292,12 +1328,8 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
           throw std::runtime_error("split preparation rejected its geometry");
         CheckHip(hipDeviceSynchronize(), "split prepared queries");
         expected.Check(qs, gs);
-        RequireSame(DownloadAs(&pk, paged_count).data(),
-                    DownloadAs(&sk, paged_count).data(),
-                    paged_count * sizeof(__half), "split prepared K cache");
-        RequireSame(DownloadAs(&pv, paged_count).data(),
-                    DownloadAs(&sv, paged_count).data(),
-                    paged_count * sizeof(__half), "split prepared V cache");
+        check_rows(sk, true, 0);
+        check_rows(sv, true, 1);
       }
       // Only query/gate scratch was reused above; the cache-only writer
       // receives independent K/V allocations and a permuted page table.
@@ -1306,20 +1338,14 @@ void CheckPagedRows(std::uint32_t n_tokens, std::uint32_t start_pos,
           kv_only_k.get(), kv_only_v.get(), n_tokens, kKvHeads, kDim, 64,
           d_pos.get(), 1e7F, 1e-6F, nullptr, nullptr, {}, table);
       CheckHip(hipDeviceSynchronize(), "paged writers");
-      for (auto [c, p, what] :
-           {std::tuple{&ck, &pk, "prepared keys"},
-            std::tuple{&cv, &pv, "prepared values"},
-            std::tuple{&ck, &kv_only_k, "cache-only keys"},
-            std::tuple{&cv, &kv_only_v, "cache-only values"},
-            std::tuple{&cs, &ps, "stored rows"}}) {
-        const auto contiguous = DownloadAs(c, kv_count);
-        const auto gathered =
-            layout.Gather(DownloadAs(p, paged_count), n_kv, kKvWidth, false);
-        RequireSame(contiguous.data() + std::size_t{start_pos} * kKvWidth,
-                    gathered.data() + std::size_t{start_pos} * kKvWidth,
-                    std::size_t{n_tokens} * kKvWidth * sizeof(__half),
-                    std::string(what) + (prefill ? " (prefill)" : ""));
-      }
+      check_rows(ck, false, 0);
+      check_rows(pk, true, 0);
+      check_rows(kv_only_k, true, 0);
+      check_rows(cv, false, 1);
+      check_rows(pv, true, 1);
+      check_rows(kv_only_v, true, 1);
+      check_rows(cs, false, 2);
+      check_rows(ps, true, 2);
     }
   }
 

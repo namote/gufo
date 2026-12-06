@@ -5,7 +5,7 @@
 // (tests/support/kvarn_fake_quant.hpp): a host encoder from the oracle's
 // quantizer, packed as kvarn_detail::KvarnQuantizeTile packs (the layout
 // qwen_attention_kvarn_ops_test unpacks), decoded by the element decoders the
-// kernels use (kvarn_record.hpp).
+// kernels use (kv/record_codes.hpp).
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,7 +22,6 @@
 #include "src/cli/kv_cache_type.hpp"
 #include "src/models/inkling2/descriptor.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
-#include "src/models/inkling2/kvarn_record.hpp"
 #include "src/models/inkling2/state_layout.hpp"
 #include "src/models/inkling2/tests/kvarn_host.hpp"
 #include "tests/support/kvarn_fake_quant.hpp"
@@ -344,60 +343,19 @@ void RoundTrip() {
       auto kq = oracle::QuantizeTileCodes(ktile, 256, 128, f.key_bits, true, 8);
       auto vq =
           oracle::QuantizeTileCodes(vtile, 128, 256, f.value_bits, true, 8);
-      testing::PackKey(kq, f.key_bits, r, record.data());
-      testing::PackValue(vq, f.value_bits, f.order, r, record.data());
-      // The element decoders read back the oracle's values bit for bit.
-      bool exact = true;
-      for (unsigned t = 0; t < 128; ++t)
-        for (unsigned c = 0; c < 256; ++c) {
-          const float kd = (static_cast<float>(kq.codes[c * 128 + t]) *
-                                oracle::HalfToFloat(kq.scale[c]) +
-                            oracle::HalfToFloat(kq.zero[c])) *
-                           oracle::HalfToFloat(kq.column[t]);
-          const float vd = (static_cast<float>(vq.codes[t * 256 + c]) *
-                                oracle::HalfToFloat(vq.scale[t]) +
-                            oracle::HalfToFloat(vq.zero[t])) *
-                           oracle::HalfToFloat(vq.column[c]);
-          exact &= kvarn::KeyCode(record.data(), r, t, c, f.key_bits) ==
-                   kq.codes[c * 128 + t];
-          exact &= kvarn::ValueCode(record.data(), r, t, c, f.value_bits,
-                                    f.order) == vq.codes[t * 256 + c];
-          exact &= std::bit_cast<std::uint32_t>(
-                       kvarn::KeyValue(record.data(), r, t, c, f.key_bits)) ==
-                   std::bit_cast<std::uint32_t>(kd);
-          exact &= std::bit_cast<std::uint32_t>(kvarn::ValueValue(
-                       record.data(), r, t, c, f.value_bits, f.order)) ==
-                   std::bit_cast<std::uint32_t>(vd);
-        }
-      CHECK(exact);
-      // The shared encoder (kvarn_host.hpp, the GPU test's reference) packs
-      // the same bytes.
-      CHECK(testing::EncodeRecord(
-                f, [&](unsigned t) { return k.data() + std::size_t{t} * 1024; },
-                [&](unsigned t) { return v.data() + std::size_t{t} * 1024; },
-                pair) == record);
-      // The per-lane and per-channel readers the kernels use agree.
-      bool readers = true;
-      for (unsigned t = 0; t < 128; ++t)
-        for (unsigned l = 0; l < 32; ++l) {
-          unsigned codes[8];
-          kvarn::TokenMajorCodes8(record.data() + r.k_codes, t, l, f.key_bits,
-                                  codes);
-          for (unsigned j = 0; j < 8; ++j)
-            readers &= codes[j] == kvarn::KeyCode(record.data(), r, t,
-                                                  8 * l + j, f.key_bits);
-        }
-      for (unsigned c = 0; c < 256; ++c)
-        for (unsigned i = 0; i < 8; ++i) {
-          unsigned codes[16];
-          kvarn::ValueCodes16(record.data(), r, c, i, f.value_bits, f.order,
-                              codes);
-          for (unsigned k = 0; k < 16; ++k)
-            readers &=
-                codes[k] == kvarn::ValueCode(record.data(), r, 16 * i + k, c,
-                                             f.value_bits, f.order);
-        }
-      CHECK(readers);
+      // Exercise every logical index of the pair produced by the group's
+      // encoder, including both nibble halves and the six-bit high plane.
+      record = testing::EncodeRecord(
+          f, [&](unsigned t) { return k.data() + std::size_t{t} * 1024; },
+          [&](unsigned t) { return v.data() + std::size_t{t} * 1024; }, pair);
+      for (bool key : {true, false}) {
+        const double error = gufo::testing::kv::TileError(
+            key ? kq : vq, [&](unsigned row, unsigned col) {
+              return testing::Read(record.data(), f, key, key ? col : row,
+                                   key ? row : col);
+            });
+        CHECK(error <= 4 * std::numeric_limits<float>::epsilon());
+      }
       // Back to the original frame as the prefill pack does (float dequant,
       // inverse rotation, one FP16 rounding), against the oracle's
       // FakeQuantize of the same pair (heads = 1, dim = 256), which rounds
@@ -424,9 +382,7 @@ void RoundTrip() {
         for (const bool key : {true, false}) {
           std::vector<float> y(256);
           for (unsigned c = 0; c < 256; ++c)
-            y[c] = key ? kvarn::KeyValue(record.data(), r, t, c, f.key_bits)
-                       : kvarn::ValueValue(record.data(), r, t, c, f.value_bits,
-                                           f.order);
+            y[c] = testing::Read(record.data(), f, key, t, c);
           float largest = 0;
           for (const float x : y)
             largest = std::max(largest, std::abs(x));

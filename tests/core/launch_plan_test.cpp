@@ -100,7 +100,7 @@ int main() {
   CheckTermOperands();
   CheckDecoderOperands();
   const Buffer x{"x"}, rotated{"rotated"}, packed{"packed", 0, Format::kBytes};
-  const Shape shape{2, gufo::hip::kKvarnHeadDim};
+  const Shape shape{2, gufo::hip::KvarnTileWidth(4)};
   LaunchList graph{{x},
                    {packed},
                    {{"rotate", shape, {x}, {rotated}},

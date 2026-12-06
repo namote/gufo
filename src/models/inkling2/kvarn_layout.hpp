@@ -1,7 +1,7 @@
 // KVarN storage of Inkling 2 Mini's global K/V.
 //
-// The shared KVarN format (src/core/hip/kvarn_layout.hpp) is unchanged: one
-// record holds a 256-channel tile, here a pair of 128-wide KV heads (heads
+// The shared KVarN format (src/kernels/rocm/kv/kvarn_layout.hpp) is unchanged:
+// one record holds a 256-channel tile, here a pair of 128-wide KV heads (heads
 // 2p and 2p+1, channels 256p..256p+255 of the 1,024-wide row), rotated by
 // the normalised 256-point Hadamard. A group of 128 positions is four such
 // records. Group 0 (the sink) and the tail stay FP16 in a plane of
@@ -22,7 +22,8 @@
 #include <string_view>
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
+#include "src/models/inkling2/config.hpp"
 
 namespace gufo::models::inkling2 {
 
@@ -61,7 +62,10 @@ enum class KvType : std::uint8_t { kFp16, kKvarnK4V2, kKvarnK4V4, kKvarnK6V6 };
 
 /// KV heads per record, records per group.
 inline constexpr std::uint32_t kKvarnHeadsPerRecord = 2;
-inline constexpr std::uint32_t kKvarnPairs = 4;  // 8 KV heads / 2
+inline constexpr std::uint32_t kKvarnPairs =
+    Inkling2Config{}.n_head_kv / kKvarnHeadsPerRecord;
+inline constexpr std::uint32_t kKvarnPairWidth =
+    Inkling2Config{}.head_dim * kKvarnHeadsPerRecord;
 /// Bytes of one region sub-row (record regions are declared in these).
 inline constexpr std::size_t kKvarnSubRowBytes = 1024;
 /// The page size of demand-mapped session state (mem::kPageBytes).
@@ -69,7 +73,8 @@ inline constexpr std::size_t kKvarnPageBytes = std::size_t{2} << 20;
 inline constexpr std::size_t kKvarnPageSubRows =
     kKvarnPageBytes / kKvarnSubRowBytes;
 /// One K or V plane: kKvarnFp16Tokens rows of 1,024 f16.
-inline constexpr std::size_t kKvarnPlaneRowBytes = 1024 * 2;
+inline constexpr std::size_t kKvarnPlaneRowBytes =
+    std::size_t{kKvarnPairs} * kKvarnPairWidth * sizeof(std::uint16_t);
 inline constexpr std::size_t kKvarnPlaneRows = hip::kKvarnFp16Tokens;
 inline constexpr std::size_t kKvarnPlaneBytes =
     kKvarnPlaneRows * kKvarnPlaneRowBytes;
@@ -109,7 +114,9 @@ struct KvarnFormat {
     case KvType::kFp16:
       return f;
   }
-  f.record_bytes = hip::KvarnRecord(f.value_bits, f.order, f.key_bits).bytes;
+  f.record_bytes =
+      hip::KvarnRecord(f.value_bits, f.order, f.key_bits, kKvarnPairWidth)
+          .bytes;
   f.group_bytes = kKvarnPairs * f.record_bytes;
   f.group_sub_rows =
       (f.group_bytes + kKvarnSubRowBytes - 1) / kKvarnSubRowBytes;

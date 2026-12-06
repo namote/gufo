@@ -3,10 +3,11 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/quant/exl3/input_slabs.hpp"
-#include "src/kernels/rocm/attention/kvarn_view.hpp"
 #include "src/kernels/rocm/attention/rope.hpp"
 #include "src/kernels/rocm/attention/selected_shape.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
+#include "src/kernels/rocm/kv/kvarn_shape.hpp"
+#include "src/kernels/rocm/kv/kvarn_view.hpp"
 
 namespace gufo::hip::attention {
 
@@ -21,26 +22,28 @@ using gemm::WeightType;
 inline constexpr std::uint32_t kKvPooledRatio = 4;
 
 /// Rotates the K and V rows of positions [*start_pos, *start_pos + n_tokens)
-/// in a KVarN FP16 sink/tail ring (KvarnPlaneRow, rows of kv_heads x 256
-/// halves) in place by the normalized 256-point Hadamard, as the KVarN
-/// store writes them (src/core/hip/detail/kvarn_device.hpp Fwht256).
+/// in a KVarN FP16 sink/tail ring (KvarnPlaneRow, rows of kv_heads x width
+/// halves) in place by the normalized Hadamard.
 /// With `staging_first` other than kKvarnRingRows the rows are a contiguous
 /// staging buffer whose row 0 holds that position. Each block rotates up to
 /// four KV heads.
 void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
                   std::uint32_t kv_heads, const std::uint32_t* start_pos,
                   hipStream_t stream,
-                  std::uint32_t staging_first = kKvarnRingRows);
+                  std::uint32_t staging_first = kKvarnRingRows,
+                  unsigned width = KvarnTileWidth(8));
 
-/// Rotates `rows` FP32 rows of 256 in place by the normalized Hadamard: the
-/// queries into, and the attention context out of, the KVarN frame.
-void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream);
+/// Rotates `rows` FP32 rows of the resident head width in place by the
+/// normalized Hadamard: the queries into, and the attention context out of, the
+/// KVarN frame.
+void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream,
+                    unsigned width = KvarnTileWidth(8));
 
 /// UnpackQGate's query half, RmsNormRows (gamma), Rope and, with `rotate`,
-/// RotateHeadRows of every (token, head) row of 256 in one pass, each in
+/// RotateHeadRows of every (token, head) row in one pass, each in
 /// the separate kernel's arithmetic: q[t][h] from the packed [q | gate] head
 /// pairs of qg. Non-null `gate` also receives the gate half. Returns false
-/// (launching nothing) unless d == 256 and rotary_dim <= 256.
+/// (launching nothing) for unsupported head/rotary geometry.
 bool SupportsAttentionQuery(const float* gamma, std::uint32_t rows,
                             std::uint32_t d, std::uint32_t rotary_dim);
 bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
@@ -57,7 +60,8 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
 /// they were written.
 bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
                         std::uint32_t n_tokens, std::uint32_t heads,
-                        hipStream_t stream, const Exl3InputSlabs& slabs = {});
+                        hipStream_t stream, const Exl3InputSlabs& slabs = {},
+                        unsigned width = KvarnTileWidth(8));
 
 /// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
 /// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row
@@ -96,11 +100,6 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
           const std::uint32_t* start_pos, float theta, hipStream_t stream,
           const DeviceRope* rope = nullptr, const YarnRope& yarn = {});
 
-/// Stores f32 rows into the f16 cache at positions start_pos + t:
-/// cache[(start_pos + t)][row_dim].
-void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
-             std::uint32_t row_dim, const std::uint32_t* start_pos,
-             hipStream_t stream, const std::uint32_t* kv_blocks = nullptr);
 /// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                std::uint32_t row_dim, const std::uint32_t* start_pos,
@@ -205,7 +204,7 @@ SelectionPlan ResolveSelection(unsigned heads, unsigned dim);
 /// whatever the device position; keys up to the position must exist.
 /// Nonzero dense_prefix forces queries at earlier absolute positions through
 /// the dense sweep even if this chunk also contains sparse queries (EXL3).
-/// KVarN uses 256-wide heads.
+/// KVarN reads records at the head width validated at load.
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const std::uint32_t* mask, std::uint32_t mask_words, float* out,
                float* partials, std::uint32_t splits, std::uint32_t n_tokens,

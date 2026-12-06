@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/core/hip/snapshot_copy.hpp"
+
 namespace gufo::hip {
 namespace {
 void Check(hipError_t result) {
@@ -94,9 +96,9 @@ void KvBlockSession::Unshare(std::uint32_t first, std::uint32_t end) {
         const auto pitch = geometry.layer_pitch(plane);
         const auto width = geometry.block_bytes(plane);
         auto* base = pool.plane_data(plane);
-        Check(hipMemcpy2DAsync(
-            base + copy * width, pitch, base + shared * width, pitch, width,
-            geometry.planes()[plane].layers, hipMemcpyDeviceToDevice, stream));
+        Check(CopyDeviceRows(base + copy * width, pitch, base + shared * width,
+                             pitch, width, geometry.planes()[plane].layers,
+                             stream));
       }
     } catch (...) {
       if (hipStreamSynchronize(stream) == hipSuccess)

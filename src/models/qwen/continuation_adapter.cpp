@@ -81,9 +81,10 @@ struct KvarnRingSegment {
 // `fp16_rows`: the arena's FP16 plane of `plane_elements` per K and V.
 std::vector<KvarnRingSegment> KvarnRingSegments(void* fp16_rows,
                                                 std::size_t plane_elements,
-                                                unsigned kv_heads) {
+                                                unsigned kv_heads,
+                                                unsigned width) {
   const std::size_t line =
-      std::size_t{kv_heads} * hip::kKvarnHeadDim * sizeof(std::uint16_t);
+      std::size_t{kv_heads} * width * sizeof(std::uint16_t);
   const std::size_t layers =
       plane_elements * sizeof(std::uint16_t) / (hip::kKvarnFp16Tokens * line);
   const std::size_t ring = std::size_t{hip::kKvarnTailRingTokens} * line;
@@ -655,9 +656,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
         // from the rows (KvarnRestoredTail).
         .written_end = state.position};
     std::memcpy(host.data(), &header, sizeof(header));
-    const auto segments =
-        KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
-                          arena.config_.num_key_value_heads);
+    const auto segments = KvarnRingSegments(
+        arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
+        arena.config_.num_key_value_heads, arena.config_.head_dim);
     return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
       constexpr auto kHead = kContinuationKvarnHeaderBytes;
       const auto end = offset + bytes.size();
@@ -780,9 +781,9 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
         state.coverage[id.value - 1].emplace_back(offset,
                                                   offset + bytes.size());
       }
-      const auto segments =
-          KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
-                            arena.config_.num_key_value_heads);
+      const auto segments = KvarnRingSegments(
+          arena.kvarn_.d_rows, arena.kvarn_.plane_elements,
+          arena.config_.num_key_value_heads, arena.config_.head_dim);
       return state.Transfer(true, stream, [&](hip::TransferStream& transfer) {
         constexpr auto kHead = kContinuationKvarnHeaderBytes;
         const auto end = offset + bytes.size();

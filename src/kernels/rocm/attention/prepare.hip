@@ -3,10 +3,10 @@
 // gated-context row passes.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
-#include "src/core/hip/detail/kvarn_device.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/attention/device.hpp"
-#include "src/kernels/rocm/attention/kv_read.hpp"
+#include "src/kernels/rocm/kv/kv_read.hpp"
+#include "src/kernels/rocm/kv/rotation.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip::attention {
@@ -179,70 +179,17 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
   }
 }
 
-__global__ void StoreKvKernel(const float* src, __half* cache,
-                              std::uint32_t row_dim,
-                              const std::uint32_t* start_pos,
-                              const std::uint32_t* kv_blocks) {
-  const std::uint32_t t = blockIdx.x;
-  const std::size_t row = KvWriteRow(kv_blocks, *start_pos + t);
-  for (std::uint32_t i = threadIdx.x; i < row_dim; i += blockDim.x) {
-    cache[row * row_dim + i] =
-        __float2half(src[static_cast<std::size_t>(t) * row_dim + i]);
+struct PlaneRotation {
+  __half *k, *v;
+  unsigned heads, width;
+  const unsigned* start;
+  unsigned staging_first;
+  __device__ auto operator()(unsigned t, unsigned h, bool key) const {
+    const auto row = KvarnFp16RowOf(*start + t, staging_first);
+    auto* p = (key ? k : v) + (row * heads + h) * width;
+    return kv::RowPointers<__half, __half>{p, p};
   }
-}
-
-/// KVarN store rotation, in place: one block of 64 x kv_heads threads per
-/// position, wave 2h + 0 rotating head h's K row and 2h + 1 its V row, lane l
-/// elements 8l..8l+7. The rows already hold the FP16 values (the writers'
-/// rounding), so this is the KVarN write kernel's FP16 round, rotation and
-/// FP16 store, bit for bit.
-__launch_bounds__(256) __global__
-    void RotateKvRowsKernel(__half* __restrict__ k_rows,
-                            __half* __restrict__ v_rows, std::uint32_t kv_heads,
-                            const std::uint32_t* __restrict__ start_pos,
-                            std::uint32_t staging_first) {
-  const std::uint32_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const std::uint32_t head = blockIdx.y * 4 + wave / 2;
-  if (head >= kv_heads)
-    return;
-  const bool key = (wave & 1) == 0;
-  const std::size_t row =
-      KvarnFp16RowOf(*start_pos + blockIdx.x, staging_first);
-  __half* p = (key ? k_rows : v_rows) +
-              (row * kv_heads + head) * hip::kKvarnHeadDim + 8 * lane;
-  const uint4 raw = *reinterpret_cast<const uint4*>(p);
-  const auto* in = reinterpret_cast<const __half*>(&raw);
-  float y[8];
-#pragma unroll
-  for (std::uint32_t j = 0; j < 8; ++j)
-    y[j] = __half2float(in[j]);
-  hip::kvarn_detail::Fwht256(y, lane);
-  _Float16 h[8];
-#pragma unroll
-  for (std::uint32_t j = 0; j < 8; ++j)
-    h[j] = static_cast<_Float16>(y[j] * 0.0625F);
-  *reinterpret_cast<uint4*>(p) = *reinterpret_cast<const uint4*>(h);
-}
-
-/// One wave per FP32 row of 256: the normalized Hadamard in place.
-__launch_bounds__(256) __global__
-    void RotateHeadRowsKernel(float* __restrict__ x, std::uint32_t rows) {
-  const std::uint32_t row = blockIdx.x * 8 + threadIdx.x / 32;
-  const std::uint32_t lane = threadIdx.x % 32;
-  if (row >= rows)
-    return;
-  float* p = x + std::size_t{row} * hip::kKvarnHeadDim + 8 * lane;
-  float y[8];
-  const float4 lo = reinterpret_cast<const float4*>(p)[0];
-  const float4 hi = reinterpret_cast<const float4*>(p)[1];
-  y[0] = lo.x, y[1] = lo.y, y[2] = lo.z, y[3] = lo.w;
-  y[4] = hi.x, y[5] = hi.y, y[6] = hi.z, y[7] = hi.w;
-  hip::kvarn_detail::Fwht256(y, lane);
-  reinterpret_cast<float4*>(p)[0] = make_float4(y[0] * 0.0625F, y[1] * 0.0625F,
-                                                y[2] * 0.0625F, y[3] * 0.0625F);
-  reinterpret_cast<float4*>(p)[1] = make_float4(y[4] * 0.0625F, y[5] * 0.0625F,
-                                                y[6] * 0.0625F, y[7] * 0.0625F);
-}
+};
 
 }  // namespace
 
@@ -327,33 +274,26 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
                        yarn);
 }
 
-void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
-             std::uint32_t row_dim, const std::uint32_t* start_pos,
-             hipStream_t stream, const std::uint32_t* kv_blocks) {
-  hipLaunchKernelGGL(StoreKvKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
-                     src, cache, row_dim, start_pos, kv_blocks);
-}
-
 void RotateKvRows(__half* k_rows, __half* v_rows, std::uint32_t n_tokens,
                   std::uint32_t kv_heads, const std::uint32_t* start_pos,
-                  hipStream_t stream, std::uint32_t staging_first) {
-  // One 64-thread group per KV head; the block holds at most four.
-  if (n_tokens == 0 || kv_heads == 0)
-    return;
-  hipLaunchKernelGGL(RotateKvRowsKernel, dim3(n_tokens, (kv_heads + 3) / 4),
-                     dim3(64 * std::min(kv_heads, 4u)), 0, stream, k_rows,
-                     v_rows, kv_heads, start_pos, staging_first);
+                  hipStream_t stream, std::uint32_t staging_first,
+                  unsigned width) {
+  VisitKvarnWidth(width, [&]<unsigned Width>() {
+    kv::RotateKvRows<Width>(n_tokens, kv_heads,
+                            PlaneRotation{k_rows, v_rows, kv_heads, width,
+                                          start_pos, staging_first},
+                            stream);
+  });
 }
 
 /// AttentionQueryRows: one (token, head) row of 256 per block.
-template<bool kYarn, bool kRotate>
+template<bool kYarn, bool kRotate, unsigned d>
 __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
     const float* __restrict__ qg, std::uint32_t qg_stride,
     const float* __restrict__ gamma, float* __restrict__ q,
     float* __restrict__ gate, std::uint32_t heads, std::uint32_t rotary_dim,
     const std::uint32_t* start_pos, float theta, float eps,
     const DeviceRope* rope, [[maybe_unused]] YarnRope yarn) {
-  constexpr std::uint32_t d = hip::kKvarnHeadDim;
   __shared__ float shared[32];
   __shared__ float s_row[d];
   const std::uint32_t t = blockIdx.x / heads;
@@ -395,18 +335,10 @@ __launch_bounds__(256) __global__ void AttentionQueryRowsKernel(
   __syncthreads();
   float* dst = q + (row * d);
   if constexpr (kRotate) {
-    // RotateHeadRowsKernel: one wave, eight consecutive values per lane.
-    if (i >= 32)
-      return;
-    float y[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k)
-      y[k] = s_row[(8 * i) + k];
-    hip::kvarn_detail::Fwht256(y, i);
-    reinterpret_cast<float4*>(dst + (8 * i))[0] = make_float4(
-        y[0] * 0.0625F, y[1] * 0.0625F, y[2] * 0.0625F, y[3] * 0.0625F);
-    reinterpret_cast<float4*>(dst + (8 * i))[1] = make_float4(
-        y[4] * 0.0625F, y[5] * 0.0625F, y[6] * 0.0625F, y[7] * 0.0625F);
+    if (i < 32) {
+      constexpr unsigned channels = d / 32;
+      kv::RotateLane<channels>(s_row + i * channels, dst + i * channels, i);
+    }
   } else {
     dst[i] = s_row[i];
   }
@@ -428,16 +360,18 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
   if (!SupportsAttentionQuery(gamma, n_tokens, d, rotary_dim))
     return false;
   const auto launch = [&](auto kernel) {
-    hipLaunchKernelGGL(kernel, dim3(n_tokens * heads), dim3(256), 0, stream, qg,
+    hipLaunchKernelGGL(kernel, dim3(n_tokens * heads), dim3(d), 0, stream, qg,
                        qg_stride, gamma, q, gate, heads, rotary_dim, start_pos,
                        theta, eps, rope, yarn);
   };
-  if (yarn.enabled != 0)
-    rotate ? launch(AttentionQueryRowsKernel<true, true>)
-           : launch(AttentionQueryRowsKernel<true, false>);
-  else
-    rotate ? launch(AttentionQueryRowsKernel<false, true>)
-           : launch(AttentionQueryRowsKernel<false, false>);
+  VisitKvarnWidth(d, [&]<unsigned Width>() {
+    if (yarn.enabled != 0)
+      rotate ? launch(AttentionQueryRowsKernel<true, true, Width>)
+             : launch(AttentionQueryRowsKernel<true, false, Width>);
+    else
+      rotate ? launch(AttentionQueryRowsKernel<false, true, Width>)
+             : launch(AttentionQueryRowsKernel<false, false, Width>);
+  });
   return true;
 }
 
@@ -445,73 +379,72 @@ bool AttentionQueryRows(const float* qg, std::uint32_t qg_stride,
 /// Non-empty `slabs` also receive the stored row rotated for the EXL3 output
 /// projection (lane l of segment s takes elements s * 128 + 4l + j, held by
 /// lane s * 16 + l / 2 at 4 * (l % 2) + j).
+template<unsigned d>
 __launch_bounds__(256) __global__
     void GateRotatedContextKernel(float* __restrict__ ctx,
                                   const float* __restrict__ qg,
                                   std::uint32_t qg_stride, std::uint32_t heads,
                                   std::uint32_t rows, Exl3InputSlabs slabs) {
-  constexpr std::uint32_t d = hip::kKvarnHeadDim;
-  const std::uint32_t row = blockIdx.x * 8 + threadIdx.x / 32;
-  const std::uint32_t lane = threadIdx.x % 32;
+  constexpr unsigned channels = d / 32;
+  const unsigned row = blockIdx.x * 8 + threadIdx.x / 32,
+                 lane = threadIdx.x % 32;
   if (row >= rows)
     return;
-  float* p = ctx + std::size_t{row} * d + 8 * lane;
-  const float* g = qg + (static_cast<std::size_t>(row / heads) * qg_stride) +
-                   ((row % heads) * 2 * d) + d + 8 * lane;
-  float y[8];
-  const float4 lo = reinterpret_cast<const float4*>(p)[0];
-  const float4 hi = reinterpret_cast<const float4*>(p)[1];
-  y[0] = lo.x, y[1] = lo.y, y[2] = lo.z, y[3] = lo.w;
-  y[4] = hi.x, y[5] = hi.y, y[6] = hi.z, y[7] = hi.w;
-  hip::kvarn_detail::Fwht256(y, lane);
-  float out[8];
+  float* p = ctx + std::size_t{row} * d + channels * lane;
+  const float* g = qg + std::size_t{row / heads} * qg_stride +
+                   (row % heads * 2 + 1) * d + channels * lane;
+  float out[channels];
+  kv::RotateLane<channels>(p, out, lane);
 #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    // RotateHeadRowsKernel's stored value, then SigmoidMulKernel's product.
-    const float rotated = w8a8::Materialize(y[k] * 0.0625F);
-    out[k] = rotated * w8a8::Materialize(SigmoidF(g[k]));
-  }
-  reinterpret_cast<float4*>(p)[0] = make_float4(out[0], out[1], out[2], out[3]);
-  reinterpret_cast<float4*>(p)[1] = make_float4(out[4], out[5], out[6], out[7]);
-  if (slabs.count == 0)
-    return;
-  static_assert(d == 2 * hip::exl3::kSegment);
+  for (unsigned j = 0; j < channels; ++j)
+    p[j] = out[j] =
+        w8a8::Materialize(out[j]) * w8a8::Materialize(SigmoidF(g[j]));
+  if constexpr (d == 2 * hip::exl3::kSegment) {
+    if (slabs.count == 0)
+      return;
+
 #pragma unroll
-  for (std::uint32_t segment = 0; segment < 2; ++segment) {
-    const int source = static_cast<int>(segment * 16 + lane / 2);
-    float v[4];
+    for (std::uint32_t segment = 0; segment < 2; ++segment) {
+      const int source = static_cast<int>(segment * 16 + lane / 2);
+      float v[4];
 #pragma unroll
-    for (std::uint32_t j = 0; j < 4; ++j) {
-      const float low = __shfl(out[j], source, 32);
-      const float high = __shfl(out[4 + j], source, 32);
-      v[j] = lane % 2 != 0 ? high : low;
+      for (std::uint32_t j = 0; j < 4; ++j) {
+        const float low = __shfl(out[j], source, 32);
+        const float high = __shfl(out[4 + j], source, 32);
+        v[j] = lane % 2 != 0 ? high : low;
+      }
+      RotateIntoSlabs(
+          v, lane, (row % heads) * d + segment * hip::exl3::kSegment + 4 * lane,
+          row / heads, slabs);
     }
-    RotateIntoSlabs(
-        v, lane, (row % heads) * d + segment * hip::exl3::kSegment + 4 * lane,
-        row / heads, slabs);
   }
 }
 
 bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
                         std::uint32_t n_tokens, std::uint32_t heads,
-                        hipStream_t stream, const Exl3InputSlabs& slabs) {
+                        hipStream_t stream, const Exl3InputSlabs& slabs,
+                        unsigned width) {
   const std::uint32_t rows = n_tokens * heads;
   if (rows == 0)
     return false;
-  const bool rotate = slabs.count == 1 &&
-                      slabs.k == heads * hip::kKvarnHeadDim &&
-                      n_tokens <= slabs.pass_rows;
-  hipLaunchKernelGGL(GateRotatedContextKernel, dim3((rows + 7) / 8), dim3(256),
-                     0, stream, ctx, qg, qg_stride, heads, rows,
-                     rotate ? slabs : Exl3InputSlabs{});
+  const bool rotate = slabs.count == 1 && width == 2 * hip::exl3::kSegment &&
+                      slabs.k == heads * width && n_tokens <= slabs.pass_rows;
+  VisitKvarnWidth(width, [&]<unsigned Width>() {
+    hipLaunchKernelGGL(GateRotatedContextKernel<Width>, dim3((rows + 7) / 8),
+                       dim3(256), 0, stream, ctx, qg, qg_stride, heads, rows,
+                       rotate ? slabs : Exl3InputSlabs{});
+  });
   return rotate;
 }
 
-void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream) {
-  if (rows == 0)
+void RotateHeadRows(float* x, std::uint32_t rows, hipStream_t stream,
+                    unsigned width) {
+  if (!rows)
     return;
-  hipLaunchKernelGGL(RotateHeadRowsKernel, dim3((rows + 7) / 8), dim3(256), 0,
-                     stream, x, rows);
+  VisitKvarnWidth(width, [&]<unsigned Width>() {
+    hipLaunchKernelGGL(kv::RotateDenseRows<Width>, dim3((rows + 7) / 8),
+                       dim3(256), 0, stream, x, rows);
+  });
 }
 
 // Loaded at executor creation (code_objects.hpp).

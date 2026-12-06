@@ -61,7 +61,6 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/sample.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/fused.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm_decode_recurrence.hip

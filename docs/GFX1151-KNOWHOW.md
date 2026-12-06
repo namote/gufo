@@ -6366,3 +6366,16 @@ production remain to be measured.
 | 27B decode, WMMA and KVarN verification | Batched and scalar, packed, replayed or chunked contexts and log-sum-exp matched each other's bits | Use logical F32 K/V, the causal window and an independent softmax. Decode and window checks allow 1e-5 absolute error. The WMMA output and LSE check uses 0.002 of the peak reference magnitude. The KVarN pass and decode each use the existing 0.003 relative L2 bound. |
 | Inkling KVarN and the standalone KVarN bench | Eight verification rows were bitwise identical to single-row decode at each position | Check both calculations against decoded F32 attention. Inkling keeps 0.002 of peak absolute reference for bias, sink and gate. The bench applies its existing 0.001 relative L2 limit to each row. |
 | Vision and symmetric Q8 | No independent common operator test for both vision layouts or the Q8 row reader | Check bidirectional attention, transposed V, ragged tiles and independently scaled signed K/V. Vision uses relative L2 of 64 F32 epsilons or four storage epsilons. Q8 per-query uses 32 F32 epsilons and FP16 WMMA uses 0.003 absolute. |
+
+### Shared KV cache writes, reads and restoration (stage 8g)
+
+The production control is `cdfd27651`. This stage has host geometry and
+record-reader checks. Matched GPU throughput, model quality and the resulting
+speed/quality trade-off remain unmeasured.
+
+| Operation | Previous criterion | Current criterion and reason |
+| --- | --- | --- |
+| Paged, contiguous and fused FP16 writes | Device paths produced identical normalized Q, rotated K and stored K bytes | Score each prepared head against F32 RMSNorm and half-split RoPE. Allow 32 F32 epsilons times (1 + pair magnitude), plus four epsilons times phase and pair magnitude for computed frequencies. FP16 keys and Hadamard writes include one storage step. Direct V conversion, unwritten rows and page guards have defined contents. |
+| KVarN quantization and decode | Equal encoded bytes or FP16 parameter bits and code counts across GPU writers, CPU encoders, or replayed boundaries. The standalone bench required zero differences from its GPU-order emulator. | Decode each K/V group to F32 and compare with independent balanced RTN, per-row affine values and column scaling. Use relative L2 ≤ 0.003, the existing KVarN operator budget. At indistinguishable balancing minima the Flash-Next test scores the permitted candidate tiles. The host reader checks all channels against independently packed tiles with a relative L2 bound of four F32 epsilons. |
+| 27B verification, rewind and continuation | Recomputed logits matched another execution byte for byte | Require the same greedy token and full-logit KL below 1e-4, reusing the existing one-chunk KL budget. Source prefixes and saved state components must survive copying exactly. Independent F32 tests exercise the underlying write, read and rotation operators. |
+| Compact KV snapshot compatibility | The fixed-width compact header could express one KVarN head width | Retain the version 3 encoding at width 256. A version 4 narrow record specifies its width. A synthetic round-trip checks the live payload and rejection of a different head geometry with the same FP16 row byte count. |

@@ -1,11 +1,26 @@
 #pragma once
+#include <stdexcept>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 
 namespace gufo::hip::attention {
 
 [[nodiscard]] constexpr bool SupportedKvarnBits(int bits) {
   return bits == 4 || bits == 6 || bits == 8;
+}
+
+template<class Launch>
+inline void DispatchKvarnBits(int bits, Launch launch) {
+  switch (bits) {
+    case 4:
+      return launch.template operator()<4>();
+    case 6:
+      return launch.template operator()<6>();
+    case 8:
+      return launch.template operator()<8>();
+    default:
+      throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
+  }
 }
 
 /// The KVarN FP16 plane: the shared layout's sink (group 0) and a
@@ -23,10 +38,7 @@ inline constexpr std::uint32_t kKvarnPlaneTokens =
     hip::kKvarnSinkTokens + kKvarnRingTokens;
 /// Row of `position` in the FP16 plane: the sink, then the tail ring.
 [[nodiscard]] constexpr std::uint32_t KvarnPlaneRow(std::uint32_t position) {
-  return position < hip::kKvarnSinkTokens
-             ? position
-             : hip::kKvarnSinkTokens +
-                   (position - hip::kKvarnSinkTokens) % kKvarnRingTokens;
+  return hip::KvarnFp16Row(position, kKvarnRingTokens);
 }
 /// First position of the cell holding `position`.
 [[nodiscard]] constexpr std::uint32_t KvarnCellStart(std::uint32_t position) {

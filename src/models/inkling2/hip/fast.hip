@@ -9,9 +9,10 @@
 #include <string>
 #include <type_traits>
 
-#include "src/core/hip/kvarn_layout.hpp"
 #include "src/kernels/rocm/attention/relative.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/normalized_store.hpp"
 #include "src/kernels/rocm/w8a8/indexed_half.hpp"
 #include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
@@ -1319,74 +1320,6 @@ struct TinyBanks {
   }
 };
 
-// K/V conv (+ conv-state update), K clip / V rms, f16 KV write of kv head
-// `kvh`, token `tk`, by a block of 128 threads.
-__device__ __forceinline__ void kvprep_block(const KvPrepArgs& a, int kvh,
-                                             int tk, float* red /*[32]*/) {
-  const int d = threadIdx.x, c = kvh * 128 + d;
-  const int pos = a.pos[tk];
-  const SlotEntry* slot = a.slot + tk * 48;
-  const float* ak = a.k + (size_t)tk * a.ld;
-  const float* av = a.v + (size_t)tk * a.ld;
-  float* sk = slot->conv + (size_t)a.conv_off_k * 3 + (size_t)c * 3;
-  float* sv = slot->conv + (size_t)a.conv_off_v * 3 + (size_t)c * 3;
-  float kx[4] = {sk[0], sk[1], sk[2], ak[c]};
-  float vx[4] = {sv[0], sv[1], sv[2], av[c]};
-  if (a.cap) {
-    const int j = a.ri ? a.ri[tk] : tk;
-    for (int l = 1; l <= 3 && l <= j; ++l) {
-      kx[3 - l] = a.k[(size_t)(tk - l) * a.ld + c];
-      vx[3 - l] = a.v[(size_t)(tk - l) * a.ld + c];
-    }
-    if (j < 3)
-      for (int l = j + 1; l <= 3; ++l) {
-        kx[3 - l] = sk[3 - l + j];
-        vx[3 - l] = sv[3 - l + j];
-      }
-    a.cap[(size_t)tk * 6656 + a.conv_off_k + c] = kx[3];
-    a.cap[(size_t)tk * 6656 + a.conv_off_v + c] = vx[3];
-  }
-  float ky = 0.f, vy = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    ky += a.wk[(size_t)c * 4 + i] * kx[i];
-    vy += a.wv[(size_t)c * 4 + i] * vx[i];
-  }
-  if (a.dk) {
-    const float* dk = a.dk + (size_t)tk * a.ldd;
-    const float* dv = a.dv + (size_t)tk * a.ldd;
-#pragma unroll
-    for (int lag = 0; lag < 4; ++lag) {
-      ky += dk[kvh * 4 + lag] * kx[3 - lag];
-      vy += dv[kvh * 4 + lag] * vx[3 - lag];
-    }
-  }
-  if (!a.cap) {
-    sk[0] = kx[1];
-    sk[1] = kx[2];
-    sk[2] = kx[3];
-    sv[0] = vx[1];
-    sv[1] = vx[2];
-    sv[2] = vx[3];
-  }
-  const float kc = (kx[3] + ky) * a.scale, vc = (vx[3] + vy) * a.scale;
-  const float kss = block_sum(kc * kc, red);
-  const float vss = block_sum(vc * vc, red);
-  const float kf = fminf(1.0f, a.qk_thr / (sqrtf(kss) + 1e-6f));
-  const float vf = rsqrtf(vss * (1.0f / 128.0f) + a.eps);
-  // A KVarN global visit keeps its FP16 rows in the plane (sink, tail ring).
-  const int cell = slot->plane
-                       ? static_cast<int>(::gufo::hip::KvarnFp16Row(pos))
-                       : pos % slot->cap;
-  ((__half*)slot->k)[(size_t)cell * 1024 + c] = __float2half(kc * kf);
-  ((__half*)slot->v)[(size_t)cell * 1024 + c] = __float2half(vc * vf);
-}
-// One block per kv head.
-__global__ void __launch_bounds__(128) k_kvprep(KvPrepArgs a) {
-  __shared__ float red[32];
-  kvprep_block(a, blockIdx.x, blockIdx.z, red);
-}
-
 // single-block counting sort of (token, slot) pairs by expert
 __global__ void __launch_bounds__(1024)
     k_route_build(const int* ids, int P, int E, int* off, int* sorted) {
@@ -1953,6 +1886,7 @@ __global__ void __launch_bounds__(256)
 
 namespace ia {
 constexpr int HD = 128, NH = 24, NKV = 8, RD = 16, CELL = NKV * HD;
+constexpr gufo::hip::kv::ConvCacheShape cache_shape{NKV, HD, 48, 6656};
 constexpr gufo::hip::attention::RelativeShape shape{NH, NKV, 1024, 48, 12};
 __device__ float tau_of(int pos, float floor, float alpha) {
   return 1.F + alpha * logf(fmaxf(1.F, (pos + 1.F) / floor));
@@ -2696,92 +2630,6 @@ __global__ void k_scatter(const int* __restrict__ ids,
 
 // ---------------- prefill attention prologue / KV write / flash attention
 // ----------------
-__global__ __launch_bounds__(128) void k_kv_write(const float* __restrict__ k,
-                                                  const float* __restrict__ v,
-                                                  int n, int pos0, int cap,
-                                                  __half* kc, __half* vc,
-                                                  float qk_thr, float eps) {
-  using namespace ia;
-  const int lane = threadIdx.x & 31, gw = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (gw >= n * NKV)
-    return;
-  const int t = gw / NKV, kvh = gw % NKV;
-  const size_t off = (size_t)t * CELL + kvh * HD;
-  float4 kx = ((const float4*)(k + off))[lane];
-  float4 vx = ((const float4*)(v + off))[lane];
-  float ks = wsum(kx.x * kx.x + kx.y * kx.y + kx.z * kx.z + kx.w * kx.w);
-  float vs = wsum(vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w);
-  float kf = fminf(1.0f, qk_thr / (sqrtf(ks) + 1e-6f));
-  float vf = rsqrtf(vs * (1.0f / HD) + eps);
-  int cell = (pos0 + t) % cap;
-  __half2* kp = (__half2*)(kc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  __half2* vp = (__half2*)(vc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  kp[0] = __floats2half2_rn(kx.x * kf, kx.y * kf);
-  kp[1] = __floats2half2_rn(kx.z * kf, kx.w * kf);
-  vp[0] = __floats2half2_rn(vx.x * vf, vx.y * vf);
-  vp[1] = __floats2half2_rn(vx.z * vf, vx.w * vf);
-}
-
-// k_kv_write of the short-convolved K and V: the convolution (hip::conv_k with
-// the same products and order) is evaluated here from the raw projections, so
-// the convolved rows never go through memory.
-struct KvConv {
-  const float *k, *v;        // raw [n][1024]
-  const float *kst, *vst;    // histories [1024][3]
-  const float *kw, *vw;      // static taps [1024][4]
-  const float *kdyn, *vdyn;  // dynamic taps [n][8][4] or null
-  float scale;
-};
-__device__ __forceinline__ float conv_elem(const float* x, const float* st,
-                                           const float* w, const float* dyn,
-                                           int t, int c, float scale) {
-  float xin[4];
-  for (int i = 0; i < 4; ++i) {
-    const int idx = t - 3 + i;
-    xin[i] = idx >= 0 ? x[(size_t)idx * 1024 + c] : st[(size_t)c * 3 + idx + 3];
-  }
-  float y = 0.f;
-  for (int i = 0; i < 4; ++i)
-    y += w[(size_t)c * 4 + i] * xin[i];
-  if (dyn) {
-    const float* d = dyn + (size_t)t * 8 * 4 + (c / 128) * 4;
-    for (int lag = 0; lag < 4; ++lag)
-      y += d[lag] * xin[3 - lag];
-  }
-  return (xin[3] + y) * scale;
-}
-__global__ __launch_bounds__(128) void k_kv_conv_write(KvConv cv, int n,
-                                                       int pos0, int cap,
-                                                       __half* kc, __half* vc,
-                                                       float qk_thr,
-                                                       float eps) {
-  using namespace ia;
-  const int lane = threadIdx.x & 31, gw = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (gw >= n * NKV)
-    return;
-  const int t = gw / NKV, kvh = gw % NKV, c0 = kvh * HD + lane * 4;
-  float4 kx, vx;
-  kx.x = conv_elem(cv.k, cv.kst, cv.kw, cv.kdyn, t, c0, cv.scale);
-  kx.y = conv_elem(cv.k, cv.kst, cv.kw, cv.kdyn, t, c0 + 1, cv.scale);
-  kx.z = conv_elem(cv.k, cv.kst, cv.kw, cv.kdyn, t, c0 + 2, cv.scale);
-  kx.w = conv_elem(cv.k, cv.kst, cv.kw, cv.kdyn, t, c0 + 3, cv.scale);
-  vx.x = conv_elem(cv.v, cv.vst, cv.vw, cv.vdyn, t, c0, cv.scale);
-  vx.y = conv_elem(cv.v, cv.vst, cv.vw, cv.vdyn, t, c0 + 1, cv.scale);
-  vx.z = conv_elem(cv.v, cv.vst, cv.vw, cv.vdyn, t, c0 + 2, cv.scale);
-  vx.w = conv_elem(cv.v, cv.vst, cv.vw, cv.vdyn, t, c0 + 3, cv.scale);
-  float ks = wsum(kx.x * kx.x + kx.y * kx.y + kx.z * kx.z + kx.w * kx.w);
-  float vs = wsum(vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w);
-  float kf = fminf(1.0f, qk_thr / (sqrtf(ks) + 1e-6f));
-  float vf = rsqrtf(vs * (1.0f / HD) + eps);
-  int cell = (pos0 + t) % cap;
-  __half2* kp = (__half2*)(kc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  __half2* vp = (__half2*)(vc + (size_t)cell * CELL + kvh * HD + lane * 4);
-  kp[0] = __floats2half2_rn(kx.x * kf, kx.y * kf);
-  kp[1] = __floats2half2_rn(kx.z * kf, kx.w * kf);
-  vp[0] = __floats2half2_rn(vx.x * vf, vx.y * vf);
-  vp[1] = __floats2half2_rn(vx.z * vf, vx.w * vf);
-}
-
 __global__ __launch_bounds__(128) void k_qr_prep(
     const float* __restrict__ q, const float* __restrict__ r,
     const float* __restrict__ qscale, const float* __restrict__ rclip, int n,
@@ -3211,7 +3059,8 @@ void Tiny(hipStream_t s, const TinyJobs& j, int nb) {
   Chk("tiny");
 }
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb) {
-  k_kvprep<<<dim3(8, 1, nb), 128, 0, s>>>(a);
+  gufo::hip::kv::WriteNormalizedRows<ia::HD, false, true>(a, nb,
+                                                          ia::cache_shape, s);
   Chk("kvprep");
 }
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb) {
@@ -3789,17 +3638,12 @@ void ConvAdd(hipStream_t s, const float* x, float* state, const float* w,
 }
 
 void AttnPrefill(hipStream_t s, const PrefillAttn& a) {
-  if (a.kraw) {
-    const KvConv cv{a.kraw, a.vraw, a.kst,  a.vst,       a.kw,
-                    a.vw,   a.kdyn, a.vdyn, a.conv_scale};
-    k_kv_conv_write<<<(a.n * 8 + 3) / 4, 128, 0, s>>>(
-        cv, a.n, a.pos0, a.cap, static_cast<__half*>(a.kc),
-        static_cast<__half*>(a.vc), a.qk_thr, a.eps);
-  } else {
-    k_kv_write<<<(a.n * 8 + 3) / 4, 128, 0, s>>>(
-        a.k, a.v, a.n, a.pos0, a.cap, static_cast<__half*>(a.kc),
-        static_cast<__half*>(a.vc), a.qk_thr, a.eps);
-  }
+  if (a.kraw)
+    gufo::hip::kv::WriteNormalizedRows<ia::HD, true, true>(a, a.n,
+                                                           ia::cache_shape, s);
+  else
+    gufo::hip::kv::WriteNormalizedRows<ia::HD, true, false>(a, a.n,
+                                                            ia::cache_shape, s);
   k_qr_prep<<<(a.n * 24 + 3) / 4, 128, 0, s>>>(
       a.q, a.r, a.qscale, a.rclip, a.n, a.pos0, a.swa, a.qk_thr, a.r_thr,
       a.tau_floor, a.tau_alpha, static_cast<__half*>(a.qn), a.rn);

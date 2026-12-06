@@ -254,7 +254,7 @@ private:
   std::uint32_t num_layers_{0};
   std::uint32_t attention_layers_{0};
   std::uint32_t full_attention_interval_{0};
-  std::uint32_t kv_width_{0};
+  std::uint32_t kv_width_{0}, head_dim_{0};
   std::uint32_t max_context_{0};
   std::uint32_t valid_context_{0};
   std::size_t payload_bytes_{0};

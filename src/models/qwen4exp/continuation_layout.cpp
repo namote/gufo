@@ -4,7 +4,7 @@
 #include <map>
 #include <stdexcept>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -54,7 +54,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       if (kvarn) {
         add(ContinuationPart::kKvarnRecords,
             hip::KvarnRecordPlane(1, c.num_kv_heads, kvarn_bits,
-                                  hip::KvarnValueOrder::kTokenMajor, kvarn_bits)
+                                  hip::KvarnValueOrder::kTokenMajor, kvarn_bits,
+                                  c.head_dim)
                 .row_bytes,
             0, layer);
         // The FP16 sink, then the frontier cell's rows: private state that

@@ -173,6 +173,30 @@ int main() {
   hipStream_t stream{};
   Check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
 
+  assert(gpu::CopyDeviceRows(nullptr, 64, device, 64, 32, 2, stream) ==
+         hipErrorInvalidValue);
+  assert(gpu::CopyDeviceRows(device, 16, device, 64, 32, 2, stream) ==
+         hipErrorInvalidValue);
+  // Three addressed layers of a shared block, different source/destination
+  // pitches, and guard bytes within every layer. Exercise both copy paths.
+  for (const unsigned pitch : {80U, 81U}) {
+    constexpr unsigned layers = 3, from = 32, to = 512, width = 37;
+    auto* data = static_cast<std::byte*>(device);
+    Check(hipMemcpyAsync(device, expected.data(), 1024, hipMemcpyHostToDevice,
+                         stream));
+    Check(gpu::CopyDeviceRows(data + to, pitch, data + from, 64, width, layers,
+                              stream));
+    std::vector<std::byte> copied(1024),
+        reference(expected.begin(), expected.begin() + 1024);
+    for (unsigned layer = 0; layer < layers; ++layer)
+      std::copy_n(expected.data() + from + layer * 64, width,
+                  reference.data() + to + layer * pitch);
+    Check(hipMemcpyAsync(copied.data(), device, copied.size(),
+                         hipMemcpyDeviceToHost, stream));
+    Check(hipStreamSynchronize(stream));
+    assert(copied == reference);
+  }
+  Check(hipMemcpy(device, expected.data(), bytes, hipMemcpyHostToDevice));
   // Production registration, including interior device aliases and copies
   // ending at the allocation boundary. Every untouched destination byte is
   // independently checked, as are odd/unaligned fallback ranges.

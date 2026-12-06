@@ -10,41 +10,16 @@
 #include <type_traits>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
-#include "src/kernels/rocm/attention/kv_value.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/paged_shape.hpp"
 #include "src/kernels/rocm/attention/per_query.hpp"
 #include "src/kernels/rocm/attention/split_half.hpp"
 #include "src/kernels/rocm/attention/split_wave64.hpp"
+#include "src/kernels/rocm/kv/kv_value.hpp"
 
 namespace gufo::hip {
 
 namespace {
-__global__ void WriteRows(const float* k, const float* v, float* kc, float* vc,
-                          __half* kh, __half* vh, KvBlockTable table,
-                          unsigned layer, unsigned start,
-                          const unsigned* device_pos, unsigned capacity,
-                          unsigned heads, unsigned width) {
-  const unsigned row = blockIdx.y,
-                 pos = (device_pos ? *device_pos : start) + row;
-  const auto kv_width = std::size_t{heads} * width;
-  const auto at = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (at >= kv_width)
-    return;
-  const auto src = row * kv_width + at,
-             half = (KvTokenRow(table, layer, capacity, pos) * kv_width) + at;
-  const auto plain =
-      ((std::size_t{layer} * heads + at / width) * capacity + pos) * width +
-      at % width;
-  if (kc)
-    kc[plain] = k[src];
-  if (vc)
-    vc[plain] = v[src];
-  if (kh)
-    kh[half] = __float2half_rn(k[src]);
-  if (vh)
-    vh[half] = __float2half_rn(v[src]);
-}
 template<class Storage>
 struct CacheRows {
   const float* q;
@@ -135,17 +110,6 @@ void QueryRows(const float* q, const float* gate, const float* kc,
     run(static_cast<const __half*>(kh), static_cast<const __half*>(vh));
 }
 }  // namespace
-void WritePagedKv(const float* k, const float* v, float* kc, float* vc,
-                  void* kh, void* vh, KvBlockTable table, unsigned layer,
-                  unsigned start, const unsigned* device_pos, unsigned rows,
-                  unsigned capacity, unsigned heads, unsigned width,
-                  hipStream_t stream) {
-  const auto blocks = (std::size_t{heads} * width + 255) / 256;
-  if (blocks && rows)
-    WriteRows<<<dim3(blocks, rows), 256, 0, stream>>>(
-        k, v, kc, vc, static_cast<__half*>(kh), static_cast<__half*>(vh), table,
-        layer, start, device_pos, capacity, heads, width);
-}
 __launch_bounds__(32) __global__ void DecodeSplitKAttentionPartialsKernel(
     const float* __restrict__ q, const float* __restrict__ k_cache,
     const float* __restrict__ v_cache, float* __restrict__ scratch,
@@ -611,33 +575,6 @@ void LaunchBatchedAttention(const float* q, const float* k, const float* v,
             out_context, layer_idx, start_pos, nullptr, batch_size, max_context,
             num_heads, num_kv_heads, head_dim, stream, out_context_bf16);
 }
-__global__ void SyncTiledAttentionKvPrefixKernel(
-    const float* __restrict__ k_cache, const float* __restrict__ v_cache,
-    __half* __restrict__ k_cache_f16, __half* __restrict__ v_cache_f16,
-    KvBlockTable kv_table, std::uint32_t layer_idx, std::uint32_t prefix_length,
-    std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim) {
-  const std::size_t pos = blockIdx.y;
-  const std::size_t index = (blockIdx.x * blockDim.x) + threadIdx.x;
-  const std::size_t kv_width =
-      static_cast<std::size_t>(num_kv_heads) * head_dim;
-  if (pos >= prefix_length || index >= kv_width) {
-    return;
-  }
-  const std::size_t kv_head = index / head_dim;
-  const std::size_t dimension = index % head_dim;
-  const std::size_t f32_cache_offset =
-      (((static_cast<std::size_t>(layer_idx) * num_kv_heads + kv_head) *
-            max_context +
-        pos) *
-       head_dim) +
-      dimension;
-  const std::size_t f16_cache_offset =
-      (KvTokenRow(kv_table, layer_idx, max_context, pos) * kv_width) + index;
-  k_cache_f16[f16_cache_offset] = __float2half_rn(k_cache[f32_cache_offset]);
-  v_cache_f16[f16_cache_offset] = __float2half_rn(v_cache[f32_cache_offset]);
-}
-
 bool LaunchBatchedAttentionTile(
     const float* q, const float* k, const float* v, const float* gate,
     float* k_cache, float* v_cache, void* k_cache_f16, void* v_cache_f16,
@@ -652,12 +589,9 @@ bool LaunchBatchedAttentionTile(
     return false;
   if (!skip_kv_write) {
     if (start_pos && k_cache && v_cache)
-      SyncTiledAttentionKvPrefixKernel<<<
-          dim3((std::size_t{num_kv_heads} * head_dim + 255) / 256, start_pos),
-          256, 0, stream>>>(k_cache, v_cache, static_cast<__half*>(k_cache_f16),
-                            static_cast<__half*>(v_cache_f16), kv_table,
-                            layer_idx, start_pos, max_context, num_kv_heads,
-                            head_dim);
+      ConvertKvPrefix(k_cache, v_cache, k_cache_f16, v_cache_f16, kv_table,
+                      layer_idx, start_pos, max_context, num_kv_heads, head_dim,
+                      stream);
     WritePagedKv(k, v, k_cache, v_cache, k_cache_f16, v_cache_f16, kv_table,
                  layer_idx, start_pos, nullptr, batch_size, max_context,
                  num_kv_heads, head_dim, stream);

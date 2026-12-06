@@ -172,6 +172,12 @@ void CheckMalformedMetadata() {
     auto wrong = valid;
     wrong.erase(key);
     assert(!Parse(wrong));
+    for (const auto dim : {64U, 128U}) {
+      auto narrow = valid;
+      narrow["qwen4exp.attention.key_length"] = dim;
+      narrow["qwen4exp.attention.value_length"] = dim;
+      assert(Parse(narrow));
+    }
     for (const Value value :
          {Value{std::uint32_t{4}}, Value{std::string{"4"}},
           Value{std::vector<std::uint64_t>{}},
@@ -209,7 +215,7 @@ void CheckMalformedMetadata() {
         std::pair{"attention.indexer.head_count", 0U},
         std::pair{"attention.indexer.head_count", 8U},
         std::pair{"attention.indexer.key_length", 256U},
-        std::pair{"attention.key_length", 128U},
+        std::pair{"attention.key_length", 96U},
         std::pair{"attention.value_length", 128U},
         std::pair{"embedding_length", 5120U}, std::pair{"ssm.state_size", 64U},
         std::pair{"expert_count", 2048U}, std::pair{"expert_used_count", 11U},

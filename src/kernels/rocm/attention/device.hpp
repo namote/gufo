@@ -2,11 +2,10 @@
 
 #include <hip/hip_bfloat16.h>
 
-#include <stdexcept>
-
 #include "src/kernels/rocm/attention/per_query.hpp"
 #include "src/kernels/rocm/attention/selected.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::attention {
@@ -80,20 +79,6 @@ __device__ __forceinline__ void YarnScale(float& sine, float& cosine,
   sine *= yarn.mscale;
   cosine *= yarn.mscale;
   asm volatile("" : "+v"(sine), "+v"(cosine));
-}
-
-template<class Launch>
-inline void DispatchKvarnBits(int bits, Launch launch) {
-  switch (bits) {
-    case 4:
-      return launch.template operator()<4>();
-    case 6:
-      return launch.template operator()<6>();
-    case 8:
-      return launch.template operator()<8>();
-    default:
-      throw std::invalid_argument("KVarN bits must be 4, 6 or 8");
-  }
 }
 
 inline unsigned Blocks(std::size_t count) {

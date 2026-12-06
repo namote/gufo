@@ -23,8 +23,8 @@ struct SlotEntry {
   float* conv;
   int cap;  // KV rows (position p lives in row p % cap)
   /// 1: a KVarN global visit. k and v are its FP16 planes, position p lives
-  /// in row KvarnFp16Row(p) (src/core/hip/kvarn_layout.hpp), and `rec` holds
-  /// its records (src/models/inkling2/kvarn_layout.hpp).
+  /// in row KvarnFp16Row(p) (src/kernels/rocm/kv/kvarn_layout.hpp), and `rec`
+  /// holds its records (src/models/inkling2/kvarn_layout.hpp).
   int plane;
   void* rec;
 };

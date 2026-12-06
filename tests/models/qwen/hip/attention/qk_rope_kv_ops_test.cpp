@@ -28,6 +28,67 @@
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
+#include "tests/support/attention_reference.hpp"
+#include "tests/support/kv_reference.hpp"
+
+namespace kvref = gufo::testing::kv;
+
+static void CheckPreparedCache(
+    const kvref::NormRope& query, const kvref::NormRope& key,
+    std::span<const float> v, std::span<const float> gate,
+    std::span<const float> k_cache, std::span<const float> v_cache,
+    std::span<const std::uint16_t> k_half,
+    std::span<const std::uint16_t> v_half, std::span<const float> output,
+    unsigned layer, unsigned start, unsigned context, unsigned heads,
+    unsigned kv_heads, unsigned dim) {
+  const auto width = kv_heads * dim;
+  const auto rows = v.size() / width;
+  std::vector<float> logical_k(context * width), logical_v(context * width);
+  std::copy(key.value.begin(), key.value.end(),
+            logical_k.begin() + start * width);
+  std::copy(v.begin(), v.end(), logical_v.begin() + start * width);
+  for (unsigned l = 0; l <= layer; ++l)
+    for (unsigned t = 0; t < context; ++t)
+      for (unsigned h = 0; h < kv_heads; ++h)
+        for (unsigned d = 0; d < dim; ++d) {
+          const auto head_major = ((l * kv_heads + h) * context + t) * dim + d;
+          const auto token_major = ((l * context + t) * kv_heads + h) * dim + d;
+          const auto logical = (t * kv_heads + h) * dim + d;
+          if (l != layer || t < start || t >= start + rows) {
+            if (k_cache[head_major] != 0 || v_cache[head_major] != 0 ||
+                k_half[token_major] != 0 || v_half[token_major] != 0)
+              throw std::runtime_error("unwritten KV slot changed");
+            continue;
+          }
+          const auto expected = logical_k[logical];
+          const auto bound = key.bound[logical - start * width];
+          const auto vh = gufo::testing::kvarn::FloatToHalf(logical_v[logical]);
+          if (!kvref::Within(k_cache[head_major], expected, bound) ||
+              !kvref::Within(
+                  gufo::testing::kvarn::HalfToFloat(k_half[token_major]),
+                  expected, bound + kvref::HalfStep(expected)) ||
+              v_cache[head_major] != logical_v[logical] ||
+              v_half[token_major] != vh)
+            throw std::runtime_error("stored KV differs from F32 definition");
+        }
+  for (unsigned t = 0; t < rows; ++t)
+    for (unsigned h = 0; h < heads; ++h) {
+      const auto at = (t * heads + h) * dim;
+      const auto kv = h / (heads / kv_heads) * dim;
+      std::vector<float> row(dim);
+      gufo::tests::attention::ReferenceRow<float>(
+          std::span(query.value).subspan(at, dim), start + t + 1,
+          1.F / std::sqrt(float(dim)),
+          [&](unsigned j) { return logical_k.data() + j * width + kv; },
+          [&](unsigned j) { return logical_v.data() + j * width + kv; },
+          [](unsigned) { return true; }, row);
+      for (unsigned d = 0; d < dim; ++d) {
+        const float expected = row[d] / (1.F + std::exp(-gate[at + d]));
+        if (!kvref::Within(output[at + d], expected, 1e-4F))
+          throw std::runtime_error("KV write and attention differ from F32");
+      }
+    }
+}
 
 // DFlash2 uses in-place Q/K and no target KV-cache outputs. Context injection
 // also uses the key-only path with no query heads.
@@ -63,14 +124,12 @@ void TestNormRoPEWithoutCache() {
               k_fused.data(), nullptr, nullptr, nullptr, nullptr,
               gufo::hip::KvBlockTable{}, 0, position, rows, 0, heads, kv_heads,
               dim, 64, 10000000.0F);
-          const auto check = [](const auto& expected, const auto& actual) {
-            const auto a = expected.CopyToHost(), b = actual.CopyToHost();
-            if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) {
-              throw std::runtime_error("DFlash2 QK norm/RoPE bits differ");
-            }
-          };
-          check(q_ref, q_fused);
-          check(k_ref, k_fused);
+          const kvref::NormRope qr(q, weights, heads, position, 64, 1e7F),
+              kr(k, weights, kv_heads, position, 64, 1e7F);
+          qr.Check(q_ref.CopyToHost());
+          qr.Check(q_fused.CopyToHost());
+          kr.Check(k_ref.CopyToHost());
+          kr.Check(k_fused.CopyToHost());
         }
       }
     }
@@ -242,46 +301,19 @@ void TestFusedQKNormRoPEKvWriteEquivalence() {
   HIP_CHECK(hipMemcpy(res_out_fus.data(), d_out_fus, q_size * sizeof(float),
                       hipMemcpyDeviceToHost));
 
-  for (std::size_t i = 0; i < q_size; ++i) {
-    if (res_q_ref[i] != res_q_fus[i]) {
-      std::cerr << "Fused Q mismatch at " << i << ": " << res_q_ref[i] << " vs "
-                << res_q_fus[i] << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < kv_size; ++i) {
-    if (res_k_ref[i] != res_k_fus[i]) {
-      std::cerr << "Fused K mismatch at " << i << ": " << res_k_ref[i] << " vs "
-                << res_k_fus[i] << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < f32_cache_elems; ++i) {
-    if (res_kc_ref[i] != res_kc_fus[i] || res_vc_ref[i] != res_vc_fus[i]) {
-      std::cerr << "Fused FP32 KV-cache mismatch at " << i << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < f16_cache_elems; ++i) {
-    if (res_kc16_ref[i] != res_kc16_fus[i] ||
-        res_vc16_ref[i] != res_vc16_fus[i]) {
-      std::cerr << "Fused FP16 KV-cache mismatch at " << i << "\n";
-      std::abort();
-    }
-  }
-  float max_out_diff = 0.0F;
-  for (std::size_t i = 0; i < q_size; ++i) {
-    max_out_diff =
-        std::max(max_out_diff, std::abs(res_out_ref[i] - res_out_fus[i]));
-  }
-  std::cout << "FusedQKNormRoPEKvWrite decode: exact Q/K/cache match, max out "
-               "diff "
-            << max_out_diff << "\n";
-  if (max_out_diff >= 1e-4F) {
-    std::cerr << "Fused decode attention output mismatch: " << max_out_diff
-              << "\n";
-    std::abort();
-  }
+  const kvref::NormRope qr(h_q, h_q_w, num_heads, pos, rotary_dim, rope_theta,
+                           eps),
+      kr(h_k, h_k_w, num_kv_heads, pos, rotary_dim, rope_theta, eps);
+  qr.Check(res_q_ref);
+  qr.Check(res_q_fus);
+  kr.Check(res_k_ref);
+  kr.Check(res_k_fus);
+  CheckPreparedCache(qr, kr, h_v, h_gate, res_kc_ref, res_vc_ref, res_kc16_ref,
+                     res_vc16_ref, res_out_ref, layer_idx, pos, max_context,
+                     num_heads, num_kv_heads, head_dim);
+  CheckPreparedCache(qr, kr, h_v, h_gate, res_kc_fus, res_vc_fus, res_kc16_fus,
+                     res_vc16_fus, res_out_fus, layer_idx, pos, max_context,
+                     num_heads, num_kv_heads, head_dim);
 
   HIP_CHECK(hipFree(d_q_ref));
   HIP_CHECK(hipFree(d_k_ref));
@@ -477,46 +509,19 @@ void TestBatchedFusedQKNormRoPEKvWriteEquivalence() {
   HIP_CHECK(hipMemcpy(res_out_fus.data(), d_out_fus, q_size * sizeof(float),
                       hipMemcpyDeviceToHost));
 
-  for (std::size_t i = 0; i < q_size; ++i) {
-    if (res_q_ref[i] != res_q_fus[i]) {
-      std::cerr << "Batched fused Q mismatch at " << i << ": " << res_q_ref[i]
-                << " vs " << res_q_fus[i] << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < kv_size; ++i) {
-    if (res_k_ref[i] != res_k_fus[i]) {
-      std::cerr << "Batched fused K mismatch at " << i << ": " << res_k_ref[i]
-                << " vs " << res_k_fus[i] << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < f32_cache_elems; ++i) {
-    if (res_kc_ref[i] != res_kc_fus[i] || res_vc_ref[i] != res_vc_fus[i]) {
-      std::cerr << "Batched fused FP32 KV-cache mismatch at " << i << "\n";
-      std::abort();
-    }
-  }
-  for (std::size_t i = 0; i < f16_cache_elems; ++i) {
-    if (res_kc16_ref[i] != res_kc16_fus[i] ||
-        res_vc16_ref[i] != res_vc16_fus[i]) {
-      std::cerr << "Batched fused FP16 KV-cache mismatch at " << i << "\n";
-      std::abort();
-    }
-  }
-  float max_out_diff = 0.0F;
-  for (std::size_t i = 0; i < q_size; ++i) {
-    max_out_diff =
-        std::max(max_out_diff, std::abs(res_out_ref[i] - res_out_fus[i]));
-  }
-  std::cout << "BatchedFusedQKNormRoPEKvWrite prefill: exact Q/K/cache match, "
-               "max out diff "
-            << max_out_diff << "\n";
-  if (max_out_diff >= 1e-4F) {
-    std::cerr << "Batched fused prefill attention output mismatch: "
-              << max_out_diff << "\n";
-    std::abort();
-  }
+  const kvref::NormRope qr(h_q, h_q_w, num_heads, start_pos, rotary_dim,
+                           rope_theta, eps),
+      kr(h_k, h_k_w, num_kv_heads, start_pos, rotary_dim, rope_theta, eps);
+  qr.Check(res_q_ref);
+  qr.Check(res_q_fus);
+  kr.Check(res_k_ref);
+  kr.Check(res_k_fus);
+  CheckPreparedCache(qr, kr, h_v, h_gate, res_kc_ref, res_vc_ref, res_kc16_ref,
+                     res_vc16_ref, res_out_ref, layer_idx, start_pos,
+                     max_context, num_heads, num_kv_heads, head_dim);
+  CheckPreparedCache(qr, kr, h_v, h_gate, res_kc_fus, res_vc_fus, res_kc16_fus,
+                     res_vc16_fus, res_out_fus, layer_idx, start_pos,
+                     max_context, num_heads, num_kv_heads, head_dim);
 
   HIP_CHECK(hipFree(d_q_ref));
   HIP_CHECK(hipFree(d_k_ref));

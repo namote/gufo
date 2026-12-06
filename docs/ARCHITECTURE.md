@@ -172,7 +172,7 @@ is created when its first kernel moves in:
 | `rope/` | RoPE, YaRN scaling |
 | `moe/` | Router top-k, gather, routed GEMM/GEMV, combine |
 | `recurrent/` | Gated DeltaNet, SSM convolution, history |
-| `kv/` | K/V stores: FP16, KVarN, block table |
+| `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
 | `epilogue/` | The add-term (section 5), activations, residual and mixer epilogues |
 | `sampling/` | Argmax, log-softmax, candidate selection |
 

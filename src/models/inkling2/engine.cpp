@@ -3180,7 +3180,6 @@ std::unique_ptr<Engine> Engine::Create(
     e->capacities_ = core::Capacities::FromRows(
         sessions.value_or(kMaxVerifyRows), e->ubatch_, 0, max_context);
     e->kv_ = kv;
-    e->kvarn_ = KvarnFormatOf(kv);
     std::string why;
     auto bound = Inkling2Weights::Bind(*reader, &why);
     if (!bound) {
@@ -3188,6 +3187,10 @@ std::unique_ptr<Engine> Engine::Create(
         *error = "inkling2: " + why;
       return nullptr;
     }
+    if (IsKvarn(kv) && !gufo::hip::KvarnSupportsHeadDim(bound->config.head_dim *
+                                                        kKvarnHeadsPerRecord))
+      throw std::invalid_argument("unsupported paired KVarN record width");
+    e->kvarn_ = KvarnFormatOf(kv);
     e->weights_ = std::move(*bound);
     if (dense == DensePrecision::kQ8_0)
       e->dense_q8_tensors_ = RetypeDenseToQ8_0(e->weights_);

@@ -31,6 +31,7 @@ constexpr std::uint32_t kCompactSnapshotVersion = 1;
 // the groups before it, then the valid FP16 sink and tail rows
 // (KvarnRowsAt), [K, V][layer][row][kv_width].
 constexpr std::uint32_t kCompactSnapshotKvarnVersion = 3;
+constexpr std::uint32_t kCompactSnapshotKvarnWidthVersion = 4;
 constexpr std::size_t kCompactSnapshotHeaderBytes = 80;
 
 std::size_t CheckedMultiply(std::size_t left, std::size_t right) {
@@ -98,7 +99,7 @@ std::size_t SizeFromU64(std::uint64_t value) {
 
 struct CompactSnapshotLayout {
   std::uint32_t attention_layers{0};
-  std::uint32_t kv_width{0};
+  std::uint32_t kv_width{0}, head_dim{0};
   std::uint32_t max_context{0};
   std::uint32_t valid_context{0};
   QwenKvCacheStorage kv_storage{QwenKvCacheStorage::kFp32};
@@ -132,10 +133,11 @@ CompactSnapshotLayout MakeCompactSnapshotLayout(
     QwenKvCacheStorage kv_storage,
     QwenRecurrentStateStorage recurrent_state_storage,
     std::size_t conv_elements, std::size_t deltanet_elements,
-    std::size_t image_count = 0, std::uint32_t kvarn_base = 0) {
+    std::size_t image_count, std::uint32_t kvarn_base, unsigned head_dim) {
   CompactSnapshotLayout layout{
       .attention_layers = attention_layers,
       .kv_width = kv_width,
+      .head_dim = head_dim,
       .max_context = max_context,
       .valid_context = valid_context,
       .kv_storage = kv_storage,
@@ -158,12 +160,17 @@ CompactSnapshotLayout MakeCompactSnapshotLayout(
   layout.conv_offset =
       CheckedSum(layout.v_offset, layout.live_kv_bytes_per_plane);
   if (const int bits = KvarnValueBits(kv_storage); bits != 0) {
+    if (!KvarnSupportsHeadDim(head_dim) || kv_width % head_dim)
+      throw std::invalid_argument("invalid snapshot KVarN head geometry");
     layout.live_kv_elements_per_plane = 0;
     layout.live_kv_bytes_per_plane = 0;
     layout.kvarn_base = kvarn_base;
     layout.kvarn_rows = KvarnRowsAt(valid_context, kvarn_base);
     layout.kvarn_record_row =
-        CheckedMultiply(kv_width / kKvarnHeadDim, KvarnRecord(bits).bytes) /
+        CheckedMultiply(
+            kv_width / head_dim,
+            KvarnRecord(bits, KvarnValueOrder::kChannelMajor, 4, head_dim)
+                .bytes) /
         kKvarnGroupTokens;
     const std::size_t line = CheckedMultiply(kv_width, sizeof(std::uint16_t));
     layout.kvarn_record_offset = layout.k_offset;
@@ -212,12 +219,16 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
           static_cast<std::uint32_t>(QwenRecurrentStateStorage::kFp16)) {
     throw std::invalid_argument("Qwen compact snapshot precision is invalid");
   }
-  // KVarN payloads are version 3 and only they are; offset 76 is their
-  // tail base and reserved otherwise.
+  // V3 uses the original eight-channel lane tile. V4 stores the head width
+  // at offset 40, which was zero for KVarN. Both keep the tail base at 76.
   const bool kvarn =
       KvarnValueBits(static_cast<QwenKvCacheStorage>(kv_storage_value)) != 0;
   const auto kvarn_base = GetLittleEndian<std::uint32_t>(payload, 76);
-  if ((kvarn ? version != kCompactSnapshotKvarnVersion
+  const bool has_width = kvarn && version == kCompactSnapshotKvarnWidthVersion;
+  const auto stored_shape = GetLittleEndian<std::uint64_t>(payload, 40);
+  if (has_width && stored_shape > UINT32_MAX)
+    throw std::invalid_argument("invalid snapshot KVarN head width");
+  if ((kvarn ? !has_width && version != kCompactSnapshotKvarnVersion
              : version != kCompactSnapshotVersion && version != 2) ||
       image_count > GetLittleEndian<std::uint32_t>(payload, 28) ||
       (version == 1 && image_count != 0) ||
@@ -236,11 +247,11 @@ CompactSnapshotLayout ParseCompactSnapshotLayout(
       static_cast<QwenRecurrentStateStorage>(recurrent_storage_value),
       SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 48)),
       SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 56)), image_count,
-      kvarn_base);
+      kvarn_base,
+      has_width ? static_cast<unsigned>(stored_shape) : KvarnTileWidth(8));
   if (kvarn && !KvarnRestoredTail(layout.valid_context, layout.kvarn_rows))
     throw std::invalid_argument("Qwen compact snapshot KVarN rows are invalid");
-  if (layout.live_kv_elements_per_plane !=
-          SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 40)) ||
+  if ((!has_width && layout.live_kv_elements_per_plane != stored_shape) ||
       layout.total_bytes !=
           SizeFromU64(GetLittleEndian<std::uint64_t>(payload, 64)) ||
       layout.total_bytes != payload.size()) {
@@ -300,7 +311,7 @@ std::size_t QwenGpuSnapshot::CompactPayloadBytes() const {
              kv_storage_, recurrent_state_storage_,
              CheckedMultiply(recurrent_layers, conv_elements_per_layer_),
              CheckedMultiply(recurrent_layers, deltanet_elements_per_layer_),
-             vision_layout_.images.size(), CompactKvarnBase())
+             vision_layout_.images.size(), CompactKvarnBase(), head_dim_)
       .total_bytes;
 }
 
@@ -319,7 +330,7 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       recurrent_state_storage_,
       CheckedMultiply(recurrent_layers, conv_elements_per_layer_),
       CheckedMultiply(recurrent_layers, deltanet_elements_per_layer_),
-      vision_layout_.images.size(), CompactKvarnBase());
+      vision_layout_.images.size(), CompactKvarnBase(), head_dim_);
   if (destination.size() != layout.total_bytes) {
     throw std::invalid_argument(
         "Qwen compact snapshot destination size is invalid");
@@ -330,11 +341,13 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
               std::uint8_t{0});
   std::copy(kCompactSnapshotMagic.begin(), kCompactSnapshotMagic.end(),
             destination.begin());
-  PutLittleEndian<std::uint32_t>(destination, 8,
-                                 kvarn_bytes_ != 0
-                                     ? kCompactSnapshotKvarnVersion
-                                 : vision_layout_.images.empty() ? 1U
-                                                                 : 2U);
+  PutLittleEndian<std::uint32_t>(
+      destination, 8,
+      kvarn_bytes_ != 0
+          ? (head_dim_ == KvarnTileWidth(8) ? kCompactSnapshotKvarnVersion
+                                            : kCompactSnapshotKvarnWidthVersion)
+      : vision_layout_.images.empty() ? 1U
+                                      : 2U);
   PutLittleEndian<std::uint32_t>(destination, 76, layout.kvarn_base);
   PutLittleEndian<std::uint32_t>(destination, 72, vision_layout_.images.size());
   PutLittleEndian<std::uint32_t>(
@@ -349,7 +362,9 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
       destination, 36, static_cast<std::uint32_t>(recurrent_state_storage_));
   PutLittleEndian<std::uint64_t>(
       destination, 40,
-      static_cast<std::uint64_t>(layout.live_kv_elements_per_plane));
+      kvarn_bytes_ && head_dim_ != KvarnTileWidth(8)
+          ? head_dim_
+          : static_cast<std::uint64_t>(layout.live_kv_elements_per_plane));
   PutLittleEndian<std::uint64_t>(
       destination, 48, static_cast<std::uint64_t>(layout.conv_elements));
   PutLittleEndian<std::uint64_t>(
@@ -702,9 +717,10 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     CheckedAdd(
         KvarnFp16Bytes(layers, config.num_key_value_heads, config.head_dim),
         &state);
-    AddAllocation(KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
-                                       config.num_key_value_heads),
-                  sizeof(float), &scratch);
+    AddAllocation(
+        KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
+                             config.num_key_value_heads, config.head_dim),
+        sizeof(float), &scratch);
     AddAllocation(
         CheckedMultiply(2 * KvarnStagingRows(static_cast<std::uint32_t>(batch)),
                         kv),
@@ -800,6 +816,7 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
   snapshot->num_layers_ = config_.num_layers;
   snapshot->attention_layers_ = config_.FullAttentionLayerCount();
   snapshot->full_attention_interval_ = config_.full_attention_interval;
+  snapshot->head_dim_ = config_.head_dim;
   snapshot->kv_width_ = config_.num_key_value_heads * config_.head_dim;
   snapshot->max_context_ = max_context_;
   snapshot->valid_context_ = valid_context;
@@ -928,7 +945,9 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
       config_.SsmValueSize());
   if (snapshot.valid_context_ > max_context_ ||
       snapshot.attention_layers_ != attention_layers ||
-      snapshot.kv_width_ != kv_width || snapshot.max_context_ != max_context_ ||
+      snapshot.kv_width_ != kv_width ||
+      (UsesKvarn() && snapshot.head_dim_ != config_.head_dim) ||
+      snapshot.max_context_ != max_context_ ||
       snapshot.kv_storage_ != policy_.kv_cache_storage ||
       snapshot.recurrent_state_storage_ != policy_.recurrent_state_storage ||
       snapshot.conv_elements_ != conv_elements ||
@@ -1014,7 +1033,9 @@ void QwenGpuArena::RestoreCompactSnapshot(
   if (layout.valid_context != expected_valid_context ||
       layout.valid_context > max_context_ ||
       layout.attention_layers != attention_layers ||
-      layout.kv_width != kv_width || layout.max_context != max_context_ ||
+      layout.kv_width != kv_width ||
+      (UsesKvarn() && layout.head_dim != config_.head_dim) ||
+      layout.max_context != max_context_ ||
       layout.kv_storage != policy_.kv_cache_storage ||
       layout.recurrent_state_storage != policy_.recurrent_state_storage ||
       layout.conv_elements != conv_elements ||
@@ -1252,7 +1273,8 @@ void QwenGpuArena::AllocateKvarn() {
   if (!KvarnSupportsGeometry(config_.num_attention_heads,
                              config_.num_key_value_heads, config_.head_dim))
     throw std::invalid_argument(
-        "KVarN attention KV needs six queries per KV head of width 256");
+        "KVarN attention KV needs six queries per KV head with a supported "
+        "wave tile width");
   kvarn_.value_bits = KvarnValueBits(policy_.kv_cache_storage);
   kvarn_.plane_elements = static_cast<std::size_t>(layers) * kKvarnFp16Tokens *
                           config_.num_key_value_heads * config_.head_dim;
@@ -1261,18 +1283,21 @@ void QwenGpuArena::AllocateKvarn() {
   HIP_CHECK(hipMalloc(&kvarn_.d_rows, bytes));
   // Masked rows of a short sink are multiplied by zero: keep them finite.
   HIP_CHECK(hipMemset(kvarn_.d_rows, 0, bytes));
-  kvarn_.scratch_elements = KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
-                                                 config_.num_key_value_heads);
-  HIP_CHECK(
-      hipMalloc(&kvarn_.d_scratch, kvarn_.scratch_elements * sizeof(float)));
+  kvarn_.scratch_elements =
+      KvarnScratchElements(kKvarnMaxRows, kKvarnMaxSplits,
+                           config_.num_key_value_heads, config_.head_dim);
+  if (kvarn_.scratch_elements) {
+    HIP_CHECK(
+        hipMalloc(&kvarn_.d_scratch, kvarn_.scratch_elements * sizeof(float)));
+    HIP_CHECK(hipMalloc(&kvarn_.d_counters,
+                        config_.num_key_value_heads * sizeof(unsigned)));
+    HIP_CHECK(hipMemset(kvarn_.d_counters, 0,
+                        config_.num_key_value_heads * sizeof(unsigned)));
+  }
   kvarn_.staging_elements = 2 * KvarnStagingRows(max_batch_) *
                             config_.num_key_value_heads * config_.head_dim;
   HIP_CHECK(hipMalloc(&kvarn_.d_staging,
                       kvarn_.staging_elements * sizeof(std::uint16_t)));
-  HIP_CHECK(hipMalloc(&kvarn_.d_counters,
-                      config_.num_key_value_heads * sizeof(unsigned)));
-  HIP_CHECK(hipMemset(kvarn_.d_counters, 0,
-                      config_.num_key_value_heads * sizeof(unsigned)));
   kvarn_.tail = {};
 }
 
@@ -1281,6 +1306,7 @@ KvarnKvView QwenGpuArena::GetKvarnView() const noexcept {
     return {};
   return {.value_bits = kvarn_.value_bits,
           .kv_heads = config_.num_key_value_heads,
+          .head_dim = config_.head_dim,
           .records = reinterpret_cast<std::uint8_t*>(kv_pool_->plane_data(0)),
           .records_layer_pitch = kv_pool_->geometry().layer_pitch(0),
           .blocks = d_kv_block_table_,

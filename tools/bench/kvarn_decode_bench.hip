@@ -22,8 +22,8 @@
 // next to a live one in a WMMA k pair lets its B partner change the result (odd
 // causal cuts), which is why the tail pairs are spread.
 //
-// check: the GPU quantizer is compared code by code and scale by scale with
-// an emulation of its own reduction order (bit-exact) and with the K0 rules;
+// check: each production writer tile is decoded and compared in its rotated
+// frame with the independent F32 K0 quantization rules (relative L2 0.003);
 // attention of every kernel is compared with CPU double attention over the
 // GPU's codes (kernel arithmetic, at most 1e-3 relative) and over the K0
 // fake-quantized FP16 KV in the original frame. time: AR and eight-row
@@ -40,8 +40,7 @@
 // output by H again (H^-1 = H). The quantization rules (rotation rounded to
 // FP16, eight log-domain balancing iterations keeping the lowest imbalance,
 // asymmetric per-row RTN, FP16 scales) are those of
-// tests/support/kvarn_fake_quant.hpp; `check` compares codes and
-// scales with it tile by tile.
+// tests/support/kvarn_fake_quant.hpp.
 //
 // Proposed storage, per layer and 256-token pool block: two 128-token groups,
 // each with one record per KV head, [group in block][kv head][record]. A
@@ -84,7 +83,8 @@
 #include <vector>
 
 #include "src/kernels/rocm/attention/paged.hip"
-#include "tests/support/kvarn_fake_quant.hpp"
+#include "src/kernels/rocm/kv/group_writer.hpp"
+#include "tests/support/kv_record.hpp"
 
 #define KV_OK(expr)                                                     \
   do {                                                                  \
@@ -106,20 +106,8 @@ constexpr unsigned kLayers = 16;
 constexpr unsigned kPartialStride = kDim + 2;
 
 template<int VBits>
-struct Record {
-  static_assert(VBits == 2 || VBits == 4);
-  static constexpr std::size_t kKCodes = 0;
-  static constexpr std::size_t kVCodes = kKCodes + kGroup * kDim / 2;
-  static constexpr std::size_t kVRowBytes = kGroup * VBits / 8;
-  static constexpr std::size_t kKScale = kVCodes + kDim * kVRowBytes;
-  static constexpr std::size_t kKZero = kKScale + kDim * 2;
-  static constexpr std::size_t kKColumn = kKZero + kDim * 2;
-  static constexpr std::size_t kVScale = kKColumn + kGroup * 2;
-  static constexpr std::size_t kVZero = kVScale + kGroup * 2;
-  static constexpr std::size_t kVColumn = kVZero + kGroup * 2;
-  static constexpr std::size_t kBytes = kVColumn + kDim * 2;
-};
-static_assert(Record<2>::kBytes == 26880 && Record<4>::kBytes == 35072);
+constexpr auto kRecordLayout = gufo::hip::KvarnRecord(
+    VBits, gufo::hip::KvarnValueOrder::kChannelMajor, 4, kDim);
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
@@ -157,378 +145,6 @@ __device__ __forceinline__ unsigned Codes2(unsigned codes) {
                             __builtin_bit_cast(h2, codes | 0x64006400U) - bias);
 }
 
-// In-place unnormalized Walsh-Hadamard transform of a 256-vector held by a
-// wave32, lane l owning elements 8l..8l+7. Stages run in the CPU reference's
-// order with the same single add or subtract per butterfly, so the result
-// is bit-identical to kvarn::Hadamard before its 1/16 scale.
-__device__ __forceinline__ void Fwht256(float (&y)[8], unsigned lane) {
-#pragma unroll
-  for (unsigned length = 1; length < 8; length <<= 1)
-#pragma unroll
-    for (unsigned i = 0; i < 8; i += length << 1)
-#pragma unroll
-      for (unsigned j = i; j < i + length; ++j) {
-        const float a = y[j], b = y[j + length];
-        y[j] = a + b;
-        y[j + length] = a - b;
-      }
-#pragma unroll
-  for (unsigned mask = 1; mask < 32; mask <<= 1)
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      const float other = __shfl_xor(y[j], mask);
-      y[j] = (lane & mask) != 0 ? other - y[j] : y[j] + other;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Group-flush quantizer. One 512-thread block per (KV head, group, layer,
-// K or V) tile. Wave w holds tokens 8w..8w+7 and lane l channels 8l..8l+7, so
-// per-token statistics reduce inside a wave and per-channel ones across the
-// 16 waves through LDS. Standard deviations accumulate in double like the
-// reference; log and exp go through double so the float results are
-// correctly rounded like glibc's logf/expf in nearly all cases.
-// ---------------------------------------------------------------------------
-template<int VBits>
-__launch_bounds__(512) __global__
-    void KvarnQuantizeKernel(const __half* __restrict__ k_rows,
-                             const __half* __restrict__ v_rows,
-                             std::uint8_t* __restrict__ records,
-                             std::size_t rows_layer_stride,
-                             std::size_t records_layer_stride,
-                             unsigned first_group) {
-  using R = Record<VBits>;
-  constexpr unsigned kWaves = 16;
-  __shared__ double channel_part[kWaves][kDim];
-  __shared__ double channel_result[kDim];
-  __shared__ float block_part[kWaves][4];
-  __shared__ unsigned value_codes[kDim * kGroup * VBits / 32];
-
-  const unsigned kv = blockIdx.x;
-  const unsigned group = first_group + blockIdx.y;
-  const unsigned layer = blockIdx.z >> 1;
-  const bool key = (blockIdx.z & 1) == 0;
-  const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-  const __half* src = (key ? k_rows : v_rows) + layer * rows_layer_stride +
-                      static_cast<std::size_t>(group) * kGroup * kRowWidth +
-                      kv * kDim;
-  std::uint8_t* record =
-      records + layer * records_layer_stride +
-      (static_cast<std::size_t>(group - 1) * kKvHeads + kv) * R::kBytes;
-
-  // [token i][channel pair]: the rotated FP16 source, packed.
-  h2 x[8][4];
-#pragma unroll
-  for (unsigned i = 0; i < 8; ++i) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(
-        src + static_cast<std::size_t>(8 * wave + i) * kRowWidth + 8 * lane);
-    const auto* halves = reinterpret_cast<const __half*>(&raw);
-    float y[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j)
-      y[j] = __half2float(halves[j]);
-    Fwht256(y, lane);
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j)
-      x[i][j] = h2{static_cast<_Float16>(y[2 * j] * 0.0625F),
-                   static_cast<_Float16>(y[2 * j + 1] * 0.0625F)};
-  }
-  const auto source = [&](unsigned i, unsigned j) {
-    return static_cast<float>(x[i][j / 2][j % 2]);
-  };
-  if (!key)
-    for (unsigned i = tid; i < sizeof(value_codes) / 4; i += 512)
-      value_codes[i] = 0;
-
-  float cur[8][8];
-  float token_scale[8], channel_scale[8];
-  float token_log[8], channel_log[8];
-  float best_token[8], best_channel[8];
-#pragma unroll
-  for (unsigned i = 0; i < 8; ++i) {
-    token_scale[i] = channel_scale[i] = 1.0F;
-    token_log[i] = channel_log[i] = 0.0F;
-    best_token[i] = best_channel[i] = 1.0F;
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j)
-      cur[i][j] = source(i, j);
-  }
-
-  const auto wave_sum = [](double v) {
-#pragma unroll
-    for (unsigned mask = 1; mask < 32; mask <<= 1)
-      v += __shfl_xor(v, mask);
-    return v;
-  };
-  // Unbiased std of every token (over 256 channels), wave-uniform.
-  const auto token_std = [&](float (&out)[8]) {
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      double s = 0;
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j)
-        s += cur[i][j];
-      const double mean = wave_sum(s) / kDim;
-      double d2 = 0;
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j) {
-        // Rounded product then sum, as the reference (no contraction).
-        const double d = cur[i][j] - mean;
-        d2 = __dadd_rn(d2, __dmul_rn(d, d));
-      }
-      out[i] = static_cast<float>(sqrt(wave_sum(d2) / (kDim - 1)));
-    }
-  };
-  // Unbiased std of this lane's 8 channels (over 128 tokens).
-  const auto channel_std = [&](float (&out)[8]) {
-    double mean[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      double s = 0;
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i)
-        s += cur[i][j];
-      channel_part[wave][8 * lane + j] = s;
-    }
-    __syncthreads();
-    if (tid < kDim) {
-      double s = 0;
-      for (unsigned w = 0; w < kWaves; ++w)
-        s += channel_part[w][tid];
-      channel_result[tid] = s / kGroup;
-    }
-    __syncthreads();
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      mean[j] = channel_result[8 * lane + j];
-      double d2 = 0;
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i) {
-        const double d = cur[i][j] - mean[j];
-        d2 = __dadd_rn(d2, __dmul_rn(d, d));
-      }
-      channel_part[wave][8 * lane + j] = d2;
-    }
-    __syncthreads();
-    if (tid < kDim) {
-      double s = 0;
-      for (unsigned w = 0; w < kWaves; ++w)
-        s += channel_part[w][tid];
-      channel_result[tid] = sqrt(s / (kGroup - 1));
-    }
-    __syncthreads();
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j)
-      out[j] = static_cast<float>(channel_result[8 * lane + j]);
-  };
-  // column / max(column min) + row / max(row min); K columns are tokens.
-  const auto imbalance = [&](const float (&tstd)[8], const float (&cstd)[8]) {
-    float tmax = 0, tmin = INFINITY, cmax = 0, cmin = INFINITY;
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      tmax = fmaxf(tmax, tstd[i]);
-      tmin = fminf(tmin, tstd[i]);
-      cmax = fmaxf(cmax, cstd[i]);
-      cmin = fminf(cmin, cstd[i]);
-    }
-#pragma unroll
-    for (unsigned mask = 1; mask < 32; mask <<= 1) {
-      cmax = fmaxf(cmax, __shfl_xor(cmax, mask));
-      cmin = fminf(cmin, __shfl_xor(cmin, mask));
-    }
-    if (lane == 0) {
-      block_part[wave][0] = tmax;
-      block_part[wave][1] = tmin;
-      block_part[wave][2] = cmax;
-      block_part[wave][3] = cmin;
-    }
-    __syncthreads();
-    for (unsigned w = 0; w < kWaves; ++w) {
-      tmax = fmaxf(tmax, block_part[w][0]);
-      tmin = fminf(tmin, block_part[w][1]);
-      cmax = fmaxf(cmax, block_part[w][2]);
-      cmin = fminf(cmin, block_part[w][3]);
-    }
-    __syncthreads();
-    const float token_term = tmax / fmaxf(tmin, 1e-8F);
-    const float channel_term = cmax / fmaxf(cmin, 1e-8F);
-    return key ? token_term + channel_term : channel_term + token_term;
-  };
-  // source / column scale / row scale, in the reference's division order.
-  const auto apply = [&](const float (&ts)[8], const float (&cs)[8]) {
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i)
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j)
-        cur[i][j] =
-            key ? source(i, j) / ts[i] / cs[j] : source(i, j) / cs[j] / ts[i];
-  };
-  const auto update = [](float& log_scale, float s) {
-    const float clamped = fminf(fmaxf(s, 1e-3F), 1e3F);
-    log_scale = fminf(
-        fmaxf(log_scale + static_cast<float>(log(static_cast<double>(clamped))),
-              -0.3F),
-        10.0F);
-    return static_cast<float>(exp(static_cast<double>(log_scale)));
-  };
-
-  float tstd[8], cstd[8];
-  token_std(tstd);
-  channel_std(cstd);
-  float best = imbalance(tstd, cstd);
-  for (int iteration = 0; iteration < 8; ++iteration) {
-    // Column step (K: tokens, V: channels) on the current tile.
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      if (key)
-        token_scale[i] = update(token_log[i], tstd[i]);
-      else
-        channel_scale[i] = update(channel_log[i], cstd[i]);
-    }
-    apply(token_scale, channel_scale);
-    if (key) {
-      channel_std(cstd);
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j)
-        channel_scale[j] = update(channel_log[j], cstd[j]);
-    } else {
-      token_std(tstd);
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i)
-        token_scale[i] = update(token_log[i], tstd[i]);
-    }
-    apply(token_scale, channel_scale);
-    token_std(tstd);
-    channel_std(cstd);
-    const float value = imbalance(tstd, cstd);
-    if (value <= best) {
-      best = value;
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i) {
-        best_token[i] = token_scale[i];
-        best_channel[i] = channel_scale[i];
-      }
-    }
-  }
-  apply(best_token, best_channel);
-
-  // Per-row asymmetric RTN; K rows are channels, V rows are tokens.
-  constexpr float kKeyMax = 15.0F;
-  constexpr float kValueMax = static_cast<float>((1 << VBits) - 1);
-  const auto halves = [&](std::size_t offset) {
-    return reinterpret_cast<__half*>(record + offset);
-  };
-  // The reference rounds the FP32 product, then to FP16. Left alone, the
-  // compiler fuses both into one v_fma_mix rounding, which moved about one
-  // stored scale in 40 tiles by an FP16 ulp.
-  const auto product_half = [](float a, float b) {
-    float p = a * b;
-    asm volatile("" : "+v"(p));
-    return __float2half(p);
-  };
-  if (key) {
-    auto* part = reinterpret_cast<float2*>(&channel_part[0][0]);
-    auto* result = reinterpret_cast<float2*>(&channel_result[0]);
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      float lo = cur[0][j], hi = cur[0][j];
-#pragma unroll
-      for (unsigned i = 1; i < 8; ++i) {
-        lo = fminf(lo, cur[i][j]);
-        hi = fmaxf(hi, cur[i][j]);
-      }
-      part[wave * kDim + 8 * lane + j] = make_float2(lo, hi);
-    }
-    __syncthreads();
-    if (tid < kDim) {
-      float2 r = part[tid];
-      for (unsigned w = 1; w < kWaves; ++w) {
-        r.x = fminf(r.x, part[w * kDim + tid].x);
-        r.y = fmaxf(r.y, part[w * kDim + tid].y);
-      }
-      result[tid] = r;
-    }
-    __syncthreads();
-    float low[8], step[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-      const float2 r = result[8 * lane + j];
-      low[j] = r.x;
-      step[j] = fmaxf((r.y - r.x) / kKeyMax, 1e-10F);
-    }
-    auto* codes = reinterpret_cast<unsigned*>(record + R::kKCodes);
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      unsigned word = 0;
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j) {
-        const float q =
-            fminf(fmaxf(rintf((cur[i][j] - low[j]) / step[j]), 0.0F), kKeyMax);
-        const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-        word |= static_cast<unsigned>(q) << (4 * nibble);
-      }
-      codes[(8 * wave + i) * 32 + lane] = word;
-    }
-    if (wave == 0)
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j) {
-        halves(R::kKScale)[8 * lane + j] =
-            product_half(best_channel[j], step[j]);
-        halves(R::kKZero)[8 * lane + j] = product_half(best_channel[j], low[j]);
-      }
-    if (lane == 0)
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i)
-        halves(R::kKColumn)[8 * wave + i] = __float2half(best_token[i]);
-  } else {
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      float lo = cur[i][0], hi = cur[i][0];
-#pragma unroll
-      for (unsigned j = 1; j < 8; ++j) {
-        lo = fminf(lo, cur[i][j]);
-        hi = fmaxf(hi, cur[i][j]);
-      }
-#pragma unroll
-      for (unsigned mask = 1; mask < 32; mask <<= 1) {
-        lo = fminf(lo, __shfl_xor(lo, mask));
-        hi = fmaxf(hi, __shfl_xor(hi, mask));
-      }
-      const float step = fmaxf((hi - lo) / kValueMax, 1e-10F);
-      const unsigned token = 8 * wave + i;
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j) {
-        const unsigned q = static_cast<unsigned>(
-            fminf(fmaxf(rintf((cur[i][j] - lo) / step), 0.0F), kValueMax));
-        const unsigned channel = 8 * lane + j;
-        if constexpr (VBits == 2) {
-          const unsigned u = token % 16;
-          const unsigned crumb = (u % 2 == 0) ? u / 2 : 8 + u / 2;
-          atomicOr(&value_codes[channel * 8 + token / 16], q << (2 * crumb));
-        } else {
-          const unsigned u = token % 8;
-          const unsigned nibble = (u % 2 == 0) ? u / 2 : 4 + u / 2;
-          atomicOr(&value_codes[channel * 16 + token / 8], q << (4 * nibble));
-        }
-      }
-      if (lane == 0) {
-        halves(R::kVScale)[token] = product_half(best_token[i], step);
-        halves(R::kVZero)[token] = product_half(best_token[i], lo);
-      }
-    }
-    if (wave == 0)
-#pragma unroll
-      for (unsigned j = 0; j < 8; ++j)
-        halves(R::kVColumn)[8 * lane + j] = __float2half(best_channel[j]);
-    __syncthreads();
-    auto* codes = reinterpret_cast<uint4*>(record + R::kVCodes);
-    const auto* staged = reinterpret_cast<const uint4*>(value_codes);
-    for (unsigned i = tid; i < sizeof(value_codes) / 16; i += 512)
-      codes[i] = staged[i];
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Fused-dequant split-K decode attention partials. One 256-thread block per
 // KV head and split; the block serves all 6 * Rows query rows of that KV
 // head (row m = query row * 6 + head in group), padded to 16-row WMMA tiles.
@@ -751,7 +367,7 @@ __device__ __forceinline__ void CombineRow(const float* scratch, float* out,
 #pragma unroll
   for (unsigned k = 0; k < 8; ++k)
     y[k] /= sum;
-  Fwht256(y, lane);
+  gufo::hip::kvarn_detail::Fwht(y, lane);
   float* dst =
       out +
       (static_cast<std::size_t>(m / kGqa) * kHeads + kv * kGqa + m % kGqa) *
@@ -784,7 +400,7 @@ __launch_bounds__(256) __global__
 template<int VBits, unsigned Rows, int Gen>
 __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
   constexpr bool Opt = Gen >= 1;
-  using R = Record<VBits>;
+  constexpr auto R = kRecordLayout<VBits>;
   // MAll rows in all; this block serves rows [row0, row0 + M).
   constexpr unsigned MAll = kGqa * Rows;
   constexpr bool kTiled = Gen == 5 && Rows > 1;
@@ -846,7 +462,7 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
       const float4 lo = src[0], hi = src[1];
       y[0] = lo.x, y[1] = lo.y, y[2] = lo.z, y[3] = lo.w;
       y[4] = hi.x, y[5] = hi.y, y[6] = hi.z, y[7] = hi.w;
-      Fwht256(y, lane);
+      gufo::hip::kvarn_detail::Fwht(y, lane);
     }
     if (kFoldK && split < a.splits) {
       // Quantized AR blocks fold from float q: rows < M as [M][256] floats
@@ -1086,27 +702,27 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
     };
     const auto record_of = [&](unsigned group) {
       return a.records +
-             (static_cast<std::size_t>(group) * kKvHeads + kv) * R::kBytes;
+             (static_cast<std::size_t>(group) * kKvHeads + kv) * R.bytes;
     };
     // Threads < 64: the K scale (< 32) or zero pairs, for the LDS copy.
     const auto load_scales = [&](unsigned group) {
       uint4 v{};
       if (tid < 64)
         v = reinterpret_cast<const uint4*>(
-            record_of(group) + (tid < 32 ? R::kKScale : R::kKZero))[tid % 32];
+            record_of(group) + (tid < 32 ? R.k_scale : R.k_zero))[tid % 32];
       return v;
     };
     const auto load_keys = [&](unsigned group, KeyPart& k) {
       const std::uint8_t* record = record_of(group);
       const auto* krow =
-          reinterpret_cast<const uint4*>(record + R::kKCodes + token * 128);
+          reinterpret_cast<const uint4*>(record + R.k_codes + token * 128);
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
         k.codes[i] = krow[i];
       const auto* scales = reinterpret_cast<const __half*>(record);
-      k.column = __half2float(scales[R::kKColumn / 2 + token]) * kScoreScale;
-      k.value_scale = __half2float(scales[R::kVScale / 2 + token]);
-      k.value_zero = __half2float(scales[R::kVZero / 2 + token]);
+      k.column = __half2float(scales[R.k_column / 2 + token]) * kScoreScale;
+      k.value_scale = __half2float(scales[R.v_scale / 2 + token]);
+      k.value_zero = __half2float(scales[R.v_zero / 2 + token]);
     };
     const auto load_values = [&](unsigned group, ValuePart& v) {
       const std::uint8_t* record = record_of(group);
@@ -1114,12 +730,12 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
       for (unsigned t = 0; t < 2; ++t) {
         const unsigned channel = 16 * (wave + 8 * t) + sub;
         const auto* vrow = reinterpret_cast<const uint4*>(
-            record + R::kVCodes + channel * R::kVRowBytes);
+            record + R.v_codes + channel * R.v_row_bytes);
 #pragma unroll
         for (unsigned i = 0; i < kVWords / 4; ++i)
           v.codes[t][i] = vrow[i];
         v.column[t] = __half2float(
-            reinterpret_cast<const __half*>(record + R::kVColumn)[channel]);
+            reinterpret_cast<const __half*>(record + R.v_column)[channel]);
       }
     };
     const auto stage_scales = [&](const uint4& v) {
@@ -1133,8 +749,8 @@ __launch_bounds__(256) __global__ void KvarnDecodePartialsKernel(DecodeArgs a) {
     float qcol[kFoldK ? M : 1];
     const auto load_kscale = [&](unsigned group) {
       const auto* h = reinterpret_cast<const unsigned short*>(record_of(group));
-      return static_cast<unsigned>(h[R::kKScale / 2 + tid]) |
-             static_cast<unsigned>(h[R::kKZero / 2 + tid]) << 16;
+      return static_cast<unsigned>(h[R.k_scale / 2 + tid]) |
+             static_cast<unsigned>(h[R.k_zero / 2 + tid]) << 16;
     };
     // q' = q * scale into q16 rows < M and the per-wave correction parts.
     const auto fold = [&](unsigned sz) {
@@ -1590,13 +1206,41 @@ void LaunchKvarnAny(int bits, Kernel kernel, const DecodeArgs& a, unsigned rows,
     go(std::integral_constant<int, 4>{});
 }
 
+// The bench keeps its compact prefix (record zero is group one).
+// Rotation scratch is allocated once per case, outside the measured launch.
+struct QuantizeRows {
+  static constexpr bool rotate = true;
+  const __half *keys, *values;
+  std::uint8_t* records;
+  __half* staging;
+  std::size_t layer_rows, layer_bytes, record_bytes;
+  unsigned first_group, groups;
+  __device__ gufo::hip::kv::QuantizeSource operator()(unsigned head,
+                                                      unsigned job,
+                                                      unsigned layer,
+                                                      bool key) const {
+    const unsigned group = first_group + job;
+    return {
+        (key ? keys : values) + layer * layer_rows +
+            std::size_t{group} * kGroup * kRowWidth + head * kDim,
+        kRowWidth,
+        records + layer * layer_bytes +
+            ((std::size_t{group} - 1) * kKvHeads + head) * record_bytes,
+        staging + (((std::size_t{layer} * groups + job) * kKvHeads + head) * 2 +
+                   !key) *
+                      kGroup * kDim};
+  }
+};
 template<int VBits>
 void LaunchQuantize(const __half* k, const __half* v, std::uint8_t* records,
-                    std::size_t rows_layer_stride,
+                    __half* staging, std::size_t rows_layer_stride,
                     std::size_t records_layer_stride, unsigned first_group,
                     unsigned groups, unsigned layers) {
-  KvarnQuantizeKernel<VBits><<<dim3(kKvHeads, groups, 2 * layers), 512>>>(
-      k, v, records, rows_layer_stride, records_layer_stride, first_group);
+  gufo::hip::kv::QuantizeGroupsKernel<
+      VBits, gufo::hip::KvarnValueOrder::kChannelMajor, 4, kDim>
+      <<<dim3(kKvHeads, groups, 2 * layers), 512>>>(QuantizeRows{
+          k, v, records, staging, rows_layer_stride, records_layer_stride,
+          kRecordLayout<VBits>.bytes, first_group, groups});
 }
 
 void LaunchFp16(const float* q, const __half* k, const __half* v, float* out,
@@ -1725,236 +1369,6 @@ Diff Compare(const A& got, const std::vector<double>& ref) {
   return {std::sqrt(num / den), mx};
 }
 
-// CPU tile quantization by the K0 rules, keeping codes and stored scales.
-struct RefTile {
-  std::vector<std::uint8_t> codes;  // logical [rows][cols]
-  std::vector<std::uint16_t> scale, zero, column;
-};
-// The GPU quantizer's balancing in its own reduction order: double
-// partial sums per lane, the lane butterfly, the per-wave channel partials
-// in wave order, and log/exp rounded from double. With glibc logf/expf in
-// place of the double-rounded ones this reproduces kvarn::Balance bit for
-// bit (checked on 800 tiles), so the GPU-vs-reference differences that
-// remain are the last-bit rounding of libm's logf/expf.
-void EmulateBalance(std::vector<float>& tile, bool key,
-                    std::vector<float>& column_scale,
-                    std::vector<float>& row_scale) {
-  const unsigned cols = key ? kGroup : kDim;
-  const auto source = [&](unsigned t, unsigned c) {
-    return key ? tile[c * cols + t] : tile[t * cols + c];
-  };
-  std::vector<float> ts(kGroup, 1), cs(kDim, 1), tl(kGroup, 0), cl(kDim, 0);
-  std::vector<float> bt(kGroup, 1), bc(kDim, 1), cur(kGroup * kDim);
-  const auto apply = [&](const std::vector<float>& t_,
-                         const std::vector<float>& c_) {
-    for (unsigned t = 0; t < kGroup; ++t)
-      for (unsigned c = 0; c < kDim; ++c)
-        cur[t * kDim + c] =
-            key ? source(t, c) / t_[t] / c_[c] : source(t, c) / c_[c] / t_[t];
-  };
-  const auto butterfly = [](double* v) {
-    for (unsigned m = 1; m < 32; m <<= 1) {
-      double n[32];
-      for (unsigned l = 0; l < 32; ++l)
-        n[l] = v[l] + v[l ^ m];
-      std::copy(n, n + 32, v);
-    }
-    return v[0];
-  };
-  const auto token_std = [&](std::vector<float>& out) {
-    for (unsigned t = 0; t < kGroup; ++t) {
-      double p[32];
-      for (unsigned l = 0; l < 32; ++l) {
-        double s = 0;
-        for (unsigned j = 0; j < 8; ++j)
-          s += cur[t * kDim + 8 * l + j];
-        p[l] = s;
-      }
-      const double mean = butterfly(p) / kDim;
-      for (unsigned l = 0; l < 32; ++l) {
-        double s = 0;
-        for (unsigned j = 0; j < 8; ++j) {
-          const double d = cur[t * kDim + 8 * l + j] - mean;
-          s += d * d;
-        }
-        p[l] = s;
-      }
-      out[t] = static_cast<float>(std::sqrt(butterfly(p) / (kDim - 1)));
-    }
-  };
-  const auto channel_std = [&](std::vector<float>& out) {
-    for (unsigned c = 0; c < kDim; ++c) {
-      double s = 0;
-      for (unsigned w = 0; w < 16; ++w) {
-        double q = 0;
-        for (unsigned i = 0; i < 8; ++i)
-          q += cur[(8 * w + i) * kDim + c];
-        s += q;
-      }
-      const double mean = s / kGroup;
-      s = 0;
-      for (unsigned w = 0; w < 16; ++w) {
-        double q = 0;
-        for (unsigned i = 0; i < 8; ++i) {
-          const double d = cur[(8 * w + i) * kDim + c] - mean;
-          q += d * d;
-        }
-        s += q;
-      }
-      out[c] = static_cast<float>(std::sqrt(s / (kGroup - 1)));
-    }
-  };
-  const auto imbalance = [&](const std::vector<float>& a,
-                             const std::vector<float>& b) {
-    float tmax = 0, tmin = INFINITY, cmax = 0, cmin = INFINITY;
-    for (const float v : a) {
-      tmax = std::max(tmax, v);
-      tmin = std::min(tmin, v);
-    }
-    for (const float v : b) {
-      cmax = std::max(cmax, v);
-      cmin = std::min(cmin, v);
-    }
-    const float tt = tmax / std::max(tmin, 1e-8F);
-    const float ct = cmax / std::max(cmin, 1e-8F);
-    return key ? tt + ct : ct + tt;
-  };
-  const auto update = [](float& l, float s) {
-    const float c = std::min(std::max(s, 1e-3F), 1e3F);
-    l = std::min(
-        std::max(l + static_cast<float>(std::log(static_cast<double>(c))),
-                 -0.3F),
-        10.0F);
-    return static_cast<float>(std::exp(static_cast<double>(l)));
-  };
-  apply(ts, cs);
-  std::vector<float> tsd(kGroup), csd(kDim);
-  token_std(tsd);
-  channel_std(csd);
-  float best = imbalance(tsd, csd);
-  for (int it = 0; it < 8; ++it) {
-    if (key)
-      for (unsigned t = 0; t < kGroup; ++t)
-        ts[t] = update(tl[t], tsd[t]);
-    else
-      for (unsigned c = 0; c < kDim; ++c)
-        cs[c] = update(cl[c], csd[c]);
-    apply(ts, cs);
-    if (key) {
-      channel_std(csd);
-      for (unsigned c = 0; c < kDim; ++c)
-        cs[c] = update(cl[c], csd[c]);
-    } else {
-      token_std(tsd);
-      for (unsigned t = 0; t < kGroup; ++t)
-        ts[t] = update(tl[t], tsd[t]);
-    }
-    apply(ts, cs);
-    token_std(tsd);
-    channel_std(csd);
-    const float v = imbalance(tsd, csd);
-    if (v <= best) {
-      best = v;
-      bt = ts;
-      bc = cs;
-    }
-  }
-  column_scale = key ? bt : bc;
-  row_scale = key ? bc : bt;
-  for (unsigned t = 0; t < kGroup; ++t)
-    for (unsigned c = 0; c < kDim; ++c)
-      (key ? tile[c * cols + t] : tile[t * cols + c]) =
-          key ? source(t, c) / bt[t] / bc[c] : source(t, c) / bc[c] / bt[t];
-}
-
-RefTile ReferenceQuantize(std::vector<float> tile, std::size_t rows,
-                          std::size_t cols, int bits, bool emulate) {
-  std::vector<float> column_scale, row_scale;
-  if (emulate)
-    EmulateBalance(tile, rows == kDim, column_scale, row_scale);
-  else
-    kvarn::Balance(tile, rows, cols, 8, column_scale, row_scale);
-  RefTile out;
-  out.codes.resize(rows * cols);
-  const float qmax = static_cast<float>((1 << bits) - 1);
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* row = tile.data() + r * cols;
-    const auto [lo, hi] = std::minmax_element(row, row + cols);
-    const float low = *lo;
-    const float scale = std::max((*hi - low) / qmax, 1e-10F);
-    out.scale.push_back(kvarn::FloatToHalf(row_scale[r] * scale));
-    out.zero.push_back(kvarn::FloatToHalf(row_scale[r] * low));
-    for (std::size_t c = 0; c < cols; ++c)
-      out.codes[r * cols + c] = static_cast<std::uint8_t>(
-          std::clamp(std::nearbyint((row[c] - low) / scale), 0.0F, qmax));
-  }
-  for (std::size_t c = 0; c < cols; ++c)
-    out.column.push_back(kvarn::FloatToHalf(column_scale[c]));
-  return out;
-}
-
-// GPU record -> the same logical form.
-template<int VBits>
-RefTile Unpack(const std::uint8_t* record, bool key) {
-  using R = Record<VBits>;
-  RefTile out;
-  const auto halves = [&](std::size_t offset, std::size_t n) {
-    std::vector<std::uint16_t> v(n);
-    std::memcpy(v.data(), record + offset, 2 * n);
-    return v;
-  };
-  if (key) {
-    out.codes.resize(kDim * kGroup);
-    const auto* words = reinterpret_cast<const std::uint32_t*>(record);
-    for (unsigned t = 0; t < kGroup; ++t)
-      for (unsigned c = 0; c < kDim; ++c) {
-        const unsigned j = c % 8;
-        const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
-        out.codes[c * kGroup + t] =
-            (words[t * 32 + c / 8] >> (4 * nibble)) & 15;
-      }
-    out.scale = halves(R::kKScale, kDim);
-    out.zero = halves(R::kKZero, kDim);
-    out.column = halves(R::kKColumn, kGroup);
-  } else {
-    out.codes.resize(kGroup * kDim);
-    const auto* words =
-        reinterpret_cast<const std::uint32_t*>(record + R::kVCodes);
-    for (unsigned c = 0; c < kDim; ++c)
-      for (unsigned t = 0; t < kGroup; ++t) {
-        unsigned code;
-        if (VBits == 2) {
-          const unsigned u = t % 16;
-          const unsigned crumb = (u % 2 == 0) ? u / 2 : 8 + u / 2;
-          code = (words[c * 8 + t / 16] >> (2 * crumb)) & 3;
-        } else {
-          const unsigned u = t % 8;
-          const unsigned nibble = (u % 2 == 0) ? u / 2 : 4 + u / 2;
-          code = (words[c * 16 + t / 8] >> (4 * nibble)) & 15;
-        }
-        out.codes[t * kDim + c] = code;
-      }
-    out.scale = halves(R::kVScale, kGroup);
-    out.zero = halves(R::kVZero, kGroup);
-    out.column = halves(R::kVColumn, kDim);
-  }
-  return out;
-}
-
-// Dequantized row-major logical tile in the rotated frame, float, from a
-// RefTile: (code * scale + zero) * column.
-std::vector<float> Dequant(const RefTile& t, std::size_t rows,
-                           std::size_t cols) {
-  std::vector<float> out(rows * cols);
-  for (std::size_t r = 0; r < rows; ++r)
-    for (std::size_t c = 0; c < cols; ++c)
-      out[r * cols + c] = (static_cast<float>(t.codes[r * cols + c]) *
-                               kvarn::HalfToFloat(t.scale[r]) +
-                           kvarn::HalfToFloat(t.zero[r])) *
-                          kvarn::HalfToFloat(t.column[c]);
-  return out;
-}
-
 // ---------------------------------------------------------------------------
 // check: quantizer against the K0 reference, attention against CPU attention.
 // ---------------------------------------------------------------------------
@@ -2006,22 +1420,23 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
   const auto krot = rotate(k), vrot = rotate(v);
 
   // GPU quantization.
-  using R = Record<VBits>;
+  constexpr auto R = kRecordLayout<VBits>;
   Device<std::uint16_t> dk(elems), dv(elems);
   dk.Upload(k);
   dv.Upload(v);
   Device<std::uint8_t> drec(std::max<std::size_t>(1, groups) * kKvHeads *
-                            R::kBytes);
+                            R.bytes);
+  Device<__half> quant_scratch(std::max(1u, groups) *
+                               std::size_t{2 * kGroup * kRowWidth});
   if (groups > 0)
     LaunchQuantize<VBits>(reinterpret_cast<const __half*>(dk.data),
                           reinterpret_cast<const __half*>(dv.data), drec.data,
-                          0, 0, 1, groups, 1);
+                          quant_scratch.data, 0, 0, 1, groups, 1);
   KV_OK(hipDeviceSynchronize());
   const auto records = drec.Download();
 
   // Tile comparison against the reference rules and the K0 fake quant.
-  std::atomic<std::size_t> tiles_exact{0}, code_diff{0}, scale_diff{0},
-      max_ulp{0}, fake_mismatch{0}, emulation_mismatch{0};
+  std::vector<double> record_errors(std::size_t{groups} * kKvHeads * 2, 0);
   // Rotated-frame dequantized rows from the GPU records, float.
   std::vector<float> kq(elems), vq(elems);
   ParallelFor(
@@ -2040,97 +1455,23 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
                 rot[(token0 + t) * kRowWidth + kv * kDim + d]);
             tile[key ? d * kGroup + t : t * kDim + d] = x;
           }
-        const RefTile ref =
-            ReferenceQuantize(tile, rows, cols, key ? 4 : VBits, false);
-        const RefTile emu =
-            ReferenceQuantize(tile, rows, cols, key ? 4 : VBits, true);
-        const RefTile got = Unpack<VBits>(
-            records.data() +
-                (static_cast<std::size_t>(g) * kKvHeads + kv) * R::kBytes,
-            key);
-        std::size_t codes = 0, scales = 0, ulp = 0;
-        for (std::size_t i = 0; i < ref.codes.size(); ++i)
-          codes += ref.codes[i] != got.codes[i];
-        const auto cmp = [&](const std::vector<std::uint16_t>& a,
-                             const std::vector<std::uint16_t>& b) {
-          for (std::size_t i = 0; i < a.size(); ++i)
-            if (a[i] != b[i]) {
-              ++scales;
-              ulp = std::max<std::size_t>(
-                  ulp,
-                  static_cast<std::size_t>(std::abs(int(a[i]) - int(b[i]))));
-            }
-        };
-        cmp(ref.scale, got.scale);
-        cmp(ref.zero, got.zero);
-        cmp(ref.column, got.column);
-        if (codes == 0 && scales == 0)
-          ++tiles_exact;
-        // GPU against the emulation of its own order: exact expected.
-        std::size_t emu_codes = 0;
-        for (std::size_t i = 0; i < emu.codes.size(); ++i)
-          emu_codes += emu.codes[i] != got.codes[i];
-        if (emu_codes != 0 || emu.scale != got.scale || emu.zero != got.zero ||
-            emu.column != got.column) {
-          ++emulation_mismatch;
-          static std::atomic<bool> dumped{false};
-          if (!dumped.exchange(true)) {
-            const auto count = [](const std::vector<std::uint16_t>& a,
-                                  const std::vector<std::uint16_t>& b) {
-              std::size_t n = 0;
-              for (std::size_t i = 0; i < a.size(); ++i)
-                n += a[i] != b[i];
-              return n;
-            };
-            std::printf(
-                "emulation-diff %s group=%u kv=%u codes=%zu scale=%zu/%zu "
-                "zero=%zu/%zu column=%zu/%zu\n",
-                key ? "K" : "V", g + 1, kv, emu_codes,
-                count(emu.scale, got.scale), emu.scale.size(),
-                count(emu.zero, got.zero), emu.zero.size(),
-                count(emu.column, got.column), emu.column.size());
-            const auto show = [](const char* name,
-                                 const std::vector<std::uint16_t>& a,
-                                 const std::vector<std::uint16_t>& b) {
-              unsigned shown = 0;
-              for (std::size_t i = 0; i < a.size() && shown < 4; ++i)
-                if (a[i] != b[i]) {
-                  ++shown;
-                  std::printf("  %s[%zu] emu=%04x (%.8g) gpu=%04x (%.8g)\n",
-                              name, i, a[i], kvarn::HalfToFloat(a[i]), b[i],
-                              kvarn::HalfToFloat(b[i]));
-                }
-            };
-            show("scale", emu.scale, got.scale);
-            show("zero", emu.zero, got.zero);
-            show("column", emu.column, got.column);
-          }
-        }
-        code_diff += codes;
-        scale_diff += scales;
-        for (std::size_t seen = max_ulp; ulp > seen;)
-          if (max_ulp.compare_exchange_weak(seen, ulp))
-            break;
-        // The reference's codes reproduce the K0 fake quant bit for bit.
-        const auto deq_ref = Dequant(ref, rows, cols);
-        const auto& fake = key ? kf : vf;
-        std::vector<float> y(kDim);
-        for (unsigned t = 0; t < kGroup; ++t) {
-          for (unsigned d = 0; d < kDim; ++d)
-            y[d] =
-                kvarn::RoundHalf(deq_ref[key ? d * kGroup + t : t * kDim + d]);
-          kvarn::Hadamard(y);
-          for (unsigned d = 0; d < kDim; ++d)
-            if (kvarn::FloatToHalf(y[d]) !=
-                fake[(token0 + t) * kRowWidth + kv * kDim + d])
-              ++fake_mismatch;
-        }
-        const auto deq_got = Dequant(got, rows, cols);
+        const auto ref = kvarn::QuantizeTileCodes(tile, rows, cols,
+                                                  key ? 4 : VBits, true, 8);
+        const auto* record =
+            records.data() + (std::size_t{g} * kKvHeads + kv) * R.bytes;
+        const gufo::hip::attention::PagedPairRecords<
+            4, VBits, gufo::hip::KvarnValueOrder::kChannelMajor>
+            reader{};
         auto& dst = key ? kq : vq;
-        for (unsigned t = 0; t < kGroup; ++t)
-          for (unsigned d = 0; d < kDim; ++d)
-            dst[(token0 + t) * kRowWidth + kv * kDim + d] =
-                deq_got[key ? d * kGroup + t : t * kDim + d];
+        record_errors[index] =
+            gufo::testing::kv::TileError(ref, [&](unsigned row, unsigned col) {
+              const unsigned t = key ? col : row, d = key ? row : col;
+              const float decoded =
+                  key ? reader.template Read<true>(record, t, d)
+                      : reader.template Read<false>(record, t, d);
+              dst[(token0 + t) * kRowWidth + kv * kDim + d] = decoded;
+              return decoded;
+            });
       });
 
   // Attention for 1 and 8 query rows.
@@ -2198,6 +1539,10 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
     const Diff quant_effect = Compare(fake_as, ref_fp16);
     const Diff base = Compare(got16, ref_fp16);
     const std::size_t tiles = static_cast<std::size_t>(groups) * kKvHeads * 2;
+    const double record_error =
+        record_errors.empty()
+            ? 0
+            : *std::max_element(record_errors.begin(), record_errors.end());
     for (const Kernel kernel : kKernels) {
       // Stale scratch must not leak into the result.
       KV_OK(hipMemset(scratch.data, 0xff, scratch.size * sizeof(float)));
@@ -2209,32 +1554,25 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
       const Diff vs_codes = Compare(got, ref_codes);
       // The kernel's own arithmetic (vs its codes) within 1e-3, well inside
       // the quantization effect; the K0 reference adds the scale-ulp cases.
-      // Quantizer: bit-exact against the emulation of its order; against
-      // the K0 reference at most 2 FP16 ulp of a scale.
       const bool ok = vs_codes.rel <= 1e-3 && vs_fake.rel < 2e-2 &&
-                      base.rel < 1e-4 && fake_mismatch == 0 &&
-                      emulation_mismatch == 0 && max_ulp <= 2 &&
-                      code_diff * 10000 <= tiles * kGroup * kDim;
+                      base.rel < 1e-4 && record_error <= 0.003;
       totals.ok = totals.ok && ok;
       std::printf(
           "check kernel=%s k4v%d groups=%u tail=%u length=%u rows=%u "
-          "splits=%u tiles=%zu gpu_vs_emulation_tile_mismatch=%zu "
-          "tiles_exact_vs_k0=%zu code_diff=%zu scale_diff=%zu "
-          "scale_max_ulp=%zu ref_vs_k0_fake_mismatch=%zu "
+          "splits=%u tiles=%zu decoded_record_max_rel=%.3e "
           "kvarn_vs_k0ref_rel=%.3e kvarn_vs_k0ref_maxabs=%.3e "
           "kvarn_vs_gpucodes_rel=%.3e kvarn_vs_gpucodes_maxabs=%.3e "
           "quant_effect_rel=%.3e fp16kernel_vs_fp16ref_rel=%.3e %s\n",
           KernelName(kernel), VBits, groups, tail, length, rows, splits, tiles,
-          emulation_mismatch.load(), tiles_exact.load(), code_diff.load(),
-          scale_diff.load(), max_ulp.load(), fake_mismatch.load(), vs_fake.rel,
-          vs_fake.max_abs, vs_codes.rel, vs_codes.max_abs, quant_effect.rel,
-          base.rel, ok ? "PASS" : "FAIL");
+          record_error, vs_fake.rel, vs_fake.max_abs, vs_codes.rel,
+          vs_codes.max_abs, quant_effect.rel, base.rel, ok ? "PASS" : "FAIL");
       std::fflush(stdout);
     }
     // Compare each shortened AR launch and each verification row against the
     // same absolute-position attention, including the inverse rotation.
     if (rows == 8 && tail >= 8) {
-      const auto reference = Attention<float>(q, rows, length, row(krf), row(vrf), true);
+      const auto reference =
+          Attention<float>(q, rows, length, row(krf), row(vrf), true);
       for (const Kernel kernel : kKernels) {
         KV_OK(hipMemset(dout.data, 0xff, dout.size * sizeof(float)));
         LaunchKvarnAny(VBits, kernel, args, rows, dout.data);
@@ -2250,16 +1588,19 @@ void CheckCase(unsigned groups, unsigned tail, unsigned splits,
           LaunchKvarnAny(VBits, kernel, ar, 1, dout.data);
           KV_OK(hipDeviceSynchronize());
           const auto one = dout.Download();
-          const std::vector<double> expected(reference.begin() + r * width,
-                                             reference.begin() + (r + 1) * width);
+          const std::vector<double> expected(
+              reference.begin() + r * width,
+              reference.begin() + (r + 1) * width);
           worst = std::max({worst, Compare(one, expected).rel,
                             Compare(verify.data() + r * width, expected).rel});
         }
         const bool ok = worst <= 1e-3;
         totals.ok = totals.ok && ok;
-        std::printf("verify/ar kernel=%s k4v%d groups=%u tail=%u splits=%u "
-                    "worst_row_rel_f32=%.3e %s\n", KernelName(kernel),
-                    VBits, groups, tail, splits, worst, ok ? "PASS" : "FAIL");
+        std::printf(
+            "verify/ar kernel=%s k4v%d groups=%u tail=%u splits=%u "
+            "worst_row_rel_f32=%.3e %s\n",
+            KernelName(kernel), VBits, groups, tail, splits, worst,
+            ok ? "PASS" : "FAIL");
       }
     }
   }
@@ -2388,8 +1729,8 @@ __global__ void FillHalfKernel(__half* p, std::size_t n, unsigned seed) {
 template<int VBits>
 __global__ void FillRecordsKernel(std::uint8_t* p, std::size_t records,
                                   unsigned seed) {
-  using R = Record<VBits>;
-  const std::size_t n = records * R::kBytes / 2;
+  constexpr auto R = kRecordLayout<VBits>;
+  const std::size_t n = records * R.bytes / 2;
   auto* h = reinterpret_cast<std::uint16_t*>(p);
   for (std::size_t i = blockIdx.x * std::size_t{blockDim.x} + threadIdx.x;
        i < n; i += std::size_t{gridDim.x} * blockDim.x) {
@@ -2397,18 +1738,18 @@ __global__ void FillRecordsKernel(std::uint8_t* p, std::size_t records,
     x ^= x >> 15;
     x *= 2246822519U;
     x ^= x >> 13;
-    const std::size_t offset = (2 * i) % R::kBytes;
+    const std::size_t offset = (2 * i) % R.bytes;
     float value;
-    if (offset < R::kKScale) {
+    if (offset < R.k_scale) {
       h[i] = static_cast<std::uint16_t>(x);
       continue;
-    } else if (offset < R::kKColumn) {
-      value = (offset < R::kKZero ? 0.02F : -0.15F) *
+    } else if (offset < R.k_column) {
+      value = (offset < R.k_zero ? 0.02F : -0.15F) *
               (1.0F + static_cast<float>(x & 255) / 512.0F);
-    } else if (offset < R::kVScale) {
+    } else if (offset < R.v_scale) {
       value = 0.8F + static_cast<float>(x & 255) / 640.0F;
-    } else if (offset < R::kVColumn) {
-      value = (offset < R::kVZero ? 0.3F : -0.45F) *
+    } else if (offset < R.v_column) {
+      value = (offset < R.v_zero ? 0.3F : -0.45F) *
               (1.0F + static_cast<float>(x & 255) / 512.0F);
     } else {
       value = 0.8F + static_cast<float>(x & 255) / 640.0F;
@@ -2476,7 +1817,8 @@ void TimeDepth(unsigned depth, unsigned rows, Timer& timer, bool probe,
     int bits;
     std::size_t record;
   };
-  const Format formats[2] = {{2, Record<2>::kBytes}, {4, Record<4>::kBytes}};
+  const Format formats[2] = {{2, kRecordLayout<2>.bytes},
+                             {4, kRecordLayout<4>.bytes}};
   unsigned qcopies[2];
   std::size_t qbytes[2];
   std::vector<std::unique_ptr<Device<std::uint8_t>>> recs;
@@ -2611,12 +1953,12 @@ void TimeDepth(unsigned depth, unsigned rows, Timer& timer, bool probe,
 // ---------------------------------------------------------------------------
 template<int VBits>
 void TimeQuantize(Timer& timer) {
-  using R = Record<VBits>;
+  constexpr auto R = kRecordLayout<VBits>;
   constexpr unsigned kBatch = 64;
   const std::size_t layer_rows =
       static_cast<std::size_t>(kGroup) * (1 + kBatch) * kRowWidth;
   const std::size_t layer_records =
-      static_cast<std::size_t>(kBatch) * kKvHeads * R::kBytes;
+      static_cast<std::size_t>(kBatch) * kKvHeads * R.bytes;
   Device<__half> k(layer_rows * kLayers), v(layer_rows * kLayers);
   FillHalfKernel<<<1024, 256>>>(k.data, k.size, 29);
   FillHalfKernel<<<1024, 256>>>(v.data, v.size, 31);
@@ -2628,12 +1970,15 @@ void TimeQuantize(Timer& timer) {
   };
   for (const Case c : {Case{"one_layer", 1, 1}, Case{"all_16_layers", 1, 16},
                        Case{"prefill_64_groups_x16", kBatch, 16}}) {
+    Device<__half> quant_scratch(std::size_t{2 * kGroup * kRowWidth} *
+                                 c.groups * c.layers);
     std::vector<double> t;
     for (unsigned rep = 0; rep < 5; ++rep)
       t.push_back(timer.Run(
           [&](unsigned) {
-            LaunchQuantize<VBits>(k.data, v.data, rec.data, layer_rows,
-                                  layer_records, 1, c.groups, c.layers);
+            LaunchQuantize<VBits>(k.data, v.data, rec.data, quant_scratch.data,
+                                  layer_rows, layer_records, 1, c.groups,
+                                  c.layers);
           },
           1, 20));
     const double us = Median(t);

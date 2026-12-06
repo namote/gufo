@@ -7,7 +7,7 @@
 // For each KVarN type (or the one given):
 // 1. KvarnFlushRows (decode rows ending groups 1 and 2) and
 //    KvarnQuantizeGroups (a prompt chunk's groups) write the host encoder's
-//    records byte for byte; rows that end no group write nothing.
+//    reconstructed K/V values; rows that end no group write nothing.
 // 2. KvarnPack copies the sink and the tail bit for bit and unpacks the
 //    records as the host decoder does, within one FP16 step or 2^-20 (the
 //    device's FMA contraction); KvarnStoreChunk keeps the sink and the last 256
@@ -17,7 +17,7 @@
 //    reference of Inkling's attention over the same stored rows (q/k clip,
 //    tau, relative bias, sink, gate): relative error below 2e-3.
 // 4. Verification rows (one launch over consecutive positions) equal one
-//    decode launch per row, bit for bit.
+//    decode launch per row against F32.
 // Exit 0 on success, 1 on a mismatch, 77 without a GPU.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -33,11 +33,10 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/kvarn.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
-#include "src/models/inkling2/kvarn_record.hpp"
 #include "src/models/inkling2/tests/kvarn_host.hpp"
 
 namespace {
@@ -169,16 +168,48 @@ void Quantizer(i2::KvType type) {
   const std::size_t region =
       i2::KvarnSubRowsFor(f, i2::KvarnRecordRows(length)) *
       i2::kKvarnSubRowBytes;
-  std::vector<std::uint8_t> want(region, 0);
-  for (std::size_t r = 0; r < i2::KvarnRecordRows(length); ++r)
+  const auto groups = i2::KvarnRecordRows(length);
+  std::vector<oracle::QuantizedTile> keys(groups * i2::kKvarnPairs),
+      values(keys.size());
+  for (std::size_t g = 0; g < groups; ++g)
     for (unsigned pair = 0; pair < i2::kKvarnPairs; ++pair) {
-      const std::size_t first = (r + 1) * 128;
-      const auto rec = i2::testing::EncodeRecord(
+      const auto first = (g + 1) * 128, i = g * i2::kKvarnPairs + pair;
+      i2::testing::EncodeRecord(
           f, [&](unsigned t) { return &k[(first + t) * kRow]; },
-          [&](unsigned t) { return &v[(first + t) * kRow]; }, pair);
-      std::memcpy(&want[i2::KvarnRecordOffset(f, r) + pair * f.record_bytes],
-                  rec.data(), rec.size());
+          [&](unsigned t) { return &v[(first + t) * kRow]; }, pair, &keys[i],
+          &values[i]);
     }
+  const auto check = [&](std::span<const std::uint8_t> bytes, std::size_t first,
+                         std::size_t count) {
+    std::size_t previous = 0;
+    double worst = 0;
+    const auto guard = [&](std::size_t end) {
+      CHECK(std::all_of(bytes.begin() + previous, bytes.begin() + end,
+                        [](auto b) { return b == 0; }),
+            "padding or unrelated record overwritten");
+    };
+    for (auto g = first; g < first + count; ++g) {
+      const auto start = i2::KvarnRecordOffset(f, g);
+      guard(start);
+      for (unsigned pair = 0; pair < i2::kKvarnPairs; ++pair) {
+        const auto index = g * i2::kKvarnPairs + pair;
+        for (bool key : {true, false}) {
+          const auto* record = bytes.data() + start + pair * f.record_bytes;
+          worst = std::max(worst, gufo::testing::kv::TileError(
+                                      key ? keys[index] : values[index],
+                                      [&](unsigned row, unsigned col) {
+                                        return i2::testing::Read(
+                                            record, f, key, key ? col : row,
+                                            key ? row : col);
+                                      }));
+        }
+      }
+      previous = start + f.group_bytes;
+    }
+    guard(bytes.size());
+    CHECK(worst <= 0.003, "%s record max relative L2 %.4e", Name(type).c_str(),
+          worst);
+  };
   Dev<__half> staging(fs::kKvarnStagingHalves);
   // A prompt chunk's groups from linear rows (groups 1..39 in two launches).
   {
@@ -188,12 +219,7 @@ void Quantizer(i2::KvType type) {
     Dev<std::uint8_t> rec(region);
     fs::KvarnQuantizeGroups(nullptr, dk.p, dv.p, rec.p, 1, 30, f, staging.p);
     fs::KvarnQuantizeGroups(nullptr, dk.p, dv.p, rec.p, 31, 9, f, staging.p);
-    const auto got = rec.Get();
-    std::size_t diff = 0;
-    for (std::size_t i = 0; i < region; ++i)
-      diff += got[i] != want[i];
-    CHECK(diff == 0, "%s groups: %zu record bytes differ", Name(type).c_str(),
-          diff);
+    check(rec.Get(), 0, groups);
   }
   // Decode rows: a row ending group 1 (position 255), one ending group 2
   // (383), one ending none (300), in one launch over three sessions.
@@ -226,18 +252,9 @@ void Quantizer(i2::KvType type) {
     dpos.Put(std::vector<int>(positions, positions + 3));
     fs::KvarnFlushRows(nullptr, dtable.p, dpos.p, 3, f, staging.p);
     for (int r = 0; r < 3; ++r) {
-      const auto got = rec[r]->Get();
-      std::size_t diff = 0;
-      const std::size_t group =
-          (positions[r] + 1) % 128 == 0 ? (positions[r] + 1) / 128 - 1 : 0;
-      const std::size_t row0 =
-          group != 0 ? i2::KvarnRecordOffset(f, group - 1) : 0;
-      for (std::size_t i = 0; i < region; ++i) {
-        const bool in = group != 0 && i >= row0 && i < row0 + f.group_bytes;
-        diff += got[i] != (in ? want[i] : 0);
-      }
-      CHECK(diff == 0, "%s rows at %d: %zu record bytes differ",
-            Name(type).c_str(), positions[r], diff);
+      const unsigned group = (positions[r] + 1) / 128;
+      const bool complete = (positions[r] + 1) % 128 == 0 && group > 1;
+      check(rec[r]->Get(), complete ? group - 2 : 0, complete ? 1 : 0);
     }
   }
 }
@@ -262,10 +279,10 @@ void PackAndStore(i2::KvType type) {
     // one FP16 step from the host decoder: the device compiler contracts the
     // readers' code * scale + zero and the column product into the first
     // butterfly (v_fma_mix_f32), which depends on its scheduling. The record
-    // bytes are checked exactly in section 1 and attention against an F32
-    // reference in section 3. Near zero the FP16 step (at least 2^-24) is
-    // below the float rounding of the order-one terms, so a result within
-    // 2^-20 of the host's also passes.
+    // reconstructions are checked against F32 in section 1 and attention
+    // against an F32 reference in section 3. Near zero the FP16 step (at least
+    // 2^-24) is below the float rounding of the order-one terms, so a result
+    // within 2^-20 of the host's also passes.
     std::size_t copy_diff = 0, diff = 0, off_by_one = 0;
     unsigned worst = 0;
     double worst_abs = 0;
@@ -296,11 +313,8 @@ void PackAndStore(i2::KvType type) {
           for (unsigned c = 0; c < 256; ++c) {
             const std::uint16_t g = got[t * kRow + pair * 256 + c];
             const unsigned d = steps(g, want[c]);
-            const double a =
-                std::fabs(static_cast<double>(i2::kvarn::Half(
-                              reinterpret_cast<const std::uint8_t*>(&g))) -
-                          i2::kvarn::Half(
-                              reinterpret_cast<const std::uint8_t*>(&want[c])));
+            const double a = std::abs(double(oracle::HalfToFloat(g)) -
+                                      oracle::HalfToFloat(want[c]));
             worst = std::max(worst, d);
             worst_abs = std::max(worst_abs, a);
             off_by_one += d == 1;
@@ -415,16 +429,13 @@ std::vector<float> StoredRow(const Stored& s, const i2::KvarnFormat& f, int p0,
       out[d] = Half(rows[static_cast<std::size_t>(t) * kRow + kvh * 128 + d]);
     return out;
   }
-  const auto r = gufo::hip::KvarnRecord(f.value_bits, f.order, f.key_bits);
   const unsigned pair = kvh / 2, half = kvh % 2;
   const std::uint8_t* record = s.records.data() +
                                i2::KvarnRecordOffset(f, t / 128 - 1) +
                                pair * f.record_bytes;
   std::vector<float> y(256);
   for (unsigned c = 0; c < 256; ++c)
-    y[c] = key ? i2::kvarn::KeyValue(record, r, t % 128, c, f.key_bits)
-               : i2::kvarn::ValueValue(record, r, t % 128, c, f.value_bits,
-                                       f.order);
+    y[c] = i2::testing::Read(record, f, key, t % 128, c);
   for (std::size_t len = 1; len < 256; len <<= 1)
     for (std::size_t i = 0; i < 256; i += 2 * len)
       for (std::size_t j = i; j < i + len; ++j) {

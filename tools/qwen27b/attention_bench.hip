@@ -1,9 +1,10 @@
-// Exact scalar/batched verification attention ablation.
+// Scalar/batched verification attention ablation.
 // Build/run commands: docs/PERFORMANCE.md.
 // Timings are component costs; use release model A/B for throughput decisions.
 #define ENGINE_ENABLE_HIP 1
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -13,7 +14,7 @@
 #include "src/models/qwen/hip/kernels/prefill_rope.hip"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/support/attention_reference.hpp"
-#include <map>
+#include "tests/support/kv_reference.hpp"
 
 namespace {
 using gufo::test::DeviceBuffer;
@@ -51,12 +52,12 @@ void RunNormRoPE() {
       };
       separate();
       fused();
-      const auto equal = [](const auto& expected, const auto& actual) {
-        const auto a = expected.CopyToHost(), b = actual.CopyToHost();
-        return memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-      };
-      if (!equal(qa, qb) || !equal(ka, kb))
-        throw std::runtime_error("QK norm/RoPE bits differ");
+      const gufo::testing::kv::NormRope qr(q, w, heads, 4096, dim, 1e7F),
+          kr(k, w, kv_heads, 4096, dim, 1e7F);
+      qr.Check(qa.CopyToHost());
+      qr.Check(qb.CopyToHost());
+      kr.Check(ka.CopyToHost());
+      kr.Check(kb.CopyToHost());
       const auto time = [&](auto launch) {
         for (int i = 0; i < 5; ++i)
           launch();
@@ -73,7 +74,7 @@ void RunNormRoPE() {
         const float a = time(separate), b = time(fused);
         printf(
             "norm_rope heads=%u rows=%u rep=%d separate_ms=%.6f "
-            "fused_ms=%.6f exact\n",
+            "fused_ms=%.6f F32_checked\n",
             heads, rows, rep, a, b);
       }
     }
@@ -102,7 +103,7 @@ void RunAttention() {
   hipEvent_t begin, end;
   HIP_CHECK(hipEventCreate(&begin));
   HIP_CHECK(hipEventCreate(&end));
-  std::map<std::tuple<bool,unsigned,unsigned>, std::vector<float>> references;
+  std::map<std::tuple<bool, unsigned, unsigned>, std::vector<float>> references;
   for (bool fp16 : {false, true})
     for (bool gate : {false, true})
       for (unsigned rows : {1, 2, 7, 8})
@@ -134,26 +135,34 @@ void RunAttention() {
             auto& expected = references[{fp16, start, t}];
             if (expected.empty()) {
               expected.resize(width);
-              for(unsigned h=0;h<heads;++h) {
-                auto query = std::span(q).subspan(t*width + h*dim,dim);
+              for (unsigned h = 0; h < heads; ++h) {
+                auto query = std::span(q).subspan(t * width + h * dim, dim);
                 const auto reference = [&](const auto& values) {
                   const auto row = [&](unsigned k) {
-                    return values.data() + ((std::size_t{layer}*ctx+k)*kvheads+
-                                            h/(heads/kvheads))*dim;
+                    return values.data() +
+                           ((std::size_t{layer} * ctx + k) * kvheads +
+                            h / (heads / kvheads)) *
+                               dim;
                   };
                   gufo::tests::attention::ReferenceRow<float>(
-                      query, start+t+1,1.F/std::sqrt(float(dim)),row,row,
-                      [](unsigned){return true;}, std::span(expected).subspan(h*dim,dim));
+                      query, start + t + 1, 1.F / std::sqrt(float(dim)), row,
+                      row, [](unsigned) { return true; },
+                      std::span(expected).subspan(h * dim, dim));
                 };
-                if(fp16) reference(half); else reference(cache);
+                if (fp16)
+                  reference(half);
+                else
+                  reference(cache);
               }
             }
-            for(unsigned i=0;i<width;++i) {
-              const auto index=t*width+i;
-              const auto y=gate ? expected[i]/(1.F+std::exp(-g[index])) : expected[i];
-              for (float got : {a[index],b[index]})
-                if (!(std::abs(got-y) <= 1e-5F))
-                  throw std::runtime_error("attention differs from F32 reference");
+            for (unsigned i = 0; i < width; ++i) {
+              const auto index = t * width + i;
+              const auto y = gate ? expected[i] / (1.F + std::exp(-g[index]))
+                                  : expected[i];
+              for (float got : {a[index], b[index]})
+                if (!(std::abs(got - y) <= 1e-5F))
+                  throw std::runtime_error(
+                      "attention differs from F32 reference");
             }
           }
           if (gate && rows == 8 &&

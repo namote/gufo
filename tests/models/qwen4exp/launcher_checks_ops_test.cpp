@@ -40,31 +40,32 @@ int main() {
     auto* u = reinterpret_cast<std::uint32_t*>(std::uintptr_t{256});
     auto* i = reinterpret_cast<std::int32_t*>(std::uintptr_t{256});
 
-    // Attention: 256-wide heads, multiples of four query heads per KV head.
-    ExpectInvalid("Attention d=128", [&] {
-      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 24, 2, 128, 4, nullptr,
+    // Positive dimensions and a complete GQA mapping are required.
+    ExpectInvalid("Attention empty head", [&] {
+      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 24, 2, 0, 4, nullptr, u,
+                   u, 16);
+    });
+    ExpectInvalid("Attention fractional GQA", [&] {
+      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 11, 2, 256, 4, nullptr,
                    u, u, 16);
     });
-    ExpectInvalid("Attention GQA 6", [&] {
-      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 12, 2, 256, 4, nullptr,
-                   u, u, 16);
-    });
-    ExpectInvalid("Attention GQA 10", [&] {
-      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 20, 2, 256, 4, nullptr);
+    ExpectInvalid("Attention zero selection ratio", [&] {
+      q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 20, 2, 256, 0, nullptr);
     });
     ExpectInvalid("Attention no KV heads", [&] {
       q::Attention(f, h, h, u, 1, f, nullptr, 1, 1, u, 24, 0, 256, 4, nullptr);
     });
     CheckNoLaunch("Attention");
 
-    ExpectInvalid("SelectBlocks heads 8", [&] {
-      q::SelectBlocks(f, h, u, f, 1, u, 0, 8, 128, 4, 16, 1, 32, nullptr);
+    ExpectInvalid("SelectBlocks zero heads", [&] {
+      q::SelectBlocks(f, h, u, f, 1, u, 0, 0, 128, 4, 16, 1, 32, nullptr);
     });
-    ExpectInvalid("SelectBlocks dim 64", [&] {
-      q::SelectBlocks(f, h, u, f, 1, u, 0, 4, 64, 4, 16, 1, 32, nullptr);
+    ExpectInvalid("SelectBlocks zero dim", [&] {
+      q::SelectBlocks(f, h, u, f, 1, u, 0, 4, 0, 4, 16, 1, 32, nullptr);
     });
-    ExpectInvalid("RotateKvRows 5 heads",
-                  [&] { q::RotateKvRows(h, h, 1, 5, u, nullptr); });
+    ExpectInvalid("RotateKvRows unsupported width", [&] {
+      q::RotateKvRows(h, h, 1, 5, u, nullptr, q::kKvarnRingRows, 96);
+    });
     q::RotateKvRows(h, h, 0, 2, u, nullptr);  // empty pass: nothing to do
     CheckNoLaunch("SelectBlocks/RotateKvRows");
 

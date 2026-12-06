@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 namespace gufo::hip {
 // A decode tile maps six query heads of one KV head into WMMA rows.
 inline constexpr unsigned kKvarnGqa = 6;
@@ -46,25 +46,27 @@ inline constexpr std::uint32_t kKvarnMaxTailBlocks = 4;
 
 /// Floats of KVarN split partials for `rows` query rows and `splits`
 /// quantized splits: [KV head][split][row x GQA][max, sum, head_dim].
-[[nodiscard]] constexpr std::size_t KvarnScratchElements(std::uint32_t rows,
-                                                         std::uint32_t splits,
-                                                         unsigned kv_heads) {
+[[nodiscard]] constexpr std::size_t KvarnScratchElements(
+    std::uint32_t rows, std::uint32_t splits, unsigned kv_heads,
+    unsigned width = KvarnTileWidth(8)) {
+  if (width != KvarnTileWidth(8))
+    return 0;  // The narrow per-query path has no split partials.
   return std::size_t{kv_heads} * kKvarnGqa * rows *
-         (splits + kKvarnSinkBlocks + kKvarnMaxTailBlocks) *
-         (kKvarnHeadDim + 2);
+         (splits + kKvarnSinkBlocks + kKvarnMaxTailBlocks) * (width + 2);
 }
 
 /// KV heads one prefill pack holds at a time: K [length][256] and V padded to
 /// 16 positions, FP16, per head, in workspaces of these bytes.
 [[nodiscard]] constexpr std::uint32_t KvarnPrefillHeadsPerGroup(
     std::uint32_t length, std::size_t key_workspace_bytes,
-    std::size_t value_workspace_bytes, unsigned kv_heads) {
+    std::size_t value_workspace_bytes, unsigned kv_heads,
+    unsigned width = KvarnTileWidth(8)) {
   if (!length)
     return 0;
   const std::size_t key_head_bytes =
-      std::size_t{length} * kKvarnHeadDim * sizeof(std::uint16_t);
+      std::size_t{length} * width * sizeof(std::uint16_t);
   const std::size_t value_head_bytes =
-      ((std::size_t{length} + 15U) & ~std::size_t{15}) * kKvarnHeadDim *
+      ((std::size_t{length} + 15U) & ~std::size_t{15}) * width *
       sizeof(std::uint16_t);
   return static_cast<std::uint32_t>(
       std::min({std::size_t{kv_heads}, key_workspace_bytes / key_head_bytes,

@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "src/kernels/rocm/attention/cell.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 
 namespace gufo::models::qwen4exp {
 

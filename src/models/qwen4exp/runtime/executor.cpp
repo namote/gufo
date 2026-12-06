@@ -966,7 +966,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // request pays a load on its first launch of a kernel prefill did not use.
   if (!Check(LoadCodeObjects(), "kernel code object load", error_msg))
     return nullptr;
-  if (!Check(hip::attention::PrepareSelected(), "selected attention module",
+  if ((options.kvarn &&
+       !Check(hip::kv::PrepareQuantizer(), "KV quantizer module", error_msg)) ||
+      !Check(hip::attention::PrepareSelected(), "selected attention module",
              error_msg) ||
       !Check(hip::attention::PrepareSelection(), "attention indexer module",
              error_msg) ||
@@ -1144,7 +1146,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       ngram->ReserveGather(Tw * c.ple_heads);
   }
   if (options.kvarn && !hip::KvarnSupportsHeadDim(c.head_dim)) {
-    AssignError(error_msg, "KVarN needs 256-wide attention heads");
+    AssignError(error_msg, "unsupported KVarN head width for wave32 rotation");
     return nullptr;
   }
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
@@ -1838,7 +1840,7 @@ void Executor::FlushKvarnGroups(const Session& session, std::uint32_t first,
       session.kvarn_fp16_, session.kvarn_fp16_ + std::size_t{attention} * layer,
       layer, session.kvarn_records_, session.kvarn_records_pitch_,
       session.kv_pool_ ? session.kv_table_ : nullptr, c.num_kv_heads, attention,
-      first, groups, stream_, kKvarnRingRows, options_.kvarn_bits);
+      first, groups, stream_, kKvarnRingRows, options_.kvarn_bits, c.head_dim);
 }
 
 bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,

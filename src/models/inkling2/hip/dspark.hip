@@ -8,6 +8,7 @@
 #include <string>
 
 #include "src/kernels/rocm/attention/appended.hpp"
+#include "src/kernels/rocm/kv/store.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
@@ -88,29 +89,6 @@ __device__ __forceinline__ void rope_pair(float& x0, float& x1, int d, int p,
   const float a = x0, b = x1;
   x0 = a * cs - b * sn;
   x1 = b * cs + a * sn;
-}
-
-// ---- context K/V store: block per (row, kv head), 64 threads ---------------
-__global__ void __launch_bounds__(64) k_kv_store(KvStoreArgs a) {
-  __shared__ float red[2];
-  const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-  const float* kr = a.k + (size_t)r * a.ldk + h * kHead;
-  float x0 = kr[d], x1 = kr[d + 64];
-  float ss = wsum(x0 * x0 + x1 * x1);
-  if ((d & 31) == 0)
-    red[d / 32] = ss;
-  __syncthreads();
-  const float inv = rsqrtf((red[0] + red[1]) / kHead + a.eps);
-  x0 = x0 * inv * a.knorm[d];
-  x1 = x1 * inv * a.knorm[d + 64];
-  const int p = a.pos0 + r;
-  rope_pair(x0, x1, d, p, a.theta);
-  const size_t row = (size_t)(p % a.cap) * kKV + h * kHead;
-  a.kc[row + d] = (_Float16)x0;
-  a.kc[row + d + 64] = (_Float16)x1;
-  const float* vr = a.v + (size_t)r * a.ldv + h * kHead;
-  a.vc[row + d] = (_Float16)vr[d];
-  a.vc[row + d + 64] = (_Float16)vr[d + 64];
 }
 
 // ---- block embedding + first norm: block per row ---------------------------
@@ -721,7 +699,10 @@ void Mix(hipStream_t s, const MixArgs& a) {
   Chk("mix");
 }
 void KvStore(hipStream_t s, const KvStoreArgs& a) {
-  k_kv_store<<<dim3(a.n, kKvHeads), 64, 0, s>>>(a);
+  gufo::hip::WriteRopeRingKv(a.k, a.v, a.knorm, reinterpret_cast<__half*>(a.kc),
+                             reinterpret_cast<__half*>(a.vc), a.ldk, a.ldv,
+                             a.pos0, a.cap, a.n, kKvHeads, kHead, a.theta,
+                             a.eps, s);
   Chk("kv_store");
 }
 void Embed(hipStream_t s, const void* token_embd, int type,

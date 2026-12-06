@@ -6,7 +6,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/hip/kv_block_table.hpp"
+#include "src/kernels/rocm/kv/store.hpp"
 namespace gufo::hip {
 namespace attention {
 [[nodiscard]] bool LaunchDenseRows(const float* q, const float* gate,
@@ -17,12 +17,6 @@ namespace attention {
                                    unsigned first_query, hipStream_t stream);
 void PrepareDenseRows();
 }  // namespace attention
-void WritePagedKv(const float* k, const float* v, float* kc, float* vc,
-                  void* kh, void* vh, KvBlockTable table, unsigned layer,
-                  unsigned start, const unsigned* device_pos, unsigned rows,
-                  unsigned capacity, unsigned heads, unsigned width,
-                  hipStream_t stream);
-
 /// Computes Grouped-Query Softmax Attention with KV-cache and optional gating
 /// on GPU. Production supplies canonical FP16 K/V; the independent validation
 /// fallback supplies FP32 K/V. Tests may supply both representations. When

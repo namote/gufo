@@ -10,43 +10,9 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
+#include "src/kernels/rocm/kv/paged_records.hpp"
+
 namespace gufo::hip {
-
-/// Device view of one sequence's KVarN attention KV (kvarn_layout.hpp). The
-/// FP16 plane holds K and V rows, already rotated, as
-/// [layer][kKvarnFp16Tokens][kv head][head_dim] (KvarnFp16Row); the record
-/// plane is the pool's, its groups found through the block table.
-struct KvarnKvView {
-  int value_bits{0};
-  unsigned kv_heads{};
-  std::uint8_t* records{nullptr};
-  std::size_t records_layer_pitch{0};
-  const std::uint32_t* blocks{nullptr};
-  void* k_rows{nullptr};
-  void* v_rows{nullptr};
-  /// One zeroed arrival counter per KV head: a decode step's last block
-  /// combines its splits (and leaves the counter zeroed).
-  unsigned* counters{nullptr};
-};
-
-/// Rotates the K and V rows of `rows` consecutive positions ([row][kv
-/// head][256] floats; K already normed and roped) by the normalized
-/// Hadamard and stores them as FP16 in the sink or tail ring of `layer`.
-/// Positions start at `*d_pos` when it is given (graph capture), else at
-/// `start_pos`. Each row is rounded to FP16 before the rotation, as the
-/// FP16 cache stores it, and the rotated row once more.
-void LaunchKvarnWriteRows(const float* k, const float* v, const KvarnKvView& kv,
-                          std::uint32_t layer, const std::uint32_t* d_pos,
-                          std::uint32_t start_pos, std::uint32_t rows,
-                          hipStream_t stream);
-
-/// Quantizes groups [first_group, first_group + groups) of layers
-/// [first_layer, first_layer + layers) from the FP16 tail ring into the
-/// record plane. first_group >= 1 (group 0 is the sink) and the ring must
-/// still hold every row of those groups.
-void LaunchKvarnFlush(const KvarnKvView& kv, std::uint32_t layers,
-                      std::uint32_t first_group, std::uint32_t groups,
-                      hipStream_t stream, std::uint32_t first_layer = 0);
 
 /// Causal attention of `rows` (1 to kKvarnMaxRows) consecutive query rows
 /// ([row][query head][256] floats, roped) over the sink, `groups` quantized

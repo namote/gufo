@@ -9,6 +9,8 @@
 #include <utility>
 #include <variant>
 
+#include "src/kernels/rocm/kv/kvarn_shape.hpp"
+
 namespace gufo::models::qwen4exp {
 namespace {
 
@@ -266,7 +268,8 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   // the kernels handle a profile is decided later
   // (ProfileTraits::kernels_qualified).
   if (c.nextn_layers > 1 || c.hc_count != 4 || c.full_attention_interval != 4 ||
-      c.num_kv_heads != 2 || c.head_dim != 256 || c.rotary_dim != 64 ||
+      c.num_kv_heads != 2 || !hip::KvarnSupportsHeadDim(c.head_dim) ||
+      c.rotary_dim != 64 ||
       c.rope_sections != std::array<std::uint32_t, 4>{11, 11, 10, 0} ||
       c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
       c.indexer_top_k != 2048 || c.compress_ratio != 4 ||

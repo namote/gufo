@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/core/hip/snapshot_copy.hpp"
+
 namespace gufo::hip {
 
 /// Copies a frozen session on a separate stream. Callers have completed that
@@ -51,8 +53,11 @@ public:
   void Copy2D(void* destination, std::size_t destination_pitch,
               const void* source, std::size_t source_pitch, std::size_t width,
               std::size_t height, hipMemcpyKind kind = hipMemcpyDeviceToHost) {
-    Check(hipMemcpy2DAsync(destination, destination_pitch, source, source_pitch,
-                           width, height, kind, stream_));
+    Check(kind == hipMemcpyDeviceToDevice
+              ? CopyDeviceRows(destination, destination_pitch, source,
+                               source_pitch, width, height, stream_)
+              : hipMemcpy2DAsync(destination, destination_pitch, source,
+                                 source_pitch, width, height, kind, stream_));
     Check(hipStreamSynchronize(stream_));
   }
 

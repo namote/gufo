@@ -1,10 +1,5 @@
-// KVarN kernels of Inkling 2 Mini's global visits: the group quantizer (the
-// shared
-// kvarn_detail::KvarnQuantizeTile on a rotated KV-head pair), the prefill
-// workspace pack and chunk store, and the decode/verification attention over
-// the FP16 plane and the records. The record layout is
-// src/models/inkling2/kvarn_layout.hpp; the element readers
-// src/models/inkling2/kvarn_record.hpp.
+// Global-visit adapters bind paired K/V planes to the shared record writer,
+// reader and attention kernels in src/kernels/rocm/kv and attention.
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -20,9 +15,10 @@ namespace gufo::models::inkling2::fast {
 
 /// Halves of the quantizer staging one launch can use: 64 jobs (decode rows
 /// or prefill groups) x K/V x 4 pairs x [128][256].
-inline constexpr std::size_t kKvarnStagingHalves =
-    std::size_t{64} * 2 * kKvarnPairs * 128 * 256;
 inline constexpr unsigned kKvarnMaxJobs = 64;
+inline constexpr std::size_t kKvarnStagingHalves =
+    std::size_t{kKvarnMaxJobs} * 2 * kKvarnPairs *
+    ::gufo::hip::kKvarnGroupTokens * kKvarnPairWidth;
 
 /// Decode and verification rows (`nb` of them, row r's slot table at
 /// slot + 48 r, its position pos[r]), after KvPrep wrote them: a row whose

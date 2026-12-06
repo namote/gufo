@@ -21,7 +21,8 @@ function(gufo_apply_ieee_sources)
   # KVarN writers need the rounded product in the compensated variance.
   gufo_ieee_sources(gufo_core src/kernels/rocm/attention/kvarn.hip)
   gufo_ieee_sources(gufo_inkling2_hip src/models/inkling2/hip/kvarn.hip)
-  gufo_ieee_sources(gufo_qwen4exp src/models/qwen4exp/kernels/rocm/kvarn_quantize.hip.cpp)
+  gufo_ieee_sources(gufo_core src/kernels/rocm/kv/quantize.hip src/kernels/rocm/kv/paged_records.hip)
+  gufo_ieee_sources(kvarn_decode_bench tools/bench/kvarn_decode_bench.hip)
   # The draft quantizer rounds at Q4_K bin boundaries.
   gufo_ieee_sources(gufo_qwen4exp src/models/qwen4exp/kernels/rocm/draft_head.hip.cpp)
   # The post-norm gate preserves the scaled state before the gate product.

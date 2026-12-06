@@ -1,12 +1,8 @@
-#ifndef GUFO_CORE_HIP_DETAIL_KVARN_DEVICE_HPP_
-#define GUFO_CORE_HIP_DETAIL_KVARN_DEVICE_HPP_
+#ifndef GUFO_KERNELS_ROCM_KV_QUANTIZE_HPP_
+#define GUFO_KERNELS_ROCM_KV_QUANTIZE_HPP_
 
-// KVarN device arithmetic shared by the models that use it
-// (src/core/hip/kvarn_layout.hpp): the in-wave 256-point Walsh-Hadamard
-// transform and the group-flush quantizer tile, bit-identical to the CPU
-// reference tests/support/kvarn_fake_quant.hpp. Include only from HIP
-// translation units; each model wraps the tile in its own kernel with its
-// row and record addressing.
+// In-wave Walsh-Hadamard transform and the balancing / affine quantizer
+// for one group. The launch map supplies row and record addressing.
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -15,24 +11,22 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 
 namespace gufo::hip::kvarn_detail {
 
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-constexpr unsigned kDim = kKvarnHeadDim;
+
 constexpr unsigned kGroup = kKvarnGroupTokens;
 
-// In-place unnormalized Walsh-Hadamard transform of a 256-vector held by a
-// wave32, lane l owning elements 8l..8l+7. Stages run in the CPU reference's
-// order with the same single add or subtract per butterfly, so the result
-// is bit-identical to kvarn::Hadamard before its 1/16 scale.
-__device__ __forceinline__ void Fwht256(float (&y)[kKvarnChannelsPerLane],
-                                        unsigned lane) {
+// In-place unnormalized butterfly in ascending order. Each lane owns
+// consecutive channels and exchanges with the other lanes of a wave32.
+template<unsigned Channels>
+__device__ __forceinline__ void Fwht(float (&y)[Channels], unsigned lane) {
 #pragma unroll
-  for (unsigned length = 1; length < kKvarnChannelsPerLane; length <<= 1)
+  for (unsigned length = 1; length < Channels; length <<= 1)
 #pragma unroll
-    for (unsigned i = 0; i < kKvarnChannelsPerLane; i += length << 1)
+    for (unsigned i = 0; i < Channels; i += length << 1)
 #pragma unroll
       for (unsigned j = i; j < i + length; ++j) {
         const float a = y[j], b = y[j + length];
@@ -42,7 +36,7 @@ __device__ __forceinline__ void Fwht256(float (&y)[kKvarnChannelsPerLane],
 #pragma unroll
   for (unsigned mask = 1; mask < 32; mask <<= 1)
 #pragma unroll
-    for (unsigned j = 0; j < kKvarnChannelsPerLane; ++j) {
+    for (unsigned j = 0; j < Channels; ++j) {
       const float other = __shfl_xor(y[j], mask);
       y[j] = (lane & mask) != 0 ? other - y[j] : y[j] + other;
     }
@@ -265,7 +259,8 @@ __device__ __forceinline__ float RoundedExp(float x) {
 // round to the same float; log and exp round once, correctly, as the K0
 // reference (tests/support/kvarn_fake_quant.hpp) does through double.
 // ---------------------------------------------------------------------------
-template<int VBits, KvarnValueOrder Order, int KBits = 4>
+template<int VBits, KvarnValueOrder Order, int KBits = 4,
+         unsigned kDim = KvarnTileWidth(8)>
 __device__ __forceinline__ void KvarnQuantizeTile(
     const __half* __restrict__ src, std::size_t row_stride,
     std::uint8_t* __restrict__ record, bool key) {
@@ -275,7 +270,11 @@ __device__ __forceinline__ void KvarnQuantizeTile(
       (Order == KvarnValueOrder::kChannelMajor && KBits == 4 && VBits <= 4) ||
           (Order == KvarnValueOrder::kTokenMajor && VBits == KBits),
       "wide records require symmetric token-major storage");
-  constexpr KvarnRecordLayout R = KvarnRecord(VBits, Order, KBits);
+  constexpr KvarnRecordLayout R = KvarnRecord(VBits, Order, KBits, kDim);
+  static_assert(KvarnSupportsHeadDim(kDim));
+  // An eight-channel word is the packing unit. Smaller tiles repeat the
+  // first subgroup in the high lanes so every wave reaches block barriers.
+  constexpr unsigned lanes_per_row = kDim / 8;
   constexpr unsigned kWaves = 16;
   __shared__ float2 channel_part[kWaves][kDim];
   __shared__ float2 channel_result[kDim];
@@ -285,6 +284,8 @@ __device__ __forceinline__ void KvarnQuantizeTile(
 
   const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
 
+  const unsigned channel_lane = lane % lanes_per_row;
+  const bool owner = lane < lanes_per_row;
   // Token 8w + i, channels 8l..8l+7 of the rotated FP16 source. Read again
   // for every rescaling (from L2) rather than held, which leaves registers
   // for the float-float sums; the opaque base keeps the loads in place.
@@ -292,12 +293,17 @@ __device__ __forceinline__ void KvarnQuantizeTile(
     const __half* rows = src;
     asm volatile("" : "+s"(rows));
     return *reinterpret_cast<const uint4*>(
-        rows + static_cast<std::size_t>(8 * wave + i) * row_stride + 8 * lane);
+        rows + static_cast<std::size_t>(8 * wave + i) * row_stride +
+        8 * channel_lane);
   };
   const auto source_of = [](const uint4& raw, unsigned j) {
     const unsigned word = j < 2 ? raw.x : j < 4 ? raw.y : j < 6 ? raw.z : raw.w;
     return static_cast<float>(__builtin_bit_cast(h2, word)[j % 2]);
   };
+  constexpr auto used = R.v_column + 2 * kDim;
+  if constexpr (used < R.bytes)
+    if (!key && tid < R.bytes - used)
+      record[used + tid] = 0;
   if constexpr (Order == KvarnValueOrder::kChannelMajor)
     if (!key)
       for (unsigned i = tid; i < sizeof(value_codes) / 4; i += 512)
@@ -321,10 +327,10 @@ __device__ __forceinline__ void KvarnQuantizeTile(
 
   const auto wave_sum = [](float& h, float& l) {
 #pragma unroll
-    for (unsigned mask = 1; mask < 32; mask <<= 1)
+    for (unsigned mask = 1; mask < lanes_per_row; mask <<= 1)
       SumMerge(h, l, XorLane(h, mask), XorLane(l, mask));
   };
-  // Unbiased std of every token (over 256 channels), wave-uniform.
+  // Unbiased standard deviation across a token's head channels, wave-uniform.
   const auto token_std = [&](float (&out)[8]) {
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
@@ -351,7 +357,8 @@ __device__ __forceinline__ void KvarnQuantizeTile(
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
         SumAdd(h, l, cur[i][j]);
-      channel_part[wave][8 * lane + j] = make_float2(h, l);
+      if (owner)
+        channel_part[wave][8 * channel_lane + j] = make_float2(h, l);
     }
     __syncthreads();
     if (tid < kDim) {
@@ -365,12 +372,13 @@ __device__ __forceinline__ void KvarnQuantizeTile(
     __syncthreads();
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j) {
-      const float2 mean = channel_result[8 * lane + j];
+      const float2 mean = channel_result[8 * channel_lane + j];
       float h = 0, l = 0;
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
         SumSquareAdd(h, l, cur[i][j], mean.x, mean.y);
-      channel_part[wave][8 * lane + j] = make_float2(h, l);
+      if (owner)
+        channel_part[wave][8 * channel_lane + j] = make_float2(h, l);
     }
     __syncthreads();
     if (tid < kDim) {
@@ -382,7 +390,7 @@ __device__ __forceinline__ void KvarnQuantizeTile(
     __syncthreads();
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j)
-      out[j] = channel_result[8 * lane + j].x;
+      out[j] = channel_result[8 * channel_lane + j].x;
   };
   // column / max(column min) + row / max(row min); K columns are tokens.
   const auto imbalance = [&](const float (&tstd)[8], const float (&cstd)[8]) {
@@ -475,12 +483,13 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         asm volatile("" : "+v"(s));
       }
       own_channel_scale = update(own_channel_log, s);
-      shared_scale[8 * lane + wave] = own_channel_scale;
+      if (owner)
+        shared_scale[8 * channel_lane + wave] = own_channel_scale;
     }
     __syncthreads();
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j)
-      channel_scale[j] = shared_scale[8 * lane + j];
+      channel_scale[j] = shared_scale[8 * channel_lane + j];
     __syncthreads();
   };
 
@@ -517,12 +526,12 @@ __device__ __forceinline__ void KvarnQuantizeTile(
   for (unsigned i = 0; i < 8; ++i)
     best_token[i] = __int_as_float(
         __builtin_amdgcn_readlane(__float_as_int(best_own_token), i));
-  if (wave < 8)
-    shared_scale[8 * lane + wave] = best_own_channel;
+  if (wave < 8 && owner)
+    shared_scale[8 * channel_lane + wave] = best_own_channel;
   __syncthreads();
 #pragma unroll
   for (unsigned j = 0; j < 8; ++j)
-    best_channel[j] = shared_scale[8 * lane + j];
+    best_channel[j] = shared_scale[8 * channel_lane + j];
   apply(best_token, best_channel);
 
   // Per-row asymmetric RTN; K rows are channels, V rows are tokens.
@@ -550,7 +559,8 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         lo = fminf(lo, cur[i][j]);
         hi = fmaxf(hi, cur[i][j]);
       }
-      part[wave * kDim + 8 * lane + j] = make_float2(lo, hi);
+      if (owner)
+        part[wave * kDim + 8 * channel_lane + j] = make_float2(lo, hi);
     }
     __syncthreads();
     if (tid < kDim) {
@@ -565,7 +575,7 @@ __device__ __forceinline__ void KvarnQuantizeTile(
     float low[8], step[8];
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j) {
-      const float2 r = result[8 * lane + j];
+      const float2 r = result[8 * channel_lane + j];
       low[j] = r.x;
       step[j] = fmaxf((r.y - r.x) / kKeyMax, 1e-10F);
     }
@@ -586,22 +596,25 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         if constexpr (KBits == 6)
           high |= (static_cast<unsigned>(q) >> 4) << (2 * j);
       }
+      if (!owner)
+        continue;
       if constexpr (KBits == 8)
         reinterpret_cast<std::uint64_t*>(
-            codes)[(8 * wave + i) * (kDim / 8) + lane] = bytes;
+            codes)[(8 * wave + i) * (kDim / 8) + channel_lane] = bytes;
       else
-        codes[(8 * wave + i) * (kDim * KBits / 32) + lane] = word;
+        codes[(8 * wave + i) * (kDim * KBits / 32) + channel_lane] = word;
       if constexpr (KBits == 6)
         reinterpret_cast<std::uint16_t*>(record + R.k_codes +
                                          (8 * wave + i) * (kDim * KBits / 8) +
-                                         kDim / 2)[lane] = high;
+                                         kDim / 2)[channel_lane] = high;
     }
-    if (wave == 0)
+    if (wave == 0 && owner)
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
-        halves(R.k_scale)[8 * lane + j] =
+        halves(R.k_scale)[8 * channel_lane + j] =
             product_half(best_channel[j], step[j]);
-        halves(R.k_zero)[8 * lane + j] = product_half(best_channel[j], low[j]);
+        halves(R.k_zero)[8 * channel_lane + j] =
+            product_half(best_channel[j], low[j]);
       }
     if (lane == 0)
 #pragma unroll
@@ -629,7 +642,7 @@ __device__ __forceinline__ void KvarnQuantizeTile(
       for (unsigned j = 0; j < 8; ++j) {
         const unsigned q = static_cast<unsigned>(
             fminf(fmaxf(rintf((cur[i][j] - lo) / step), 0.0F), kValueMax));
-        const unsigned channel = 8 * lane + j;
+        const unsigned channel = 8 * channel_lane + j;
         if constexpr (Order == KvarnValueOrder::kTokenMajor) {
           // The K packing: channels 8l..8l+7 of this token in one word.
           const unsigned nibble = (j % 2 == 0) ? j / 2 : 4 + j / 2;
@@ -643,35 +656,41 @@ __device__ __forceinline__ void KvarnQuantizeTile(
         } else if constexpr (VBits == 2) {
           const unsigned u = token % 16;
           const unsigned crumb = (u % 2 == 0) ? u / 2 : 8 + u / 2;
-          atomicOr(&value_codes[channel * 8 + token / 16], q << (2 * crumb));
+          if (owner)
+            atomicOr(&value_codes[channel * 8 + token / 16], q << (2 * crumb));
         } else {
           const unsigned u = token % 8;
           const unsigned nibble = (u % 2 == 0) ? u / 2 : 4 + u / 2;
-          atomicOr(&value_codes[channel * 16 + token / 8], q << (4 * nibble));
+          if (owner)
+            atomicOr(&value_codes[channel * 16 + token / 8], q << (4 * nibble));
         }
       }
       if constexpr (Order == KvarnValueOrder::kTokenMajor) {
+        if (!owner)
+          continue;
         if constexpr (VBits == 8)
           reinterpret_cast<std::uint64_t*>(
-              record + R.v_codes)[token * (kDim / 8) + lane] = token_bytes;
+              record + R.v_codes)[token * (kDim / 8) + channel_lane] =
+              token_bytes;
         else
           reinterpret_cast<unsigned*>(
-              record + R.v_codes)[token * (kDim * VBits / 32) + lane] =
+              record + R.v_codes)[token * (kDim * VBits / 32) + channel_lane] =
               token_word;
         if constexpr (VBits == 6)
           reinterpret_cast<std::uint16_t*>(record + R.v_codes +
                                            token * (kDim * VBits / 8) +
-                                           kDim / 2)[lane] = token_high;
+                                           kDim / 2)[channel_lane] = token_high;
       }
       if (lane == 0) {
         halves(R.v_scale)[token] = product_half(best_token[i], step);
         halves(R.v_zero)[token] = product_half(best_token[i], lo);
       }
     }
-    if (wave == 0)
+    if (wave == 0 && owner)
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j)
-        halves(R.v_column)[8 * lane + j] = __float2half(best_channel[j]);
+        halves(R.v_column)[8 * channel_lane + j] =
+            __float2half(best_channel[j]);
     if constexpr (Order == KvarnValueOrder::kChannelMajor) {
       __syncthreads();
       auto* codes = reinterpret_cast<uint4*>(record + R.v_codes);
@@ -684,4 +703,4 @@ __device__ __forceinline__ void KvarnQuantizeTile(
 
 }  // namespace gufo::hip::kvarn_detail
 
-#endif  // GUFO_CORE_HIP_DETAIL_KVARN_DEVICE_HPP_
+#endif  // GUFO_KERNELS_ROCM_KV_QUANTIZE_HPP_

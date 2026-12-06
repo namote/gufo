@@ -16,13 +16,11 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "src/core/hip/detail/kvarn_device.hpp"
-#include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/attention/device.hpp"
-#include "src/kernels/rocm/attention/kv_read.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
+#include "src/kernels/rocm/kv/kv_read.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
@@ -34,9 +32,6 @@ namespace gufo::models::qwen4exp::rocm {
 namespace {
 
 using hip::attention::kThreads;
-
-using hip::attention::KvarnFp16RowOf;
-using hip::attention::KvRow;
 
 using hip::attention::KvWriteRow;
 
@@ -118,21 +113,6 @@ using ::gufo::hip::Q8ActTile;
 
 using hip::attention::YarnFrequency;
 using hip::attention::YarnScale;
-
-using hip::attention::BlockTableEntry;
-using hip::attention::kKvarnFromRecord;
-using hip::attention::kKvarnFromStaging;
-using hip::attention::kKvarnOrder;
-using hip::attention::kKvarnRecord;
-using hip::attention::kKvarnSourceRow;
-using hip::attention::kKvarnSourceShift;
-using hip::attention::KvarnRecordOffset;
-using hip::attention::KvarnSource;
-using hip::attention::UniformKvRow;
-
-using hip::attention::DispatchKvarnBits;
-
-using hip::attention::KvarnLoad8;
 
 // F16 WMMA fragments (wave32): sixteen halves per lane, eight F32
 // accumulators per lane.

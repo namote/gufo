@@ -200,9 +200,9 @@ inline SessionKvLayout SessionKvPlanes(const Config& c, bool mtp, bool kvarn,
     return planes.size() - 1;
   };
   if (kvarn)
-    out.records =
-        add(hip::KvarnRecordPlane(attention, c.num_kv_heads, bits,
-                                  hip::KvarnValueOrder::kTokenMajor, bits));
+    out.records = add(hip::KvarnRecordPlane(attention, c.num_kv_heads, bits,
+                                            hip::KvarnValueOrder::kTokenMajor,
+                                            bits, c.head_dim));
   const std::uint32_t fp16_layers = (kvarn ? 0 : attention) + (mtp ? 1 : 0);
   if (fp16_layers != 0) {
     out.keys = add({fp16_layers, kv_row, hip::kKvBlockTokens});

@@ -90,6 +90,8 @@ void TestSizes() {
   }
   Expect(KvarnScratchElements(8, 38, 4) == 24ULL * 8 * 44 * 258,
          "scratch elements");
+  Expect(KvarnScratchElements(8, 38, 4, 128) == 0,
+         "per-query decode needs no split scratch");
 }
 
 void TestSplits() {

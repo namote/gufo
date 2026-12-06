@@ -6,10 +6,10 @@
 #include <array>
 
 #include "src/kernels/rocm/attention/device.hpp"
-#include "src/kernels/rocm/attention/kv_read.hpp"
 #include "src/kernels/rocm/attention/merge.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/selected_wmma.hpp"
+#include "src/kernels/rocm/kv/kv_read.hpp"
 
 namespace gufo::hip::attention {
 
@@ -627,7 +627,8 @@ struct SelectedRows {
       const unsigned kv = head / (map.heads / map.kv_heads);
       if constexpr (Bits) {
         const auto source = KvarnSource(map.cache, end - 1, pos);
-        const auto raw = KvarnLoad8<Bits, Key>(map.cache, source, kv, d & ~7u);
+        const auto raw =
+            KvarnLoad8<Bits, Key>(map.cache, source, kv, d & ~7u, map.width);
         return __half2float(reinterpret_cast<const __half*>(&raw)[d % 8]);
       } else {
         const auto row = KvRow(map.pages, pos);
@@ -731,7 +732,7 @@ static int ReadBits(const KvarnReadView* view) {
 PerQueryLaunch ResolvePerQuery(unsigned shape, int bits, std::uint32_t heads,
                                std::uint32_t kv_heads, std::uint32_t d) {
   if (!heads || !kv_heads || heads % kv_heads || !d ||
-      (bits && d != kKvarnHeadDim))
+      (bits && !KvarnSupportsHeadDim(d)))
     throw std::invalid_argument("invalid grouped attention head geometry");
   const bool tiled = d == 256 && (heads / kv_heads) % 4 == 0;
   auto entry = [&]<int Bits>() -> PerQueryLaunch {

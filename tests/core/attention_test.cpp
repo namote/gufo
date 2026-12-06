@@ -8,9 +8,9 @@
 #include <limits>
 #include <stdexcept>
 
-#include "src/kernels/rocm/attention/kv_value.hpp"
 #include "src/kernels/rocm/attention/online.hpp"
 #include "src/kernels/rocm/attention/row_geometry.hpp"
+#include "src/kernels/rocm/kv/kv_value.hpp"
 
 namespace {
 using namespace gufo::hip::attention;

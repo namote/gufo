@@ -1,9 +1,9 @@
 #pragma once
 
-#include "src/kernels/rocm/attention/kv_value.hpp"
 #include "src/kernels/rocm/attention/merge.hpp"
 #include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/kernels/rocm/attention/wmma_rows.hpp"
+#include "src/kernels/rocm/kv/kv_value.hpp"
 
 namespace gufo::hip::attention {
 
@@ -13,6 +13,7 @@ struct RelativeShape {
 
 template<unsigned Width, unsigned Features, class Args, bool Prepared>
 struct RelativeMap {
+  static constexpr unsigned head_width = Width;
   Args args;
   RelativeShape shape;
   struct Row {

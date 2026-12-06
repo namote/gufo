@@ -15,6 +15,14 @@ namespace gufo::hip {
                                             std::size_t bytes,
                                             hipStream_t stream);
 
+// Copy a block or a frozen snapshot across layers on the session stream.
+[[nodiscard]] hipError_t CopyDeviceRows(void* destination,
+                                        std::size_t destination_pitch,
+                                        const void* source,
+                                        std::size_t source_pitch,
+                                        std::size_t bytes, std::size_t rows,
+                                        hipStream_t stream);
+
 // Registered host snapshots use the same byte-exact kernel for restore.
 // Other sources retain HIP's inferred direction, including borrowed GPU rows.
 [[nodiscard]] hipError_t CopySnapshotToDevice(void* destination,

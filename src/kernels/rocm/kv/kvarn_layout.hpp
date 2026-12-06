@@ -1,14 +1,9 @@
-#ifndef GUFO_CORE_HIP_KVARN_LAYOUT_HPP_
-#define GUFO_CORE_HIP_KVARN_LAYOUT_HPP_
+#ifndef GUFO_KERNELS_ROCM_KV_KVARN_LAYOUT_HPP_
+#define GUFO_KERNELS_ROCM_KV_KVARN_LAYOUT_HPP_
 
-// KVarN attention KV storage shared by the models that use it
-// (docs/KV-CACHE.md): Hadamard-rotated keys and values of
-// 256-wide heads, the first 128 tokens of a sequence (the sink) and its
-// unquantized tail in FP16, every other complete 128-token group quantized
-// (4-bit keys, 2- or 4-bit values). Host-only arithmetic independent of the
-// head counts: group geometry, record layout, the FP16 sink and tail rows,
-// which groups a position reads and the tail bookkeeping of passes and prompt
-// chunks. Model headers add their kernels' shapes and tuned launch policies.
+// KVarN cache geometry, record sections, and FP16 sink/tail planning.
+// Each 128-token group balances its tokens and channels before affine
+// quantization in an orthonormal Hadamard basis.
 
 #include <algorithm>
 #include <cstddef>
@@ -35,27 +30,14 @@ inline constexpr std::uint32_t kKvarnSinkTokens = kKvarnGroupTokens;
 inline constexpr std::uint32_t kKvarnTailRingTokens = 256;
 static_assert(kKvarnTailRingTokens % kKvarnGroupTokens == 0);
 
-/// How a record stores value codes. Keys are always token-major.
-///   kChannelMajor: [channel 256][128 x b bit]; a word holds 16 tokens (2 bit:
-///                  token 2i in crumb i, 2i+1 in crumb i+8) or 8 tokens (4 bit:
-///                  the K nibble order). Qwen3.8-27B: its decode multiplies P
-///                  by whole groups, where a channel's tokens form a fragment.
-///   kTokenMajor:   [token 128][256 x b bit], the K packing. Qwen3.8
-///   Flash-Next:
-///                  sparse attention gathers four-token blocks, each a
-///                  contiguous run of rows.
+/// Key codes are token-major. A channel-major value row holds 128 tokens;
+/// a token-major row holds one full head. Codes alternate even and odd
+/// positions in the low and high halves of each packed word.
 enum class KvarnValueOrder : std::uint8_t { kChannelMajor, kTokenMajor };
 
-/// One (group, KV head) record: byte offsets of its parts.
-///   K codes  [token 128][128 B]: 256 channels x 4 bit, token-major; a
-///            32-bit word holds channels c..c+7, c+2i in nibble i and c+2i+1
-///            in nibble i+4.
-///   V codes  in `order` (KvarnValueOrder); v_row_bytes is one channel's
-///            codes (channel-major) or one token's (token-major).
-///   K scale, K zero [256] (per channel), K column [128] (per token),
-///   V scale, V zero [128] (per token), V column [256] (per channel), FP16.
-/// The value is (code * scale + zero) * column, in the rotated frame. Both
-/// orders take the same bytes at the same offsets.
+/// Unsigned K and V codes followed by FP16 scale, zero and column arrays.
+/// K scale/zero are per channel and K column per token; V transposes these
+/// axes. Both orders reconstruct (code * scale + zero) * column.
 struct KvarnRecordLayout {
   std::size_t k_codes{0};
   std::size_t v_codes{0};
@@ -71,23 +53,24 @@ struct KvarnRecordLayout {
 
 [[nodiscard]] constexpr KvarnRecordLayout KvarnRecord(
     int value_bits, KvarnValueOrder order = KvarnValueOrder::kChannelMajor,
-    int key_bits = 4) {
+    int key_bits = 4, unsigned width = KvarnTileWidth(8)) {
   KvarnRecordLayout r;
   r.k_codes = 0;
-  r.v_codes = r.k_codes + kKvarnGroupTokens * kKvarnHeadDim * key_bits / 8;
+  r.v_codes = r.k_codes + kKvarnGroupTokens * width * key_bits / 8;
   r.v_row_bytes =
-      static_cast<std::size_t>(order == KvarnValueOrder::kChannelMajor
-                                   ? kKvarnGroupTokens
-                                   : kKvarnHeadDim) *
+      static_cast<std::size_t>(
+          order == KvarnValueOrder::kChannelMajor ? kKvarnGroupTokens : width) *
       value_bits / 8;
-  r.k_scale = r.v_codes +
-              std::size_t{kKvarnGroupTokens} * kKvarnHeadDim * value_bits / 8;
-  r.k_zero = r.k_scale + kKvarnHeadDim * 2;
-  r.k_column = r.k_zero + kKvarnHeadDim * 2;
+  r.k_scale =
+      r.v_codes + std::size_t{kKvarnGroupTokens} * width * value_bits / 8;
+  r.k_zero = r.k_scale + width * 2;
+  r.k_column = r.k_zero + width * 2;
   r.v_scale = r.k_column + kKvarnGroupTokens * 2;
   r.v_zero = r.v_scale + kKvarnGroupTokens * 2;
   r.v_column = r.v_zero + kKvarnGroupTokens * 2;
-  r.bytes = r.v_column + kKvarnHeadDim * 2;
+  // Each group is checkpointed as 128 equally sized token rows.
+  r.bytes = (r.v_column + width * 2 + kKvarnGroupTokens - 1) /
+            kKvarnGroupTokens * kKvarnGroupTokens;
   return r;
 }
 static_assert(KvarnRecord(2).bytes == 26880 && KvarnRecord(4).bytes == 35072);
@@ -99,10 +82,11 @@ static_assert(KvarnRecord(4, KvarnValueOrder::kTokenMajor).bytes == 35072 &&
 /// [group in block 2][KV head][record], one plane row per group.
 [[nodiscard]] constexpr KvBlockPlane KvarnRecordPlane(
     std::uint32_t layers, std::uint32_t kv_heads, int value_bits,
-    KvarnValueOrder order = KvarnValueOrder::kChannelMajor, int key_bits = 4) {
+    KvarnValueOrder order = KvarnValueOrder::kChannelMajor, int key_bits = 4,
+    unsigned width = KvarnTileWidth(8)) {
   return {.layers = layers,
           .row_bytes = static_cast<std::size_t>(kv_heads) *
-                       KvarnRecord(value_bits, order, key_bits).bytes,
+                       KvarnRecord(value_bits, order, key_bits, width).bytes,
           .rows_per_block = kKvarnGroupsPerBlock};
 }
 
@@ -111,11 +95,11 @@ inline constexpr std::uint32_t kKvarnFp16Tokens =
     kKvarnSinkTokens + kKvarnTailRingTokens;
 
 /// Row of `position` in the FP16 plane: the sink, then the tail ring.
-[[nodiscard]] constexpr std::uint32_t KvarnFp16Row(std::uint32_t position) {
+[[nodiscard]] constexpr std::uint32_t KvarnFp16Row(
+    std::uint32_t position, std::uint32_t ring = kKvarnTailRingTokens) {
   return position < kKvarnSinkTokens
              ? position
-             : kKvarnSinkTokens +
-                   (position - kKvarnSinkTokens) % kKvarnTailRingTokens;
+             : kKvarnSinkTokens + (position - kKvarnSinkTokens) % ring;
 }
 
 /// Bytes of a sequence's FP16 sink and tail rows (K and V, every layer).
@@ -282,4 +266,4 @@ struct KvarnPrefillPlan {
 
 }  // namespace gufo::hip
 
-#endif  // GUFO_CORE_HIP_KVARN_LAYOUT_HPP_
+#endif  // GUFO_KERNELS_ROCM_KV_KVARN_LAYOUT_HPP_

@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 
 namespace gufo::hip {
 

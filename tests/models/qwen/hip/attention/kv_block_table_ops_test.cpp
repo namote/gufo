@@ -24,6 +24,7 @@
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/support/attention_reference.hpp"
+#include "tests/support/kv_reference.hpp"
 #include "tests/testing/test_common.hpp"
 
 namespace {
@@ -70,6 +71,8 @@ std::size_t PagedIndex(unsigned layer, unsigned position) {
 struct Planes {
   DeviceBuffer<__half> contiguous;
   DeviceBuffer<__half> paged;
+  std::vector<__half> logical;
+  std::vector<float> bounds;
 };
 
 Planes MakePlanes(float phase) {
@@ -90,7 +93,8 @@ Planes MakePlanes(float phase) {
             __float2half(value);
         paged[PagedIndex(layer, position) + column] = __float2half(value);
       }
-  return {DeviceBuffer<__half>(contiguous), DeviceBuffer<__half>(paged)};
+  return {DeviceBuffer<__half>(contiguous), DeviceBuffer<__half>(paged),
+          std::move(contiguous), std::vector<float>(kContext * kKvWidth)};
 }
 
 // Every row of the paged plane, read back in contiguous order. Pool blocks
@@ -98,12 +102,22 @@ Planes MakePlanes(float phase) {
 void ExpectSameRows(const Planes& planes, std::string_view what) {
   const auto contiguous = planes.contiguous.CopyToHost();
   const auto paged = planes.paged.CopyToHost();
-  for (unsigned layer = 0; layer < kLayers; ++layer)
-    for (unsigned position = 0; position < kContext; ++position)
-      Expect(std::memcmp(&contiguous[ContiguousIndex(layer, position)],
-                         &paged[PagedIndex(layer, position)],
-                         kKvWidth * sizeof(__half)) == 0,
-             std::string(what) + ": paged KV rows differ");
+  for (unsigned l = 0; l < kLayers; ++l)
+    for (unsigned p = 0; p < kContext; ++p) {
+      const auto base = ContiguousIndex(l, p);
+      const auto* want = planes.logical.data() + base;
+      for (const auto* row :
+           {contiguous.data() + base, paged.data() + PagedIndex(l, p)}) {
+        if (std::memcmp(row, want, kKvWidth * sizeof(__half)) == 0)
+          continue;
+        for (unsigned d = 0; d < kKvWidth; ++d) {
+          const float tol = l == kLayer ? planes.bounds[p * kKvWidth + d] : 0.F;
+          if (!gufo::testing::kv::Within(float(row[d]), float(want[d]), tol))
+            throw std::runtime_error(std::string(what) +
+                                     ": KV row differs from F32 input");
+        }
+      }
+    }
 }
 
 std::vector<float> Wave(std::size_t size, float frequency, float scale) {
@@ -118,6 +132,21 @@ struct Fixture {
   Planes values = MakePlanes(1.3F);
   DeviceBuffer<std::uint32_t> table;
   KvBlockTable paged_table;
+
+  void Write(std::span<const float> k, std::span<const float> v, unsigned start,
+             unsigned count, bool norm = false) {
+    const auto n = std::size_t{count} * kKvWidth;
+    const auto offset = ContiguousIndex(kLayer, start);
+    const gufo::testing::kv::NormRope ref(k.first(n),
+                                          std::vector<float>(kDim, 1.F),
+                                          norm ? kKvHeads : 0, start, 64, 1e7F);
+    for (unsigned i = 0; i < n; ++i) {
+      keys.logical[offset + i] = __float2half(ref.value[i]);
+      values.logical[offset + i] = __float2half(v[i]);
+      keys.bounds[start * kKvWidth + i] =
+          norm ? ref.bound[i] + gufo::testing::kv::HalfStep(ref.value[i]) : 0.F;
+    }
+  }
 
   Fixture() {
     std::vector<std::uint32_t> blocks(kLogicalBlocks);
@@ -193,8 +222,8 @@ void ExpectSame(
   const auto expected = contiguous_out.CopyToHost();
   const auto actual = paged_out.CopyToHost();
   if (output_size >= kWidth) {
-    const auto keys = fixture.keys.contiguous.CopyToHost(),
-               values = fixture.values.contiguous.CopyToHost();
+    const auto& keys = fixture.keys.logical;
+    const auto& values = fixture.values.logical;
     ComparePaged(
         expected, actual, q, gate, keys.data() + ContiguousIndex(kLayer, 0),
         values.data() + ContiguousIndex(kLayer, 0), start, first, what);
@@ -208,8 +237,9 @@ void TestDecodeAndVerification(Fixture& fixture) {
   const DeviceBuffer<float> q(hq);
   const auto hg = Wave(8 * kWidth, .019F, 1.F);
   const DeviceBuffer<float> gate(hg);
-  const DeviceBuffer<float> k(Wave(8 * kKvWidth, 0.031F, 0.5F));
-  const DeviceBuffer<float> v(Wave(8 * kKvWidth, 0.047F, 0.5F));
+  const auto hk = Wave(8 * kKvWidth, 0.031F, 0.5F),
+             hv = Wave(8 * kKvWidth, 0.047F, 0.5F);
+  const DeviceBuffer<float> k(hk), v(hv);
   const auto row_scratch =
       gufo::hip::detail::DecodeAttentionScratchElements(kHeads, kDim);
   DeviceBuffer<float> scratch(8 * row_scratch);
@@ -217,6 +247,8 @@ void TestDecodeAndVerification(Fixture& fixture) {
   // partitions that straddle block boundaries, and the last rows.
   for (unsigned pos : {5U, 63U, 64U, 127U, 128U, 600U, 2049U, kContext - 1}) {
     for (bool write : {false, true}) {
+      if (write)
+        fixture.Write(hk, hv, pos, 1);
       ExpectSame(
           fixture, kWidth, pos, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float* out) {
@@ -231,6 +263,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
   // Device-position decode (the graph route) and the fused decode write.
   DeviceBuffer<std::uint32_t> d_pos(1);
   for (unsigned pos : {0U, 64U, 126U}) {
+    fixture.Write(hk, hv, pos, 1);
     HIP_CHECK(
         hipMemcpy(d_pos.data(), &pos, sizeof(pos), hipMemcpyHostToDevice));
     ExpectSame(
@@ -244,6 +277,7 @@ void TestDecodeAndVerification(Fixture& fixture) {
         "device-position decode at " + std::to_string(pos));
   }
   for (unsigned pos : {3U, 64U, 1000U}) {
+    fixture.Write(hk, hv, pos, 1, true);
     HIP_CHECK(
         hipMemcpy(d_pos.data(), &pos, sizeof(pos), hipMemcpyHostToDevice));
     DeviceBuffer<float> q_out(kWidth), k_out(kKvWidth);
@@ -283,8 +317,9 @@ void TestPrefill(Fixture& fixture) {
   const DeviceBuffer<float> q(hq);
   const auto hg = Wave(max_batch * kWidth, .0013F, 1.F);
   const DeviceBuffer<float> gate(hg);
-  const DeviceBuffer<float> k(Wave(max_batch * kKvWidth, 0.0037F, 0.5F));
-  const DeviceBuffer<float> v(Wave(max_batch * kKvWidth, 0.0059F, 0.5F));
+  const auto hk = Wave(max_batch * kKvWidth, 0.0037F, 0.5F),
+             hv = Wave(max_batch * kKvWidth, 0.0059F, 0.5F);
+  const DeviceBuffer<float> k(hk), v(hv);
   // Room for every KV head of the packed head-major copy at 2048 keys.
   DeviceBuffer<float> packed_k(kKvHeads * 2048 * kDim / 2 + 64);
   DeviceBuffer<float> packed_v(kKvHeads * 2048 * kDim / 2 + 64);
@@ -294,6 +329,8 @@ void TestPrefill(Fixture& fixture) {
   for (const Case c :
        {Case{0, 40}, Case{70, 40}, Case{130, 200}, Case{900, max_batch}}) {
     for (bool write : {false, true}) {
+      if (write)
+        fixture.Write(hk, hv, c.start, c.batch);
       const std::string where =
           std::to_string(c.batch) + " rows at " + std::to_string(c.start);
       if (c.start + c.batch <= 512) {
@@ -353,6 +390,7 @@ void TestPrefill(Fixture& fixture) {
               },
               "WMMA prefill last tile " + std::string(packed ? "packed " : "") +
                   where);
+      fixture.Write(hk, hv, c.start, c.batch, true);
       ExpectSame(
           fixture, 1, 0, hq, hg, 0,
           [&](__half* keys, __half* values, KvBlockTable table, float*) {
@@ -451,7 +489,10 @@ void TestLargePositions() {
         HIP_CHECK(hipMemcpy(y.data(),
                             paged[plane].data() + paged_index(position),
                             kKvWidth * sizeof(__half), hipMemcpyDeviceToHost));
-        Expect(std::memcmp(x.data(), y.data(), kKvWidth * sizeof(__half)) == 0,
+        const auto* want =
+            host_planes[plane].data() + std::size_t{position} * kKvWidth;
+        Expect(std::equal(x.begin(), x.end(), want) &&
+                   std::equal(y.begin(), y.end(), want),
                what + ": paged write landed in another row");
       }
   };

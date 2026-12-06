@@ -28,7 +28,6 @@
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
-#include "src/core/hip/kvarn_layout.hpp"
 #include "src/core/hip/scratch_arena.hpp"
 #include "src/core/quant/exl3/workspace.hpp"
 #include "src/core/session_mode.hpp"
@@ -36,6 +35,7 @@
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
@@ -1426,8 +1426,8 @@ private:
   /// (device pointer or null when sizing, payload offset, bytes, name).
   /// Returns the payload size, or 0 once a visit failed.
   template<typename Visit>
-  static std::uint64_t WalkSnapshot(const SnapshotHeader& h,
-                                    const Session* session, Visit&& visit);
+  std::uint64_t WalkSnapshot(const SnapshotHeader& h, const Session* session,
+                             Visit&& visit) const;
 
   /// An activation batch quantized once for the decode GEMVs; `data` is
   /// null when the batch is wide enough for the tiled path.

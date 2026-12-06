@@ -97,12 +97,15 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
       !hip::KvarnSupportsGeometry(c.num_attention_heads, c.num_key_value_heads,
                                   c.head_dim))
     throw std::invalid_argument(
-        "KVarN needs six queries per KV head of width 256");
-  const auto kvarn_row = kvarn_bits == 0
-                             ? 0
-                             : std::size_t{c.num_key_value_heads} *
-                                   hip::KvarnRecord(kvarn_bits).bytes /
-                                   hip::kKvarnGroupTokens;
+        "KVarN needs six queries per KV head with a supported wave tile width");
+  const auto kvarn_row =
+      kvarn_bits == 0 ? 0
+                      : std::size_t{c.num_key_value_heads} *
+                            hip::KvarnRecord(
+                                kvarn_bits, hip::KvarnValueOrder::kChannelMajor,
+                                4, c.head_dim)
+                                .bytes /
+                            hip::kKvarnGroupTokens;
   const auto kv_version = ContinuationKvLayoutVersion(policy.kv_cache_storage);
   for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
     if ((layer + 1) % c.full_attention_interval == 0 && kvarn_bits != 0) {

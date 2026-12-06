@@ -265,6 +265,58 @@ void TestCanonicalMemoryAccountingAndSnapshot() {
   }
 }
 
+// V3 infers the eight-channel lane tile. V4 records the tile width. The
+// same KV row byte count can describe different head geometries.
+void TestKvarnSnapshotWidths() {
+  auto policy = Fp16Policy();
+  policy.kv_cache_storage = QwenKvCacheStorage::kKvarnK4V2;
+  constexpr unsigned context = 300;
+  const auto config = [](unsigned dim) {
+    auto c = gufo::models::qwen::make_small_qwen_config();
+    c.head_dim = dim;
+    c.num_key_value_heads = 256 / dim;
+    c.num_attention_heads = 6 * c.num_key_value_heads;
+    c.context_length = context;
+    return c;
+  };
+  for (const unsigned width : {128U, 256U}) {
+    QwenGpuArena src(config(width), context, policy),
+        dst(config(width), context, policy);
+    (void)src.PrepareKvarnPrefill(0, context, src.stream);
+    const auto view = src.GetKvarnView();
+    HIP_CHECK(hipMemsetAsync(view.records, 0x32, view.records_layer_pitch,
+                             src.stream));
+    HIP_CHECK(hipMemsetAsync(
+        view.k_rows, 0x35, gufo::hip::kKvarnFp16Tokens * 256 * 2, src.stream));
+    HIP_CHECK(hipMemsetAsync(
+        view.v_rows, 0x37, gufo::hip::kKvarnFp16Tokens * 256 * 2, src.stream));
+    const auto snapshot = src.SaveSnapshot(context);
+    const auto encode = [](const auto& snap) {
+      std::vector<std::uint8_t> data(snap.CompactPayloadBytes());
+      Expect(snap.SerializeCompact(data) == data.size(),
+             "KVarN snapshot serialization");
+      return data;
+    };
+    const auto payload = encode(*snapshot);
+    Expect(payload[8] == (width == 256 ? 3 : 4) &&
+               payload[40] == (width == 256 ? 0 : 128),
+           "KVarN compact version and width");
+    dst.RestoreCompactSnapshot(payload, context);
+    Expect(encode(*dst.SaveSnapshot(context)) == payload,
+           "KVarN checkpoint preserves all live bytes");
+    QwenGpuArena other(config(width == 256 ? 128 : 256), context, policy);
+    (void)other.PrepareKvarnPrefill(0, context, other.stream);
+    const auto before = encode(*other.SaveSnapshot(context));
+    bool rejected = false;
+    try {
+      other.RestoreCompactSnapshot(payload, context);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    Expect(rejected && before == encode(*other.SaveSnapshot(context)),
+           "KVarN geometry mismatch must leave slot intact");
+  }
+}
 void TestCompactPersistentSnapshotRoundTrip() {
   const auto config = gufo::models::qwen::make_small_qwen_config();
   constexpr std::uint32_t context = 32;
@@ -724,6 +776,7 @@ int main() {
   TestProductionMemoryScaling();
   TestCanonicalMemoryAccountingAndSnapshot();
   TestCompactPersistentSnapshotRoundTrip();
+  TestKvarnSnapshotWidths();
   TestCompactImageLayout();
   TestOnlineAndGraphDecodeFp16Equivalence();
   TestSplitKDecodeFp16Equivalence();

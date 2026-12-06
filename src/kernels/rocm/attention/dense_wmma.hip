@@ -71,17 +71,9 @@
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/paged_shape.hpp"
 #include "src/kernels/rocm/attention/wmma_ops.hpp"
+#include "src/kernels/rocm/kv/pack.hpp"
 
 namespace gufo::hip {
-
-// The WMMA route shares the paged FP16 prefix conversion and
-// cache and the same pack/sync pair unchanged.
-__global__ void SyncTiledAttentionKvPrefixKernel(
-    const float* __restrict__ k_cache, const float* __restrict__ v_cache,
-    __half* __restrict__ k_cache_f16, __half* __restrict__ v_cache_f16,
-    KvBlockTable kv_table, std::uint32_t layer_idx, std::uint32_t prefix_length,
-    std::uint32_t max_context, std::uint32_t num_kv_heads,
-    std::uint32_t head_dim);
 
 namespace {
 
@@ -588,50 +580,20 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
   }
 }
 
-// FFN scratch is idle during attention. Keep K head-major and transpose each
-// 16-key V tile into the layout consumed by WMMA. Persistent KV is unchanged.
-__global__ void PackAttentionHeads(const __half* keys, const __half* values,
-                                   KvBlockTable kv_table, __half* packed_keys,
-                                   __half* packed_values, std::uint32_t length,
-                                   unsigned kKvHeads) {
-  __shared__ __half tile[16][kHeadDim + 8];
-  // Adjacent blocks read adjacent heads of the same source token tile.
-  const std::uint32_t head = blockIdx.x, base = blockIdx.y * 16;
-  for (std::uint32_t i = threadIdx.x; i < 16 * kHeadDim / 8; i += 256) {
-    const std::uint32_t key = i / (kHeadDim / 8);
-    const std::uint32_t dim = (i % (kHeadDim / 8)) * 8;
-    uint4 value = make_uint4(0, 0, 0, 0);
-    if (base + key < length) {
-      const auto src =
-          (KvRowInLayer(kv_table, base + key) * kKvHeads + head) * kHeadDim +
-          dim;
-      const auto dst =
-          (static_cast<std::size_t>(head) * length + base + key) * kHeadDim +
-          dim;
-      *reinterpret_cast<uint4*>(packed_keys + dst) =
-          *reinterpret_cast<const uint4*>(keys + src);
-      value = *reinterpret_cast<const uint4*>(values + src);
-    }
-    *reinterpret_cast<uint4*>(&tile[key][dim]) = value;
+namespace {
+struct PagedPrefix {
+  const __half *keys, *values;
+  KvBlockTable pages;
+  unsigned heads;
+  template<bool key, unsigned channels>
+  __device__ void Read(unsigned head, unsigned token, unsigned lane,
+                       __half (&out)[channels]) const {
+    const auto offset = (KvRowInLayer(pages, token) * heads + head) * kHeadDim +
+                        channels * lane;
+    __builtin_memcpy(out, (key ? keys : values) + offset, sizeof(out));
   }
-  __syncthreads();
-  const std::size_t padded = (length + 15u) & ~std::size_t{15};
-  for (std::uint32_t i = threadIdx.x; i < 16 * kHeadDim / 8; i += 256) {
-    const std::uint32_t dim = i / 2, key = (i % 2) * 8;
-    union {
-      uint4 packed;
-      __half halves[8];
-    } value;
-#pragma unroll
-    for (std::uint32_t j = 0; j < 8; ++j)
-      value.halves[j] = tile[key + j][dim];
-    *reinterpret_cast<uint4*>(
-        packed_values + static_cast<std::size_t>(head) * padded * kHeadDim +
-        static_cast<std::size_t>(base) * kHeadDim + dim * 16 + key) =
-        value.packed;
-  }
-}
-
+};
+}  // namespace
 bool LaunchPagedWmmaAttention(
     const float* q, const float* k, const float* v, const float* gate,
     float* k_cache, float* v_cache, void* k_cache_f16, void* v_cache_f16,
@@ -666,13 +628,9 @@ bool LaunchPagedWmmaAttention(
 
   if (!skip_kv_write) {
     if (start_pos > 0 && k_cache != nullptr && v_cache != nullptr) {
-      const dim3 sync_grid(
-          static_cast<unsigned int>((kKvWidth + block_size - 1) / block_size),
-          static_cast<unsigned int>(start_pos));
-      SyncTiledAttentionKvPrefixKernel<<<sync_grid, block_size, 0, stream>>>(
-          k_cache, v_cache, static_cast<__half*>(k_cache_f16),
-          static_cast<__half*>(v_cache_f16), kv_table, layer_idx, start_pos,
-          max_context, num_kv_heads, head_dim);
+      ConvertKvPrefix(k_cache, v_cache, k_cache_f16, v_cache_f16, kv_table,
+                      layer_idx, start_pos, max_context, num_kv_heads, head_dim,
+                      stream);
     }
     WritePagedKv(k, v, k_cache, v_cache, k_cache_f16, v_cache_f16, kv_table,
                  layer_idx, start_pos, nullptr, batch_size, max_context,
@@ -704,10 +662,11 @@ bool LaunchPagedWmmaAttention(
       const auto heads = std::min(heads_per_group, kKvHeads - first);
       const std::size_t query_offset =
           static_cast<std::size_t>(first) * kGqa * kHeadDim;
-      PackAttentionHeads<<<dim3(heads, (length + 15u) / 16u), block_size, 0,
-                           stream>>>(layer_k + first * kHeadDim,
-                                     layer_v + first * kHeadDim, kv_table,
-                                     packed_k, packed_v, length, num_kv_heads);
+      kv::PackHeadTiles<kHeadDim>
+          <<<dim3(heads, (length + 15u) / 16u), block_size, 0, stream>>>(
+              PagedPrefix{layer_k + first * kHeadDim,
+                          layer_v + first * kHeadDim, kv_table, num_kv_heads},
+              packed_k, packed_v, length);
       const dim3 group_grid(grid.x, heads * (kGqa / kWmmaHeads));
       WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys, true>
           <<<group_grid, block_size, 0, stream>>>(

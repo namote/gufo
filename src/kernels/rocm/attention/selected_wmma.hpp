@@ -1,8 +1,8 @@
 #pragma once
 
 #include "src/kernels/rocm/attention/device.hpp"
-#include "src/kernels/rocm/attention/kv_read.hpp"
 #include "src/kernels/rocm/attention/wmma_ops.hpp"
+#include "src/kernels/rocm/kv/kv_read.hpp"
 
 namespace gufo::hip::attention::wmma_attention {
 namespace {

@@ -557,8 +557,10 @@ void Executor::PrepareBatchPlans() {
   using namespace core::plan;
   using B = BatchCall;
   auto cache = std::make_shared<BatchPlans>();
-  cache->quantize_groups = ResolveKvarnQuantizers(options_.kvarn_bits).groups;
   const auto& c = config();
+  if (options_.kvarn)
+    cache->quantize_groups =
+        ResolveKvarnQuantizers(options_.kvarn_bits, c.head_dim).groups;
   cache->gdn_supported =
       c.ssm_head_dim == 128 && c.ssm_conv_kernel == kSsmConvTaps;
   const auto add_layer = [&](const DeviceLayer& l) {

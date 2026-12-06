@@ -3,10 +3,11 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/kv_block_table.hpp"
-#include "src/kernels/rocm/attention/cell.hpp"
-#include "src/kernels/rocm/attention/kv_value.hpp"
-#include "src/kernels/rocm/attention/kvarn_view.hpp"
-#include "src/kernels/rocm/attention/record_codes.hpp"
+#include "src/kernels/rocm/kv/block_address.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
+#include "src/kernels/rocm/kv/kv_value.hpp"
+#include "src/kernels/rocm/kv/kvarn_view.hpp"
+#include "src/kernels/rocm/kv/record_codes.hpp"
 
 namespace gufo::hip::attention {
 
@@ -34,41 +35,6 @@ __device__ __forceinline__ std::size_t KvWriteRow(
   return KvRow(kv_blocks, pos);
 }
 
-constexpr auto kKvarnOrder = hip::KvarnValueOrder::kTokenMajor;
-template<int Bits>
-constexpr auto kKvarnRecord = hip::KvarnRecord(Bits, kKvarnOrder, Bits);
-
-/// Record of global group `group` and KV head `kv` in one layer's plane.
-template<int Bits>
-__device__ __forceinline__ std::size_t KvarnRecordOffset(
-    const std::uint32_t* kv_blocks, std::uint32_t kv_heads, std::uint32_t group,
-    std::uint32_t kv) {
-  const std::size_t plane_row =
-      kv_blocks == nullptr
-          ? group
-          : std::size_t{kv_blocks[group / hip::kKvarnGroupsPerBlock]} *
-                    hip::kKvarnGroupsPerBlock +
-                group % hip::kKvarnGroupsPerBlock;
-  return (plane_row * kv_heads + kv) * kKvarnRecord<Bits>.bytes;
-}
-
-/// Entry `index` of a block table. kUniform: `index` is the same in every
-/// lane of the wave, so the read is one scalar load (constant address space).
-/// It then waits on its own counter instead of behind the wave's outstanding
-/// K/V prefetches, which a vector load of the table would have to do.
-template<bool kUniform>
-__device__ __forceinline__ std::uint32_t BlockTableEntry(
-    const std::uint32_t* table, std::uint32_t index) {
-  if constexpr (kUniform) {
-    // Only a C-style cast converts between address spaces.
-    using ConstantU32 = const __attribute__((address_space(4))) std::uint32_t;
-    const auto* constant = (ConstantU32*)table;  // NOLINT
-    return constant[__builtin_amdgcn_readfirstlane(index)];
-  } else {
-    return table[index];
-  }
-}
-
 /// KvRow for a position that is the same in every lane of the wave, read with
 /// a scalar load. Rows of a layer fit 32 bits (a layer holds the pool's
 /// blocks x 256 tokens).
@@ -77,7 +43,7 @@ __device__ __forceinline__ std::uint32_t UniformKvRow(
   pos = __builtin_amdgcn_readfirstlane(pos);
   if (kv_blocks == nullptr)
     return pos;
-  return (BlockTableEntry<true>(kv_blocks, pos >> hip::kKvBlockShift)
+  return (kv::BlockTableEntry<true>(kv_blocks, pos >> hip::kKvBlockShift)
           << hip::kKvBlockShift) +
          (pos & (hip::kKvBlockTokens - 1));
 }
@@ -122,12 +88,7 @@ __device__ __forceinline__ std::uint32_t KvarnSource(const KvarnReadView& v,
     return KvarnPlaneRow(j);
   const std::uint32_t group = j >> hip::kKvarnGroupShift;
   // Plane rows stay below 2^23 (a billion tokens) to fit the field.
-  const std::uint32_t plane_row =
-      v.blocks == nullptr ? group
-                          : BlockTableEntry<kUniform>(
-                                v.blocks, group / hip::kKvarnGroupsPerBlock) *
-                                    hip::kKvarnGroupsPerBlock +
-                                group % hip::kKvarnGroupsPerBlock;
+  const std::uint32_t plane_row = kv::RecordRow<kUniform>(v.blocks, group);
   return (kKvarnFromRecord << kKvarnSourceShift) |
          (plane_row << hip::kKvarnGroupShift) |
          (j & (hip::kKvarnGroupTokens - 1));
@@ -139,11 +100,11 @@ __device__ __forceinline__ std::uint32_t KvarnSource(const KvarnReadView& v,
 /// fake-quantized cache stores them. Records are 16-byte aligned, so the
 /// eight per-channel factors of d0..d0+7 are one 16-byte load.
 template<int Bits, bool key>
-__device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
-                                            std::uint32_t source,
-                                            std::uint32_t kv,
-                                            std::uint32_t d0) {
-  constexpr auto kRecord = kKvarnRecord<Bits>;
+__device__ __forceinline__ uint4
+KvarnLoad8(const KvarnReadView& v, std::uint32_t source, std::uint32_t kv,
+           std::uint32_t d0, unsigned width = KvarnTileWidth(8)) {
+  const auto kRecord =
+      KvarnRecord(Bits, KvarnValueOrder::kTokenMajor, Bits, width);
   const std::uint32_t plane = source >> kKvarnSourceShift;
   const std::uint32_t row = source & kKvarnSourceRow;
   if (plane != kKvarnFromRecord) {
@@ -151,15 +112,15 @@ __device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
                              ? (key ? v.k_staging : v.v_staging)
                              : (key ? v.k_fp16 : v.v_fp16);
     return *reinterpret_cast<const uint4*>(
-        base + (std::size_t{row} * v.kv_heads + kv) * hip::kKvarnHeadDim + d0);
+        base + (std::size_t{row} * v.kv_heads + kv) * width + d0);
   }
   const std::uint32_t t = row & (hip::kKvarnGroupTokens - 1);
   const std::uint8_t* record =
       v.records +
       (std::size_t{row >> hip::kKvarnGroupShift} * v.kv_heads + kv) *
           kRecord.bytes;
-  constexpr std::size_t codes = key ? kRecord.k_codes : kRecord.v_codes;
-  const auto* row_codes = record + codes + t * (hip::kKvarnHeadDim * Bits / 8);
+  const std::size_t codes = key ? kRecord.k_codes : kRecord.v_codes;
+  const auto* row_codes = record + codes + t * (width * Bits / 8);
   std::uint64_t bytes = 0;
   std::uint32_t word = 0, high = 0;
   if constexpr (Bits == 8) {
@@ -167,8 +128,8 @@ __device__ __forceinline__ uint4 KvarnLoad8(const KvarnReadView& v,
   } else {
     word = reinterpret_cast<const std::uint32_t*>(row_codes)[d0 / 8];
     if constexpr (Bits == 6)
-      high = reinterpret_cast<const std::uint16_t*>(
-          row_codes + hip::kKvarnHeadDim / 2)[d0 / 8];
+      high =
+          reinterpret_cast<const std::uint16_t*>(row_codes + width / 2)[d0 / 8];
   }
   // K: scale and zero per channel, column per token; V the other way.
   const auto* scale = reinterpret_cast<const __half*>(

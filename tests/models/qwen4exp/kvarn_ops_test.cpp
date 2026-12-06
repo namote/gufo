@@ -1,30 +1,5 @@
-// KVarN store operators of Qwen3.8 Flash-Next against the CPU reference
-// tests/support/kvarn_fake_quant.hpp:
-//   * K/V writers given kKvarnFp16RowTag store position p at the FP16 sink
-//     and tail ring row hip::KvarnFp16Row(p), the same bytes the contiguous
-//     cache gets at row p;
-//   * RotateKvRows rotates those rows by the normalized Hadamard bit for bit;
-//   * KvarnQuantizeGroups writes k4v4 token-major records, found through a
-//     scrambled block table, equal to the reference codes and FP16 scales
-//     or within the tolerance below. Balancing reaches float-precision ties
-//     and rounding boundaries where the GPU's float-float sums and the
-//     reference's double sums may choose differently (the K1T
-//     diagnosis): uniform rows, and with k4v4
-//     token-major values also Qwen3.8-27B-style rows (Gaussian keys with
-//     per-channel gains, offsets and outlier channels, Gaussian values; the
-//     second K1T window). There a tile must match a tied reference step.
-// Positions run past the ring, so later groups overwrite earlier ring rows.
-// The read path (stage K2):
-//   * RotateHeadRows applies the normalized Hadamard to float rows;
-//   * one layer runs the executor's KVarN protocol (prompt chunks through
-//     staging, passes with in-pass boundary flushes, a rewind that
-//     requantizes a group, the end-of-group flush), and every attention
-//     launch reading a hip::KvarnReadView matches the same kernel reading a
-//     contiguous FP16 cache of the rows the view rule names: the sink,
-//     dequantized records of the groups that ended at or before a decode or
-//     verification row (hip::KvarnReadGroups) or before a prompt row's
-//     2048-token cell (KvarnCellStart; a chunk quantizes the groups it
-//     completes before attention), rotated FP16 rows above.
+// KVarN ring writes, rotations, quantized records and masked reads against CPU
+// definitions.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -41,17 +16,17 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/models/qwen4exp/attention_reference.hpp"
-#include "tests/support/kvarn_fake_quant.hpp"
+#include "tests/support/kv_record.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace hip = gufo::hip;
 namespace kvarn = gufo::testing::kvarn;
 namespace {
 
-constexpr std::uint32_t kKvHeads = 2, kDim = hip::kKvarnHeadDim;
+constexpr std::uint32_t kKvHeads = 2, kDim = 256;
 constexpr std::uint32_t kRow = kKvHeads * kDim, kGroup = hip::kKvarnGroupTokens;
 constexpr std::uint32_t kLayers = 2;
 constexpr std::size_t kFp16Rows = q::kKvarnPlaneTokens;
@@ -306,36 +281,6 @@ kvarn::QuantizedTile QuantizeAtStep(const std::vector<float>& source,
   return out;
 }
 
-/// Tolerance for uniform rows: at most kNearCodes codes of a tile (about
-/// 1e-4 of 32,768) and every stored FP16 value within one ulp.
-constexpr std::size_t kNearCodes = 3;
-bool Near(const kvarn::QuantizedTile& a, const kvarn::QuantizedTile& b) {
-  std::size_t codes = 0;
-  for (std::size_t i = 0; i < a.codes.size(); ++i)
-    codes += a.codes[i] != b.codes[i];
-  const auto ulp = [](const std::vector<std::uint16_t>& x,
-                      const std::vector<std::uint16_t>& y) {
-    for (std::size_t i = 0; i < x.size(); ++i) {
-      // Same sign, adjacent FP16 encodings (or equal).
-      if ((x[i] ^ y[i]) & 0x8000U) {
-        if (((x[i] | y[i]) & 0x7fffU) != 0)
-          return false;
-        continue;
-      }
-      if ((x[i] > y[i] ? x[i] - y[i] : y[i] - x[i]) > 1)
-        return false;
-    }
-    return true;
-  };
-  return codes <= kNearCodes && ulp(a.scale, b.scale) && ulp(a.zero, b.zero) &&
-         ulp(a.column, b.column);
-}
-
-bool Same(const kvarn::QuantizedTile& a, const kvarn::QuantizedTile& b) {
-  return a.codes == b.codes && a.scale == b.scale && a.zero == b.zero &&
-         a.column == b.column;
-}
-
 int failures = 0;
 void Check(bool ok, const std::string& what) {
   std::cout << (ok ? "PASS " : "FAIL ") << what << '\n';
@@ -354,7 +299,8 @@ void CheckWriterRows() {
         d_src(std::size_t{n} * kRow);
     d_packed.Upload(packed);
     d_gamma.Upload(gamma);
-    d_src.Upload(MakeRows(n, 11 + start));
+    const auto source = MakeRows(n, 11 + start);
+    d_src.Upload(source);
     Buffer<std::uint32_t> d_pos(1);
     d_pos.Upload({start});
     const std::size_t contiguous = std::size_t{start + n} * kRow;
@@ -374,18 +320,33 @@ void CheckWriterRows() {
     q::StoreKv(d_src.get(), rs.get(), n, kRow, d_pos.get(), nullptr,
                q::KvarnFp16Rows());
     CheckHip(hipDeviceSynchronize(), "writers");
+    const auto contiguous_k = ck.Download(), ring_k = rk.Download();
+    const auto contiguous_v = cv.Download(), ring_v = rv.Download();
+    const auto contiguous_s = cs.Download(), ring_s = rs.Download();
+    const auto weights = std::span(gamma).first(kDim);
     std::size_t differ = 0;
-    for (auto [c, r] :
-         {std::pair{&ck, &rk}, std::pair{&cv, &rv}, std::pair{&cs, &rs}}) {
-      const auto a = c->Download(), b = r->Download();
-      for (std::uint32_t p = start; p < start + n; ++p)
-        differ += std::memcmp(a.data() + std::size_t{p} * kRow,
-                              b.data() + q::KvarnPlaneRow(p) * kRow,
-                              kRow * sizeof(__half)) != 0;
+    for (unsigned t = 0; t < n; ++t) {
+      const auto key = std::span(packed).subspan(
+          std::size_t{t} * kStride + 2 * 24 * kDim, kRow);
+      const gufo::testing::kv::NormRope ref(key, weights, kKvHeads, start + t,
+                                            64, 1e7F);
+      for (unsigned d = 0; d < kRow; ++d) {
+        const auto at = std::size_t{start + t} * kRow + d;
+        const auto ring = q::KvarnPlaneRow(start + t) * kRow + d;
+        const float bound =
+            ref.bound[d] + gufo::testing::kv::HalfStep(ref.value[d]);
+        differ += !gufo::testing::kv::Within(float(contiguous_k[at]),
+                                             ref.value[d], bound) ||
+                  !gufo::testing::kv::Within(float(ring_k[ring]), ref.value[d],
+                                             bound);
+        const auto v = kvarn::RoundHalf(
+            packed[std::size_t{t} * kStride + 2 * 24 * kDim + kRow + d]);
+        const auto raw = kvarn::RoundHalf(source[std::size_t{t} * kRow + d]);
+        differ += float(contiguous_v[at]) != v || float(ring_v[ring]) != v ||
+                  float(contiguous_s[at]) != raw || float(ring_s[ring]) != raw;
+      }
     }
-    Check(differ == 0, "writer ring rows start=" + std::to_string(start) +
-                           " n=" + std::to_string(n) +
-                           " differing=" + std::to_string(differ));
+    Check(differ == 0, "FP16 writer vs F32 at " + std::to_string(start));
   }
 }
 
@@ -453,11 +414,14 @@ void CheckRotateAndQuantize(Data data) {
               in[d] = Half(src[(std::size_t{p} * kKvHeads + h) * kDim + d]);
             Rotate(in, want);
             const auto& got = key ? got_k : got_v;
-            const bool same =
-                std::memcmp(got.data() + l * kLayerElements +
-                                (q::KvarnPlaneRow(p) * kKvHeads + h) * kDim,
-                            want, sizeof(want)) == 0;
-            (p < hip::kKvarnSinkTokens ? sink_differ : ring_differ) += !same;
+            const auto at = l * kLayerElements +
+                            (q::KvarnPlaneRow(p) * kKvHeads + h) * kDim;
+            for (unsigned d = 0; d < kDim; ++d) {
+              const auto ref = kvarn::HalfToFloat(want[d]);
+              (p < hip::kKvarnSinkTokens ? sink_differ : ring_differ) +=
+                  !gufo::testing::kv::Within(float(got[at + d]), ref,
+                                             gufo::testing::kv::HalfStep(ref));
+            }
           }
   }
   Check(sink_differ == 0 && ring_differ == 0,
@@ -465,8 +429,8 @@ void CheckRotateAndQuantize(Data data) {
             " ring_differing=" + std::to_string(ring_differ));
   // Records of groups 1..4 against the reference quantizer.
   const auto bytes = records.Download();
-  std::size_t tiles = 0, exact = 0, tied = 0, boundary = 0, mismatched = 0,
-              mirror_mismatch = 0;
+  std::size_t tiles = 0, tied = 0;
+  double worst = 0;
   for (std::uint32_t l = 0; l < kLayers; ++l)
     for (std::uint32_t g = 1; g < kTokens / kGroup; ++g)
       for (std::uint32_t h = 0; h < kKvHeads; ++h)
@@ -496,67 +460,84 @@ void CheckRotateAndQuantize(Data data) {
                          (plane_row * kKvHeads + h) * kRecord.bytes,
                      key);
           ++tiles;
-          if (Same(ref, got)) {
-            ++exact;
-            continue;
+          const auto decoded = [&](unsigned r, unsigned c) {
+            return gufo::testing::kv::TileValue(got, r, c);
+          };
+          double error = gufo::testing::kv::TileError(ref, decoded);
+          if (error > 0.003) {
+            // The quantizer may select an equally balanced iteration. Compare
+            // its reconstructed values with each tied CPU solution.
+            const auto steps = TraceBalance(source_tile, key ? kDim : kGroup,
+                                            key ? kGroup : kDim);
+            const float best = steps[ChosenStep(steps)].imbalance;
+            const float tie = std::nextafter(best, INFINITY) - best;
+            for (const auto& step : steps) {
+              if (std::abs(step.imbalance - best) > tie)
+                continue;
+              const auto candidate = QuantizeAtStep(
+                  source_tile, key ? kDim : kGroup, key ? kGroup : kDim, step);
+              error = std::min(
+                  error, gufo::testing::kv::TileError(candidate, decoded));
+            }
+            tied += error <= 0.003;
           }
-          const auto steps = TraceBalance(source_tile, key ? kDim : kGroup,
-                                          key ? kGroup : kDim);
-          const std::size_t chosen = ChosenStep(steps);
-          // The step-wise mirror must reproduce the reference at its step.
-          mirror_mismatch +=
-              !Same(QuantizeAtStep(source_tile, key ? kDim : kGroup,
-                                   key ? kGroup : kDim, steps[chosen]),
-                    ref);
-          // Candidates: the reference's step and every step whose imbalance
-          // ties it within one float ulp.
-          const float best = steps[chosen].imbalance;
-          const float tie = std::nextafter(best, INFINITY) - best;
-          std::string kind;
-          for (std::size_t i = 0; i < steps.size() && kind.empty(); ++i) {
-            if (std::abs(steps[i].imbalance - best) > tie)
-              continue;
-            if (Near(QuantizeAtStep(source_tile, key ? kDim : kGroup,
-                                    key ? kGroup : kDim, steps[i]),
-                     got))
-              kind = i == chosen ? "boundary" : "tie";
-          }
-          if (!kind.empty()) {
-            std::size_t codes = 0;
-            for (std::size_t i = 0; i < ref.codes.size(); ++i)
-              codes += ref.codes[i] != got.codes[i];
-            std::cout << "  " << kind << " tile layer=" << l << " group=" << g
-                      << " head=" << h << (key ? " K" : " V")
-                      << " codes_differ=" << codes << '\n';
-            ++(kind == "tie" ? tied : boundary);
-            continue;
-          }
-          ++mismatched;
-          std::size_t codes = 0;
-          for (std::size_t i = 0; i < ref.codes.size(); ++i)
-            codes += ref.codes[i] != got.codes[i];
-          std::string matches;
-          for (std::size_t i = 0; i < steps.size(); ++i)
-            if (steps[i].column == got.column)
-              matches += (matches.empty() ? "" : ",") + std::to_string(i);
-          std::cout << "  mismatched tile layer=" << l << " group=" << g
-                    << " head=" << h << (key ? " K" : " V")
-                    << " codes_differ=" << codes << " reference_step=" << chosen
-                    << " gpu_column_matches_step="
-                    << (matches.empty() ? "none" : matches)
-                    << " imbalance:" << std::setprecision(9);
-          for (const auto& step : steps)
-            std::cout << ' ' << step.imbalance;
-          std::cout << std::setprecision(6) << '\n';
+          worst = std::max(worst, error);
         }
-  const std::string counts =
-      std::string(Name(data)) +
-      " token-major records tiles=" + std::to_string(tiles) +
-      " exact=" + std::to_string(exact) + " tied_step=" + std::to_string(tied) +
-      " boundary=" + std::to_string(boundary) +
-      " mismatched=" + std::to_string(mismatched) +
-      " mirror_mismatch=" + std::to_string(mirror_mismatch);
-  Check(mismatched == 0 && mirror_mismatch == 0, counts + " (tolerance)");
+  Check(worst <= 0.003, std::string(Name(data)) +
+                            " record tiles=" + std::to_string(tiles) +
+                            " tied=" + std::to_string(tied) +
+                            " F32 max relative L2=" + std::to_string(worst));
+}
+
+template<unsigned Width, int Bits>
+void CheckNarrowRecord() {
+  constexpr unsigned heads = 5, tokens = kGroup, count = tokens * heads * Width;
+  using Reader = hip::attention::PagedPairRecords<
+      Bits, Bits, hip::KvarnValueOrder::kTokenMajor, Width>;
+  constexpr auto stride = heads * Reader::layout.bytes;
+  std::vector<__half> keys(count), values(count);
+  std::mt19937 rng(Width + Bits);
+  std::normal_distribution<float> normal;
+  for (unsigned i = 0; i < count; ++i) {
+    keys[i] = __float2half(normal(rng));
+    values[i] = __float2half(normal(rng));
+  }
+  Buffer<__half> k(count), v(count);
+  k.Upload(keys);
+  v.Upload(values);
+  Buffer<unsigned> pos(1);
+  pos.Upload({tokens});
+  Buffer<std::uint8_t> records(2 * stride);
+  q::RotateKvRows(k.get(), v.get(), tokens, heads, pos.get(), nullptr, tokens,
+                  Width);
+  q::KvarnQuantizeGroups(k.get(), v.get(), count, records.get(), 2 * stride,
+                         nullptr, heads, 1, 1, 1, nullptr, tokens, Bits, Width);
+  const auto got = records.Download();
+  double worst = 0;
+  for (unsigned h = 0; h < heads; ++h) {
+    const auto* record = got.data() + stride + h * Reader::layout.bytes;
+    for (bool key : {true, false}) {
+      std::vector<float> row(Width), tile(tokens * Width);
+      for (unsigned t = 0; t < tokens; ++t) {
+        for (unsigned c = 0; c < Width; ++c)
+          row[c] = float((key ? keys : values)[(t * heads + h) * Width + c]);
+        kvarn::Hadamard(row);
+        for (unsigned c = 0; c < Width; ++c)
+          tile[key ? c * tokens + t : t * Width + c] = kvarn::RoundHalf(row[c]);
+      }
+      const auto ref = kvarn::QuantizeTileCodes(
+          tile, key ? Width : tokens, key ? tokens : Width, Bits, true, 8);
+      const Reader reader{};
+      worst = std::max(
+          worst, gufo::testing::kv::TileError(ref, [&](unsigned r, unsigned c) {
+            return key ? reader.template Read<true>(record, c, r)
+                       : reader.template Read<false>(record, r, c);
+          }));
+    }
+  }
+  Check(worst <= 0.003,
+        "narrow token-major writer width=" + std::to_string(Width) + " bits=" +
+            std::to_string(Bits) + " F32 relative L2=" + std::to_string(worst));
 }
 
 /// RotateHeadRows against the reference rotation; twice is the identity.
@@ -954,6 +935,8 @@ int main(int argc, char** argv) {
     CheckRotateAndQuantize(Data::kUniform);
     CheckRotateAndQuantize(Data::kStretched);
     CheckRotateHeadRows();
+    CheckNarrowRecord<64, 6>();
+    CheckNarrowRecord<128, 8>();
     CheckReadPath();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

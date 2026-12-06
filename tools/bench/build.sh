@@ -79,6 +79,7 @@ for t in "${targets[@]}"; do
   fi
   if [[ "$src" -ef tools/qwen27b/attention_bench.hip ||
         "$src" -ef tools/bench/kvarn_decode_bench.hip ]]; then
+    wave32_sources+=(src/kernels/rocm/kv/store.hip)
     native_sources+=(
       src/kernels/rocm/attention/split_wave64.hip)
   fi

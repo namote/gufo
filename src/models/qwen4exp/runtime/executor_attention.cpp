@@ -2,6 +2,7 @@
 
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
+#include "src/kernels/rocm/kv/ring_copy.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -19,8 +20,8 @@ void PrepareAttentionKv(float* k, const float* v, const float* k_gamma,
   RmsNormRows(k, k_gamma, k, n_tokens * kv_heads, d, 1, eps, stream);
   Rope(k, n_tokens, kv_heads, d, rotary_dim, start_pos, theta, stream, rope,
        yarn);
-  StoreKv(k, k_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
-  StoreKv(v, v_cache, n_tokens, kv_heads * d, start_pos, stream, kv_blocks);
+  hip::kv::StoreHalfRows(k, v, k_cache, v_cache, n_tokens, kv_heads * d,
+                         start_pos, stream, kv_blocks);
 }
 
 using core::plan::BoundLaunch;
@@ -67,8 +68,7 @@ struct Executor::AttentionCall {
                       end = start_pos + n_tokens, q_dim = c.AttentionQDim(),
                       kv_row = c.AttentionKvDim(),
                       index_capacity = s.index_capacity, stride = layer.stride;
-  const std::size_t count = std::size_t{n_tokens} * q_dim,
-                    row_bytes = std::size_t{kv_row} * sizeof(__half);
+  const std::size_t count = std::size_t{n_tokens} * q_dim;
   const std::size_t stage_offset =
       stage ? std::size_t{kvarn->staging_first} * kv_row : 0;
   __half* write_k = stage   ? exec.kvarn_staging_k_ - stage_offset
@@ -103,35 +103,16 @@ struct Executor::AttentionCall {
                            .cells = stage};
   Q8Input xq{x, nullptr, n_tokens, c.hidden_size};
   std::array<Shape, 4> tiles{};
-  bool copy_kv(const __half* k, const __half* v, __half* dest_k, __half* dest_v,
-               std::size_t from, std::size_t to, std::uint32_t rows,
-               const char* operation) {
-    return Check(hipMemcpyAsync(dest_k + to * kv_row, k + from * kv_row,
-                                rows * row_bytes, hipMemcpyDeviceToDevice,
-                                exec.stream_),
-                 operation, error_msg) &&
-           Check(hipMemcpyAsync(dest_v + to * kv_row, v + from * kv_row,
-                                rows * row_bytes, hipMemcpyDeviceToDevice,
-                                exec.stream_),
-                 operation, error_msg);
-  }
   MixerProjection input() const {
     return {exec, l, main, x, xq, n_tokens, error_msg};
   }
   bool load_staging_lead(const BoundLaunch&) {
-    for (std::uint32_t p = kvarn->staging_first; p < start_pos;) {
-      const auto next =
-          p < hip::kKvarnSinkTokens
-              ? std::min(start_pos, hip::kKvarnSinkTokens)
-              : std::min(start_pos, (p / hip::kKvarnGroupTokens + 1) *
-                                        hip::kKvarnGroupTokens);
-      if (!copy_kv(s.kvarn_k, s.kvarn_v, exec.kvarn_staging_k_,
-                   exec.kvarn_staging_v_, KvarnPlaneRow(p),
-                   p - kvarn->staging_first, next - p, "KVarN staging lead"))
-        return false;
-      p = next;
-    }
-    return true;
+    return Check(
+        hip::kv::CopyRingRows(
+            s.kvarn_k, s.kvarn_v, exec.kvarn_staging_k_, exec.kvarn_staging_v_,
+            kv_row, kvarn->staging_first, kKvarnRingTokens,
+            {kvarn->staging_first, start_pos}, {}, false, exec.stream_),
+        "KVarN staging lead", error_msg);
   }
   bool project_shared_index(const BoundLaunch&) {
     return exec.Exl3DensePrefill({&l.indexer_q, &l.indexer_k}, {b.iq, b.ik}, x,
@@ -281,7 +262,7 @@ struct Executor::AttentionCall {
     RotateKvRows(stage ? exec.kvarn_staging_k_ : s.kvarn_k,
                  stage ? exec.kvarn_staging_v_ : s.kvarn_v, n_tokens,
                  c.num_kv_heads, pos, exec.stream_,
-                 stage ? kvarn->staging_first : kKvarnRingRows);
+                 stage ? kvarn->staging_first : kKvarnRingRows, c.head_dim);
   }
   void quantize_boundary(const BoundLaunch&) {
     layer.quantizers.boundary(s.kvarn_k, s.kvarn_v, s.kvarn_records,
@@ -293,7 +274,7 @@ struct Executor::AttentionCall {
                  "partial attention output initialization", error_msg);
   }
   void rotate_queries(const BoundLaunch&) {
-    RotateHeadRows(b.q, n_tokens * c.num_heads, exec.stream_);
+    RotateHeadRows(b.q, n_tokens * c.num_heads, exec.stream_, c.head_dim);
   }
   void quantize_groups(const BoundLaunch&) {
     const std::uint32_t first =
@@ -337,41 +318,33 @@ struct Executor::AttentionCall {
         exec.format_.dense_attention_prefix ? c.indexer_top_k : 0);
   }
   void rotate_context(const BoundLaunch&) {
-    RotateHeadRows(b.ctx, n_tokens * c.num_heads, exec.stream_);
+    RotateHeadRows(b.ctx, n_tokens * c.num_heads, exec.stream_, c.head_dim);
   }
   bool save_kv(const BoundLaunch&) {
-    const auto copy = [&](std::size_t to, std::uint32_t from,
-                          std::uint32_t rows) {
-      return copy_kv(exec.kvarn_staging_k_, exec.kvarn_staging_v_, s.kvarn_k,
-                     s.kvarn_v, from - kvarn->staging_first, to, rows,
-                     "KVarN chunk rows");
-    };
-    if (kvarn->staging_first == 0 && start_pos < hip::kKvarnSinkTokens &&
-        !copy(0, 0, std::min(end, hip::kKvarnSinkTokens)))
-      return false;
+    const hip::kv::TokenRange sink{
+        0, kvarn->staging_first == 0 && start_pos < hip::kKvarnSinkTokens
+               ? std::min(end, hip::kKvarnSinkTokens)
+               : 0u};
     // The ring keeps every row a later pass may rewind into
     // (hip::PlanKvarnPass) or read in FP16 (its cell): the groups
     // starting within one ring of the end. Rows before the chunk's
-    // group are there already. Pieces split at group starts, where the
-    // ring may wrap.
+    // group are there already. The copy kernel maps each physical row.
     constexpr std::uint32_t kGroup = hip::kKvarnGroupTokens;
     const std::uint32_t reach =
         end > kKvarnRingTokens
             ? (end - kKvarnRingTokens + kGroup - 1) / kGroup * kGroup
             : 0;
-    for (std::uint32_t p = std::max(
-             {hip::kKvarnSinkTokens, start_pos / kGroup * kGroup, reach});
-         p < end;) {
-      const std::uint32_t piece = std::min(end, (p / kGroup + 1) * kGroup);
-      if (!copy(KvarnPlaneRow(p), p, piece - p))
-        return false;
-      p = piece;
-    }
-    return true;
+    const auto first =
+        std::max({hip::kKvarnSinkTokens, start_pos / kGroup * kGroup, reach});
+    return Check(hip::kv::CopyRingRows(
+                     exec.kvarn_staging_k_, exec.kvarn_staging_v_, s.kvarn_k,
+                     s.kvarn_v, kv_row, kvarn->staging_first, kKvarnRingTokens,
+                     sink, {first, end}, true, exec.stream_),
+                 "KVarN chunk rows", error_msg);
   }
   void packed_context_gate(const BoundLaunch&) {
     GateRotatedContext(b.ctx, b.qg, stride, n_tokens, c.num_heads, exec.stream_,
-                       {});
+                       {}, c.head_dim);
   }
   bool q8_context_gate(const BoundLaunch&) {
     return SigmoidMulQ8_1(b.ctx, b.attn_gate, count, b.ctx_q8_1, exec.stream_);
@@ -512,7 +485,7 @@ void Executor::PrepareAttentionPlans() {
     const bool kvarn = options_.kvarn && &l != &model_->mtp();
     const int bits = kvarn ? options_.kvarn_bits : 0;
     if (kvarn)
-      f.quantizers = ResolveKvarnQuantizers(bits);
+      f.quantizers = ResolveKvarnQuantizers(bits, c.head_dim);
     for (unsigned shape = 0; shape < f.query.size(); ++shape)
       f.query[shape] =
           ResolvePerQuery(shape, bits, c.num_heads, c.num_kv_heads, c.head_dim);

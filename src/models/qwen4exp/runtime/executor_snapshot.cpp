@@ -435,7 +435,15 @@ constexpr std::array<SnapshotMagic, 8> kSnapshotMagics{{
     {8, true, {'Q', 'F', 'N', 'S', 'N', 'H', 'K', '8'}},
 }};
 /// The KVarN width a payload's magic records (0: FP16 K/V or unknown).
-constexpr int SnapshotKvarnBits(const std::array<char, 8>& magic) {
+constexpr auto SnapshotWidthTag(unsigned width) {
+  // The original 8-channel lane vector keeps its on-disk magic.
+  return width == hip::KvarnTileWidth(8)
+             ? 'N'
+             : static_cast<char>('0' + width / hip::KvarnTileWidth(1));
+}
+constexpr int SnapshotKvarnBits(std::array<char, 8> magic) {
+  // SameGeometry has already compared the tag against the resident model.
+  magic[2] = 'N';
   for (const auto& entry : kSnapshotMagics)
     if (entry.magic == magic)
       return entry.kvarn_bits;
@@ -499,6 +507,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   if ((session.kvarn() && bits == 0) || entry == kSnapshotMagics.end())
     throw std::invalid_argument("unsupported KVarN snapshot width");
   h.magic = entry->magic;
+  h.magic[2] = SnapshotWidthTag(c.head_dim);
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
@@ -560,7 +569,8 @@ std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
 
 template<typename Visit>
 std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
-                                     const Session* session, Visit&& visit) {
+                                     const Session* session,
+                                     Visit&& visit) const {
   std::uint64_t offset = sizeof(SnapshotHeader);
   const auto region = [&](void* device, std::uint64_t bytes, const char* what,
                           std::uint64_t row_bytes = 0, bool draft = false,
@@ -619,8 +629,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
         const std::uint64_t sink =
             std::min(h.position, hip::kKvarnSinkTokens) * row;
         const std::uint64_t record =
-            std::uint64_t{h.kv_row / hip::kKvarnHeadDim} *
-            hip::KvarnRecord(bits, hip::KvarnValueOrder::kTokenMajor, bits)
+            std::uint64_t{config().num_kv_heads} *
+            hip::KvarnRecord(bits, hip::KvarnValueOrder::kTokenMajor, bits,
+                             config().head_dim)
                 .bytes;
         const std::uint64_t records =
             std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;

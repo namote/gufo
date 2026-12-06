@@ -13,6 +13,7 @@
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
 #include "src/kernels/rocm/ggml/sketch.hpp"
+#include "src/kernels/rocm/kv/quantize_groups.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -22,6 +23,7 @@
 /// pointers in their GGUF encoding.
 #include "src/core/quant/exl3/combine.hpp"
 #include "src/kernels/rocm/attention/selected.hpp"
+#include "src/kernels/rocm/kv/store.hpp"
 #include "src/models/qwen4exp/kernels/rocm/recurrent_shape.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 
@@ -151,32 +153,8 @@ inline const std::uint32_t* KvarnFp16Rows() noexcept {
 using hip::attention::kKvarnRingRows;
 using hip::attention::KvarnReadView;
 
-/// The in-pass group flush of one layer: when the pass of `n_tokens` rows at
-/// *start_pos ends a group (hip::PlanKvarnPass boundary), quantizes it from
-/// the ring into its record; otherwise does nothing. Reads the position on
-/// the device, so a captured decode graph replays it at any position.
-void KvarnQuantizePassBoundary(const __half* k_fp16, const __half* v_fp16,
-                               std::uint8_t* records,
-                               const std::uint32_t* kv_blocks,
-                               std::uint32_t kv_heads,
-                               const std::uint32_t* start_pos,
-                               std::uint32_t n_tokens, hipStream_t stream,
-                               int bits = 4);
-
-/// Quantizes groups [first_group, first_group + groups) of `layers` layers
-/// from the rotated FP16 tail ring (`fp16_layer_elements` halves per layer
-/// and K or V) into KVarN k4v4 records with token-major values
-/// (hip::KvarnRecord(4, kTokenMajor)), plane row kv_blocks[g / 2] * 2 + g % 2
-/// of `records` (`records_layer_pitch` bytes per layer; group g itself when
-/// kv_blocks is null). first_group >= 1; the ring must hold every row.
-void KvarnQuantizeGroups(const __half* k_rows, const __half* v_rows,
-                         std::size_t fp16_layer_elements, std::uint8_t* records,
-                         std::size_t records_layer_pitch,
-                         const std::uint32_t* kv_blocks, std::uint32_t kv_heads,
-                         std::uint32_t layers, std::uint32_t first_group,
-                         std::uint32_t groups, hipStream_t stream,
-                         std::uint32_t staging_first = kKvarnRingRows,
-                         int bits = 4);
+using hip::kv::KvarnQuantizeGroups;
+using hip::kv::KvarnQuantizePassBoundary;
 
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
@@ -898,13 +876,13 @@ using hip::attention::Rope;
 using hip::attention::RotateHeadRows;
 using hip::attention::RotateKvRows;
 using hip::attention::SelectBlocks;
-using hip::attention::StoreKv;
 using hip::attention::StoreRows;
 using hip::attention::SupportsAttentionPrep;
 using hip::attention::SupportsAttentionQuery;
 using hip::attention::SupportsIndexerDecode;
 using hip::attention::UnpackQGate;
 using hip::attention::WmmaCausalAttention;
+using hip::kv::StoreKv;
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

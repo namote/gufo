@@ -1,14 +1,17 @@
-// Shared KVarN record layout and planners (src/core/hip/kvarn_layout.hpp,
-// kvarn_checkpoint.hpp), host-only. The Qwen3.8-27B policies built on them
-// are covered by tests/models/qwen/hip/kvarn_layout_test.cpp.
-#include "src/core/hip/kvarn_layout.hpp"
+// Shared KVarN record layout and planners
+// (src/kernels/rocm/kv/kvarn_layout.hpp, kvarn_checkpoint.hpp), host-only. The
+// Qwen3.8-27B policies built on them are covered by
+// tests/models/qwen/hip/kvarn_layout_test.cpp.
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <random>
 #include <string_view>
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
+#include "tests/support/kv_record.hpp"
 
 namespace {
 
@@ -36,16 +39,16 @@ void TestRecordOrders() {
             channel.v_zero == token.v_zero &&
             channel.v_column == token.v_column && channel.bytes == token.bytes,
         "value orders share offsets");
-    Expect(channel.v_codes == kKvarnGroupTokens * kKvarnHeadDim / 2,
+    Expect(channel.v_codes == kKvarnGroupTokens * KvarnTileWidth(8) / 2,
            "value codes follow the key codes");
     Expect(channel.v_row_bytes ==
                static_cast<std::size_t>(kKvarnGroupTokens) * bits / 8,
            "channel-major row is one channel's group of tokens");
-    Expect(
-        token.v_row_bytes == static_cast<std::size_t>(kKvarnHeadDim) * bits / 8,
-        "token-major row is one token's channels");
+    Expect(token.v_row_bytes ==
+               static_cast<std::size_t>(KvarnTileWidth(8)) * bits / 8,
+           "token-major row is one token's channels");
     Expect(channel.k_scale - channel.v_codes ==
-               std::size_t{kKvarnGroupTokens} * kKvarnHeadDim * bits / 8,
+               std::size_t{kKvarnGroupTokens} * KvarnTileWidth(8) * bits / 8,
            "value code bytes");
     // The default stays the Qwen3.8-27B channel-major order.
     Expect(KvarnRecord(bits).v_row_bytes == channel.v_row_bytes,
@@ -53,6 +56,69 @@ void TestRecordOrders() {
   }
   Expect(KvarnRecord(4, KvarnValueOrder::kTokenMajor).bytes == 35072,
          "k4v4 record bytes");
+}
+
+template<unsigned Width, int KeyBits, int ValueBits, KvarnValueOrder Order>
+void TestRecordValues() {
+  using namespace gufo::testing;
+  using Reader = attention::PagedPairRecords<KeyBits, ValueBits, Order, Width>;
+  constexpr auto bytes = Reader::layout.bytes;
+  constexpr unsigned tokens = 128;
+  const Reader reader{2, 3 * bytes, 8 * bytes};
+  std::vector<std::uint8_t> pages(16 * bytes);
+  auto* record = pages.data() + 13 * bytes;
+  Expect(reader.At(pages.data(), 3, 2) == record,
+         "record in padded second page");
+  const auto layout = KvarnRecord(ValueBits, Order, KeyBits, Width);
+  const std::size_t data =
+      tokens * Width * (KeyBits + ValueBits) / 8 + 6 * (tokens + Width);
+  Expect(bytes == (data + tokens - 1) / tokens * tokens,
+         "checkpoint rows cover the complete record");
+  std::mt19937 rng(Width + ValueBits);
+  std::normal_distribution<float> normal;
+  double worst = 0;
+  for (const bool key : {true, false}) {
+    const unsigned rows = key ? Width : tokens, cols = key ? tokens : Width;
+    std::vector<float> tile(rows * cols);
+    for (unsigned r = 0; r < rows; ++r)
+      for (unsigned c = 0; c < cols; ++c)
+        tile[r * cols + c] =
+            kvarn::RoundHalf(normal(rng) * (0.5F + (r % 9) / 8.F) + (c % 5));
+    const auto ref = kvarn::QuantizeTileCodes(
+        tile, rows, cols, key ? KeyBits : ValueBits, true, 8);
+    kv::PackTile(ref, key, key ? KeyBits : ValueBits, Order, layout, record);
+    worst = std::max(worst, kv::TileError(ref, [&](unsigned r, unsigned c) {
+                       return key ? reader.template Read<true>(record, c, r)
+                                  : reader.template Read<false>(record, r, c);
+                     }));
+  }
+  std::cout << "width=" << Width << " k" << KeyBits << "v" << ValueBits
+            << " F32 record relative L2=" << worst << '\n';
+  Expect(worst <= 4 * std::numeric_limits<float>::epsilon(),
+         "decoded KV vs F32 quantized tile");
+}
+
+void TestRecordWidths() {
+  using enum KvarnValueOrder;
+  for (const auto width : {32U, 64U, 128U, 256U}) {
+    Expect(KvarnSupportsHeadDim(width), "supported wave tile");
+    VisitKvarnWidth(width, [&]<unsigned D> {
+      Expect(D == width, "dispatch width");
+      TestRecordValues<D, 4, 2, kChannelMajor>();
+      TestRecordValues<D, 4, 4, kChannelMajor>();
+      TestRecordValues<D, 4, 4, kTokenMajor>();
+      TestRecordValues<D, 6, 6, kTokenMajor>();
+      TestRecordValues<D, 8, 8, kTokenMajor>();
+    });
+  }
+  for (const auto width : {0U, 16U, 31U, 33U, 96U, 160U, 255U, 257U, 512U}) {
+    Expect(!KvarnSupportsHeadDim(width), "unsupported wave tile");
+    try {
+      VisitKvarnWidth(width, []<unsigned> {});
+      Expect(false, "invalid width dispatched");
+    } catch (const std::invalid_argument&) {
+    }
+  }
 }
 
 void TestPlanes() {
@@ -173,6 +239,7 @@ int main() {
       gufo::hip::KvarnRecord(6, gufo::hip::KvarnValueOrder::kTokenMajor, 6)
           .bytes == 51456);
 
+  TestRecordWidths();
   TestRecordOrders();
   TestPlanes();
   TestSharedPlanners();

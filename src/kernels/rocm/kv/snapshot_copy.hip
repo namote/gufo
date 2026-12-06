@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "src/core/hip/snapshot_copy.hpp"
 
@@ -7,9 +8,13 @@ namespace gufo::hip {
 namespace {
 __global__ void CopyAlignedSnapshot(unsigned char* destination,
                                     const unsigned char* source,
-                                    std::size_t bytes) {
-  const auto thread = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  const auto stride = std::size_t{gridDim.x} * blockDim.x;
+                                    std::size_t bytes,
+                                    std::size_t destination_pitch,
+                                    std::size_t source_pitch) {
+  destination += blockIdx.x * destination_pitch;
+  source += blockIdx.x * source_pitch;
+  const auto thread = std::size_t{blockIdx.y} * blockDim.x + threadIdx.x;
+  const auto stride = std::size_t{gridDim.y} * blockDim.x;
   for (auto i = thread; i < bytes / sizeof(uint4); i += stride)
     reinterpret_cast<uint4*>(destination)[i] =
         reinterpret_cast<const uint4*>(source)[i];
@@ -19,6 +24,16 @@ __global__ void CopyAlignedSnapshot(unsigned char* destination,
 }
 bool Aligned(const void* pointer) {
   return (reinterpret_cast<std::uintptr_t>(pointer) & 15) == 0;
+}
+hipError_t CopyRows(void* destination, std::size_t destination_pitch,
+                    const void* source, std::size_t source_pitch,
+                    std::size_t bytes, std::size_t rows, hipStream_t stream) {
+  const auto blocks = std::min<std::size_t>(160, (bytes - 1) / 4096 + 1);
+  CopyAlignedSnapshot<<<dim3(rows, blocks), 256, 0, stream>>>(
+      static_cast<unsigned char*>(destination),
+      static_cast<const unsigned char*>(source), bytes, destination_pitch,
+      source_pitch);
+  return hipGetLastError();
 }
 // Device alias of `host + offset` equals `mapped + offset`.
 bool AliasFollows(const unsigned char* host, const unsigned char* mapped,
@@ -97,13 +112,8 @@ hipError_t CopySnapshot(void* destination, const void* source,
     }
     if (status == hipSuccess && mapped && bytes >= 4096 &&
         Aligned(destination) && Aligned(source) && Aligned(mapped)) {
-      const auto blocks = static_cast<unsigned>(
-          std::min<std::size_t>(160, (bytes - 1) / 4096 + 1));
-      hipLaunchKernelGGL(
-          CopyAlignedSnapshot, dim3(blocks), dim3(256), 0, stream,
-          static_cast<unsigned char*>(download ? mapped : destination),
-          static_cast<const unsigned char*>(download ? source : mapped), bytes);
-      return hipGetLastError();
+      return CopyRows(download ? mapped : destination, 0,
+                      download ? source : mapped, 0, bytes, 1, stream);
     }
     if (status != hipSuccess) {
       if (status != hipErrorInvalidValue)
@@ -118,6 +128,24 @@ hipError_t CopySnapshot(void* destination, const void* source,
                         stream);
 }
 }  // namespace
+
+hipError_t CopyDeviceRows(void* destination, std::size_t destination_pitch,
+                          const void* source, std::size_t source_pitch,
+                          std::size_t bytes, std::size_t rows,
+                          hipStream_t stream) {
+  if (bytes == 0 || rows == 0)
+    return hipSuccess;
+  if (!destination || !source || bytes > destination_pitch ||
+      bytes > source_pitch)
+    return hipErrorInvalidValue;
+  if (rows <= std::numeric_limits<int>::max() && Aligned(destination) &&
+      Aligned(source) && ((destination_pitch | source_pitch) & 15) == 0) {
+    return CopyRows(destination, destination_pitch, source, source_pitch, bytes,
+                    rows, stream);
+  }
+  return hipMemcpy2DAsync(destination, destination_pitch, source, source_pitch,
+                          bytes, rows, hipMemcpyDeviceToDevice, stream);
+}
 
 hipError_t CopySnapshotToHost(void* destination, const void* source,
                               std::size_t bytes, hipStream_t stream) {

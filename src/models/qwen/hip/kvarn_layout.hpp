@@ -2,9 +2,9 @@
 #define GUFO_MODELS_QWEN_HIP_KVARN_LAYOUT_HPP_
 
 // KVarN attention KV storage for Qwen3.8-27B on the shared format of
-// src/core/hip/kvarn_layout.hpp: this model's kernel shape (4 KV heads, 24
-// query heads, channel-major values), pool planes and tuned split and prefill
-// policies. Host-only arithmetic, so the sizes and the split policy are
+// src/kernels/rocm/kv/kvarn_layout.hpp: this model's kernel shape (4 KV heads,
+// 24 query heads, channel-major values), pool planes and tuned split and
+// prefill policies. Host-only arithmetic, so the sizes and the split policy are
 // testable without a GPU.
 
 #include <algorithm>
@@ -30,7 +30,8 @@ namespace gufo::hip {
     std::uint32_t layers, std::uint32_t kv_heads, std::uint32_t head_dim,
     QwenKvCacheStorage storage) {
   if (const int bits = KvarnValueBits(storage); bits != 0)
-    return {KvarnRecordPlane(layers, kv_heads, bits)};
+    return {KvarnRecordPlane(layers, kv_heads, bits,
+                             KvarnValueOrder::kChannelMajor, 4, head_dim)};
   if (storage != QwenKvCacheStorage::kFp16)
     return {};
   const KvBlockPlane rows{.layers = layers,
