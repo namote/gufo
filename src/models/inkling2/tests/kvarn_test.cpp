@@ -252,12 +252,14 @@ void Layout() {
   }
   CHECK(fp16.GrowingBytesPerToken() == 32768);
   // Identity and ABI name the type; fp16 keeps its old spelling.
-  CHECK(Inkling2KvIdentity(KvType::kFp16) == "kv_dtype=f16");
+  const auto fp16_fields = Inkling2KvFields(KvType::kFp16);
+  CHECK(fp16_fields.size() == 1 && fp16_fields.front().name == "kv_dtype" &&
+        fp16_fields.front().value == "f16");
   CHECK(Inkling2StateAbi(KvType::kFp16) == std::string(kStateAbi));
   std::set<std::string> ids, abis;
   for (const auto type : {KvType::kFp16, KvType::kKvarnK4V2, KvType::kKvarnK4V4,
                           KvType::kKvarnK6V6}) {
-    ids.insert(Inkling2KvIdentity(type));
+    ids.insert(Inkling2KvFields(type).front().value);
     abis.insert(Inkling2StateAbi(type));
     const auto d = Inkling2Descriptor(4096, true, 8, {1, 2, 3}, type);
     CHECK(d.kv_cache_type == KvTypeName(type));

@@ -1,5 +1,6 @@
 #include "src/families/qwen/runner_prompt.hpp"
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/logging.hpp"
 #include "src/families/qwen/score_assistant.hpp"
@@ -251,17 +252,16 @@ std::shared_ptr<const AbliterationPromptContext> AbliterationContext(
   auto context = std::make_shared<AbliterationPromptContext>();
   context->settings = std::move(settings);
   context->table = std::move(table);
-  const auto& identity = context->settings->identity;
   if (base) {
     context->prompt = QwenPrompt(base);
     context->cache_identity = base->cache_identity;
     context->cache_prefixes = base->cache_prefixes;
   }
-  context->cache_identity =
-      adapt::AbliterationInputIdentity(context->cache_identity, identity);
+  context->cache_identity = adapt::AbliterationInputIdentity(
+      context->cache_identity, *context->settings);
   for (auto& prefix : context->cache_prefixes)
     prefix.identity =
-        adapt::AbliterationInputIdentity(prefix.identity, identity);
+        adapt::AbliterationInputIdentity(prefix.identity, *context->settings);
   return context;
 }
 
@@ -353,11 +353,11 @@ TextPreparedPrompt SelectLora(
   auto loras = std::make_shared<const adapt::SessionLoras>(
       registry->Select(request.lora));
   auto context = CopyQwenContext(result.context);
-  context->cache_identity = adapt::AbliterationInputIdentity(
-      context->cache_identity, loras->identity);
+  context->cache_identity = ::gufo::server::AdaptedInputIdentity(
+      context->cache_identity, {.lora = loras->identity});
   for (auto& prefix : context->cache_prefixes)
-    prefix.identity =
-        adapt::AbliterationInputIdentity(prefix.identity, loras->identity);
+    prefix.identity = ::gufo::server::AdaptedInputIdentity(
+        prefix.identity, {.lora = loras->identity});
   context->lora = std::move(loras);
   result.context = std::move(context);
   return result;

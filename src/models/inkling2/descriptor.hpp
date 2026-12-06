@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/text/text_model_runner.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 
@@ -29,18 +30,23 @@ inline constexpr std::string_view kModelId = "inkling-2-mini";
   return abi;
 }
 
-/// The KV line of the cache identity (runner.cpp BuildIdentity): fp16 keeps
-/// its old spelling, so fp16 checkpoints stay valid.
-[[nodiscard]] inline std::string Inkling2KvIdentity(KvType kv) {
-  if (!IsKvarn(kv))
-    return "kv_dtype=f16";
-  const auto f = KvarnFormatOf(kv);
-  return "kv_dtype=" + std::string(KvTypeName(kv)) + " kvarn_record=pair256:k" +
-         std::to_string(f.key_bits) + "v" + std::to_string(f.value_bits) +
-         (f.order == hip::KvarnValueOrder::kTokenMajor ? ":token"
-                                                       : ":channel") +
-         " group:" + std::to_string(hip::kKvarnGroupTokens) +
-         " ring:" + std::to_string(hip::kKvarnTailRingTokens) + " plane:f16";
+inline std::vector<server::IdentityField> Inkling2KvFields(KvType kv) {
+  std::vector<server::IdentityField> fields{
+      {"kv_dtype", IsKvarn(kv) ? KvTypeName(kv) : "f16"}};
+  if (IsKvarn(kv)) {
+    const auto f = KvarnFormatOf(kv);
+    fields.insert(
+        fields.end(),
+        {{"kvarn_record", "pair256"},
+         {"key_bits", f.key_bits},
+         {"value_bits", f.value_bits},
+         {"order",
+          f.order == hip::KvarnValueOrder::kTokenMajor ? "token" : "channel"},
+         {"group", hip::kKvarnGroupTokens},
+         {"ring", hip::kKvarnTailRingTokens},
+         {"plane", "f16"}});
+  }
+  return fields;
 }
 
 /// `batch_capable`: Engine::batch_capable(); `max_batch`:

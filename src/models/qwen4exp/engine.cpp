@@ -13,6 +13,7 @@
 #include <optional>
 #include <type_traits>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/platform/os_info.hpp"
@@ -1085,8 +1086,12 @@ std::vector<std::uint8_t> Session::ContinuationIdentity(
   const auto image = ImageIdentity(tokens);
   // Up to a dynamic profile's switch point the tokens were computed OFF.
   const auto* settings = session_->AbliterationFor(tokens);
-  return settings ? AbliterationInputIdentity(image, settings->identity)
-                  : std::vector<std::uint8_t>(image.begin(), image.end());
+  auto identity = settings
+                      ? AbliterationInputIdentity(image, *settings)
+                      : std::vector<std::uint8_t>(image.begin(), image.end());
+  if (const auto* lora = ActiveLora())
+    return server::AdaptedInputIdentity(identity, {.lora = lora->identity});
+  return identity;
 }
 
 std::uint32_t Session::KeptHiddenRows() const noexcept {
@@ -1153,7 +1158,8 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshotImpl(
       .draft_policy = draft_length_.State(),
       .image_identity_bytes = static_cast<std::uint32_t>(identity.size()),
       .policy_concurrency = model_->DecodeConcurrency(),
-      .reserved = state.AbliterationFor(token_count) ? 1u : 0u,
+      .reserved = (state.AbliterationFor(token_count) ? 1u : 0u) |
+                  (state.Lora() ? 2u : 0u),
       .lookup = lookup_.Save(),
   };
   std::memcpy(out, &header, sizeof(header));
@@ -1217,7 +1223,8 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   }
   if (header.vocab_size != model_->VocabSize() || header.token_count == 0 ||
       header.policy_concurrency != model_->DecodeConcurrency() ||
-      header.reserved != (session_->AbliterationEnabled() ? 1u : 0u) ||
+      header.reserved != ((session_->AbliterationEnabled() ? 1u : 0u) |
+                          (ActiveLora() ? 2u : 0u)) ||
       header.token_count > ContextSize() ||
       (header.image_identity_bytes != 0 && header.image_identity_bytes != 32) ||
       payload.size() != SessionSnapshotHostBytes(header.token_count,

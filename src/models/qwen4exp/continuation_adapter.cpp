@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/hip/snapshot_copy.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
@@ -241,21 +242,17 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       (mode == core::SessionMode::kSpeculative && !model_->HasMtp() &&
        !model_->HasDFlash()))
     throw std::invalid_argument("invalid qwen4exp adapter configuration");
-  const auto put = [&](std::uint32_t value) {
-    for (unsigned i = 0; i < 4; ++i)
-      identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
-  };
-  put(kContinuationStateAbiVersion);
-  put(model_->Kvarn());
-  put(model_->Kvarn() ? model_->KvarnBits() : 16);
-  put(model_->Kvarn() ? hip::kKvarnGroupTokens : 0);
-  put(static_cast<std::uint32_t>(hip::KvarnValueOrder::kTokenMajor));
-  // Capture the arithmetic and recurrent storage of this model.
-  put(Session::SnapshotPayloadVersion(model_->RecurrentState(),
-                                      model_->Kvarn()));
-  put(layout_.RawCapacity());
-  put(mode == core::SessionMode::kSpeculative);
-  put(model_->executor_->max_speculative());
+  const server::IdentityField fields[]{
+      {"component_abi", kContinuationStateAbiVersion},
+      {"kv_storage", model_->KvCacheName()},
+      {"kvarn_group", model_->Kvarn() ? hip::kKvarnGroupTokens : 0},
+      {"value_order", static_cast<unsigned>(hip::KvarnValueOrder::kTokenMajor)},
+      {"snapshot_version", Session::SnapshotPayloadVersion(
+                               model_->RecurrentState(), model_->Kvarn())},
+      {"raw_capacity", layout_.RawCapacity()},
+      {"speculative", int(mode == core::SessionMode::kSpeculative)},
+      {"draft_width", model_->executor_->max_speculative()}};
+  server::AppendLayoutIdentity(identity_, fields);
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
 }

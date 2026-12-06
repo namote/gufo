@@ -42,6 +42,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/adapt/abliteration.hpp"
 #include "src/core/logging.hpp"
 #include "src/core/speculative/verification_loop.hpp"
@@ -772,11 +773,11 @@ public:
         throw std::invalid_argument("no LoRA adapter is loaded (--lora)");
       auto loras = std::make_shared<const adapt::SessionLoras>(
           registry->Select(request.lora));
-      context->cache_identity = adapt::AbliterationInputIdentity(
-          context->cache_identity, loras->identity);
+      context->cache_identity = ::gufo::server::AdaptedInputIdentity(
+          context->cache_identity, {.lora = loras->identity});
       for (auto& prefix : context->cache_prefixes)
-        prefix.identity =
-            adapt::AbliterationInputIdentity(prefix.identity, loras->identity);
+        prefix.identity = ::gufo::server::AdaptedInputIdentity(
+            prefix.identity, {.lora = loras->identity});
       context->lora = std::move(loras);
     }
     // A text-only request without drafts, tools or adapters needs no
@@ -2428,21 +2429,10 @@ private:
   mutable std::array<double, Engine::kMaxDecodeBatch + 1> plain_batch_ms_{};
 };
 
-/// The layout of the identity text (schema line, artifact id,
-/// tokenizer/template hash, state ABI) follows Gufo's
-/// src/models/qwen/continuation_identity.cpp (MIT, v0.35.0, 0260e11).
-///
-/// Canonical compatibility identity of the cache adapter: everything that
-/// changes what a restored checkpoint means. With a known artifact fingerprint
-/// (disk cache) it is stable across processes; otherwise it names this
-/// process's engine, so a RAM-only cache can never leak across loads.
-cache::Identity BuildIdentity(const Inkling2RunnerOptions& options,
-                              const core::GgufReader& reader,
-                              const Engine& engine,
-                              const std::string& fingerprint,
-                              const std::string& draft_fingerprint,
-                              std::string* error) {
-  const auto& c = engine.config();
+/// Hash the actual tokenizer table and compiled renderer inputs, including
+/// merges in order.
+std::string TokenizerFingerprint(const core::GgufReader& reader,
+                                 std::string* error) {
   ::inkling2::text::TokenizerData tokenizer;
   std::string why;
   if (!::inkling2::text::ReadTokenizerData(reader, &tokenizer, &why)) {
@@ -2466,41 +2456,7 @@ cache::Identity BuildIdentity(const Inkling2RunnerOptions& options,
   for (const auto& m : tokenizer.merges)
     feed(m);
   feed(tokenizer.chat_template);
-  std::ostringstream id;
-  id << "schema=inkling2-component-cache-v1\n";
-  if (!fingerprint.empty())
-    id << "artifact_id=" << core::kGgufIdentityScheme << ':' << fingerprint
-       << '\n';
-  else
-    id << "artifact_id=process:" << options.model_path << ':'
-       << static_cast<const void*>(&engine) << '\n';
-  id << "tokenizer_template_sha256=" << hasher.FinishHex() << '\n'
-     << "template_impl=inkling2-cpp-renderer-v1\n"
-     << "state_abi=" << Inkling2StateAbi(engine.kv_type()) << '\n'
-     << Inkling2KvIdentity(engine.kv_type())
-     << "\nconv_dtype=f32\nlogits_dtype=f32\nlogits_vocab=" << c.n_vocab_text
-     << '\n'
-     << "loop=phys:" << c.n_phys << " visits:" << c.n_visits
-     << " core:" << c.core_start << '-' << c.core_end
-     << " passes:" << c.n_passes << " swa_window:" << c.n_swa
-     << " ring_rows:" << engine.ring_rows() << " chunk_rows:" << kRowsPerChunk
-     << '\n'
-     << "numerics=ubatch:" << engine.ubatch() << " softcap:" << c.logit_softcap
-     << " log_scale:" << c.log_scale_floor << '/' << c.log_scale_alpha
-     << " rms_eps:" << c.rms_eps << '\n'
-     << "adapters=none\n";
-  // Q8_0 at load computes other states from the same file. (Only then, so
-  // the identity of the stored precision, and its disk checkpoints, stay.)
-  if (engine.dense_q8_tensors() != 0)
-    id << "dense_weights=q8_0-at-load:" << engine.dense_q8_tensors() << '\n';
-  // A drafter's context rows are part of the checkpoints.
-  if (engine.has_drafter())
-    id << "speculative=dspark:"
-       << (draft_fingerprint.empty() ? "process" : draft_fingerprint) << '\n';
-  else
-    id << "speculative=none\n";
-  const auto text = id.str();
-  return {text.begin(), text.end()};
+  return hasher.FinishHex();
 }
 
 /// The context the model was trained for (1,048,576 for Inkling 2 Mini): the
@@ -2651,13 +2607,55 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
             "fingerprint";
       return nullptr;
     }
-    const auto identity = BuildIdentity(options, *reader, *engine, fingerprint,
-                                        draft_fingerprint, &why);
-    if (identity.empty()) {
+    const auto tokenizer_hash = TokenizerFingerprint(*reader, &why);
+    if (tokenizer_hash.empty()) {
       if (error)
         *error = why;
       return nullptr;
     }
+    const auto& cfg = engine->config();
+    const auto kv = engine->kv_type();
+    const auto abi = Inkling2StateAbi(kv);
+    std::vector<g::IdentityField> layout{
+        {"state_abi", abi},
+        {"conv_dtype", "f32"},
+        {"logits_dtype", "f32"},
+        {"logits_vocab", cfg.n_vocab_text},
+        {"physical_layers", cfg.n_phys},
+        {"visits", cfg.n_visits},
+        {"core_start", cfg.core_start},
+        {"core_end", cfg.core_end},
+        {"passes", cfg.n_passes},
+        {"swa_window", cfg.n_swa},
+        {"ring_rows", engine->ring_rows()},
+        {"chunk_rows", kRowsPerChunk},
+        {"ubatch", engine->ubatch()},
+        {"softcap", cfg.logit_softcap},
+        {"log_scale_floor", cfg.log_scale_floor},
+        {"log_scale_alpha", cfg.log_scale_alpha},
+        {"rms_eps", cfg.rms_eps},
+        {"dense_weights_q8_at_load", engine->dense_q8_tensors()}};
+    auto kv_layout = Inkling2KvFields(kv);
+    layout.insert(layout.end(), kv_layout.begin(), kv_layout.end());
+    std::optional<g::DraftIdentity> draft;
+    if (dspark)
+      draft = g::DraftIdentity{"dspark", draft_fingerprint,
+                               options.max_draft_tokens};
+    const auto identity = g::TextCompatibilityIdentity(
+        {.model_kind = kModelId,
+         .artifact_scheme = core::kGgufIdentityScheme,
+         .artifact_fingerprint = fingerprint,
+         .template_id = "inkling2-cpp-renderer-v1",
+         .template_sha256 = tokenizer_hash,
+         .state_abi_version = 2,
+         .payload_layout = "inkling2-component",
+         .payload_version = 1,
+         .position_policy = "loop-window-v1",
+
+         .recurrent_state = "f32",
+         .process_instance = engine.get(),
+         .layout = std::move(layout)},
+        draft);
     const bool durable = !fingerprint.empty();
     std::unique_ptr<vision::VisionEncoder> vision;
     std::string vision_identity;

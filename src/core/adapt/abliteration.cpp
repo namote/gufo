@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 
@@ -695,14 +696,15 @@ bool AbliterationSettingsFit(const AbliterationProfile& profile,
 
 std::vector<std::uint8_t> AbliterationInputIdentity(
     std::span<const std::uint8_t> input, std::string_view settings_identity) {
-  const std::string prefix =
-      "gufo-abliteration-input-v1:" + std::string(settings_identity) + ":";
-  crypto::Sha256Hasher hash;
-  hash.Update(std::span(reinterpret_cast<const std::uint8_t*>(prefix.data()),
-                        prefix.size()));
-  hash.Update(input);
-  const auto digest = hash.Finish();
-  return {digest.begin(), digest.end()};
+  return server::AdaptedInputIdentity(input,
+                                      {.abliteration = settings_identity});
+}
+
+std::vector<std::uint8_t> AbliterationInputIdentity(
+    std::span<const std::uint8_t> input, const AbliterationSettings& settings) {
+  if (settings.additive)
+    return server::AdaptedInputIdentity(input, {.steering = settings.identity});
+  return AbliterationInputIdentity(input, settings.identity);
 }
 
 std::shared_ptr<const AbliterationProfile> LoadAbliterationOption(
@@ -777,7 +779,7 @@ AbliterationContinuationRecord RecordAbliterationContinuation(
     return record;
   }
   record.mode = AbliterationContinuationRecord::kOn;
-  const auto salted = AbliterationInputIdentity(image, active->identity);
+  const auto salted = AbliterationInputIdentity(image, *active);
   std::ranges::copy(salted, record.image.begin());
   return record;
 }
@@ -795,7 +797,7 @@ bool AbliterationContinuationMatches(std::uint32_t mode,
   }
   return mode == AbliterationContinuationRecord::kOn &&
          image_bytes == image.size() &&
-         std::ranges::equal(AbliterationInputIdentity(image, active->identity),
+         std::ranges::equal(AbliterationInputIdentity(image, *active),
                             recorded);
 }
 }  // namespace gufo::adapt

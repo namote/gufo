@@ -153,59 +153,44 @@ public:
     // supply file fingerprints when disk caching is disabled. Its model
     // lifetime is an exact process-local identity; durable caches still
     // require the validated full artifact fingerprints below.
-    if (!artifact_fingerprint.empty()) {
-      const auto& traits = models::qwen4exp::Traits(model_->config().profile);
-      const auto payload = models::qwen4exp::Session::SnapshotPayloadVersion(
-          model_->RecurrentState(), model_->Kvarn());
-      std::optional<DraftIdentity> draft;
-      if (use_mtp_) {
-        DraftIdentity provider{.fingerprint = draft_fingerprint,
-                               .max_tokens = max_draft_tokens_};
-        if (model_->HasMtp())
-          provider.backend = "qfn-mtp-v1";
-        else if (model_->HasDFlash())
-          provider.backend = "dflash2-gfx1151-v1";
-        draft = provider;
-      }
-      persistence_ = TextRunnerPersistenceDescriptor{
-          .compatibility_identity = TextCompatibilityIdentity(
-              {.model_kind = traits.name,
-               .artifact_scheme = model_->IsNativeExl3()
-                                      ? core::kNativeIdentityScheme
-                                      : core::kGgufIdentityScheme,
-               .artifact_fingerprint = artifact_fingerprint,
-               .template_id = tokenization::QwenChatTemplate::TemplateIdOf(
-                   traits.chat_family),
-               .template_sha256 =
-                   tokenization::QwenChatTemplate::ReferenceSha256Of(
-                       traits.chat_family),
-               .state_abi_version =
-                   models::qwen4exp::kContinuationStateAbiVersion,
-               .payload_layout = "qfn-rocm-session-snapshot",
-               .payload_version = payload,
-               .position_policy = models::qwen4exp::RopePositionPolicy(
-                   model_->config().rope_scaling),
-               .hc_mode = models::qwen4exp::HcModeName(model_->hc_mode()),
-               .recurrent_state = models::qwen4exp::rocm::GdnStateFormatName(
-                   model_->RecurrentState())},
-              draft),
-          .payload_version = payload,
-      };
-      component_identity_ = persistence_->compatibility_identity;
-    } else {
-      std::ostringstream identity;
-      identity << "schema=gufo-process-text-continuation-v1\n"
-               << "model_instance=" << model_.get() << '\n'
-               << "mtp=" << use_mtp_ << '\n'
-               << "draft_max_tokens=" << max_draft_tokens_ << '\n'
-               << "hc_mode=" << models::qwen4exp::HcModeName(model_->hc_mode())
-               << '\n';
-      if (model_->RecurrentState() ==
-          models::qwen4exp::rocm::GdnStateFormat::kFp16)
-        identity << "recurrent_state=fp16\n";
-      const auto canonical = identity.str();
-      component_identity_.assign(canonical.begin(), canonical.end());
+    const auto& traits = models::qwen4exp::Traits(model_->config().profile);
+    const auto payload = models::qwen4exp::Session::SnapshotPayloadVersion(
+        model_->RecurrentState(), model_->Kvarn());
+    std::optional<DraftIdentity> draft;
+    if (use_mtp_) {
+      DraftIdentity provider{.fingerprint = draft_fingerprint,
+                             .max_tokens = max_draft_tokens_};
+      if (model_->HasMtp())
+        provider.backend = "qfn-mtp-v1";
+      else if (model_->HasDFlash())
+        provider.backend = "dflash2-gfx1151-v1";
+      draft = provider;
     }
+    component_identity_ = TextCompatibilityIdentity(
+        {.model_kind = traits.name,
+         .artifact_scheme = model_->IsNativeExl3() ? core::kNativeIdentityScheme
+                                                   : core::kGgufIdentityScheme,
+         .artifact_fingerprint = artifact_fingerprint,
+         .template_id =
+             tokenization::QwenChatTemplate::TemplateIdOf(traits.chat_family),
+         .template_sha256 = tokenization::QwenChatTemplate::ReferenceSha256Of(
+             traits.chat_family),
+         .state_abi_version = models::qwen4exp::kContinuationStateAbiVersion,
+         .payload_layout = "qfn-rocm-session-snapshot",
+         .payload_version = payload,
+         .position_policy = models::qwen4exp::RopePositionPolicy(
+             model_->config().rope_scaling),
+
+         .recurrent_state = models::qwen4exp::rocm::GdnStateFormatName(
+             model_->RecurrentState()),
+         .process_instance = model_.get(),
+         .layout = {{"hc_mode",
+                     models::qwen4exp::HcModeName(model_->hc_mode())},
+                    {"kv_storage", model_->KvCacheName()}}},
+        draft);
+    if (!artifact_fingerprint.empty())
+      persistence_ =
+          TextRunnerPersistenceDescriptor{component_identity_, payload};
   }
 
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>

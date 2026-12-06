@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/cache/persistence_identity.hpp"
 #include "src/core/hip/snapshot_copy.hpp"
 #include "src/models/qwen/continuation_frontier.hpp"
 
@@ -296,19 +297,22 @@ ContinuationAdapter::ContinuationAdapter(
               policy, context) {
   if (!model_)
     throw std::invalid_argument("invalid Qwen adapter configuration");
-  const auto put = [&](std::uint64_t value) {
-    for (unsigned i = 0; i < 8; ++i)
-      identity_.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
-  };
-  put(kContinuationStateAbiVersion);
-  put(policy.Fingerprint());
   const auto& c = model_->GetConfig();
-  for (auto value :
-       {c.num_layers, c.hidden_size, c.num_attention_heads,
-        c.num_key_value_heads, c.head_dim, c.vocab_size,
-        c.full_attention_interval, c.ssm_conv_kernel, c.ssm_state_size,
-        c.ssm_group_count, c.ssm_time_step_rank, c.ssm_inner_size})
-    put(value);
+  std::vector<server::IdentityField> fields{
+      {"component_abi", kContinuationStateAbiVersion},
+      {"execution_policy", policy.Fingerprint()},
+      {"num_layers", c.num_layers},
+      {"hidden_size", c.hidden_size},
+      {"num_attention_heads", c.num_attention_heads},
+      {"num_key_value_heads", c.num_key_value_heads},
+      {"head_dim", c.head_dim},
+      {"vocab_size", c.vocab_size},
+      {"full_attention_interval", c.full_attention_interval},
+      {"ssm_conv_kernel", c.ssm_conv_kernel},
+      {"ssm_state_size", c.ssm_state_size},
+      {"ssm_group_count", c.ssm_group_count},
+      {"ssm_time_step_rank", c.ssm_time_step_rank},
+      {"ssm_inner_size", c.ssm_inner_size}};
   for (const auto& component : layout_.Components())
     components_.push_back(component);
   if (draft_model_) {
@@ -330,7 +334,7 @@ ContinuationAdapter::ContinuationAdapter(
     };
     add(ContinuationPart::kDraftMetadata, kContinuationMetadataBytes);
     const auto ring_rows = std::min(context_, d.sliding_window);
-    put(ring_rows);
+    fields.emplace_back("draft_ring_rows", ring_rows);
     const auto ring_bytes = std::size_t{ring_rows} * dc.num_key_value_heads *
                             dc.head_dim * sizeof(float);
     for (std::uint32_t layer = 0; layer < d.num_layers; ++layer) {
@@ -340,13 +344,15 @@ ContinuationAdapter::ContinuationAdapter(
     add(ContinuationPart::kDraftFeatures, std::size_t{8} *
                                               d.target_layer_ids.size() *
                                               dc.hidden_size * sizeof(float));
-    put(draft_config_.max_draft_tokens);
-    put(static_cast<std::uint64_t>(draft_config_.policy));
-    put(d.sliding_window);
-    put(d.num_layers);
+    fields.emplace_back("draft_max_tokens", draft_config_.max_draft_tokens);
+    fields.emplace_back("draft_policy",
+                        static_cast<unsigned>(draft_config_.policy));
+    fields.emplace_back("draft_window", d.sliding_window);
+    fields.emplace_back("draft_layers", d.num_layers);
     for (auto layer : d.target_layer_ids)
-      put(layer);
+      fields.emplace_back("draft_target_layer", layer);
   }
+  server::AppendLayoutIdentity(identity_, fields);
   for (const auto& component : components_)
     descriptors_.push_back(component.descriptor);
 }

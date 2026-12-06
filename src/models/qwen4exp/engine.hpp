@@ -597,15 +597,15 @@ public:
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
   /// Compatibility version; bump on payload or inference arithmetic changes.
-  static constexpr std::uint32_t kSnapshotPayloadVersion = 23;
+  static constexpr std::uint32_t kSnapshotPayloadVersion = 27;
   /// FP16 recurrent state payloads (rocm::GdnStateFormat::kFp16): half the
   /// recurrent bytes and their own executor header magic. FP32 payloads keep
   /// kSnapshotPayloadVersion, so existing FP32 checkpoints stay valid.
-  static constexpr std::uint32_t kFp16StateSnapshotPayloadVersion = 24;
+  static constexpr std::uint32_t kFp16StateSnapshotPayloadVersion = 28;
   // KVarN records and saved logits depend on the precise group quantizer.
-  static constexpr std::uint32_t kStrictKvarnSnapshotPayloadVersion = 25;
+  static constexpr std::uint32_t kStrictKvarnSnapshotPayloadVersion = 29;
   static constexpr std::uint32_t kStrictKvarnFp16StateSnapshotPayloadVersion =
-      26;
+      30;
   [[nodiscard]] static constexpr std::uint32_t SnapshotPayloadVersion(
       rocm::GdnStateFormat format, bool kvarn = false) noexcept {
     if (kvarn)

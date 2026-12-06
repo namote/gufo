@@ -33,8 +33,9 @@ void CheckContinuationIdentity() {
       .payload_layout = "qfn-rocm-session-snapshot",
       .payload_version = 23,
       .position_policy = "absolute-v1",
-      .hc_mode = "fp16",
-      .recurrent_state = "fp32"};
+
+      .recurrent_state = "fp32",
+      .layout = {{"hc_mode", "fp16"}}};
   const DraftIdentity draft{"qfn-mtp-v1", artifact, 7};
   const auto key = [&](auto fields) {
     return TextCompatibilityIdentity(fields, draft);
@@ -51,12 +52,41 @@ void CheckContinuationIdentity() {
           text.find("device_code=") == std::string::npos &&
           text.find("context_tokens=") == std::string::npos &&
           text.find("concurrency=") == std::string::npos);
+  const auto plain = AdaptedInputIdentity(first, {});
+  require(plain == first);
+  const auto lora = AdaptedInputIdentity(first, {.lora = artifact});
+  const auto steer = AdaptedInputIdentity(first, {.steering = artifact});
+  const auto project = AdaptedInputIdentity(first, {.abliteration = artifact});
+  require(lora != steer && lora != project && steer != project &&
+          lora != first);
+  require(AdaptedInputIdentity(
+              first, {.lora = artifact, .steering = reference}) != lora);
+  auto local = fields;
+  local.artifact_fingerprint = {};
+  local.process_instance = &fields;
+  const auto instance = key(local);
+  local.process_instance = &local;
+  require(instance != key(local) && instance != first);
   auto changed = fields;
+  changed.layout = {{"field", "one\nlayout.x=two"}};
+  const auto encoded = key(changed);
+  changed.layout = {{"field", "one"}, {"x", "two"}};
+  require(encoded != key(changed) && first != key(changed));
+  changed = fields;
+  changed.layout.front().value = "other";
+  require(first != key(changed));
+  changed.layout.front().value.clear();
+  try {
+    (void)key(changed);
+    throw std::logic_error("empty compute mode was accepted");
+  } catch (const std::invalid_argument&) {
+  }
+  changed = fields;
   changed.state_abi_version++;
   require(first != key(changed));
   for (auto field : {&ContinuationIdentityFields::model_kind,
                      &ContinuationIdentityFields::template_id,
-                     &ContinuationIdentityFields::hc_mode,
+                     &ContinuationIdentityFields::position_policy,
                      &ContinuationIdentityFields::recurrent_state}) {
     changed = fields;
     changed.*field = "other";

@@ -67,11 +67,12 @@ int g_failed = 0;
 /// fp16 and kvarn-k4v2).
 ink::KvType g_kv = ink::KvType::kFp16;
 
-/// The identity lines runner.cpp's BuildIdentity writes for the KV storage.
+/// Independent fixture identities for incompatible KV storage formats.
 cache::Identity InklingIdentity(ink::KvType kv) {
   const std::string text = "schema=inkling2-component-cache-v1\nstate_abi=" +
                            ink::Inkling2StateAbi(kv) + "\nartifact_id=test\n" +
-                           ink::Inkling2KvIdentity(kv) + "\n";
+                           "kv_dtype=" + std::string(ink::KvTypeName(kv)) +
+                           "\n";
   return cache::Identity(text.begin(), text.end());
 }
 cache::Identity InklingIdentity() {

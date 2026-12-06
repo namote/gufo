@@ -380,6 +380,8 @@ std::shared_ptr<const AbliterationSettings> DynamicAbliterationSettings(
 /// `settings_identity` is AbliterationSettings::identity.
 std::vector<std::uint8_t> AbliterationInputIdentity(
     std::span<const std::uint8_t> input, std::string_view settings_identity);
+std::vector<std::uint8_t> AbliterationInputIdentity(
+    std::span<const std::uint8_t> input, const AbliterationSettings& settings);
 
 /// Loads one profile file. An empty path loads none; no file beside the
 /// model is ever picked up implicitly.

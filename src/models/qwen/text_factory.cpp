@@ -18,6 +18,7 @@
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/text_entry.hpp"
 #include "src/models/qwen/text_runner.hpp"
 
 namespace gufo::server {
@@ -55,83 +56,6 @@ struct QwenSpeculativeOptions : core::speculative::SpeculativeOptions {
   speculative::DFlashDraftPolicy dflash_policy{
       speculative::DFlashDraftPolicy::kAdaptive};
 };
-
-std::vector<std::uint8_t> QwenCompatibilityIdentity(
-    std::string_view artifact_fingerprint,
-    std::string_view draft_artifact_fingerprint,
-    const hip::QwenExecutionPolicy& execution_policy, bool speculative,
-    const QwenSpeculativeOptions& speculative_options) {
-  if (!IsSha256Hex(artifact_fingerprint)) {
-    throw std::invalid_argument(
-        "Qwen disk cache requires an artifact fingerprint");
-  }
-  if (speculative && !IsSha256Hex(draft_artifact_fingerprint)) {
-    throw std::invalid_argument(
-        "Qwen DFlash disk cache requires a draft artifact fingerprint");
-  }
-  const std::string state_abi =
-      QwenStateAbi(speculative, execution_policy.kv_cache_storage,
-                   execution_policy.recurrent_state_storage);
-  std::ostringstream identity;
-  identity << "schema=gufo-text-continuation-v2\n"
-           << "model_kind=qwen3.8\n"
-           << "artifact_id=" << core::kGgufIdentityScheme << ':'
-           << artifact_fingerprint << '\n'
-           << "tokenizer=embedded-in-artifact\n"
-           << "chat_template=qwen38-reasoning-compiled-v3\n"
-           << "chat_template_reference_sha256="
-           << tokenization::QwenChatTemplate::OfficialTemplateSha256() << '\n'
-           << "state_abi=" << state_abi << "-component-v"
-           << models::qwen::kContinuationStateAbiVersion << '\n'
-           << "payload_layout=qwen-component-v2\n"
-           // Older learned boundaries could keep logits from an earlier
-           // prefix. Their payload has no readiness tag to distinguish them.
-           << "checkpoint_frontier=complete-prefix-v1\n"
-           << "numerics=qwen-bf16-fp32-prefill-v1\n"
-           << "rmsnorm=fused-square-sum-v1\n"
-           << "prefill_attention=visible-causal-tail-v1\n"
-           << "attention_split_min_context="
-           << hip::detail::kSplitKDecodeAttentionMinContext << '\n'
-           << "attention_split_count="
-           << hip::detail::kSplitKDecodeAttentionMaxSplits << '\n'
-           << "kv_storage="
-           << hip::QwenKvCacheStorageName(execution_policy.kv_cache_storage)
-           << '\n'
-           << "recurrent_storage="
-           << hip::QwenRecurrentStateStorageName(
-                  execution_policy.recurrent_state_storage)
-           << '\n'
-           << "position_policy=absolute-v1\n"
-           << "rope_window_policy=qwen-gguf-config-v1\n"
-           << "adapters=none\n";
-  if (speculative) {
-    identity
-        << "draft_backend=dflash2-gfx1151-v1\n"
-        << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
-        << draft_artifact_fingerprint << '\n'
-        << "draft_state_layout=dflash-window-kv-and-frontier-v4\n"
-        << "draft_policy="
-        << speculative::DFlashDraftPolicyName(speculative_options.dflash_policy)
-        << "-v3\n"
-        << "draft_max_tokens=" << speculative_options.max_draft_tokens << '\n'
-        << "draft_min_tokens=" << speculative_options.min_draft_tokens << '\n'
-        << "draft_initial_tokens=" << speculative_options.initial_draft_tokens
-        << '\n'
-        << "draft_rolling_window=" << speculative_options.rolling_window << '\n'
-        << std::setprecision(std::numeric_limits<float>::max_digits10)
-        << "draft_target_acceptance="
-        << speculative_options.target_acceptance_rate << '\n'
-        << "draft_adaptive="
-        << (speculative_options.enable_adaptive_draft_length ? "true" : "false")
-        << '\n'
-        << "draft_batched_verification="
-        << (speculative_options.use_batched_verification ? "true" : "false")
-        << '\n'
-        << "draft_target_verification=decode-equivalent-v1\n";
-  }
-  const std::string canonical = identity.str();
-  return {canonical.begin(), canonical.end()};
-}
 
 class QwenTextRunnerState final : public TextRunnerState {
 public:
@@ -593,23 +517,66 @@ public:
                  "event=shared_pass_scratch rows=" +
                      std::to_string(pass_scratch_->rows()) +
                      " bytes=" + std::to_string(pass_scratch_->bytes()));
-    if (!artifact_fingerprint.empty()) {
-      const bool speculative = dflash_model_ != nullptr;
-      persistence_ = TextRunnerPersistenceDescriptor{
-          .compatibility_identity = QwenCompatibilityIdentity(
-              artifact_fingerprint, draft_artifact_fingerprint,
-              execution_policy_, speculative, speculative_options_),
-          .payload_version = kQwenComponentPayloadVersion,
-      };
-      component_identity_ = persistence_->compatibility_identity;
-    } else {
-      std::ostringstream identity;
-      identity << "schema=gufo-process-qwen-component-v2\n"
-               << "model_instance=" << model_.get() << '\n'
-               << "draft_instance=" << dflash_model_.get() << '\n';
-      const auto canonical = identity.str();
-      component_identity_.assign(canonical.begin(), canonical.end());
+    const auto kv = execution_policy_.kv_cache_storage;
+    const auto recurrent = execution_policy_.recurrent_state_storage;
+    const auto abi = QwenStateAbi(dflash_model_ != nullptr, kv, recurrent);
+    const bool mtp = !speculative_options_.local_mtp_path.empty();
+    std::optional<DraftIdentity> draft;
+    std::vector<IdentityField> layout{
+        {"state_abi", abi},
+        {"checkpoint_frontier", "complete-prefix-v1"},
+        {"numerics", "qwen-bf16-fp32-prefill-v1"},
+        {"rmsnorm", "fused-square-sum-v1"},
+        {"prefill_attention", "visible-causal-tail-v1"},
+        {"attention_split_min_context",
+         hip::detail::kSplitKDecodeAttentionMinContext},
+        {"attention_split_count", hip::detail::kSplitKDecodeAttentionMaxSplits},
+        {"kv_storage", hip::QwenKvCacheStorageName(kv)},
+        {"rope_window_policy", "qwen-gguf-config-v1"}};
+    if (dflash_model_ || mtp) {
+      const auto& opt = speculative_options_;
+      draft = DraftIdentity{mtp ? "mtp" : "dflash2-gfx1151-v1",
+                            draft_artifact_fingerprint, opt.max_draft_tokens};
+      layout.insert(
+          layout.end(),
+          {{"draft_state_layout",
+            mtp ? "mtp" : "dflash-window-kv-and-frontier-v4"},
+           {"draft_policy",
+            speculative::DFlashDraftPolicyName(opt.dflash_policy)},
+           {"draft_policy_version", 3},
+           {"draft_min_tokens", opt.min_draft_tokens},
+           {"draft_initial_tokens", opt.initial_draft_tokens},
+           {"draft_rolling_window", opt.rolling_window},
+           {"draft_target_acceptance", opt.target_acceptance_rate},
+           {"draft_adaptive", int(opt.enable_adaptive_draft_length)},
+           {"draft_batched_verification", int(opt.use_batched_verification)},
+           {"draft_target_verification", "decode-equivalent-v1"}});
+      if (artifact_fingerprint.empty()) {
+        layout.emplace_back("draft_instance", reinterpret_cast<std::uintptr_t>(
+                                                  dflash_model_.get()));
+        if (mtp)
+          layout.emplace_back("draft_path", opt.local_mtp_path);
+      }
     }
+    component_identity_ = TextCompatibilityIdentity(
+        {.model_kind = qwen_factory::entry.storage.architecture,
+         .artifact_scheme = core::kGgufIdentityScheme,
+         .artifact_fingerprint = artifact_fingerprint,
+         .template_id = "qwen38-reasoning-compiled-v3",
+         .template_sha256 =
+             tokenization::QwenChatTemplate::OfficialTemplateSha256(),
+         .state_abi_version = models::qwen::kContinuationStateAbiVersion,
+         .payload_layout = "qwen-component",
+         .payload_version = kQwenComponentPayloadVersion,
+         .position_policy = "absolute-v1",
+
+         .recurrent_state = hip::QwenRecurrentStateStorageName(recurrent),
+         .process_instance = model_.get(),
+         .layout = std::move(layout)},
+        draft);
+    if (!artifact_fingerprint.empty())
+      persistence_ = TextRunnerPersistenceDescriptor{
+          component_identity_, kQwenComponentPayloadVersion};
   }
 
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
