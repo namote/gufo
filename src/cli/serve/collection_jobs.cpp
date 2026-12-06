@@ -15,15 +15,14 @@
 #include <thread>
 #include <utility>
 
-#include "src/cli/serve/logging.hpp"
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/os_info.hpp"
-#include "src/models/qwen/abliteration.hpp"
 
 namespace gufo::server {
 namespace {
 namespace fs = std::filesystem;
-namespace qfn = models::qwen4exp;
 
 constexpr std::string_view kJobsPath = "/v1/abliteration/jobs";
 
@@ -77,7 +76,7 @@ void Floats(const fs::path& path, std::span<const float> values) {
 }
 
 bool ValidCollectionName(std::string_view name) {
-  return models::qwen::ValidAbliterationProfileName(name) && name != "." &&
+  return adapt::ValidAbliterationProfileName(name) && name != "." &&
          name != "..";
 }
 
@@ -112,7 +111,7 @@ bool Finished(Status status) {
 
 struct Job {
   std::string key;
-  qfn::CollectionMode mode{};
+  CollectionMode mode{};
   std::string name;
   bool resume{false};
   /// The records and the manifest, dropped once the job has finished.
@@ -172,7 +171,7 @@ struct CollectionJobService::Impl {
     root["job"] = job.key;
     root["object"] = "abliteration.job";
     root["operation"] = "collect";
-    root["mode"] = std::string(qfn::CollectionModeName(job.mode));
+    root["mode"] = std::string(CollectionModeName(job.mode));
     root["name"] = job.name;
     root["status"] = std::string(StatusName(job.status));
     json::Value progress = json::Value::object();
@@ -217,11 +216,11 @@ struct CollectionJobService::Impl {
         job->step = "starting";
         job->started_at = job->updated_at = NowSeconds();
       }
-      Logger::Info(
-          "collect",
-          "event=collection_job_start job=" + job->key + " name=" + job->name +
-              " mode=" + std::string(qfn::CollectionModeName(job->mode)) +
-              " records=" + std::to_string(job->records.size()));
+      Logger::Info("collect",
+                   "event=collection_job_start job=" + job->key +
+                       " name=" + job->name +
+                       " mode=" + std::string(CollectionModeName(job->mode)) +
+                       " records=" + std::to_string(job->records.size()));
       Status outcome = Status::kDone;
       std::string error;
       try {
@@ -262,8 +261,8 @@ struct CollectionJobService::Impl {
     } else {
       Save(output / "manifest.json", job.manifest);
     }
-    const bool answers = job.mode != qfn::CollectionMode::kCollect;
-    const bool segments = job.mode == qfn::CollectionMode::kSegments;
+    const bool answers = job.mode != CollectionMode::kCollect;
+    const bool segments = job.mode == CollectionMode::kSegments;
     const auto total = job.records.size();
     std::size_t index = 0;
     for (const auto& record : job.records.items()) {
@@ -381,7 +380,7 @@ json::Value CollectionJobService::Create(std::string_view body) {
     throw invalid("invalid_request", "the body is a JSON object");
   if (request.member_str("operation") != "collect")
     throw invalid("unsupported_operation", "'operation' must be \"collect\"");
-  const auto mode = qfn::ParseCollectionMode(request.member_str("mode"));
+  const auto mode = ParseCollectionMode(request.member_str("mode"));
   if (!mode)
     throw invalid("invalid_mode",
                   "'mode' must be \"collect\", \"answers\" or \"segments\"");
@@ -406,7 +405,7 @@ json::Value CollectionJobService::Create(std::string_view body) {
   for (const auto& record : records->items()) {
     const auto where = "record " + std::to_string(index++);
     try {
-      qfn::ValidateCollectionRecord(*mode, record, &split);
+      ValidateCollectionRecord(*mode, record, &split);
       const auto id = record.member_str("id");
       if (!ids.insert(id).second)
         throw std::invalid_argument("duplicate record ID " + id);
@@ -420,22 +419,22 @@ json::Value CollectionJobService::Create(std::string_view body) {
   const auto identity = impl_->Identity();
   // collect.cpp's manifest, member for member. data_sha256 hashes the
   // records as compact JSON lines (the tool hashes its input file).
+  const auto recipe = impl_->options.runner->Recipe(*mode);
   auto manifest = json::Value::object();
   manifest["schema"] = "gufo-abliteration-capture-v1";
   manifest["model_identity"] = identity.model_identity;
   manifest["device_code"] = identity.device_code;
   manifest["executable_sha256"] = identity.executable_sha256;
-  manifest["context"] =
-      static_cast<unsigned long long>(qfn::CollectionContext(*mode));
+  manifest["context"] = static_cast<unsigned long long>(recipe.context);
   manifest["max_new_tokens"] = static_cast<unsigned long long>(0);
-  manifest["template"] = std::string(qfn::CollectionTemplate(*mode));
-  manifest["readout"] = std::string(qfn::CollectionReadoutName(*mode));
+  manifest["template"] = std::string(recipe.prompt_template);
+  manifest["readout"] = std::string(recipe.readout);
   manifest["data_sha256"] = crypto::Sha256Hex(std::span(
       reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
   manifest["hidden"] = static_cast<unsigned long long>(identity.hidden);
   manifest["layers"] = static_cast<unsigned long long>(identity.layers);
   manifest["split"] = split;
-  manifest["mode"] = std::string(qfn::CollectionModeName(*mode));
+  manifest["mode"] = std::string(CollectionModeName(*mode));
   manifest["profile"] = "off";
   manifest["records"] = *records;
 
@@ -449,12 +448,11 @@ json::Value CollectionJobService::Create(std::string_view body) {
   job->deviations = identity.deviations;
   // A shorter session refuses records collect.cpp would take; the records
   // it accepts read out the same.
-  if (identity.max_context != 0 &&
-      identity.max_context < qfn::CollectionContext(*mode))
+  if (identity.max_context != 0 && identity.max_context < recipe.context)
     job->deviations.push_back(
         "context " + std::to_string(identity.max_context) + " below the " +
-        std::string(qfn::CollectionModeName(*mode)) + " mode's " +
-        std::to_string(qfn::CollectionContext(*mode)));
+        std::string(CollectionModeName(*mode)) + " mode's " +
+        std::to_string(recipe.context));
   job->created_at = job->updated_at = NowSeconds();
   {
     const std::lock_guard<std::mutex> lock(impl_->mutex);

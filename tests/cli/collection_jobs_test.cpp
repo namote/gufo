@@ -20,6 +20,7 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/models/qwen4exp/activation_collection.hpp"
 
 namespace fs = std::filesystem;
 namespace json = gufo::json;
@@ -43,7 +44,7 @@ constexpr std::uint32_t kHidden = 2;
 
 /// Tokens are the text's bytes; a record's readout is its id's first byte
 /// plus the element index. `hold` blocks Run until released (or cancelled).
-class FakeRunner final : public CollectionRunner {
+class FakeRunner final : public q::ActivationCollectionRunner {
 public:
   CollectionModelIdentity Identity() const override {
     return {.model_identity = "model",

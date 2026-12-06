@@ -26,10 +26,10 @@
 #include <utility>
 
 #include "src/cli/serve/generation_metrics.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/loop_detector.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
+#include "src/core/logging.hpp"
 
 namespace gufo::server {
 namespace {
@@ -621,7 +621,7 @@ std::size_t ResidentKiB() {
 }
 
 // The first constrained request would otherwise build the vocabulary inside
-// its queue time (about 30 ms for Flash-Next's 248,320 tokens).
+// its queue time (about 30 ms for a 248,320-token vocabulary).
 void PrepareStructuredOutput(const TextModelRunner& runner) {
   const auto resident = ResidentKiB();
   const auto started = std::chrono::steady_clock::now();

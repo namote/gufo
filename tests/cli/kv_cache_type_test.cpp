@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-#include "src/cli/qwen_execution_policy_for.hpp"
+#include "src/models/qwen/hip/execution_policy.hpp"
 
 namespace {
 

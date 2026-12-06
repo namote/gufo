@@ -23,11 +23,12 @@
 
 #include "src/cli/serve/collection_jobs.hpp"
 #include "src/cli/serve/embedding_service.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/trace.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/net.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/models/qwen4exp/activation_collection.hpp"
 #include "tests/cli/http_server_test_support.hpp"
 
 namespace {
@@ -4123,7 +4124,8 @@ void TestProfileUpdates() {
 
 namespace {
 /// A collection runner whose records read out zeros at once.
-class InstantCollectionRunner final : public gufo::server::CollectionRunner {
+class InstantCollectionRunner final
+    : public gufo::models::qwen4exp::ActivationCollectionRunner {
 public:
   gufo::server::CollectionModelIdentity Identity() const override {
     return {.model_identity = "m",

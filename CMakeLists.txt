@@ -311,6 +311,10 @@ add_library(gufo_core STATIC
   src/core/json_schema_regex.cpp
   src/core/logit_bias.cpp
   src/core/sampling.cpp
+  src/core/chat/tool_dialect.cpp
+  src/core/text/collection.cpp
+  src/cache/persistence_identity.cpp
+  src/core/text/text_model_runner.cpp
   src/testing/compare/logit_comparator.cpp
   src/eval/dataset.cpp
   src/eval/extract.cpp
@@ -362,26 +366,39 @@ if (ENGINE_ENABLE_HIP)
     roc::hipblaslt roc::rocblas)
 endif()
 
-# `--kv-cache-type` parsing and per-model defaults, shared by every text
-# command and the server backend.
-add_library(gufo_kv_cache_type STATIC src/cli/kv_cache_type.cpp
-  src/cli/qwen_execution_policy_for.cpp)
-target_include_directories(gufo_kv_cache_type PUBLIC ${CMAKE_SOURCE_DIR})
+add_library(gufo_text_models STATIC
+  src/core/text/model_artifact.cpp
+  src/core/text/storage.cpp
+  src/cli/kv_cache_type.cpp
+  src/models/qwen/execution_policy_for.cpp)
+target_link_libraries(gufo_text_models PUBLIC gufo_core)
+if(ENGINE_ENABLE_HIP)
+  target_sources(gufo_text_models PRIVATE src/core/text/model_load.cpp
+    src/core/text/hip_text_runner.cpp src/families/qwen/runner_prompt.cpp)
+  target_link_libraries(gufo_text_models PUBLIC gufo_cache_hip gufo_verification)
+endif()
 
-# Text model artifacts (GGUF files and native EXL3 pack directories).
-add_library(gufo_model_artifact STATIC src/cli/model_artifact.cpp)
-target_link_libraries(gufo_model_artifact PUBLIC gufo_core
-  gufo_qwen4exp)
+# Hard references retain every linked factory when loading a static archive.
+macro(gufo_text_model directory)
+  string(APPEND model_includes "#include \"src/models/${directory}/text_entry.hpp\"\n")
+  string(APPEND model_entries "      ${directory}_factory::entry,\n")
+  target_link_libraries(gufo_text_models PUBLIC ${ARGN})
+  if(ENGINE_ENABLE_HIP)
+    target_sources(gufo_text_models PRIVATE "src/models/${directory}/text_factory.cpp")
+  endif()
+endmacro()
+gufo_text_model(qwen)
+gufo_text_model(qwen4exp gufo_qwen4exp)
+gufo_text_model(inkling2 "$<$<BOOL:${ENGINE_ENABLE_HIP}>:gufo_inkling2_runner>")
+configure_file(src/models/text_registry.cpp.in text_model_registry.cpp @ONLY)
+target_sources(gufo_text_models PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/text_model_registry.cpp")
 
-add_library(gufo_llm_cli STATIC
-  src/cli/bench/bench.cpp
-  src/cli/prompt/prompt.cpp)
-target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_kv_cache_type
-  gufo_model_artifact gufo_qwen4exp)
+add_library(gufo_llm_cli STATIC src/cli/bench/bench.cpp src/cli/prompt/prompt.cpp)
+target_link_libraries(gufo_llm_cli PUBLIC gufo_text_models)
 
 # Also the serve loop detector (src/cli/serve/loop_detector.cpp): every
 # scheduler user links gufo_logging.
-add_library(gufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp
+add_library(gufo_logging STATIC src/core/logging.cpp src/cli/serve/trace.cpp
   src/cli/serve/loop_detector.cpp)
 target_include_directories(gufo_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_logging PUBLIC cxx_std_20)
@@ -423,7 +440,6 @@ add_executable(gufo
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
-  src/cli/serve/persistence_identity.cpp
   src/eval/http_client.cpp
 )
 target_link_libraries(gufo PRIVATE gufo_cache gufo_diagnostics gufo_core gufo_llm_cli gufo_http CURL::libcurl)
@@ -437,7 +453,6 @@ target_compile_definitions(gufo PRIVATE
   GUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/gufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
-  target_link_libraries(gufo_llm_cli PUBLIC gufo_verification)
   target_link_libraries(gufo PRIVATE gufo_cache_hip gufo_inkling2_runner)
 endif()
 target_link_libraries(gufo PRIVATE gufo_qwen3_tts gufo_qwen3_asr gufo_embedding_gemma2)
@@ -842,8 +857,7 @@ if (BUILD_TESTING)
   set_tests_properties(component_text_cache_test PROPERTIES LABELS "cpu;server;cache;state;lifecycle")
 
   add_executable(persistence_identity_test
-    tests/cli/persistence_identity_test.cpp
-    src/cli/serve/persistence_identity.cpp)
+    tests/cli/persistence_identity_test.cpp)
   target_link_libraries(persistence_identity_test PRIVATE gufo_core)
   add_test(NAME persistence_identity_test COMMAND persistence_identity_test)
   set_tests_properties(persistence_identity_test PROPERTIES LABELS "cpu;server;cache")
@@ -902,7 +916,7 @@ if (BUILD_TESTING)
   set_tests_properties(bench_cli_test PROPERTIES LABELS "cpu;server;cli")
 
   add_executable(kv_cache_type_test tests/cli/kv_cache_type_test.cpp)
-  target_link_libraries(kv_cache_type_test PRIVATE gufo_kv_cache_type)
+  target_link_libraries(kv_cache_type_test PRIVATE gufo_text_models)
   add_test(NAME kv_cache_type_test COMMAND kv_cache_type_test)
   set_tests_properties(kv_cache_type_test PROPERTIES LABELS "cpu;cli;kv")
 

@@ -25,7 +25,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/native_metadata.hpp"
 #include "src/models/qwen4exp/ngram.hpp"

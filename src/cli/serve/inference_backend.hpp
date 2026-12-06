@@ -11,58 +11,11 @@
 #include <string_view>
 #include <vector>
 
-#include "src/cli/kv_cache_type.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
-#include "src/core/adapt/session_adaptation.hpp"
-#include "src/models/inkling2/dense_precision.hpp"
-#include "src/models/qwen/dflash_policy.hpp"
-#include "src/models/qwen/hip/execution_policy.hpp"
-#include "src/models/qwen4exp/abliteration.hpp"
-#include "src/models/qwen4exp/hc_mode.hpp"
-
-namespace gufo::hip {
-class QwenGpuModel;
-}
-
-namespace gufo::models::qwen4exp {
-class Model;
-}
-
-namespace gufo::core {
-class GgufReader;
-}  // namespace gufo::core
-
-namespace gufo::tokenization {
-class QwenTokenizer;
-}
+#include "src/core/text/model_registry.hpp"
 
 namespace gufo::server {
-
-class CollectionRunner;
-
-enum class TextSpeculativeBackend : std::uint8_t {
-  kDisabled,
-  kDFlash,
-  kDSpark,  ///< Inkling 2 Mini DSpark drafter
-  kMtp,     ///< Qwen MTP draft block
-};
-
-struct TextSpeculativeConfig {
-  TextSpeculativeBackend backend{TextSpeculativeBackend::kDisabled};
-  std::string draft_model_path;
-  std::uint32_t max_draft_tokens{7};
-  std::uint32_t min_draft_tokens{1};
-  speculative::DFlashDraftPolicy dflash_policy{
-      speculative::DFlashDraftPolicy::kAdaptive};
-};
-
-struct TextDiskCacheConfig {
-  std::filesystem::path directory;
-  std::size_t capacity_bytes{TextRunnerDiskCacheOptions::kDefaultCapacityBytes};
-  std::string model_artifact_fingerprint;
-  std::string draft_model_artifact_fingerprint;
-};
 
 /// Thread-safe HTTP inference facade over shared immutable GPU model resources
 /// and a bounded pool of request-owned executor sessions.
@@ -80,55 +33,14 @@ public:
   InferenceBackend(InferenceBackend&&) = delete;
   InferenceBackend& operator=(InferenceBackend&&) = delete;
 
-  /// Loads weights from a GGUF file. Returns false and sets *error on failure.
-  /// `enable_yarn` opts Flash-Next into static YaRN, required for (and only
-  /// accepted with) a `max_context` above its native context. An empty
-  /// `kv_cache_type` selects the model's default KV storage. `hc_mode` is
-  /// Flash-Next's `--hc-mode` (empty: fp16); other models reject it.
-  /// `recurrent_state` is `--recurrent-state` (empty: fp32).
-  /// `inkling_dense_precision` is Inkling 2 Mini's
-  /// `--inkling-dense-precision` (empty: stored); other models reject it.
-  bool load(
-      const std::string& model_path, std::string* error,
-      std::uint32_t max_context = 0, std::size_t session_count = 1,
-      TextPrefillPolicy prefill_policy = {},
-      TextSchedulerPolicy scheduler_policy = {},
-      const TextSpeculativeConfig& speculative_config = {},
-      const TextDiskCacheConfig& disk_cache_config = {},
-      const std::string& vision_model_path = {},
-      TextRunnerCacheOptions cache_config = {}, bool enable_yarn = false,
-      std::optional<cli::KvCacheType> kv_cache_type = std::nullopt,
-      const std::string& abliteration_profiles = {},
-      std::optional<models::qwen4exp::HcMode> hc_mode = std::nullopt,
-      std::optional<cli::RecurrentStateType> recurrent_state = std::nullopt,
-      std::optional<models::inkling2::DensePrecision> inkling_dense_precision =
-          std::nullopt,
-      const std::vector<adapt::LoraSpec>& lora = {});
-
+  bool load(const TextModelSpec& spec, std::string* error,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {});
 #if defined(ENGINE_ENABLE_HIP)
-  /// Installs a previously loaded model without duplicating mapped weights.
-  bool load(std::shared_ptr<const hip::QwenGpuModel> model, std::string* error,
-            std::uint32_t max_context = 0, std::size_t session_count = 1,
-            TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {},
-            TextSpeculativeConfig speculative_config = {},
-            TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerCacheOptions cache_config = {},
-            hip::QwenExecutionPolicy execution_policy =
-                hip::QwenExecutionPolicy::Production());
-
-  /// Installs a previously loaded Qwen3.8-Flash-Next model with
-  /// request-owned sessions, the model's tokenizer, and host-memory
-  /// continuation snapshots.
-  bool load(std::shared_ptr<models::qwen4exp::Model> model, std::string* error,
-            std::uint32_t max_context = 0, std::size_t session_count = 1,
-            TextPrefillPolicy prefill_policy = {},
-            TextSchedulerPolicy scheduler_policy = {},
-            TextSpeculativeConfig speculative_config = {},
-            TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerCacheOptions cache_config = {});
+  bool load(const TextModelBuilder& build, const TextModelSpec& spec,
+            std::string* error, TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {});
 #endif
-
   /// Stable model identifier used in API responses.
   [[nodiscard]] std::string model_id() const override;
   [[nodiscard]] std::vector<std::string> model_ids() const override;
@@ -149,12 +61,7 @@ public:
   /// apply them.
   bool load_logit_bias_profiles(const std::filesystem::path& directory,
                                 std::string* error);
-  /// `--allow-profile-updates`: Flash-Next reserves device rows for runtime
-  /// abliteration profile updates. Call before load.
-  void set_profile_updates(bool enabled);
-  /// `--collect-dir`: in-server activation collection on the loaded
-  /// Qwen3.8-Flash-Next model (low-priority scheduler work); null for other
-  /// models. Call after load.
+  /// Activation collection on the loaded model, when available.
   [[nodiscard]] std::shared_ptr<CollectionRunner> collection_runner() const;
   AbliterationInfo put_abliteration_profile(std::string_view name,
                                             std::string_view body) override;
@@ -235,25 +142,8 @@ public:
 
 private:
 #if defined(ENGINE_ENABLE_HIP)
-  /// The inkling2_loop branch of load(): Inkling 2 Mini through its runner
-  /// (src/models/inkling2), the component cache and the scheduler.
-  bool LoadInkling2(std::shared_ptr<const core::GgufReader> reader,
-                    const std::string& model_path, std::string* error,
-                    std::uint32_t max_context, std::size_t session_count,
-                    TextPrefillPolicy prefill_policy,
-                    TextSchedulerPolicy scheduler_policy,
-                    const TextSpeculativeConfig& speculative_config,
-                    TextDiskCacheConfig disk_cache_config,
-                    const std::string& vision_model_path,
-                    TextRunnerCacheOptions cache_config,
-                    std::optional<cli::KvCacheType> kv_cache_type,
-                    models::inkling2::DensePrecision dense_precision,
-                    const std::vector<adapt::LoraSpec>& lora);
-  /// Publishes `profiles` on the Flash-Next model between scheduler steps,
-  /// then the /props summaries. Throws ProfileUpdateError.
-  void ApplyAbliterationProfiles(
-      const models::qwen4exp::AbliterationProfileSet& profiles,
-      std::string_view action, std::string_view name);
+  AbliterationInfo UpdateProfile(std::string_view name,
+                                 std::optional<std::string_view> body);
   /// Swaps in a new catalog of `profiles` (an empty combination cache).
   void ReplaceLogitBiasProfiles(
       std::vector<sampling::LogitBiasProfile> profiles, std::string_view action,
@@ -262,13 +152,6 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
-
-#if defined(ENGINE_ENABLE_HIP)
-/// The serving text runner of a loaded Flash-Next model, autoregressive and
-/// without persistence (model tests drive TextRunnerPool with it).
-[[nodiscard]] std::shared_ptr<TextModelRunner> CreateQwenFlashNextTextRunner(
-    std::shared_ptr<models::qwen4exp::Model> model, std::uint32_t max_context);
-#endif
 
 }  // namespace gufo::server
 

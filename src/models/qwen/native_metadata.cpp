@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen/native_pack.hpp"
+#include "src/families/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen {
 

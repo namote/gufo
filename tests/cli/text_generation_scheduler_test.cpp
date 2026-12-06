@@ -27,12 +27,12 @@
 
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/http_server.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/loop_detector.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/core/hip/kv_block_layout.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "tests/cli/fake_text_cache.hpp"
@@ -4790,7 +4790,7 @@ void TestScoringRequestsShareAWorkUnit() {
     control->ReleasePrefill();
     for (auto& scorer : scorers) {
       const auto scored = scorer.Wait();
-      Expect(scored.tokens == std::vector<gufo::tokenization::TokenId>{7, 8},
+      Expect(scored.tokens == std::vector<gufo::sampling::TokenId>{7, 8},
              "each request of a scoring unit returns its own scores");
     }
     (void)peer.Wait();
@@ -4957,7 +4957,7 @@ void TestScoringReturnsRawLogprobsWithoutDecoding() {
     auto scoring = scheduler->Submit({1, 10, 11}, 0, 0.0F, {}, false, metadata);
     const auto scored = scoring.Wait();
     const auto generated = peer.Wait();
-    Expect(scored.tokens == std::vector<gufo::tokenization::TokenId>{7, 8, 9},
+    Expect(scored.tokens == std::vector<gufo::sampling::TokenId>{7, 8, 9},
            "scoring returns the scored token ids");
     Expect(scored.logprobs.size() == 3 &&
                scored.logprobs[0].entries.size() == 1 &&
@@ -5012,7 +5012,7 @@ void TestScoringReturnsRawLogprobsWithoutDecoding() {
     prompt.front() = 3;
     const auto scored =
         scheduler->Submit(prompt, 0, 0.0F, {}, false, metadata).Wait();
-    Expect(scored.tokens == std::vector<gufo::tokenization::TokenId>{7, 8},
+    Expect(scored.tokens == std::vector<gufo::sampling::TokenId>{7, 8},
            "a long scoring prompt still scores its tokens");
     std::size_t prefilled = 0;
     std::size_t fed = 0;

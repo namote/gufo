@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/cli/kv_cache_type.hpp"
+#include "src/cli/text_options.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen4exp/hc_mode.hpp"
@@ -17,19 +18,13 @@
 
 namespace gufo::cli {
 
-struct BenchOptions {
+struct BenchOptions : TextDraftOptions<> {
   std::string model_path;
   std::vector<std::size_t> n_prompts{2048};
   std::vector<std::size_t> n_gens{128};
   std::vector<std::size_t> n_depths{0};
   std::size_t repetitions{1};
   std::size_t validate_prefill_tokens{0};
-  std::string speculative_backend{""};
-  std::string mtp_model_path;
-  std::string dflash_model_path;
-  std::string draft_policy;
-  std::uint32_t draft_tokens{7};
-  std::uint32_t min_draft_tokens{1};
   sampling::SamplingConfig sampling{.seed = 0};
   bool enable_yarn{false};
   bool verbose{false};

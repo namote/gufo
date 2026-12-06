@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 namespace gufo::speculative {
 
@@ -101,7 +101,6 @@ struct QwenDFlashWeights {
 
   /// Whether `path` names a Hugging Face checkpoint (a directory or a
   /// .safetensors file) rather than a GGUF file.
-  [[nodiscard]] static bool IsSafetensors(const std::filesystem::path& path);
 };
 
 }  // namespace gufo::speculative

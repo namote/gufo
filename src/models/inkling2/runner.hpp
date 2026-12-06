@@ -8,10 +8,10 @@
 #include <vector>
 
 #include "src/cache/adapter.hpp"
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/cache/component_resources.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/text/text_model_runner.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 #include "src/models/inkling2/state_budget.hpp"

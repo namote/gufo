@@ -17,11 +17,12 @@
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
+#include "src/models/qwen4exp/text_runner.hpp"
 #include "tests/models/qwen4exp/mtp_replay.hpp"
 #include "tests/support/sampling_cases.hpp"
 
@@ -2356,7 +2357,12 @@ void CheckServingEos(const std::shared_ptr<qfn::Model>& model) {
   std::string error;
   server::TextSpeculativeConfig options;
   options.backend = server::TextSpeculativeBackend::kMtp;
-  Require(backend.load(model, &error, 128, 2, {}, {}, options), error);
+  Require(backend.load(gufo::server::BindTextModel(model),
+                       {.max_context = 128,
+                        .session_count = 2,
+                        .speculative_config = options},
+                       &error),
+          error);
   // Synthetic grammar pieces make the boundary deterministic: any ordinary
   // first token completes the empty JSON object; only stop tokens may follow.
   // Actual token IDs, EOS recognition, GPU execution and checkpoints stay real.
@@ -2473,10 +2479,17 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
   using Backend = server::InferenceBackend;
   Backend ar, mtp;
   std::string error;
-  Require(ar.load(model, &error, 6145, 2), error);
+  Require(ar.load(gufo::server::BindTextModel(model),
+                  {.max_context = 6145, .session_count = 2}, &error),
+          error);
   server::TextSpeculativeConfig options;
   options.backend = server::TextSpeculativeBackend::kMtp;
-  Require(mtp.load(model, &error, 6145, 2, {}, {}, options), error);
+  Require(mtp.load(gufo::server::BindTextModel(model),
+                   {.max_context = 6145,
+                    .session_count = 2,
+                    .speculative_config = options},
+                   &error),
+          error);
   struct Reference {
     gufo::test::SamplingCase test;
     std::string prompt;

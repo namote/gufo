@@ -12,9 +12,9 @@
 #include <stdexcept>
 
 #include "src/cli/serve/http_server.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 
 namespace gufo::server {
 namespace {

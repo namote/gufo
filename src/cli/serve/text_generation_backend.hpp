@@ -17,15 +17,14 @@
 
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
-#include "src/cli/serve/request_too_large.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
+#include "src/core/chat/request.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
+#include "src/core/text/profile.hpp"
+#include "src/core/text/request_too_large.hpp"
 #include "src/core/text_sampling_defaults.hpp"
-#include "src/models/qwen/abliteration.hpp"
-#include "src/models/qwen/chat_template.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 namespace gufo::server {
 
@@ -43,85 +42,8 @@ enum class TextGenerationErrorCode : std::uint8_t {
   kCancelled,
 };
 
-/// A refused runtime profile update (`--allow-profile-updates`): the HTTP
-/// status and OpenAI-style error code the server returns.
-class ProfileUpdateError : public std::runtime_error {
-public:
-  ProfileUpdateError(int status, std::string code, const std::string& message)
-      : std::runtime_error(message), status_(status), code_(std::move(code)) {}
-  [[nodiscard]] int status() const noexcept { return status_; }
-  [[nodiscard]] const std::string& code() const noexcept { return code_; }
-
-private:
-  int status_;
-  std::string code_;
-};
-
 /// The longest logit-bias profile body a runtime update accepts.
 inline constexpr std::size_t kMaxLogitBiasProfileBytes = std::size_t{1} << 20;
-
-/// A loaded runtime abliteration profile as requests and /props see it:
-/// geometry and defaults, never the direction vectors.
-struct AbliterationInfo {
-  /// The profile file name without `.json`; requests select it by this.
-  std::string name;
-  std::string schema;
-  /// SHA-256 of the profile file.
-  std::string identity;
-  std::uint32_t layers{0};
-  /// The default direction layer; empty for a v1 profile, whose one direction
-  /// cannot be changed per request.
-  std::optional<std::uint32_t> direction_layer;
-  std::vector<float> attention;
-  std::vector<float> mlp;
-  std::vector<float> residual;
-  /// Direction kinds a request may name in `direction_kind`; `rank` bounds
-  /// the request's `directions`; then the profile defaults.
-  std::vector<std::string> direction_kinds{"mean_diff"};
-  std::uint32_t rank{1};
-  std::string direction_kind{"mean_diff"};
-  std::uint32_t direction_count{1};
-  bool preserve_norm{false};
-  /// An additive (steering, R5) profile: signed strengths.
-  bool additive{false};
-  /// "pca", "som" or empty.
-  std::string subspace_method;
-  /// Profiles a detection of this profile turns ON with it (`trigger.with`).
-  std::vector<std::string> trigger_with;
-  /// A dynamic profile's detector layer and threshold; empty for a profile
-  /// that turns ON only when a request asks for it.
-  std::optional<std::uint32_t> trigger_layer;
-  std::optional<float> trigger_threshold;
-  /// Its threshold for generated rows; empty: only the last prompt row
-  /// turns the profile ON.
-  std::optional<float> trigger_decode_threshold;
-};
-
-/// A request's dynamic abliteration (`abliteration` in its response): the
-/// profiles detection turned ON, the detector scores and where it switched.
-struct AbliterationReport {
-  /// Every profile turned ON: the crossing ones and their companions.
-  std::vector<std::string> triggered;
-  /// The profiles whose detectors crossed.
-  std::vector<std::string> crossed;
-  /// Per dynamic profile: the score of the row that turned it ON, else of
-  /// the last prompt row.
-  std::vector<std::pair<std::string, float>> scores;
-  /// Per dynamic profile: the largest score of any committed row.
-  std::vector<std::pair<std::string, float>> max_scores;
-  /// The first token position computed ON: 0 after a prefill detection
-  /// (A2: the whole request ran ON), the switch point of a decode one;
-  /// empty while OFF.
-  std::optional<std::size_t> position;
-  /// "prefill" or "decode"; empty while OFF.
-  std::string phase;
-  /// Prompt tokens prefilled again ON after a prefill detection (A2); the
-  /// rest came from an ON checkpoint.
-  std::size_t reprefill_tokens{0};
-  /// Why a prefill detection did not readmit the request ON
-  /// ("reprefill_cap"); empty otherwise.
-  std::string skipped;
-};
 
 /// Client-facing message for a GPU context that can no longer execute work.
 inline constexpr const char* kDeviceLostMessage =
@@ -206,75 +128,6 @@ inline TextGenerationError CancelledReply() {
                              "text generation request was cancelled");
 }
 
-struct ChatRequest {
-  enum class ToolChoice : std::uint8_t {
-    kAuto,
-    kNone,
-    kRequired,
-  };
-
-  ChatRequest() = default;
-  explicit ChatRequest(std::vector<tokenization::ChatMessage> chat_messages)
-      : messages(std::move(chat_messages)) {}
-
-  std::vector<tokenization::ChatMessage> messages;
-  std::vector<tokenization::ChatTool> tools;
-  std::string client_id{"anonymous"};
-  ToolChoice tool_choice{ToolChoice::kAuto};
-  std::string forced_tool_name;
-  /// Responses namespace of each flattened function, echoed on its calls.
-  std::map<std::string, std::string> tool_namespaces;
-  bool constrained_tools{false};
-  bool parallel_tool_calls{true};
-  ReasoningOptions reasoning;
-  bool add_vision_id{false};
-  /// Resume the final assistant turn; its text is part of the prompt.
-  bool continue_final_message{false};
-  bool continue_final_reasoning{false};
-  [[nodiscard]] std::string_view ContinuationText() const {
-    if (!continue_final_message || messages.empty())
-      return {};
-    return continue_final_reasoning ? messages.back().thought
-                                    : messages.back().content;
-  }
-  /// Target-model execution transform, independent of sampling/thinking.
-  bool abliteration{false};
-  /// Whether the request carried an `abliteration` member: an explicit ON or
-  /// OFF overrides dynamic detection.
-  bool abliteration_specified{false};
-  /// Per-request settings while `abliteration` is ON; empty members keep the
-  /// profile defaults.
-  models::qwen::AbliterationOverrides abliteration_overrides;
-  /// Several profiles ON together (`abliteration.profile` an array): one
-  /// entry per named profile with its own settings; empty for one profile,
-  /// whose settings are `abliteration_overrides`.
-  std::vector<models::qwen::AbliterationOverrides> abliteration_profiles;
-  /// Stacked LoRA adapters (`lora`: loaded names with optional scales, in
-  /// order); empty runs none. Their identity salts the cache keys.
-  std::vector<adapt::LoraChoice> lora;
-  /// Bypass prompt reuse for this request; its completed state may be retained.
-  bool cache_prompt{true};
-  /// False keeps this request's checkpoints out of the disk cache; it may
-  /// still read existing disk checkpoints and use the RAM cache.
-  bool cache_persist{true};
-  /// Score the final assistant message's content token by token (teacher
-  /// forcing) instead of generating; see score_assistant.hpp.
-  bool score_assistant{false};
-  /// With score_assistant: score only the first this many content tokens
-  /// (1..kMaxScoredTokens); unset scores all of them.
-  std::optional<std::size_t> score_max_tokens;
-  /// With score_assistant: the scored content continues the scored message's
-  /// reasoning_content inside the thinking block instead of answering after
-  /// it (see score_assistant.hpp).
-  bool score_reasoning{false};
-  /// Optional streaming prompt progress; never changes prompt or cache
-  /// identity.
-  bool return_progress{false};
-  std::vector<std::string> stop_sequences;
-  std::shared_ptr<const sampling::JsonConstraint> response_format;
-  std::string response_format_description;
-};
-
 /// Model-agnostic text generation boundary used by the HTTP transport.
 ///
 /// Implementations retain ownership of tokenization, templates, complete
@@ -321,11 +174,7 @@ public:
     kLoopDetected,
   };
 
-  enum class InitialOutputState : std::uint8_t {
-    kAuto,
-    kReasoning,
-    kContent,
-  };
+  using InitialOutputState = OutputPhase;
 
   struct SamplingDefaults {
     /// Zero means generate until EOS or the remaining context is exhausted.
@@ -344,7 +193,7 @@ public:
     std::optional<ComponentCacheMetrics> component_cache;
     std::string text;
     std::vector<DecodedLogprobs> logprobs;
-    std::vector<tokenization::TokenId> tokens;
+    std::vector<sampling::TokenId> tokens;
     std::size_t prompt_tokens{0};
     std::size_t cached_prompt_tokens{0};
     std::size_t cache_restore_bytes{0};
@@ -538,12 +387,10 @@ public:
     throw ProfileUpdateError(400, "unsupported_profile_update",
                              "this model does not apply logit-bias profiles");
   }
-  /// Whether requests apply SamplingConfig::han_scale (Qwen 27B and
-  /// Flash-Next, whose runners build a Han token set).
+  /// Whether the runner applies SamplingConfig::han_scale to its Han token set.
   [[nodiscard]] virtual bool supports_han_scale() const { return false; }
   /// Whether sampled speculative verification applies
-  /// SamplingConfig::typical_acceptance (Flash-Next with MTP or Inkling 2
-  /// Mini with DSpark loaded).
+  /// SamplingConfig::typical_acceptance.
   [[nodiscard]] virtual bool supports_typical_acceptance() const {
     return false;
   }
@@ -560,8 +407,7 @@ public:
   [[nodiscard]] virtual bool supports_continue_final_message() const {
     return false;
   }
-  /// Flash-Next's loaded HyperConnection mode (`--hc-mode`); empty for other
-  /// models.
+  /// Loaded HyperConnection compute mode, if supported.
   [[nodiscard]] virtual std::string hc_mode() const { return {}; }
   /// The served model file and build revision, as llama-server's /props
   /// reports them. Empty when unknown.

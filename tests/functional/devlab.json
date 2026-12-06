@@ -331,9 +331,8 @@
       "id": "shared-qwen",
       "priority": 30,
       "paths": [
-        "src/models/qwen/chat_template.*",
-        "src/models/qwen/tokenizer.*",
-        "src/models/qwen/control_tokens.hpp",
+        "src/families/qwen/**",
+        "src/models/qwen/chat_template_artifact.cpp",
         "src/models/qwen/vision/**"
       ],
       "owners": [
@@ -350,6 +349,8 @@
         "src/models/qwen/speculative/**",
         "src/core/json_constraint*",
         "src/core/json_schema*",
+        "src/core/chat/**",
+        "src/core/text/**",
         "src/core/text_sampling*",
         "src/cli/serve/text*",
         "src/cli/serve/component_text*",

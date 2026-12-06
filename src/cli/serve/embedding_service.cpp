@@ -13,9 +13,9 @@
 #include <string_view>
 #include <utility>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/models/embedding_gemma2/audio_decoder.hpp"
 #include "src/models/embedding_gemma2/audio_processor.hpp"
 #include "src/models/embedding_gemma2/image_processor.hpp"

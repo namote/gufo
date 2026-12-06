@@ -3,8 +3,8 @@
 
 #include <cstdint>
 
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 
 namespace gufo::models {

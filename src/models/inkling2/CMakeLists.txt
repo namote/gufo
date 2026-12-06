@@ -3,7 +3,7 @@
 # server selects it by GGUF architecture.
 
 # Host-only tool call dialect for the server's HTTP layer.
-add_library(gufo_inkling2_dialect STATIC text/tool_dialect.cpp)
+add_library(gufo_inkling2_dialect STATIC text/tool_dialect.cpp stream_dialect.cpp)
 target_include_directories(gufo_inkling2_dialect PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_inkling2_dialect PUBLIC gufo_core)
 
@@ -98,7 +98,7 @@ if (BUILD_TESTING)
   # decode against the CPU oracle.
   add_executable(inkling2_kvarn_test tests/kvarn_test.cpp)
   target_link_libraries(inkling2_kvarn_test PRIVATE gufo_inkling2
-    gufo_kv_cache_type)
+    gufo_text_models)
   target_include_directories(inkling2_kvarn_test PRIVATE ${PROJECT_SOURCE_DIR})
 
   # The LoRA AdaptationSchema: names, geometry, hooks, PEFT paths.

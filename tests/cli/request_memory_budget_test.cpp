@@ -1,4 +1,4 @@
-#include "src/cli/serve/request_memory_budget.hpp"
+#include "src/core/text/request_memory_budget.hpp"
 
 #include <cassert>
 #include <future>
@@ -8,7 +8,7 @@
 #include <string>
 #include <utility>
 
-#include "src/models/qwen/vision/memory.hpp"
+#include "src/families/qwen/vision/memory.hpp"
 
 int main() {
   using gufo::server::MemoryFit;

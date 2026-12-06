@@ -24,12 +24,11 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  // kInkling2 is Inkling 2 Mini's JSON-shaped call (upstream's provider
-  // dialect, src/models/inkling2/stream_dialect.hpp): the only format with a
-  // ToolSyntax. The other two keep their own hard-coded grammars.
-  enum class ToolFormat { kJson, kQwen, kInkling2 };
-  // How JSON-shaped native arguments spell JSON values (upstream #1013,
-  // reduced to what Inkling 2 uses). The defaults are JSON; schema semantics
+  // Native arguments use tagged parameters or a JSON object inside a call
+  // block.
+  enum class ToolFormat { kJson, kTaggedParameters, kJsonBlocks };
+  // How JSON-shaped native arguments spell JSON values (upstream #1013).
+  // The defaults are JSON. Schema semantics
   // (types, bounds, finite values, required and closed properties) are the
   // same in every spelling.
   struct ValueSyntax {
@@ -56,11 +55,11 @@ public:
     std::string name_delimiters;
     ValueSyntax values;
     // A complete call header (`open` + `name_prefix`) written inside the
-    // reasoning phase ends it, as for the Qwen grammar.
+    // reasoning phase ends it, as in the tagged-parameter grammar.
     bool reasoning_header{false};
     auto operator<=>(const ToolSyntax&) const = default;
   };
-  // The descriptor of a format that has one (kInkling2); the others are
+  // The descriptor of a format that has one (kJsonBlocks); the others are
   // std::invalid_argument.
   static const ToolSyntax& Syntax(ToolFormat format);
   struct Stack {

@@ -1,3 +1,4 @@
+#include "src/families/qwen/draft_artifact.hpp"
 // DFlash-2 on the Qwen4 (qwen4exp) target, on the GPU:
 //   1. the shared drafter's block forward against the scalar F32 reference
 //      (dflash_reference.hpp) on the real drafter, with and without a
@@ -16,8 +17,6 @@
 // (DRAFTER: the Q8_0 GGUF, or the Hugging Face directory / model.safetensors;
 // ADAPTER: a llama.cpp GGUF LoRA or a PEFT directory).
 
-#include "src/models/qwen/hip/dflash.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +31,7 @@
 #include "src/core/adapt/lora_reference.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
+#include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"
@@ -108,7 +108,7 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
   std::string error;
   std::unique_ptr<gufo::core::GgufReader> reader;
   std::optional<gufo::speculative::QwenDFlashWeights> host;
-  if (gufo::speculative::QwenDFlashWeights::IsSafetensors(path)) {
+  if (gufo::speculative::IsSafetensorsDraft(path)) {
     host =
         gufo::speculative::QwenDFlashWeights::LoadFromSafetensors(path, &error);
   } else {

@@ -1,4 +1,4 @@
-#include "src/cli/serve/persistence_identity.hpp"
+#include "src/cache/persistence_identity.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -18,7 +18,7 @@
 namespace {
 
 using gufo::core::FindElfSection;
-using gufo::server::QwenFlashNextCompatibilityIdentity;
+using gufo::server::TextCompatibilityIdentity;
 
 void CheckContinuationIdentity() {
   using namespace gufo::server;
@@ -30,13 +30,14 @@ void CheckContinuationIdentity() {
       .template_id = "template",
       .template_sha256 = reference,
       .state_abi_version = 5,
+      .payload_layout = "qfn-rocm-session-snapshot",
       .payload_version = 23,
       .position_policy = "absolute-v1",
       .hc_mode = "fp16",
       .recurrent_state = "fp32"};
   const DraftIdentity draft{"qfn-mtp-v1", artifact, 7};
   const auto key = [&](auto fields) {
-    return QwenFlashNextCompatibilityIdentity(fields, draft);
+    return TextCompatibilityIdentity(fields, draft);
   };
   const auto first = key(fields);
   const std::string text(first.begin(), first.end());
@@ -45,7 +46,7 @@ void CheckContinuationIdentity() {
       throw std::logic_error("incorrect continuation identity");
   };
   require(first == key(fields) &&
-          first != QwenFlashNextCompatibilityIdentity(fields, std::nullopt));
+          first != TextCompatibilityIdentity(fields, std::nullopt));
   require(text.find("state_abi_version=5\n") != std::string::npos &&
           text.find("device_code=") == std::string::npos &&
           text.find("context_tokens=") == std::string::npos &&

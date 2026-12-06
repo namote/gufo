@@ -2,9 +2,9 @@
 
 #include "src/cli/serve/audio_tts_api.hpp"
 #include "src/cli/serve/audio_websocket.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/websocket.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/models/qwen3_tts/text_stream.hpp"
 
 namespace gufo::server {

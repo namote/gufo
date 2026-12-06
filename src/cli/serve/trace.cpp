@@ -13,7 +13,7 @@
 #include <system_error>
 #include <utility>
 
-#include "src/cli/serve/logging.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/core/utf8.hpp"

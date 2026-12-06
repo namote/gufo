@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-#include "src/cli/model_artifact.hpp"
+#include "src/core/text/model_artifact.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "tests/support/logit_drift.hpp"
 

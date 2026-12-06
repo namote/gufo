@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
-#include <fstream>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -13,9 +12,8 @@
 #include <utility>
 
 #include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/core/json.hpp"
-#include "src/core/platform/os_info.hpp"
+#include "src/core/logging.hpp"
 
 namespace gufo::server {
 
@@ -23,8 +21,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format) {
-  // Output parsing needs the model's dialect even without tool constraints
-  // (for example Qwen's whitespace boundary after </think>).
+  // Output parsing needs the runner's dialect even without tool constraints.
   if (tool_format)
     *tool_format = runner.ToolFormat();
   if (!request.response_format &&
@@ -115,151 +112,6 @@ std::optional<ChatRequest> ConstrainChatRequest(
   return constrained;
 }
 
-std::optional<std::uint64_t> MeminfoAvailableBytes(std::string_view meminfo) {
-  const auto sample = MeminfoSample(meminfo);
-  if (!sample)
-    return std::nullopt;
-  return sample->available > sample->cma_free
-             ? sample->available - sample->cma_free
-             : 0;
-}
-
-std::optional<HostMemorySample> MeminfoSample(std::string_view meminfo) {
-  std::optional<std::uint64_t> available_kib;
-  std::uint64_t cma_free_kib = 0;
-  std::istringstream lines{std::string(meminfo)};
-  for (std::string line; std::getline(lines, line);) {
-    std::istringstream fields(line);
-    std::string key;
-    std::uint64_t kib = 0;
-    if (!(fields >> key >> kib))
-      continue;
-    if (key == "MemAvailable:")
-      available_kib = kib;
-    else if (key == "CmaFree:")
-      cma_free_kib = kib;
-  }
-  if (!available_kib)
-    return std::nullopt;
-  return HostMemorySample{.available = *available_kib * 1024,
-                          .cma_free = cma_free_kib * 1024};
-}
-
-std::uint64_t CgroupAvailableBytes(const std::filesystem::path& root,
-                                   std::string_view membership_text,
-                                   std::uint64_t host_available) {
-  std::uint64_t available = host_available;
-  // A cgroup limit can be much smaller than the host's available memory.
-  // Walk parents too: a child may say "max" beneath a limited ancestor.
-  std::istringstream membership{std::string(membership_text)};
-  for (std::string line; std::getline(membership, line);) {
-    if (!line.starts_with("0::/"))
-      continue;
-    const auto relative = std::filesystem::path(line.substr(4));
-    if (std::ranges::any_of(relative,
-                            [](const auto& part) { return part == ".."; }))
-      continue;
-    for (auto path = root / relative;; path = path.parent_path()) {
-      std::ifstream limit_file(path / "memory.max");
-      std::ifstream used_file(path / "memory.current");
-      std::uint64_t limit = 0, used = 0;
-      if ((limit_file >> limit) && (used_file >> used)) {
-        // memory.current includes page cache the kernel reclaims under
-        // pressure. Count inactive file pages as free; the active ones may
-        // still be in use, so they stay charged. Dirty and writeback pages
-        // cannot be dropped until written, so they stay charged too. A
-        // malformed memory.stat is ignored.
-        std::ifstream stat_file(path / "memory.stat");
-        std::uint64_t inactive_file = 0, unreclaimable = 0;
-        bool found = false, valid = true;
-        for (std::string key; stat_file >> key;) {
-          std::uint64_t value = 0;
-          if (!(stat_file >> value)) {
-            valid = false;
-            break;
-          }
-          if (key == "inactive_file") {
-            inactive_file = value;
-            found = true;
-          } else if (key == "file_dirty" || key == "file_writeback") {
-            unreclaimable += value;
-          }
-        }
-        if (found && valid)
-          used -= std::min(
-              used, inactive_file - std::min(inactive_file, unreclaimable));
-        available = std::min(available, limit > used ? limit - used : 0);
-      }
-      if (path == root)
-        break;
-    }
-    break;
-  }
-  return available;
-}
-
-HostMemorySample SampleHostMemory() {
-  HostMemorySample sample{.available = platform::AvailableMemoryBytes()};
-  std::ifstream meminfo("/proc/meminfo");
-  std::ostringstream meminfo_text;
-  meminfo_text << meminfo.rdbuf();
-  if (const auto parsed = MeminfoSample(meminfo_text.str()))
-    sample = *parsed;
-  std::ifstream membership("/proc/self/cgroup");
-  std::ostringstream membership_text;
-  membership_text << membership.rdbuf();
-  sample.cgroup_available =
-      CgroupAvailableBytes("/sys/fs/cgroup", membership_text.str(),
-                           std::numeric_limits<std::uint64_t>::max());
-  return sample;
-}
-
-namespace {
-
-std::uint64_t SaturatingSubtract(std::uint64_t value, std::uint64_t amount) {
-  return value > amount ? value - amount : 0;
-}
-
-}  // namespace
-
-std::uint64_t PinnableBytes(const HostMemorySample& sample) {
-  return std::min(SaturatingSubtract(sample.available, sample.cma_free),
-                  sample.cgroup_available);
-}
-
-std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample) {
-  return PinnableBytes(sample) / 2;
-}
-
-std::uint64_t SnapshotCeilingBytes(const HostMemorySample& sample) {
-  const auto host = SaturatingSubtract(
-      sample.available, std::max(sample.cma_free, kHostSnapshotHeadroomBytes));
-  const auto cgroup =
-      SaturatingSubtract(sample.cgroup_available, kHostSnapshotHeadroomBytes);
-  return std::min(host, cgroup);
-}
-
-std::uint64_t HostAvailableBytes() {
-  return PinnableBytes(SampleHostMemory());
-}
-
-namespace {
-
-std::size_t ClampToSize(std::uint64_t bytes) {
-  return static_cast<std::size_t>(
-      std::min<std::uint64_t>(bytes, std::numeric_limits<std::size_t>::max()));
-}
-
-}  // namespace
-
-std::size_t HostSnapshotBudgetBytes() {
-  return ClampToSize(SnapshotBudgetBytes(SampleHostMemory()));
-}
-
-std::size_t HostSnapshotCeilingBytes() {
-  return ClampToSize(SnapshotCeilingBytes(SampleHostMemory()));
-}
-
 namespace {
 
 struct ValidatedRunner {
@@ -323,8 +175,8 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
   }
 
   auto resources = runner->ResourceClaim();
-  // Optional device copies (Flash-Next's 4-bit draft head) give way when
-  // they are what keeps the configured sessions from being admitted.
+  // Release optional device copies when doing so admits the configured
+  // sessions.
   if (const auto reservation = PerStateReservationBytes(resources);
       resources.state_capacity_bytes.has_value() && reservation.has_value() &&
       *reservation != 0 &&
@@ -405,87 +257,6 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
 
 }  // namespace
 
-void TextModelRunner::AdvanceBatch(
-    std::span<const TextRunnerAdvance> advances) const {
-  for (const auto& advance : advances) {
-    try {
-      Advance(advance.state.get(), advance.token);
-    } catch (...) {
-      if (!advance.failure)
-        throw;
-      *advance.failure = std::current_exception();
-    }
-  }
-}
-
-void TextModelRunner::ScoreBatch(
-    std::span<const TextRunnerScoring> requests) const {
-  for (const auto& request : requests) {
-    try {
-      *request.scored =
-          ScoreTokens(request.state.get(), request.prompt, request.tokens);
-    } catch (...) {
-      if (!request.failure)
-        throw;
-      *request.failure = std::current_exception();
-    }
-  }
-}
-
-TextDecodeStep TextModelRunner::DecodeStep(
-    TextRunnerState& state, std::size_t max_tokens,
-    sampling::SamplerState& sampler) const {
-  if (max_tokens == 0) {
-    throw std::invalid_argument(
-        "text runner decode step budget must be at least one token");
-  }
-  auto selection = SelectNext(state, sampler);
-  if (selection.stop) {
-    return {
-        .selections = {},
-        .draft_tokens = 0,
-        .draft_accepted_tokens = 0,
-        .stop = true,
-        .terminal_logprobs = std::move(selection.logprobs),
-    };
-  }
-  const TextRunnerToken token = selection.token;
-  Advance(state, token);
-  return {
-      .selections = {std::move(selection)},
-  };
-}
-
-std::vector<TextDecodeStep> TextModelRunner::DecodeBatch(
-    std::span<const TextRunnerDecode> decodes) const {
-  std::vector<TextDecodeStep> steps;
-  steps.reserve(decodes.size());
-  for (const auto& decode : decodes) {
-    try {
-      steps.push_back(DecodeStep(decode.state.get(), decode.max_tokens,
-                                 decode.sampler.get()));
-    } catch (...) {
-      TextDecodeStep failed;
-      failed.failure = std::current_exception();
-      steps.push_back(std::move(failed));
-    }
-  }
-  return steps;
-}
-
-std::unique_ptr<ComponentCacheResources>
-TextModelRunner::CreateComponentCacheResources(cache::ResourceLedger&) const {
-  throw std::logic_error("text runner has no component cache provider");
-}
-std::unique_ptr<TextRunnerState> TextModelRunner::BindComponentState(
-    cache::Adapter&, cache::Slot&) const {
-  throw std::logic_error("text runner has no component execution facade");
-}
-void TextModelRunner::ReconcileComponentState(TextRunnerState&,
-                                              std::size_t) const {
-  throw std::logic_error("text runner has no component position binding");
-}
-
 struct TextRunnerPool::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner, std::size_t state_count,
        std::optional<TextRunnerDiskCacheOptions> disk_cache_options)
@@ -520,86 +291,6 @@ struct TextRunnerPool::Impl {
   // The component cache writes checkpoints to a disk.
   bool component_disk{false};
 };
-
-std::shared_ptr<const sampling::TokenConstraint>
-TextModelRunner::BindConstraint(
-    std::shared_ptr<const sampling::JsonConstraint> grammar) const {
-  const std::lock_guard lock(constraint_mutex_);
-  for (const auto& binding : constraints_)
-    if (binding->grammar == grammar)
-      return binding;
-  if (!constraint_vocabulary_)
-    constraint_vocabulary_ = BuildConstraintVocabulary();
-  if (!constraint_vocabulary_)
-    throw std::invalid_argument("model does not support structured output");
-  auto binding = std::make_shared<sampling::TokenConstraint>();
-  binding->grammar = std::move(grammar);
-  binding->vocabulary = constraint_vocabulary_;
-  if (constraints_.size() >= 4)
-    constraints_.erase(constraints_.begin());
-  constraints_.push_back(binding);
-  return binding;
-}
-
-std::size_t TextModelRunner::PrepareConstraintVocabulary() const {
-  const std::lock_guard lock(constraint_mutex_);
-  if (!constraint_vocabulary_)
-    constraint_vocabulary_ = BuildConstraintVocabulary();
-  return constraint_vocabulary_ ? constraint_vocabulary_->size() : 0;
-}
-
-std::shared_ptr<const sampling::ReasoningBudget>
-TextModelRunner::BuildReasoningBudget(std::size_t tokens,
-                                      std::span<const TextRunnerToken> prompt,
-                                      bool may_force) const {
-  const auto tags = ReasoningBudgetTags();
-  const auto start = TokenizeControl(tags.start);
-  auto forced = TokenizeControl(tags.forced_end);
-  if (start.size() != 1 || forced.empty())
-    return nullptr;
-  auto budget = std::make_shared<sampling::ReasoningBudget>();
-  budget->tokens = tokens;
-  budget->forced.assign(forced.begin(), forced.end());
-  for (const auto end : tags.ends) {
-    const auto token = TokenizeControl(end);
-    if (token.size() != 1)
-      return nullptr;
-    budget->ends.push_back(token.front());
-  }
-  // llama.cpp counts the generation prompt after the start tag, such as the
-  // newline after Qwen's <think>.
-  const auto opened =
-      std::ranges::find(prompt.rbegin(), prompt.rend(), start.front());
-  if (opened != prompt.rend())
-    budget->prompt.assign(opened.base(), prompt.end());
-  // A phase-only budget never forces, so it needs no UTF-8 table.
-  if (tokens == sampling::ReasoningBudget::kUnlimited && !may_force)
-    return budget;
-  const std::lock_guard lock(constraint_mutex_);
-  if (!partial_utf8_ && VocabularySize() != 0) {
-    auto partial = std::make_shared<std::vector<bool>>(VocabularySize());
-    for (TextRunnerToken token = 0; token < partial->size(); ++token) {
-      // As llama.cpp common_utf8_is_complete: the last lead byte within the
-      // final four bytes must have all of its continuation bytes.
-      const auto text = Decode(std::span(&token, 1));
-      bool complete = text.empty();
-      for (std::size_t i = 1; i <= std::min<std::size_t>(4, text.size()); ++i) {
-        const auto byte = static_cast<unsigned char>(text[text.size() - i]);
-        if ((byte & 0xC0U) != 0x80U) {
-          complete = i >= (byte >= 0xF0U   ? 4U
-                           : byte >= 0xE0U ? 3U
-                           : byte >= 0xC0U ? 2U
-                                           : 1U);
-          break;
-        }
-      }
-      (*partial)[token] = !complete;
-    }
-    partial_utf8_ = std::move(partial);
-  }
-  budget->partial_utf8 = partial_utf8_;
-  return budget;
-}
 
 struct TextRunnerPool::Request::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner,
@@ -714,9 +405,8 @@ struct TextRunnerPool::Request::Impl {
   }
 
   /// Whether to capture the aligned prompt tail `aligned` as well. A state
-  /// that checkpoints inside the pass reserves it now. One that cannot
-  /// (Flash-Next shared KV pool, KVarN or image sessions, whose adapter has
-  /// no in-pass prediction) must split the pass there, which costs a pass
+  /// that checkpoints inside the pass reserves it now. If the adapter cannot
+  /// predict an in-pass checkpoint, splitting the pass there costs a pass
   /// over the whole context and moves the complete prompt capture to the
   /// aligned tail (an unchanged retry then re-prefills its last rows). A chat
   /// turn keeps the complete prompt instead: a longer prompt restores the
@@ -1291,7 +981,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
 
   // A step after this request's own steps starts on the alignment: a pass
   // continuing an unaligned prompt pass would not match one pass over the
-  // prompt (Flash-Next's sparse tiles group queries from the pass start).
+  // prompt when sparse tiles group queries from the pass start.
   assert(impl_->prefill_offset == impl_->lease->cached_tokens() ||
          impl_->prefill_offset % impl_->alignment == 0);
   // Stop exactly on the next shared-prefix boundary so it can be persisted.

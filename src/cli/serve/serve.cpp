@@ -25,8 +25,6 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
-#include "src/cli/hc_mode_option.hpp"
-#include "src/cli/inkling_dense_precision_option.hpp"
 #include "src/cli/kv_cache_type.hpp"
 #include "src/cli/lora_option.hpp"
 #include "src/cli/sampling_options.hpp"
@@ -36,10 +34,12 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/inference_backend.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/sampling_request.hpp"
+#include "src/cli/text_options.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
+#include "src/core/logging.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
+#include "src/core/text/model_registry.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
@@ -518,6 +518,164 @@ void AddEmbeddingOptions(ArgParser& parser, std::filesystem::path* model,
                    "Model", default_prompt_name);
 }
 
+struct TextServeOptions : TextDraftOptions<std::size_t> {
+  server::TextModelSpec spec;
+  std::vector<std::string> served_model_names;
+  std::int64_t max_tokens = -1;
+  sampling::SamplingConfig sampling_config;
+  std::string reasoning_mode = "auto";
+  std::string reasoning_effort = "auto";
+  std::string preserve_thinking = "auto";
+  std::int64_t reasoning_budget = -1;
+  std::string dspark_model_path;
+  std::size_t prefill_chunk_tokens = server::kDefaultDecodeActivePrefillTokens;
+  std::size_t max_pending_requests = 16;
+  // Defaults to --max-pending after parsing unless supplied.
+  std::size_t max_pending_requests_per_client = 0;
+  std::uint64_t request_timeout_ms = 0;
+  std::uint64_t stall_timeout_ms = 0;
+  std::size_t max_output_bytes = server::kDefaultMaxOutputBytes;
+  std::size_t max_buffered_output_bytes =
+      server::kDefaultMaxBufferedOutputBytes;
+  std::size_t max_buffered_output_bytes_total =
+      server::kDefaultMaxBufferedOutputBytesTotal;
+  bool log_progress = false;
+  std::string logit_bias_profiles;
+  std::string han_scale_extra_token;
+  std::string trace_path;
+
+  std::string collect_dir;
+
+  void Register(ArgParser& parser) {
+    RegisterTextModelPath(parser, spec.path);
+    RegisterVisionSidecar(parser, spec.vision_model_path);
+    parser.AddCustomOption(
+        "", "--served-model-name", "ID",
+        "Model identifier exposed by the OpenAI API (repeatable; the first "
+        "is primary)",
+        "Model",
+        [this](std::string_view, std::string_view value, std::string* err) {
+          if (std::ranges::find(served_model_names, value) !=
+              served_model_names.end()) {
+            *err = "duplicate --served-model-name";
+            return false;
+          }
+          if (!value.empty())
+            served_model_names.emplace_back(value);
+          return true;
+        });
+    parser.AddOption(
+        "-c", "--context", "N",
+        "Context tokens per session (default: 0 = model native context)",
+        "Model", &spec.max_context);
+    RegisterYarn(parser, spec.enable_yarn);
+    parser.AddOption(
+        "", "--abliteration-profiles", "DIR",
+        "Load projection profiles (*.json) in DIR; triggers apply to requests "
+        "that do not set 'abliteration'",
+        "Model", &spec.abliteration_profiles);
+    RegisterKvCacheTypeOption(parser, &spec.kv_cache_type, "Model");
+    RegisterRecurrentStateOption(parser, &spec.recurrent_state, "Model");
+    RegisterLoraOption(parser, &spec.lora, "Model");
+    for (const auto& entry : server::TextModelEntries()) {
+      for (const auto& option : entry.options) {
+        RegisterModelOption(
+            parser, option, [this, flag = option.flag](std::string_view value) {
+              spec.model_options[std::string(flag.substr(2))] = value;
+            });
+      }
+    }
+    RegisterMaxTokens(
+        parser, max_tokens, "Sampling Defaults",
+        "Default new-token limit (default: -1 = until EOS or context full)");
+    RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
+                            true);
+    RegisterHanScaleOption(parser, &sampling_config, "Sampling Defaults");
+    parser.AddOption("", "--han-scale-extra-token", "TEXT",
+                     "Include an exact token piece and its space-prefixed "
+                     "form in the Han scale",
+                     "Sampling Defaults", &han_scale_extra_token);
+    RegisterTypicalAcceptanceOption(parser, &sampling_config,
+                                    "Sampling Defaults");
+    RegisterLoopGuardOption(parser, &sampling_config, "Sampling Defaults");
+    parser.AddOption("", "--logit-bias-profiles", "DIR",
+                     "Load logit-bias profiles (*.json) in DIR, "
+                     "selected per request with 'logit_bias_profiles'",
+                     "Sampling Defaults", &logit_bias_profiles);
+    parser.AddFlag("", "--allow-profile-updates",
+                   "Enable POST/DELETE /v1/abliteration/profiles/NAME "
+                   "and /v1/logit-bias/profiles/NAME: add, "
+                   "replace and remove profiles while serving, until restart",
+                   "Server", &spec.profile_updates);
+    parser.AddOption(
+        "", "--collect-dir", "DIR",
+        "Enable /v1/abliteration/jobs, activation collection "
+        "jobs that run as low-priority work and write collections to "
+        "DIR/NAME",
+        "Server", &collect_dir);
+    RegisterReasoningOptions(parser, reasoning_mode, reasoning_effort,
+                             preserve_thinking, "Reasoning Defaults");
+    parser.AddOption(
+        "", "--reasoning-budget", "N",
+        "Reasoning tokens before </think> is forced: -1 unlimited, 0 none "
+        "(default: -1)",
+        "Reasoning Defaults", &reasoning_budget);
+    RegisterDraftOptions(parser, *this, DraftCommand::kServe);
+    parser.AddOption("", "--dspark-model", "PATH", "DSpark drafter GGUF file",
+                     "Speculative", &dspark_model_path);
+    parser.AddOption(
+        "", "--prefill-chunk", "N",
+        "Maximum prompt tokens between active decode rounds (default: 512)",
+        "Scheduling", &prefill_chunk_tokens);
+    parser.AddOption("", "--max-pending", "N",
+                     "Maximum queued generation requests (default: 16)",
+                     "Scheduling", &max_pending_requests);
+    parser.AddOption(
+        "", "--max-pending-per-client", "N",
+        "Maximum queued requests per client IP (default: --max-pending)",
+        "Scheduling", &max_pending_requests_per_client);
+    parser.AddOption(
+        "", "--request-timeout-ms", "MS",
+        "Queue plus generation timeout; 0 disables it (default: 0)",
+        "Scheduling", &request_timeout_ms);
+    parser.AddOption(
+        "", "--stall-timeout-ms", "MS",
+        "Exit as device_lost when generation makes no progress for this "
+        "long; at least 60000, 0 disables it (default: 0)",
+        "Scheduling", &stall_timeout_ms);
+    parser.AddOption("", "--max-output-bytes", "N",
+                     "Maximum generated bytes per request (default: 1048576)",
+                     "Scheduling", &max_output_bytes);
+    parser.AddOption("", "--max-buffered-output-bytes", "N",
+                     "Maximum queued stream bytes per request (default: 65536)",
+                     "Scheduling", &max_buffered_output_bytes);
+    parser.AddOption(
+        "", "--max-buffered-output-total", "N",
+        "Queued stream bytes across requests before lagging streams fail "
+        "(default: 262144)",
+        "Scheduling", &max_buffered_output_bytes_total);
+    parser.AddOption(
+        "", "--kv-pool-bytes", "N",
+        "Paged attention KV pool shared by sessions (bytes). Admission waits "
+        "when short. Must hold one full-context session "
+        "(default: 0 = full context for each session)",
+        "Cache", &spec.kv_pool_bytes);
+    parser.AddOption("", "--cache-disk", "DIR",
+                     "Opt-in restart-safe continuation cache directory",
+                     "Cache", &spec.disk_cache_config.directory);
+    parser.AddOption("", "--cache-disk-bytes", "N",
+                     "Retained disk-cache byte budget (default: " +
+                         std::to_string(spec.disk_cache_config.capacity_bytes) +
+                         ")",
+                     "Cache", &spec.disk_cache_config.capacity_bytes);
+    parser.AddFlag("", "--log-progress",
+                   "Log live prefill and decode progress (needs "
+                   "--log-level=info or debug)",
+                   "Logging", &log_progress);
+    parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging", &trace_path);
+  }
+};
+
 }  // namespace
 
 void PrintServeHelp(std::string_view program_name,
@@ -591,218 +749,11 @@ void PrintServeHelp(std::string_view program_name,
   }
 
   if (subcommand == "llm") {
-    std::string model;
-    std::string served_model_name;
-    std::uint32_t max_context = 0;
-    std::int64_t max_tokens = -1;
-    sampling::SamplingConfig sampling_config;
-    std::string reasoning_mode = "auto";
-    std::string reasoning_effort = "auto";
-    std::string preserve_thinking = "auto";
-    std::int64_t reasoning_budget = -1;
-    std::string speculative_backend;
-    std::string dflash_model_path;
-    std::string draft_policy;
-    std::string dspark_model_path;
-    std::string mtp_model_path;
-    std::string vision_model_path;
-    std::size_t draft_tokens = 7;
-    std::size_t min_draft_tokens = 1;
-    std::size_t prefill_chunk_tokens =
-        server::kDefaultDecodeActivePrefillTokens;
-    std::size_t max_pending_requests = 16;
-    std::size_t max_pending_requests_per_client = 0;
-    std::uint64_t request_timeout_ms = 0;
-    std::uint64_t stall_timeout_ms = 0;
-    std::size_t max_output_bytes = server::kDefaultMaxOutputBytes;
-    std::size_t max_buffered_output_bytes =
-        server::kDefaultMaxBufferedOutputBytes;
-    std::size_t max_buffered_output_bytes_total =
-        server::kDefaultMaxBufferedOutputBytesTotal;
-    std::size_t kv_pool_bytes = 0;
-    std::filesystem::path cache_disk_directory;
-    std::size_t cache_disk_bytes =
-        server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
-    bool log_progress = false;
-    bool enable_yarn = false;
-    std::string abliteration_profiles;
-    std::vector<adapt::LoraSpec> lora;
-    std::string logit_bias_profiles;
-    std::string han_scale_extra_token;
-    std::optional<KvCacheType> kv_cache_type;
-    std::optional<RecurrentStateType> recurrent_state;
-    std::optional<models::qwen4exp::HcMode> hc_mode;
-    std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
-    std::string trace_path;
-
-    gufo::cli::ArgParser parser(
+    TextServeOptions opt;
+    ArgParser parser(
         std::string(program_name) + " serve llm",
         "Start the OpenAI/Anthropic-compatible text LLM HTTP server.");
-
-    // Model & Context
-    parser.AddOption("-m", "--model", "PATH",
-                     "Path to GGUF model file (required)", "Model", &model);
-    parser.AddOption("", "--mmproj", "PATH",
-                     "Qwen BF16 vision sidecar (auto-discovered beside model)",
-                     "Model", &vision_model_path);
-    parser.AddOption("", "--served-model-name", "ID",
-                     "Model identifier exposed by the OpenAI API (repeatable; "
-                     "the first is primary)",
-                     "Model", &served_model_name);
-    parser.AddOption(
-        "-c", "--context", "N",
-        "Context tokens per session (default: 0 = model native context)",
-        "Model", &max_context);
-    parser.AddFlag("", "--enable-yarn",
-                   "Flash-Next: static YaRN, required for --context above the "
-                   "native 262144; it applies to every request",
-                   "Model", &enable_yarn);
-    parser.AddOption(
-        "", "--abliteration-profiles", "DIR",
-        "Qwen3.8-27B (one profile), Flash-Next: load the projection "
-        "profiles (*.json) in DIR",
-        "Model", &abliteration_profiles);
-    RegisterKvCacheTypeOption(parser, &kv_cache_type, "Model");
-    RegisterRecurrentStateOption(parser, &recurrent_state, "Model");
-    RegisterHcModeOption(parser, &hc_mode, "Model");
-    RegisterLoraOption(parser, &lora, "Model");
-    RegisterInklingDensePrecisionOption(parser, &inkling_dense_precision,
-                                        "Model");
-
-    // Sampling Defaults
-    parser.AddOption(
-        "-n", "--max-tokens", "N",
-        "Default new-token limit (default: -1 = until EOS or context full)",
-        "Sampling Defaults", &max_tokens);
-    RegisterSamplingOptions(parser, &sampling_config, "Sampling Defaults", true,
-                            true);
-    RegisterHanScaleOption(parser, &sampling_config, "Sampling Defaults");
-    parser.AddOption("", "--han-scale-extra-token", "TEXT",
-                     "Include an exact token piece and its space-prefixed form "
-                     "in the Han scale",
-                     "Sampling Defaults", &han_scale_extra_token);
-    RegisterTypicalAcceptanceOption(parser, &sampling_config,
-                                    "Sampling Defaults");
-    RegisterLoopGuardOption(parser, &sampling_config, "Sampling Defaults");
-    parser.AddOption(
-        "", "--logit-bias-profiles", "DIR",
-        "Qwen 27B, Flash-Next: load the logit-bias profiles (*.json) in DIR, "
-        "selected per request with 'logit_bias_profiles'",
-        "Sampling Defaults", &logit_bias_profiles);
-    bool allow_profile_updates = false;
-    parser.AddFlag(
-        "", "--allow-profile-updates",
-        "Enable POST/DELETE /v1/abliteration/profiles/NAME (Flash-Next) "
-        "and /v1/logit-bias/profiles/NAME (Qwen 27B, Flash-Next): add, "
-        "replace and remove profiles while serving, until restart",
-        "Server", &allow_profile_updates);
-    std::string collect_dir;
-    parser.AddOption(
-        "", "--collect-dir", "DIR",
-        "Flash-Next: enable /v1/abliteration/jobs, activation collection "
-        "jobs that run as low-priority work and write collections to "
-        "DIR/NAME",
-        "Server", &collect_dir);
-
-    // Reasoning Defaults
-    parser.AddOption(
-        "", "--think", "MODE",
-        "Default reasoning mode: on, off, or auto (default: model)",
-        "Reasoning Defaults", &reasoning_mode);
-    parser.AddOption(
-        "", "--reasoning-effort", "LEVEL",
-        "Default effort: auto, minimal, low, medium, high, xhigh, or max",
-        "Reasoning Defaults", &reasoning_effort);
-    parser.AddOption("", "--preserve-thinking", "MODE",
-                     "Replay prior reasoning: on, off, or auto",
-                     "Reasoning Defaults", &preserve_thinking);
-    parser.AddOption(
-        "", "--reasoning-budget", "N",
-        "Reasoning tokens before </think> is forced: -1 unlimited, 0 none "
-        "(default: -1)",
-        "Reasoning Defaults", &reasoning_budget);
-
-    // Speculative & Hardware
-    parser.AddOption("", "--speculative", "MODE",
-                     "HTTP draft backend: dspark, dflash2, mtp, or off",
-                     "Speculative", &speculative_backend);
-    parser.AddOption("", "--dflash-model", "PATH",
-                     "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
-                     "Speculative", &dflash_model_path);
-    parser.AddOption(
-        "", "--draft-policy", "POLICY",
-        "DFlash2 block length: fixed or adaptive (default: adaptive)",
-        "Speculative", &draft_policy);
-    parser.AddOption("", "--dspark-model", "PATH",
-                     "Path to the Inkling 2 Mini DSpark drafter GGUF file",
-                     "Speculative", &dspark_model_path);
-    parser.AddOption("", "--mtp-model", "PATH",
-                     "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
-                     "mtp-...-shared-*.gguf sidecar)",
-                     "Speculative", &mtp_model_path);
-    parser.AddOption(
-        "-d", "--draft-tokens", "N",
-        "Maximum model draft tokens per speculative step; prompt-lookup "
-        "copies may verify more (default: 7)",
-        "Speculative", &draft_tokens);
-
-    parser.AddOption(
-        "", "--min-draft-tokens", "N",
-        "Adaptive draft floor; HTTP backends require 1 (default: 1)",
-        "Speculative", &min_draft_tokens);
-    parser.AddOption(
-        "", "--prefill-chunk", "N",
-        "Maximum prompt tokens between active decode rounds (default: 512)",
-        "Scheduling", &prefill_chunk_tokens);
-    parser.AddOption("", "--max-pending", "N",
-                     "Maximum queued generation requests (default: 16)",
-                     "Scheduling", &max_pending_requests);
-    parser.AddOption(
-        "", "--max-pending-per-client", "N",
-        "Maximum queued requests per client IP (default: --max-pending)",
-        "Scheduling", &max_pending_requests_per_client);
-    parser.AddOption(
-        "", "--request-timeout-ms", "MS",
-        "Queue plus generation timeout; 0 disables it (default: 0)",
-        "Scheduling", &request_timeout_ms);
-    parser.AddOption(
-        "", "--stall-timeout-ms", "MS",
-        "Exit as device_lost when generation makes no progress for this "
-        "long; at least 60000, 0 disables it (default: 0)",
-        "Scheduling", &stall_timeout_ms);
-    parser.AddOption("", "--max-output-bytes", "N",
-                     "Maximum generated bytes per request (default: 1048576)",
-                     "Scheduling", &max_output_bytes);
-    parser.AddOption("", "--max-buffered-output-bytes", "N",
-                     "Maximum queued stream bytes per request (default: 65536)",
-                     "Scheduling", &max_buffered_output_bytes);
-    parser.AddOption(
-        "", "--max-buffered-output-total", "N",
-        "Queued stream bytes across requests before lagging streams fail "
-        "(default: 262144)",
-        "Scheduling", &max_buffered_output_bytes_total);
-    parser.AddOption(
-        "", "--kv-pool-bytes", "N",
-        "Paged attention KV (Qwen 27B / Flash-Next: the device pool every "
-        "session shares, taking 256-token blocks as it writes; Inkling 2 "
-        "Mini: the demand-mapped state pages of every session's growing "
-        "K/V): bytes of the pool; admission waits while the pool is short "
-        "(default: 0 = every session at the full context). Must hold one "
-        "full-context session; other models refuse it",
-        "Cache", &kv_pool_bytes);
-    parser.AddOption("", "--cache-disk", "DIR",
-                     "Opt-in restart-safe continuation cache directory "
-                     "(Flash-Next: owned by one process)",
-                     "Cache", &cache_disk_directory);
-    parser.AddOption("", "--cache-disk-bytes", "N",
-                     "Retained disk-cache byte budget (default: " +
-                         std::to_string(cache_disk_bytes) + ")",
-                     "Cache", &cache_disk_bytes);
-    parser.AddFlag("", "--log-progress",
-                   "Log live prefill and decode progress (needs "
-                   "--log-level=info or debug)",
-                   "Logging", &log_progress);
-    parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging", &trace_path);
+    opt.Register(parser);
     ServerOptionHelpTargets server_help;
     AddServerOptionsForHelp(parser, &server_help);
     parser.PrintHelp();
@@ -1008,7 +959,6 @@ int RunServe(std::span<const char* const> args) {
 
   std::shared_ptr<server::InferenceBackend> backend;
   bool allow_profile_updates = false;
-  std::string collect_dir;
   std::shared_ptr<server::CollectionJobService> collection_jobs;
   std::shared_ptr<server::VideoJobService> video_jobs;
   std::shared_ptr<server::TtsService> tts;
@@ -1253,229 +1203,11 @@ int RunServe(std::span<const char* const> args) {
     }
   } else {
     // Default to LLM server
-    std::string model;
-    std::vector<std::string> served_model_names;
-    std::uint32_t max_context = 0;
-    std::int64_t max_tokens = -1;
-    sampling::SamplingConfig sampling_config;
-    std::string reasoning_mode = "auto";
-    std::string reasoning_effort = "auto";
-    std::string preserve_thinking = "auto";
-    std::int64_t reasoning_budget = -1;
-    std::string speculative_backend;
-    std::string dflash_model_path;
-    std::string draft_policy;
-    std::string dspark_model_path;
-    std::string mtp_model_path;
-    std::string vision_model_path;
-    std::size_t draft_tokens = 7;
-    std::size_t min_draft_tokens = 1;
-    std::size_t prefill_chunk_tokens =
-        server::kDefaultDecodeActivePrefillTokens;
-    std::size_t max_pending_requests = 16;
-    // Defaults to --max-pending after parsing unless supplied.
-    std::size_t max_pending_requests_per_client = 0;
-    std::uint64_t request_timeout_ms = 0;
-    std::uint64_t stall_timeout_ms = 0;
-    std::size_t max_output_bytes = server::kDefaultMaxOutputBytes;
-    std::size_t max_buffered_output_bytes =
-        server::kDefaultMaxBufferedOutputBytes;
-    std::size_t max_buffered_output_bytes_total =
-        server::kDefaultMaxBufferedOutputBytesTotal;
-    std::size_t kv_pool_bytes = 0;
-    std::filesystem::path cache_disk_directory;
-    std::size_t cache_disk_bytes =
-        server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
-    bool log_progress = false;
-    bool enable_yarn = false;
-    std::string abliteration_profiles;
-    std::vector<adapt::LoraSpec> lora;
-    std::string logit_bias_profiles;
-    std::string han_scale_extra_token;
-    std::optional<KvCacheType> kv_cache_type;
-    std::optional<RecurrentStateType> recurrent_state;
-    std::optional<models::qwen4exp::HcMode> hc_mode;
-    std::optional<models::inkling2::DensePrecision> inkling_dense_precision;
-    std::string trace_path;
-
+    TextServeOptions opt;
     gufo::cli::ArgParser llm_parser(
         "gufo serve llm",
         "Start the OpenAI/Anthropic-compatible text LLM HTTP server.");
-    llm_parser.AddOption("-m", "--model", "PATH",
-                         "Path to GGUF model file (required)", "Model", &model);
-    llm_parser.AddOption(
-        "", "--mmproj", "PATH",
-        "Qwen BF16 vision sidecar (auto-discovered beside model)", "Model",
-        &vision_model_path);
-    llm_parser.AddCustomOption(
-        "", "--served-model-name", "ID",
-        "Model identifier exposed by the OpenAI API (repeatable; the first "
-        "is primary)",
-        "Model",
-        [&served_model_names](std::string_view, std::string_view value,
-                              std::string* err) {
-          if (std::ranges::find(served_model_names, value) !=
-              served_model_names.end()) {
-            *err = "duplicate --served-model-name";
-            return false;
-          }
-          if (!value.empty())
-            served_model_names.emplace_back(value);
-          return true;
-        });
-    llm_parser.AddOption(
-        "-c", "--context", "N",
-        "Context tokens per session (default: 0 = model native context)",
-        "Model", &max_context);
-    llm_parser.AddFlag("", "--enable-yarn",
-                       "Flash-Next: static YaRN, required for --context above "
-                       "the native 262144; it applies to every request",
-                       "Model", &enable_yarn);
-    llm_parser.AddOption(
-        "", "--abliteration-profiles", "DIR",
-        "Qwen3.8-27B (one profile), Flash-Next: load the projection "
-        "profiles (*.json) in DIR; a profile with a 'trigger' turns ON by "
-        "itself for requests that do not set 'abliteration'",
-        "Model", &abliteration_profiles);
-    RegisterKvCacheTypeOption(llm_parser, &kv_cache_type, "Model");
-    RegisterRecurrentStateOption(llm_parser, &recurrent_state, "Model");
-    RegisterHcModeOption(llm_parser, &hc_mode, "Model");
-    RegisterLoraOption(llm_parser, &lora, "Model");
-    RegisterInklingDensePrecisionOption(llm_parser, &inkling_dense_precision,
-                                        "Model");
-    llm_parser.AddOption(
-        "-n", "--max-tokens", "N",
-        "Default new-token limit (default: -1 = until EOS or context full)",
-        "Sampling Defaults", &max_tokens);
-    RegisterSamplingOptions(llm_parser, &sampling_config, "Sampling Defaults",
-                            true, true);
-    RegisterHanScaleOption(llm_parser, &sampling_config, "Sampling Defaults");
-    llm_parser.AddOption("", "--han-scale-extra-token", "TEXT",
-                         "Include an exact token piece and its space-prefixed "
-                         "form in the Han scale",
-                         "Sampling Defaults", &han_scale_extra_token);
-    RegisterTypicalAcceptanceOption(llm_parser, &sampling_config,
-                                    "Sampling Defaults");
-    RegisterLoopGuardOption(llm_parser, &sampling_config, "Sampling Defaults");
-    llm_parser.AddOption(
-        "", "--logit-bias-profiles", "DIR",
-        "Qwen 27B, Flash-Next: load the logit-bias profiles (*.json) in DIR, "
-        "selected per request with 'logit_bias_profiles'",
-        "Sampling Defaults", &logit_bias_profiles);
-    llm_parser.AddFlag(
-        "", "--allow-profile-updates",
-        "Enable POST/DELETE /v1/abliteration/profiles/NAME (Flash-Next) "
-        "and /v1/logit-bias/profiles/NAME (Qwen 27B, Flash-Next): add, "
-        "replace and remove profiles while serving, until restart",
-        "Server", &allow_profile_updates);
-    llm_parser.AddOption(
-        "", "--collect-dir", "DIR",
-        "Flash-Next: enable /v1/abliteration/jobs, activation collection "
-        "jobs that run as low-priority work and write collections to "
-        "DIR/NAME",
-        "Server", &collect_dir);
-    llm_parser.AddOption(
-        "", "--think", "MODE",
-        "Default reasoning mode: on, off, or auto (default: model)",
-        "Reasoning Defaults", &reasoning_mode);
-    llm_parser.AddOption(
-        "", "--reasoning-effort", "LEVEL",
-        "Default effort: auto, minimal, low, medium, high, xhigh, or max",
-        "Reasoning Defaults", &reasoning_effort);
-    llm_parser.AddOption("", "--preserve-thinking", "MODE",
-                         "Replay prior reasoning: on, off, or auto",
-                         "Reasoning Defaults", &preserve_thinking);
-    llm_parser.AddOption(
-        "", "--reasoning-budget", "N",
-        "Reasoning tokens before </think> is forced: -1 unlimited, 0 none "
-        "(default: -1)",
-        "Reasoning Defaults", &reasoning_budget);
-    llm_parser.AddOption("", "--speculative", "MODE",
-                         "HTTP draft backend: dspark, dflash2, mtp, or off",
-                         "Speculative", &speculative_backend);
-    llm_parser.AddOption(
-        "", "--dflash-model", "PATH",
-        "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)", "Speculative",
-        &dflash_model_path);
-    llm_parser.AddOption(
-        "", "--draft-policy", "POLICY",
-        "DFlash2 block length: fixed or adaptive (default: adaptive)",
-        "Speculative", &draft_policy);
-    llm_parser.AddOption("", "--dspark-model", "PATH",
-                         "Path to the Inkling 2 Mini DSpark drafter GGUF file",
-                         "Speculative", &dspark_model_path);
-    llm_parser.AddOption(
-        "", "--mtp-model", "PATH",
-        "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
-        "mtp-...-shared-*.gguf sidecar)",
-        "Speculative", &mtp_model_path);
-    llm_parser.AddOption(
-        "-d", "--draft-tokens", "N",
-        "Maximum model draft tokens per speculative step; prompt-lookup "
-        "copies may verify more (default: 7)",
-        "Speculative", &draft_tokens);
-
-    llm_parser.AddOption(
-        "", "--min-draft-tokens", "N",
-        "Adaptive draft floor; HTTP backends require 1 (default: 1)",
-        "Speculative", &min_draft_tokens);
-    llm_parser.AddOption(
-        "", "--prefill-chunk", "N",
-        "Maximum prompt tokens between active decode rounds (default: 512)",
-        "Scheduling", &prefill_chunk_tokens);
-    llm_parser.AddOption("", "--max-pending", "N",
-                         "Maximum queued generation requests (default: 16)",
-                         "Scheduling", &max_pending_requests);
-    llm_parser.AddOption(
-        "", "--max-pending-per-client", "N",
-        "Maximum queued requests per client IP (default: --max-pending)",
-        "Scheduling", &max_pending_requests_per_client);
-    llm_parser.AddOption(
-        "", "--request-timeout-ms", "MS",
-        "Queue plus generation timeout; 0 disables it (default: 0)",
-        "Scheduling", &request_timeout_ms);
-    llm_parser.AddOption(
-        "", "--stall-timeout-ms", "MS",
-        "Exit as device_lost when generation makes no progress for this "
-        "long; at least 60000, 0 disables it (default: 0)",
-        "Scheduling", &stall_timeout_ms);
-    llm_parser.AddOption(
-        "", "--max-output-bytes", "N",
-        "Maximum generated bytes per request (default: 1048576)", "Scheduling",
-        &max_output_bytes);
-    llm_parser.AddOption(
-        "", "--max-buffered-output-bytes", "N",
-        "Maximum queued stream bytes per request (default: 65536)",
-        "Scheduling", &max_buffered_output_bytes);
-    llm_parser.AddOption(
-        "", "--max-buffered-output-total", "N",
-        "Queued stream bytes across requests before lagging streams fail "
-        "(default: 262144)",
-        "Scheduling", &max_buffered_output_bytes_total);
-    llm_parser.AddOption(
-        "", "--kv-pool-bytes", "N",
-        "Paged attention KV (Qwen 27B / Flash-Next: the device pool every "
-        "session shares, taking 256-token blocks as it writes; Inkling 2 "
-        "Mini: the demand-mapped state pages of every session's growing "
-        "K/V): bytes of the pool; admission waits while the pool is short "
-        "(default: 0 = every session at the full context). Must hold one "
-        "full-context session; other models refuse it",
-        "Cache", &kv_pool_bytes);
-    llm_parser.AddOption("", "--cache-disk", "DIR",
-                         "Opt-in restart-safe continuation cache directory "
-                         "(Flash-Next: owned by one process)",
-                         "Cache", &cache_disk_directory);
-    llm_parser.AddOption("", "--cache-disk-bytes", "N",
-                         "Retained disk-cache byte budget (default: " +
-                             std::to_string(cache_disk_bytes) + ")",
-                         "Cache", &cache_disk_bytes);
-    llm_parser.AddFlag("", "--log-progress",
-                       "Log live prefill and decode progress (needs "
-                       "--log-level=info or debug)",
-                       "Logging", &log_progress);
-    llm_parser.AddOption("", "--trace", "PATH", kTraceHelp, "Logging",
-                         &trace_path);
-
+    opt.Register(llm_parser);
     add_server_options(llm_parser);
     if (!llm_parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";
@@ -1487,7 +1219,7 @@ int RunServe(std::span<const char* const> args) {
       return 0;
     }
     if (!llm_parser.WasSupplied("--max-pending-per-client")) {
-      max_pending_requests_per_client = max_pending_requests;
+      opt.max_pending_requests_per_client = opt.max_pending_requests;
     }
     if (!prepare_server_options()) {
       return 2;
@@ -1495,185 +1227,186 @@ int RunServe(std::span<const char* const> args) {
     // Progress lines are INFO-tier. Under a quieter threshold `--log-progress`
     // would be accepted and then silently discarded, so reject the combination
     // instead of ignoring an option the caller asked for.
-    if (log_progress && !server::Logger::Enabled(server::LogLevel::kInfo)) {
+    if (opt.log_progress && !server::Logger::Enabled(server::LogLevel::kInfo)) {
       std::cerr << "Error: --log-progress needs --log-level=info or "
                    "--log-level=debug\n";
       return 2;
     }
     // Opened before the model loads, so an unwritable path fails at once
     // instead of after the weights are resident.
-    if (!trace_path.empty()) {
-      if (const auto error = server::Trace::Open(trace_path)) {
-        std::cerr << "Error: cannot open --trace file '" << trace_path
+    if (!opt.trace_path.empty()) {
+      if (const auto error = server::Trace::Open(opt.trace_path)) {
+        std::cerr << "Error: cannot open --trace file '" << opt.trace_path
                   << "': " << *error << "\n";
         return 2;
       }
       server::Logger::Warn("trace",
-                           "event=trace_enabled path=" + trace_path +
+                           "event=trace_enabled path=" + opt.trace_path +
                                " content=prompts,generated_text,replies");
     }
     sampling::SamplingConfig validated_sampling;
     const bool sampling_valid = !server::ParseSamplingConfig(
-        json::Value::object(), sampling_config, &validated_sampling);
-    if (max_tokens < -1 || max_tokens == 0 ||
-        max_tokens > std::numeric_limits<std::uint32_t>::max() ||
-        prefill_chunk_tokens == 0 || max_pending_requests == 0 ||
-        max_pending_requests_per_client == 0 ||
-        max_pending_requests_per_client > max_pending_requests ||
-        max_output_bytes == 0 || max_buffered_output_bytes == 0 ||
-        max_buffered_output_bytes_total == 0 ||
-        (!cache_disk_directory.empty() && cache_disk_bytes == 0) ||
-        request_timeout_ms > static_cast<std::uint64_t>(
-                                 std::chrono::milliseconds::max().count()) ||
-        stall_timeout_ms > static_cast<std::uint64_t>(
-                               std::chrono::milliseconds::max().count()) ||
-        (stall_timeout_ms != 0 && stall_timeout_ms < kMinStallTimeoutMs) ||
+        json::Value::object(), opt.sampling_config, &validated_sampling);
+    if (opt.max_tokens < -1 || opt.max_tokens == 0 ||
+        opt.max_tokens > std::numeric_limits<std::uint32_t>::max() ||
+        opt.prefill_chunk_tokens == 0 || opt.max_pending_requests == 0 ||
+        opt.max_pending_requests_per_client == 0 ||
+        opt.max_pending_requests_per_client > opt.max_pending_requests ||
+        opt.max_output_bytes == 0 || opt.max_buffered_output_bytes == 0 ||
+        opt.max_buffered_output_bytes_total == 0 ||
+        (!opt.spec.disk_cache_config.directory.empty() &&
+         opt.spec.disk_cache_config.capacity_bytes == 0) ||
+        opt.request_timeout_ms >
+            static_cast<std::uint64_t>(
+                std::chrono::milliseconds::max().count()) ||
+        opt.stall_timeout_ms > static_cast<std::uint64_t>(
+                                   std::chrono::milliseconds::max().count()) ||
+        (opt.stall_timeout_ms != 0 &&
+         opt.stall_timeout_ms < kMinStallTimeoutMs) ||
         !sampling_valid) {
       std::cerr << "Error: sampling and scheduling limits are invalid\n";
       return 2;
     }
-    if (draft_tokens == 0 || min_draft_tokens == 0 ||
-        min_draft_tokens > draft_tokens ||
-        draft_tokens > std::numeric_limits<std::uint32_t>::max()) {
+    if (opt.draft_tokens == 0 || opt.min_draft_tokens == 0 ||
+        opt.min_draft_tokens > opt.draft_tokens ||
+        opt.draft_tokens > std::numeric_limits<std::uint32_t>::max()) {
       std::cerr << "Error: speculative draft limits are invalid\n";
       return 2;
     }
-    auto reasoning_defaults = ResolveReasoningDefaults(
-        reasoning_mode, reasoning_effort, preserve_thinking, &parse_err);
+    auto reasoning_defaults =
+        ResolveReasoningDefaults(opt.reasoning_mode, opt.reasoning_effort,
+                                 opt.preserve_thinking, &parse_err);
     if (!reasoning_defaults.has_value()) {
       std::cerr << "Error: " << parse_err << "\n";
       return 2;
     }
-    if (reasoning_budget < -1) {
+    if (opt.reasoning_budget < -1) {
       std::cerr << "Error: --reasoning-budget must be -1 or nonnegative\n";
       return 2;
     }
-    if (reasoning_budget >= 0)
+    if (opt.reasoning_budget >= 0)
       reasoning_defaults->budget_tokens =
-          static_cast<std::size_t>(reasoning_budget);
+          static_cast<std::size_t>(opt.reasoning_budget);
 
-    server::TextSpeculativeConfig speculative_config;
-    if (speculative_backend.empty() && !dspark_model_path.empty()) {
-      speculative_backend = "dspark";
+    opt.spec.session_count = session_count;
+    auto& speculative_config = opt.spec.speculative_config;
+    if (opt.speculative_backend.empty() && !opt.dspark_model_path.empty()) {
+      opt.speculative_backend = "dspark";
     }
-    if (speculative_backend.empty() || speculative_backend == "off") {
+    if (opt.speculative_backend.empty() || opt.speculative_backend == "off") {
       speculative_config.backend = server::TextSpeculativeBackend::kDisabled;
-    } else if (speculative_backend == "dflash2") {
+    } else if (opt.speculative_backend == "dflash2") {
       speculative_config.backend = server::TextSpeculativeBackend::kDFlash;
-    } else if (speculative_backend == "dspark") {
+    } else if (opt.speculative_backend == "dspark") {
       speculative_config.backend = server::TextSpeculativeBackend::kDSpark;
-    } else if (speculative_backend == "mtp") {
+    } else if (opt.speculative_backend == "mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kMtp;
     } else {
-      std::cerr << "Error: speculative backend '" << speculative_backend
+      std::cerr << "Error: speculative backend '" << opt.speculative_backend
                 << "' is not supported by the HTTP server\n";
       return 2;
     }
     try {
-      if (!draft_policy.empty() &&
+      if (!opt.draft_policy.empty() &&
           speculative_config.backend != server::TextSpeculativeBackend::kDFlash)
         throw std::invalid_argument("--draft-policy requires DFlash2");
       speculative_config.dflash_policy =
-          speculative::ParseDFlashDraftPolicy(draft_policy);
+          speculative::ParseDFlashDraftPolicy(opt.draft_policy);
     } catch (const std::invalid_argument& exception) {
       std::cerr << "Error: " << exception.what() << '\n';
       return 2;
     }
     if (speculative_config.backend == server::TextSpeculativeBackend::kDFlash &&
-        (dflash_model_path.empty() || min_draft_tokens != 1)) {
+        (opt.dflash_model_path.empty() || opt.min_draft_tokens != 1)) {
       std::cerr << "Error: DFlash2 requires --dflash-model and "
                    "--min-draft-tokens 1; bound blocks with --draft-tokens\n";
       return 2;
     }
     speculative_config.draft_model_path =
         speculative_config.backend == server::TextSpeculativeBackend::kDSpark
-            ? dspark_model_path
+            ? opt.dspark_model_path
         : speculative_config.backend == server::TextSpeculativeBackend::kMtp
-            ? mtp_model_path
-            : dflash_model_path;
+            ? opt.mtp_model_path
+            : opt.dflash_model_path;
     speculative_config.max_draft_tokens =
-        static_cast<std::uint32_t>(draft_tokens);
+        static_cast<std::uint32_t>(opt.draft_tokens);
     speculative_config.min_draft_tokens =
-        static_cast<std::uint32_t>(min_draft_tokens);
-    if (model.empty()) {
+        static_cast<std::uint32_t>(opt.min_draft_tokens);
+    if (opt.spec.path.empty()) {
       std::cerr << "Error: --model <PATH> is required\n";
       return 2;
     }
     std::string err;
-    ModelLoadLog load_log("text", model);
-    backend = std::make_shared<server::InferenceBackend>(han_scale_extra_token);
-    backend->set_profile_updates(allow_profile_updates);
+    ModelLoadLog load_log("text", opt.spec.path);
+    backend =
+        std::make_shared<server::InferenceBackend>(opt.han_scale_extra_token);
+    allow_profile_updates = opt.spec.profile_updates;
     // The disk snapshot tier is walked during load, which can take minutes.
     // Answer 503 `Loading model` on the port meanwhile, as llama-server does,
     // so supervisors see a loading server rather than a refused connection.
     server::LoadingResponder loading(host, port);
     const bool load_ok = backend->load(
-        model, &err, max_context, session_count,
+        opt.spec, &err,
         server::TextPrefillPolicy{
-            .decode_active_tokens = prefill_chunk_tokens,
+            .decode_active_tokens = opt.prefill_chunk_tokens,
             .decode_time_share_min = std::chrono::milliseconds(10),
         },
         server::TextSchedulerPolicy{
-            .max_pending_requests = max_pending_requests,
-            .max_pending_requests_per_client = max_pending_requests_per_client,
-            .max_output_bytes_per_request = max_output_bytes,
-            .max_buffered_output_bytes_per_request = max_buffered_output_bytes,
-            .max_buffered_output_bytes_total = max_buffered_output_bytes_total,
+            .max_pending_requests = opt.max_pending_requests,
+            .max_pending_requests_per_client =
+                opt.max_pending_requests_per_client,
+            .max_output_bytes_per_request = opt.max_output_bytes,
+            .max_buffered_output_bytes_per_request =
+                opt.max_buffered_output_bytes,
+            .max_buffered_output_bytes_total =
+                opt.max_buffered_output_bytes_total,
             .request_timeout =
                 std::chrono::milliseconds{
                     static_cast<std::chrono::milliseconds::rep>(
-                        request_timeout_ms)},
+                        opt.request_timeout_ms)},
             .stall_timeout =
                 std::chrono::milliseconds{
                     static_cast<std::chrono::milliseconds::rep>(
-                        stall_timeout_ms)},
-            .log_progress = log_progress,
-        },
-        speculative_config,
-        server::TextDiskCacheConfig{
-            .directory = cache_disk_directory,
-            .capacity_bytes = cache_disk_bytes,
-            .model_artifact_fingerprint = {},
-        },
-        vision_model_path,
-        server::TextRunnerCacheOptions{.kv_pool_bytes = kv_pool_bytes},
-        enable_yarn, kv_cache_type, abliteration_profiles, hc_mode,
-        recurrent_state, inkling_dense_precision, lora);
+                        opt.stall_timeout_ms)},
+            .log_progress = opt.log_progress,
+        });
     loading.stop();
     if (!load_ok) {
-      std::cerr << "Error loading model '" << model << "': " << err << "\n";
+      std::cerr << "Error loading model '" << opt.spec.path << "': " << err
+                << "\n";
       return 1;
     }
-    if (!logit_bias_profiles.empty() &&
-        !backend->load_logit_bias_profiles(logit_bias_profiles, &err)) {
+    if (!opt.logit_bias_profiles.empty() &&
+        !backend->load_logit_bias_profiles(opt.logit_bias_profiles, &err)) {
       std::cerr << "Error: " << err << "\n";
       return 1;
     }
-    if (!collect_dir.empty()) {
+    if (!opt.collect_dir.empty()) {
       auto runner = backend->collection_runner();
       if (!runner) {
-        std::cerr << "Error: --collect-dir needs a Qwen3.8-Flash-Next model\n";
+        std::cerr << "Error: the selected model does not support activation "
+                     "collection\n";
         return 1;
       }
       std::error_code created;
-      std::filesystem::create_directories(collect_dir, created);
-      if (created || !std::filesystem::is_directory(collect_dir)) {
-        std::cerr << "Error: --collect-dir " << collect_dir
+      std::filesystem::create_directories(opt.collect_dir, created);
+      if (created || !std::filesystem::is_directory(opt.collect_dir)) {
+        std::cerr << "Error: --collect-dir " << opt.collect_dir
                   << " is not a usable directory"
                   << (created ? ": " + created.message() : "") << "\n";
         return 1;
       }
       collection_jobs = std::make_shared<server::CollectionJobService>(
-          server::CollectionJobOptions{.root = collect_dir,
+          server::CollectionJobOptions{.root = opt.collect_dir,
                                        .runner = std::move(runner)});
     }
-    backend->set_model_ids(std::move(served_model_names));
+    backend->set_model_ids(std::move(opt.served_model_names));
     // As `gufo --version` prints it; CMake defines both for this target.
-    backend->set_served_artifact(model,
+    backend->set_served_artifact(opt.spec.path,
                                  GUFO_RELEASE_VERSION " (" GUFO_REVISION ")");
     backend->set_sampling_defaults(
-        max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
-        sampling_config, SamplingOptionsSupplied(llm_parser));
+        opt.max_tokens < 0 ? 0 : static_cast<std::size_t>(opt.max_tokens),
+        opt.sampling_config, SamplingOptionsSupplied(llm_parser));
     backend->set_reasoning_defaults(*reasoning_defaults);
     const auto effective_sampling =
         backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
@@ -1712,18 +1445,18 @@ int RunServe(std::span<const char* const> args) {
             backend->supports_typical_acceptance())
         << " loop_guard=" << effective_sampling.loop_guard;
     server::Logger::Info("sampling", sampling_log.str());
-    if (sampling_config.han_scale != 1.0F && !backend->supports_han_scale()) {
-      server::Logger::Warn(
-          "sampling",
-          "event=han_scale_unsupported detail=--han-scale applies only to "
-          "Qwen 27B and Flash-Next; ignored");
+    if (opt.sampling_config.han_scale != 1.0F &&
+        !backend->supports_han_scale()) {
+      server::Logger::Warn("sampling",
+                           "event=han_scale_unsupported detail=the model does "
+                           "not support --han-scale; ignored");
     }
-    if (sampling_config.typical_acceptance &&
+    if (opt.sampling_config.typical_acceptance &&
         !backend->supports_typical_acceptance()) {
       server::Logger::Warn(
           "sampling",
-          "event=typical_acceptance_unsupported detail=--typical-acceptance "
-          "on applies only to Flash-Next MTP; ignored");
+          "event=typical_acceptance_unsupported detail=the loaded backend does "
+          "not support --typical-acceptance; ignored");
     }
     const char* speculation =
         speculative_config.backend == server::TextSpeculativeBackend::kDFlash
@@ -1744,7 +1477,8 @@ int RunServe(std::span<const char* const> args) {
         " sessions=" + std::to_string(session_count) + " context_tokens=" +
         std::to_string(backend->max_context()) + " speculative=" + speculation +
         " draft_limit=" + std::to_string(speculative_config.max_draft_tokens) +
-        " disk_cache=" + (cache_disk_directory.empty() ? "off" : "enabled") +
+        " disk_cache=" +
+        (opt.spec.disk_cache_config.directory.empty() ? "off" : "enabled") +
         served_names);
   }
 

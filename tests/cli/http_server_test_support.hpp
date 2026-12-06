@@ -23,8 +23,8 @@
 #include <vector>
 
 #include "src/cli/serve/http_server.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/trace.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/net.hpp"
 
 namespace {

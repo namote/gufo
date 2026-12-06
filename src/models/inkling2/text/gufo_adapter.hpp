@@ -246,21 +246,7 @@ inline void ScanToolCalls(
     std::string_view text, std::span<const std::string_view>,
     std::vector<g::ScannedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans, bool partial) {
-  std::vector<dialect::Call> found;
-  dialect::ScanToolCalls(text, partial, &found, spans);
-  for (auto& c : found) {
-    g::ScannedToolCall s;
-    s.name = std::move(c.name);
-    for (auto& a : c.arguments)
-      s.arguments.push_back(
-          {std::move(a.name), std::move(a.value), a.is_string});
-    if (c.unfinished)
-      s.unfinished =
-          g::ScannedToolArgument{c.unfinished->name, c.unfinished->value, true};
-    s.valid = c.valid;
-    s.complete = c.complete;
-    calls->push_back(std::move(s));
-  }
+  dialect::ScanToolCalls(text, partial, calls, spans);
 }
 
 }  // namespace inkling2::text::gufo_adapter

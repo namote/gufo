@@ -11,23 +11,9 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "src/core/speculative/draft_policy.hpp"
+
 namespace gufo::speculative {
-
-enum class DFlashDraftPolicy : std::uint32_t { kFixed, kAdaptive };
-
-[[nodiscard]] inline DFlashDraftPolicy ParseDFlashDraftPolicy(
-    std::string_view value) {
-  if (value == "fixed")
-    return DFlashDraftPolicy::kFixed;
-  if (value.empty() || value == "adaptive")
-    return DFlashDraftPolicy::kAdaptive;
-  throw std::invalid_argument("DFlash2 draft policy must be fixed or adaptive");
-}
-
-[[nodiscard]] inline std::string_view DFlashDraftPolicyName(
-    DFlashDraftPolicy policy) {
-  return policy == DFlashDraftPolicy::kFixed ? "fixed" : "adaptive";
-}
 
 // Select the whole block before drawing any proposals. Sampled decisions use
 // private acceptance history and position, preserving RNG consumption on

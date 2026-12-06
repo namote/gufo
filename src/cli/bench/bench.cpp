@@ -18,15 +18,13 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
-#include "src/cli/hc_mode_option.hpp"
 #include "src/cli/lora_option.hpp"
-#include "src/cli/model_artifact.hpp"
-#include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/native_pack.hpp"
+#include "src/core/text/model_artifact.hpp"
+#include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
@@ -88,9 +86,7 @@ std::optional<std::vector<std::size_t>> ParseCommaSeparatedSizes(
 
 void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
                           bool& explicit_p, bool& explicit_n) {
-  parser.AddOption("-m", "--model", "PATH",
-                   "Path to GGUF model file (required)", "Model",
-                   &opt.model_path);
+  RegisterTextModelPath(parser, opt.model_path);
 
   parser.AddCustomOption(
       "-p", "--n-prompt", "n,n,...",
@@ -164,83 +160,17 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
         return true;
       });
 
-  const auto parse_speculative_backend = [&opt](std::string_view,
-                                                std::string_view value,
-                                                std::string* error) -> bool {
-    if (value == "off") {
-      opt.speculative_backend.clear();
-    } else if (value == "dflash2" || value == "mtp") {
-      opt.speculative_backend = value;
-    } else {
-      if (error != nullptr)
-        *error = "Unknown speculative backend: " + std::string(value);
-      return false;
-    }
-    return true;
-  };
-  parser.AddCustomOption("", "--speculative", "MODE",
-                         "Draft backend: dflash2, mtp, or off", "Speculative",
-                         parse_speculative_backend);
-  parser.AddOption("", "--dflash-model", "PATH",
-                   "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
-                   "Speculative", &opt.dflash_model_path);
-  parser.AddOption(
-      "", "--draft-policy", "POLICY",
-      "DFlash2 block length: fixed or adaptive (default: adaptive)",
-      "Speculative", &opt.draft_policy);
-  parser.AddOption("", "--mtp-model", "PATH",
-                   "Path to quantized Qwen MTP draft head GGUF file",
-                   "Speculative", &opt.mtp_model_path);
-  parser.AddCustomOption(
-      "", "--draft-tokens", "N",
-      "Maximum speculative draft tokens per verification step (default: 7)",
-      "Speculative",
-      [&opt](std::string_view, std::string_view value,
-             std::string* error) -> bool {
-        std::uint32_t count = 0;
-        const auto [ptr, ec] =
-            std::from_chars(value.data(), value.data() + value.size(), count);
-        if (ec != std::errc{} || ptr != value.data() + value.size() ||
-            count == 0) {
-          if (error != nullptr) {
-            *error = "Invalid argument for --draft-tokens";
-          }
-          return false;
-        }
-        opt.draft_tokens = count;
-        return true;
-      });
-
-  parser.AddCustomOption(
-      "", "--min-draft-tokens", "N", "Adaptive draft floor (default: 1)",
-      "Speculative",
-      [&opt](std::string_view, std::string_view value,
-             std::string* error) -> bool {
-        std::uint32_t count = 0;
-        const auto [ptr, ec] =
-            std::from_chars(value.data(), value.data() + value.size(), count);
-        if (ec != std::errc{} || ptr != value.data() + value.size() ||
-            count == 0) {
-          if (error != nullptr) {
-            *error = "Invalid argument for --min-draft-tokens";
-          }
-          return false;
-        }
-        opt.min_draft_tokens = count;
-        return true;
-      });
+  RegisterDraftOptions(parser, opt, DraftCommand::kBench);
   RegisterSamplingOptions(parser, &opt.sampling, "Sampling", false);
-  parser.AddFlag("", "--enable-yarn",
-                 "Flash-Next: static YaRN, required when depth + prompt or "
-                 "generation exceeds the native 262144",
-                 "Model", &opt.enable_yarn);
+  RegisterYarn(parser, opt.enable_yarn);
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
   RegisterRecurrentStateOption(parser, &opt.recurrent_state, "Model");
-  RegisterHcModeOption(parser, &opt.hc_mode, "Model");
+  RegisterModelOption(parser, models::qwen4exp::kHcModeOption,
+                      [&opt](std::string_view value) {
+                        opt.hc_mode = models::qwen4exp::ParseHcMode(value);
+                      });
   RegisterLoraOption(parser, &opt.lora, "Model");
-  parser.AddFlag("-v", "--verbose",
-                 "Print detailed timing, latency breakdown, and tok/s metrics",
-                 "General", &opt.verbose);
+  RegisterTimingOutput(parser, opt.verbose);
 
   parser.SetPositionalHandler(
       [&opt](std::string_view arg, std::string*) -> bool {
@@ -397,7 +327,7 @@ int RunQwen38FlashNextBenchmark(
   }
 
   std::string error;
-  const int kv_bits = FlashNextKvBits(options.kv_cache_type);
+  const int kv_bits = SymmetricKvBits(options.kv_cache_type);
   auto model = qfn::Model::Load(
       options.model_path,
       qfn::ModelOptions{

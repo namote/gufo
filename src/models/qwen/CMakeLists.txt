@@ -2,12 +2,13 @@ target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/adaptation.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_layout.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/exl3_weights.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/image_cache.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/prompt.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/image_cache.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/prompt.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/qwen2_bpe.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/tokenizer.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/chat_template.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/chat_template_qwen4.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/tokenizer.cpp
+  ${PROJECT_SOURCE_DIR}/src/models/qwen/chat_template_artifact.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/chat_template.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/chat_template_qwen4.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/model_config.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/sampling_preset.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/oracles.cpp
@@ -15,7 +16,7 @@ target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/weights.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/exl3_weights.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/native_metadata.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/native_pack.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/native_pack.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/ssm.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/forward.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/attention.cpp

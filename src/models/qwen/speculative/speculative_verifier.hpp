@@ -11,10 +11,10 @@
 #include <string_view>
 #include <vector>
 
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/speculative/draft_backend.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/models/qwen/hip/executor.hpp"

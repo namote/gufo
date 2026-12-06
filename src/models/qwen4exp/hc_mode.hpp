@@ -5,6 +5,8 @@
 #include <optional>
 #include <string_view>
 
+#include "src/core/text/model_option.hpp"
+
 namespace gufo::models::qwen4exp {
 
 /// How the hyper-connection mixers' down/up projections compute
@@ -42,6 +44,14 @@ inline constexpr HcMode kDefaultHcMode = HcMode::kFp16;
       return mode;
   return std::nullopt;
 }
+
+inline constexpr server::TextModelOption kHcModeOption{
+    "--hc-mode",
+    "Flash-Next HyperConnection mixer weights: fp16 (stored F16), q8 "
+    "(Q8_0 rounded at load) or q8-calibrated (the pack's hc_q8/ sidecar, "
+    "required) (default: fp16)",
+    "--hc-mode must be fp16, q8 or q8-calibrated",
+    [](std::string_view value) { return ParseHcMode(value).has_value(); }};
 
 /// Why `mode` cannot load an artifact (empty: it can). Both Q8 modes act
 /// only on a native EXL3 pack: q8 converts its F16 HC weights at load (no

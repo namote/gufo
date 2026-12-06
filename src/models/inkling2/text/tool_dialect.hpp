@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/chat/tool_dialect.hpp"
+
 namespace inkling2::text::dialect {
 
 inline constexpr std::string_view kId = "inkling2-json";
@@ -40,20 +42,8 @@ inline constexpr std::string_view kReasoningClose =
 inline constexpr std::string_view kMarkers[] = {kHeader};
 inline constexpr std::string_view kClosers[] = {kEndMessage};
 
-struct Argument {
-  std::string name;
-  std::string value;  // string: the decoded text; otherwise the raw JSON text
-  bool is_string{true};
-};
-
-struct Call {
-  std::string name;
-  std::vector<Argument> arguments;
-  std::optional<Argument>
-      unfinished;  // a string argument still open (partial scans)
-  bool valid{false};
-  bool complete{false};
-};
+using Argument = gufo::tokenization::ChatMessage::ToolArgument;
+using Call = gufo::tokenization::ScannedToolCall;
 
 /// `text` starts at the first marker. Appends every call found and, to `spans`,
 /// the [begin, end) range of each complete call block (header through

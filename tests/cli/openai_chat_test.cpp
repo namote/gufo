@@ -17,12 +17,12 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/score_assistant.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
+#include "src/families/qwen/chat_template.hpp"
+#include "src/families/qwen/control_tokens.hpp"
+#include "src/families/qwen/score_assistant.hpp"
 #include "src/models/inkling2/text/gufo_adapter.hpp"
-#include "src/models/qwen/chat_template.hpp"
-#include "src/models/qwen/control_tokens.hpp"
 
 using gufo::tokenization::kImEnd;
 
@@ -1303,7 +1303,8 @@ void TestSchemaCheckedSmallExponentKept() {
       "small exponent fixture has valid controls");
   chat.constrained_tools = false;
   FakeBackend backend;
-  backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+  backend.tool_format =
+      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
   backend.pieces = {std::string("Check `foo then\n") +
                     "<tool_call><function=f><parameter=ratio>1e-7"
                     "</parameter></function></tool_call>"};
@@ -1338,7 +1339,8 @@ void TestSchemaCheckedNumbersKeepSpelling() {
           "schema-checked number fixture has valid controls");
       chat.constrained_tools = false;
       FakeBackend backend;
-      backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+      backend.tool_format =
+          gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
       backend.pieces = {std::string(prefix) + (*prefix ? "" : "</think>") +
                         call};
       const auto response = gufo::server::CreateOpenAiResponse(
@@ -1718,7 +1720,7 @@ void TestStructuredRequiredKeepsBlankContent() {
     std::string content;
   };
   const std::vector<Case> cases{
-      {Format::kQwen, {"\n\n"}, "required", "\n\n"},
+      {Format::kTaggedParameters, {"\n\n"}, "required", "\n\n"},
   };
   for (const auto& item : cases)
     for (const bool stream : {false, true}) {
@@ -2569,7 +2571,7 @@ void TestReasoningAnswerSeparator() {
               if (truncated)
                 backend.finish_reason = FakeBackend::FinishReason::kLength;
               backend.tool_format =
-                  gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+                  gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
               if (split) {
                 for (const char byte : raw)
                   backend.pieces.emplace_back(1, byte);
@@ -3590,7 +3592,8 @@ void TestLoopStopAcrossAdapters() {
         FakeBackend backend;
         backend.finish_reason = Finish::kLoopDetected;
         // A known format streams calls as they are generated.
-        backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+        backend.tool_format =
+            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
         std::string raw =
             "safe<tool_call>\n<function=f>\n<parameter=text>\ndone\n"
             "</parameter>\n</function>\n</tool_call>";
@@ -3692,7 +3695,7 @@ void TestLoopStopAcrossAdapters() {
 void TestNativeToolImplicitReasoningEnd() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   const std::string call =
       "<tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n"
       "</parameter>\n</function>\n</tool_call>";
@@ -4106,8 +4109,8 @@ void TestNativeToolTransports() {
               body["chat_template_kwargs"]["enable_thinking"] = thinking;
               FakeBackend backend;
               if (constrained)
-                backend.tool_format =
-                    gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+                backend.tool_format = gufo::sampling::JsonConstraint::
+                    ToolFormat::kTaggedParameters;
               const auto raw =
                   (thinking ? "Reasoning.</think>" : "") + call + " \n";
               for (char byte : raw)
@@ -4220,9 +4223,10 @@ void TestJsonToolStringOwnership() {
   })");
   // Native runners keep raw text for a pattern, as llama.cpp; the JSON
   // envelope below is the syntax of runners without a native format.
-  Expect(Constraint::ToolParameters(schema, false,
-                                    Constraint::ToolFormat::kQwen) != nullptr,
-         "string patterns keep native tool framing");
+  Expect(
+      Constraint::ToolParameters(
+          schema, false, Constraint::ToolFormat::kTaggedParameters) != nullptr,
+      "string patterns keep native tool framing");
   const auto grammar = Constraint::WithTools(
       nullptr, {{"write", Constraint::Compile(schema, false)}}, false, true);
   auto request = gufo::json::parse(R"({
@@ -4349,7 +4353,7 @@ void TestNativeToolDialectSelection() {
       "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read\">\n"
       "<｜DSML｜parameter name=\"path\" string=\"true\">example.xml"
       "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   const auto schema = gufo::json::parse(R"({"type":"object",
   "properties":{"path":{"type":"string"}},
   "required":["path"],"additionalProperties":false})");
@@ -4475,7 +4479,7 @@ void TestNativeToolTextOutsideEnvelopes() {
     std::optional<Format> admitted_format{};
   };
   const std::vector<Fixture> fixtures{
-      {Format::kQwen,
+      {Format::kTaggedParameters,
        "<tool_call>\n<function=read>\n<parameter=path>\nfixture.txt\n"
        "</parameter>\n</function>\n</tool_call>" +
            suffix,
@@ -4494,9 +4498,10 @@ void TestNativeToolTextOutsideEnvelopes() {
           R"([{"path":"fixture.txt"},{"path":"example.txt"}])");
       // A native runner keeps its framing for finite objects too; this
       // fixture covers runners whose only call syntax is the JSON envelope.
-      Expect(JsonConstraint::ToolParameters(parameters_schema, false,
-                                            Format::kQwen) != nullptr,
-             "finite object parameters keep native tool framing");
+      Expect(
+          JsonConstraint::ToolParameters(parameters_schema, false,
+                                         Format::kTaggedParameters) != nullptr,
+          "finite object parameters keep native tool framing");
     }
     if (fixture.canonical) {
       const auto parameters = JsonConstraint::ToolParameters(
@@ -4509,7 +4514,7 @@ void TestNativeToolTextOutsideEnvelopes() {
       // whitespace llama.cpp's `space` admits). Text after them is reachable
       // only without that grammar, e.g. the JSON envelope runners use.
       std::string_view admitted = fixture.raw;
-      if (fixture.format == Format::kQwen) {
+      if (fixture.format == Format::kTaggedParameters) {
         constexpr std::string_view kClose = "</tool_call>";
         auto end = admitted.find(kClose) + kClose.size();
         while (end < admitted.size() && admitted[end] == '\n')
@@ -4781,7 +4786,8 @@ void TestNativeArgumentTypingMatrix() {
         body["tools"].push_back(std::move(tool));
         body["stream"] = stream;
         FakeBackend backend;
-        backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+        backend.tool_format =
+            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
         const auto raw = std::string(
                              "<tool_call>\n<function=record>\n"
                              "<parameter=v>\n") +
@@ -4853,7 +4859,8 @@ void TestNativeArgumentTypingMatrix() {
     body["tools"] = gufo::json::Value::array();
     body["tools"].push_back(std::move(tool));
     FakeBackend backend;
-    backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+    backend.tool_format =
+        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
     backend.pieces = {"<tool_call>\n<function=record>\n<parameter=v>\n" + raw +
                       "\n</parameter>\n</function>\n</tool_call>"};
     const auto response =
@@ -4875,7 +4882,8 @@ void TestNativeArgumentTypingMatrix() {
       "tool_choice":"required"})");
     body["stream"] = stream;
     FakeBackend backend;
-    backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+    backend.tool_format =
+        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
     backend.pieces = {
         "<tool_call>\n<function=record>\n<parameter= value >\nx\n</parameter>\n"
         "</function>\n</tool_call>"};
@@ -4966,7 +4974,7 @@ void TestWildcardToolTypes() {
     "patternProperties":{"^x_":{"type":"integer"}}})");
   const auto arguments = gufo::json::parse(
       R"({"value":"alpha","x_n":1,"x_b":true,"x_z":null,"x_a":[1],"x_o":{"n":1},"x_s":"1"})");
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   const auto parameters = Constraint::ToolParameters(schema, false, format);
   Expect(parameters != nullptr, "wildcard tools keep native framing");
   const auto grammar = Constraint::WithTools(nullptr, {{"record", parameters}},
@@ -5246,7 +5254,7 @@ void TestResponsesLogprobs() {
           Expect(!gufo::server::ParseOpenAiResponseControls(body, &chat),
                  "Responses logprobs tool fixture parses");
           backend.tool_format =
-              gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+              gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
         }
         if (fixture.structured) {
           Expect(!gufo::server::ParseOpenAiResponseControls(
@@ -5610,7 +5618,7 @@ void TestToolClosingFraming() {
        1, R"({"text":"</invoke>"})", ""},
   };
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   for (const auto& item : qwen_cases) {
     for (bool stream : {false, true}) {
       for (bool bytewise : {false, true}) {
@@ -5728,7 +5736,7 @@ void TestUnconstrainedQuoteFallbackChecksSchema() {
           chat.constrained_tools = constrained;
           FakeBackend backend;
           backend.tool_format =
-              gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+              gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
           if (bytewise)
             for (const char byte : item.text)
               backend.pieces.emplace_back(1, byte);
@@ -5820,7 +5828,8 @@ void TestUnfinishedInlineReasoningFallback() {
         // reasoning deliberately requires the explicit phase delimiter.
         chat.constrained_tools = false;
         FakeBackend backend;
-        backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+        backend.tool_format =
+            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
         const auto& raw = item.text;
         if (bytewise)
           for (const char byte : raw)
@@ -6258,7 +6267,7 @@ void TestToolTagBoundaries() {
       pieces.emplace_back(1, byte);
     return pieces;
   };
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   for (const auto initial : {Initial::kReasoning, Initial::kAuto})
     for (const auto finish : {Finish::kLength, Finish::kStopSequence}) {
       const std::string phase = "<think>Check.</think>\n";
@@ -6422,7 +6431,7 @@ void TestToolTagBoundaries() {
 
 void TestStreamingQuotedAndMalformedTools() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   const std::string opening = "<tool_call>\n<function=record>\n";
   const auto parameter = [](const std::string& value) {
     return "<parameter=text>\n" + value + "\n</parameter>\n";
@@ -6528,7 +6537,7 @@ void TestStreamingQuotedAndMalformedTools() {
 // rejected parameter nor a later unfinished value is published.
 void TestStreamingStopsAtRejectedParameter() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   const std::string raw =
       "<tool_call>\n<function=record>\n<parameter=data>\nnot json\n"
       "</parameter>\n<parameter=text>\nlater value\n</parameter>\n"
@@ -6556,7 +6565,7 @@ void TestIncrementalToolArguments() {
   const std::string value =
       "first line\nliteral </parameter> is data\n"
       "<tool_call> and <|im_end|> stay literal; \"quoted\" \\ café";
-  const auto format = Format::kQwen;
+  const auto format = Format::kTaggedParameters;
   for (const int api : {0, 1, 2})
     for (const bool reasoning : {false, true}) {
       FakeBackend backend;
@@ -6738,7 +6747,7 @@ void TestParallelCallSeparatorIsNotContent() {
           FakeBackend backend;
           if (constrained)
             backend.tool_format =
-                gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+                gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
           const std::string raw = (thinking ? "Plan.</think>\n\n" : "") +
                                   alpha + separator + beta + "\n";
           for (char byte : raw)
@@ -6786,8 +6795,8 @@ void TestParallelCallSeparatorIsNotContent() {
   for (const int api : {1, 2})
     for (const bool stream : {false, true}) {
       const auto out = ToolBoundaryRequest(
-          pieces, gufo::sampling::JsonConstraint::ToolFormat::kQwen, api,
-          stream);
+          pieces, gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters,
+          api, stream);
       Expect(!out.failed && out.names.size() == 2 && out.content.empty(),
              "Responses and Messages omit whitespace between parallel calls");
     }
@@ -7038,7 +7047,7 @@ void TestAbliterationControls() {
              "direction_kind":"mean_diff","directions":1,
              "preserve_norm":true}})") &&
              request.abliteration_overrides.direction_kind ==
-                 gufo::models::qwen::AbliterationDirectionKind::kMeanDiff &&
+                 gufo::adapt::AbliterationDirectionKind::kMeanDiff &&
              request.abliteration_overrides.direction_count == 1u &&
              request.abliteration_overrides.preserve_norm == true,
          "legacy projection options");
@@ -7060,7 +7069,7 @@ void TestAbliterationControls() {
              "direction_kind":"projected","directions":4,
              "preserve_norm":false,"residual":1}})") &&
           request.abliteration_overrides.direction_kind ==
-              gufo::models::qwen::AbliterationDirectionKind::kProjected &&
+              gufo::adapt::AbliterationDirectionKind::kProjected &&
           request.abliteration_overrides.direction_count == 4u &&
           request.abliteration_overrides.preserve_norm == false &&
           request.abliteration_overrides.residual == std::vector<float>{1.0F},
@@ -7740,7 +7749,8 @@ void TestContinueFinalMessage() {
 void TestContinueToolPrefix() {
   using gufo::server::HandleOpenAiChat;
   FakeBackend backend;
-  backend.tool_format = gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+  backend.tool_format =
+      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
   const std::string full =
       "<tool_call>\n<function=f>\n<parameter=x>\nhello\n"
       "</parameter>\n</function>\n</tool_call>";
@@ -8085,7 +8095,7 @@ void TestInkling2ToolDialect() {
                 .unconstrained = unconstrained,
             };
             const auto out =
-                ToolBoundaryRequest(pieces, Format::kInkling2, api, stream,
+                ToolBoundaryRequest(pieces, Format::kJsonBlocks, api, stream,
                                     item.initial, item.finish, &dialect);
             if (bytewise && item.name == "malformed arguments") {
               // The call was streamed while it could still complete; its
@@ -8121,8 +8131,8 @@ void TestInkling2ToolDialect() {
     bytes.emplace_back(1, byte);
   const DialectRequest dialect{.tools = tools};
   const auto streamed =
-      ToolBoundaryRequest(bytes, Format::kInkling2, 0, true, Initial::kContent,
-                          Finish::kLength, &dialect);
+      ToolBoundaryRequest(bytes, Format::kJsonBlocks, 0, true,
+                          Initial::kContent, Finish::kLength, &dialect);
   Expect(!streamed.failed &&
              streamed.names == std::vector<std::string>{"weather"} &&
              streamed.arguments ==
@@ -8132,7 +8142,7 @@ void TestInkling2ToolDialect() {
          "partial Inkling 2 markup is not content");
   for (int api = 0; api < 3; ++api) {
     const auto buffered =
-        ToolBoundaryRequest({truncated}, Format::kInkling2, api, false,
+        ToolBoundaryRequest({truncated}, Format::kJsonBlocks, api, false,
                             Initial::kContent, Finish::kLength, &dialect);
     Expect(!buffered.failed && buffered.names.empty() &&
                Trimmed(buffered.content).empty(),
@@ -8142,7 +8152,7 @@ void TestInkling2ToolDialect() {
   // A required call that the model did not make is an error.
   for (const bool stream : {false, true}) {
     FakeBackend backend;
-    backend.tool_format = Format::kInkling2;
+    backend.tool_format = Format::kJsonBlocks;
     backend.pieces = {"No call."};
     auto body = gufo::json::parse(R"({"model":"test-model",
       "messages":[{"role":"user","content":"go"}],"tool_choice":"required"})");
@@ -8166,8 +8176,8 @@ void TestInkling2ToolDialect() {
   // or byte by byte. Under Qwen's format the same text has no reasoning
   // delimiters, so <|end_message|> stays ordinary content.
   for (const std::optional<Format>& format :
-       {std::optional<Format>{Format::kInkling2},
-        std::optional<Format>{Format::kQwen}})
+       {std::optional<Format>{Format::kJsonBlocks},
+        std::optional<Format>{Format::kTaggedParameters}})
     for (const bool stream : {false, true})
       for (const bool bytewise : {false, true}) {
         if (bytewise && !stream)
@@ -8203,7 +8213,7 @@ void TestInkling2ToolDialect() {
           });
         else
           collect(gufo::json::parse(response.body));
-        const bool inkling = format == Format::kInkling2;
+        const bool inkling = format == Format::kJsonBlocks;
         Expect(response.status == 200 &&
                    Trimmed(reasoning) == (inkling ? literal : std::string()) &&
                    Trimmed(content) == (inkling ? std::string("Answer.") : raw),
@@ -8214,7 +8224,7 @@ void TestInkling2ToolDialect() {
   // Qwen keeps one reasoning span: a later <think> is content, as before.
   for (const bool stream : {false, true}) {
     FakeBackend backend;
-    backend.tool_format = Format::kQwen;
+    backend.tool_format = Format::kTaggedParameters;
     backend.initial_output_state_override = Initial::kAuto;
     backend.pieces = {"<think>a</think>b<think>c</think>d"};
     auto body = gufo::json::parse(R"({"model":"test-model",
@@ -8247,7 +8257,7 @@ void TestInkling2ToolDialect() {
   // Under any other format the same text is no call.
   for (const std::optional<Format>& format :
        {std::optional<Format>{}, std::optional<Format>{Format::kJson},
-        std::optional<Format>{Format::kQwen}}) {
+        std::optional<Format>{Format::kTaggedParameters}}) {
     FakeBackend backend;
     backend.tool_format = format;
     backend.pieces = {clock};

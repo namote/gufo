@@ -20,15 +20,28 @@
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/text_runner.hpp"
 #include "tests/support/sampling_cases.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace {
 
 using TokenId = gufo::tokenization::TokenId;
+
+bool LoadFixture(gufo::server::InferenceBackend& backend,
+                 const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
+                 std::string& error, std::uint32_t context, std::size_t slots,
+                 gufo::server::TextModelSpec spec = {},
+                 gufo::server::TextPrefillPolicy prefill = {},
+                 gufo::server::TextSchedulerPolicy scheduler = {}) {
+  spec.max_context = context;
+  spec.session_count = slots;
+  return backend.load(gufo::server::BindTextModel(model), spec, &error, prefill,
+                      scheduler);
+}
 
 void Expect(bool condition, const std::string& message) {
   if (!condition) {
@@ -68,9 +81,11 @@ void CheckLogprobs(const std::shared_ptr<const gufo::hip::QwenGpuModel>& model,
       mode.draft_model_path = draft_path;
     }
     gufo::server::InferenceBackend backend;
-    Expect(backend.load(model, &error, 256, 2, {.decode_active_tokens = 8},
-                        {.max_pending_requests_per_client = 2}, mode),
-           error);
+    Expect(
+        LoadFixture(backend, model, error, 256, 2, {.speculative_config = mode},
+                    {.decode_active_tokens = 8},
+                    {.max_pending_requests_per_client = 2}),
+        error);
     for (const float temperature : {0.F, 0.7F}) {
       gufo::sampling::SamplingConfig config;
       config.temperature = temperature;
@@ -314,9 +329,10 @@ void CheckSystemBoundaryReuse(
   TemporaryDirectory directory("gufo-qwen-system-cache");
   gufo::server::InferenceBackend backend;
   std::string error;
-  Expect(backend.load(model, &error, 256, 2, {}, {}, {},
-                      {.directory = directory.path(),
-                       .model_artifact_fingerprint = std::string(64, 'a')}),
+  Expect(LoadFixture(backend, model, error, 256, 2,
+                     {.disk_cache_config = {.directory = directory.path(),
+                                            .model_artifact_fingerprint =
+                                                std::string(64, 'a')}}),
          error);
   std::string system;
   for (int i = 0; i < 24; ++i)
@@ -376,8 +392,10 @@ void CheckGeneratedFrontierReuse(
   std::string error;
   for (const std::size_t count : {1U, 8U}) {
     Backend ar, spec;
-    Expect(ar.load(model, &error, 256, 1), error);
-    Expect(spec.load(model, &error, 256, 1, {}, {}, draft), error);
+    Expect(LoadFixture(ar, model, error, 256, 1), error);
+    Expect(
+        LoadFixture(spec, model, error, 256, 1, {.speculative_config = draft}),
+        error);
     const std::vector<gufo::tokenization::ChatMessage> messages{
         {Role::kUser,
          "Explain why careful reasoning and clear examples make technical "
@@ -431,14 +449,20 @@ void CheckGeneratedFrontierReuse(
             speculative ? draft : gufo::server::TextSpeculativeConfig{};
         {
           Backend writer;
-          Expect(writer.load(model, &error, 256, 1, {}, {}, mode, disk), error);
+          Expect(LoadFixture(
+                     writer, model, error, 256, 1,
+                     {.speculative_config = mode, .disk_cache_config = disk}),
+                 error);
           const auto root = writer.chat(request(messages), 1, {});
           Expect(
               root.tokens == root_ar.tokens && root.cache_disk_queued_bytes > 0,
               "published-frontier checkpoint was not persisted");
         }
         Backend restored;
-        Expect(restored.load(model, &error, 256, 1, {}, {}, mode, disk), error);
+        Expect(LoadFixture(
+                   restored, model, error, 256, 1,
+                   {.speculative_config = mode, .disk_cache_config = disk}),
+               error);
         const auto replay = restored.chat(request(continuation), 24, {});
         Expect(replay.cache_disk_hit && replay.tokens == continued_ar.tokens,
                "disk restore changed pending-token continuation");
@@ -462,8 +486,12 @@ void CheckGeneratedFrontierReuse(
         .draft_model_artifact_fingerprint =
             speculative ? std::string(64, 'b') : "",
     };
-    Expect(oracle.load(model, &error, 256, 1, {}, {}, mode), error);
-    Expect(forks.load(model, &error, 256, 4, {}, {}, mode, disk), error);
+    Expect(
+        LoadFixture(oracle, model, error, 256, 1, {.speculative_config = mode}),
+        error);
+    Expect(LoadFixture(forks, model, error, 256, 4,
+                       {.speculative_config = mode, .disk_cache_config = disk}),
+           error);
     const std::vector<gufo::tokenization::ChatMessage> messages{
         {Role::kUser,
          "Explain why careful reasoning and clear examples make technical "
@@ -514,8 +542,10 @@ void CheckGeneratedFrontierReuse(
     Backend interrupted, reference;
     const auto mode =
         speculative ? draft : gufo::server::TextSpeculativeConfig{};
-    Expect(interrupted.load(model, &error, 256, 1, {}, {}, mode), error);
-    Expect(reference.load(model, &error, 256, 1), error);
+    Expect(LoadFixture(interrupted, model, error, 256, 1,
+                       {.speculative_config = mode}),
+           error);
+    Expect(LoadFixture(reference, model, error, 256, 1), error);
     const std::vector<gufo::tokenization::ChatMessage> messages{
         {Role::kUser, "Describe a quiet mountain village in detail."}};
     std::size_t pieces = 0;
@@ -567,9 +597,10 @@ void CheckCompletedPrefillRetention(
         .draft_model_path = draft_path == nullptr ? "" : draft_path,
     };
     Backend backend;
-    Expect(backend.load(model, &error, 256, 2, {.decode_active_tokens = 8}, {},
-                        draft),
-           error);
+    Expect(
+        LoadFixture(backend, model, error, 256, 2,
+                    {.speculative_config = draft}, {.decode_active_tokens = 8}),
+        error);
     std::string prompt = "Cancelled prefill retention: ";
     while (backend.count_tokens(prompt) < 160)
       prompt += "red blue green orange violet. ";
@@ -708,36 +739,38 @@ int main(int argc, const char* const* argv) {
     const std::uint32_t context = run_full_suite ? 256U : 64U;
     const std::size_t state_count = run_full_suite ? 8U : 1U;
     gufo::server::InferenceBackend backend;
-    Expect(!backend.load(
-               model, &error, context, state_count, {}, {},
-               {.backend = gufo::server::TextSpeculativeBackend::kMtp}) &&
+    Expect(!LoadFixture(
+               backend, model, error, context, state_count,
+               {.speculative_config =
+                    {.backend = gufo::server::TextSpeculativeBackend::kMtp}}) &&
                error.find("Flash-Next") != std::string::npos,
            "Qwen27B must reject MTP instead of silently running AR");
-    Expect(
-        !backend.load(model, &error, context, state_count, {}, {},
-                      {.backend = gufo::server::TextSpeculativeBackend::kDFlash,
-                       .min_draft_tokens = 2}) &&
-            error.find("min-draft-tokens") != std::string::npos,
-        "DFlash must reject an unused adaptive draft floor");
+    Expect(!LoadFixture(
+               backend, model, error, context, state_count,
+               {.speculative_config =
+                    {.backend = gufo::server::TextSpeculativeBackend::kDFlash,
+                     .min_draft_tokens = 2}}) &&
+               error.find("min-draft-tokens") != std::string::npos,
+           "DFlash must reject an unused adaptive draft floor");
     // Paged KV is the default: without --kv-pool-bytes the pool holds every
     // session's full context (the loads above and below). An explicit size
     // is used as given and must still hold one full-context session.
-    Expect(!backend.load(model, &error, context, state_count, {}, {}, {}, {},
-                         {.kv_pool_bytes = 1}) &&
+    Expect(!LoadFixture(backend, model, error, context, state_count,
+                        {.kv_pool_bytes = 1}) &&
                error.find("--kv-pool-bytes") != std::string::npos,
            "a KV pool below one full-context session must be refused");
     {
       gufo::server::InferenceBackend explicit_pool;
-      Expect(explicit_pool.load(model, &error, context, state_count, {}, {}, {},
-                                {}, {.kv_pool_bytes = std::size_t{1} << 30}),
+      Expect(LoadFixture(explicit_pool, model, error, context, state_count,
+                         {.kv_pool_bytes = std::size_t{1} << 30}),
              error);
       const gufo::server::ChatRequest hello(
           {{gufo::tokenization::ChatRole::kUser, "Say hello."}});
       Expect(!explicit_pool.chat(hello, 4, {}).tokens.empty(),
              "an explicitly sized KV pool must serve a request");
     }
-    Expect(backend.load(model, &error, context, state_count, {},
-                        {.max_pending_requests_per_client = 8}),
+    Expect(LoadFixture(backend, model, error, context, state_count, {}, {},
+                       {.max_pending_requests_per_client = 8}),
            error);
     Expect(backend.model_id() == model->GetConfig().model_name,
            "HTTP model identifier");
@@ -747,16 +780,18 @@ int main(int argc, const char* const* argv) {
         CheckSamplingStrategies(backend);
       } else {
         gufo::server::InferenceBackend speculative_backend;
-        Expect(speculative_backend.load(
-                   model, &error, context, state_count,
-                   {.decode_active_tokens = 8},
-                   {.max_pending_requests_per_client = 8},
-                   {.backend = gufo::server::TextSpeculativeBackend::kDFlash,
-                    .draft_model_path = draft_model_path,
-                    .max_draft_tokens = 7,
-                    .min_draft_tokens = 1,
-                    .dflash_policy = sampling_policy}),
-               error);
+        Expect(
+            LoadFixture(
+                speculative_backend, model, error, context, state_count,
+                {.speculative_config =
+                     {.backend = gufo::server::TextSpeculativeBackend::kDFlash,
+                      .draft_model_path = draft_model_path,
+                      .max_draft_tokens = 7,
+                      .min_draft_tokens = 1,
+                      .dflash_policy = sampling_policy}},
+                {.decode_active_tokens = 8},
+                {.max_pending_requests_per_client = 8}),
+            error);
         CheckSamplingStrategies(backend, &speculative_backend);
       }
       std::cout << "All Qwen sampling strategy replays passed.\n";
@@ -813,20 +848,24 @@ int main(int argc, const char* const* argv) {
       TemporaryDirectory speculative_directory("gufo-qwen-dflash-cache");
       gufo::server::InferenceBackend speculative_backend;
       Expect(
-          speculative_backend.load(
-              model, &error, context, state_count, {.decode_active_tokens = 8},
-              {.max_pending_requests_per_client = 8},
-              gufo::server::TextSpeculativeConfig{
-                  .backend = gufo::server::TextSpeculativeBackend::kDFlash,
-                  .draft_model_path = draft_model_path,
-                  .max_draft_tokens = 7,
-                  .min_draft_tokens = 1,
-                  .dflash_policy =
-                      gufo::speculative::DFlashDraftPolicy::kAdaptive,
-              },
-              {.directory = speculative_directory.path(),
-               .model_artifact_fingerprint = std::string(64, 'a'),
-               .draft_model_artifact_fingerprint = std::string(64, 'b')}),
+          LoadFixture(
+              speculative_backend, model, error, context, state_count,
+              {.speculative_config =
+                   gufo::server::TextSpeculativeConfig{
+                       .backend = gufo::server::TextSpeculativeBackend::kDFlash,
+                       .draft_model_path = draft_model_path,
+                       .max_draft_tokens = 7,
+                       .min_draft_tokens = 1,
+                       .dflash_policy =
+                           gufo::speculative::DFlashDraftPolicy::kAdaptive,
+                   },
+               .disk_cache_config = {.directory = speculative_directory.path(),
+                                     .model_artifact_fingerprint =
+                                         std::string(64, 'a'),
+                                     .draft_model_artifact_fingerprint =
+                                         std::string(64, 'b')}},
+              {.decode_active_tokens = 8},
+              {.max_pending_requests_per_client = 8}),
           error);
       const auto direct_spec = GenerateDirect(*direct, raw_prompt_tokens, 8);
       const auto http_spec = speculative_backend.complete(raw_prompt, 8, 0.0F);
@@ -1136,7 +1175,8 @@ int main(int argc, const char* const* argv) {
       };
       {
         gufo::server::InferenceBackend writer;
-        Expect(writer.load(model, &error, context, 1, {}, {}, {}, disk_cache),
+        Expect(LoadFixture(writer, model, error, context, 1,
+                           {.disk_cache_config = disk_cache}),
                error);
         const auto persistent_root =
             writer.chat(cache_request(messages), 2, {});
@@ -1150,9 +1190,9 @@ int main(int argc, const char* const* argv) {
 
       {
         gufo::server::InferenceBackend restarted;
-        Expect(
-            restarted.load(model, &error, context, 1, {}, {}, {}, disk_cache),
-            error);
+        Expect(LoadFixture(restarted, model, error, context, 1,
+                           {.disk_cache_config = disk_cache}),
+               error);
         const auto restored_continuation =
             restarted.chat(cache_request(continued_messages), 2, {});
         Expect(restored_continuation.cache_hit &&
@@ -1173,8 +1213,8 @@ int main(int argc, const char* const* argv) {
       incompatible_cache.model_artifact_fingerprint = std::string(64, 'b');
       {
         gufo::server::InferenceBackend incompatible;
-        Expect(incompatible.load(model, &error, context, 1, {}, {}, {},
-                                 incompatible_cache),
+        Expect(LoadFixture(incompatible, model, error, context, 1,
+                           {.disk_cache_config = incompatible_cache}),
                error);
         const auto incompatible_result =
             incompatible.chat(cache_request(continued_messages), 2, {});
@@ -1199,9 +1239,9 @@ int main(int argc, const char* const* argv) {
             GenerateDirect(*direct, continuation_prompt, 8);
 
         gufo::server::InferenceBackend warm_dflash;
-        Expect(
-            warm_dflash.load(model, &error, context, 1, {}, {}, dflash_config),
-            error);
+        Expect(LoadFixture(warm_dflash, model, error, context, 1,
+                           {.speculative_config = dflash_config}),
+               error);
         const auto warm_dflash_root =
             warm_dflash.chat(cache_request(messages), 2, {});
         const auto warm_dflash_continuation =
@@ -1216,8 +1256,9 @@ int main(int argc, const char* const* argv) {
 
         {
           gufo::server::InferenceBackend dflash_writer;
-          Expect(dflash_writer.load(model, &error, context, 1, {}, {},
-                                    dflash_config, dflash_disk_cache),
+          Expect(LoadFixture(dflash_writer, model, error, context, 1,
+                             {.speculative_config = dflash_config,
+                              .disk_cache_config = dflash_disk_cache}),
                  error);
           const auto persistent_dflash_root =
               dflash_writer.chat(cache_request(messages), 2, {});
@@ -1229,8 +1270,9 @@ int main(int argc, const char* const* argv) {
 
         {
           gufo::server::InferenceBackend restarted_dflash;
-          Expect(restarted_dflash.load(model, &error, context, 1, {}, {},
-                                       dflash_config, dflash_disk_cache),
+          Expect(LoadFixture(restarted_dflash, model, error, context, 1,
+                             {.speculative_config = dflash_config,
+                              .disk_cache_config = dflash_disk_cache}),
                  error);
           const auto restored_dflash_continuation =
               restarted_dflash.chat(cache_request(continued_messages), 8, {});
@@ -1258,10 +1300,10 @@ int main(int argc, const char* const* argv) {
         incompatible_dflash_cache.draft_model_artifact_fingerprint =
             std::string(64, 'd');
         gufo::server::InferenceBackend incompatible_dflash;
-        Expect(
-            incompatible_dflash.load(model, &error, context, 1, {}, {},
-                                     dflash_config, incompatible_dflash_cache),
-            error);
+        Expect(LoadFixture(incompatible_dflash, model, error, context, 1,
+                           {.speculative_config = dflash_config,
+                            .disk_cache_config = incompatible_dflash_cache}),
+               error);
         const auto incompatible_dflash_result =
             incompatible_dflash.chat(cache_request(continued_messages), 8, {});
         Expect(!incompatible_dflash_result.cache_hit &&
@@ -1277,10 +1319,12 @@ int main(int argc, const char* const* argv) {
     // The branch that does not continue the live frontier restores the
     // root's queued or written disk checkpoint.
     TemporaryDirectory branch_directory("gufo-qwen-branch-cache");
-    Expect(backend.load(model, &error, context, 2, {}, {}, {},
-                        {.directory = branch_directory.path(),
-                         .model_artifact_fingerprint = std::string(64, 'a')}),
-           error);
+    Expect(
+        LoadFixture(backend, model, error, context, 2,
+                    {.disk_cache_config = {.directory = branch_directory.path(),
+                                           .model_artifact_fingerprint =
+                                               std::string(64, 'a')}}),
+        error);
     Expect(backend.chat(cache_request(messages), 2, {}).tokens == direct_chat,
            "fork fixture must start at the qualified root");
     auto continuation_request = cache_request(continued_messages);
@@ -1324,7 +1368,8 @@ int main(int argc, const char* const* argv) {
     // completes. Eight outputs can finish before that peer reaches decode.
     // Small chunks also cover bounded prefill before the concurrent decode.
     constexpr std::uint32_t concurrent_output_tokens = 32;
-    Expect(backend.load(model, &error, context, 2, {.decode_active_tokens = 8}),
+    Expect(LoadFixture(backend, model, error, context, 2, {},
+                       {.decode_active_tokens = 8}),
            error);
     gufo::server::ChatRequest concurrent_a({
         {gufo::tokenization::ChatRole::kUser,

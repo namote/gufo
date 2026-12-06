@@ -1,8 +1,7 @@
+#include "src/families/qwen/draft_artifact.hpp"
 // DFlash-2 Hugging Face checkpoint loading and the scalar draft forward
 // (dflash_reference.hpp) on a tiny synthetic Qwen4-shaped drafter: causal
 // blocks, two layers, conv taps 2, GQA. CPU only.
-
-#include "tests/models/qwen4exp/dflash_reference.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -20,6 +19,7 @@
 #include <vector>
 
 #include "src/models/qwen/dflash_weights.hpp"
+#include "tests/models/qwen4exp/dflash_reference.hpp"
 
 namespace {
 
@@ -182,9 +182,9 @@ void TestLoader(const fs::path& root,
                 const std::map<std::string, Tensor>& tensors) {
   const auto dir = root / "ok";
   WriteCheckpoint(dir, Config(), tensors);
-  Expect(QwenDFlashWeights::IsSafetensors(dir) &&
-             QwenDFlashWeights::IsSafetensors(dir / "model.safetensors") &&
-             !QwenDFlashWeights::IsSafetensors(root / "drafter.gguf"),
+  Expect(IsSafetensorsDraft(dir) &&
+             IsSafetensorsDraft(dir / "model.safetensors") &&
+             !IsSafetensorsDraft(root / "drafter.gguf"),
          "checkpoint paths are recognized");
   for (const auto& path : {dir, dir / "model.safetensors"}) {
     std::string error;

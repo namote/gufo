@@ -1,6 +1,6 @@
 # Qwen control tokens
 
-[`control_tokens.hpp`](control_tokens.hpp) owns shared Qwen framing spellings
+[`control_tokens.hpp`](../../families/qwen/control_tokens.hpp) owns shared Qwen framing spellings
 in `gufo::tokenization`. Inspect it when reviewing or changing their use.
 Centralizing these constants does not change tokenization or EOS handling.
 

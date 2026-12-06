@@ -10,7 +10,7 @@
 // framing the host does not need is not streamed. The text reads
 // "<|message_model|><|content_thinking|>R<|end_message|>" for the first
 // thought (if no answer text came first; the HTTP layer splits reasoning by
-// these control tokens' spelling, stream_dialect.hpp kThoughtOpen/Close, so a
+// these control tokens' spelling, kThinkOpen/kThinkClose, so a
 // literal "</think>" in R stays reasoning), then A for a text block, or
 // "<|content_invoke_tool_json|>{...}<|end_message|>" for a call (upstream's
 // spelling). A later thought (the model may think again after an answer)
@@ -37,13 +37,15 @@
 #include <vector>
 
 #include "src/models/inkling2/state_layout.hpp"
-#include "src/models/inkling2/stream_dialect.hpp"
+#include "src/models/inkling2/text/tool_dialect.hpp"
 
 namespace gufo::models::inkling2 {
 
 /// The streamed reasoning delimiters our HTTP layer splits by.
-inline constexpr std::string_view kThinkOpen = stream_dialect::kThoughtOpen;
-inline constexpr std::string_view kThinkClose = stream_dialect::kThoughtClose;
+inline constexpr std::string_view kThinkOpen =
+    ::inkling2::text::dialect::kReasoningOpen;
+inline constexpr std::string_view kThinkClose =
+    ::inkling2::text::dialect::kEndMessage;
 
 /// The framing control tokens of the vocabulary.
 struct FramingTokens {

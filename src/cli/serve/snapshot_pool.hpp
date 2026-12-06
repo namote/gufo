@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "src/cache/streaming.hpp"
-#include "src/cli/serve/logging.hpp"
+#include "src/core/logging.hpp"
 
 namespace gufo::server {
 using SnapshotClock = std::chrono::steady_clock;

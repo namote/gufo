@@ -25,18 +25,17 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/quote_tracker.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/cli/serve/responses_logprobs.hpp"
 #include "src/cli/serve/sampling_request.hpp"
-#include "src/cli/serve/score_assistant.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/core/chat/request.hpp"
+#include "src/core/chat/tool_dialect.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/utf8.hpp"
-#include "src/models/inkling2/stream_dialect.hpp"
-#include "src/models/qwen/chat_template.hpp"
 
 namespace gufo::server {
 
@@ -90,12 +89,10 @@ void WarnUnsupportedTypicalAcceptance(bool requested,
   static std::atomic<bool> warned{false};
   if (requested && !backend.supports_typical_acceptance() &&
       !warned.exchange(true)) {
-    Logger::Warn(
-        "sampling",
-        "event=typical_acceptance_unsupported model=" + backend.model_id() +
-            " detail=only Flash-Next MTP and Inkling DSpark apply it; "
-            "ignored, and later "
-            "requests are not logged");
+    Logger::Warn("sampling", "event=typical_acceptance_unsupported model=" +
+                                 backend.model_id() +
+                                 " detail=ignored by the loaded runner; later "
+                                 "requests are not logged");
   }
 }
 
@@ -184,54 +181,45 @@ void RebaseTextSpans(ParsedGeneration& parsed, std::size_t offset) {
 }
 
 constexpr std::array<std::string_view, 1> kToolMarkers{
-    tokenization::QwenToolSyntax::kCallOpen,
+    tokenization::TaggedToolSyntax::kCallOpen,
 };
 using ToolMarkerSet = std::span<const std::string_view>;
 
 ToolMarkerSet ToolMarkers(
     std::optional<sampling::JsonConstraint::ToolFormat> format) {
   using Format = sampling::JsonConstraint::ToolFormat;
-  static constexpr std::array<std::string_view, 1> qwen{
-      tokenization::QwenToolSyntax::kCallOpen};
-  // Inkling 2's streamed call opener (upstream's registered dialect markers).
-  static constexpr std::array<std::string_view, 1> inkling2{
-      models::inkling2::stream_dialect::kCallOpen};
-  // The JSON fallback has no native counterpart in llama.cpp. Its grammar
-  // leaves text before <tool_call> unconstrained; the Qwen opener is the one
-  // the served models write there.
+  static constexpr std::array<std::string_view, 1> tagged{
+      tokenization::TaggedToolSyntax::kCallOpen};
+  static const std::array<std::string_view, 1> blocks{
+      tokenization::JsonBlockToolDialect().call_open};
   if (!format || *format == Format::kJson)
     return kToolMarkers;
-  if (*format == Format::kInkling2)
-    return inkling2;
+  if (*format == Format::kJsonBlocks)
+    return blocks;
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
   // dialects are ordinary prose under that grammar, not additional calls.
-  return qwen;
+  return tagged;
 }
 
 // The markers ToolMarkers selects for the JSON fallback (no native format).
-// Compared by identity: the set holds the same opener as Qwen's native one,
+// Compared by identity: tagged calls share the same opener,
 // but recovery, reasoning and separator rules differ.
 bool IsFallbackMarkers(ToolMarkerSet markers) {
   return markers.data() == kToolMarkers.data();
 }
 
-// The markers ToolMarkers selects for native Qwen.
-bool IsQwenMarkers(ToolMarkerSet markers) {
+bool IsTaggedMarkers(ToolMarkerSet markers) {
   return !IsFallbackMarkers(markers) && markers.size() == 1 &&
-         markers.front() == tokenization::QwenToolSyntax::kCallOpen;
+         markers.front() == tokenization::TaggedToolSyntax::kCallOpen;
 }
 
-// The markers ToolMarkers selects for Inkling 2.
-bool IsInkling2Markers(ToolMarkerSet markers) {
+bool IsBlockMarkers(ToolMarkerSet markers) {
   return markers.size() == 1 &&
-         markers.front() == models::inkling2::stream_dialect::kCallOpen;
+         markers.front() == tokenization::JsonBlockToolDialect().call_open;
 }
 
-// The reasoning delimiters of the streamed text. Inkling 2's runner streams a
-// thought in its control tokens' spelling (framing.hpp; upstream registers
-// them as the runner's ReasoningDelimiters()), so a literal "</think>" the
-// model writes inside a thought stays reasoning. Every other dialect keeps
-// <think> and </think>.
+// A block dialect may stop reasoning with a control token even when a thought
+// contains a literal "</think>".
 struct ReasoningSpelling {
   std::string_view open;
   std::string_view close;
@@ -244,42 +232,40 @@ struct ReasoningSpelling {
 };
 
 ReasoningSpelling ReasoningDelimiters(ToolMarkerSet markers) {
-  if (IsInkling2Markers(markers))
-    return {models::inkling2::stream_dialect::kThoughtOpen,
-            models::inkling2::stream_dialect::kThoughtClose, true};
+  if (IsBlockMarkers(markers))
+    return {tokenization::JsonBlockToolDialect().thought_open,
+            tokenization::JsonBlockToolDialect().thought_close, true};
   return {kThinkStart, kThinkEnd};
 }
 
 // A native function header, rather than a bare marker mentioned in prose,
 // permits the implicit reasoning boundary used by llama.cpp's native parsers.
 ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
-  static constexpr std::array<std::string_view, 1> qwen{
-      tokenization::QwenToolSyntax::kNativeCallOpen};
-  static constexpr std::array<std::string_view, 1> inkling2{
-      models::inkling2::stream_dialect::kReasoningHeader};
-  if (IsQwenMarkers(markers))
-    return qwen;
-  if (IsInkling2Markers(markers))
-    return inkling2;
+  static constexpr std::array<std::string_view, 1> tagged{
+      tokenization::TaggedToolSyntax::kNativeCallOpen};
+  static const std::array<std::string_view, 1> blocks{
+      tokenization::JsonBlockToolDialect().reasoning_header};
+  if (IsTaggedMarkers(markers))
+    return tagged;
+  if (IsBlockMarkers(markers))
+    return blocks;
   return {};
 }
 
 // Closers eligible for removal immediately after an accepted call. Standalone
 // closers and XML remain literal; the declared-tool envelope rule is separate.
-constexpr std::array<std::string_view, 4> kQwenClosers{
-    tokenization::QwenToolSyntax::kParameterClose,
-    tokenization::QwenToolSyntax::kFunctionClose,
-    tokenization::QwenToolSyntax::kCallClose,
+constexpr std::array<std::string_view, 4> kTaggedClosers{
+    tokenization::TaggedToolSyntax::kParameterClose,
+    tokenization::TaggedToolSyntax::kFunctionClose,
+    tokenization::TaggedToolSyntax::kCallClose,
     // The client's envelope, whose block rules already strip it whole.
     "</invoke>",
 };
 constexpr std::array<std::string_view, 6> kToolClosers{
-    // Qwen family.
-    tokenization::QwenToolSyntax::kParameterClose,
-    tokenization::QwenToolSyntax::kFunctionClose,
-    tokenization::QwenToolSyntax::kCallClose,
-    // Envelope dialects the clients and harness prompts render; Qwen models
-    // echo these back verbatim, so they are framing here too.
+    tokenization::TaggedToolSyntax::kParameterClose,
+    tokenization::TaggedToolSyntax::kFunctionClose,
+    tokenization::TaggedToolSyntax::kCallClose,
+    // Client envelopes can be echoed verbatim.
     "</invoke>",
     "</function_results>",
     "</tool_calls>",
@@ -291,17 +277,15 @@ ToolCloserSet ToolClosers(
   using Format = sampling::JsonConstraint::ToolFormat;
   if (!format)
     return kToolClosers;
-  // Inkling 2's block closer, as upstream's registered dialect declares it:
-  // an echo directly after an accepted call is framing.
-  static constexpr std::array<std::string_view, 1> inkling2{
-      models::inkling2::stream_dialect::kCallClose};
-  if (*format == Format::kInkling2)
-    return inkling2;
+  static const std::array<std::string_view, 1> blocks{
+      tokenization::JsonBlockToolDialect().call_close};
+  if (*format == Format::kJsonBlocks)
+    return blocks;
   // Mirror ToolMarkers: stripping follows the dialect the request admitted,
   // and another dialect's closing tags are ordinary prose like its openers —
   // the client's envelope excepted, which no dialect admits and every one of
   // them parses.
-  return kQwenClosers;
+  return kTaggedClosers;
 }
 
 long long Now() {
@@ -453,7 +437,7 @@ bool ParseContent(const json::Value* content,
     }
     if (type == "thinking") {
       // An earlier thought of an assistant turn, in its place among the text
-      // parts (the reference Inkling renderer's form, upstream #1427).
+      // parts (the block renderer's form, upstream #1427).
       // Renderers without blocks read the thoughts joined.
       const json::Value* thinking = part.find("thinking");
       if (message->role != tokenization::ChatRole::kAssistant ||
@@ -480,7 +464,7 @@ bool ParseContent(const json::Value* content,
   return true;
 }
 
-// Declared names reach Qwen unescaped inside "<function=NAME>" (and other
+// Declared names appear unescaped inside "<function=NAME>" (and other
 // templates inside "name=\"NAME\""), so the characters that frame a call
 // are excluded. The dots, colons and slashes that agent harnesses give bridged
 // tool names are data and are kept. Non-ASCII bytes are excluded as well: a
@@ -1304,16 +1288,17 @@ std::string_view Trim(std::string_view value) {
 
 std::string_view AfterReasoningSeparator(std::string_view value,
                                          ToolMarkerSet markers) {
-  // Qwen's llama.cpp PEG uses `reasoning << content`: `<<` consumes space().
-  // Keep other dialects' existing line-break rule. Only the boundary after an
-  // explicit </think> is framing; answer and argument interiors are untouched.
-  const bool qwen = IsQwenMarkers(markers);
-  const auto first = value.find_first_not_of(qwen ? " \t\r\n\f\v" : "\r\n");
+  // The tagged-parameter PEG uses `reasoning << content`: `<<` consumes
+  // space(). Keep other dialects' existing line-break rule. Only the boundary
+  // after an explicit </think> is framing; answer and argument interiors are
+  // untouched.
+  const bool tagged = IsTaggedMarkers(markers);
+  const auto first = value.find_first_not_of(tagged ? " \t\r\n\f\v" : "\r\n");
   return first == std::string_view::npos ? std::string_view{}
                                          : value.substr(first);
 }
 
-// Qwen's XML-like calls look like Python keyword arguments, and the models
+// Tagged calls look like Python keyword arguments, and the models
 // sometimes write Python's True, False and None where the schema asks for a
 // JSON boolean or null. Rewrites those words outside JSON string literals.
 std::string PythonLiteralsToJson(std::string_view value) {
@@ -1618,7 +1603,7 @@ std::string ArgumentsJson(
   return object.dump(numbers);
 }
 
-// Qwen's XML-like arguments carry no type marker. The advertised schema is
+// Tagged arguments carry no type marker. The advertised schema is
 // needed to distinguish a string such as 42 from the JSON number 42.
 const json::Value* ResolveToolSchema(const json::Value& root,
                                      const json::Value& schema) {
@@ -1755,22 +1740,22 @@ void PartialStringArgument(ParsedToolCall& call, std::string_view name,
 // Resolves the schema's exact key. A declared key with surrounding spaces is
 // preserved; otherwise the spelled name is trimmed, as llama.cpp's mapper
 // does.
-std::string QwenParameterName(const json::Value* properties,
-                              std::string_view spelled) {
+std::string TaggedParameterName(const json::Value* properties,
+                                std::string_view spelled) {
   return properties && properties->is_object() &&
                  properties->contains(std::string(spelled))
              ? std::string(spelled)
              : std::string(Trim(spelled));
 }
 
-// Interprets one scanned Qwen parameter against the advertised schema. Qwen's
+// Interprets one tagged parameter against the advertised schema. Native
 // XML-like arguments carry no type marker, so the schema decides whether the
 // value is a string or JSON; without one the raw text is kept.
-bool InterpretQwenParameter(
+bool InterpretTaggedParameter(
     const std::optional<json::Value>& schema, const json::Value* properties,
-    const tokenization::QwenToolCallParameter& parameter,
+    const tokenization::TaggedToolCallParameter& parameter,
     tokenization::ChatMessage::ToolArgument* argument) {
-  const std::string name = QwenParameterName(properties, parameter.name);
+  const std::string name = TaggedParameterName(properties, parameter.name);
   if (name.empty())
     return false;
   const auto* property = properties ? properties->find(name) : nullptr;
@@ -1779,8 +1764,7 @@ bool InterpretQwenParameter(
                                  json::Value(std::string(parameter.value)));
   // Prefer text if the schema permits it; parsing ambiguous scalars as JSON
   // would silently change a caller's declared string type. A union also
-  // admitting other types tries those first, as llama.cpp's qwen3-coder
-  // parser does.
+  // admitting other types tries those first.
   std::optional<json::Value> typed;
   if (string_allowed && property) {
     typed = TryParseJson(Trim(parameter.value));
@@ -1821,13 +1805,13 @@ struct GenerationQuotes {
   QuoteTracker reasoning;
   /// The text after reasoning (or the whole reply).
   QuoteTracker content;
-  /// Qwen call parsing: the text from its start, then after the first,
+  /// Tagged call parsing: the text from its start, then after the first,
   /// second, ... complete call.
   QuoteTracker calls;
   std::deque<QuoteTracker> call_tails;
 };
 
-void ParseQwenCalls(
+void ParseTaggedCalls(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
     std::vector<ParsedToolCall>* calls, GenerationQuotes& quotes,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
@@ -1836,19 +1820,20 @@ void ParseQwenCalls(
   call_quotes->Reset(text);
   std::size_t complete_calls = 0;
   std::size_t cursor = 0;
-  while ((cursor = text.find(tokenization::QwenToolSyntax::kCallOpen,
+  while ((cursor = text.find(tokenization::TaggedToolSyntax::kCallOpen,
                              cursor)) != std::string_view::npos) {
     if (call_quotes->QuotedAt(cursor) ||
         (partial && call_quotes->UnclosedAt(cursor))) {
-      cursor += tokenization::QwenToolSyntax::kCallOpen.size();
+      cursor += tokenization::TaggedToolSyntax::kCallOpen.size();
       continue;
     }
     const auto marker_begin = cursor;
-    const auto scan = tokenization::ScanQwenToolCall(text.substr(marker_begin));
+    const auto scan =
+        tokenization::ScanTaggedToolCall(text.substr(marker_begin));
     if (!scan.matched || !scan.call) {
       cursor = marker_begin + scan.progress;
       if (cursor == marker_begin)
-        cursor += tokenization::QwenToolSyntax::kCallOpen.size();
+        cursor += tokenization::TaggedToolSyntax::kCallOpen.size();
       continue;
     }
     cursor = marker_begin + scan.progress;
@@ -1875,7 +1860,8 @@ void ParseQwenCalls(
       for (const auto& parameter : syntax.parameters) {
         // Recovery resumes after the rejected parameter, not after the call.
         tokenization::ChatMessage::ToolArgument argument;
-        if (!InterpretQwenParameter(schema, properties, parameter, &argument)) {
+        if (!InterpretTaggedParameter(schema, properties, parameter,
+                                      &argument)) {
           cursor = marker_begin + parameter.progress;
           valid = false;
           break;
@@ -1899,7 +1885,7 @@ void ParseQwenCalls(
       // Arguments after a rejected parameter are never streamed.
       if (!complete && tentative && valid && syntax.unfinished) {
         const std::string name =
-            QwenParameterName(properties, syntax.unfinished->name);
+            TaggedParameterName(properties, syntax.unfinished->name);
         const auto* property = properties ? properties->find(name) : nullptr;
         if (syntax.unfinished->framed && !name.empty() &&
             (!property || StringOnly(*schema, *property)))
@@ -1974,16 +1960,10 @@ void ParseQwenCalls(
   }
 }
 
-// Counts the argument prefix accepted by the advertised schema. A
-// `string="false"` value that fails its declared type rejects the call, as for
-// Qwen. Streaming keeps only the arguments before that rejection; strings and
-// unknown parameters stay as the dialect wrote them.
-// The same check serves every scanned dialect (upstream ParseScannedCalls):
-// Inkling 2's argument records.
-template<class Argument>
+// A non-string argument outside its declared type ends the accepted prefix.
 std::size_t ScannedAcceptedArgumentCount(
     std::span<const tokenization::ChatTool> tools, std::string_view name,
-    std::span<const Argument> arguments) {
+    std::span<const tokenization::ChatMessage::ToolArgument> arguments) {
   const auto tool =
       std::ranges::find(tools, name, &tokenization::ChatTool::name);
   if (tool == tools.end())
@@ -2009,69 +1989,37 @@ std::size_t ScannedAcceptedArgumentCount(
   return arguments.size();
 }
 
-// Converts a scanned (Inkling 2) argument list to the shared API form.
-template<class Argument>
-std::vector<tokenization::ChatMessage::ToolArgument> ScannedArguments(
-    std::span<const Argument> arguments) {
-  std::vector<tokenization::ChatMessage::ToolArgument> converted;
-  converted.reserve(arguments.size());
-  for (const auto& argument : arguments)
-    converted.push_back({.name = argument.name,
-                         .value = argument.value,
-                         .is_string = argument.is_string});
-  return converted;
-}
-
-// Scanned calls (Inkling 2's), checked against the declared
-// schemas: a complete valid call is a call; with `partial`, the first
-// unfinished one streams what it has.
-template<class Scanned>
-void AcceptScannedCalls(std::vector<Scanned>& scanned,
-                        std::span<const tokenization::ChatTool> tools,
-                        std::vector<ParsedToolCall>* calls, bool partial) {
-  using Argument = typename decltype(Scanned::arguments)::value_type;
-  for (auto& invocation : scanned) {
-    const auto accepted = ScannedAcceptedArgumentCount(
-        tools, invocation.name,
-        std::span<const Argument>(invocation.arguments));
-    const auto arguments =
-        std::span<const Argument>(invocation.arguments).first(accepted);
-    const bool schema_valid = accepted == invocation.arguments.size();
-    const bool valid = invocation.valid && schema_valid;
-    if (valid && invocation.complete) {
-      ParsedToolCall call;
-      call.id = RandomId("call_");
-      call.name = std::move(invocation.name);
-      call.arguments = ScannedArguments(arguments);
-      calls->push_back(std::move(call));
-      continue;
-    }
-    if (!partial || invocation.name.empty())
-      continue;
-    ParsedToolCall call;
-    call.id = RandomId("call_");
-    call.name = std::move(invocation.name);
-    call.arguments = ScannedArguments(arguments);
-    if (invocation.unfinished && schema_valid)
-      PartialStringArgument(call, invocation.unfinished->name,
-                            invocation.unfinished->value);
-    if (!call.partial_arguments)
-      call.partial_arguments = ArgumentsPrefix(call);
-    calls->push_back(std::move(call));
-    break;
-  }
-}
-
-// Inkling 2's calls, read by its stream scanner and checked against the
-// declared schemas.
-void ParseInkling2Calls(
+void ParseBlockCalls(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
     std::vector<ParsedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
     bool partial = false) {
-  std::vector<::inkling2::text::dialect::Call> scanned;
-  models::inkling2::stream_dialect::Scan(text, &scanned, spans, partial);
-  AcceptScannedCalls(scanned, tools, calls, partial);
+  std::vector<tokenization::ScannedToolCall> scanned;
+  tokenization::JsonBlockToolDialect().scan(text, &scanned, spans, partial);
+  for (auto& invocation : scanned) {
+    const auto accepted = ScannedAcceptedArgumentCount(tools, invocation.name,
+                                                       invocation.arguments);
+    const bool schema_valid = accepted == invocation.arguments.size();
+    const bool complete =
+        invocation.valid && schema_valid && invocation.complete;
+    if (!complete && (!partial || invocation.name.empty()))
+      continue;
+    ParsedToolCall call;
+    call.id = RandomId("call_");
+    call.name = std::move(invocation.name);
+    invocation.arguments.resize(accepted);
+    call.arguments = std::move(invocation.arguments);
+    if (!complete) {
+      if (invocation.unfinished && schema_valid)
+        PartialStringArgument(call, invocation.unfinished->name,
+                              invocation.unfinished->value);
+      if (!call.partial_arguments)
+        call.partial_arguments = ArgumentsPrefix(call);
+    }
+    calls->push_back(std::move(call));
+    if (!complete)
+      break;
+  }
 }
 
 // Moves the thoughts content opened (ReasoningSpelling::repeats) from the
@@ -2239,13 +2187,13 @@ ParsedGeneration ParseGenerationOnce(
     // The outer envelope selects the format, as in llama.cpp's model parsers.
     // Scanning both dialects would turn a literal call inside an argument into
     // an additional API invocation.
-    if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
-      ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
-                     unfinished_reasoning_quote, partial);
-    else if (IsInkling2Markers(markers))
-      ParseInkling2Calls(text_from_tools, tools, &parsed.tool_calls, &spans,
-                         partial && !unfinished_reasoning_quote &&
-                             !quotes.content.UnclosedAt(marker));
+    if (text_from_tools.starts_with(tokenization::TaggedToolSyntax::kCallOpen))
+      ParseTaggedCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
+                       unfinished_reasoning_quote, partial);
+    else if (IsBlockMarkers(markers))
+      ParseBlockCalls(text_from_tools, tools, &parsed.tool_calls, &spans,
+                      partial && !unfinished_reasoning_quote &&
+                          !quotes.content.UnclosedAt(marker));
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2281,7 +2229,7 @@ ParsedGeneration ParseGenerationOnce(
     // complete calls, but do not expose an unfinished call as ordinary text.
     if (!parsed.tool_calls.empty() || !enforce_required) {
       // Text outside complete envelopes is content. Framing echoed directly
-      // after a call is removed, as for Qwen calls (#383).
+      // after a call is removed, as for tagged calls (#383).
       const std::string full = std::move(parsed.text);
       const auto old_spans = std::move(parsed.text_spans);
       std::string text;
@@ -2332,7 +2280,7 @@ ParsedGeneration ParseGenerationOnce(
 }
 
 // The first thought and the content, then any later thoughts the content
-// opened (ReasoningSpelling::repeats; a no-op for every dialect but Inkling's).
+// opened when the dialect supports repeated reasoning blocks.
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2403,7 +2351,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       (tool_only || marker == 0) && marker != std::string_view::npos &&
       !content.substr(marker).starts_with(
-          tokenization::QwenToolSyntax::kCallOpen)) {
+          tokenization::TaggedToolSyntax::kCallOpen)) {
     auto native = ParseGenerationOnce(
         content, TextGenerationBackend::InitialOutputState::kContent, tools,
         choice, enforce_required, markers, closers, quotes, partial,
@@ -2413,7 +2361,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
     return native;
   }
   constexpr std::string_view tool_start =
-      tokenization::QwenToolSyntax::kCallOpen;
+      tokenization::TaggedToolSyntax::kCallOpen;
   auto marker =
       tool_only ? EarliestMarker(content, markers, quotes.content) : 0;
   if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
@@ -2426,14 +2374,13 @@ ParsedGeneration ParseStructuredGenerationOnce(
   if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       !content.empty() && marker != std::string_view::npos &&
       (tool_only ||
-       // Inkling 2's text is no Qwen call (upstream: only dialects whose
-       // markup parses Qwen calls take this route).
-       (!IsInkling2Markers(markers) && content.starts_with(tool_start)) ||
+       // Block calls are parsed by their scanner.
+       (!IsBlockMarkers(markers) && content.starts_with(tool_start)) ||
        ToolMarkerPrefix(content, markers))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
-    ParseQwenCalls(content, tools, &call.tool_calls, quotes,
-                   tool_only ? &spans : nullptr, false, partial);
+    ParseTaggedCalls(content, tools, &call.tool_calls, quotes,
+                     tool_only ? &spans : nullptr, false, partial);
     if (tool_only) {
       const auto append = [&](std::string_view part) {
         call.text += part;
@@ -3996,10 +3943,9 @@ std::optional<HttpResponse> ParseAbliterationControl(
   };
   // One profile's settings (`direction_layer` ... `preserve_norm`) in
   // `source`, checked against that profile's geometry.
-  const auto parse_one = [&](const json::Value& source,
-                             const AbliterationInfo& info,
-                             models::qwen::AbliterationOverrides& parsed)
-      -> std::optional<HttpResponse> {
+  const auto parse_one =
+      [&](const json::Value& source, const AbliterationInfo& info,
+          adapt::AbliterationOverrides& parsed) -> std::optional<HttpResponse> {
     const auto layers = info.layers;
     parsed.profile = info.name;
     if (info.additive &&
@@ -4028,9 +3974,8 @@ std::optional<HttpResponse> ParseAbliterationControl(
         return std::optional<HttpResponse>{};
       const std::string field = std::string("'abliteration.") + name + "'";
       // Additive profiles (R5) take signed strengths.
-      const double high = info.additive
-                              ? models::qwen::kAbliterationMaxAddWeight
-                              : models::qwen::kAbliterationMaxWeight;
+      const double high = info.additive ? adapt::kAbliterationMaxAddWeight
+                                        : adapt::kAbliterationMaxWeight;
       const double low = info.additive ? -high : 0.0;
       const std::string range = info.additive ? "[-64, 64]" : "[0, 4]";
       const auto read = [&](const json::Value& item) {
@@ -4064,12 +4009,11 @@ std::optional<HttpResponse> ParseAbliterationControl(
       return error;
     if (const auto* kind = source.find("direction_kind")) {
       const auto parsed_kind =
-          kind->is_string()
-              ? models::qwen::ParseAbliterationDirectionKind(kind->str())
-              : std::nullopt;
+          kind->is_string() ? adapt::ParseAbliterationDirectionKind(kind->str())
+                            : std::nullopt;
       if (!parsed_kind ||
           std::ranges::find(info.direction_kinds,
-                            models::qwen::AbliterationDirectionKindName(
+                            adapt::AbliterationDirectionKindName(
                                 *parsed_kind)) == info.direction_kinds.end())
         return invalid(
             "'abliteration.direction_kind' must be one of the loaded "
@@ -4103,7 +4047,7 @@ std::optional<HttpResponse> ParseAbliterationControl(
           "'abliteration.profile' arrays name 2 or more loaded profiles");
     if (per_profile && !per_profile->is_object())
       return invalid("'abliteration.overrides' must be an object");
-    std::vector<models::qwen::AbliterationOverrides> set;
+    std::vector<adapt::AbliterationOverrides> set;
     for (const auto& item : profile->items()) {
       if (!item.is_string())
         return invalid("'abliteration.profile' names must be strings");
@@ -4114,7 +4058,7 @@ std::optional<HttpResponse> ParseAbliterationControl(
         if (other.profile == info->name)
           return invalid("abliteration profile '" + info->name +
                          "' named twice");
-      models::qwen::AbliterationOverrides parsed;
+      adapt::AbliterationOverrides parsed;
       const auto* own = per_profile ? per_profile->find(info->name) : nullptr;
       if (own) {
         if (!own->is_object())
@@ -4150,7 +4094,7 @@ std::optional<HttpResponse> ParseAbliterationControl(
   const auto info = backend.abliteration_profile(name);
   if (!info)
     return unknown(name);
-  models::qwen::AbliterationOverrides parsed;
+  adapt::AbliterationOverrides parsed;
   if (auto error = parse_one(*value, *info, parsed))
     return error;
   chat->abliteration = true;
@@ -5004,7 +4948,7 @@ std::optional<HttpResponse> ValidateContinuation(
                  "invalid_continue_final_message");
   if (chat.constrained_tools) {
     GenerationQuotes quotes;
-    const auto format = sampling::JsonConstraint::ToolFormat::kQwen;
+    const auto format = sampling::JsonConstraint::ToolFormat::kTaggedParameters;
     const auto prior = ParseStructuredGeneration(
         ContinuationPrefix(chat),
         chat.continue_final_reasoning

@@ -502,7 +502,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   // A disk prompt end reads what the ordinary capture would only where the
   // device retains rows: without retention (no KV pool) it would copy every
   // row to host memory, so that adapter keeps the ordinary capture. Rows of
-  // the components it does not retain (Flash-Next's token rows) are small.
+  // the components it does not retain, such as token IDs, are small.
   if (on_disk && cache->device_components.empty())
     return {};
   // Without a disk, a rewind point copies its completed rows only when its

@@ -26,7 +26,7 @@
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/session_mode.hpp"
-#include "src/models/qwen/native_pack.hpp"
+#include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/hc_mode.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"

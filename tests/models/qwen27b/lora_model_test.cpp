@@ -53,12 +53,12 @@
 #include <string_view>
 #include <vector>
 
-#include "src/cli/model_artifact.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
+#include "src/core/text/model_artifact.hpp"
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/hip/executor.hpp"

@@ -14,18 +14,16 @@
 #include <vector>
 
 #include "src/cli/arg_parser.hpp"
-#include "src/cli/hc_mode_option.hpp"
 #include "src/cli/lora_option.hpp"
-#include "src/cli/model_artifact.hpp"
-#include "src/cli/qwen_execution_policy_for.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/core/text/model_artifact.hpp"
+#include "src/families/qwen/chat_template.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -57,9 +55,7 @@ static void RegisterImageOptions(ArgParser& parser, PromptOptions& opt) {
   parser.AddFlag("", "--add-vision-id",
                  "Prefix image inputs with Picture N: in the chat template",
                  "Prompt", &opt.add_vision_id);
-  parser.AddOption("", "--mmproj", "PATH",
-                   "Qwen BF16 vision sidecar (auto-discovered beside model)",
-                   "Model", &opt.vision_model_path);
+  RegisterVisionSidecar(parser, opt.vision_model_path);
   parser.AddCustomOption(
       "", "--image", "PATH",
       "PNG/JPEG attached before text in the first user turn; repeat for "
@@ -88,8 +84,7 @@ static void AttachImages(const PromptOptions& opt,
 static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                                 std::string_view command) {
   // Model
-  parser.AddOption("-m", "--model", "PATH", "Path to GGUF model file", "Model",
-                   &opt.model_path);
+  RegisterTextModelPath(parser, opt.model_path);
   RegisterImageOptions(parser, opt);
 
   // Prompt & Formatting
@@ -113,99 +108,27 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
         &opt.display_prompt);
   }
   // Sampling
-  parser.AddOption("-n", "--max-tokens", "N",
-                   "Maximum number of new tokens to generate (default: 128)",
-                   "Sampling", &opt.max_tokens);
+  RegisterMaxTokens(parser, opt.max_tokens, "Sampling",
+                    "Maximum number of new tokens to generate (default: 128)");
   RegisterSamplingOptions(parser, &opt.sampling, "Sampling", true, true);
 
   // Reasoning
-  parser.AddOption("", "--think", "MODE",
-                   "Reasoning mode: on, off, or auto (default: model)",
-                   "Reasoning", &opt.reasoning_mode);
-  parser.AddOption("", "--reasoning-effort", "LEVEL",
-                   "Effort: auto, minimal, low, medium, high, xhigh, or max",
-                   "Reasoning", &opt.reasoning_effort);
-  parser.AddOption("", "--preserve-thinking", "MODE",
-                   "Replay prior reasoning: on, off, or auto", "Reasoning",
-                   &opt.preserve_thinking);
+  RegisterReasoningOptions(parser, opt.reasoning_mode, opt.reasoning_effort,
+                           opt.preserve_thinking, "Reasoning");
 
   // Speculative & Hardware
-  const auto parse_speculative_backend = [&opt](std::string_view,
-                                                std::string_view value,
-                                                std::string* error) -> bool {
-    if (value == "off") {
-      opt.speculative_backend.clear();
-    } else if (value == "dflash2" || value == "mtp") {
-      opt.speculative_backend = value;
-    } else {
-      if (error != nullptr)
-        *error = "Unknown speculative backend: " + std::string(value);
-      return false;
-    }
-    return true;
-  };
-  parser.AddCustomOption("", "--speculative", "MODE",
-                         "Draft backend: dflash2, mtp, or off", "Speculative",
-                         parse_speculative_backend);
-  parser.AddOption("", "--dflash-model", "PATH",
-                   "Qwen DFlash2 drafter GGUF (Qwen4 also: HF checkpoint)",
-                   "Speculative", &opt.dflash_model_path);
-  parser.AddOption(
-      "", "--draft-policy", "POLICY",
-      "DFlash2 block length: fixed or adaptive (default: adaptive)",
-      "Speculative", &opt.draft_policy);
-  parser.AddOption("", "--mtp-model", "PATH",
-                   "Path to quantized Qwen MTP draft head GGUF file",
-                   "Speculative", &opt.mtp_model_path);
-  parser.AddCustomOption(
-      "-d", "--draft-tokens", "N",
-      "Maximum speculative draft tokens evaluated per step (default: 7)",
-      "Speculative",
-      [&opt](std::string_view, std::string_view value,
-             std::string* error) -> bool {
-        std::uint32_t count = 0;
-        const auto [ptr, ec] =
-            std::from_chars(value.data(), value.data() + value.size(), count);
-        if (ec != std::errc{} || ptr != value.data() + value.size() ||
-            count == 0) {
-          if (error != nullptr) {
-            *error = "Invalid integer for draft-tokens: " + std::string(value);
-          }
-          return false;
-        }
-        opt.draft_tokens = count;
-        return true;
-      });
-
-  parser.AddCustomOption(
-      "", "--min-draft-tokens", "N", "Adaptive draft floor (default: 1)",
-      "Speculative",
-      [&opt](std::string_view, std::string_view value,
-             std::string* error) -> bool {
-        std::uint32_t count = 0;
-        const auto [ptr, ec] =
-            std::from_chars(value.data(), value.data() + value.size(), count);
-        if (ec != std::errc{} || ptr != value.data() + value.size() ||
-            count == 0) {
-          if (error != nullptr) {
-            *error =
-                "Invalid integer for min-draft-tokens: " + std::string(value);
-          }
-          return false;
-        }
-        opt.min_draft_tokens = count;
-        return true;
-      });
+  RegisterDraftOptions(parser, opt, DraftCommand::kPrompt);
 
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
-  RegisterHcModeOption(parser, &opt.hc_mode, "Model");
+  RegisterModelOption(parser, models::qwen4exp::kHcModeOption,
+                      [&opt](std::string_view value) {
+                        opt.hc_mode = models::qwen4exp::ParseHcMode(value);
+                      });
   RegisterLoraOption(parser, &opt.lora, "Model");
   parser.AddFlag("", "--cpu",
                  "Force CPU OpenMP execution fallback instead of GPU ROCm",
                  "Hardware", &opt.force_cpu);
-  parser.AddFlag("-v", "--verbose",
-                 "Print detailed timing, latency breakdown, and tok/s metrics",
-                 "General", &opt.verbose);
+  RegisterTimingOutput(parser, opt.verbose);
 
   if (command == "prompt") {
     parser.JoinPositionals(&opt.prompt_text);
@@ -402,7 +325,7 @@ std::shared_ptr<models::qwen4exp::Model> LoadFlashNextModel(
     std::cerr << "Unsupported Flash-Next chat template: " << error << '\n';
     return nullptr;
   }
-  const int kv_bits = FlashNextKvBits(opt.kv_cache_type);
+  const int kv_bits = SymmetricKvBits(opt.kv_cache_type);
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,

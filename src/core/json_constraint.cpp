@@ -35,8 +35,8 @@ constexpr std::size_t kMaxWork = 2000000;
 // Schema intersections one compiler may form (upstream #1388). Each
 // distributes sibling constraints into a copy of its operands, so a chain of
 // definitions that reference one another several times expands exponentially
-// before the rule limit can see it. Only the Inkling 2 tool route applies it,
-// so the grammars and errors of the other formats stay as they were.
+// before the rule limit can see it. Only the JSON-block tool grammar applies
+// it, so the grammars and errors of the other formats stay as they were.
 constexpr std::size_t kMaxConjunctions = 8 * kMaxRules;
 
 [[noreturn]] void Invalid(std::string_view message) {
@@ -319,7 +319,7 @@ private:
   }
 
 public:
-  // Qwen's native parameters (JsonConstraint::ToolFormat::kQwen).
+  // Compile the tagged-parameter grammar from the tool's declared schema.
   std::shared_ptr<const JsonConstraint> ToolParameters(
       bool best_effort = false) {
     ignore_unknown_keys_ = best_effort && !strict_;
@@ -340,7 +340,7 @@ public:
     const bool open = !strict_ && !ClosedProperties(*root, best_effort) &&
                       (root->contains("additionalProperties") ||
                        (best_effort && AdmitsExtraProperties(*root)));
-    // Qwen has no type flag for wildcard parameters. Unknown names are text
+    // Tagged parameters have no type flag for wildcard names. They are text
     // in its parser: emitting native tags would turn 1/true/null/[]/{} into
     // strings. Preserve JSON types instead of guessing from their spelling.
     if (open)
@@ -610,7 +610,7 @@ private:
     return suffix(suffix, 0);
   }
 
-  // One Qwen parameter of any name; its value is raw text.
+  // A tagged parameter of any name with a raw text value.
   std::uint32_t OpenToolParameter() {
     // Dynamic names must survive the native parser's trimming and cannot
     // contain tag/attribute delimiters. Values retain literal UTF-8 text.
@@ -1962,12 +1962,9 @@ std::shared_ptr<const JsonConstraint> SyntaxToolParameters(
 }  // namespace
 
 const JsonConstraint::ToolSyntax& JsonConstraint::Syntax(ToolFormat format) {
-  // Inkling 2 Mini as upstream's runner streams it (src/models/inkling2/
-  // stream_dialect.hpp MakeStreamToolDialect): the model writes
-  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":
-  // {...}}<|end_message|>; the grammar covers the call from the invoke token,
-  // whose JSON names the call once.
-  static const ToolSyntax inkling2{
+  // The stream wraps an invocation in a message header and end marker. The
+  // grammar begins at the invocation token followed by its JSON object.
+  static const ToolSyntax blocks{
       .open = "<|content_invoke_tool_json|>",
       .name_prefix = "{\"name\":\"",
       .name_suffix = "\",\"args\":",
@@ -1980,14 +1977,14 @@ const JsonConstraint::ToolSyntax& JsonConstraint::Syntax(ToolFormat format) {
       .values = {.whitespace = false, .sorted_keys = true},
       .reasoning_header = true,
   };
-  if (format == ToolFormat::kInkling2)
-    return inkling2;
+  if (format == ToolFormat::kJsonBlocks)
+    return blocks;
   throw std::invalid_argument("this tool format has no provider syntax");
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
     const json::Value& schema, bool strict, ToolFormat format) {
-  if (format == ToolFormat::kInkling2)
+  if (format == ToolFormat::kJsonBlocks)
     return SyntaxToolParameters(schema, strict, Syntax(format));
   // Ordinary agent tools may explicitly allow extra nested properties. Keep
   // their requirements/types and native framing without relaxing strict output
@@ -2009,7 +2006,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   auto& best_effort = validation.best_effort;
   const bool open_untyped =
       validation.open_untyped &&
-      !(format == ToolFormat::kQwen && HasPropertySchemas(schema));
+      !(format == ToolFormat::kTaggedParameters && HasPropertySchemas(schema));
   if (open_untyped) {
     grammar = OpenToolParameters(format);
   } else if (grammar && format != ToolFormat::kJson) {
@@ -2048,13 +2045,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
   if (format == ToolFormat::kJson)
     return Object();
-  if (format == ToolFormat::kInkling2)
+  if (format == ToolFormat::kJsonBlocks)
     return OpenSyntaxToolParameters(Syntax(format));
-  static const auto qwen = [] {
+  static const auto tagged_parameters = [] {
     const auto schema = json::Value::object();
     return JsonConstraintCompiler(schema, false).OpenToolParameters();
   }();
-  return qwen;
+  return tagged_parameters;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
@@ -2192,7 +2189,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // A JSON-shaped provider syntax (upstream #1013 BuildTools without tagged
   // arguments); null for the two formats built in here.
   const ToolSyntax* syntax =
-      format == ToolFormat::kInkling2 ? &Syntax(format) : nullptr;
+      format == ToolFormat::kJsonBlocks ? &Syntax(format) : nullptr;
   const std::string_view marker =
       syntax ? std::string_view(syntax->open) : "<tool_call>";
   const auto end =
@@ -2261,17 +2258,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return base;
   };
   const auto prose = plain_answer ? text(calls) : UINT32_MAX;
-  // As in llama.cpp's Qwen3-Coder parser, calls end the output: Qwen calls
-  // may follow each other, and no text may follow them. Text after a call is
-  // where echoed framing used to leak into content (#383, #438).
-  const bool qwen = format == ToolFormat::kQwen;
-  const bool ends_output = qwen || !plain_answer;
+  // Tagged calls may follow each other, but only whitespace may follow the
+  // final call. Otherwise echoed framing leaks into content (#383, #438).
+  const bool tagged = format == ToolFormat::kTaggedParameters;
+  const bool ends_output = tagged || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
   if (ends_output) {
     grammar->rules_.push_back({{}});
-    if (qwen) {
+    if (tagged) {
       const auto space = space_rule();
       grammar->rules_[after] = {{space}};
       if (parallel)

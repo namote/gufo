@@ -18,13 +18,13 @@
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/text_sampling_defaults.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/continuation_hooks.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/model_config.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>

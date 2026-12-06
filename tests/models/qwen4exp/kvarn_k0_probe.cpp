@@ -35,7 +35,7 @@
 
 #include "src/core/json.hpp"
 #include "src/core/session_mode.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "tests/support/kvarn_fake_quant.hpp"
 

@@ -190,12 +190,6 @@ struct SafetensorsFile {
 
 }  // namespace
 
-bool QwenDFlashWeights::IsSafetensors(const std::filesystem::path& path) {
-  std::error_code ec;
-  return std::filesystem::is_directory(path, ec) ||
-         path.extension() == ".safetensors";
-}
-
 std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromSafetensors(
     const std::filesystem::path& path, std::string* error_msg) {
   std::error_code ec;

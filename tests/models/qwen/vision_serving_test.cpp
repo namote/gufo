@@ -11,7 +11,9 @@
 #include "src/core/gguf_identity.hpp"
 #include "src/core/image.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/text_runner.hpp"
 #include "src/models/qwen4exp/engine.hpp"
+#include "src/models/qwen4exp/text_runner.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace {
@@ -394,10 +396,19 @@ int main(int argc, char** argv) {
       auto mode_cache = cache;
       if (!use_spec)
         mode_cache.draft_model_artifact_fingerprint.clear();
-      const bool loaded = flash ? backend->load(qfn, &error, context, 4, {}, {},
-                                                mode, mode_cache)
-                                : backend->load(qwen, &error, context, 4, {},
-                                                {}, mode, mode_cache);
+      const bool loaded = flash
+                              ? backend->load(gufo::server::BindTextModel(qfn),
+                                              {.max_context = context,
+                                               .session_count = 4,
+                                               .speculative_config = mode,
+                                               .disk_cache_config = mode_cache},
+                                              &error)
+                              : backend->load(gufo::server::BindTextModel(qwen),
+                                              {.max_context = context,
+                                               .session_count = 4,
+                                               .speculative_config = mode,
+                                               .disk_cache_config = mode_cache},
+                                              &error);
       Require(loaded, error);
       return backend;
     };

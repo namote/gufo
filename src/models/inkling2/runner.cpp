@@ -42,8 +42,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/core/adapt/abliteration.hpp"
+#include "src/core/logging.hpp"
 #include "src/ext/session_state.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
@@ -588,7 +588,7 @@ public:
   /// response formats are constrained and parsed in Inkling's own dialect.
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
       const override {
-    return sampling::JsonConstraint::ToolFormat::kInkling2;
+    return sampling::JsonConstraint::ToolFormat::kJsonBlocks;
   }
   /// A turn is a list of blocks: the model can think again after an answer
   /// block, which streams as a later thought (framing.hpp) and replays from
@@ -828,13 +828,13 @@ public:
     st.lookup.Clear();
     st.lookup.BeginRequest();
   }
-  [[nodiscard]] g::TextGenerationBackend::InitialOutputState InitialOutputState(
+  [[nodiscard]] g::OutputPhase InitialOutputState(
       const g::ChatRequest&) const override {
     // The prompt ends with the assistant header and the model chooses the
     // block: a thought, an answer or a call. No effort level turns thinking
     // off (level 0 is the minimum, per the model card), so reasoning "off"
     // only lowers the effort and the model may still think.
-    return g::TextGenerationBackend::InitialOutputState::kAuto;
+    return g::OutputPhase::kAuto;
   }
   [[nodiscard]] std::string Decode(
       std::span<const g::TextRunnerToken> tokens) const override {

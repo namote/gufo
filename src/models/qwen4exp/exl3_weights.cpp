@@ -11,7 +11,7 @@
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/safetensors_reader.hpp"
-#include "src/models/qwen/native_pack.hpp"
+#include "src/families/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {

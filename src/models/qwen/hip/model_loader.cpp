@@ -17,12 +17,12 @@
 #include "src/core/platform/prefault.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/families/qwen/chat_template.hpp"
+#include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen/adaptation.hpp"
-#include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/exl3_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/native_pack.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
 
 namespace gufo::hip {

@@ -54,13 +54,13 @@ if (ENGINE_ENABLE_HIP)
   # model and a long prompt file, so no CTest.
   add_executable(qwen27b_state_compare EXCLUDE_FROM_ALL state_compare.cpp)
   target_link_libraries(qwen27b_state_compare PRIVATE gufo_core
-    gufo_model_artifact hip::host)
+    gufo_text_models hip::host)
   # Model-level LoRA: every target kind against the CPU reference with
   # merged weights, stacking, mixed batches and the no-adapter path; needs a
   # model (--model MODEL [--reference GGUF]), so no CTest.
   add_executable(qwen27b_lora_model_test EXCLUDE_FROM_ALL lora_model_test.cpp)
   target_link_libraries(qwen27b_lora_model_test PRIVATE gufo_core
-    gufo_model_artifact hip::host)
+    gufo_text_models hip::host)
   add_executable(qwen27b_continuation_adapter_test EXCLUDE_FROM_ALL
     continuation_adapter_test.cpp continuation_fault.cpp)
   target_link_libraries(qwen27b_continuation_adapter_test PRIVATE gufo_core ${CMAKE_DL_LIBS})
@@ -82,7 +82,7 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen27b_abliteration_collect EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/qwen27b/abliteration/collect.cpp)
   target_link_libraries(qwen27b_abliteration_collect PRIVATE gufo_core
-    gufo_model_artifact)
+    gufo_text_models)
   add_qwen27b_test(qwen27b_exl3_reference_test exl3_reference_test.hip
     "hip;gpu;exl3;correctness")
   target_link_libraries(qwen27b_exl3_reference_test PRIVATE hip::host)
@@ -138,10 +138,9 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/persistence_identity.cpp)
-  target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_model_artifact
-    gufo_verification gufo_kv_cache_type gufo_qwen4exp gufo_cache_hip
+    ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
+  target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_text_models
+    gufo_verification gufo_qwen4exp gufo_cache_hip
     gufo_inkling2_runner hip::host)
   add_executable(inference_backend_gpu_test serving_test.cpp)
   target_link_libraries(inference_backend_gpu_test PRIVATE qwen_serving_test_support)

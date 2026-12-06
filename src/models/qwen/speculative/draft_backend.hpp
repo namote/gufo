@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 
 namespace gufo::sampling {
 class SamplerState;

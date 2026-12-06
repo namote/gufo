@@ -17,9 +17,9 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/models/qwen/chat_template.hpp"
-#include "src/models/qwen/control_tokens.hpp"
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/chat_template.hpp"
+#include "src/families/qwen/control_tokens.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 
 using gufo::ReasoningEffort;
 using gufo::ReasoningOptions;

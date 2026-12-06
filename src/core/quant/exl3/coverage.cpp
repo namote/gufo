@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "src/cli/serve/logging.hpp"
+#include "src/core/logging.hpp"
 
 namespace gufo::quant::exl3 {
 

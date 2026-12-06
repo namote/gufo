@@ -25,9 +25,9 @@
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/prefill_fp16.hpp"
-#include "src/models/qwen/vision/encoder.hpp"
+#include "src/families/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/exl3_weights.hpp"
-#include "src/models/qwen/vision/memory.hpp"
+#include "src/families/qwen/vision/memory.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {

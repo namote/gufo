@@ -1,3 +1,4 @@
+#include "src/families/qwen/draft_artifact.hpp"
 #ifndef GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 #define GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
 
@@ -15,11 +16,11 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/speculative/draft_backend.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -124,7 +125,7 @@ public:
       std::string* error_msg = nullptr);
 
   /// A drafter of any target: `path` is a DFlash-2 GGUF file or a Hugging
-  /// Face checkpoint (QwenDFlashWeights::IsSafetensors).
+  /// Face checkpoint (IsSafetensorsDraft).
   [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Create(
       const std::string& path, DFlashTargetBinding target,
       std::string* error_msg = nullptr);

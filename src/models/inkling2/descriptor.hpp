@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/text_model_runner.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 
 namespace gufo::models::inkling2 {

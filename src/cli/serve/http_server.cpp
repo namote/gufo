@@ -35,7 +35,6 @@
 #include "src/cli/serve/embedding_service.hpp"
 #include "src/cli/serve/embeddings_api.hpp"
 #include "src/cli/serve/image_api.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/responses_logprobs.hpp"
 #include "src/cli/serve/sampling_request.hpp"
@@ -48,6 +47,7 @@
 #include "src/core/chat/message.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/net.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
 #include "src/core/utf8.hpp"
@@ -1671,9 +1671,9 @@ void DescribeAbliterationProfile(const AbliterationInfo& info,
   // "suppress" (projection, strengths [0, max_strength]) or "add"
   // (steering, strengths [-max_strength, max_strength]).
   abliteration["mode"] = info.additive ? "add" : "suppress";
-  abliteration["max_strength"] = static_cast<double>(
-      info.additive ? models::qwen::kAbliterationMaxAddWeight
-                    : models::qwen::kAbliterationMaxWeight);
+  abliteration["max_strength"] =
+      static_cast<double>(info.additive ? adapt::kAbliterationMaxAddWeight
+                                        : adapt::kAbliterationMaxWeight);
 }
 
 /// One loaded logit-bias profile as /props lists it.
@@ -1724,14 +1724,13 @@ HttpResponse HandleProfileUpdate(const HttpRequest& req,
   const std::string name = req.path.substr(
       (abliteration ? kAbliterationProfilesPath : kLogitBiasProfilesPath)
           .size());
-  if (!models::qwen::ValidAbliterationProfileName(name))
+  if (!adapt::ValidAbliterationProfileName(name))
     return Err(400, "Bad Request",
                "a profile name is 1-64 letters, digits, '_', '-' or '.'",
                "invalid_request_error", "invalid_profile_name");
   const bool put = req.method == "POST";
-  const std::size_t limit = abliteration
-                                ? models::qwen::kAbliterationMaxProfileBytes
-                                : kMaxLogitBiasProfileBytes;
+  const std::size_t limit = abliteration ? adapt::kAbliterationMaxProfileBytes
+                                         : kMaxLogitBiasProfileBytes;
   if (put && req.body.size() > limit)
     return Err(413, "Payload Too Large", "profile body is too large",
                "invalid_request_error", "payload_too_large");
@@ -1776,7 +1775,7 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   if (const auto sessions = b.session_states().size(); sessions > 0) {
     resp["total_slots"] = sessions;
   }
-  // Gufo extension: Flash-Next's HyperConnection compute mode.
+  // Report the loaded HyperConnection compute mode when available.
   if (auto hc_mode = b.hc_mode(); !hc_mode.empty()) {
     resp["hc_mode"] = std::move(hc_mode);
   }
@@ -2709,7 +2708,7 @@ std::size_t HttpServer::BodyLimit(const HttpRequest& req) const {
       req.path.starts_with(kAbliterationProfilesPath) &&
       IsAuthorized(req, api_key_hash_))
     return std::max(options_.max_request_body_bytes,
-                    models::qwen::kAbliterationMaxProfileBytes);
+                    adapt::kAbliterationMaxProfileBytes);
   // A collection job carries its records; only an authorized one that much.
   if (options_.collection_jobs != nullptr && req.method == "POST" &&
       req.path == "/v1/abliteration/jobs" && IsAuthorized(req, api_key_hash_))

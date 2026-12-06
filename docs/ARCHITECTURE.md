@@ -50,16 +50,16 @@ Directories are not renamed for their own sake. `src/core` stays the runtime
 layer and `src/cli/serve` stays serving; code moves only when its stage
 (section 11) rewrites it anyway.
 
-**Replaces:** model headers included from serving (`inference_backend.hpp`,
-`openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
-`src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
-below (`src/models/inkling2/{descriptor,runner}.hpp`, `src/ext/text.hpp`,
-`src/core/quant/exl3/coverage.cpp`); models including each other (`qwen4exp`
-and `inkling2` include `src/models/qwen/...`;
-`src/kernels/rocm/session/abliteration_row.hpp` includes
-`src/models/qwen/abliteration.hpp`). `src/models/qwen` splits into the family
-(`src/families/qwen`: control tokens, chat templates, tokenizer, shared
-blocks) and the 27B model.
+Text runners consume `src/core/text/text_model_runner.hpp` and share chat
+requests in `src/core/chat`. The HTTP layer interprets the selected wire
+format. Models supply their streamed block parser and activation-collection
+recipe. The Qwen family owns the tokenizer, chat renderer, control tokens and
+vision prompt preparation.
+
+**Replaces:** remaining model-to-model dependencies in device execution and
+vision, and the kernel dependency from
+`src/kernels/rocm/session/abliteration_row.hpp` on
+`src/models/qwen/abliteration.hpp`.
 
 Upstream gufo reorganized along a similar layer direction after the fork
 point. That is noted, not followed: nothing is ported from it, and its
@@ -278,23 +278,15 @@ A missing field is a compile or load error, never a silent default.
 
 ## 8. Serving and the registry
 
-- `ModelEntry` in runtime: the architecture strings it accepts, a validator
-  for its own options and a factory returning a runner. Each model registers
-  one entry. One file lists the entries linked into the binary; it is the
-  only place that names models.
-- Serving loads through `Load(ModelSpec)`: a path, the common options and a
-  map of model options, which the CLI forwards without interpreting. The
-  registry finds the entry; the entry validates its own options.
-- All runners implement the one runner interface and use the component
-  cache. There is one way to integrate a model.
-- More than one model per process is not a goal now. The registry does not
-  prevent it; nothing is built for it.
+The linked text models are listed in CMake. Each model supplies a
+`TextModelFactory` with its GGUF architecture, native pack reader (when
+supported), storage formats, options and runner constructor. The build emits
+direct references to the entries so static linking retains each factory.
 
-**Replaces:** `InferenceBackend::load` with 17 parameters including
-`models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
-option-validation string chain in `inference_backend.cpp`; the 27B
-and Flash-Next runners inside `inference_backend.cpp` (5210 lines) move to
-their models; `src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
+Serving passes a `TextModelSpec` to the registry and installs the resulting
+runner in the component cache and scheduler. Preloaded models use the same
+installation path. Model-specific collection and profile updates use the
+scheduler's idle and between-step callbacks.
 
 ## 9. Limits are capacities
 

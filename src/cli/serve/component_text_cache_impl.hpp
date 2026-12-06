@@ -22,10 +22,10 @@
 #include <utility>
 
 #include "src/cache/disk_catalog.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/snapshot_pool.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/platform/os_info.hpp"
 
 namespace gufo::server {

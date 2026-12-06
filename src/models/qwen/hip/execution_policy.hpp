@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "src/core/text/storage.hpp"
+
 namespace gufo::hip {
 
 // Values are serialized in compact snapshots: append, never renumber.
@@ -257,5 +259,24 @@ constexpr QwenGraphRejection& operator|=(QwenGraphRejection& lhs,
 }
 
 }  // namespace gufo::hip
+
+namespace gufo::cli {
+
+/// Qwen3.8-27B executor storage for a resolved type; throws
+/// std::invalid_argument for a type it does not store.
+[[nodiscard]] hip::QwenKvCacheStorage QwenKvCacheStorageFor(KvCacheType type);
+
+/// Qwen executor storage for a resolved `--recurrent-state` type.
+[[nodiscard]] hip::QwenRecurrentStateStorage QwenRecurrentStateStorageFor(
+    RecurrentStateType type) noexcept;
+
+/// Production Qwen3.8-27B policy with the resolved KV and recurrent state
+/// storage; fp16 KV (or an empty type) with fp32 state is exactly
+/// QwenExecutionPolicy::Production().
+[[nodiscard]] hip::QwenExecutionPolicy QwenExecutionPolicyFor(
+    std::optional<KvCacheType> type,
+    RecurrentStateType recurrent = RecurrentStateType::kFp32);
+
+}  // namespace gufo::cli
 
 #endif  // GUFO_MODELS_QWEN_HIP_EXECUTION_POLICY_HPP_

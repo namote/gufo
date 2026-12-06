@@ -15,7 +15,7 @@
 #include <utility>
 
 #include "src/core/json_file.hpp"
-#include "src/models/qwen/control_tokens.hpp"
+#include "src/families/qwen/control_tokens.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {

@@ -9,7 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/chat/tool_dialect.hpp"
+#include "src/core/text/text_model_runner.hpp"
 
 namespace gufo::ext {
 
@@ -20,19 +21,8 @@ using tokenization::ChatRole;
 using tokenization::ChatTool;
 using ReasoningTags = server::TextModelRunner::ReasoningTags;
 
-struct ScannedToolArgument {
-  std::string name;
-  std::string value;
-  bool is_string{true};
-};
-
-struct ScannedToolCall {
-  std::string name;
-  std::vector<ScannedToolArgument> arguments;
-  std::optional<ScannedToolArgument> unfinished;
-  bool valid{false};
-  bool complete{false};
-};
+using tokenization::ScannedToolCall;
+using ScannedToolArgument = tokenization::ChatMessage::ToolArgument;
 
 }  // namespace gufo::ext
 

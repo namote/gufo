@@ -1,3 +1,4 @@
+#include "src/families/qwen/draft_artifact.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <bit>
@@ -338,7 +339,7 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     std::string* error_msg) {
   std::shared_ptr<const core::GgufReader> reader;
   std::optional<speculative::QwenDFlashWeights> raw_weights;
-  if (speculative::QwenDFlashWeights::IsSafetensors(path)) {
+  if (speculative::IsSafetensorsDraft(path)) {
     raw_weights =
         speculative::QwenDFlashWeights::LoadFromSafetensors(path, error_msg);
   } else {

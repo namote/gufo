@@ -96,8 +96,7 @@ inline void RegisterSamplingOptions(ArgParser& parser,
       group, &config->presence_penalty);
 }
 
-/// The serve-only Han-script scale and its scope. It needs a model's Han token
-/// set, which only the Qwen server runners build (SamplingConfig::han_tokens).
+/// Serve-only Han-script scaling requires a runner-provided Han token set.
 inline void RegisterHanScaleOption(ArgParser& parser,
                                    sampling::SamplingConfig* config,
                                    std::string_view group = "Sampling") {
@@ -107,7 +106,7 @@ inline void RegisterHanScaleOption(ArgParser& parser,
   parser.AddOption(
       "", "--han-scale", "X",
       "Multiply the probability of tokens that write CJK ideographs (Han) "
-      "by X in (0, 1]; Qwen 27B and Flash-Next (default: 1.0 = disabled)",
+      "by X in (0, 1] on supported models (default: 1.0 = disabled)",
       group, &config->han_scale);
   parser.AddCustomOption(
       "", "--han-scale-scope", "SCOPE",
@@ -128,9 +127,7 @@ inline void RegisterHanScaleOption(ArgParser& parser,
       });
 }
 
-/// The serve-only typical acceptance of sampled Flash-Next MTP and Inkling
-/// DSpark drafts (SamplingConfig::typical_acceptance). Off keeps the exact
-/// rule.
+/// Serve-only typical acceptance of sampled drafts. Off keeps the exact rule.
 inline void RegisterTypicalAcceptanceOption(
     ArgParser& parser, sampling::SamplingConfig* config,
     std::string_view group = "Sampling") {
@@ -141,8 +138,8 @@ inline void RegisterTypicalAcceptanceOption(
       "", "--typical-acceptance", "MODE",
       "Sampled speculative decoding also keeps typical rejected drafts "
       "after the reply's thinking: faster, but outputs no longer follow the "
-      "exact sampling distribution (Flash-Next MTP, Inkling DSpark): on or "
-      "off (default: off)",
+      "exact sampling distribution. On or off (default: off); requires a "
+      "runner with typical acceptance support.",
       group,
       [config](std::string_view, std::string_view value, std::string* error) {
         if (value == "on" || value == "off") {

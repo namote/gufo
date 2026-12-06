@@ -21,10 +21,10 @@
 #include <thread>
 #include <utility>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/snapshot_pool.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/logging.hpp"
 #include "tests/cache/fake_adapter.hpp"
 #include "tests/support/temporary_directory.hpp"
 

@@ -22,7 +22,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "tests/models/qwen27b/kvarn_session.hpp"
 #include "tests/support/kvarn_fake_quant.hpp"
 

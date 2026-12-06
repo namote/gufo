@@ -3,9 +3,9 @@
 #include "src/cli/serve/asr_service.hpp"
 #include "src/cli/serve/audio_stream.hpp"
 #include "src/cli/serve/audio_websocket.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/websocket.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging.hpp"
 #include "src/models/qwen3_asr/audio.hpp"
 
 namespace gufo::server {

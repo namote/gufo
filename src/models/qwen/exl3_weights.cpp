@@ -15,7 +15,7 @@
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/host_convert.hpp"
-#include "src/models/qwen/native_pack.hpp"
+#include "src/families/qwen/native_pack.hpp"
 
 namespace gufo::models::qwen_exl3 {
 namespace {

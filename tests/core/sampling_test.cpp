@@ -375,14 +375,14 @@ void TestReasoningBudgetFollowsGrammarEnd() {
          "a partial close still reasons and the budget forces the end, got " +
              spent);
 
-  const auto arguments =
-      JsonConstraint::ToolParameters(gufo::json::parse(R"({"type":"object",
+  const auto arguments = JsonConstraint::ToolParameters(
+      gufo::json::parse(R"({"type":"object",
         "properties":{"value":{"type":"string","const":"42"}},
         "required":["value"],"additionalProperties":false})"),
-                                     true, JsonConstraint::ToolFormat::kQwen);
+      true, JsonConstraint::ToolFormat::kTaggedParameters);
   const auto tools = JsonConstraint::WithReasoning(
       JsonConstraint::WithTools(nullptr, {{"record", arguments}}, true, false,
-                                JsonConstraint::ToolFormat::kQwen));
+                                JsonConstraint::ToolFormat::kTaggedParameters));
   const std::vector<std::string> native{
       "thinking", "</think>", "<tool_call>\n<function=record>\n",
       "<parameter=value>\n42\n</parameter>\n</function>\n</tool_call>", ""};

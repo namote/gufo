@@ -53,7 +53,7 @@
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"

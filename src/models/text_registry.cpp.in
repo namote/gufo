@@ -1,0 +1,17 @@
+@model_includes@
+namespace gufo::server {
+
+std::span<const TextModelFactory> TextModelEntries() {
+  static constexpr TextModelFactory entries[] = {
+@model_entries@  };
+  return entries;
+}
+
+const TextModelFactory* FindTextModelFactory(std::string_view architecture) {
+  for (const auto& entry : TextModelEntries()) {
+    if (entry.storage.architecture == architecture) return &entry;
+  }
+  return nullptr;
+}
+
+}  // namespace gufo::server

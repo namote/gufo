@@ -22,8 +22,8 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
-#include "src/models/qwen/control_tokens.hpp"
-#include "src/models/qwen/vision/prompt.hpp"
+#include "src/families/qwen/control_tokens.hpp"
+#include "src/families/qwen/vision/prompt.hpp"
 #include "tests/cli/fake_text_cache.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -996,7 +996,7 @@ void TestInkling2ConstrainedRequests() {
           markers_(markers),
           initial_(initial) {}
     Constraint::ToolFormat ToolFormat() const override {
-      return Constraint::ToolFormat::kInkling2;
+      return Constraint::ToolFormat::kJsonBlocks;
     }
     std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
     BuildConstraintVocabulary() const override {
@@ -1051,7 +1051,7 @@ void TestInkling2ConstrainedRequests() {
     std::optional<Constraint::ToolFormat> format;
     const auto constrained =
         gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
-    Expect(format == Constraint::ToolFormat::kInkling2,
+    Expect(format == Constraint::ToolFormat::kJsonBlocks,
            "the runner's format selects Inkling 2's dialect");
     if (choice == ChatRequest::ToolChoice::kNone) {
       Expect(!constrained && !sampling.constraint,
@@ -1153,10 +1153,10 @@ void TestServerInstructionsAreFraming() {
   const ConstraintRunner runner(
       gufo::sampling::JsonConstraint::ToolFormat::kJson);
   const ConstraintRunner native_runner(
-      gufo::sampling::JsonConstraint::ToolFormat::kQwen);
+      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters);
   for (const auto format :
-       {gufo::sampling::JsonConstraint::ToolFormat::kQwen,
-        gufo::sampling::JsonConstraint::ToolFormat::kInkling2}) {
+       {gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters,
+        gufo::sampling::JsonConstraint::ToolFormat::kJsonBlocks}) {
     const ConstraintRunner plain_runner(format);
     for (const bool json : {false, true}) {
       ChatRequest request;
@@ -1369,11 +1369,11 @@ void TestServerInstructionsAreFraming() {
           Expect(strict, "only strict schemas may be rejected");
           continue;
         }
-        Expect(
-            result &&
-                format == gufo::sampling::JsonConstraint::ToolFormat::kQwen &&
-                sampled.constraint,
-            "a native runner keeps native calls for every schema");
+        Expect(result &&
+                   format == gufo::sampling::JsonConstraint::ToolFormat::
+                                 kTaggedParameters &&
+                   sampled.constraint,
+               "a native runner keeps native calls for every schema");
         Expect(result->messages.front().framing_suffix.empty() &&
                    result->messages.front().content == "Be concise.",
                "a native runner adds no tool instruction to the prompt");

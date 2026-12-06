@@ -28,7 +28,7 @@
 #include "src/core/json.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 
 namespace qfn = gufo::models::qwen4exp;

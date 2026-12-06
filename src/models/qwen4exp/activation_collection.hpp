@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "src/core/text/collection.hpp"
 
 namespace gufo::tokenization {
 class QwenTokenizer;
@@ -22,12 +22,12 @@ class QwenTokenizer;
 
 namespace gufo::models::qwen4exp {
 
-enum class CollectionMode : std::uint8_t { kCollect, kAnswers, kSegments };
+using server::CollectionMode;
+using server::CollectionModeName;
+using server::CollectionPlan;
+using server::ParseCollectionMode;
+using server::ValidateCollectionRecord;
 
-/// "collect", "answers" or "segments"; nullopt for anything else.
-[[nodiscard]] std::optional<CollectionMode> ParseCollectionMode(
-    std::string_view name) noexcept;
-[[nodiscard]] std::string_view CollectionModeName(CollectionMode mode) noexcept;
 /// collect.cpp's session context per mode: 2048, 8192 or 24576 tokens.
 [[nodiscard]] std::uint32_t CollectionContext(CollectionMode mode) noexcept;
 /// The manifest's `template` and `readout` names.
@@ -37,23 +37,13 @@ enum class CollectionMode : std::uint8_t { kCollect, kAnswers, kSegments };
 /// The longest framed prompt in every mode.
 inline constexpr std::size_t kCollectionMaxPromptTokens = 2048;
 
-/// Checks one input record as collect.cpp does (id characters, group, pair,
-/// text, answer, thinking, segments and select), and that every record has
-/// the `split` of the first (`*split` empty before the first). Throws
-/// std::invalid_argument naming what is wrong.
-void ValidateCollectionRecord(CollectionMode mode, const json::Value& record,
-                              std::string* split);
-
-/// A record framed and tokenized: the prompt (thinking off for answers,
-/// thinking on for segments, the record's `thinking` for collect; medium
-/// effort) and, for answers and segments, the teacher-forced tokens.
-struct CollectionPlan {
-  std::vector<std::int32_t> prompt;
-  std::vector<std::int32_t> answer;
-  /// Segments: which answer rows (row j predicts answer token j) are
-  /// averaged; empty otherwise.
-  std::vector<bool> selected;
-  std::size_t selected_rows{0};
+class ActivationCollectionRunner : public server::CollectionRunner {
+public:
+  [[nodiscard]] server::CollectionRecipe Recipe(
+      CollectionMode mode) const final {
+    return {CollectionContext(mode), CollectionTemplate(mode),
+            CollectionReadoutName(mode)};
+  }
 };
 
 /// Frames and tokenizes a validated record as collect.cpp does. `context`

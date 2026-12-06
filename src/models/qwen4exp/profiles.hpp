@@ -37,7 +37,7 @@
 #include <optional>
 #include <string_view>
 
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/mtp_costs.hpp"
 
 namespace gufo::models::qwen4exp {

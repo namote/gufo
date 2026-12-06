@@ -14,7 +14,7 @@
 
 #include "src/cache/slot.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 #include "tests/models/qwen4exp/mtp_replay.hpp"

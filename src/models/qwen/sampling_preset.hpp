@@ -3,7 +3,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/text_sampling_defaults.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 
 namespace gufo::models::qwen {
 

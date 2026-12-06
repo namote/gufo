@@ -32,7 +32,7 @@
 #include "src/core/device_code_identity.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 
 namespace fs = std::filesystem;

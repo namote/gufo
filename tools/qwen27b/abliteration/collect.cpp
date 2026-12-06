@@ -14,15 +14,15 @@
 #include <string_view>
 #include <vector>
 
-#include "src/cli/model_artifact.hpp"
+#include "src/core/text/model_artifact.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/device_code_identity.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
 #include "src/models/qwen/abliteration.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/native_pack.hpp"
+#include "src/families/qwen/native_pack.hpp"
 
 namespace fs = std::filesystem;
 namespace json = gufo::json;

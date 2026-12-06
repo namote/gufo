@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/cli/kv_cache_type.hpp"
+#include "src/cli/text_options.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text_sampling_defaults.hpp"
@@ -18,7 +19,7 @@
 namespace gufo::cli {
 
 /// Options for `gufo prompt` and `gufo chat` execution.
-struct PromptOptions {
+struct PromptOptions : TextDraftOptions<> {
   std::string model_path;
   std::string vision_model_path;
   std::vector<std::string> image_paths;
@@ -36,12 +37,6 @@ struct PromptOptions {
   bool use_chat_template = true;
   bool verbose = false;
   bool force_cpu = false;
-  std::string speculative_backend;
-  std::string mtp_model_path;
-  std::string dflash_model_path;
-  std::string draft_policy;
-  std::uint32_t draft_tokens = 7;
-  std::uint32_t min_draft_tokens = 1;
   // Empty: the model default.
   std::optional<KvCacheType> kv_cache_type;
   // Flash-Next `--hc-mode`; empty: fp16. Other models reject a value.

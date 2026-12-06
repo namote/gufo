@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
