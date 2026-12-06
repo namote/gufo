@@ -278,6 +278,8 @@
 
           testSource = mkFilteredSource {
             directories = [
+              "archive/tools/exl3_quant/flash_next"
+              "archive/tools/steer/web"
               "cmake"
               "src"
               "tests"

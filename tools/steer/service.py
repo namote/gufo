@@ -248,7 +248,7 @@ def parse(body):
     return value
 
 
-WEB = Path(__file__).resolve().parent / 'web'
+WEB = Path(__file__).resolve().parents[2] / 'archive/tools/steer/web'
 WEB_TYPES = {'.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
              '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
              '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
@@ -259,7 +259,7 @@ WEB_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 
 
 
 def static_file(path):
-    """GET / and GET /web/FILE: the lab page's files in tools/steer/web/, as
+    """GET / and GET /web/FILE: the lab page's files in archive/tools/steer/web/, as
     (status, content type, bytes); None for every other path. Hidden names,
     `..`, backslashes and unknown file types are refused."""
     if path in ('', '/'):

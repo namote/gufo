@@ -152,7 +152,7 @@ python3 tools/docker/pinned_rocm101.py run --build-dir build/exl3-hc/capture-410
   --mount "$PWD/tools/exl3_quant/hc:/hc-tools:ro" --raw /usr/bin/env -- \
   PYTHONPATH=/build/source PYTHONDONTWRITEBYTECODE=1 /opt/venv/bin/python3 /hc-tools/build_capture.py
 python3 -m tools.exl3_quant.hc.prepare_inputs \
-  --calibration tools/exl3_quant/flash_next/c03-input-ids.safetensors \
+  --calibration archive/tools/exl3_quant/flash_next/c03-input-ids.safetensors \
   --holdout /home/m2on/projects/models/eval/flash-next/hc-holdout \
   --output /home/m2on/projects/models/eval/flash-next/hc-pilot-002
 ```

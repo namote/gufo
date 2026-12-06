@@ -19,7 +19,7 @@ import jobs  # noqa: E402
 import ops  # noqa: E402
 import service  # noqa: E402
 
-WEB = Path(__file__).resolve().parent / 'web'
+WEB = service.WEB
 
 
 class StaticRouteTest(unittest.TestCase):

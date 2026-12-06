@@ -10,10 +10,10 @@ build-time dependency, not vendored code (see
 
 | Path | Contents |
 | --- | --- |
-| [`flash_next/`](flash_next/) | The c03 production path: job drivers, container stages, recipe, calibration inputs and builders, head recovery, ngram, MTP calibration, final assembly, and their converter-environment tests |
+| [`flash_next/`](flash_next/) | The c03 production path: job drivers, container stages, calibration builders, head recovery, ngram, MTP calibration, final assembly, and their converter-environment tests |
 | [`kyojin/`](kyojin/) | The Kyojin pin (`pin.py`, `fetch_kyojin.sh`, `build_kyojin.sh`), the recorded runtime metadata (`runtime/`), and one serving-only patch |
 | [`hc/`](hc/README.md) | BF16-source HC Q8_0 calibration and code/scale refinement comparison; optional CPU checks, actual GPU collection and runtime qualification pending |
-| [`history/`](history/README.md) | Probes, diagnostics, abandoned candidates and validation scripts that no production receipt pins, kept as evidence |
+| [`archive/tools/exl3_quant/history/`](../../archive/tools/exl3_quant/history/README.md) | Probes, diagnostics, abandoned candidates and validation scripts that no production receipt pins, kept as evidence |
 | [`legacy/`](legacy/README.md) | Older gufo wrappers from the XQ/F3 work (`run_convert.py`, `provenance.py`, `check_pack.py`, `check_fn_pack.py`, `compare_qtensors.py`, `verify_hf_download.py`). None of them is on the c03 path |
 | `c02_to_caldata.py` | Builds a calibration tensor from the c02 corpus (the XQ path), tested by `test_c02_to_caldata.py` |
 | `test_*.py` | Hosted CPU tests (`exl3_quant_tools_test`), standard library only |
@@ -31,7 +31,10 @@ Use `git show <first commit>:<path>` for the frozen bytes.
 task files that the production receipts pin by sha256:
 `model-job-c03/FROZEN.json`, the full MTP input and decoder contracts, the MTP
 CPU evidence, and `ngram-full/FROZEN.json`. The drivers re-hash them before
-running, so all of them stay in `flash_next/`. That includes probes the
+running. The two calibration tensors and the recipe live in
+[`archive/tools/exl3_quant/flash_next/`](../../archive/tools/exl3_quant/flash_next/).
+For a historical replay, copy those three files into the task directory mounted
+at `/task` alongside the scripts. The active tree also holds probes the
 receipts pin, such as the capture-lean and capture-static screens and the MTP
 qualifiers, and the files those probes import. The hosted test checks that
 every pinned file is present and unchanged, except `native/capture-gram.so`

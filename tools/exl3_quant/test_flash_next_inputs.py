@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 FN = Path(__file__).resolve().parent / "flash_next"
+ARCHIVED = FN.parents[2] / "archive/tools/exl3_quant/flash_next"
 sys.path.insert(0, str(FN))
 
 RECIPE_SHA = "83bf62ada9550d0e50d9a913aecc6e4e2224eb567ecda72e08af301131b369c7"
@@ -32,7 +33,7 @@ def header(data: bytes) -> tuple[dict, int]:
 
 class Inputs(unittest.TestCase):
     def test_recipe(self):
-        path = FN / "b1-recipe.json"
+        path = ARCHIVED / "b1-recipe.json"
         self.assertEqual(sha256(path), RECIPE_SHA)
         recipe = json.loads(path.read_text())
         self.assertEqual(recipe["head_bits"], 8)
@@ -41,7 +42,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(dict(counts), {4: 73728, 5: 72, 6: 204, 8: 36})
 
     def test_c03_calibration(self):
-        st, js = FN / "c03-input-ids.safetensors", FN / "c03-input-ids.json"
+        st, js = ARCHIVED / "c03-input-ids.safetensors", FN / "c03-input-ids.json"
         self.assertEqual(sha256(js), C03_JSON_SHA)
         data = st.read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), C03_SHA)
@@ -68,7 +69,7 @@ class Inputs(unittest.TestCase):
             self.assertEqual(hashlib.sha256(data[base + a:base + b]).hexdigest(), s["token_sha256"], i)
 
     def test_c02_calibration(self):
-        data = (FN / "c02-input-ids.safetensors").read_bytes()
+        data = (ARCHIVED / "c02-input-ids.safetensors").read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), C02_SHA)
         head, _ = header(data)
         self.assertEqual(head["input_ids"]["dtype"], "I32")
@@ -89,7 +90,8 @@ class Pinned(unittest.TestCase):
         for rel, entry in files.items():
             if rel in NOT_TRACKED:
                 continue
-            path = FN / rel
+            path = (ARCHIVED if rel in {"b1-recipe.json", "c02-input-ids.safetensors",
+                                        "c03-input-ids.safetensors"} else FN) / rel
             self.assertTrue(path.is_file(), rel)
             if rel not in EDITED:
                 self.assertEqual(sha256(path), entry["sha256"], rel)
