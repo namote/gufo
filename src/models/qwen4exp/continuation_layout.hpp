@@ -12,6 +12,9 @@
 
 namespace gufo::models::qwen4exp {
 
+// Bump when a change in state encoding or arithmetic invalidates checkpoints.
+inline constexpr std::uint32_t kContinuationStateAbiVersion = 5;
+
 // State inventory shared by the adapter and its model-local capacity checks.
 // IDs refer to this representation, never to an allocation or serving slot.
 enum class ContinuationPart {

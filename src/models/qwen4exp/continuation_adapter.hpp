@@ -10,9 +10,9 @@
 namespace gufo::models::qwen4exp {
 
 // The caller supplies the complete artifact/tokenizer/template identity. The
-// adapter adds its state ABI, context and execution policy. Slots own public
-// model sessions, so the runner uses the same Sync/Decode API as legacy
-// serving.
+// adapter adds its state ABI, serialized geometry and execution policy. Slots
+// own public model sessions, so the runner uses the same Sync/Decode API as
+// legacy serving.
 class ContinuationAdapter final : public cache::SlotAdapterBase {
 public:
   ContinuationAdapter(std::shared_ptr<Model>, core::SessionMode,

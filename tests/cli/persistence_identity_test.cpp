@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,124 +14,60 @@
 #include "src/core/device_code_identity.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/platform/mapped_file.hpp"
-#include "src/models/qwen/chat_template.hpp"
 
 namespace {
 
 using gufo::core::FindElfSection;
 using gufo::server::QwenFlashNextCompatibilityIdentity;
 
-std::string Identity(std::string_view device_code,
-                     std::string_view hc_mode = "fp16",
-                     std::string_view recurrent_state = "fp32") {
-  const auto bytes = QwenFlashNextCompatibilityIdentity(
-      std::string(64, 'a'), std::string(64, 'b'), true, 8192, 7, 2,
-      "absolute-v1", true, recurrent_state == "fp16" ? 20 : 19, device_code,
-      hc_mode, recurrent_state);
-  return {bytes.begin(), bytes.end()};
-}
-
-// FP16 recurrent state payloads never restore into an FP32 server and back.
-void RecurrentStateChangesTheIdentity() {
-  const std::string code(64, '1');
-  const auto fp32 = Identity(code, "fp16", "fp32");
-  const auto fp16 = Identity(code, "fp16", "fp16");
-  // The FP32 identity is byte for byte the one written before
-  // --recurrent-state existed (c3b09033), so its retained states still match.
-  const std::string scheme(gufo::core::kNativeIdentityScheme);
-  const std::string expected_fp32 =
-      "schema=gufo-text-continuation-v2\n"
-      "model_kind=qwen38-flash-next\n"
-      "artifact_id=" +
-      scheme + ':' + std::string(64, 'a') +
-      "\n"
-      "tokenizer=embedded-in-artifact\n"
-      "chat_template=qwen38-reasoning-compiled-v3\n"
-      "chat_template_reference_sha256=" +
-      std::string(
-          gufo::tokenization::QwenChatTemplate::OfficialTemplateSha256()) +
-      "\n"
-      "state_abi=qwen38-flash-next-rocm-session-v1\n"
-      "payload_layout=qfn-rocm-session-snapshot-v19\n"
-      "device_code=sha256:" +
-      code +
-      "\n"
-      "context_tokens=8192\n"
-      "position_policy=absolute-v1\n"
-      "hc_mode=fp16\n"
-      "adapters=none\n"
-      "draft_backend=qfn-mtp-v1\n"
-      "draft_artifact_id=" +
-      scheme + ':' + std::string(64, 'b') +
-      "\n"
-      "draft_max_tokens=7\n"
-      "draft_cost_concurrency=2\n";
-  if (fp32 != expected_fp32 ||
-      fp16.find("hc_mode=fp16\nrecurrent_state=fp16\nadapters=none\n") ==
-          std::string::npos ||
-      fp16.find("payload_layout=qfn-rocm-session-snapshot-v20\n") ==
-          std::string::npos) {
-    std::cerr << "recurrent state is not part of the identity\n";
-    std::exit(1);
+void CheckContinuationIdentity() {
+  using namespace gufo::server;
+  const std::string artifact(64, 'a'), reference(64, 'b');
+  ContinuationIdentityFields fields{
+      .model_kind = "flash-next",
+      .artifact_scheme = gufo::core::kNativeIdentityScheme,
+      .artifact_fingerprint = artifact,
+      .template_id = "template",
+      .template_sha256 = reference,
+      .state_abi_version = 5,
+      .payload_version = 23,
+      .position_policy = "absolute-v1",
+      .hc_mode = "fp16",
+      .recurrent_state = "fp32"};
+  const DraftIdentity draft{"qfn-mtp-v1", artifact, 7};
+  const auto key = [&](auto fields) {
+    return QwenFlashNextCompatibilityIdentity(fields, draft);
+  };
+  const auto first = key(fields);
+  const std::string text(first.begin(), first.end());
+  const auto require = [](bool value) {
+    if (!value)
+      throw std::logic_error("incorrect continuation identity");
+  };
+  require(first == key(fields) &&
+          first != QwenFlashNextCompatibilityIdentity(fields, std::nullopt));
+  require(text.find("state_abi_version=5\n") != std::string::npos &&
+          text.find("device_code=") == std::string::npos &&
+          text.find("context_tokens=") == std::string::npos &&
+          text.find("concurrency=") == std::string::npos);
+  auto changed = fields;
+  changed.state_abi_version++;
+  require(first != key(changed));
+  for (auto field : {&ContinuationIdentityFields::model_kind,
+                     &ContinuationIdentityFields::template_id,
+                     &ContinuationIdentityFields::hc_mode,
+                     &ContinuationIdentityFields::recurrent_state}) {
+    changed = fields;
+    changed.*field = "other";
+    require(first != key(changed));
+    changed.*field = {};
+    try {
+      (void)key(changed);
+    } catch (const std::invalid_argument&) {
+      continue;
+    }
+    throw std::logic_error("missing identity field was accepted");
   }
-}
-
-// Each --hc-mode computes different states: none restores into another.
-void HcModeChangesTheIdentity() {
-  const std::string code(64, '1');
-  const auto fp16 = Identity(code, "fp16");
-  const auto q8 = Identity(code, "q8");
-  const auto calibrated = Identity(code, "q8-calibrated");
-  assert(fp16 != q8 && fp16 != calibrated && q8 != calibrated);
-  assert(fp16.find("hc_mode=fp16\n") != std::string::npos);
-  assert(q8.find("hc_mode=q8\n") != std::string::npos);
-  assert(calibrated.find("hc_mode=q8-calibrated\n") != std::string::npos);
-  assert(Identity(code, "q8") == q8);
-}
-
-// A kernel change alters the device code hash and with it the identity, so
-// disk states captured by older kernels no longer match.
-void DeviceCodeHashChangesTheIdentity() {
-  const std::string first(64, '1'), second(64, '2');
-  assert(Identity(first) == Identity(first));
-  assert(Identity(first) != Identity(second));
-  assert(Identity(first).find("device_code=sha256:" + first + "\n") !=
-         std::string::npos);
-  assert(Identity("").find("device_code=unknown\n") != std::string::npos);
-  assert(Identity("") != Identity(first));
-}
-
-// Qwen4 formats prompts with its own compiled template, so its persisted
-// states carry their own model kind and template id and never mix with
-// Qwen3.8 ones; the Qwen3.8 identity above is byte for byte unchanged.
-void ChatFamilyChangesTheIdentity() {
-  using gufo::tokenization::ChatTemplateFamily;
-  const std::string code(64, '1');
-  const auto qwen38 = Identity(code);
-  const auto bytes = QwenFlashNextCompatibilityIdentity(
-      std::string(64, 'a'), std::string(64, 'b'), true, 8192, 7, 2,
-      "absolute-v1", true, 19, code, "fp16", "fp32",
-      ChatTemplateFamily::kQwen4);
-  const std::string qwen4(bytes.begin(), bytes.end());
-  // The default family is Qwen3.8: the full identity, pinned byte for byte
-  // by RecurrentStateChangesTheIdentity, does not depend on spelling it.
-  const auto explicit38 = QwenFlashNextCompatibilityIdentity(
-      std::string(64, 'a'), std::string(64, 'b'), true, 8192, 7, 2,
-      "absolute-v1", true, 19, code, "fp16", "fp32",
-      ChatTemplateFamily::kQwen38);
-  assert(std::string(explicit38.begin(), explicit38.end()) == qwen38);
-  assert(qwen4 != qwen38);
-  assert(qwen4.find("model_kind=qwen4-35b-a3b\n") != std::string::npos);
-  assert(qwen4.find("chat_template=qwen4-chat-compiled-v1\n") !=
-         std::string::npos);
-  assert(qwen4.find(
-             "chat_template_reference_sha256=" +
-             std::string(
-                 gufo::tokenization::QwenChatTemplate::Qwen4TemplateSha256()) +
-             "\n") != std::string::npos);
-  assert(qwen38.find("chat_template=qwen38-reasoning-compiled-v3\n") !=
-         std::string::npos);
-  assert(qwen38.find("model_kind=qwen38-flash-next\n") != std::string::npos);
 }
 
 template<typename T>
@@ -213,10 +150,7 @@ int main(int argc, char** argv) {
     std::cout << (section ? gufo::crypto::Sha256Hex(*section) : "none") << '\n';
     return section ? 0 : 1;
   }
-  DeviceCodeHashChangesTheIdentity();
-  HcModeChangesTheIdentity();
-  ChatFamilyChangesTheIdentity();
-  RecurrentStateChangesTheIdentity();
+  CheckContinuationIdentity();
   FindsElfSections();
   ExecutableHashIsStable();
   std::cout << "persistence identity tests passed\n";

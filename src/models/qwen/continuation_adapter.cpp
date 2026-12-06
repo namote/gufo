@@ -300,8 +300,7 @@ ContinuationAdapter::ContinuationAdapter(
     for (unsigned i = 0; i < 8; ++i)
       identity_.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
   };
-  put(2);
-  put(context);
+  put(kContinuationStateAbiVersion);
   put(policy.Fingerprint());
   const auto& c = model_->GetConfig();
   for (auto value :
@@ -330,9 +329,10 @@ ContinuationAdapter::ContinuationAdapter(
            layer});
     };
     add(ContinuationPart::kDraftMetadata, kContinuationMetadataBytes);
-    const auto ring_bytes = std::size_t{std::min(context_, d.sliding_window)} *
-                            dc.num_key_value_heads * dc.head_dim *
-                            sizeof(float);
+    const auto ring_rows = std::min(context_, d.sliding_window);
+    put(ring_rows);
+    const auto ring_bytes = std::size_t{ring_rows} * dc.num_key_value_heads *
+                            dc.head_dim * sizeof(float);
     for (std::uint32_t layer = 0; layer < d.num_layers; ++layer) {
       add(ContinuationPart::kDraftKey, ring_bytes, layer);
       add(ContinuationPart::kDraftValue, ring_bytes, layer);

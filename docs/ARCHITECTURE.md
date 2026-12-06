@@ -259,18 +259,16 @@ built by it from named fields:
 
 - registry model id (required; no default), artifact fingerprint, template id;
 - state layout version and K/V format, supplied by the model as fields;
-- the hash of the kernel objects this model's plans launch, derived from the
-  plans, not a hand-kept list and not the whole binary;
+- an explicit model state ABI version, bumped for incompatible arithmetic
+  or encoding changes, and the geometry of the bytes actually retained;
 - the session's add-term identity (adapter names, scales, profile hashes);
 - draft provider id and artifact when one is loaded.
 
 A missing field is a compile or load error, never a silent default.
 
-**Replaces:** `src/cli/serve/persistence_identity.cpp` (`kQwen4 ?
-"qwen4-35b-a3b" : "qwen38-flash-next"`, `adapters=none`, whole-binary
-`device_code`), `inkling2/runner.cpp` `BuildIdentity`, the identity strings
-in `inkling2/descriptor.hpp`. Existing disk caches are invalidated once when
-this lands.
+**Replaces:** the remaining per-runner identity assembly, including
+`inkling2/runner.cpp` `BuildIdentity` and the strings in
+`inkling2/descriptor.hpp`, moves to the registry-backed generator.
 
 ## 8. Serving and the registry
 

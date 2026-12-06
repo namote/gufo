@@ -245,7 +245,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
     for (unsigned i = 0; i < 4; ++i)
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
   };
-  put(4);  // Block-aligned retained chunks, including offset KVarN records.
+  put(kContinuationStateAbiVersion);
   put(model_->Kvarn());
   put(model_->Kvarn() ? model_->KvarnBits() : 16);
   put(model_->Kvarn() ? hip::kKvarnGroupTokens : 0);
@@ -253,11 +253,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   // Capture the arithmetic and recurrent storage of this model.
   put(Session::SnapshotPayloadVersion(model_->RecurrentState(),
                                       model_->Kvarn()));
-  put(context);
+  put(layout_.RawCapacity());
   put(mode == core::SessionMode::kSpeculative);
   put(model_->executor_->max_speculative());
-  put(model_->PrefillCapacity());
-  put(model_->DecodeConcurrency());
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
 }

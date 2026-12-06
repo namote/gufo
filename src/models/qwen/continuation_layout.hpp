@@ -16,6 +16,9 @@
 
 namespace gufo::models::qwen {
 
+// Bump when a change in state encoding or arithmetic invalidates checkpoints.
+inline constexpr std::uint32_t kContinuationStateAbiVersion = 3;
+
 enum class ContinuationPart {
   kMetadata,
   kLogits,

@@ -622,7 +622,7 @@ bool DiskCacheEnabled(const TextDiskCacheConfig& config) noexcept {
 
 std::vector<std::uint8_t> QwenCompatibilityIdentity(
     std::string_view artifact_fingerprint,
-    std::string_view draft_artifact_fingerprint, std::uint32_t max_context,
+    std::string_view draft_artifact_fingerprint,
     const hip::QwenExecutionPolicy& execution_policy, bool speculative,
     const speculative::SpeculativeOptions& speculative_options) {
   if (!IsSha256Hex(artifact_fingerprint)) {
@@ -645,7 +645,8 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
            << "chat_template=qwen38-reasoning-compiled-v3\n"
            << "chat_template_reference_sha256="
            << tokenization::QwenChatTemplate::OfficialTemplateSha256() << '\n'
-           << "state_abi=" << state_abi << "-component-v2\n"
+           << "state_abi=" << state_abi << "-component-v"
+           << models::qwen::kContinuationStateAbiVersion << '\n'
            << "payload_layout=qwen-component-v2\n"
            // Older learned boundaries could keep logits from an earlier
            // prefix. Their payload has no readiness tag to distinguish them.
@@ -664,7 +665,6 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
            << hip::QwenRecurrentStateStorageName(
                   execution_policy.recurrent_state_storage)
            << '\n'
-           << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
            << "rope_window_policy=qwen-gguf-config-v1\n"
            << "adapters=none\n";
@@ -1298,7 +1298,7 @@ public:
       const bool speculative = dflash_model_ != nullptr;
       persistence_ = TextRunnerPersistenceDescriptor{
           .compatibility_identity = QwenCompatibilityIdentity(
-              artifact_fingerprint, draft_artifact_fingerprint, max_context_,
+              artifact_fingerprint, draft_artifact_fingerprint,
               execution_policy_, speculative, speculative_options_),
           .payload_version = kQwenComponentPayloadVersion,
       };
@@ -1307,8 +1307,7 @@ public:
       std::ostringstream identity;
       identity << "schema=gufo-process-qwen-component-v2\n"
                << "model_instance=" << model_.get() << '\n'
-               << "draft_instance=" << dflash_model_.get() << '\n'
-               << "context_tokens=" << max_context_ << '\n';
+               << "draft_instance=" << dflash_model_.get() << '\n';
       const auto canonical = identity.str();
       component_identity_.assign(canonical.begin(), canonical.end());
     }
@@ -2120,7 +2119,7 @@ public:
                           std::uint32_t max_context, bool use_mtp,
                           std::uint32_t max_draft_tokens,
                           std::string artifact_fingerprint = {},
-                          std::string mtp_fingerprint = {},
+                          std::string draft_fingerprint = {},
                           std::size_t kv_pool_bytes = 0)
       : model_(std::move(model)),
         max_context_(max_context),
@@ -2152,44 +2151,49 @@ public:
     // lifetime is an exact process-local identity; durable caches still
     // require the validated full artifact fingerprints below.
     if (!artifact_fingerprint.empty()) {
-      // Flash-Next always embeds device code: an empty hash means it could
-      // not be read, and disk states of other kernel builds would match.
-      const auto& device_code = core::ExecutableDeviceCodeSha256();
-      if (device_code.empty())
-        Logger::Warn("cache",
-                     "event=device_code_identity status=unknown reason="
-                     "unreadable_executable: disk checkpoints are not tied to "
-                     "this build's kernels");
-      else
-        Logger::Info("cache",
-                     "event=device_code_identity sha256=" + device_code);
+      const auto& traits = models::qwen4exp::Traits(model_->config().profile);
+      const auto payload = models::qwen4exp::Session::SnapshotPayloadVersion(
+          model_->RecurrentState(), model_->Kvarn());
+      std::optional<DraftIdentity> draft;
+      if (use_mtp_) {
+        DraftIdentity provider{.fingerprint = draft_fingerprint,
+                               .max_tokens = max_draft_tokens_};
+        if (model_->HasMtp())
+          provider.backend = "qfn-mtp-v1";
+        else if (model_->HasDFlash())
+          provider.backend = "dflash2-gfx1151-v1";
+        draft = provider;
+      }
       persistence_ = TextRunnerPersistenceDescriptor{
           .compatibility_identity = QwenFlashNextCompatibilityIdentity(
-              artifact_fingerprint, use_mtp_ ? mtp_fingerprint : std::string{},
-              use_mtp_, max_context_, max_draft_tokens_,
-              model_->DecodeConcurrency(),
-              models::qwen4exp::RopePositionPolicy(
-                  model_->config().rope_scaling),
-              model_->IsNativeExl3(),
-              models::qwen4exp::Session::SnapshotPayloadVersion(
-                  model_->RecurrentState(), model_->Kvarn()),
-              device_code, models::qwen4exp::HcModeName(model_->hc_mode()),
-              models::qwen4exp::rocm::GdnStateFormatName(
-                  model_->RecurrentState()),
-              ChatFamily()),
-          .payload_version = models::qwen4exp::Session::SnapshotPayloadVersion(
-              model_->RecurrentState(), model_->Kvarn()),
+              {.model_kind = traits.name,
+               .artifact_scheme = model_->IsNativeExl3()
+                                      ? core::kNativeIdentityScheme
+                                      : core::kGgufIdentityScheme,
+               .artifact_fingerprint = artifact_fingerprint,
+               .template_id = tokenization::QwenChatTemplate::TemplateIdOf(
+                   traits.chat_family),
+               .template_sha256 =
+                   tokenization::QwenChatTemplate::ReferenceSha256Of(
+                       traits.chat_family),
+               .state_abi_version =
+                   models::qwen4exp::kContinuationStateAbiVersion,
+               .payload_version = payload,
+               .position_policy = models::qwen4exp::RopePositionPolicy(
+                   model_->config().rope_scaling),
+               .hc_mode = models::qwen4exp::HcModeName(model_->hc_mode()),
+               .recurrent_state = models::qwen4exp::rocm::GdnStateFormatName(
+                   model_->RecurrentState())},
+              draft),
+          .payload_version = payload,
       };
       component_identity_ = persistence_->compatibility_identity;
     } else {
       std::ostringstream identity;
       identity << "schema=gufo-process-text-continuation-v1\n"
                << "model_instance=" << model_.get() << '\n'
-               << "context_tokens=" << max_context_ << '\n'
                << "mtp=" << use_mtp_ << '\n'
                << "draft_max_tokens=" << max_draft_tokens_ << '\n'
-               << "draft_cost_concurrency=" << model_->DecodeConcurrency()
-               << '\n'
                << "hc_mode=" << models::qwen4exp::HcModeName(model_->hc_mode())
                << '\n';
       if (model_->RecurrentState() ==
