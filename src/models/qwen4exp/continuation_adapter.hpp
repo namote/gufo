@@ -1,8 +1,6 @@
 #ifndef GUFO_MODELS_QWEN4EXP_CONTINUATION_ADAPTER_HPP_
 #define GUFO_MODELS_QWEN4EXP_CONTINUATION_ADAPTER_HPP_
 
-#include <mutex>
-
 #include "src/cache/slot_adapter.hpp"
 #include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
@@ -99,9 +97,6 @@ private:
   /// pooled blocks, or positions of the trunk or draft block.
   [[nodiscard]] static std::uint32_t FrontierRows(const rocm::Session& native,
                                                   ContinuationPart part);
-  [[nodiscard]] cache::Completion Transfer(
-      State&, bool load, cache::Stream&,
-      const std::function<void(gufo::hip::TransferStream&)>&);
   [[nodiscard]] Region RowRegion(State&, const ContinuationComponent&,
                                  cache::Rows first, cache::Rows end) const;
   [[nodiscard]] cache::Rows BlockRows(const ContinuationComponent&) const;

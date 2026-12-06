@@ -32,6 +32,8 @@ public:
   SnapshotTransfer(const SnapshotTransfer&) = delete;
   SnapshotTransfer& operator=(const SnapshotTransfer&) = delete;
 
+  [[nodiscard]] hipStream_t Native() const noexcept { return stream_; }
+
   void Copy(void* destination, const void* source, std::size_t bytes,
             hipMemcpyKind kind = hipMemcpyDeviceToHost) {
     Enqueue(destination, source, bytes, kind);

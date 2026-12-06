@@ -5,7 +5,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -25,9 +24,6 @@ public:
   Inkling2Slot(Inkling2CacheAdapter& adapter, cache::MutationGuard& guard,
                std::unique_ptr<Session> session);
   ~Inkling2Slot() override;
-  [[nodiscard]] bool IsValid() const noexcept override {
-    return !restoring && !failed;
-  }
   [[nodiscard]] Session& session() { return *session_; }
   [[nodiscard]] const Session& session() const { return *session_; }
   void BeforeWrite(std::size_t first, std::size_t end) override;
@@ -57,7 +53,6 @@ private:
   /// Rows the engine has finished writing as of the last synchronization
   /// (RetainRows exposes pages to other streams only after their writes).
   std::atomic<cache::Rows> synced_rows{0};
-  mutable std::mutex restore_mutex;
   StateMeta meta{};
   std::vector<float> logits;
   /// Window states being restored (component index -> kWindowStateBytes),

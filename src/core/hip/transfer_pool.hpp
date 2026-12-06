@@ -7,7 +7,7 @@
 #include <functional>
 #include <memory>
 
-#include "src/cache/stream.hpp"
+#include "src/cache/slot_adapter.hpp"
 
 namespace gufo::hip {
 namespace detail {
@@ -39,6 +39,21 @@ private:
   friend class TransferPool;
   explicit TransferStream(std::shared_ptr<detail::TransferLease>);
   std::shared_ptr<detail::TransferLease> lease_;
+};
+
+class TransferSlot : public cache::AsyncRestoreSlot {
+public:
+  TransferSlot(cache::MutationGuard& guard, hipStream_t destination,
+               std::shared_ptr<void> owner)
+      : AsyncRestoreSlot(guard),
+        destination_(destination),
+        owner_(std::move(owner)) {}
+  cache::Completion Transfer(bool load, cache::Stream&,
+                             const std::function<void(TransferStream&)>&);
+
+private:
+  hipStream_t destination_;
+  std::shared_ptr<void> owner_;
 };
 
 class TransferPool {

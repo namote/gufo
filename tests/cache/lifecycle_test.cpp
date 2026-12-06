@@ -3,12 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <latch>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
 
 #include "src/cache/identity.hpp"
+#include "src/cache/slot_adapter.hpp"
 #include "tests/cache/fake_adapter.hpp"
 
 using namespace gufo::cache;
@@ -28,6 +31,36 @@ public:
   bool reject{false};
   unsigned releases{0};
 };
+
+// Hold submit between publication and installing the completion. A boundary
+// drain on another thread must wait there, then settle the load exactly once.
+void DrainDuringSubmission() {
+  Guard guard;
+  AsyncRestoreSlot slot(guard);
+  FakeStream stream(true);
+  std::latch published(1), resume(1), draining(1);
+  auto submission = std::async(std::launch::async, [&] {
+    return slot.Submit(true, stream, [&] {
+      published.count_down();
+      resume.wait();
+      return stream.Submit([] { return TransferResult::kFailed; });
+    });
+  });
+  published.wait();
+  auto drain = std::async(std::launch::async, [&] {
+    draining.count_down();
+    slot.Drain();
+  });
+  draining.wait();
+  const bool blocked = drain.wait_for(std::chrono::milliseconds(30)) ==
+                       std::future_status::timeout;
+  resume.count_down();
+  drain.get();
+  auto signal = submission.get();
+  if (!blocked || slot.pending || !slot.failed || !signal.Ready() ||
+      signal.Wait() != TransferResult::kFailed)
+    throw std::logic_error("drain did not settle the published load");
+}
 
 void ReleaseAfterRefusal() {
   FakeAdapter adapter;
@@ -161,6 +194,7 @@ void GuardMustSettlePreservation() {
 }  // namespace
 
 int main() {
+  DrainDuringSubmission();
   ReleaseAfterRefusal();
   CapturePinsAndDestruction();
   HostPreservation(false);

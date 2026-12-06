@@ -1,9 +1,6 @@
 #ifndef GUFO_MODELS_QWEN_CONTINUATION_ADAPTER_HPP_
 #define GUFO_MODELS_QWEN_CONTINUATION_ADAPTER_HPP_
 
-#include <atomic>
-#include <mutex>
-
 #include "src/cache/slot_adapter.hpp"
 #include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
@@ -124,9 +121,6 @@ private:
   [[nodiscard]] const State& As(const cache::Slot&) const;
   [[nodiscard]] const ContinuationComponent& Component(
       cache::ComponentId) const;
-  [[nodiscard]] cache::Completion Transfer(
-      State&, bool load, cache::Stream&,
-      const std::function<void(gufo::hip::TransferStream&)>&);
   [[nodiscard]] cache::Completion TransferRows(State&,
                                                const ContinuationComponent&,
                                                bool load, cache::Rows first,

@@ -16,6 +16,79 @@ bool Covered(RestoreSlot::Coverage& ranges, std::size_t end) {
 }
 }  // namespace
 
+struct AsyncRestoreSlot::Job {
+  AsyncRestoreSlot* owner;
+  bool load;
+  std::optional<cache::Completion> completion;
+  std::optional<TransferResult> result;
+  mutable std::mutex mutex;
+  // Never blocks: a job locked by its submit counts as unsettled.
+  bool Settled() const noexcept {
+    const std::unique_lock lock(mutex, std::try_to_lock);
+    return lock.owns_lock() && result.has_value();
+  }
+  bool Ready() const noexcept {
+    const std::lock_guard lock(mutex);
+    return result || completion->Ready();
+  }
+  TransferResult Wait() noexcept {
+    const std::lock_guard lock(mutex);
+    if (!result) {
+      result = completion->Wait();
+      completion.reset();
+      if (load && *result == TransferResult::kFailed)
+        owner->failed = true;
+      --owner->pending;
+    }
+    return *result;
+  }
+};
+class AsyncRestoreSlot::Signal final : public cache::CompletionSignal {
+public:
+  explicit Signal(std::shared_ptr<Job> job) : job_(std::move(job)) {}
+  bool Ready() const noexcept override { return job_->Ready(); }
+  TransferResult Wait() noexcept override { return job_->Wait(); }
+
+private:
+  std::shared_ptr<Job> job_;
+};
+
+Completion AsyncRestoreSlot::Submit(bool load, Stream& stream,
+                                    const std::function<Completion()>& submit) {
+  auto job = std::make_shared<Job>();
+  job->owner = this;
+  job->load = load;
+  auto signal = std::make_unique<Signal>(job);
+  // Drain can reach this job as soon as it is listed. Publish pending and
+  // hold the job lock until either the completion or the failure is stored.
+  const std::lock_guard submitting(job->mutex);
+  {
+    const std::lock_guard lock(jobs_mutex_);
+    std::erase_if(jobs_,
+                  [](const auto& previous) { return previous->Settled(); });
+    jobs_.push_back(job);
+    ++pending;
+  }
+  try {
+    job->completion.emplace(submit());
+  } catch (...) {
+    (void)stream.Synchronize();
+    job->result = TransferResult::kFailed;
+    if (load)
+      failed = true;
+    --pending;
+    throw;
+  }
+  return Completion(std::move(signal));
+}
+
+void AsyncRestoreSlot::Drain() noexcept {
+  const std::lock_guard lock(jobs_mutex_);
+  for (const auto& job : jobs_)
+    (void)job->Wait();
+  jobs_.clear();
+}
+
 SlotAdapterBase::SlotAdapterBase(Identity identity)
     : identity_(std::move(identity)) {
   if (identity_.empty())

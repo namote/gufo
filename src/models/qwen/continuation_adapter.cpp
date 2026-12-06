@@ -53,7 +53,6 @@ std::byte* KvLayerBase(const hip::QwenGpuArena& arena,
          layer * arena.KvLayerPitchRows() * component.descriptor.row_bytes;
 }
 using cache::Rows;
-using cache::TransferResult;
 void Check(hipError_t result) {
   if (result != hipSuccess)
     throw std::runtime_error(hipGetErrorString(result));
@@ -98,13 +97,13 @@ std::vector<KvarnRingSegment> KvarnRingSegments(void* fp16_rows,
 }
 }  // namespace
 
-class ContinuationAdapter::State final : public cache::RestoreSlot,
+class ContinuationAdapter::State final : public gufo::hip::TransferSlot,
                                          public ContinuationHooks {
 public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
-        std::unique_ptr<hip::QwenGpuExecutor> executor,
+        std::shared_ptr<hip::QwenGpuExecutor> executor,
         std::unique_ptr<hip::QwenDFlashGpuDraftBackend> draft)
-      : RestoreSlot(guard),
+      : TransferSlot(guard, executor->arena_.stream, executor),
         adapter(adapter),
         executor(std::move(executor)),
         draft(std::move(draft)) {
@@ -115,44 +114,8 @@ public:
       this->draft->executor_->continuation_hooks_ = this;
     }
   }
-  struct Job {
-    State* owner;
-    bool load;
-    std::optional<cache::Completion> completion;
-    std::optional<TransferResult> result;
-    mutable std::mutex mutex;
-    bool Settled() const noexcept {
-      const std::lock_guard lock(mutex);
-      return result.has_value();
-    }
-    bool Ready() const noexcept {
-      const std::lock_guard lock(mutex);
-      return result || completion->Ready();
-    }
-    TransferResult Wait() noexcept {
-      const std::lock_guard lock(mutex);
-      if (!result) {
-        result = completion->Wait();
-        completion.reset();
-        if (load && *result == TransferResult::kFailed)
-          owner->failed = true;
-        --owner->pending;
-      }
-      return *result;
-    }
-  };
-  class Signal final : public cache::CompletionSignal {
-  public:
-    explicit Signal(std::shared_ptr<Job> job) : job_(std::move(job)) {}
-    bool Ready() const noexcept override { return job_->Ready(); }
-    TransferResult Wait() noexcept override { return job_->Wait(); }
-
-  private:
-    std::shared_ptr<Job> job_;
-  };
   ~State() override {
-    for (const auto& job : jobs)
-      (void)job->Wait();
+    Drain();
     BeforeRelease();
     if (draft) {
       draft->continuation_hooks_ = nullptr;
@@ -162,7 +125,7 @@ public:
     executor->vision_input_.continuation_hooks_ = nullptr;
   }
   bool IsValid() const noexcept override {
-    return guarding || (!restoring && !failed && !executor->reset_failure_);
+    return guarding || (RestoreSlot::IsValid() && !executor->reset_failure_);
   }
   bool ExecutionComplete() const noexcept override {
     return hipStreamQuery(executor->arena_.stream) == hipSuccess &&
@@ -301,8 +264,6 @@ public:
   bool prefill_logits{};
   bool logits_valid{}, verification{}, guarding{}, invalidating{},
       native_restoring{}, validating{};
-  std::mutex jobs_mutex;
-  std::vector<std::shared_ptr<Job>> jobs;
   // Per logical KV block during a restore: rows copied in, or a retained
   // pool block mapped (copies then go to a private copy of it).
   enum class Restored : std::uint8_t { kNone, kCopied, kMapped };
@@ -591,39 +552,6 @@ void ContinuationAdapter::PrepareRestore(
     state.draft_features.assign(components_.back().descriptor.state_bytes,
                                 std::byte{});
 }
-cache::Completion ContinuationAdapter::Transfer(
-    State& state, bool load, cache::Stream& stream,
-    const std::function<void(hip::TransferStream&)>& submit) {
-  auto& native = dynamic_cast<hip::TransferStream&>(stream);
-  // Restore through the exclusively leased destination session. A pooled
-  // transfer stream can be queued behind another session's cancelled prefill.
-  // The stream lease keeps this executor alive through completion and cleanup.
-  if (load)
-    native.BindTo(state.executor->arena_.stream, state.executor);
-  auto job = std::make_shared<State::Job>();
-  job->owner = &state;
-  job->load = load;
-  auto signal = std::make_unique<State::Signal>(job);
-  {
-    const std::lock_guard lock(state.jobs_mutex);
-    std::erase_if(state.jobs,
-                  [](const auto& previous) { return previous->Settled(); });
-    state.jobs.push_back(job);
-  }
-  ++state.pending;
-  try {
-    submit(native);
-    job->completion.emplace(native.Complete());
-  } catch (...) {
-    (void)native.Synchronize();
-    job->result = TransferResult::kFailed;
-    --state.pending;
-    if (load)
-      state.failed = true;
-    throw;
-  }
-  return cache::Completion(std::move(signal));
-}
 
 cache::Completion ContinuationAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
@@ -682,7 +610,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     metadata.logits = static_cast<std::uint32_t>(frontier.logits.size());
     metadata.pending = static_cast<std::uint32_t>(frontier.pending.size());
     std::ranges::copy(frontier.pending, metadata.tokens.begin());
-    return Transfer(state, false, stream, [&](hip::TransferStream&) {
+    return state.Transfer(false, stream, [&](hip::TransferStream&) {
       std::ranges::fill(bytes, std::byte{});
       const auto copy = [&](const void* data, std::size_t start,
                             std::size_t length) {
@@ -711,7 +639,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     std::memcpy(host.data(), &header, sizeof(header));
     const auto segments =
         KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements);
-    return Transfer(state, false, stream, [&](hip::TransferStream& transfer) {
+    return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
       constexpr auto kHead = kContinuationKvarnHeaderBytes;
       const auto end = offset + bytes.size();
       if (offset < kHead)
@@ -753,7 +681,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     if (valid > total)
       throw std::logic_error(
           "Qwen draft pending features exceed component capacity");
-    return Transfer(state, false, stream, [&](hip::TransferStream&) {
+    return state.Transfer(false, stream, [&](hip::TransferStream&) {
       std::ranges::fill(bytes, std::byte{});
       if (offset < valid)
         std::memcpy(bytes.data(),
@@ -770,7 +698,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     const auto valid =
         total / draft.history_capacity_ *
         std::min(draft.injected_context_len_, draft.history_capacity_);
-    return Transfer(state, false, stream, [&](hip::TransferStream& transfer) {
+    return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
       // The copy overwrites valid ring bytes. Only the unused tail needs
       // canonical zeros, including when a piece straddles that boundary.
       const auto copied =
@@ -782,7 +710,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
                                       copied, transfer.Native()));
     });
   }
-  return Transfer(state, false, stream, [&](hip::TransferStream& transfer) {
+  return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
     if (bytes.empty())
       return;
     if (!source)
@@ -829,13 +757,13 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     auto& arena = state.executor->arena_;
     if (component.part == ContinuationPart::kKvarnTail) {
       {
-        const std::lock_guard lock(state.jobs_mutex);
+        const std::lock_guard lock(state.restore_mutex);
         state.coverage[id.value - 1].emplace_back(offset,
                                                   offset + bytes.size());
       }
       const auto segments =
           KvarnRingSegments(arena.kvarn_.d_rows, arena.kvarn_.plane_elements);
-      return Transfer(state, true, stream, [&](hip::TransferStream& transfer) {
+      return state.Transfer(true, stream, [&](hip::TransferStream& transfer) {
         constexpr auto kHead = kContinuationKvarnHeaderBytes;
         const auto end = offset + bytes.size();
         if (offset < kHead)
@@ -885,10 +813,10 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
                    : draft.d_injected_v_[component.layer];
     }
     {
-      const std::lock_guard lock(state.jobs_mutex);
+      const std::lock_guard lock(state.restore_mutex);
       state.coverage[id.value - 1].emplace_back(offset, offset + bytes.size());
     }
-    return Transfer(state, true, stream, [&](hip::TransferStream& transfer) {
+    return state.Transfer(true, stream, [&](hip::TransferStream& transfer) {
       if (bytes.empty())
         return;
       if (is_host)
@@ -937,7 +865,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
         bytes.size() != (end - first) * row)
       throw std::invalid_argument("invalid Qwen row restore");
     {
-      const std::lock_guard lock(state.jobs_mutex);
+      const std::lock_guard lock(state.restore_mutex);
       state.coverage[id.value - 1].emplace_back(first * row, end * row);
     }
     if (!RetainsRows(id))
@@ -953,7 +881,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
     const auto layer_bytes = arena.KvLayerPitchRows() * row;
     std::vector<std::pair<Rows, Rows>> copies;
     {
-      const std::lock_guard lock(state.jobs_mutex);
+      const std::lock_guard lock(state.restore_mutex);
       for (Rows r = first; r < end;) {
         const auto logical =
             static_cast<std::uint32_t>(r >> hip::kKvBlockShift);
@@ -985,7 +913,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
       }
     }
     auto* layer_base = KvLayerBase(arena, component, model_->GetConfig());
-    return Transfer(state, true, stream, [&](hip::TransferStream& transfer) {
+    return state.Transfer(true, stream, [&](hip::TransferStream& transfer) {
       for (const auto& [copy_first, copy_end] : copies)
         for (const auto& run : KvRuns(arena, copy_first, copy_end))
           Check(hip::CopySnapshotToDevice(
@@ -1082,7 +1010,7 @@ cache::Completion ContinuationAdapter::TransferRows(
     auto* rows = reinterpret_cast<std::byte*>(arena.kvarn_.d_rows);
     const std::size_t plane_bytes =
         arena.kvarn_.plane_elements * sizeof(std::uint16_t);
-    return Transfer(state, load, stream, [&](hip::TransferStream& transfer) {
+    return state.Transfer(load, stream, [&](hip::TransferStream& transfer) {
       for (Rows r = first; r < end;) {
         const auto fp16_row = static_cast<std::uint32_t>(r);
         const Rows n = end - r;
@@ -1109,7 +1037,7 @@ cache::Completion ContinuationAdapter::TransferRows(
   auto* native = pooled ? nullptr
                         : reinterpret_cast<std::byte*>(arena.d_kv_cache) +
                               (plane + layer) * context_ * row;
-  return Transfer(state, load, stream, [&](hip::TransferStream& transfer) {
+  return state.Transfer(load, stream, [&](hip::TransferStream& transfer) {
     if (first == end)
       return;
     const auto direction = load ? hipMemcpyDefault : hipMemcpyDeviceToHost;

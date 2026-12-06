@@ -110,6 +110,18 @@ private:
 };
 }  // namespace
 
+cache::Completion TransferSlot::Transfer(
+    bool load, cache::Stream& stream,
+    const std::function<void(TransferStream&)>& copy) {
+  auto& native = dynamic_cast<TransferStream&>(stream);
+  return Submit(load, native, [&] {
+    if (load)
+      native.BindTo(destination_, owner_);
+    copy(native);
+    return native.Complete();
+  });
+}
+
 TransferStream::TransferStream(std::shared_ptr<detail::TransferLease> lease)
     : lease_(std::move(lease)) {}
 TransferStream::~TransferStream() {

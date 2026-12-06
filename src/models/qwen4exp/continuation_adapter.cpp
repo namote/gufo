@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
@@ -19,7 +20,6 @@
 namespace gufo::models::qwen4exp {
 namespace {
 using cache::Rows;
-using cache::TransferResult;
 void Check(hipError_t result) {
   if (result != hipSuccess)
     throw std::runtime_error(hipGetErrorString(result));
@@ -43,54 +43,20 @@ static_assert(offsetof(Metadata, abliteration) == 156 &&
 static_assert(sizeof(Metadata) <= kContinuationMetadataBytes);
 }  // namespace
 
-class ContinuationAdapter::State final : public cache::RestoreSlot,
+class ContinuationAdapter::State final : public gufo::hip::TransferSlot,
                                          public ContinuationHooks {
 public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
-        std::unique_ptr<Session> session)
-      : RestoreSlot(guard), adapter(adapter), session(std::move(session)) {
+        std::unique_ptr<Session> session,
+        const std::shared_ptr<hip::SnapshotTransfer>& restore)
+      : TransferSlot(guard, restore->Native(), restore),
+        adapter(adapter),
+        session(std::move(session)) {
     this->session->continuation_hooks_ = this;
     this->session->session_->continuation_hooks_ = this;
   }
-  struct Job {
-    State* owner;
-    bool load;
-    std::optional<cache::Completion> completion;
-    std::optional<TransferResult> result;
-    mutable std::mutex mutex;
-    // Never blocks: a job locked by its submit counts as unsettled.
-    bool Settled() const noexcept {
-      const std::unique_lock lock(mutex, std::try_to_lock);
-      return lock.owns_lock() && result.has_value();
-    }
-    bool Ready() const noexcept {
-      const std::lock_guard lock(mutex);
-      return result || completion->Ready();
-    }
-    TransferResult Wait() noexcept {
-      const std::lock_guard lock(mutex);
-      if (!result) {
-        result = completion->Wait();
-        completion.reset();
-        if (load && *result == TransferResult::kFailed)
-          owner->failed = true;
-        --owner->pending;
-      }
-      return *result;
-    }
-  };
-  class Signal final : public cache::CompletionSignal {
-  public:
-    explicit Signal(std::shared_ptr<Job> job) : job_(std::move(job)) {}
-    bool Ready() const noexcept override { return job_->Ready(); }
-    TransferResult Wait() noexcept override { return job_->Wait(); }
-
-  private:
-    std::shared_ptr<Job> job_;
-  };
   ~State() override {
-    for (const auto& job : jobs)
-      (void)job->Wait();
+    Drain();
     BeforeRelease();
     session->continuation_hooks_ = nullptr;
     session->session_->continuation_hooks_ = nullptr;
@@ -98,7 +64,7 @@ public:
       (void)hipEventDestroy(written);
   }
   bool IsValid() const noexcept override {
-    return !restoring && !failed && (guarding || session->IsValid());
+    return RestoreSlot::IsValid() && (guarding || session->IsValid());
   }
   void BeforeExecution() override {
     if (!IsValid() || pending || checkpoint)
@@ -237,8 +203,6 @@ public:
   hipEvent_t written{nullptr};
   bool unrecorded{true};
   bool guarding{false}, invalidating{false};
-  std::mutex jobs_mutex;
-  std::vector<std::shared_ptr<Job>> jobs;
   enum class Restored { kNone, kMapped, kCopied };
   std::vector<Restored> restored_blocks;
   std::array<std::byte, kContinuationMetadataBytes> metadata{};
@@ -345,11 +309,7 @@ void ContinuationAdapter::PrefillThrough(cache::Slot& slot,
       ~BoundaryScope() {
         // The checkpoint arena may be reused by the next native pass. Even a
         // rejected consumer must finish reading it before leaving this scope.
-        {
-          const std::lock_guard lock(state.jobs_mutex);
-          for (const auto& job : state.jobs)
-            (void)job->Wait();
-        }
+        state.Drain();
         state.checkpoint = nullptr;
         state.guarding = guarding;
       }
@@ -373,7 +333,10 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
   auto session = model_->CreateSession(mode_, context_, &error, kv_pool_);
   if (!session)
     throw std::runtime_error(error);
-  return std::make_unique<State>(*this, guard, std::move(session));
+  // Execution uses a model-wide stream. Keep restores off peer prefills
+  // and graph captures with one nonblocking stream owned by this slot.
+  return std::make_unique<State>(*this, guard, std::move(session),
+                                 std::make_shared<hip::SnapshotTransfer>());
 }
 std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
     const cache::Slot& slot) const {
@@ -561,43 +524,6 @@ void ContinuationAdapter::PrepareRestore(
   state.session->logits_.resize(model_->VocabSize());
 }
 
-cache::Completion ContinuationAdapter::Transfer(
-    State& state, bool load, cache::Stream& stream,
-    const std::function<void(gufo::hip::TransferStream&)>& submit) {
-  auto& hip_stream = dynamic_cast<gufo::hip::TransferStream&>(stream);
-  auto job = std::make_shared<State::Job>();
-  job->owner = &state;
-  job->load = load;
-  auto signal = std::make_unique<State::Signal>(job);
-  // Hold the job's lock from before publication until it has a completion or
-  // a result: a boundary scope on another thread may Wait on it as soon as it
-  // is listed. Readers lock jobs_mutex, then a job's mutex; taking jobs_mutex
-  // here while holding this job's mutex cannot deadlock, since no reader can
-  // reach this job before it is listed, and submit takes neither lock.
-  const std::lock_guard job_lock(job->mutex);
-  {
-    const std::lock_guard lock(state.jobs_mutex);
-    // A job still being submitted elsewhere is not settled; skip it rather
-    // than wait for its submit while holding jobs_mutex.
-    std::erase_if(state.jobs,
-                  [](const auto& previous) { return previous->Settled(); });
-    state.jobs.push_back(job);
-  }
-  ++state.pending;
-  try {
-    submit(hip_stream);
-    job->completion.emplace(hip_stream.Complete());
-  } catch (...) {
-    (void)hip_stream.Synchronize();
-    job->result = TransferResult::kFailed;
-    --state.pending;
-    if (load)
-      state.failed = true;
-    throw;
-  }
-  return cache::Completion(std::move(signal));
-}
-
 ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
     State& state, const ContinuationComponent& component, bool loading) const {
   auto& session = *state.session;
@@ -764,8 +690,8 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto region = PrivateRegion(state, component, false);
   if (component.part == ContinuationPart::kMetadata)
     region.pieces = {{host_metadata.data(), 0, host_metadata.size(), true}};
-  return Transfer(
-      state, false, stream, [&](gufo::hip::TransferStream& transfer) {
+  return state.Transfer(
+      false, stream, [&](gufo::hip::TransferStream& transfer) {
         // Pieces overwrite their ranges. Clear only uncovered bytes, which
         // serialize as zeros: clearing the whole recycled copy on the host
         // dominated capture time.
@@ -837,11 +763,11 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
       throw std::invalid_argument("invalid qwen4exp private piece");
     const auto region = PrivateRegion(state, component, true);
     {
-      const std::lock_guard lock(state.jobs_mutex);
+      const std::lock_guard lock(state.restore_mutex);
       state.coverage[id.value - 1].emplace_back(offset, offset + bytes.size());
     }
-    return Transfer(
-        state, true, stream, [&](gufo::hip::TransferStream& transfer) {
+    return state.Transfer(
+        true, stream, [&](gufo::hip::TransferStream& transfer) {
           for (const auto& piece : region.pieces) {
             const auto first = std::max(offset, piece.offset);
             const auto end =
@@ -890,8 +816,8 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
       first > end || end > rows || bytes.size() != (end - first) * row)
     throw std::invalid_argument("invalid qwen4exp row capture");
   const auto region = RowRegion(state, component, first, end);
-  return Transfer(
-      state, false, stream, [&](gufo::hip::TransferStream& transfer) {
+  return state.Transfer(
+      false, stream, [&](gufo::hip::TransferStream& transfer) {
         for (const auto& piece : region.pieces) {
           if (piece.host)
             std::memcpy(bytes.data() + piece.offset, piece.pointer,
@@ -1010,7 +936,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
       throw std::invalid_argument("invalid qwen4exp row restore");
     Region region;
     {
-      const std::lock_guard lock(state.jobs_mutex);
+      const std::lock_guard lock(state.restore_mutex);
       state.coverage[id.value - 1].emplace_back(first * row, end * row);
       if (!RetainsRows(id)) {
         region = RowRegion(state, component, first, end);
@@ -1053,8 +979,8 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
         }
       }
     }
-    return Transfer(
-        state, true, stream, [&](gufo::hip::TransferStream& transfer) {
+    return state.Transfer(
+        true, stream, [&](gufo::hip::TransferStream& transfer) {
           for (const auto& piece : region.pieces) {
             if (piece.host)
               std::memcpy(piece.pointer, bytes.data() + piece.offset,
