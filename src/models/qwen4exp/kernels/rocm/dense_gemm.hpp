@@ -134,27 +134,44 @@ struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 256> {
   unsigned tokens, rows, channels, checkpoint;
   __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
     constexpr unsigned history_rows = hip::recurrent::kSsmConvTaps - 1;
-    for (unsigned i = threadIdx.x; i < kStoreTokens * kStoreRows;
-         i += blockDim.x) {
+    using Channels = float __attribute__((ext_vector_type(4)));
+    // The convolution shape rule aligns both row strides and the QKV/Z split.
+    for (unsigned i = threadIdx.x * 4; i < kStoreTokens * kStoreRows;
+         i += blockDim.x * 4) {
       const unsigned local = i / kStoreRows, col = i % kStoreRows;
       const unsigned t = t0 + local, r = r0 + col;
       if (t >= tokens || r >= rows)
         continue;
-      const float current = values[Index(local, col)];
+      const auto current =
+          *reinterpret_cast<const Channels*>(values + Index(local, col));
       if (r >= channels || local < history_rows ||
           local >= kStoreTokens - history_rows || t + history_rows >= tokens ||
           (t < checkpoint && t + history_rows >= checkpoint))
-        raw[std::size_t(t) * rows + r] = current;
+        __builtin_memcpy(raw + std::size_t(t) * rows + r, &current,
+                         sizeof(current));
       if (r < channels && (!t0 || local >= history_rows)) {
-        const float4 w = *reinterpret_cast<const float4*>(taps + size_t(r) * 4);
         const auto preceding = [&](unsigned age) {
-          return local >= age
-                     ? values[Index(local - age, col)]
-                     : history[size_t(history_rows + local - age) * channels +
-                               r];
+          if (local >= age)
+            return *reinterpret_cast<const Channels*>(values +
+                                                      Index(local - age, col));
+          Channels packed;
+          __builtin_memcpy(
+              &packed,
+              history + size_t(history_rows + local - age) * channels + r,
+              sizeof(packed));
+          return packed;
         };
-        filtered[size_t(t) * channels + r] = hip::recurrent::Conv4Value(
-            w, preceding(3), preceding(2), preceding(1), current);
+        const auto x0 = preceding(3), x1 = preceding(2), x2 = preceding(1);
+        Channels result;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto w =
+              *reinterpret_cast<const float4*>(taps + size_t(r + j) * 4);
+          result[j] =
+              hip::recurrent::Conv4Value(w, x0[j], x1[j], x2[j], current[j]);
+        }
+        __builtin_memcpy(filtered + size_t(t) * channels + r, &result,
+                         sizeof(result));
       }
     }
   }

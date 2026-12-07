@@ -6778,3 +6778,36 @@ The K16 accumulation chain, launch count and 128-token LDS allocation of
 and spills. The F32 CPU reference for half-rounded operands matched exactly,
 including a 131-column F16 output and a partial second slab. Real LDS stalls,
 gate/up versus down attribution and GPU model quality remain unmeasured.
+
+### 10j Flash-Next GGUF pp2048, QKVZ convolution epilogue
+
+The supplied serial traces total 728 → 861 ms for dense F16 projection.
+In the 10i comparison, keeping QKVZ in one launch and overlapping the
+gate projection raised the subtotals from 801 to 861 ms and improved normal
+throughput. The two reverted trials raised routed kernel time from 935 to
+989 ms and dense tiled time from 801 to 868 ms respectively.
+
+QKVZ has 16,384 output rows, K2560 and 2,048 tokens. The 256 × 128 tile
+gives 40 QKV row tiles, 24 Z row tiles and 16 token tiles. The
+`1700ab736` and shared G=2 rasters enumerate the same 1,024 tile
+coordinates in order, since the QKV/Z split falls between groups. Two
+packed weight tiles and one half activation tile take 2,048,000 of the
+2,064,384-byte L2 budget. Residency still depends on concurrent tiles,
+results and replacement.
+
+Each thread now handles four consecutive channels in the convolution
+epilogue. The existing rule requires four-channel alignment for the row
+stride and QKV/Z split. History and output use unaligned-safe copies.
+On pinned ROCm 10.1 the static code object replaces ten scalar LDS reads
+with 128-bit reads, and its eight static global store sites change from
+32 to 128 bits. Tap loads are still per channel. VGPRs stay at 221, LDS
+at 34,816 bytes, and scratch and spills at zero. The unchanged F32
+reference bound passes for raw projection and causal convolution.
+With misaligned global buffers and partial row and token tiles, relative
+L2 is 0.00020355962 and 0.0002060335 respectively.
+
+Collect matched launch time by projection role, shape, format and stream.
+Separate QKVZ from the SSM output projection, where K6144 gives G=1 in the
+shared raster and G=5 in the control. Record L2 hit rate and DRAM bytes,
+and attribute the stream overlap before changing the raster. Candidate
+GPU timing and model quality measurements are pending.
