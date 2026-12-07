@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <compare>
 
@@ -146,28 +147,27 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
       : deferred && f.defer_vec ? MoeFinish::kReturnVec
                                 : MoeFinish::kVec;
   const bool dense = shared == SharedMlp::kDense;
-  const bool hints = wmma;
   // Publish the router's conversion before the side fork. The shared Q8
   // projections can read those same half rows while the routed GEMMs run.
   const bool produce_half = !only && f.half_router && f.shared_q8 && matrix &&
                             fits && !(key & InputHalf);
-  const bool dot_vec = !f.exl3 && !wmma;
-  return {router,
-          shared,
-          dense ? down : SharedDown::kFloat,
-          routed,
-          finish,
-          side,
-          hints && wide_map,
-          trim,
-          dense && !f.shared_gate_terms,
-          dense && staged,
-          routed == RoutedMlp::kSeparate && expert_matrix,
-          dot_vec && (trim || prefill || (wide && (key & MatrixSlots))),
-          wmma && !trim && (only || (f.shared_q8 && fits)) &&
-              (produce_half || (key & InputHalf)),
-          produce_half,
-          tiles};
+  return {
+      router,
+      shared,
+      dense ? down : SharedDown::kFloat,
+      routed,
+      finish,
+      side,
+      wmma && wide_map,
+      trim,
+      dense && !f.shared_gate_terms,
+      dense && staged,
+      routed == RoutedMlp::kSeparate && expert_matrix,
+      !f.exl3 && !wmma && (trim || prefill || (wide && (key & MatrixSlots))),
+      wmma && !trim && (only || (f.shared_q8 && fits)) &&
+          (produce_half || (key & InputHalf)),
+      produce_half,
+      tiles};
 }
 
 inline unsigned MoeShapeMask(const MoeFeatures& f) {
@@ -207,30 +207,24 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       q8{"mix_q8", 0, Format::kQ8}, dh{"down", 0, Format::kF16}, df{"down"},
       raw{"raw", 0, Format::kBytes}, result{"moe_result", 0, Format::kBytes};
   LaunchList graph{{x}, {result}, {}};
-  auto add = [&](std::string_view name, std::initializer_list<Buffer> reads,
-                 std::initializer_list<Buffer> writes, Lane lane = Lane::kMain,
-                 bool join = false) {
-    graph.launches.push_back(
-        {name, Shape::PassRows(), reads, writes, 0, lane, join});
-  };
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
   if (m.shared == SharedMlp::kDedicated)
-    add("shared_prefill", {x}, {shared}, lane);
+    graph.Add("shared_prefill", {x}, {shared}).lane = lane;
   if (m.router == MoeRouter::kReady) {
     graph.inputs.insert(graph.inputs.end(), {ids, logits, weights, shared});
   } else {
     // The decode router's GEMV + top-k fuse only for its eligible shape.
     if (m.produce_half)
-      add("half_input", {x}, {half});
-    add("router",
-        {f.half_router && (m.produce_half || m.half_input) ? half : x},
-        {logits});
+      graph.Add("half_input", {x}, {half});
+    graph.Add("router",
+              {f.half_router && (m.produce_half || m.half_input) ? half : x},
+              {logits});
     if (m.router == MoeRouter::kTiles)
-      add("topk_tiles", {logits}, {ids, weights, map});
+      graph.Add("topk_tiles", {logits}, {ids, weights, map});
     else
-      add("topk", {logits}, {ids, weights});
+      graph.Add("topk", {logits}, {ids, weights});
     if (m.shared == SharedMlp::kFast)
-      add("shared_fast", {x}, {shared}, lane);
+      graph.Add("shared_fast", {x}, {shared}).lane = lane;
     if (m.shared == SharedMlp::kDense) {
       const Buffer product{"shared_activation", 0,
                            m.shared_down == SharedDown::kHalf ? Format::kF16
@@ -265,7 +259,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     }
   }
   if (m.trim)
-    add("final_row", {x, ids, weights, shared}, {x, ids, weights, shared});
+    graph.Add("final_row", {x, ids, weights, shared},
+              {x, ids, weights, shared});
   Mlp experts{};
   Buffer dots = df;
   const RowLaunch op{};
@@ -296,11 +291,15 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     case RoutedMlp::kWmma:
     case RoutedMlp::kWideWmma:
     case RoutedMlp::kAdaptedWmma: {
-      add("compact", {ids}, {bucket, map});
+      graph.Add("compact", {ids}, {bucket, map});
+      if (m.side)
+        std::stable_partition(
+            graph.launches.begin(), graph.launches.end(),
+            [](const Launch& l) { return l.lane == Lane::kMain; });
       if (m.half_input && !m.produce_half)
         graph.inputs.push_back(half);
       else if (!m.half_input)
-        add("half_input", {x}, {half});
+        graph.Add("half_input", {x}, {half});
       const Buffer ah{"activation", 0, Format::kF16};
       if (m.routed == RoutedMlp::kAdaptedWmma) {
         experts.gate = op("adapted_wmma_gate", {half, map, bucket}, {gate, up});

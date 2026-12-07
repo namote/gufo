@@ -7576,3 +7576,12 @@ a nonaligned starting key, skipped output rows, a ragged query tail
 and an empty interval. Maximum sampled absolute errors are 0.000204
 for the output and 0.000039 for LSE. Estimated prefill saving is
 5–10 ms. GPU timings and model-level quality are pending.
+
+### 10v Flash-Next GGUF bucket description before the side fork
+
+The `cc-cand` slice spends 6.242 ms across 48 one-block DescribeBuckets
+launches, averaging 130 µs, against 3.3–3.5 µs in the supplied serialized
+candidate traces. The WMMA expert plan now completes bucket description
+before opening the shared-expert lane. The shared expert still overlaps
+the routed products. The GPU gain is estimated at up to 6 ms before
+accounting for the later shared-expert start. The CPU plan tests pass.

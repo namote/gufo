@@ -1164,15 +1164,15 @@ void CheckMoePlan() {
           "decode router rewrite and side join before consuming shared rows");
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | InputHalf | HalfResult) ==
-              V{"router", "topk", "fork", "shared_gate", "shared_half",
-                "compact", "wide_gate", "wmma_down", "join", "return_half"},
+              V{"router", "topk", "compact", "fork", "shared_gate",
+                "shared_half", "wide_gate", "wmma_down", "join", "return_half"},
           "grouped WMMA consumes the producer's half rows");
-  Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
-                        FitsMoe | HalfResult) ==
-              V{"half_input", "router", "topk", "fork", "shared_gate",
-                "shared_half", "compact", "wide_gate", "wmma_down", "join",
-                "return_half"},
-          "router publishes narrowed rows before the shared side lane");
+  Require(
+      run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots | FitsMoe |
+                    HalfResult) ==
+          V{"half_input", "router", "topk", "compact", "fork", "shared_gate",
+            "shared_half", "wide_gate", "wmma_down", "join", "return_half"},
+      "router publishes narrowed rows before the shared side lane");
   auto adapted = gguf;
   adapted.gate_terms = adapted.down_terms = true;
   Require(run(adapted, RoutedOnly) == V{"pair_vec", "routed_gate_terms",
