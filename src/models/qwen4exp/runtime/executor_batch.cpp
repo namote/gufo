@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "src/core/text/batch_rows.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
@@ -164,15 +165,11 @@ bool Executor::ReserveDecodeScratch(std::string* error) {
 }
 
 ConvertedRows Executor::CombineBatch(float* res, unsigned parts,
-                                     const float* gamma,
+                                     const DeviceMixer* next,
                                      std::uint32_t rows) const {
   const auto& c = config();
-  // The combine also writes xn's Q8_1 rows for the next mixer's Q8_0 down
-  // projection (upstream #1321): GGUF, and EXL3 when every trunk mixer has
-  // its Q8_0 down copy (hc_down_q8_, which HcMixBatch then reads). The same
-  // kernel as HcCombine's decode one, so xn keeps its bits.
-  if (gamma != nullptr && (format_.batch_q8_rows || hc_down_q8_) &&
-      UnpaddedQ8(c.HcDim())) {
+  const auto* gamma = next ? next->norm.f32() : nullptr;
+  if (gamma && BatchMixerPackedNorm(*next) && UnpaddedQ8(c.HcDim())) {
     if (rows <= kDecodeRows &&
         HcCombineQ8_1(res, s_.block_out, s_.inject, parts, gamma, s_.xn,
                       s_.xn_q8_1, rows, c.hidden_size, c.hc_count, c.rms_eps,
@@ -481,7 +478,7 @@ void Executor::PrepareBatchPlans() {
     };
     const auto attention = [&] {
       const bool packed = !l.attn_qkv.empty(),
-                 grouped = l.attn_q.exl3 != nullptr;
+                 grouped = l.attn_q.has_descriptor();
       plans.input_terms = {BindTermWeight(l.attn_q), BindTermWeight(l.attn_k),
                            BindTermWeight(l.attn_v)};
       plans.query_stride =
@@ -511,7 +508,7 @@ void Executor::PrepareBatchPlans() {
       plans.query_stride = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
       plans.inputs_layout = BindRecurrentInputs(l);
       bind(
-          route::kRecurrentInputs, packed, l.ssm_qkv.exl3 != nullptr,
+          route::kRecurrentInputs, packed, l.ssm_qkv.has_descriptor(),
           terms & (route::kSsmInputTerms | route::kAlphaTerms), {"gdn"},
           {{"packed",
             FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>},
@@ -542,22 +539,24 @@ void Executor::PrepareBatchPlans() {
         {"routed_down", FamilyKernel<&B::ExpertDown>},
         {"sum", FamilyKernel<&B::Sum>},
         {"expert_slabs", FamilyKernel<&B::ExpertSlabs<false>>}};
-    if (l.shexp_up.type == l.shexp_gate.type &&
-        l.shexp_up.rows == l.shexp_gate.rows &&
-        l.shexp_up.cols == l.shexp_gate.cols)
+    namespace moe = hip::moe;
+    const auto shared = moe::DescribeBank(l.shexp_up);
+    if (shared.format &&
+        moe::PairedBank(shared, moe::DescribeBank(l.shexp_gate)))
       plans.shared_projection = ggml::ResolvePackedProjection(
-          ggml::PackedOp::kGated, l.shexp_up.type, l.shexp_up.cols);
-    const bool q4 = l.ffn_gate_exps.type == GgmlType::kQ4_K &&
-                    l.ffn_up_exps.type == GgmlType::kQ4_K;
-    const bool router_q8 = !l.router.exl3 && l.router.type == GgmlType::kQ8_0;
+          ggml::PackedOp::kGated, *shared.format, shared.cols);
+    const bool tiled_pair =
+        moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_gate_exps)) &&
+        moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_up_exps));
+    const bool packed_router = ActivationStorage(l.router).packed_rows;
     for (unsigned key = 0; key < std::size(plans.moe); ++key) {
-      const bool serial = l.ffn_gate_exps.exl3 || !(key & 1);
+      const bool serial = l.ffn_gate_exps.has_descriptor() || !(key & 1);
       const bool gated = plans.shared_projection && plans.shared_gate;
-      plans.moe[key] =
-          BuildPlan(route::BatchMoe(serial, gated || router_q8, gated,
-                                    q4 && !(terms & route::kExpertTerms),
-                                    key & 2, router_q8),
-                    moe_kernels);
+      plans.moe[key] = BuildPlan(
+          route::BatchMoe(serial, gated || packed_router, gated,
+                          tiled_pair && !(terms & route::kExpertTerms), key & 2,
+                          packed_router),
+          moe_kernels);
     }
     cache->layers.push_back(std::move(plans));
   };
@@ -581,7 +580,9 @@ void Executor::PrepareBatchPlans() {
     const auto& l = model_->mtp();
     add_layer(l, {false});
     const bool packed = !l.attn_qkv.empty();
-    cache->mtp_cache_supported = packed || (l.attn_k.exl3 && l.attn_v.exl3);
+    const bool descriptor_kv =
+        l.attn_k.has_descriptor() && l.attn_v.has_descriptor();
+    cache->mtp_cache_supported = packed || descriptor_kv;
     if (packed) {
       cache->kv_terms = BindTermWeight(l.attn_qkv);
       auto& kv_view = cache->kv_view;
@@ -592,10 +593,10 @@ void Executor::PrepareBatchPlans() {
           std::size_t{2} * config().AttentionQDim() * layout.RowBytes();
       kv_view.rows = 2 * config().AttentionKvDim();
     }
-    if (format_.exl3_weights)
+    if (descriptor_kv)
       cache->kv_basis =
           std::size_t{l.attn_q.rows} + l.attn_k.rows + l.attn_v.rows;
-    const bool split = !packed && format_.exl3_weights &&
+    const bool split = !packed && descriptor_kv &&
                        !Exl3FastGroup({&l.attn_q, &l.attn_k, &l.attn_v});
     const KernelTable table{
         {"kv_view", FamilyKernel<&B::ProjectKvView>},
@@ -838,8 +839,8 @@ struct Executor::MtpBatchPass {
                           &call, error);
   }
   bool ffn_mix() {
-    auto xn_input = e.CombineBatch(tail.mtp_res, mixed.inject_parts,
-                                   l.hc_ffn.norm.f32(), tail_rows);
+    auto xn_input =
+        e.CombineBatch(tail.mtp_res, mixed.inject_parts, &l.hc_ffn, tail_rows);
     return e.HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
                         tail_rows, error, xn_input, &mixed);
   }
@@ -1093,7 +1094,7 @@ void Executor::BindMtpBatchPlans() {
         add("full", FamilyKernel<&H::full>, {{"x"}}, {{"logits"}});
       if (key == 1)
         add("mixed_head", FamilyKernel<&H::mixed_head>, {{"x"}}, {{"logits"}});
-      const bool trellis_subset = key == 2 && format_.exl3_weights;
+      const bool trellis_subset = key == 2 && model_->output().has_descriptor();
       if (key == 2) {
         if (trellis_subset)
           add("subset_exl3", FamilyKernel<&H::subset_exl3>, {{"x"}},
@@ -1320,7 +1321,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                                  items[i].output.draft_subset)
                   ? a++
                   : b++;
-  if (diagnostics_active_ && format_.exl3_weights &&
+  if (diagnostics_active_ && model_->output().has_descriptor() &&
       (mixed || subset_rows == 0))
     cycle_diagnostics_.head_segments += (vocab + 127) / 128;
   const Scratch base = s_;
@@ -1867,24 +1868,22 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
     };
     const auto feed = [&](unsigned il) {
       const auto& l = layers[il];
-      xn_input =
-          CombineBatch(base.res, mixed.inject_parts, l.hc_ffn.norm.f32(), rows);
+      xn_input = CombineBatch(base.res, mixed.inject_parts, &l.hc_ffn, rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error, xn_input, &mixed))
         return false;
       if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
         return false;
-      const float* next_norm =
-          il + 1 < c.num_layers
-              ? (c.IsPleLayer(il + 1) ? nullptr
-                                      : layers[il + 1].hc_attn.norm.f32())
-              : model_->hc_head().norm.f32();
+      const DeviceMixer* next = il + 1 == c.num_layers ? &model_->hc_head()
+                                : c.IsPleLayer(il + 1)
+                                    ? nullptr
+                                    : &layers[il + 1].hc_attn;
       s_ = base;
       if (abliteration_directions_ != nullptr)
         BatchRowTerms(items, offsets, base.block_out, il,
                       adapt::AbliterationPoint::kMlp, rows);
-      xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
-      normed = next_norm != nullptr;
+      xn_input = CombineBatch(base.res, mixed.inject_parts, next, rows);
+      normed = next && !next->norm.empty();
       if (abliteration_directions_ != nullptr) {
         // Sessions with nonzero residual strengths project their post-layer
         // residual rows (every HC stream), then renormalize exactly those
@@ -1899,7 +1898,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
           for (std::size_t i = 0; renorm && i < items.size(); ++i)
             if (changed[i])
               RmsNormRows(base.res + std::size_t{offsets[i]} * c.HcDim(),
-                          next_norm,
+                          next->norm.f32(),
                           base.xn + std::size_t{offsets[i]} * c.HcDim(),
                           static_cast<std::uint32_t>(items[i].tokens.size()),
                           c.HcDim(), c.hc_count, c.rms_eps, stream_);

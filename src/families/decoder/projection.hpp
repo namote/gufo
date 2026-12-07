@@ -47,7 +47,7 @@ struct DenseLayout {
   DensePieces pieces{};
   auto operator<=>(const DenseLayout&) const = default;
 };
-inline DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
+constexpr DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
   using W = DenseWeight;
   using F = DenseFamily;
   using C = DenseConvert;
@@ -133,6 +133,22 @@ inline constexpr DenseRegistry::Entry kDenseKernels[]{
 };
 }  // namespace detail
 inline constexpr DenseRegistry kDenseRegistry(detail::kDenseKernels);
+
+struct DenseActivations {
+  bool packed_rows{}, tiled_rows{};
+};
+
+// Resolve the consumer before binding its producers. These are the
+// layouts its ordinary vector and matrix programs would otherwise write.
+constexpr DenseActivations DenseActivationStorage(
+    std::optional<core::GgmlType> format, unsigned rows, unsigned cols) {
+  const auto* weight = kDenseRegistry.Resolve("dense", format, {rows, cols});
+  if (!weight)
+    return {};
+  const DenseGeometry geometry{*weight};
+  return {SelectDense(geometry, 0).convert == DenseConvert::kRows,
+          SelectDense(geometry, DenseMatrix).convert == DenseConvert::kTiled};
+}
 
 inline auto BuildDensePlan(DenseLayout layout,
                            const core::plan::KernelTable& kernels) {

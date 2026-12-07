@@ -1518,6 +1518,35 @@ static void CheckDenseAndCombine() {
           "consume the prior block before expert summation can overwrite it");
 }
 
+static void CheckActivationStorage() {
+  using T = gufo::core::GgmlType;
+  using gufo::families::decoder::DenseActivationStorage;
+  const auto packed = DenseActivationStorage(T::kQ8_0, 2048, 512);
+  Require(packed.packed_rows && packed.tiled_rows,
+          "packed consumer did not request the registered row layouts");
+  for (const std::optional<T> format :
+       {std::optional{T::kF16}, std::optional{T::kBF16},
+        std::optional{T::kQ4_K}, std::optional<T>{}}) {
+    const auto storage = DenseActivationStorage(format, 2048, 512);
+    Require(!storage.packed_rows && !storage.tiled_rows,
+            "consumer requested a packed activation it cannot read");
+  }
+  const auto tail = DenseActivationStorage(T::kQ8_0, 2048, 513);
+  Require(!tail.packed_rows && !tail.tiled_rows,
+          "unaligned consumer requested a packed activation");
+  namespace recurrent = gufo::hip::recurrent;
+  constexpr auto launch = +[] {};
+  const auto entry = recurrent::DeltaConvolutionEntry(launch);
+  const recurrent::ProjectionRegistry<decltype(+launch)> convolution(
+      {&entry, 1});
+  const recurrent::ProjectionShape shape{12288, 2048, 8192, 4};
+  Require(convolution.Resolve("delta_convolution", T::kQ8_0, shape) &&
+              !convolution.Resolve("delta_convolution", T::kF16, shape) &&
+              !convolution.Resolve("delta_convolution", T::kQ8_0,
+                                   {12288, 2048, 8193, 4}),
+          "convolution must bind its own format and boundary");
+}
+
 static void CheckMoeFormatCombinations() {
   namespace moe = gufo::hip::moe;
   using T = gufo::core::GgmlType;
@@ -1545,6 +1574,7 @@ static void CheckMoeFormatCombinations() {
 int main() {
   try {
     CheckMoeFormatCombinations();
+    CheckActivationStorage();
     CheckGdnPlan();
     CheckMoePlan();
     CheckDenseAndCombine();

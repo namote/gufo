@@ -2,17 +2,30 @@
 
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/recurrent.hpp"
+#include "src/kernels/rocm/recurrent/projection_registry.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
 using namespace decoder;
 
+namespace {
+namespace recurrent = hip::recurrent;
+constexpr auto kConvolution = recurrent::DeltaConvolutionEntry(DenseF16SsmGemm);
+constexpr recurrent::ProjectionRegistry<decltype(&DenseF16SsmGemm)>
+    kConvolutionRegistry({&kConvolution, 1});
+constexpr auto kTiledOutput = recurrent::DeltaTiledOutputEntry(W8A8Gemm);
+constexpr recurrent::ProjectionRegistry<decltype(&W8A8Gemm)>
+    kTiledOutputRegistry({&kTiledOutput, 1});
+}  // namespace
+
 struct Executor::GdnPrograms {
   struct Layer {
     unsigned term_key{};
     const GdnPlanSet* plans{};
     bool packed{};
+    decltype(&DenseF16SsmGemm) convolve{};
+    decltype(&W8A8Gemm) project_tiled{};
     RecurrentInputs<Scratch> inputs;
     Exl3InputSlabs decode_slab{};
     const std::uint16_t* prefill_suh{};
@@ -61,12 +74,12 @@ struct Executor::GdnRun {
     }
   }
   bool convolve() {
-    if (!DenseF16SsmGemm(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
-                         state.conv_state, e.s_.qkvz, e.s_.conv_scratch,
-                         n_tokens, l.ssm_in.rows, l.ssm_in.cols,
-                         c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
-                         checkpoint.tokens, e.runtime_.projection.stream(),
-                         e.runtime_.projection.start())) {
+    if (!layer.convolve(l.ssm_in.data, mixed.half, l.ssm_conv1d.f32(),
+                        state.conv_state, e.s_.qkvz, e.s_.conv_scratch,
+                        n_tokens, l.ssm_in.rows, l.ssm_in.cols,
+                        c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
+                        checkpoint.tokens, e.runtime_.projection.stream(),
+                        e.runtime_.projection.start())) {
       AssignError(error_msg, "fused SSM convolution launch failed");
       return false;
     }
@@ -173,10 +186,10 @@ struct Executor::GdnRun {
     return false;
   }
   bool project_tiled() {
-    if (W8A8Gemm(l.ssm_out.data, e.s_.x_q8t, out, n_tokens, l.ssm_out.rows,
-                 l.ssm_out.cols, e.stream_))
+    if (layer.project_tiled(l.ssm_out.data, e.s_.x_q8t, out, n_tokens,
+                            l.ssm_out.rows, l.ssm_out.cols, e.stream_))
       return true;
-    AssignError(error_msg, "W8A8 GEMM failed");
+    AssignError(error_msg, "tiled SSM output projection failed");
     return false;
   }
   bool project_q8() {
@@ -240,19 +253,18 @@ void Executor::PrepareGdnPlans() {
     loaded.inputs = BindRecurrentInputs(l);
     const DeviceTensor* const consumer[]{&w};
     loaded.decode_slab = Exl3Slabs(consumer, 1);
-    const bool plain =
-        !ab.exl3 && (ab.type == GgmlType::kF32 || ab.type == GgmlType::kF16 ||
-                     ab.type == GgmlType::kBF16);
-    if (plain)
-      loaded.alpha_type = SmallType(ab.type);
-    const bool packed_f16 =
-        l.ssm_in.type == GgmlType::kQ8_0 &&
-        route::DenseF16Shape(l.ssm_in.rows, l.ssm_in.cols) &&
-        l.ssm_in.cols <= model_->max_half_cols() &&
-        c.ssm_conv_kernel == kSsmConvTaps;
-    const auto convolution =
-        packed_f16 && route::SsmFusedConvSupported(l.ssm_in.rows, l.ssm_in.cols,
-                                                   c.SsmConvChannels());
+    const auto alpha_type = hip::gemm::PlainWeightType(ab.row_format());
+    if (alpha_type)
+      loaded.alpha_type = *alpha_type;
+    const auto storage = ActivationStorage(w);
+    const auto& in = l.ssm_in;
+    if (route::DenseF16Shape(in.rows, in.cols) &&
+        in.cols <= model_->max_half_cols())
+      loaded.convolve = kConvolutionRegistry.Resolve(
+          "delta_convolution", in.row_format(),
+          {in.rows, in.cols, c.SsmConvChannels(), c.ssm_conv_kernel});
+    loaded.project_tiled = kTiledOutputRegistry.Resolve(
+        "delta_output", w.row_format(), {w.rows, w.cols, 0, 0});
     const auto half = route::SsmOutF16Supported(w.rows, w.cols);
     GdnGeometry geometry{
         .hidden = c.hidden_size,
@@ -260,31 +272,31 @@ void Executor::PrepareGdnPlans() {
         .value = c.SsmValueDim(),
         .alpha_rows = ab.rows,
         .out_rows = w.rows,
-        .input = loaded.packed    ? GdnInput::kPacked
-                 : l.ssm_qkv.exl3 ? GdnInput::kGroup
-                                  : GdnInput::kSeparate,
-        .conv = convolution,
+        .input = loaded.packed                ? GdnInput::kPacked
+                 : l.ssm_qkv.has_descriptor() ? GdnInput::kGroup
+                                              : GdnInput::kSeparate,
+        .conv = loaded.convolve != nullptr,
         .half_padded = half,
-        .plain_alpha = !ab.exl3,
-        .fused_alpha = plain && format_.fused_decode_kernels &&
+        .plain_alpha = ab.row_format().has_value(),
+        .fused_alpha = alpha_type && format_.fused_decode_kernels &&
                        ab.rows == 2 * c.ssm_num_v_heads,
-        .tiled = w.type == GgmlType::kQ8_0,
-        .q8 = w.type == GgmlType::kQ8_0 &&
+        .tiled = loaded.project_tiled != nullptr,
+        .q8 = storage.packed_rows &&
               hip::recurrent::ResidentDeltaShape(c.ssm_head_dim,
                                                  c.ssm_head_dim) &&
               w.cols == c.SsmValueDim() && UnpaddedQ8(c.SsmValueDim()),
         .decode_rotate =
             loaded.decode_slab.count && loaded.decode_slab.k == c.SsmValueDim(),
-        .prefill_rotate = exl3_producer_rotation_ && output && w.experts == 1 &&
-                          w.output_begin == 0 && w.rows == output->n &&
-                          w.cols == output->k && output->k == c.SsmValueDim() &&
+        .prefill_rotate = exl3_producer_rotation_ && w.is_full_descriptor() &&
+                          output->k == c.SsmValueDim() &&
                           gufo::hip::Exl3PrefillSupported(*output),
         .side = SideBranchAvailable(),
         .q8_inputs =
             format_.stable_projections
                 ? 0U
-                : unsigned(l.ssm_qkv.type == GgmlType::kQ8_0) |
-                      (unsigned(l.ssm_gate.type == GgmlType::kQ8_0) << 1)};
+                : unsigned(ActivationStorage(l.ssm_qkv).packed_rows) |
+                      (unsigned(ActivationStorage(l.ssm_gate).packed_rows)
+                       << 1)};
     if (geometry.prefill_rotate)
       loaded.prefill_suh = output->suh;
     loaded.plans = &programs->shapes.try_emplace(geometry, geometry, kernels)

@@ -52,7 +52,7 @@ struct Executor::CombinePrograms {
     decltype(&HcDownSiluF16) half_down{}, batch_half_down{};
     decltype(&SiluScaleQ8_1) packed_up{};
     decltype(&HcUpF16Gemm) half_gate_up{};
-    bool full_norm{};
+    bool full_norm{}, batch_packed_norm{};
   };
   std::map<const DeviceMixer*, Mixer> mixers;
   Cache cache;
@@ -261,6 +261,8 @@ void Executor::PrepareCombinePlans() {
     auto copy = shape;
     copy.down = MixMatrix(m.down_q8);
     using S = residual::MixStep;
+    binding.batch_packed_norm =
+        ActivationStorage(DecodeMixerDown(m)).packed_rows;
     binding.tiled = MixKernel(S::kTiledDown, shape, &MixKernels::tiled);
     binding.tiled_copy = MixKernel(S::kTiledDown, copy, &MixKernels::tiled);
     binding.full_norm = (!m.inject.empty() && !binding.inject) ||
@@ -304,6 +306,10 @@ void Executor::PrepareCombinePlans() {
            plans->mixers.at(&layer.hc_ffn).tiled;
   });
   combine_plans_ = std::move(plans);
+}
+
+bool Executor::BatchMixerPackedNorm(const DeviceMixer& mixer) const {
+  return combine_plans_->mixers.at(&mixer).batch_packed_norm;
 }
 
 bool Executor::WideMixer(const DeviceMixer* next) const {

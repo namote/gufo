@@ -75,9 +75,12 @@ struct DeviceTensor {
   }
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
-  [[nodiscard]] bool has_rows() const noexcept { return data && !exl3; }
+  [[nodiscard]] bool has_rows() const noexcept {
+    return data && !has_descriptor();
+  }
+  [[nodiscard]] bool has_descriptor() const noexcept { return exl3 != nullptr; }
   [[nodiscard]] std::optional<core::GgmlType> row_format() const noexcept {
-    return exl3 ? std::nullopt : std::optional{type};
+    return has_descriptor() ? std::nullopt : std::optional{type};
   }
   [[nodiscard]] bool is_full_descriptor() const noexcept {
     return exl3 && experts == 1 && !output_begin && rows == exl3->n &&

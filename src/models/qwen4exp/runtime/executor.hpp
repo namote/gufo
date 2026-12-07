@@ -1469,8 +1469,8 @@ private:
                   float* mixed, float* inject, std::uint32_t rows,
                   std::string* error, ConvertedRows xn = {},
                   HcMixed* mixed_rows = nullptr);
-  ConvertedRows CombineBatch(float* res, unsigned parts, const float* gamma,
-                             std::uint32_t rows) const;
+  ConvertedRows CombineBatch(float* res, unsigned parts,
+                             const DeviceMixer* next, std::uint32_t rows) const;
   struct MoeOutput {
     enum Kind { kBlock, kVector, kHalf, kExl3 };
     Kind kind;
@@ -1485,6 +1485,7 @@ private:
                bool defer_res = false, AbliterationSite ablation = {},
                bool adjacent = false, MoeOutput moe = {}, HcNorm prior = {});
   bool WideMixer(const DeviceMixer* next) const;
+  bool BatchMixerPackedNorm(const DeviceMixer& mixer) const;
   bool FusedMixer(const DeviceMixer& mixer, std::uint32_t rows) const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.

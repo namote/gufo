@@ -12,10 +12,6 @@ namespace gufo::models::qwen4exp::rocm {
 namespace {
 namespace moe = hip::moe;
 
-moe::BankLayout BankLayout(const DeviceTensor& w) {
-  return {w.row_format(), w.rows, w.cols, w.experts, !w.empty()};
-}
-
 using decoder::MoeFeatures;
 using decoder::MoeLayout;
 }  // namespace
@@ -584,11 +580,12 @@ void Executor::PrepareMoePlans() {
     layer.half_down =
         half.Resolve(hip::moe::kHalfTileDown, d.type, {d.rows, d.cols});
 
-    const auto router = BankLayout(l.router);
-    const auto gate = BankLayout(a), up = BankLayout(b), down = BankLayout(d);
-    const auto shared_gate = BankLayout(l.shexp_gate);
-    const auto shared_up = BankLayout(l.shexp_up);
-    const auto shared_down = BankLayout(sd);
+    const auto router = moe::DescribeBank(l.router);
+    const auto gate = moe::DescribeBank(a), up = moe::DescribeBank(b),
+               down = moe::DescribeBank(d);
+    const auto shared_gate = moe::DescribeBank(l.shexp_gate);
+    const auto shared_up = moe::DescribeBank(l.shexp_up);
+    const auto shared_down = moe::DescribeBank(sd);
     if (router.present && router.format)
       layer.router = moe::ResolveFusedRouter(*router.format);
     const bool full_shared = l.shexp_gate.is_full_descriptor() &&
@@ -656,10 +653,10 @@ void Executor::PrepareMoePlans() {
       layer.exl3_chunk = MoeRun::Chunk::Plan(f);
     layer.exl3 = routed_descriptor;
     layer.decode_overlap = shared_packed && !routed_descriptor;
-    layer.defer_wmma = !f.exl3 && f.wmma &&
-                       (!(roles & kExpertTerms) || f.wmma_adapted) &&
-                       (l.hc_ffn.inject.empty() ||
-                        Supports(moe::kInject, BankLayout(l.hc_ffn.inject)));
+    layer.defer_wmma =
+        !f.exl3 && f.wmma && (!(roles & kExpertTerms) || f.wmma_adapted) &&
+        (l.hc_ffn.inject.empty() ||
+         Supports(moe::kInject, moe::DescribeBank(l.hc_ffn.inject)));
     layer.half_mix = !(roles & (RoleBit(R::kRouter) | kSharedGateTerms |
                                 RoleBit(R::kSharedDown) | kExpertGateTerms)) &&
                      f.half_router && f.shared_q8 && f.stage_down &&

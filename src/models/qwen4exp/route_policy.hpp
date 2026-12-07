@@ -13,6 +13,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/kernels/rocm/attention/selected_shape.hpp"
+#include "src/kernels/rocm/recurrent/projection_registry.hpp"
 #include "src/kernels/rocm/residual/mix_registry.hpp"
 #include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/qwen4exp/config.hpp"
@@ -50,13 +51,7 @@ using hip::attention::WmmaPrefillKernel;
 // ---------------------------------------------------------------------------
 // DeltaNet.
 
-/// Convolved channels end on a tile boundary where the independent z
-/// projection can begin. Boundary repair processes four channels per thread.
-[[nodiscard]] constexpr bool SsmFusedConvSupported(
-    std::uint64_t rows, std::uint64_t cols, std::uint64_t channels) noexcept {
-  return cols && cols % 32 == 0 && channels && channels % 128 == 0 &&
-         channels < rows && rows % 4 == 0;
-}
+using hip::recurrent::SsmFusedConvSupported;
 
 [[nodiscard]] constexpr bool SsmOutF16Supported(std::uint64_t rows,
                                                 std::uint64_t cols) noexcept {

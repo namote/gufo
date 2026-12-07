@@ -265,7 +265,9 @@ is created when its first kernel moves in:
   shared-expert recipes. Compressed projections bind whole or sliced decode
   launchers from the descriptor and the lane's rotation workspace.
   Dense projections bind a recipe from resident storage, then bind its
-  conversion and projection launches through the decoder plan. The same
+  conversion and projection launches through the decoder plan. Activation
+  producers consult the consumer's registered dense recipe when binding
+  packed rows or tiled outputs. The same
   recipes cover the shared expert, attention and indexer projections and
   the native output head. Embedding broadcast, fused indexer projections
   and packed dense and shared expert launches have typed registry entries.

@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "src/core/weights/kernel_registry.hpp"
+#include "src/core/weights/matrix.hpp"
 
 namespace gufo::hip::moe {
 
@@ -12,6 +13,10 @@ struct BankLayout {
   unsigned rows, cols, experts;
   bool present;
 };
+
+inline BankLayout DescribeBank(const core::weights::DeviceTensor& w) {
+  return {w.row_format(), w.rows, w.cols, w.experts, !w.empty()};
+}
 
 enum class FormatRole {
   kHalfRouter,

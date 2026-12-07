@@ -498,11 +498,12 @@ void Executor::PrepareAttentionPlans() {
              w.exl3->n / 128 <= exl3_side_.projection.fast_counter_count;
     };
     auto& a = f.index_args;
-    const bool index_pair = !l.indexer_k.exl3 && !l.indexer_q.exl3 &&
-                            l.indexer_k.type == l.indexer_q.type;
+    const auto index_format = l.indexer_k.row_format();
+    const bool index_pair =
+        index_format && index_format == l.indexer_q.row_format();
     a.wk = index_pair ? l.indexer_k.data : nullptr;
     a.wq = index_pair ? l.indexer_q.data : nullptr;
-    a.type = static_cast<WeightType>(l.indexer_k.type);
+    a.type = static_cast<WeightType>(index_format.value_or(core::GgmlType{}));
     a.x = s_.mixed;
     a.k = l.indexer_k.cols;
     a.q_gamma = l.indexer_q_norm.f32();
@@ -531,7 +532,7 @@ void Executor::PrepareAttentionPlans() {
         (terms & route::kIndexTerms ? route::AdaptIndex : 0U);
     route::AttentionFeatures features{
         .stacked = f.stacked,
-        .exl3 = bool(l.attn_q.exl3),
+        .exl3 = l.attn_q.has_descriptor(),
         .fused_qkv =
             f.stacked && epilogue && DenseF16Route(l.attn_qkv, kVecBatch + 1),
         .query_rows = format_.fixed_width_prefill &&
@@ -545,7 +546,7 @@ void Executor::PrepareAttentionPlans() {
             SupportsAttentionPrep(f.stride, c.num_heads, c.num_kv_heads,
                                   c.head_dim, c.rotary_dim, true),
         .wmma = routes_.wmma_prefill != route::WmmaPrefill::kNone,
-        .q8 = l.attn_out.type == GgmlType::kQ8_0 &&
+        .q8 = ActivationStorage(l.attn_out).packed_rows &&
               l.attn_out.cols == c.AttentionQDim() &&
               UnpaddedQ8(c.AttentionQDim()),
         .rotate =
@@ -567,9 +568,9 @@ void Executor::PrepareAttentionPlans() {
         .q8_inputs =
             format_.stable_projections
                 ? 0U
-                : unsigned(l.attn_q.type == GgmlType::kQ8_0) |
-                      (unsigned(l.attn_k.type == GgmlType::kQ8_0) << 1) |
-                      (unsigned(l.attn_v.type == GgmlType::kQ8_0) << 2),
+                : unsigned(ActivationStorage(l.attn_q).packed_rows) |
+                      (unsigned(ActivationStorage(l.attn_k).packed_rows) << 1) |
+                      (unsigned(ActivationStorage(l.attn_v).packed_rows) << 2),
         .widths = {c.hidden_size, c.AttentionQDim(), c.AttentionKvDim(),
                    c.indexer_head_dim, c.indexer_heads * c.indexer_head_dim,
                    f.stride}};

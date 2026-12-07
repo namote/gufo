@@ -30,6 +30,7 @@
 #include "src/core/platform/pages.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
@@ -161,6 +162,12 @@ T* Alloc(std::vector<void*>& allocations, std::size_t count,
   if (allocated_bytes)
     *allocated_bytes += bytes;
   return static_cast<T*>(p);
+}
+
+inline families::decoder::DenseActivations ActivationStorage(
+    const DeviceTensor& w) {
+  return families::decoder::DenseActivationStorage(w.row_format(), w.rows,
+                                                   w.cols);
 }
 
 inline WeightType SmallType(GgmlType type) {
