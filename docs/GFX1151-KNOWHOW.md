@@ -7661,3 +7661,15 @@ Normal bench vs 1700ab736 (alternating, -r 2): EXL3 pp2048 1,399 vs 1,439,
 tg128 29.77 vs 29.75 (parity); GGUF pp2048 1,797 vs 1,889, tg128 30.54 vs
 31.76. GGUF decode still trails in HcMix (~+0.68 ms/token) and expert
 gate/up (~+0.56 ms/token).
+
+### 10y and HcMix up-prefetch, measured (after preflight)
+
+- Convolution taps kept in registers in prefill GDN FuseConv (f386b3bf5):
+  EXL3 BatchedDeltaNetRowSplit 178 → 172 ms. Kept.
+- Shared register wave reduction in RowDots (6a01324e3): EXL3 prefill RowGemm
+  292 → 288 ms, EXL3 decode RowGemm 1,170 → 1,149 ms (P16 N128), GGUF decode
+  RowGemm 3,241 → 3,237 ms. Kept.
+- HcMix singleton up-projection prefetching all 16 rows of the wave
+  (`first[kTokens <= 4 ? 16 : 8]`, 1700ab736's rule; ISA showed rows 8-15
+  loading at the point of use): HcMixQ8Fused 675 → 688 ms (P16 N128).
+  Rejected; the 8-row prefetch stays.
