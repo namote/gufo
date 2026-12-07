@@ -26,9 +26,7 @@
 //     same key-tile iteration was worth 1.14x; `opt-c178-attn-prefetch` below
 //     goes further and moves it a whole tile ahead.
 //
-// Barriers are not a cost here in the sense of bank or issue cost: removing all
-// four per key tile changes nothing measurable at depth 0. They do serialize
-// the phases, which is a different and real cost -- see the latency note below.
+// LDS barriers order the tile phases while the next global loads are in flight.
 //
 // opt-c178-attn-prefetch. What the ablations above actually price is *exposed
 // latency*, not work. Per SIMD the kernel issued one WMMA every 223 cycles
@@ -68,6 +66,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/attention/device.hpp"
 #include "src/kernels/rocm/attention/kvarn.hpp"
 #include "src/kernels/rocm/attention/paged.hpp"
 #include "src/kernels/rocm/attention/paged_shape.hpp"
@@ -298,7 +297,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
   for (std::uint32_t key_start = key_begin; key_start < max_visible;
        key_start += kKeys) {
     // --- stage K from the registers the previous iteration prefetched
-    __syncthreads();
+    attention::SyncLds();
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
@@ -307,7 +306,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       *reinterpret_cast<uint4*>(&kv_lds[(key_row * kWmmaKStride) + d8]) =
           k_cur[n];
     }
-    __syncthreads();
+    attention::SyncLds();
 
     // --- prefetch the next key tile. Everything below covers its latency.
     const std::uint32_t next_start = key_start + kKeys;
@@ -332,7 +331,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
       }
     }
-    __syncthreads();
+    attention::SyncLds();
 
     // --- online softmax: kSoftmaxLanes threads per query row ---
     {
@@ -390,7 +389,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       if (seg == 0)
         row_scale[rg] = prior_scale;
     }
-    __syncthreads();
+    attention::SyncLds();
 
     // The unpacked path shares each scale across both dimension tiles. Packed
     // V instead rescales immediately before PV, shortening register lifetimes
@@ -432,7 +431,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
           kv_lds[((v_slice + (j * 8) + i) * kVtStride) + v_key] = packed[i];
         }
       }
-      __syncthreads();
+      attention::SyncLds();
     }
 
     // --- O += P V ---
@@ -540,7 +539,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     row_max[tid / kSoftmaxLanes] = running_max;
     row_sum[tid / kSoftmaxLanes] = running_sum;
   }
-  __syncthreads();
+  attention::SyncLds();
 
   // --- epilogue ---
 #pragma unroll
@@ -707,7 +706,7 @@ bool attention::LaunchDenseRows(const float* q, const float* gate,
                                 hipStream_t stream) {
   if (!kv_heads || !heads || heads % (2ULL * kv_heads) || first_query >= rows)
     return false;
-  WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>
+  gufo::hip::WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>
       <<<dim3((rows - first_query + kWmmaQueryRows - 1) / kWmmaQueryRows,
               heads / 2),
          256, 0, stream>>>(q, gate, k, v, pages, out, pos, rows, nullptr, 0,
@@ -720,7 +719,7 @@ void attention::PrepareDenseRows() {
   hipFuncAttributes attributes{};
   HIP_CHECK(hipFuncGetAttributes(
       &attributes, reinterpret_cast<const void*>(
-                       WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>)));
+                       gufo::hip::WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>)));
 }
 
 void LaunchPackedHeadsAttention(const float* q, const float* gate,

@@ -7382,3 +7382,32 @@ relative L2 error was 6.07085e-7 for outputs and 1.3026e-7 for state over
 2,235 token steps. The per-key FMA changes prefill rounding. The decode
 float4 dot retains its existing arithmetic. Matched device time and
 full-model quality are pending.
+
+### 10s Dense WMMA attention LDS barriers
+
+The preflighted serial GGUF pp2048 traces `ser-base` and `pr-cand`
+attribute 68.448 → 88.299 ms to 36 attention launches against
+`1700ab736`. The baseline selected WMMA dense instantiation
+pipelines its score and value phases with the shared LDS barrier.
+The canonical FP16 kernel now uses that barrier for the same
+workgroup exchanges. Its global inputs are read-only. The six CTA
+barriers still order the LDS panel, scores, probabilities, value
+transpose and row statistics.
+
+Pinned gfx1151 ISA before the change loads the next V strips at
+0x1b5d8/0x1b5e0, then executes `vmcnt(0)` at 0x1b734 before
+the score barrier. The new loads at 0x1b5d0/0x1b5d8 can cross
+the barrier at 0x1b730 and the following softmax. The actual K
+and V consumer waits remain. The packed and canonical forms have
+unchanged VGPR, SGPR, LDS, and zero scratch. The 5 ms projection
+estimates 0.14 ms per call from overlapping the pending fetches
+with softmax. No device timing or quality measurement was run.
+
+Sharing the separate causal PV tail was screened independently.
+A host check of 38,016 rows matched the scalar F32 prefix
+accumulation; maximum absolute error from the double formula was
+4.13507e-7. The unrolled shared variants introduced 48–112 B of
+packed scratch. A rolled variant kept zero scratch but increased
+the traced canonical variant from 244 to 249 VGPRs. Neither
+schedule establishes a 5 ms saving, so the tail changes were
+discarded.
