@@ -2,8 +2,8 @@
 
 #include <stdexcept>
 
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/runtime/device_model.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 

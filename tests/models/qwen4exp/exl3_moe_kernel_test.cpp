@@ -24,8 +24,8 @@
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/adapt/lora.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/runtime/device_model.hpp"
 #include "tests/core/quant/exl3_rotation.hpp"
 #include "tests/support/moe_reference.hpp"
 

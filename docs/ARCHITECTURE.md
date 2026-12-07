@@ -261,7 +261,9 @@ is created when its first kernel moves in:
   table of additional registrations and explicit overrides with one-line
   reasons. Identical keys in a table are errors. Resolution preserves the
   common table order and only an override replaces a matching common entry.
-  The routed half projection binds the launcher when it builds its MoE plan.
+  The MoE plan binds routed half products, the fused router and resident
+  shared-expert recipes. Compressed projections bind whole or sliced decode
+  launchers from the descriptor and the lane's rotation workspace.
   Dense projections bind a recipe from resident storage, then bind its
   conversion and projection launches through the decoder plan. The same
   recipes cover the shared expert, attention and indexer projections and

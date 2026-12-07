@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -75,6 +76,13 @@ struct DeviceTensor {
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] bool has_rows() const noexcept { return data && !exl3; }
+  [[nodiscard]] std::optional<core::GgmlType> row_format() const noexcept {
+    return exl3 ? std::nullopt : std::optional{type};
+  }
+  [[nodiscard]] bool is_full_descriptor() const noexcept {
+    return exl3 && experts == 1 && !output_begin && rows == exl3->n &&
+           cols == exl3->k;
+  }
   [[nodiscard]] const float* f32() const noexcept {
     return static_cast<const float*>(data);
   }

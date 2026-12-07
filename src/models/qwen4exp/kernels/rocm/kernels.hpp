@@ -15,6 +15,7 @@
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/ggml/sketch.hpp"
 #include "src/kernels/rocm/kv/quantize_groups.hpp"
+#include "src/kernels/rocm/moe/exl3_projection.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/residual/types.hpp"
@@ -39,6 +40,38 @@ enum class AbliterationPoint : std::uint32_t;
 }  // namespace gufo::adapt
 
 namespace gufo::models::qwen4exp::rocm {
+
+using quant::exl3::Exl3BucketChunkBytes;
+using quant::exl3::Exl3BucketGemm;
+using quant::exl3::Exl3BuildExpertBuckets;
+using quant::exl3::Exl3ExpertBucket;
+using quant::exl3::Exl3PrefillBucketInner;
+using quant::exl3::Exl3PrefillCombine;
+using quant::exl3::Exl3PrefillDown;
+using quant::exl3::Exl3PrefillExperts;
+using quant::exl3::Exl3PrefillExpertsRaw;
+using quant::exl3::Exl3PrefillScratch;
+using quant::exl3::Exl3PrefillTrace;
+using quant::exl3::Exl3RestoreActivateScale;
+using quant::exl3::Exl3RestoreRows;
+using quant::exl3::Exl3RotateExpertBuckets;
+using quant::exl3::Exl3RotateGateUpTokens;
+using quant::exl3::Exl3RoutedCombine;
+using quant::exl3::Exl3RoutedDown;
+using quant::exl3::Exl3RoutedGate;
+using quant::exl3::Exl3RoutedMlp;
+using quant::exl3::Exl3RoutedTrace;
+using quant::exl3::Exl3RouteTile;
+using quant::exl3::Exl3RouteTileRows;
+using quant::exl3::Exl3ScatterExpertBuckets;
+using quant::exl3::Exl3Scratch;
+using quant::exl3::kExl3FusedTileAssignments;
+using quant::exl3::kExl3RoutedGridRows;
+
+using hip::moe::Exl3DecodeKernels;
+using hip::moe::Exl3DraftHead;
+using hip::moe::ResolveExl3Decode;
+
 using quant::exl3::Exl3PrefillMoeRows;
 #if defined(__HIPCC__)
 using quant::exl3::Exl3MoeSegment;

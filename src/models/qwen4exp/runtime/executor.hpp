@@ -41,12 +41,12 @@
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/kv/cell.hpp"
+#include "src/kernels/rocm/moe/exl3_projection.hpp"
 #include "src/kernels/rocm/sampling/sample.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
@@ -61,6 +61,9 @@ enum class ContinuationPart;
 }
 
 namespace gufo::models::qwen4exp::rocm {
+using hip::moe::Exl3DecodeKernels;
+using quant::exl3::Exl3PrefillScratch;
+using quant::exl3::Exl3Scratch;
 
 using kernels::rocm::adapt::LoraRows;
 using kernels::rocm::adapt::LoraSpan;

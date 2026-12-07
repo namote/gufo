@@ -23,7 +23,6 @@
 #include "src/kernels/rocm/kv/kv_read.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 

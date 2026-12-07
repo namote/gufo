@@ -1,5 +1,7 @@
+#include <optional>
 #include <stdexcept>
 
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/attention/device.hpp"
 #include "src/kernels/rocm/moe/combine.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
@@ -348,17 +350,22 @@ std::size_t RouterFusedStateBytes() {
   return sizeof(RouterFusedState);
 }
 
-RouterFusedLaunch ResolveFusedRouter(WeightType type) {
-  switch (type) {
-    case WeightType::kF32:
-      return RouterFusedForType<WeightType::kF32>;
-    case WeightType::kBF16:
-      return RouterFusedForType<WeightType::kBF16>;
-    case WeightType::kF16:
-      return RouterFusedForType<WeightType::kF16>;
-    default:
-      return nullptr;
-  }
+RouterFusedLaunch ResolveFusedRouter(core::GgmlType type) {
+  using Registry = core::weights::KernelRegistry<bool, RouterFusedLaunch>;
+  using T = core::GgmlType;
+  constexpr auto accepts = +[](bool shape) { return shape; };
+  static constexpr Registry::Entry entries[]{
+      {{"router", T::kF32, "fused"},
+       accepts,
+       RouterFusedForType<WeightType::kF32>},
+      {{"router", T::kBF16, "fused"},
+       accepts,
+       RouterFusedForType<WeightType::kBF16>},
+      {{"router", T::kF16, "fused"},
+       accepts,
+       RouterFusedForType<WeightType::kF16>}};
+  static constexpr Registry registry(entries);
+  return registry.Resolve("router", type, true);
 }
 
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
@@ -367,7 +374,13 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::uint32_t top_k, void* state, hipStream_t stream) {
   if (!RouterFusedShape(w, x, n_tokens, m, k, n_experts, top_k, state))
     return false;
-  auto launch = ResolveFusedRouter(type);
+  using T = core::GgmlType;
+  const std::optional<T> stored =
+      type == WeightType::kF32    ? std::optional{T::kF32}
+      : type == WeightType::kBF16 ? std::optional{T::kBF16}
+      : type == WeightType::kF16  ? std::optional{T::kF16}
+                                  : std::nullopt;
+  const auto launch = stored ? ResolveFusedRouter(*stored) : nullptr;
   if (!launch)
     return false;
   launch(w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, state,

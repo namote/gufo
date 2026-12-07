@@ -367,6 +367,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/ggml/rows.hip
     src/kernels/rocm/ggml/sketch.hip
     src/kernels/rocm/moe/exl3.hip
+    src/kernels/rocm/moe/exl3_projection.cpp
     src/kernels/rocm/moe/group.hip
     src/kernels/rocm/moe/route.hip
     src/kernels/rocm/moe/low_bit.hip

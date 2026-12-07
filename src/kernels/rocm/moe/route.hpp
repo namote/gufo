@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
 
@@ -24,7 +25,7 @@ using RouterFusedLaunch = void (*)(const void*, const float*, float*,
                                    std::uint32_t, std::uint32_t, std::uint32_t,
                                    std::int32_t*, float*, std::uint32_t,
                                    std::uint32_t, void*, hipStream_t);
-RouterFusedLaunch ResolveFusedRouter(WeightType type);
+RouterFusedLaunch ResolveFusedRouter(core::GgmlType type);
 inline bool RouterFusedShape(const void* w, const void* x, unsigned rows,
                              unsigned m, unsigned k, unsigned experts,
                              unsigned used, const void* state) {

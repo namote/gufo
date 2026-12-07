@@ -1,11 +1,12 @@
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
+#include "src/kernels/rocm/moe/exl3_projection.hpp"
 
+#include <optional>
 #include <stdexcept>
 
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/core/weights/kernel_registry.hpp"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace gufo::hip::moe {
 namespace ex = quant::exl3;
 namespace {
 
@@ -60,6 +61,29 @@ void DecodeProjection(const DeviceTensor& w, const float* x, float* out,
     throw std::runtime_error(hipGetErrorString(status));
 }
 
+struct DecodeShape {
+  bool sliced, fast, rotated;
+};
+using DecodeRegistry =
+    core::weights::KernelRegistry<DecodeShape, Exl3DecodeLaunch,
+                                  std::optional<core::GgmlType>>;
+constexpr DecodeRegistry::Entry kDecodeEntries[]{
+    {{"expert_projection", {}, "whole_rotated"},
+     [](DecodeShape s) { return !s.sliced && s.rotated; },
+     DecodeProjection<false, DecodeDot::kRotated>},
+    {{"expert_projection", {}, "slice_fast"},
+     [](DecodeShape s) { return s.sliced && s.fast; },
+     DecodeProjection<true, DecodeDot::kFast>},
+    {{"expert_projection", {}, "whole_fast"},
+     [](DecodeShape s) { return !s.sliced && s.fast; },
+     DecodeProjection<false, DecodeDot::kFast>},
+    {{"expert_projection", {}, "slice_reference"},
+     [](DecodeShape s) { return s.sliced; },
+     DecodeProjection<true, DecodeDot::kReference>},
+    {{"expert_projection", {}, "whole_reference"},
+     [](DecodeShape s) { return !s.sliced; },
+     DecodeProjection<false, DecodeDot::kReference>}};
+constexpr DecodeRegistry kDecodeRegistry(kDecodeEntries);
 }  // namespace
 
 Exl3DecodeKernels ResolveExl3Decode(const DeviceTensor& w,
@@ -73,15 +97,12 @@ Exl3DecodeKernels ResolveExl3Decode(const DeviceTensor& w,
       fast && gufo::hip::Exl3FastGroupSupported({&target, 1}, ws);
   ws.input = scratch.rotated_input;
   ws.input_elements = scratch.rotated_input_elements;
-  const auto plain =
-      sliced ? (supported ? DecodeProjection<true, DecodeDot::kFast>
-                          : DecodeProjection<true, DecodeDot::kReference>)
-             : (supported ? DecodeProjection<false, DecodeDot::kFast>
-                          : DecodeProjection<false, DecodeDot::kReference>);
-  return {plain,
-          fast && !sliced && gufo::hip::Exl3FastGroupSupported({&target, 1}, ws)
-              ? DecodeProjection<false, DecodeDot::kRotated>
-              : plain};
+  const bool rotated =
+      fast && !sliced && gufo::hip::Exl3FastGroupSupported({&target, 1}, ws);
+  return {kDecodeRegistry.Resolve("expert_projection", {},
+                                  {sliced, supported, false}),
+          kDecodeRegistry.Resolve("expert_projection", {},
+                                  {sliced, supported, rotated})};
 }
 
 void Exl3DraftHead(const DeviceTensor& head, const float* x, float* logits,
@@ -94,4 +115,4 @@ void Exl3DraftHead(const DeviceTensor& head, const float* x, float* logits,
                     extras, scratch, stream);
 }
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace gufo::hip::moe

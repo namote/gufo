@@ -70,7 +70,7 @@ struct Executor::DenseRun {
   PlainPrefillLaunch plain;
   SmallGemmLaunch small;
   ggml::PackedProjection packed, tiled;
-  Exl3DecodeLaunch decode;
+  hip::moe::Exl3DecodeLaunch decode;
   const DenseRun::LibraryBands* library;
   std::string* error;
 

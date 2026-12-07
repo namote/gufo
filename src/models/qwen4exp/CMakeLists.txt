@@ -59,7 +59,6 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_RUNTIME_DIR}/executor_batch.cpp)
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
-    ${QFN_ROCM_DIR}/exl3_moe.cpp
     ${QFN_KERNEL_SOURCES}
     ${QFN_RUNTIME_SOURCES}
     engine.cpp)

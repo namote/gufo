@@ -24,6 +24,7 @@
 #include "src/families/decoder/recurrent.hpp"
 #include "src/families/decoder/residual.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
@@ -1517,8 +1518,33 @@ static void CheckDenseAndCombine() {
           "consume the prior block before expert summation can overwrite it");
 }
 
+static void CheckMoeFormatCombinations() {
+  namespace moe = gufo::hip::moe;
+  using T = gufo::core::GgmlType;
+  constexpr moe::BankLayout q4{T::kQ4_K, 512, 2048, 64, true};
+  constexpr moe::BankLayout q5{T::kQ5_K, 512, 2048, 64, true};
+  constexpr moe::BankLayout shared{T::kQ8_0, 2048, 512, 1, true};
+  constexpr moe::BankLayout native{{}, 512, 2048, 64, true};
+  Require(moe::Supports(moe::kTiledPair, q4) &&
+              !moe::Supports(moe::kTiledPair, q5) &&
+              moe::Supports(moe::kGatedPair, q5, 8) &&
+              !moe::Supports(moe::kGatedPair, q5, 33) &&
+              !moe::PairedBank(q4, q5),
+          "mixed routed pair and gated assignment limits");
+  auto tail = shared;
+  tail.cols += 1;
+  Require(moe::Supports(moe::kSharedHalf, shared) &&
+              moe::Supports(moe::kSharedTiled, shared) &&
+              !moe::Supports(moe::kSharedTiled, tail) &&
+              !moe::Supports(moe::kSharedHalf, native) &&
+              moe::Supports(moe::kDescriptor, native) &&
+              !moe::Supports(moe::kDescriptor, q4),
+          "packed shared down and native descriptor capability");
+}
+
 int main() {
   try {
+    CheckMoeFormatCombinations();
     CheckGdnPlan();
     CheckMoePlan();
     CheckDenseAndCombine();

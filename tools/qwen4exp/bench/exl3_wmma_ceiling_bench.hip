@@ -69,7 +69,8 @@
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
+#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/runtime/device_model.hpp"
 #include "tools/qwen4exp/bench/exl3_reference.hpp"
 
 namespace ex = gufo::quant::exl3;

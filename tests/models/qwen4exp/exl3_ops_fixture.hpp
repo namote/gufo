@@ -31,7 +31,6 @@
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/reference.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"

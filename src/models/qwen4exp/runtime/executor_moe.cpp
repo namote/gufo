@@ -1,4 +1,5 @@
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 // MoE projection, expert dispatch and reduction families.
 #include "src/families/decoder/moe.hpp"
@@ -9,6 +10,12 @@ namespace decoder = gufo::families::decoder;
 namespace ggml = gufo::hip::ggml;
 namespace gufo::models::qwen4exp::rocm {
 namespace {
+namespace moe = hip::moe;
+
+moe::BankLayout BankLayout(const DeviceTensor& w) {
+  return {w.row_format(), w.rows, w.cols, w.experts, !w.empty()};
+}
+
 using decoder::MoeFeatures;
 using decoder::MoeLayout;
 }  // namespace
@@ -20,7 +27,7 @@ struct Executor::MoePrograms {
     std::array<TermWeight, 2> gates;
     TermWeight down_terms, shared_terms;
     std::vector<core::plan::BoundLaunch> exl3_chunk;
-    bool wmma{}, exl3{}, defer_wmma{}, half_mix{};
+    bool wmma{}, exl3{}, defer_wmma{}, half_mix{}, decode_overlap{};
     hip::moe::RouterFusedLaunch router{};
     gufo::hip::Exl3FastMlp shared_mlp{};
     bool shared_prerotated{};
@@ -576,20 +583,24 @@ void Executor::PrepareMoePlans() {
         half.Resolve(hip::moe::kHalfTileGateUp, a.type, {a.rows, a.cols});
     layer.half_down =
         half.Resolve(hip::moe::kHalfTileDown, d.type, {d.rows, d.cols});
-    layer.wmma = layer.half_gate && layer.half_down && a.type == b.type &&
-                 c.expert_ff % 64 == 0;
-    const bool plain = !l.router.exl3 && (l.router.type == GgmlType::kF32 ||
-                                          l.router.type == GgmlType::kF16 ||
-                                          l.router.type == GgmlType::kBF16);
-    if (plain)
-      layer.router = hip::moe::ResolveFusedRouter(SmallType(l.router.type));
-    const auto full = [](const DeviceTensor& w) {
-      return w.exl3 && w.experts == 1 && !w.output_begin &&
-             w.rows == w.exl3->n && w.cols == w.exl3->k;
-    };
-    const bool full_shared = full(l.shexp_gate) && full(l.shexp_up) && full(sd);
-    const bool same = a.type == b.type && a.rows == b.rows &&
-                      a.cols == b.cols && a.experts == b.experts;
+
+    const auto router = BankLayout(l.router);
+    const auto gate = BankLayout(a), up = BankLayout(b), down = BankLayout(d);
+    const auto shared_gate = BankLayout(l.shexp_gate);
+    const auto shared_up = BankLayout(l.shexp_up);
+    const auto shared_down = BankLayout(sd);
+    if (router.present && router.format)
+      layer.router = moe::ResolveFusedRouter(*router.format);
+    const bool full_shared = l.shexp_gate.is_full_descriptor() &&
+                             l.shexp_up.is_full_descriptor() &&
+                             sd.is_full_descriptor();
+    const bool same = PairedBank(gate, up);
+    layer.wmma =
+        layer.half_gate && layer.half_down && same && c.expert_ff % 64 == 0;
+    const bool routed_descriptor = Supports(moe::kDescriptor, gate);
+    const bool shared_packed = Supports(moe::kShared, shared_gate) &&
+                               Supports(moe::kShared, shared_up) &&
+                               Supports(moe::kShared, shared_down);
     const auto& p = exl3_.projection;
     const auto ws = p.FastWorkspace();
     layer.shared_mlp = {l.shexp_gate.exl3, l.shexp_up.exl3, sd.exl3, nullptr,
@@ -600,42 +611,40 @@ void Executor::PrepareMoePlans() {
     layer.shared_prerotated =
         full_shared && gufo::hip::Exl3FastMlpSupported(layer.shared_mlp, pre);
     const MoeFeatures f{
-        .exl3 = a.exl3 != nullptr,
-        .tile_router = a.exl3 && exl3_.route_arrivals,
+        .exl3 = routed_descriptor,
+        .tile_router = routed_descriptor && exl3_.route_arrivals,
         .fused_router =
-            plain && !(roles & RoleBit(R::kRouter)) &&
+            layer.router && !(roles & RoleBit(R::kRouter)) &&
             format_.fused_decode_kernels &&
             l.router.rows == c.num_experts + 1 &&
             hip::moe::RouterFusedShape(
                 l.router.data, s_.mixed, 1, l.router.rows, l.router.cols,
                 c.num_experts, c.num_experts_used, router_fused_state_),
-        .half_router = !format_.stable_projections && !l.router.exl3 &&
-                       l.router.type == GgmlType::kF16 &&
+        .half_router = !format_.stable_projections &&
+                       Supports(moe::kHalfRouter, router) &&
                        l.router.cols == c.hidden_size,
         .shared_exl3 = full_shared && SideBranchAvailable(),
         .shared_fast = full_shared &&
                        gufo::hip::Exl3FastMlpSupported(layer.shared_mlp, ws),
         .shared_prefill = full_shared,
-        .group_gate = l.shexp_gate.exl3 && l.shexp_up.exl3 &&
+        .group_gate = Supports(moe::kDescriptor, shared_gate) &&
+                      Supports(moe::kDescriptor, shared_up) &&
                       l.shexp_gate.cols == l.shexp_up.cols,
         .can_fork = runtime_.projection.stream() &&
                     runtime_.projection.start() && runtime_.projection.done(),
-        .shared_q8 = l.shexp_gate.type == GgmlType::kQ8_0 &&
-                     l.shexp_up.type == GgmlType::kQ8_0 &&
-                     sd.type == GgmlType::kQ8_0,
-        .down_half = sd.type == GgmlType::kQ8_0 &&
+        .shared_q8 = shared_packed,
+        .down_half = Supports(moe::kSharedHalf, shared_down) &&
                      DenseF16Shape(sd.rows, sd.cols) &&
                      sd.cols <= model_->max_half_cols(),
-        .down_tiled = sd.type == GgmlType::kQ8_0 && sd.cols % 32 == 0,
+        .down_tiled = Supports(moe::kSharedTiled, shared_down),
         .stage_down = sd.cols == l.shexp_up.rows,
-        .trim_final = a.type == GgmlType::kQ8_0 && b.type == GgmlType::kQ8_0 &&
-                      d.type == GgmlType::kQ8_0,
+        .trim_final = Supports(moe::kRouted, gate) &&
+                      Supports(moe::kRouted, up) &&
+                      Supports(moe::kRouted, down),
         .pair = same,
-        .pair_q4 = same && a.type == GgmlType::kQ4_K,
+        .pair_q4 = same && Supports(moe::kTiledPair, gate),
         .gated_vector =
-            same && c.num_experts_used <= 32 &&
-            (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-             a.type == GgmlType::kQ8_0),
+            same && Supports(moe::kGatedPair, gate, c.num_experts_used),
         .wmma = layer.wmma,
         .wmma_adapted = c.expert_ff <= c.hidden_size,
         .defer_vec = c.num_experts_used <= kFusedMoeEpilogueSlots,
@@ -645,14 +654,15 @@ void Executor::PrepareMoePlans() {
         .down_terms = bool(roles & RoleBit(R::kExpertDown))};
     if (f.exl3 && (f.gate_terms || f.down_terms))
       layer.exl3_chunk = MoeRun::Chunk::Plan(f);
-    layer.exl3 = f.exl3;
-    layer.defer_wmma =
-        !f.exl3 && f.wmma && (!(roles & kExpertTerms) || f.wmma_adapted) &&
-        (l.hc_ffn.inject.empty() || l.hc_ffn.inject.type == GgmlType::kF32);
+    layer.exl3 = routed_descriptor;
+    layer.decode_overlap = shared_packed && !routed_descriptor;
+    layer.defer_wmma = !f.exl3 && f.wmma &&
+                       (!(roles & kExpertTerms) || f.wmma_adapted) &&
+                       (l.hc_ffn.inject.empty() ||
+                        Supports(moe::kInject, BankLayout(l.hc_ffn.inject)));
     layer.half_mix = !(roles & (RoleBit(R::kRouter) | kSharedGateTerms |
                                 RoleBit(R::kSharedDown) | kExpertGateTerms)) &&
-                     f.half_router && f.shared_q8 && !l.shexp_gate.exl3 &&
-                     !l.shexp_up.exl3 && !sd.exl3 && f.stage_down &&
+                     f.half_router && f.shared_q8 && f.stage_down &&
                      (f.down_half || f.down_tiled);
     layer.cache = &programs->shapes
                        .try_emplace(
@@ -697,14 +707,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   decode_overlap_ = false;
   const auto& layers = model_->layers();
-  // Only Q8_0 shared experts take this overlap (see Moe).
-  const auto q8_shared = [](const DeviceLayer& l) {
-    return l.shexp_gate.type == GgmlType::kQ8_0 &&
-           l.shexp_up.type == GgmlType::kQ8_0 &&
-           l.shexp_down.type == GgmlType::kQ8_0 && !l.shexp_gate.empty() &&
-           l.ffn_gate_exps.exl3 == nullptr;
+  const auto overlap = [&](const DeviceLayer& l) {
+    return lora_pass_.plans->moe->layers[LayerIndex(l)].decode_overlap;
   };
-  if (std::none_of(layers.begin(), layers.end(), q8_shared))
+  if (std::none_of(layers.begin(), layers.end(), overlap))
     return true;
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
@@ -730,7 +736,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       decode_overlap_ = layout == 1;
       const auto start = std::chrono::steady_clock::now();
       for (const auto& l : layers) {
-        if (!q8_shared(l))
+        if (!overlap(l))
           continue;
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg)) {
           decode_overlap_ = false;

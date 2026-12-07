@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "src/core/quant/exl3/format.hpp"
-#include "src/models/qwen4exp/kernels/rocm/exl3_moe.hpp"
+#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/models/qwen4exp/exl3_projection.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
