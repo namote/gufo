@@ -6944,3 +6944,9 @@ both CMake and standalone compilation. The 150 ms projected saving
 allows for other work in the trace and awaits matched runtime timing
 and model quality. The baseline and candidate retain the same K16
 accumulation order, one launch per projection, and the same tile classes.
+
+### 10l routed K64 affine staging (reverted)
+
+Measured on gfx1151 (serial Flash-Next GGUF pp2048 trace after preflight):
+RoutedF16Product 938 → 1,035 ms with K64 affine-weight staging, normal
+pp2048 1,693 → 1,612 tok/s. Reverted by the net-gain rule.

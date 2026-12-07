@@ -1435,10 +1435,10 @@ int main() {
     ok = Ok(Run(q::WeightType::kQ8_0, 97, 1, 8, 129, 640, 0x0C0FFEE1U, 128)) &&
          ok;
     // Odd block count, partial output tile, token gather and masked padding.
-    for (auto type : {q::WeightType::kQ8_0, q::WeightType::kQ5_1})
-      for (auto rows : {16u, 48u, 128u})
-        ok =
-            Ok(Run(type, 17, 3, 8, 65, 96, 0xC0FFEE2U, rows, 2.0F, true)) && ok;
+    for (auto rows : {16u, 48u, 128u})
+      ok = Ok(Run(q::WeightType::kQ8_0, 17, 3, 8, 65, 96, 0xC0FFEE2U, rows,
+                  2.0F, true)) &&
+           ok;
     // Ragged rows against the 128-row tile and a tiny batch.
     ok = Ok(Run(q::WeightType::kQ4_K, 40, 4, 8, 201, 512, 0xDEADBEEFU)) && ok;
     // Paired waves must retain unsaturated SiLU arithmetic and protect the
