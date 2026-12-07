@@ -549,7 +549,7 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
   p->start = BuildPlan(TextEmbedding(true), kernels);
   p->end = QwenOutputRow::Bind(weights_, true, true, model_->Terms().HasHead());
   for (const auto block : c.Decoder().Layers()) {
-    const auto l = block.position.layer;
+    const auto l = block.ordinal;
     const auto& w = weights_.layers[l];
     auto terms = [&](QwenSite site) {
       return model_->Terms().Has(l + 1, site);

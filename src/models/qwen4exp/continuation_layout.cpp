@@ -34,7 +34,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
   for (const auto block : c.Decoder().Layers()) {
-    const auto layer = block.position.layer;
+    const auto layer = block.ordinal;
     const auto recurrent = [&] {
       add(ContinuationPart::kConvolution, 0,
           c.ConvHistoryElements() * sizeof(float), layer);

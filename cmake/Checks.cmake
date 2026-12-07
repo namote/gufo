@@ -1,6 +1,7 @@
 # Hosted CPU regression suite. Other tests remain available through CTest and
 # explicit targets; adding a model oracle must not make every PR expensive.
 set(gufo_pr_targets
+  openai_chat_test
   cache_adapter_test
   cache_adapter_lifecycle_test
   cache_ledger_test

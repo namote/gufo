@@ -149,18 +149,15 @@ public:
   static std::string Describe(const JsonConstraint& grammar);
   using Sequence = JsonConstraint::Sequence;
   using Rule = JsonConstraint::Rule;
-  // `values` spells the compiled values; the default is JSON.
   // `bound_conjunctions` applies kMaxConjunctions.
   explicit JsonConstraintCompiler(const json::Value& schema, bool strict,
                                   bool tool = false,
                                   bool open_response_objects = false,
-                                  JsonConstraint::ValueSyntax values = {},
                                   bool bound_conjunctions = false)
       : schema_(schema),
         strict_(strict),
         open_objects_(tool && !strict),
         open_response_objects_(open_response_objects),
-        values_(values),
         bound_conjunctions_(bound_conjunctions) {
     // Literal bytes occupy the first 256 terminal classes.
     for (unsigned i = 0; i < 256; ++i) {
@@ -205,8 +202,6 @@ public:
     number_ = Seq({integer_, Optional(fraction), Optional(exponent)});
     bool_ = Alt({Literal("true"), Literal("false")});
     null_ = Literal("null");
-    if (!values_.whitespace)
-      ws_ = Seq({});
   }
 
   std::shared_ptr<const JsonConstraint> Compile(
@@ -1196,14 +1191,12 @@ private:
     grammar_->lexemes_.push_back(std::move(lexeme));
     return static_cast<std::uint32_t>(symbol);
   }
-  // An object's members in the order the value syntax writes them.
+  // Keep the schema's member order.
   std::vector<std::pair<std::string, const json::Value*>> Members(
       const json::Value& object) const {
     std::vector<std::pair<std::string, const json::Value*>> members;
     for (const auto& [name, value] : object.members())
       members.emplace_back(name, &value);
-    if (values_.sorted_keys)
-      std::ranges::sort(members, {}, &decltype(members)::value_type::first);
     return members;
   }
   // Compile an unsigned interval using shared digit prefixes. Work grows with
@@ -1781,7 +1774,6 @@ private:
   // errors.
   bool open_response_objects_;
   bool ignore_unknown_keys_{false};
-  JsonConstraint::ValueSyntax values_;
   bool bound_conjunctions_{false};
   std::size_t conjunctions_{0};
   std::shared_ptr<JsonConstraint> grammar_{new JsonConstraint};
@@ -1827,28 +1819,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::Object() {
 
 namespace {
 
-// Any argument object in a JSON-shaped native syntax.
-std::shared_ptr<const JsonConstraint> OpenSyntaxToolParameters(
-    const JsonConstraint::ToolSyntax& syntax) {
-  static std::mutex mutex;
-  static std::map<JsonConstraint::ValueSyntax,
-                  std::shared_ptr<const JsonConstraint>>
-      cache;
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(syntax.values); found != cache.end())
-      return found->second;
-  }
-  const auto schema = json::Value::object();
-  auto grammar =
-      JsonConstraintCompiler(schema, false, true, false, syntax.values, true)
-          .Compile(true);
-  const std::lock_guard lock(mutex);
-  if (const auto found = cache.find(syntax.values); found != cache.end())
-    return found->second;
-  return cache.emplace(syntax.values, std::move(grammar)).first->second;
-}
-
 // The JSON argument grammar every tool route validates a schema with first
 // (upstream #1013 ValidateToolSchema).
 struct ToolSchemaValidation {
@@ -1884,7 +1854,7 @@ ToolSchemaValidation ValidateToolSchema(const json::Value& schema, bool strict,
   auto& grammar = result.grammar;
   auto& best_effort = result.best_effort;
   const auto compiler = [&] {
-    return JsonConstraintCompiler(normalized, strict, true, false, {},
+    return JsonConstraintCompiler(normalized, strict, true, false,
                                   bound_conjunctions);
   };
   // As in llama.cpp, a required call uses the same argument grammar as an
@@ -1917,75 +1887,10 @@ ToolSchemaValidation ValidateToolSchema(const json::Value& schema, bool strict,
   return result;
 }
 
-// A JSON-shaped native syntax (upstream #1013's untagged ToolParameters
-// route): the JSON grammar validates the schema, then the same contract is
-// spelled in `syntax.values`.
-std::shared_ptr<const JsonConstraint> SyntaxToolParameters(
-    const json::Value& schema, bool strict,
-    const JsonConstraint::ToolSyntax& syntax) {
-  using Key = std::tuple<std::string, bool, JsonConstraint::ValueSyntax>;
-  static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
-  const Key key{schema.dump(), strict, syntax.values};
-  if (std::get<0>(key).size() > kMaxSchemaBytes)
-    Invalid("maximum schema size is 2 MiB");
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto found = cache.find(key); found != cache.end())
-      return found->second;
-  }
-  auto validation = ValidateToolSchema(schema, strict, true);
-  auto& grammar = validation.grammar;
-  if (validation.open_untyped) {
-    grammar = OpenSyntaxToolParameters(syntax);
-  } else if (grammar) {
-    try {
-      grammar = JsonConstraintCompiler(validation.normalized, strict, true,
-                                       false, syntax.values, true)
-                    .Compile(false, validation.best_effort);
-    } catch (const std::invalid_argument&) {
-      if (strict)
-        throw;
-      grammar.reset();
-    }
-  }
-  // A native syntax has no second call form to fall back to: a best-effort
-  // tool keeps its envelope with any argument object.
-  if (!grammar && !strict)
-    grammar = OpenSyntaxToolParameters(syntax);
-  const std::lock_guard lock(mutex);
-  if (cache.size() >= 16)
-    cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
-}
-
 }  // namespace
-
-const JsonConstraint::ToolSyntax& JsonConstraint::Syntax(ToolFormat format) {
-  // The stream wraps an invocation in a message header and end marker. The
-  // grammar begins at the invocation token followed by its JSON object.
-  static const ToolSyntax blocks{
-      .open = "<|content_invoke_tool_json|>",
-      .name_prefix = "{\"name\":\"",
-      .name_suffix = "\",\"args\":",
-      .close = "}<|end_message|>",
-      .name_delimiters = "<\"\\",
-      // The template and the model write compact JSON. The template declares
-      // tools and re-renders call arguments with sorted keys, and the model
-      // writes them so: in schema order it could not go back to a property
-      // declared before one it already wrote.
-      .values = {.whitespace = false, .sorted_keys = true},
-      .reasoning_header = true,
-  };
-  if (format == ToolFormat::kJsonBlocks)
-    return blocks;
-  throw std::invalid_argument("this tool format has no provider syntax");
-}
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
     const json::Value& schema, bool strict, ToolFormat format) {
-  if (format == ToolFormat::kJsonBlocks)
-    return SyntaxToolParameters(schema, strict, Syntax(format));
   // Ordinary agent tools may explicitly allow extra nested properties. Keep
   // their requirements/types and native framing without relaxing strict output
   // schemas or injecting a second protocol into the model's chat template.
@@ -2045,8 +1950,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
   if (format == ToolFormat::kJson)
     return Object();
-  if (format == ToolFormat::kJsonBlocks)
-    return OpenSyntaxToolParameters(Syntax(format));
   static const auto tagged_parameters = [] {
     const auto schema = json::Value::object();
     return JsonConstraintCompiler(schema, false).OpenToolParameters();
@@ -2186,16 +2089,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({std::move(bytes)});
     return id;
   };
-  // A JSON-shaped provider syntax (upstream #1013 BuildTools without tagged
-  // arguments); null for the two formats built in here.
-  const ToolSyntax* syntax =
-      format == ToolFormat::kJsonBlocks ? &Syntax(format) : nullptr;
-  const std::string_view marker =
-      syntax ? std::string_view(syntax->open) : "<tool_call>";
+  constexpr std::string_view marker = "<tool_call>";
   const auto end =
-      literal(syntax                        ? std::string_view(syntax->close)
-              : format == ToolFormat::kJson ? "}</tool_call>"
-                                            : "</function>\n</tool_call>");
+      literal(format == ToolFormat::kJson ? "}</tool_call>"
+                                          : "</function>\n</tool_call>");
   // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed by up to
   // 20 spaces/tabs (common/json-schema-to-grammar.cpp).
   auto space_rule = [&] {
@@ -2281,22 +2178,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   if (answer)
     imported.emplace(answer.get(), answer->root_);
   if (format != ToolFormat::kJson) {
-    grammar->reasoning_tool_prefix_ =
-        syntax ? syntax->open + syntax->name_prefix : "<tool_call>\n<function=";
+    grammar->reasoning_tool_prefix_ = "<tool_call>\n<function=";
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
   for (const auto& [name, arguments] : tools) {
-    if (syntax &&
-        name.find_first_of(syntax->name_delimiters) != std::string::npos)
-      Invalid("function name cannot be written in this tool syntax: " + name);
-    const auto begin = literal(
-        syntax ? syntax->name_prefix + name + syntax->name_suffix
-        : format == ToolFormat::kJson
-            ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
-            : "\n<function=" + name + ">\n");
-    // The header text after the reasoning phase's tool prefix.
-    const auto header_tail = syntax ? name + syntax->name_suffix : name + ">\n";
+    const auto begin = literal(format == ToolFormat::kJson
+                                   ? "{\"name\":" + json::Value(name).dump() +
+                                         ",\"arguments\":"
+                                   : "\n<function=" + name + ">\n");
+    const auto header_tail = name + ">\n";
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
       grammar->rules_[calls].push_back({begin, found->second, end, after});
@@ -2350,10 +2241,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     alternatives.push_back({prose});
   else if (format == ToolFormat::kJson)
     alternatives.push_back({literal(marker), calls});
-  else if (syntax)
-    // A provider call starts at its marker. Unbounded whitespace would let a
-    // model refuse a required call with newlines until its token limit.
-    alternatives.push_back({space_rule(), literal(marker), calls});
   else {
     std::bitset<256> whitespace;
     for (const unsigned char byte : std::string_view(" \t\r\n"))

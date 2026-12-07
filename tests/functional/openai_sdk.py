@@ -697,7 +697,7 @@ def check_sampling_ranges(client, model, checks):
             checks[f"range_{endpoint}_neutral_{index}"] = {"fields": fields, "text": text_of(actual)}
 
 
-def check_batches(client, model, checks, width, vision=False, speculative="off"):
+def check_batches(client, model, checks, width, vision=False):
     """Different endpoints/samplers/grammars share a physical batch without state leakage."""
     cases = []
     values = []
@@ -747,14 +747,7 @@ def check_batches(client, model, checks, width, vision=False, speculative="off")
         def signature(result):
             return result["text"], result["reasoning"], result["finish"], [
                 call["function"] for call in result["tools"]]
-        if speculative == "dspark" and body["temperature"] > 0:
-            # Sampled DSpark at C>1 may draw a different same-seed trace
-            # than C1 while preserving the target distribution.
-            # Test exact cache replay with the same C1 execution configuration.
-            repeated = chat_result(client, body, True)
-            assert signature(replay) == signature(repeated), (replay, repeated)
-        else:
-            assert signature(row) == signature(replay), (row, replay)
+        assert signature(row) == signature(replay), (row, replay)
         assert replay["usage"]["cached_tokens"] > 0, replay
         if index % 3 == 1:
             assert row["tools"] and all(
@@ -773,11 +766,10 @@ def check_batches(client, model, checks, width, vision=False, speculative="off")
             return (value["text"], value["reasoning"], value["finish"])
         if index % 3 == 1:
             request = dict(model=model, input="Count from one to twenty.", temperature=.7,
-                           top_p=1 if speculative == "dspark" else .85,
+                           top_p=.85,
                            max_output_tokens=24, store=False,
                            reasoning={"effort": "none"}, extra_body={
-                               "seed": 101 + index,
-                               **({"top_k": 0} if speculative == "dspark" else {})})
+                               "seed": 101 + index})
             with client.responses.create(**request, stream=True) as stream:
                 events = list(stream)
             check_events(events, False)
@@ -785,9 +777,8 @@ def check_batches(client, model, checks, width, vision=False, speculative="off")
             return response.output_text, response.status
         result = completion_result(client, dict(
             model=model, prompt="One, two, three,", temperature=.7,
-            top_p=1 if speculative == "dspark" else .85, seed=101 + index,
-            max_tokens=24, extra_body=(
-                {"top_k": 0} if speculative == "dspark" else {})), True)
+            top_p=.85, seed=101 + index,
+            max_tokens=24), True)
         return result["text"], result["finish"]
     indices = range(max(3, width))
     expected = [cross_endpoint(index) for index in indices]
@@ -1313,10 +1304,6 @@ def check_structured_outputs(client, model, checks, vision=False):
         name: str
         age: int
 
-    # The model's default reasoning under a schema (Inkling 2 Mini's grammar
-    # once kept its thought from opening, and the answer was lost). Only for
-    # a model that thinks with thinking off, so the other models' retained
-    # request lists stay as they were.
     if reasons_when_off():
         result = client.chat.completions.parse(
             model=model,
@@ -2966,7 +2953,7 @@ def main():
                         help="Requests in the batch suite; must fit server --sessions")
     parser.add_argument("--context", type=int, default=8192,
                         help="Server capacity; long-context fills roughly half, measured in usage")
-    parser.add_argument("--speculative", choices=("off", "mtp", "dflash2", "dspark"),
+    parser.add_argument("--speculative", choices=("off", "mtp", "dflash2"),
                         default="off", help="Server mode; determines sampled replay guarantees")
     parser.add_argument("--snapshot-capacity-bytes", type=int,
                         help="Configured RAM checkpoint budget; required for cache-bridge")
@@ -3093,7 +3080,7 @@ def main():
             "responses-logprobs": lambda: check_responses_logprobs(client, args.model, checks),
             "sampling-ranges": lambda: check_sampling_ranges(client, args.model, checks),
             "batch": lambda: check_batches(
-                client, args.model, checks, args.concurrency, args.vision, args.speculative),
+                client, args.model, checks, args.concurrency, args.vision),
             "long-context": lambda: check_long_context(
                 client, args.model, checks, args.context, args.vision, args.server_log),
             "progress": lambda: check_prompt_progress(

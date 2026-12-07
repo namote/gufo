@@ -7,45 +7,6 @@
 #include "src/core/quant/ggml_gemm.hpp"
 
 namespace gufo::core::weights {
-// GGUF wire IDs used by the block-scaled expert kernels.
-inline constexpr GgmlType kNvfp4 = static_cast<GgmlType>(40);
-inline constexpr GgmlType kMxfp8E4m3 = static_cast<GgmlType>(1000);
-inline constexpr GgmlType kUe8m0 = static_cast<GgmlType>(1001);
-inline constexpr std::uint64_t kMxfp8Block = 32;
-inline constexpr std::uint64_t kNvfp4BlockElements = 64;
-inline constexpr std::uint64_t kNvfp4BlockBytes = 4 + kNvfp4BlockElements / 2;
-
-constexpr std::uint64_t Nvfp4Bytes(std::uint64_t elements) {
-  return elements % kNvfp4BlockElements == 0
-             ? elements / kNvfp4BlockElements * kNvfp4BlockBytes
-             : 0;
-}
-
-struct ExpertStorage {
-  bool scale_required{}, exponents_required{};
-};
-constexpr ExpertStorage DescribeExpertStorage(GgmlType type) {
-  return {type == kNvfp4, type == kMxfp8E4m3};
-}
-constexpr std::uint64_t ExtendedTensorBytes(GgmlType type,
-                                            std::uint64_t elements) {
-  if (type == kNvfp4)
-    return Nvfp4Bytes(elements);
-  return type == kMxfp8E4m3 || type == kUe8m0 ? elements : 0;
-}
-inline constexpr std::string_view kExpertExponentPairError =
-    "MXFP8 gate/up and down must both be MXFP8";
-inline constexpr std::string_view kExpertExponentShapeError =
-    "MXFP8 gate/up and down require whole exponent blocks in every row";
-
-constexpr std::string_view WeightTypeName(GgmlType type) {
-  if (type == kMxfp8E4m3)
-    return "MXFP8_E4M3";
-  if (type == kUe8m0)
-    return "UE8M0";
-  return type == kNvfp4 ? "NVFP4" : core::ToString(type);
-}
-
 enum class UploadRole : std::uint8_t {
   kTokenEmbedding,
   kOutputHead,
@@ -53,11 +14,7 @@ enum class UploadRole : std::uint8_t {
   kDenseMatrix,
   kHcInject,
   kSsmGate,
-  kRequantizeBf16,
   kWidenBf16,
-  kDirectDense,        // Resident float, Q and IQ rows.
-  kBlockScaleExperts,  // Also permits block-scaled FP4/FP8 banks.
-  kMxExponent,
   kBlockDot,         // F32, BF16 or the packed GGML dot formats.
   kFloatVector,      // Direct float pointer.
   kFloatOrBf16,      // Widened vector.
@@ -110,18 +67,6 @@ enum class UploadEncoding : std::uint8_t {
       return type == GgmlType::kBF16;
     case UploadRole::kWidenBf16:
       return type == GgmlType::kF32;
-    case UploadRole::kDirectDense:
-      return KernelsRead(UploadRole::kDenseMatrix, type) ||
-             type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
-             type == GgmlType::kQ6_K || type == GgmlType::kQ5_0 ||
-             type == GgmlType::kIQ4_NL || type == GgmlType::kIQ4_XS;
-    case UploadRole::kBlockScaleExperts:
-      return KernelsRead(UploadRole::kDirectDense, type) || type == kNvfp4 ||
-             type == kMxfp8E4m3;
-    case UploadRole::kMxExponent:
-      return type == kUe8m0;
-    case UploadRole::kRequantizeBf16:
-      return type == GgmlType::kQ8_0;
     case UploadRole::kHcInject:
       return type == GgmlType::kF32;
     case UploadRole::kMixerPackedCopy:
@@ -154,7 +99,6 @@ inline constexpr Reencoding kReencoding[] = {
      Roles(kTokenEmbedding, kRoutedExperts, kDenseMatrix, kDraftHeadCopy)},
     {GgmlType::kQ6_K, UploadEncoding::kNativeQ6K, Roles(kOutputHead)},
     {GgmlType::kQ5_K, UploadEncoding::kQ8_0, Roles(kDenseMatrix)},
-    {GgmlType::kBF16, UploadEncoding::kQ8_0, Roles(kRequantizeBf16)},
     {GgmlType::kBF16, UploadEncoding::kF32,
      Roles(kWidenBf16, kHcInject, kSsmGate)},
     {GgmlType::kF16, UploadEncoding::kF32, Roles(kHcInject)},
@@ -273,15 +217,5 @@ struct StackPlacement {
                                            core::GgmlType type) noexcept {
   return UploadEncodingFor(role, type) != UploadEncoding::kUnsupported;
 }
-
-constexpr GgmlType RequantizedBfloatRows(GgmlType stored,
-                                         bool prefer_packed = true) {
-  return prefer_packed && UploadEncodingFor(UploadRole::kRequantizeBf16,
-                                            stored) == UploadEncoding::kQ8_0
-             ? GgmlType::kQ8_0
-             : stored;
-}
-inline constexpr std::string_view kBfloatRequantizationFormats = "Q8_0 or BF16";
-inline constexpr std::string_view kBatchedExpertFormats = "Q8_0/NVFP4 or BF16";
 
 }  // namespace gufo::core::weights

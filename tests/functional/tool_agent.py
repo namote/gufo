@@ -603,8 +603,7 @@ def check_tool_schema_edges(client, model, checks, chat_result, vision, image_co
                 peers = list(pool.map(lambda _: chat_result(client, sampled, True), range(2)))
             for i, result in enumerate(peers):
                 save(f"sampled_peer_{i}", result, arguments)
-    # Inkling 2 only (upstream #1451); the other models' retained request
-    # lists stay as they were.
+    # Always-reasoning models also exercise action-like tool names.
     if reasons_when_off():
         check_action_verb_tool_names(client, model, checks, chat_result)
 
@@ -612,7 +611,7 @@ def check_tool_schema_edges(client, model, checks, chat_result, vision, image_co
 def check_action_verb_tool_names(client, model, checks, chat_result):
     """A tool named like one of the model's own actions is still a call (#1436).
 
-    Inkling 2 heads such a call with another verb of its own ("read" before
+    A block-based model can head such a call with an action verb ("read" before
     {"name":"edit"}); the call must not reach the client as text.
     """
     for index, name in enumerate(("edit", "Edit")):

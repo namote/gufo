@@ -2,8 +2,6 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include <span>
-
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
@@ -79,15 +77,5 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
-
-struct BlockScaledRows {
-  const void* values;
-  std::size_t value_bytes;
-  const void* exponents;
-  std::size_t exponent_bytes;
-};
-void ValidateBlockScaledRows(hipStream_t stream,
-                             std::span<const BlockScaledRows> matrices,
-                             unsigned* device_result);
 
 }  // namespace gufo::hip::moe

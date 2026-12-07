@@ -19,7 +19,7 @@ STATUS_CONTEXT = "devlab/functional"
 ERROR_CHARS = 300
 LOG_CHARS = 3000
 ICONS = {"pending": "⚠️", "success": "✅", "failure": "❌", "error": "⚠️"}
-MODES = {"off": "AR", "mtp": "MTP", "dflash2": "DFlash2", "dspark": "DSpark", "native": "Native"}
+MODES = {"off": "AR", "mtp": "MTP", "dflash2": "DFlash2", "native": "Native"}
 
 
 def load_json(path):

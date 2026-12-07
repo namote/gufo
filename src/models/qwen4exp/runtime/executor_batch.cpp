@@ -561,7 +561,7 @@ void Executor::PrepareBatchPlans() {
     cache->layers.push_back(std::move(plans));
   };
   for (const auto block : c.Decoder().Layers())
-    add_layer(model_->layers()[block.position.layer], block.mixer);
+    add_layer(model_->layers()[block.ordinal], block.mixer);
   const KernelTable seg_table{{"attention", FamilyKernel<&B::AttendSegment>},
                               {"quantize", FamilyKernel<&B::FinishGroup>}};
   const Buffer mixed{"mixed"}, ctx{"ctx"}, kv{"kv", 0, Format::kF16},

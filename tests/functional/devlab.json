@@ -250,13 +250,6 @@
       ]
     },
     {
-      "id": "private-inkling2",
-      "priority": 20,
-      "paths": ["src/models/inkling2/**", "tests/models/inkling2/**"],
-      "owners": [],
-      "local_check": "Run affected Inkling 2 tests locally. For decode changes, run inkling2_sampling_test and run inkling2_spec_test with the target and DSpark packs."
-    },
-    {
       "id": "embedding",
       "priority": 20,
       "paths": [

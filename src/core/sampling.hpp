@@ -121,8 +121,7 @@ struct SamplingConfig {
   /// rejected draft whose target probability is typical (Medusa's rule;
   /// serve --typical-acceptance, request typical_acceptance). Faster, but the
   /// output no longer follows the target distribution exactly. Greedy
-  /// decoding ignores it; only Flash-Next MTP and Inkling DSpark (which
-  /// guards thinking by its own block state) apply it. Its guards keep the
+  /// decoding ignores it. Flash-Next MTP keeps the
   /// exact rule for copied (prompt-lookup) drafts, while the reply reasons
   /// (tracked only with reasoning_budget), and around repetition
   /// (TypicalGuard, per request: a new continuation request seeds its

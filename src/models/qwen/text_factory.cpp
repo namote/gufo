@@ -1012,10 +1012,6 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
     return false;
   }
 
-  if (spec.speculative_config.backend == TextSpeculativeBackend::kDSpark) {
-    SetError(error, "DSpark HTTP decoding requires an Inkling 2 Mini model");
-    return false;
-  }
   if (!spec.standalone &&
       spec.speculative_config.backend == TextSpeculativeBackend::kMtp) {
     SetError(error, "MTP HTTP decoding requires a Qwen Flash-Next model");

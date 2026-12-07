@@ -14,7 +14,6 @@ inline constexpr TextModelFactory entry{
     .native_type = "qwen4_exp_text",
     .open_native = models::qwen4exp::OpenArtifactMetadata,
     .options = std::span(&models::qwen4exp::kHcModeOption, 1),
-    .allow_unsized = false,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,
 #endif

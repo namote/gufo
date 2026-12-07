@@ -99,7 +99,7 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
                             hip::kKvarnGroupTokens;
   const auto kv_version = ContinuationKvLayoutVersion(policy.kv_cache_storage);
   for (const auto block : c.Decoder().Layers()) {
-    const auto layer = block.position.layer;
+    const auto layer = block.ordinal;
     const auto attention = [&] {
       if (kvarn_bits != 0) {
         add(ContinuationPart::kKvarnRecords, kvarn_row, 0, layer, kv_version);

@@ -1,13 +1,9 @@
 """Thinking off, for models that can't switch it off (PR #1340).
 
 Suites ask for thinking off (`reasoning_effort: "none"`, `enable_thinking:
-false`, `reasoning.effort: "none"`) to get a short, fixed answer. Some models
-have no off switch: Inkling 2 Mini's lowest effort level still writes a
-thought (29 to 345 tokens on short prompts, and on some prompts it doesn't
-stop: it counted the 24 repetitions of a schema constant for 4,000 tokens), as
-its model card says and as llama.cpp serves it. Gufo serves such a model as its
-template does, so the suites state what they need instead of assuming there is
-no thought:
+false`, `reasoning.effort: "none"`) to get a short, fixed answer. Suites can
+allow models that always emit a thought:
+
 
 * `bounded(body)` gives a thinking-off Chat Completions or Responses body
   without a budget a reasoning budget of BUDGET tokens, as a client of such a

@@ -42,15 +42,16 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 - `enableYarn` — Qwen3.8-Flash-Next only: allow a `context` above the native
   262144 tokens through static YaRN, which applies to every request. Required
   above 262144 and rejected at or below it.
-- `kvCacheType` (`"fp16"` / `"kvarn-k4v2"` / `"kvarn-k4v4"`) — how attention
+- `kvCacheType` (`"fp16"` / `"kvarn-k4v2"` / `"kvarn-k4v4"` / `"kvarn-k6v6"` /
+  `"kvarn-k8v8"`) — how attention
   keys and values are stored, for `serve llm`, `prompt`, `chat` and `bench`.
   A model takes an explicit value only when it stores KV that way. Unset,
   each model keeps its default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on
   Flash-Next; pass `fp16` to compare with FP16 outputs. `kvarn-k4v2` and `kvarn-k4v4` (KVarN: 4-bit keys with
   2- or 4-bit values) run on Qwen3.8-27B in `serve llm`, `prompt`, `chat`
   and `bench`; the prefix cache keeps KVarN group records and the FP16 sink
-  and tail as their own component formats. Flash-Next accepts only `fp16`;
-  Qwen's `--cpu` route (FP32 KV) refuses any value, naming the model. Nothing falls back to another type silently.
+  and tail as their own component formats. Flash-Next accepts `fp16` and the
+  symmetric KVarN formats K4V4, K6V6 and K8V8. Qwen's `--cpu` route (FP32 KV) refuses any value, naming the model. Nothing falls back to another type silently.
 - `prefillChunk` — prompt tokens processed between active decode steps in
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
@@ -115,18 +116,16 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `speculative` — `dflash2` for Qwen3.8-27B, `dspark` for Inkling 2 Mini
-  (HTTP serving only), `mtp` for models with a supported MTP head, or `off`.
-  HTTP serving supports `dflash2`, `dspark`, and Flash-Next `mtp`.
+- `speculative` — `dflash2` for Qwen3.8-27B, `mtp` for models with a
+  supported MTP head, or `off`.
 - `dflashModel` — path to the DFlash2 companion draft.
-- `dsparkModel` — path to the Inkling 2 Mini DSpark drafter GGUF.
 - `mtpModel` — path to the MTP draft model.
 - `draftTokens` — maximum tokens drafted per step. Wider drafts go faster
   when the guesses are accepted and waste work when they are rejected.
 - `draftPolicy` (`"fixed"` / `"adaptive"`) — DFlash2 block-length policy;
   defaults to adaptive.
-- `minDraftTokens` — minimum draft length where supported. DFlash2, DSpark,
-  and Flash-Next MTP require the default of one.
+- `minDraftTokens` — minimum draft length where supported. DFlash2 and
+  Flash-Next MTP require the default of one.
 
 **Server limits (protecting the machine from clients)**
 

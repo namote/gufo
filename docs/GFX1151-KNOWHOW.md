@@ -19,6 +19,7 @@
 > the target is to beat the best external number. `plan/...` and
 > `docs/cache-redesign/...` paths in the text below now live under
 > [`archive/`](../archive/README.md) as historical evidence, not instructions.
+> Inkling2 패키지 삭제(2026-12-07), 기록은 참고용
 
 This file is the chronological measurement log: newest entries first, every
 measured result, kept or rejected, recorded in the same commit (AGENTS.md).

@@ -358,8 +358,7 @@ def main():
                 "--cache-disk-bytes", str(8 * 1024**3)]
     model = option(command, "--served-model-name")
     vision = option(command, "--mmproj") is not None
-    speculative = option(command, "--speculative",
-                         "dspark" if option(command, "--dspark-model") else "off")
+    speculative = option(command, "--speculative", "off")
     base_url = f"http://127.0.0.1:{port}"
     comparison_command = list(command[1:])
     for flag in ("--port", "--cache-disk"):

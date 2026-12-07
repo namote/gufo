@@ -446,10 +446,10 @@ only affected suites. Reuse matching baseline evidence; do not repeat the whole
 correctness matrix on main. A baseline must match the revision, harness,
 toolchain, weights, settings and preceding cache history.
 
-For a model other than Qwen3.8, such as Inkling 2 Mini, use `provider`: `sampling-defaults` then expects the defaults the server reports
+For a model other than Qwen3.8, use `provider`: `sampling-defaults` then expects the defaults the server reports
 in `/props`, in both thinking modes, and writes the thinking mode instead of a
 preset's default effort. Pass the model's normal speculative options for
-DFlash2, MTP or DSpark. Server sampling arguments become the expected defaults;
+DFlash2 or MTP. Server sampling arguments become the expected defaults;
 `--mmproj` enables image cases. Keep informational server logging enabled.
 
 Each invocation tests **one model and one mode**. Model-specific changes need
@@ -467,19 +467,6 @@ or timing margins; retain the original timeout failure when investigating it.
 | Qwen27B Q4_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Qwen27B Q8_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Flash-Next Q4_K_XL | `off`, `mtp` | `--mtp-model` |
-| Inkling 2 Mini | `off`, `dspark` | `--dspark-model` |
-
-Inkling 2 Mini always thinks (its lowest effort still writes a thought), so
-its runs pass `--sampling-preset provider --thinking-off-reasons` and select
-upstream Gufo's curated list: `logprobs`, `discovery`, `messages-image-counts`,
-`responses`, `stops`, `conversation`, `structured`, `tool-history`,
-`messages-tools`, `tool-choice-cache`, `tool-type-unions`, `tool-schema-edges`,
-`tool-parameter-order`, `sampling-defaults`, `state-edges`,
-`prefill-scheduling`, `long-context`, `cache-edits`, `cache-depth`,
-`cache-concurrency`, `cache-bridge`, `system-injection` and `cache`. Suites
-outside it set tight limits or forbid a thought in ways the flag does not
-cover.
-
 Keep the sidecar path in the `off` command to test the explicit override.
 `report.json` checks the loaded mode and records observed draft counts; `off`
 must perform zero drafts. `state-edges` requires actual draft execution when
@@ -584,8 +571,7 @@ selection, matching production persistence (component caches have no RAM tier).
 The runner removes
 that disk cache when the run ends, keeping reports and logs. Checkpoints
 stream through the component cache's internal 1 MiB buffer.
-A model that can't switch thinking off (Inkling 2 Mini: its lowest effort still
-thinks) runs with `--thinking-off-reasons`. Suites then bound a thinking-off
+A model that can't switch thinking off runs with `--thinking-off-reasons`. Suites then bound a thinking-off
 request's thought with a reasoning budget, give replies that must finish room
 for it, accept a thought where they asserted none, and replay it where they
 check reuse of the generated frontier (`thinking.py`). Without the flag every
@@ -915,8 +901,7 @@ output, crashes and cache or cross-session leaks are defects to fix.
 
 Reports and logs survive failures. These checks complement the standard speed
 benchmark and numerical quality tests; they do not establish upstream model
-parity. Sampled DSpark may differ across concurrency levels; fixed-path replay
-and greedy equality remain checked. API behavior and references are in
+parity. Fixed-path replay and greedy equality remain checked. API behavior and references are in
 [SERVER.md](../../docs/SERVER.md).
 
 `embedding_images.py` checks typed text/image `/v1/embeddings` requests against

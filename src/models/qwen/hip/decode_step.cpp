@@ -418,7 +418,7 @@ void QwenGpuExecutor::BindDecodePlans(QwenPassPrograms& result) const {
   plans->end =
       QwenOutputRow::Bind(weights_, false, true, model_->Terms().HasHead());
   for (const auto block : c.Decoder().Layers()) {
-    const auto l = block.position.layer;
+    const auto l = block.ordinal;
     const auto& w = weights_.layers[l];
     const bool attn = !block.mixer.recurrent;
     auto& b = plans->layers.emplace_back();

@@ -24,44 +24,7 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  // Native arguments use tagged parameters or a JSON object inside a call
-  // block.
-  enum class ToolFormat { kJson, kTaggedParameters, kJsonBlocks };
-  // How JSON-shaped native arguments spell JSON values (upstream #1013).
-  // The defaults are JSON. Schema semantics
-  // (types, bounds, finite values, required and closed properties) are the
-  // same in every spelling.
-  struct ValueSyntax {
-    // JSON's insignificant whitespace between tokens. Without it, values are
-    // compact.
-    bool whitespace{true};
-    // Object members in sorted key order instead of schema order.
-    bool sorted_keys{false};
-    auto operator<=>(const ValueSyntax&) const = default;
-  };
-  // A native call written as
-  //   open name_prefix NAME name_suffix ARGUMENTS close
-  // ARGUMENTS is the tool's parameter object spelled by `values`. Each
-  // parallel call repeats `open`, ordinary text may precede a call and,
-  // without a response format, follow it, and a required call may only be
-  // preceded by llama.cpp's bounded SPACE_RULE (upstream #1302).
-  struct ToolSyntax {
-    std::string open;
-    std::string name_prefix;
-    std::string name_suffix;
-    std::string close;
-    // Bytes that end a function name for the parser; a tool whose name holds
-    // one cannot be constrained (std::invalid_argument).
-    std::string name_delimiters;
-    ValueSyntax values;
-    // A complete call header (`open` + `name_prefix`) written inside the
-    // reasoning phase ends it, as in the tagged-parameter grammar.
-    bool reasoning_header{false};
-    auto operator<=>(const ToolSyntax&) const = default;
-  };
-  // The descriptor of a format that has one (kJsonBlocks); the others are
-  // std::invalid_argument.
-  static const ToolSyntax& Syntax(ToolFormat format);
+  enum class ToolFormat { kJson, kTaggedParameters };
   struct Stack {
     std::vector<std::uint32_t> symbols;
     std::string lexeme;

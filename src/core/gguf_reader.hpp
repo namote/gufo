@@ -168,7 +168,7 @@ struct GgufDataLocation {
 
 struct GgufOpenOptions {
   /// Accept tensors whose storage type or shape core cannot size, such as an
-  /// extension's own quantization (Inkling 2's NVFP4), instead of rejecting
+  /// an additional tensor encoding, instead of rejecting
   /// the file. Only callers that load such tensors themselves set this.
   bool allow_unsized_tensors{false};
   /// Preserve the wire representation for GGUF-to-GGUF exporters.

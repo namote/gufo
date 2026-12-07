@@ -15,7 +15,7 @@ namespace gufo::sampling {
 /// temperature) satisfies p > 0 and p >= min(eps, delta * exp(-H)), H being
 /// that distribution's entropy in nats. Filtered tokens (p = 0) are never
 /// kept. This does not preserve the target distribution. Shared by
-/// Flash-Next MTP (mtp_sampling.hpp) and Inkling DSpark (inkling2/typical.hpp);
+/// Flash-Next MTP (mtp_sampling.hpp);
 /// the caller applies SamplerState's guards.
 inline constexpr double kTypicalEpsilon = 0.09;
 inline constexpr double kTypicalDelta = 0.3;

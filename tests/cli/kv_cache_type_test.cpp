@@ -153,7 +153,7 @@ void TestRefusals() {
            "Flash-Next accepts kvarn-k4v4");
   }
   {
-    // The accepted list comes from the table: Qwen3.8-27B and Inkling 2.
+    // The accepted list comes from the table: Qwen3.8-27B.
     bool accepted = true;
     std::string error;
     (void)Resolve("qwen35", KvCacheType::kKvarnK6V6, &accepted, &error);
@@ -163,15 +163,6 @@ void TestRefusals() {
                    "Qwen3.8-27B; its KV cache is FP16, so it accepts fp16, "
                    "kvarn-k4v2 and kvarn-k4v4",
            "Qwen3.8-27B lists exactly its types");
-    accepted = true;
-    error.clear();
-    (void)Resolve("inkling2_loop", KvCacheType::kKvarnK8V8, &accepted, &error);
-    Expect(
-        !accepted && error ==
-                         "--kv-cache-type kvarn-k8v8 is not supported by "
-                         "Inkling 2 Mini; its KV cache is FP16, so it accepts "
-                         "fp16, kvarn-k4v2, kvarn-k4v4 and kvarn-k6v6",
-        "Inkling 2 Mini lists exactly its types");
   }
   for (const auto type : {KvCacheType::kKvarnK4V2, KvCacheType::kKvarnK4V4}) {
     bool accepted = false;
@@ -199,10 +190,8 @@ void TestPolicy() {
                  KvCacheType::kKvarnK8V8 &&
              accepted,
          "Flash-Next K8V8 accepted");
-  for (auto arch : {"qwen35", "inkling2_loop"}) {
-    (void)Resolve(arch, KvCacheType::kKvarnK8V8, &accepted, &error);
-    Expect(!accepted, "other runtimes reject K8V8");
-  }
+  (void)Resolve("qwen35", KvCacheType::kKvarnK8V8, &accepted, &error);
+  Expect(!accepted, "Qwen3.8-27B rejects K8V8");
   bool threw = false;
   try {
     (void)gufo::cli::QwenExecutionPolicyFor(KvCacheType::kKvarnK6V6);
@@ -230,28 +219,6 @@ void TestPolicy() {
              k4v4.Fingerprint() != fp16.Fingerprint() &&
              k4v2.Fingerprint() != k4v4.Fingerprint(),
          "each KV type has its own fingerprint");
-}
-
-// Inkling 2 Mini: KVarN k6v6 by default (I8 D-I5-1), fp16, k4v2 and k4v4 on
-// request for its global visits.
-void TestInkling2() {
-  Expect(
-      gufo::cli::DefaultKvCacheType("inkling2_loop") == KvCacheType::kKvarnK6V6,
-      "Inkling 2 Mini defaults to kvarn-k6v6");
-  bool accepted = false;
-  std::string error;
-  Expect(Resolve("inkling2_loop", std::nullopt, &accepted, &error) ==
-                 KvCacheType::kKvarnK6V6 &&
-             accepted && error.empty(),
-         "Inkling 2 Mini resolves kvarn-k6v6 without the option");
-  for (const auto type : {KvCacheType::kFp16, KvCacheType::kKvarnK4V2,
-                          KvCacheType::kKvarnK4V4, KvCacheType::kKvarnK6V6}) {
-    accepted = false;
-    error.clear();
-    Expect(Resolve("inkling2_loop", type, &accepted, &error) == type &&
-               accepted && error.empty(),
-           "Inkling 2 Mini accepts fp16 and the three KVarN types");
-  }
 }
 
 }  // namespace
@@ -314,17 +281,9 @@ void TestRecurrentState() {
                  "--recurrent-state bf16 is not supported by "
                  "Qwen3.8-Flash-Next; it accepts fp32 and fp16",
          "Flash-Next refuses bf16 by name");
-  for (const std::string_view architecture : {"inkling2_loop", "llama"})
-    Expect(
-        !resolve(architecture, Storage::kFp32, &resolved, &error) &&
-            error.find("does not take --recurrent-state") != std::string::npos,
-        "models without recurrent state refuse even fp32");
-  Expect(!resolve("inkling2_loop", Storage::kFp32, &resolved, &error) &&
-             error ==
-                 "Inkling 2 Mini does not take --recurrent-state (it has "
-                 "no recurrent state)",
-         "models without recurrent state refuse every value");
-
+  Expect(!resolve("llama", Storage::kFp32, &resolved, &error) &&
+             error.find("does not take --recurrent-state") != std::string::npos,
+         "models without recurrent state refuse even fp32");
   const auto policy =
       gufo::cli::QwenExecutionPolicyFor(KvCacheType::kFp16, Storage::kFp16);
   Expect(policy.UsesFp16RecurrentState() && policy.UsesFp16AttentionKv(),
@@ -340,7 +299,6 @@ int main() {
   TestDefaults();
   TestRefusals();
   TestPolicy();
-  TestInkling2();
   TestRecurrentState();
   std::cout << "KV cache type checks passed.\n";
 }

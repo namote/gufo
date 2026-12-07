@@ -193,10 +193,6 @@ ToolMarkerSet ToolMarkers(
       tokenization::TaggedToolSyntax::kCallOpen};
   if (!format || *format == Format::kJson)
     return kToolMarkers;
-  if (*format == Format::kJsonBlocks) {
-    const auto* dialect = FindBlockToolDialect();
-    return dialect ? ToolMarkerSet(&dialect->call_open, 1) : ToolMarkerSet{};
-  }
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
   // dialects are ordinary prose under that grammar, not additional calls.
   return tagged;
@@ -214,32 +210,6 @@ bool IsTaggedMarkers(ToolMarkerSet markers) {
          markers.front() == tokenization::TaggedToolSyntax::kCallOpen;
 }
 
-bool IsBlockMarkers(ToolMarkerSet markers) {
-  const auto* dialect = FindBlockToolDialect();
-  return dialect && markers.data() == &dialect->call_open;
-}
-
-// A block dialect may stop reasoning with a control token even when a thought
-// contains a literal "</think>".
-struct ReasoningSpelling {
-  std::string_view open;
-  std::string_view close;
-  /// Content may open further thoughts (upstream ReasoningMarkup::repeats,
-  /// #1427): a model that writes its turn as blocks can think again after
-  /// answer text. Each later open...close span moves to the reasoning, in
-  /// order, and the content around it joins; without it a later open is
-  /// content.
-  bool repeats{false};
-};
-
-ReasoningSpelling ReasoningDelimiters(ToolMarkerSet markers) {
-  if (IsBlockMarkers(markers)) {
-    const auto* dialect = FindBlockToolDialect();
-    return {dialect->thought_open, dialect->thought_close, true};
-  }
-  return {kThinkStart, kThinkEnd};
-}
-
 // A native function header, rather than a bare marker mentioned in prose,
 // permits the implicit reasoning boundary used by llama.cpp's native parsers.
 ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
@@ -247,8 +217,6 @@ ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
       tokenization::TaggedToolSyntax::kNativeCallOpen};
   if (IsTaggedMarkers(markers))
     return tagged;
-  if (IsBlockMarkers(markers))
-    return ToolMarkerSet(&FindBlockToolDialect()->reasoning_header, 1);
   return {};
 }
 
@@ -277,10 +245,6 @@ ToolCloserSet ToolClosers(
   using Format = sampling::JsonConstraint::ToolFormat;
   if (!format)
     return kToolClosers;
-  if (*format == Format::kJsonBlocks) {
-    const auto* dialect = FindBlockToolDialect();
-    return dialect ? ToolCloserSet(&dialect->call_close, 1) : ToolCloserSet{};
-  }
   // Mirror ToolMarkers: stripping follows the dialect the request admitted,
   // and another dialect's closing tags are ordinary prose like its openers —
   // the client's envelope excepted, which no dialect admits and every one of
@@ -1953,113 +1917,7 @@ void ParseTaggedCalls(
   }
 }
 
-// A non-string argument outside its declared type ends the accepted prefix.
-std::size_t ScannedAcceptedArgumentCount(
-    std::span<const tokenization::ChatTool> tools, std::string_view name,
-    std::span<const tokenization::ChatMessage::ToolArgument> arguments) {
-  const auto tool =
-      std::ranges::find(tools, name, &tokenization::ChatTool::name);
-  if (tool == tools.end())
-    return arguments.size();
-  const auto schema = TryParseJson(tool->parameters_json);
-  if (!schema)
-    return arguments.size();
-  const auto* object = ResolveToolSchema(*schema, *schema);
-  const auto* properties = object ? object->find("properties") : nullptr;
-  if (!properties || !properties->is_object())
-    return arguments.size();
-  for (std::size_t index = 0; index < arguments.size(); ++index) {
-    const auto& argument = arguments[index];
-    if (argument.is_string)
-      continue;
-    const auto* property = properties->find(argument.name);
-    if (!property)
-      continue;
-    const auto parsed = TryParseJson(Trim(argument.value));
-    if (!parsed || !SchemaAccepts(*schema, *property, *parsed))
-      return index;
-  }
-  return arguments.size();
-}
-
-void ParseBlockCalls(
-    std::string_view text, std::span<const tokenization::ChatTool> tools,
-    std::vector<ParsedToolCall>* calls,
-    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
-    bool partial = false) {
-  const auto* dialect = FindBlockToolDialect();
-  if (!dialect)
-    return;
-  std::vector<tokenization::ScannedToolCall> scanned;
-  tokenization::ScanStreamedToolBlocks(text, *dialect, partial, &scanned,
-                                       spans);
-  for (auto& invocation : scanned) {
-    const auto accepted = ScannedAcceptedArgumentCount(tools, invocation.name,
-                                                       invocation.arguments);
-    const bool schema_valid = accepted == invocation.arguments.size();
-    const bool complete =
-        invocation.valid && schema_valid && invocation.complete;
-    if (!complete && (!partial || invocation.name.empty()))
-      continue;
-    ParsedToolCall call;
-    call.id = RandomId("call_");
-    call.name = std::move(invocation.name);
-    invocation.arguments.resize(accepted);
-    call.arguments = std::move(invocation.arguments);
-    if (!complete) {
-      if (invocation.unfinished && schema_valid)
-        PartialStringArgument(call, invocation.unfinished->name,
-                              invocation.unfinished->value);
-      if (!call.partial_arguments)
-        call.partial_arguments = ArgumentsPrefix(call);
-    }
-    calls->push_back(std::move(call));
-    if (!complete)
-      break;
-  }
-}
-
-// Moves the thoughts content opened (ReasoningSpelling::repeats) from the
-// content to the reasoning, in order, as the streamed filter separates them:
-// each runs from an opener to its close (or the end), and the framing
-// whitespace after a close is dropped (upstream later_thoughts, #1427).
-void LaterThoughts(ParsedGeneration& parsed, ToolMarkerSet markers) {
-  const auto reasoning = ReasoningDelimiters(markers);
-  if (!reasoning.repeats || reasoning.open.empty() ||
-      parsed.text.find(reasoning.open) == std::string::npos)
-    return;
-  const std::string text = std::move(parsed.text);
-  const auto spans = std::move(parsed.text_spans);
-  std::string content;
-  std::vector<TextSourceSpan> content_spans;
-  const auto keep = [&](std::size_t from, std::size_t to) {
-    content.append(text, from, to - from);
-    if (to > from)
-      AppendTextSpans(content_spans, spans, from, to - from);
-  };
-  std::size_t at = 0;
-  for (;;) {
-    const auto opener = text.find(reasoning.open, at);
-    if (opener == std::string::npos) {
-      keep(at, text.size());
-      break;
-    }
-    keep(at, opener);
-    const auto begin = opener + reasoning.open.size();
-    const auto end = text.find(reasoning.close, begin);
-    parsed.reasoning_content += Trim(std::string_view(text).substr(
-        begin, (end == std::string::npos ? text.size() : end) - begin));
-    if (end == std::string::npos)
-      break;
-    const auto rest = AfterReasoningSeparator(
-        std::string_view(text).substr(end + reasoning.close.size()), markers);
-    at = text.size() - rest.size();
-  }
-  parsed.text = std::move(content);
-  parsed.text_spans = std::move(content_spans);
-}
-
-ParsedGeneration ParseGenerationOnce(
+ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
     std::span<const tokenization::ChatTool> tools,
@@ -2067,9 +1925,8 @@ ParsedGeneration ParseGenerationOnce(
     ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
     bool partial = false, bool track_text = false) {
   ParsedGeneration parsed;
-  const auto delimiters = ReasoningDelimiters(markers);
-  const auto think_start_tag = delimiters.open;
-  const auto think_end_tag = delimiters.close;
+  const auto think_start_tag = kThinkStart;
+  const auto think_end_tag = kThinkEnd;
   std::string_view content = raw;
   std::string_view reasoning_call_context;
   bool unfinished_reasoning_quote = false;
@@ -2179,18 +2036,8 @@ ParsedGeneration ParseGenerationOnce(
     if (partial &&
         (unfinished_reasoning_quote || quotes.content.UnclosedAt(marker)))
       return parsed;
-    const auto text_from_tools = std::string_view(parsed.text).substr(marker);
-    std::vector<std::pair<std::size_t, std::size_t>> spans;
-    // The outer envelope selects the format, as in llama.cpp's model parsers.
-    // Scanning both dialects would turn a literal call inside an argument into
-    // an additional API invocation.
-    if (text_from_tools.starts_with(tokenization::TaggedToolSyntax::kCallOpen))
-      ParseTaggedCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
-                       unfinished_reasoning_quote, partial);
-    else if (IsBlockMarkers(markers))
-      ParseBlockCalls(text_from_tools, tools, &parsed.tool_calls, &spans,
-                      partial && !unfinished_reasoning_quote &&
-                          !quotes.content.UnclosedAt(marker));
+    ParseTaggedCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
+                     unfinished_reasoning_quote, partial);
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2201,7 +2048,7 @@ ParsedGeneration ParseGenerationOnce(
       // Preserve it in its original phase, including a later explicit boundary.
       const auto end = reasoning_call_context.find(think_end_tag);
       if (end != std::string_view::npos) {
-        parsed = ParseGenerationOnce(
+        parsed = ParseGeneration(
             reasoning_call_context.substr(end + think_end_tag.size()),
             TextGenerationBackend::InitialOutputState::kContent, tools, choice,
             enforce_required, markers, closers, quotes, partial, track_text);
@@ -2237,22 +2084,6 @@ ParsedGeneration ParseGenerationOnce(
                           part.data() - full.data(), part.size());
       };
       append(ContentBefore(full, 0, marker, closers, quotes.content, tools));
-      std::size_t cursor = marker;
-      for (const auto& [begin, end] : spans) {
-        append(ContentBefore(full, cursor, marker + begin, closers,
-                             quotes.content, tools, cursor > marker));
-        cursor = marker + end;
-      }
-      if (!spans.empty()) {
-        auto unfinished = EarliestMarker(full, markers, quotes.content, cursor);
-        if (unfinished == std::string_view::npos && !enforce_required &&
-            choice == ChatRequest::ToolChoice::kRequired)
-          if (const auto held =
-                  HeldMarkerPrefix(full, full.size(), markers, quotes.content))
-            unfinished = full.size() - held;
-        append(ContentBefore(full, cursor, unfinished, closers, quotes.content,
-                             tools, true));
-      }
       parsed.text = std::move(text);
       parsed.hide_tool_markup = true;
     }
@@ -2276,23 +2107,7 @@ ParsedGeneration ParseGenerationOnce(
   return parsed;
 }
 
-// The first thought and the content, then any later thoughts the content
-// opened when the dialect supports repeated reasoning blocks.
-ParsedGeneration ParseGeneration(
-    std::string_view raw,
-    TextGenerationBackend::InitialOutputState initial_output_state,
-    std::span<const tokenization::ChatTool> tools,
-    ChatRequest::ToolChoice choice, bool enforce_required,
-    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
-    bool partial = false, bool track_text = false) {
-  auto parsed = ParseGenerationOnce(raw, initial_output_state, tools, choice,
-                                    enforce_required, markers, closers, quotes,
-                                    partial, track_text);
-  LaterThoughts(parsed, markers);
-  return parsed;
-}
-
-ParsedGeneration ParseStructuredGenerationOnce(
+ParsedGeneration ParseStructuredGeneration(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
@@ -2300,9 +2115,8 @@ ParsedGeneration ParseStructuredGenerationOnce(
     bool partial = false, bool track_text = false) {
   ParsedGeneration parsed;
   const auto source = raw;
-  const auto delimiters = ReasoningDelimiters(markers);
-  const auto think_start_tag = delimiters.open;
-  const auto think_end_tag = delimiters.close;
+  const auto think_start_tag = kThinkStart;
+  const auto think_end_tag = kThinkEnd;
   if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
     const auto leading = raw.find_first_not_of(" \t\r\n");
     if (leading != std::string_view::npos &&
@@ -2349,7 +2163,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
       (tool_only || marker == 0) && marker != std::string_view::npos &&
       !content.substr(marker).starts_with(
           tokenization::TaggedToolSyntax::kCallOpen)) {
-    auto native = ParseGenerationOnce(
+    auto native = ParseGeneration(
         content, TextGenerationBackend::InitialOutputState::kContent, tools,
         choice, enforce_required, markers, closers, quotes, partial,
         track_text);
@@ -2370,9 +2184,7 @@ ParsedGeneration ParseStructuredGenerationOnce(
   }
   if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       !content.empty() && marker != std::string_view::npos &&
-      (tool_only ||
-       // Block calls are parsed by their scanner.
-       (!IsBlockMarkers(markers) && content.starts_with(tool_start)) ||
+      (tool_only || content.starts_with(tool_start) ||
        ToolMarkerPrefix(content, markers))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
@@ -2440,21 +2252,6 @@ ParsedGeneration ParseStructuredGenerationOnce(
                                           quotes.content, tools)
                           : raw,
                 source, track_text);
-  return parsed;
-}
-
-ParsedGeneration ParseStructuredGeneration(
-    std::string_view raw, TextGenerationBackend::InitialOutputState initial,
-    std::span<const tokenization::ChatTool> tools,
-    ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
-    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
-    bool partial = false, bool track_text = false) {
-  auto parsed = ParseStructuredGenerationOnce(
-      raw, initial, tools, choice, enforce_required, tool_only, markers,
-      closers, quotes, partial, track_text);
-  // A response format is one value; only tool turns hold blocks.
-  if (tool_only)
-    LaterThoughts(parsed, markers);
   return parsed;
 }
 
@@ -2619,7 +2416,6 @@ public:
         tool_only_(tool_only),
         recognize_tools_(recognize_tools),
         markers_(markers),
-        reasoning_(ReasoningDelimiters(markers)),
         closers_(closers),
         tools_(tools) {
     if (initial_output_state ==
@@ -2651,85 +2447,18 @@ public:
     if (reasoning_start_) {
       // A prompt-opened reasoning phase may still emit its opening tag.
       // Match the buffered parser without exposing a split opener as thought.
-      if (!final && reasoning_.open.starts_with(pending_) &&
-          pending_.size() < reasoning_.open.size())
+      if (!final && kThinkStart.starts_with(pending_) &&
+          pending_.size() < kThinkStart.size())
         return true;
-      if (pending_.starts_with(reasoning_.open))
-        pending_.erase(0, reasoning_.open.size());
+      if (pending_.starts_with(kThinkStart))
+        pending_.erase(0, kThinkStart.size());
       reasoning_start_ = false;
     }
-    // Content can open a later thought (ReasoningSpelling::repeats), which
-    // then runs through the thinking state again.
-    for (;;) {
-      const auto step = Process();
-      if (step != Step::kAgain)
-        return step == Step::kDone;
-    }
+    return Process() == Step::kDone;
   }
 
 private:
-  enum class Step : std::uint8_t { kFailed, kDone, kAgain };
-
-  /// Streams each later thought inside the hidden call markup, trimmed as
-  /// the final parse reports it (LaterThoughts).
-  bool EmitHiddenThoughts() {
-    if (!reasoning_.repeats || reasoning_.open.empty())
-      return true;
-    std::size_t at = 0;
-    for (;;) {
-      const auto opener = hidden_.find(reasoning_.open, at);
-      if (opener == std::string::npos)
-        return true;
-      const auto begin = opener + reasoning_.open.size();
-      const auto end = hidden_.find(reasoning_.close, begin);
-      const auto thought = Trim(std::string_view(hidden_).substr(
-          begin, (end == std::string::npos ? hidden_.size() : end) - begin));
-      if (!thought.empty() && !Emit(thought, true))
-        return false;
-      if (end == std::string::npos)
-        return true;
-      at = end + reasoning_.close.size();
-    }
-  }
-
-  /// The length of an unfinished later-thought opener ending `pending_`.
-  [[nodiscard]] std::size_t HeldThoughtOpener() const {
-    if (!reasoning_.repeats || reasoning_.open.empty())
-      return 0;
-    for (std::size_t len =
-             std::min(pending_.size(), reasoning_.open.size() - 1);
-         len > 0; --len)
-      if (reasoning_.open.starts_with(
-              std::string_view(pending_).substr(pending_.size() - len)))
-        return len;
-    return 0;
-  }
-
-  /// A later thought in content before `marker` (npos: none): emits the
-  /// content before it and enters the thinking state.
-  [[nodiscard]] Step LaterThought(std::size_t marker, bool count_content) {
-    if (!reasoning_.repeats || reasoning_.open.empty())
-      return Step::kDone;
-    const auto thought = pending_.find(reasoning_.open);
-    if (thought == std::string::npos ||
-        (marker != std::string::npos && marker <= thought))
-      return Step::kDone;
-    const auto offset = pending_offset();
-    const auto prose = recognize_tools_
-                           ? ContentBefore(raw_, offset, offset + thought,
-                                           closers_, quotes_, tools_)
-                           : std::string_view(raw_).substr(offset, thought);
-    if (!prose.empty() &&
-        !Emit(prose, false,
-              static_cast<std::size_t>(prose.data() - raw_.data())))
-      return Step::kFailed;
-    if (count_content)
-      emitted_content_bytes_ += prose.size();
-    pending_.erase(0, thought + reasoning_.open.size());
-    quotes_.Reset(raw_, pending_offset());
-    state_ = State::kThinking;
-    return Step::kAgain;
-  }
+  enum class Step : std::uint8_t { kFailed, kDone };
 
   Step Process() {
     if (raw_content_ && state_ == State::kContent && !trim_reasoning_separator_)
@@ -2744,19 +2473,18 @@ private:
       if (view.empty()) {
         return Step::kDone;
       }
-      if (reasoning_.open.starts_with(view)) {
-        if (view == reasoning_.open) {
+      if (kThinkStart.starts_with(view)) {
+        if (view == kThinkStart) {
           state_ = State::kThinking;
           pending_.clear();
         }
         return Step::kDone;
       }
-      if (view.starts_with(reasoning_.open)) {
+      if (view.starts_with(kThinkStart)) {
         // A buffered result arrives as one piece: the opening tag together
         // with the reasoning after it.
         state_ = State::kThinking;
-        pending_.erase(0,
-                       pending_.size() - view.size() + reasoning_.open.size());
+        pending_.erase(0, pending_.size() - view.size() + kThinkStart.size());
       } else {
         state_ = State::kContent;
       }
@@ -2764,7 +2492,7 @@ private:
 
     if (state_ == State::kThinking) {
       const auto offset = pending_offset();
-      const auto think_found = raw_.find(reasoning_.close, offset);
+      const auto think_found = raw_.find(kThinkEnd, offset);
       const std::size_t end_pos = think_found == std::string::npos
                                       ? std::string::npos
                                       : think_found - offset;
@@ -2790,10 +2518,10 @@ private:
           return Step::kFailed;
         }
         std::string_view remaining = pending_;
-        remaining.remove_prefix(end_pos + reasoning_.close.size());
+        remaining.remove_prefix(end_pos + kThinkEnd.size());
         pending_ = std::string(remaining);
         state_ = State::kContent;
-        quotes_.Reset(raw_, offset + end_pos + reasoning_.close.size());
+        quotes_.Reset(raw_, offset + end_pos + kThinkEnd.size());
         trim_reasoning_separator_ = true;
       } else {
         std::size_t held = !recognize_tools_
@@ -2801,11 +2529,9 @@ private:
                                : HeldMarkerPrefix(raw_, raw_.size(),
                                                   thinking_markers, quotes_);
         held = std::min(held, pending_.size());
-        for (std::size_t len =
-                 std::min(pending_.size(), reasoning_.close.size() - 1);
+        for (std::size_t len = std::min(pending_.size(), kThinkEnd.size() - 1);
              len > 0; --len) {
-          if (reasoning_.close.starts_with(
-                  pending_.substr(pending_.size() - len))) {
+          if (kThinkEnd.starts_with(pending_.substr(pending_.size() - len))) {
             held = std::max(held, len);
             break;
           }
@@ -2838,8 +2564,6 @@ private:
                              : std::string_view::npos;
       const std::size_t marker =
           found == std::string::npos ? std::string::npos : found - offset;
-      if (const auto later = LaterThought(marker, false); later != Step::kDone)
-        return later;
       if (marker != std::string::npos) {
         const auto prose =
             recognize_tools_
@@ -2860,8 +2584,7 @@ private:
                         : std::size_t{0},
                     recognize_tools_ ? FramingHold(raw_, raw_.size(), offset,
                                                    closers_, quotes_, tools_)
-                                     : std::size_t{0},
-                    HeldThoughtOpener()}),
+                                     : std::size_t{0}}),
           pending_.size());
       const std::size_t ready = pending_.size() - held;
       if (ready > 0 && !Emit(pending_.substr(0, ready), false, offset)) {
@@ -2889,10 +2612,6 @@ public:
       return (tail.empty() || Emit(tail, true)) &&
              (content.empty() || emit_content(0));
     }
-    // Later thoughts after a call (ReasoningSpelling::repeats) went to the
-    // hidden markup with it; the final parse moved them to the reasoning.
-    if (tool_mode_ && hide_tool_markup && !EmitHiddenThoughts())
-      return false;
     if (tool_only_ && tool_mode_ && hide_tool_markup) {
       // The prefix was streamed before the first call. Preserve prose between
       // or after complete calls without exposing their markup or partial calls.
@@ -2978,8 +2697,6 @@ private:
       const auto found = EarliestMarker(raw_, markers_, quotes_, offset);
       const auto start =
           found == std::string::npos ? std::string::npos : found - offset;
-      if (const auto later = LaterThought(start, true); later != Step::kDone)
-        return later;
       if (start != std::string::npos) {
         const auto prose =
             ContentBefore(raw_, offset, found, closers_, quotes_, tools_);
@@ -2995,8 +2712,7 @@ private:
       const auto held = std::min(
           std::max({HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_),
                     FramingHold(raw_, raw_.size(), offset, closers_, quotes_,
-                                tools_),
-                    HeldThoughtOpener()}),
+                                tools_)}),
           pending_.size());
       const auto ready = pending_.size() - held;
       if (ready) {
@@ -3046,7 +2762,6 @@ private:
   bool tool_only_{false};
   bool recognize_tools_{false};
   ToolMarkerSet markers_;
-  ReasoningSpelling reasoning_;
   QuoteTracker quotes_;
   ToolCloserSet closers_;
   std::span<const tokenization::ChatTool> tools_;
@@ -3485,9 +3200,8 @@ HttpResponse NonStreamingResponse(
     } else {
       // Preserve whitespace after the opener stripped by ParseGeneration,
       // while still excluding every byte supplied by the continuation.
-      const auto delimiters = ReasoningDelimiters(markers);
-      const auto think_start_tag = delimiters.open;
-      const auto think_end_tag = delimiters.close;
+      const auto think_start_tag = kThinkStart;
+      const auto think_end_tag = kThinkEnd;
       const auto reasoning_begin =
           std::max(prefix.size(), decoded.starts_with(think_start_tag)
                                       ? think_start_tag.size()

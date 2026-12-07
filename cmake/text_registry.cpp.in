@@ -11,16 +11,6 @@ std::span<const TextModelFactory> TextModelEntries() {
   return entries;
 }
 
-const tokenization::BlockToolDialect* FindBlockToolDialect() {
-  static const auto* dialect = []() -> const tokenization::BlockToolDialect* {
-    for (const auto& entry : TextModelEntries()) {
-      if (entry.block_tool_dialect) return entry.block_tool_dialect;
-    }
-    return nullptr;
-  }();
-  return dialect;
-}
-
 const TextModelFactory* FindTextModelFactory(std::string_view architecture) {
   for (const auto& entry : TextModelEntries()) {
     if (entry.storage.architecture == architecture) return &entry;

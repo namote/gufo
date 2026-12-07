@@ -15,7 +15,6 @@ inline constexpr TextModelFactory entry{
     .native_type = "qwen3_5_text",
     .open_native = models::qwen::OpenNativeMetadata,
     .options = {},
-    .allow_unsized = false,
     .load_cpu = OpenCpu,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,

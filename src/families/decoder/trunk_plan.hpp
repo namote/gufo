@@ -8,13 +8,11 @@ namespace gufo::families::decoder {
 
 enum class FeedOutput { Residual, Deferred };
 
-// The ordinal selects a segment, the physical layer supplies weights, and
-// each visit has its own state even if it reads the same weights twice.
+// Each layer binds its weights and state to its segment of the plan.
 template<FeedOutput output = FeedOutput::Residual, Residual residual_kind,
          Block feed>
-  requires(residual_kind != Residual::AttentionMix &&
-           (output != FeedOutput::Deferred ||
-            residual_kind == Residual::HyperConnection))
+  requires(output != FeedOutput::Deferred ||
+           residual_kind == Residual::HyperConnection)
 core::plan::BlockList TrunkPlan(
     const Definition<residual_kind, feed>& definition) {
   const Buffer residual{"residual"}, mixed{"mixer output"},
@@ -23,15 +21,13 @@ core::plan::BlockList TrunkPlan(
   auto& graph = list.graph;
   for (const auto visit : definition.Layers()) {
     list.boundaries.push_back(graph.launches.size());
-    const Buffer weights{"weights", visit.position.layer,
-                         core::plan::Format::kBytes};
-    if (!visit.position.repeated())
-      graph.inputs.push_back(weights);
+    const Buffer weights{"weights", visit.ordinal, core::plan::Format::kBytes};
+    graph.inputs.push_back(weights);
     visit.Lower(
         [&](Mixer mixer) {
           const Buffer state{
               mixer.recurrent ? "recurrent state" : "attention state",
-              visit.position.slot, core::plan::Format::kBytes};
+              visit.ordinal, core::plan::Format::kBytes};
           graph.inputs.push_back(state);
           graph.outputs.push_back(state);
           auto& op = graph.Add(mixer.recurrent ? "recurrent" : "attention",

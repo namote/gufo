@@ -516,7 +516,7 @@ void QwenGpuExecutor::BindBatchPlans(QwenPassPrograms& result) const {
   const auto kernels = BatchFrame::Kernels();
   const auto& sites = model_->Terms();
   for (const auto block : weights_.config.Decoder().Layers()) {
-    const auto i = block.position.layer;
+    const auto i = block.ordinal;
     const auto& layer = weights_.layers[i];
     const auto term = [&](QwenSite site) { return sites.Has(1 + i, site); };
     const batch::Terms t{term(QwenSite::kInputs), term(QwenSite::kWriter),

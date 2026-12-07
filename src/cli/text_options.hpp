@@ -152,7 +152,7 @@ void RegisterDraftOptions(ArgParser& parser, TextDraftOptions<Count>& opt,
   const bool serving = command == DraftCommand::kServe;
   parser.AddCustomOption(
       "", "--speculative", "MODE",
-      serving ? "HTTP draft backend: dspark, dflash2, mtp, or off"
+      serving ? "HTTP draft backend: dflash2, mtp, or off"
               : "Draft backend: dflash2, mtp, or off",
       "Speculative",
       [&opt, serving](std::string_view, std::string_view value,

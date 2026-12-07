@@ -7,7 +7,6 @@
 #include "src/kernels/rocm/ggml/projection.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
 #include "src/kernels/rocm/moe/mapped_dot.hpp"
-#include "src/kernels/rocm/moe/nv_weight.hpp"
 #include "src/kernels/rocm/moe/plain.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/kernels/rocm/w8a8/packed_gemm.hpp"
@@ -269,14 +268,13 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
                     Input format, hipStream_t stream) {
   const bool plain =
       type == Type::kF32 || type == Type::kF16 || type == Type::kBF16;
-  const bool nv = unsigned(type) == moe::NvWeight::gguf_type;
-  const auto block = plain ? 1u : nv ? 64u : QuantBlockQK(type);
+  const auto block = plain ? 1u : QuantBlockQK(type);
   if (!block || k % block || !w || !x || !out || (second && !other) ||
       (!map.ids && !map.offsets && map.experts != 1))
     return false;
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
     const dim3 grid(map.entries, 1 + (m - 1) / 8);
-    if (plain || nv) {
+    if (plain) {
       if (format != Input::kF32)
         return false;
       auto launch = [&](auto weight) {
@@ -284,9 +282,7 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
             w, other, moe::FloatInputs{static_cast<const float*>(x)}, out,
             second, m, k, map, weight);
       };
-      if (nv)
-        launch(moe::NvWeight{});
-      else if (type == Type::kF32)
+      if (type == Type::kF32)
         launch(moe::ScalarWeight<float>{});
       else if (type == Type::kF16)
         launch(moe::ScalarWeight<__half>{});

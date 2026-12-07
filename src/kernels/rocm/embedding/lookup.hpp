@@ -6,7 +6,6 @@
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
-#include "src/kernels/rocm/moe/nv_weight.hpp"
 
 namespace gufo::hip::embedding {
 
@@ -28,17 +27,13 @@ __global__ void LookupKernel(const void* table, core::GgmlType type,
     return;
   float values[channels];
   if constexpr (Packed) {
-    if (static_cast<unsigned>(type) == moe::NvWeight::gguf_type) {
-      moe::NvWeight{}.Read(table, row, item, dim, values);
-    } else {
-      const auto* data = static_cast<const std::uint8_t*>(table) +
-                         row * QuantRowBytes(type, dim);
-      QuantSub16 sub;
-      DecodeQuantSub16(type, data, item, sub);
+    const auto* data = static_cast<const std::uint8_t*>(table) +
+                       row * QuantRowBytes(type, dim);
+    QuantSub16 sub;
+    DecodeQuantSub16(type, data, item, sub);
 #pragma unroll
-      for (unsigned i = 0; i < channels; ++i)
-        values[i] = sub.scale * static_cast<float>(sub.q[i]) - sub.offset;
-    }
+    for (unsigned i = 0; i < channels; ++i)
+      values[i] = sub.scale * static_cast<float>(sub.q[i]) - sub.offset;
   } else {
     const auto offset = row * dim + item;
     if (type == core::GgmlType::kF32)

@@ -7,13 +7,6 @@
 
 namespace gufo::core::plan {
 
-// An append-only ring still owns its absolute rows back to first, including
-// ranges whose physical positions wrap.
-constexpr bool RingRetains(std::size_t first, std::size_t written,
-                           std::size_t capacity) {
-  return first <= written && written - first <= capacity;
-}
-
 using StateOp = bool (*)(void*);
 
 // Bind each grouped operation once, even when many visits use its codec.

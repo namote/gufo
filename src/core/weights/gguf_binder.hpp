@@ -79,7 +79,7 @@ private:
         Fail("missing tensor " + std::string(name));
     } else if (!accepts(tensor->type)) {
       Fail("unsupported format: " + std::string(name) + " is " +
-           std::string(WeightTypeName(tensor->type)) +
+           std::string(ToString(tensor->type)) +
            ", not an allowed weight type");
       return nullptr;
     }

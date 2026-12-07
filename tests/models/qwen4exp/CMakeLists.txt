@@ -239,8 +239,7 @@ if (ENGINE_ENABLE_HIP)
   add_executable(qwen4exp_session_test EXCLUDE_FROM_ALL session_test.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
-  target_link_libraries(qwen4exp_session_test PRIVATE gufo_logging gufo_text_models gufo_qwen4exp gufo_cache_hip
-    gufo_inkling2_runner hip::host)
+  target_link_libraries(qwen4exp_session_test PRIVATE gufo_logging gufo_text_models gufo_qwen4exp gufo_cache_hip hip::host)
   add_executable(qwen4exp_snapshot_test EXCLUDE_FROM_ALL snapshot_test.cpp
     device_headroom_fault.cpp)
   target_link_libraries(qwen4exp_snapshot_test PRIVATE

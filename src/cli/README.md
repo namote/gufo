@@ -31,7 +31,7 @@ src/cli/
   - Bind it in the command's `ArgParser` definition using `parser.AddOption(...)` or `parser.AddFlag(...)`.
   - **Group Organization**: Place the flag in a logical group (e.g. `Model`, `Sampling`, `Hardware`, `Speculative`, `Diagnostics`). If no existing group fits, create a new meaningful group.
   - **Descriptions**: Keep descriptions concise yet explanatory (include defaults and expected value formats).
-  - **Partial Implementation Notation**: If a flag is not yet supported for all models/backends, annotate the description with `(TODO: <model>)` (e.g., `(TODO: inkling2)` or `(TODO: qwen)`).
+  - **Partial Implementation Notation**: If a flag is not yet supported for all models/backends, annotate the description with `(TODO: <model>)` (e.g., `(TODO: qwen)`).
 - **Adding a Command**:
   1. Create `src/cli/<command>/<command>.hpp` and `<command>.cpp` in `namespace gufo::cli`.
   2. Implement `Run<Command>(std::span<const char* const> args)`.

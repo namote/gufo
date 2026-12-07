@@ -1025,145 +1025,6 @@ void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
          "both bindings complete the same output");
 }
 
-// Inkling 2's constrained requests (kInkling2 with its grammar markers): the
-// call syntax and the reasoning phase are written in the model's own control
-// tokens, the prompt is unchanged, and a runner without markers keeps the
-// <think> phase only for a reasoning prompt (upstream #1013's
-// ToolGrammarSyntax and ReasoningGrammarMarkers, test
-// TestProviderToolDialectSelection).
-void TestInkling2ConstrainedRequests() {
-  using Constraint = gufo::sampling::JsonConstraint;
-  using Initial = gufo::server::OutputPhase;
-  class InklingRunner final : public FakeRunner {
-  public:
-    InklingRunner(bool markers, Initial initial)
-        : FakeRunner(std::make_shared<FakeStats>()), initial_(initial) {
-      tool_format_ = Constraint::ToolFormat::kJsonBlocks;
-      if (markers)
-        reasoning_markup_ = ReasoningGrammarMarkup{
-            "<|content_thinking|>",
-            "<|end_message|><|message_model|><|content_text|>"};
-    }
-    std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
-    BuildConstraintVocabulary() const override {
-      return std::make_shared<gufo::sampling::ConstraintVocabulary>(
-          256, [](std::uint32_t id) {
-            return gufo::sampling::ConstraintVocabulary::Piece{
-                std::string(1, static_cast<char>(id)), false};
-          });
-    }
-    Initial InitialOutputState(const ChatRequest&) const override {
-      return initial_;
-    }
-
-  private:
-    Initial initial_;
-  };
-  const auto accepts = [](const Constraint& grammar, std::string_view text) {
-    auto state = grammar.Start();
-    for (const unsigned char byte : text) {
-      state = grammar.Advance(state, byte);
-      if (state.empty())
-        return false;
-    }
-    return grammar.Complete(state);
-  };
-  const std::string call =
-      R"(<|content_invoke_tool_json|>{"name":"record","args":{"text":"hi"}})"
-      "<|end_message|>";
-  const std::string thought = "<|content_thinking|>plan<|end_message|>";
-  const std::string close = "<|message_model|><|content_text|>";
-  const InklingRunner runner(true, Initial::kAuto);
-  for (const auto choice :
-       {ChatRequest::ToolChoice::kRequired, ChatRequest::ToolChoice::kAuto,
-        ChatRequest::ToolChoice::kNone}) {
-    ChatRequest request;
-    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
-    request.tool_choice = choice;
-    request.tools = {
-        {.name = "record",
-         .parameters_json =
-             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
-    gufo::sampling::SamplingConfig sampling;
-    std::optional<Constraint::ToolFormat> format;
-    const auto constrained =
-        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
-    Expect(format == Constraint::ToolFormat::kJsonBlocks,
-           "the runner's format selects Inkling 2's dialect");
-    if (choice == ChatRequest::ToolChoice::kNone) {
-      Expect(!constrained && !sampling.constraint,
-             "tool_choice none leaves the output unconstrained");
-      continue;
-    }
-    Expect(constrained && sampling.constraint &&
-               constrained->messages.size() == 1 &&
-               constrained->messages.front().framing_suffix.empty(),
-           "Inkling 2 constrains without a JSON instruction");
-    const bool automatic = choice == ChatRequest::ToolChoice::kAuto;
-    const auto& grammar = *sampling.constraint->grammar;
-    Expect(accepts(grammar, call), "the call grammar constrains the request");
-    Expect(accepts(grammar, thought + "<|message_model|>record" + call),
-           "a call header ends a thought the model opened");
-    Expect(accepts(grammar, thought + close + call),
-           "a call may follow the thought's answer framing");
-    Expect(accepts(grammar, "<think>plan</think>" + call) == automatic,
-           "the grammar's reasoning phase is not <think> (prose under auto)");
-    Expect(
-        accepts(
-            grammar,
-            R"(<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>)") ==
-            automatic,
-        "the JSON envelope is no Inkling 2 call, only prose");
-    Expect(!accepts(grammar, R"(<|content_invoke_tool_json|>{"name":"record",)"
-                             R"("args":{"text": "hi"}}<|end_message|>)"),
-           "arguments are compact");
-    Expect(accepts(grammar, "Plain answer.") == automatic &&
-               accepts(grammar, thought + close + "Plain answer.") == automatic,
-           "only automatic tool choice admits a plain answer");
-  }
-  // A response format after an optional thought.
-  {
-    ChatRequest request;
-    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
-    request.response_format = Constraint::Compile(
-        gufo::json::parse(
-            R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})"),
-        true);
-    gufo::sampling::SamplingConfig sampling;
-    const auto constrained =
-        gufo::server::ConstrainChatRequest(request, runner, &sampling);
-    Expect(constrained && sampling.constraint, "a response format constrains");
-    const auto& grammar = *sampling.constraint->grammar;
-    Expect(accepts(grammar, R"({"ok":true})") &&
-               accepts(grammar, thought + close + R"({"ok":true})") &&
-               !accepts(grammar, thought + close + "no") &&
-               !accepts(grammar, "<think>x</think>{\"ok\":true}"),
-           "the answer follows Inkling 2's own reasoning framing");
-  }
-  // Without markers a kAuto prompt has no reasoning phase, and a reasoning
-  // prompt keeps </think>: the formats before kInkling2 are unchanged.
-  for (const auto initial : {Initial::kAuto, Initial::kReasoning}) {
-    const InklingRunner plain(false, initial);
-    ChatRequest request;
-    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
-    request.tool_choice = ChatRequest::ToolChoice::kRequired;
-    request.tools = {
-        {.name = "record",
-         .parameters_json =
-             R"({"type":"object","properties":{},"additionalProperties":false})"}};
-    gufo::sampling::SamplingConfig sampling;
-    (void)gufo::server::ConstrainChatRequest(request, plain, &sampling);
-    const std::string empty =
-        R"(<|content_invoke_tool_json|>{"name":"record","args":{}})"
-        "<|end_message|>";
-    const auto& grammar = *sampling.constraint->grammar;
-    // A call header ends an open reasoning phase too.
-    Expect(accepts(grammar, empty) && accepts(grammar, "x</think>" + empty) ==
-                                          (initial == Initial::kReasoning),
-           "without markers the reasoning phase is the default one");
-  }
-}
-
 void TestServerInstructionsAreFraming() {
   using namespace gufo::tokenization;
   class ConstraintRunner final : public FakeRunner {
@@ -1187,10 +1048,9 @@ void TestServerInstructionsAreFraming() {
       gufo::sampling::JsonConstraint::ToolFormat::kJson);
   const ConstraintRunner native_runner(
       gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters);
-  for (const auto format :
-       {gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters,
-        gufo::sampling::JsonConstraint::ToolFormat::kJsonBlocks}) {
-    const ConstraintRunner plain_runner(format);
+  {
+    constexpr auto format =
+        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
     for (const bool json : {false, true}) {
       ChatRequest request;
       if (json)
@@ -1201,7 +1061,7 @@ void TestServerInstructionsAreFraming() {
       gufo::sampling::SamplingConfig sampling;
       std::optional<gufo::sampling::JsonConstraint::ToolFormat> observed;
       const auto constrained = gufo::server::ConstrainChatRequest(
-          request, plain_runner, &sampling, &observed);
+          request, native_runner, &sampling, &observed);
       Expect(observed == format && constrained.has_value() == json,
              "plain and JSON answers retain the native output dialect");
     }
@@ -1480,7 +1340,6 @@ int main() {
   TestReasoningBudgetIncludesAssistantPrefix();
   TestPromptCountingValidatesCapabilitiesBeforeInference();
   TestServerInstructionsAreFraming();
-  TestInkling2ConstrainedRequests();
   TestPreparedConstraintVocabularyKeepsGrammarBehavior();
   TestDynamicAbliterationKeepsOnlyTheOffPrefix();
   TestCancellationRetainsOnlyCompletedWork();

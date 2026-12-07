@@ -68,32 +68,4 @@ struct TaggedToolCallScan {
 /// argument coercion and OpenAI shaping stay with the API surface.
 [[nodiscard]] TaggedToolCallScan ScanTaggedToolCall(std::string_view text);
 
-struct ScannedToolCall {
-  std::string name;
-  std::vector<ChatMessage::ToolArgument> arguments;
-  std::optional<ChatMessage::ToolArgument> unfinished;
-  bool valid{false};
-  bool complete{false};
-};
-
-/// Framing for named blocks with compact JSON arguments. The stream carries
-/// the call opener and JSON, while the full turn also carries a role and name.
-struct BlockToolDialect {
-  std::string_view call_open, call_close, thought_open, thought_close,
-      reasoning_header;
-  std::string_view message_header;
-  std::size_t max_argument_nesting;
-};
-
-using ToolCallSpans = std::vector<std::pair<std::size_t, std::size_t>>;
-
-void ScanNamedToolBlocks(std::string_view text, const BlockToolDialect& syntax,
-                         bool partial, std::vector<ScannedToolCall>* calls,
-                         ToolCallSpans* spans);
-
-void ScanStreamedToolBlocks(std::string_view text,
-                            const BlockToolDialect& syntax, bool partial,
-                            std::vector<ScannedToolCall>* calls,
-                            ToolCallSpans* spans);
-
 }  // namespace gufo::tokenization

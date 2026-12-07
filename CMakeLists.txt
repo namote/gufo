@@ -376,7 +376,6 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/moe/exl3_projection.cpp
     src/kernels/rocm/moe/group.hip
     src/kernels/rocm/moe/route.hip
-    src/kernels/rocm/moe/low_bit.hip
     src/kernels/rocm/moe/half.hip
     src/core/quant/exl3/group_args.hip
     src/core/quant/exl3/prefill.hip
@@ -691,6 +690,12 @@ if (BUILD_TESTING)
   add_test(NAME logprobs_test COMMAND logprobs_test)
   set_tests_properties(logprobs_test PROPERTIES LABELS "cpu;server;api;openai")
 
+  add_executable(openai_chat_test tests/cli/openai_chat_test.cpp)
+  target_link_libraries(openai_chat_test PRIVATE gufo_http)
+  add_test(NAME openai_chat_test COMMAND openai_chat_test)
+  set_tests_properties(openai_chat_test PROPERTIES
+    LABELS "cpu;server;api;openai;streaming;tools")
+
   add_executable(loop_detector_test tests/cli/loop_detector_test.cpp)
   target_link_libraries(loop_detector_test PRIVATE gufo_logging)
   add_test(NAME loop_detector_test COMMAND loop_detector_test)
@@ -959,11 +964,6 @@ if (BUILD_TESTING)
 
   add_test(NAME ggml_gemm_parity_test COMMAND ggml_gemm_parity_test)
   set_tests_properties(ggml_gemm_parity_test PROPERTIES LABELS "cpu;core;quant")
-
-  add_executable(exact_token_test tests/quality/exact_token_test.cpp)
-  target_link_libraries(exact_token_test PRIVATE gufo_core)
-  add_test(NAME exact_token_test COMMAND exact_token_test)
-  set_tests_properties(exact_token_test PROPERTIES LABELS "cpu;quality;tokens")
 
   add_executable(eval_regrade_test tests/quality/eval_regrade_test.cpp)
   target_link_libraries(eval_regrade_test PRIVATE gufo_core)

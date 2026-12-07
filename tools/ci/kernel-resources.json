@@ -12,9 +12,6 @@
   },
   "_ZN4gufo3hip4ggml10RequantizeINS1_12ColumnBlocksENS_6models8qwen4exp3q4k5BlockENS5_4rocm12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
    "max_scratch": 1296
-  },
-  "_ZN4gufo6models8inkling24fast12_GLOBAL__N_115attn_prefill_dbILi8ELi32EEEvNS3_6PfArgsE": {
-   "max_scratch": 20
   }
  }
 }

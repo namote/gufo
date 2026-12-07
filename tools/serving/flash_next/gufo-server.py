@@ -300,9 +300,8 @@ def supervisor_alive(state):
     except FileNotFoundError:
         return False
     script = Path(state.get('supervisor_script', ROOT / 'server.py'))
-    # Any sibling supervisor (Flash-Next, Qwen3.8 27B or Inkling) owns the shared state.
-    return (script in (ROOT / 'server.py', ROOT / 'gufo-server.py', ROOT / 'gufo-server-27b.py',
-                       ROOT / 'gufo-server-inkling.py')
+    # Any sibling supervisor owns the shared state.
+    return (script in (ROOT / 'server.py', ROOT / 'gufo-server.py', ROOT / 'gufo-server-27b.py')
             and str(script).encode() in command and b'_supervise' in command)
 
 

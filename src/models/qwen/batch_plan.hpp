@@ -262,7 +262,7 @@ inline auto PassPlan(const QwenModelWeights& w, bool verify, bool kvarn,
   list.Add("VisionInject", {h}, {h});
   list.Add("Positions", {}, {});
   for (const auto block : w.config.Decoder().Layers())
-    list.Add("Layer", {h}, {h}, block.position.layer);
+    list.Add("Layer", {h}, {h}, block.ordinal);
   if (verify)
     list.Add("SaveVerifyHidden", {h}, {});
   list.Add(w.head_in_rotation ? "HeadNormRotated" : "HeadNorm", {h}, {n});

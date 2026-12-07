@@ -27,8 +27,7 @@ that is correct for every model, including hybrid-recurrent ones. It costs the
 ability to trim a checkpoint: a saved snapshot can only be reused **whole**,
 and only when its tokens are an exact prefix of the new prompt.
 
-Qwen3.8-27B (AR and DFlash2), Qwen3.8-Flash-Next and Inkling 2 Mini (see
-[Inkling 2 Mini](#inkling-2-mini)) serve through the
+Qwen3.8-27B (AR and DFlash2) and Qwen3.8-Flash-Next serve through the
 component cache (`src/cache`), which keeps
 **no RAM checkpoints**: a request continues its session's live frontier, or
 restores a disk checkpoint, or prefills cold. Without `--cache-disk` only live
@@ -405,11 +404,10 @@ progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
 | --- | --- | --- |
 | Retained snapshot bytes, RAM (legacy runners only) | smaller of 32 GiB and half the available host RAM | automatic, no option |
 | RAM checkpoint records (legacy runners only) | 128, independent of `--sessions` | internal safety limit |
-| Capture host arenas (Qwen27B, Flash-Next, Inkling 2 Mini) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
-| Cache metadata (Qwen27B, Flash-Next, Inkling 2 Mini) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
+| Capture host arenas (Qwen27B, Flash-Next) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
+| Cache metadata (Qwen27B, Flash-Next) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
-| Inkling 2 Mini state pages, device | every session's full context, and never within the host floor (MemTotal / 16, 4–8 GiB) | `--sessions`, `--context`, `--kv-pool-bytes` |
 
 Qwen27B sessions with FP16 attention KV share one device pool of 256-token
 KV blocks instead of a full-context KV allocation each; this is always on
@@ -507,10 +505,9 @@ capture that finds no arena room is held on its session until the writer reads
 it (idle write-back, reassignment) or is skipped (`event=capture_staging_refused`).
 A boundary within the disk step of an earlier checkpoint is not copied at all
 (`event=capture_refused reason=min_step tokens=...`), except the complete
-prompt (I13): it is written as an off-step **prompt end**
+prompt: it is written as an off-step **prompt end**
 (`purpose=prompt_end`), so an unchanged retry, a discarded or cancelled answer,
-or a follow-up whose client drops the generated thought (Inkling diverges
-exactly at the previous prompt end) reuses the whole prompt. A prompt end
+or a follow-up whose client drops the generated thought reuses the whole prompt. A prompt end
 anchors no spacing (the ordinary checkpoints keep their 2,048-token grid), is
 skipped when a checkpoint already holds exactly that prompt
 (`capture_refused reason=covered`) or when the request keeps a rewind point
@@ -519,7 +516,7 @@ conversation's next prompt end, which it prefixes, publishes
 (`disk_evicted reason=superseded`), unless a slot in use still inherits chunks
 from it. At most two per session are kept (least recently used first,
 `reason=prompt_end_cap`). It costs one private part plus the partial chunk
-per short turn (Inkling about 190 MB, Flash-Next about 132 MB); its completed
+per short turn (about 132 MB on Flash-Next); its completed
 chunks are shared with the next checkpoint. An older binary rejects these
 manifests at startup and its orphan recovery removes them. The functional
 checkers exempt prompt ends from the spacing gaps, as learned boundaries.
@@ -709,139 +706,6 @@ Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
 **(measured)**. See #275.
 
-## Inkling 2 Mini
-
-Inkling 2 Mini serves through the same component cache, with the same
-behaviours and log lines as Qwen27B and Flash-Next. That covers live
-frontiers, prompt and in-pass checkpoints, learned branch and system-prompt
-boundaries, rewind points, idle write-back and rewind release, disk
-publication, restore and eviction, and the persistence queue and its
-full-queue rule. The CPU tests `inkling2_cache_tree_test` (the real Inkling
-adapter on this cache over a host-memory engine whose global rows live on
-real demand-mapped regions) and `inkling2_state_memory_test` cover it. The
-state memory layout is described in `src/ext/session_state.hpp`.
-
-**State.** A token runs 48 layer visits: 8 full-attention (global) visits and
-40 sliding-window visits (1,024 rows). Each visit has a K and a V stream of
-2 KiB rows (8 heads x 128, f16) and a short-convolution history
-(6656 x 3 F32). Global streams hold the whole context. Window streams are
-rings of 1,024 + ubatch rows. A DSpark drafter adds two window layers, one
-global layer and a Markov vector.
-
-**Session memory.** The 16 global streams (18 with DSpark) are demand-mapped
-where the device has virtual memory management (gfx1151): each reserves
-address space for the whole context and takes 2 MiB pages (1,024 rows of one
-stream) as rows are written, 32 MiB per 1,024 tokens. The rest of a session
-(window rings, convolution history, logits) is allocated whole: 0.79 GiB
-(0.83 GiB with DSpark). A session at 32k, 262k and 1M tokens therefore holds
-1.79, 8.79 and 32.79 GiB when full, and only what it wrote otherwise. Without
-virtual memory management every buffer is allocated whole, as before
-(`event=inkling2_state_memory mode=whole`).
-
-Every page is charged once to an Inkling page ledger that holds at most
-`--sessions` full contexts and never takes a page while the host's available
-memory (`MemAvailable` less `CmaFree`) is within the floor (MemTotal / 16,
-4–8 GiB). Admission uses the row-block hooks of the paged KV pools: a block
-is 1,024 rows of every global stream, a request is admitted once the ledger
-and the host hold its prompt and a decode window (one guarantor request its
-whole context), decoders grow in 4,096-token windows and wait
-(`event=kv_wait`) when short, and idle slots give their pages back through
-`ReclaimRows` (uncovered frontiers written to disk first). A reset slot
-releases its pages. The load log reports `event=inkling2_state_memory
-mode=demand capacity_pages=... pages_per_block=...`; `event=usage` lines carry
-`state_live_pages`, `state_reserved_pages`, `state_cows`, `state_kept`,
-`state_swaps`, `state_settles` and the refusals.
-
-**A checkpoint holds**
-
-- the 16 global streams as append rows (32 KiB per token, 32 MiB per 1,024
-  tokens). Complete 256-row chunks are retained as the session's own pages:
-  no copy, no host memory. Disk captures write from them and rewind points
-  keep them; chunks are shared along a lineage, as on Flash-Next;
-- the 80 window streams, each as a private state of the last 1,024 rows at
-  the boundary (2 MiB, zero-padded before row 1,024): 160 MiB;
-- the convolution histories (3.8 MB), the last token's logits (0.8 MB) and
-  64 bytes of metadata (position, block framing, drafter bounds).
-
-The private part is 172.4 MB per checkpoint, whatever its depth (180.8 MB
-with DSpark, which adds 36 KiB per token). For example, 2,000 tokens are
-237.9 MB and 100k tokens are 3.45 GB, of which only the private part and the
-partial chunk (at most 8 MB) are copied to host memory.
-
-**Pages a checkpoint keeps.** A session writes only at its frontier, so
-retained rows stay valid without a copy. When a session would write rows a
-checkpoint keeps (after a rewind into them) or a page another session maps,
-it first copies that page (`state_cows`). A restore keeps the session's
-pages that already hold the rows (`state_kept`), maps the pages of a
-checkpoint from another conversation, and copies only the page its boundary
-lies in (`state_swaps`); pages past the boundary are released. Every page
-also stays mapped at a second, fixed address, which all cache copies use, so
-a page that changes its session address is never read through a stale one;
-after such a remap the next model launch waits for the device and flushes its
-address translations first (`state_settles`). A page a checkpoint alone keeps
-is freed on the model thread once its last checkpoint drops.
-
-**KVarN (`--kv-cache-type kvarn-k4v2|kvarn-k4v4|kvarn-k6v6`).** The 8
-global visits can store their K/V as KVarN records; the default is
-kvarn-k6v6 (I8: +0.000 KL on decode and +0.004 on prefill over fp16 at 9k,
-the same speed), and `--kv-cache-type fp16` keeps FP16 rows. The format and quantizer are the shared ones: a record holds one
-128-position group of a KV-head pair (256 channels, rotated by the
-normalised Hadamard), group 0 (the sink) and the tail since the last group
-end stay FP16 in a per-visit plane of 384 rows (sink and a 256-position
-ring), and a query reads every group that ended at or before it. A group is
-quantized as soon as its last row is written, so a checkpoint never has a
-lagging group. Records are demand-mapped like the FP16 rows: each 2 MiB page
-holds whole groups (19, 14 or 10 for k4v2, k4v4, k6v6, i.e. 2,432, 1,792 or
-1,280 positions), so the global K/V take 6,899, 9,363 or 13,108 bytes per token
-instead of 32,768, plus 12 MiB of planes per session. A row block for
-admission is one page of every record region. A checkpoint holds each
-visit's records (one group per row and chunk, retained in place) and its
-plane's valid rows (1.5 MiB private state per visit, 12 MiB in all), so the
-private part is 185.0 MB and the rows 6,720 to 12,864 bytes per token; the
-KV type is in the identity (`kv_dtype=kvarn-...`), the state ABI and the
-component layout version, so fp16 and KVarN checkpoints never mix. A prompt
-chunk reads the earlier chunks' groups dequantized from a transient FP16
-workspace of 4 KiB per position of its prefix, one per engine (D-I5-4);
-in-pass checkpoints inside a pass are not taken with KVarN (the pass ends at
-the boundary instead, D-I5-3). The CPU tests `inkling2_kvarn_test` and the
-KVarN half of `inkling2_cache_tree_test` cover the layout and the cache.
-
-**Window rings as private state (decision D2).** Upstream Gufo has a
-window-row component kind that stores rings as 256-row chunks. This cache
-does not, so each ring is a whole private state. Checkpoints the disk step
-separates (at least 2,048 tokens apart) would share no window chunks
-anyway. The cost is that each checkpoint writes the 160 MiB again, also when
-it lies close to another: a learned boundary next to a prompt checkpoint, or
-an idle frontier next to its prompt end.
-
-**Costs against the defaults.** A disk capture copies the 172.4 MB private
-part into the snapshot arenas and retains the rows. The 8-job persistence
-queue therefore holds at most 1.4 GB of the 4 GiB arenas. At the 2,048-token
-disk step the private part is 72% of a checkpoint's new bytes, and the
-default 8 GiB disk keeps about 73k tokens of one growing conversation. A
-rewind point copies only its private part and partial chunk (at most 181 MB)
-into the rewind share of the arenas (1 GiB), whatever its depth: the old
-27,500-token limit (`event=rewind_refused reason=host_cap`) no longer
-applies. Retained pages count against the page ledger once the session no
-longer maps them; dropping idle rewind points returns them.
-
-**Defaults.** Without `--context`, the context is the native 1,048,576 tokens
-when the host, after the weights and every session's fixed part, holds one
-session's full context above the floor; otherwise the largest of 524,288,
-262,144, 131,072, 65,536 and 32,768 that it holds (262,144 when state is
-allocated whole), logged as `event=inkling2_default_context ... reason=`.
-The disk step is the shared 2,048 tokens. 4,096 is recommended for Inkling
-(the private part falls to 56% of each checkpoint, and about 115k tokens fit
-in 8 GiB), pending a measurement of re-prefill against write cost on the GPU.
-`--kv-pool-bytes N` caps the state page ledger (the growing K/V of every
-session together, 2 MiB pages, logged as `event=inkling2_state_memory
-capacity_pages=... kv_pool_bytes=...`) at N bytes, at most every session's
-full context (a larger N is clamped); it must hold one full-context session,
-else the load fails (checked after the weights load). Row admission
-then waits while the ledger cannot hold a request (one request at a time is
-guaranteed its full context, `event=kv_guarantor`; a decoder that cannot grow
-parks, `event=kv_wait`/`kv_resume`).
-
 ## What invalidates reuse
 
 Anything that changes the token prefix. In practice:
@@ -892,7 +756,7 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | `schema=component-cache-v1 event=disk_evicted reason=lru` | Qwen27B/Flash-Next: a publication evicted the least recently used checkpoint to stay inside `--cache-disk-bytes`: its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
 | `schema=component-cache-v1 event=disk_evicted reason=superseded` | An off-step prompt end was retired because the conversation's next prompt end, which it prefixes (`for_tokens`), published; `checkpoint_id`, `tokens`, `payload_bytes`. `reason=prompt_end_cap`: the least recently used prompt end beyond two per session |
 | `schema=component-cache-v1 event=persistence_skipped` | A capture was not queued for disk: `reason` `disk_step` (another checkpoint landed within its step first), `pending_full` (every pending-write slot taken) or `queue_refused` (the persistence queue declined it); with `tokens` and `purpose` |
-| `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next/Inkling 2 Mini: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
+| `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
 | `schema=component-cache-v1 event=disk_metadata_fit_failed` | Retiring checkpoints for the metadata allowance failed (`reason`); they stay, and serving continues |
 | `schema=component-cache-v1 event=disk_over_metadata_allowance` | Warning at startup: recovered disk metadata still exceeds the allowance (for example, pinned or busy entries); later publications retire more |
 | `schema=component-cache-v1 event=disk_over_budget` | Flash-Next: the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |

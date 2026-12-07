@@ -19,7 +19,6 @@
 #include "src/core/speculative/verification_loop.hpp"
 #include "src/families/qwen/dflash/plan.hpp"
 #include "src/families/qwen/draft_costs.hpp"
-#include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/qwen4exp/mtp_plan.hpp"
 
 namespace {
@@ -736,8 +735,8 @@ void TestGreedyGenerationMatchesAutoregression() {
 }
 
 // Bind the production proposal programs to CPU rows. DFlash selects a block in
-// one head, MTP feeds its selected row back into the next pass, and DSpark has
-// one selection per Markov depth. The target uses a separate AR token sequence.
+// one head and MTP feeds its selected row back into the next pass. The target
+// uses a separate AR token sequence.
 class CpuPass {
   using List = gufo::core::plan::LaunchList;
   using Op = gufo::core::plan::BoundLaunch;
@@ -867,45 +866,6 @@ struct CpuMtp {
   CpuPass pass;
   NativeLane lane;
 };
-struct DsparkRequest : NativeLane {
-  struct {
-    gufo::speculative::PromptLookup<std::int32_t> lookup;
-    m::inkling2::DsparkBackoff backoff;
-    m::inkling2::CopyBackoff copy_backoff;
-  } st;
-};
-struct CpuDspark {
-  explicit CpuDspark(unsigned wrong)
-      : pass(m::inkling2::dsp::ProposalBlock(1, 2, false, false, 3), "select",
-             1, wrong) {}
-  DsparkRequest* Propose(DsparkRequest& r) {
-    (void)r.st.lookup.Step(r.chain.size());
-    (void)r.st.copy_backoff.Ready();
-    std::array<int, 3> device{}, host{}, output{};
-    struct MarkovLane {
-      int n, done;
-      int* out;
-      float* confidence;
-    };
-    MarkovLane lane{int(r.width - 1), 0, output.data(), nullptr};
-    m::inkling2::dsp::ProposeDspark(
-        std::span(&lane, 1), 3,
-        [&](unsigned, auto& row) {
-          Expect(row.done == 0, "stale Markov rows");
-        },
-        [&] {
-          const auto tokens = pass.Run(r.chain.front(), lane.n);
-          std::ranges::copy(tokens, device.begin());
-          lane.done = tokens.size();
-        },
-        [&](unsigned, int n) { std::copy_n(device.begin(), n, host.begin()); },
-        [] {}, host.data(), nullptr);
-    r.chain.insert(r.chain.end(), output.begin(), output.begin() + lane.done);
-    return &r;
-  }
-  CpuPass pass;
-};
-
 void TestPlannedGreedyProviders() {
   using Loop = spec::VerificationLoop;
   const std::vector<TokenId> prompt{1, 2}, generated{3, 4, 5, 6, 7, 8, 9};
@@ -985,20 +945,6 @@ void TestPlannedGreedyProviders() {
                session.lookup_.Save().request_start == session.lookup_.kNoState,
            "MTP rollback lost its saved boundary");
     run(mtp_provider, mtp);
-
-    DsparkRequest dspark;
-    dspark.chain = {3};
-    dspark.st.copy_backoff.skip = 2;
-    m::inkling2::dsp::DsparkDraftProvider<DsparkRequest, CpuDspark>
-        dspark_provider(wrong);
-    Expect(
-        !Loop::RunPrepared(
-            dspark_provider, dspark, [](auto&) { return false; },
-            [] { return true; }) &&
-            dspark.st.copy_backoff.skip == 2 &&
-            dspark.st.lookup.Save().request_start == dspark.st.lookup.kNoState,
-        "DSpark rollback lost lookup or backoff");
-    run(dspark_provider, dspark);
   }
 }
 

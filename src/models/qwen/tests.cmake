@@ -1,6 +1,11 @@
 add_subdirectory(tests/models/qwen)
 add_subdirectory(tests/models/qwen27b)
 
+add_executable(exact_token_test tests/quality/exact_token_test.cpp)
+target_link_libraries(exact_token_test PRIVATE gufo_qwen)
+add_test(NAME exact_token_test COMMAND exact_token_test)
+set_tests_properties(exact_token_test PROPERTIES LABELS "cpu;quality;tokens")
+
 if(ENGINE_ENABLE_HIP)
   add_executable(chat_template_hf_token_golden_test
     tests/models/chat_template_hf_token_golden_test.cpp)

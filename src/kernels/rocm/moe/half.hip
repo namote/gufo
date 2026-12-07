@@ -6,7 +6,6 @@
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/half_product.hpp"
-#include "src/kernels/rocm/moe/mx_weight.hpp"
 
 namespace gufo::hip::moe {
 namespace {
@@ -220,36 +219,6 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   return ProjectHalfTiles(static_cast<core::GgmlType>(type), gate, up, x,
                           {tiles, pad_bounds, rows_in, rows_out, n_tiles, 128},
                           nullptr, nullptr, out, m, k, stream);
-}
-void ValidateBlockScaledRows(hipStream_t stream,
-                             std::span<const BlockScaledRows> matrices,
-                             unsigned* device_result) {
-  const auto check = [](hipError_t status) {
-    if (status != hipSuccess)
-      throw std::runtime_error(std::string("mxfp8 check: ") +
-                               hipGetErrorString(status));
-  };
-  check(hipMemsetAsync(device_result, 0, sizeof(unsigned), stream));
-  for (const auto& matrix : matrices) {
-    if (matrix.value_bytes % 4 ||
-        reinterpret_cast<std::uintptr_t>(matrix.values) % 4)
-      throw std::runtime_error("mxfp8 check shape");
-    CheckMxBytes<<<1024, 256, 0, stream>>>(
-        static_cast<const std::uint32_t*>(matrix.values),
-        matrix.value_bytes / 4,
-        static_cast<const std::uint8_t*>(matrix.exponents),
-        matrix.exponent_bytes, device_result);
-    check(hipGetLastError());
-  }
-  unsigned bad = 0;
-  check(hipMemcpyAsync(&bad, device_result, sizeof(bad), hipMemcpyDeviceToHost,
-                       stream));
-  check(hipStreamSynchronize(stream));
-  if (bad)
-    throw std::runtime_error(std::string("MXFP8 experts with ") +
-                             ((bad & 1u) ? "NaN codes" : "") +
-                             ((bad & 3u) == 3u ? " and " : "") +
-                             ((bad & 2u) ? "exponents outside 10..246" : ""));
 }
 
 }  // namespace gufo::hip::moe

@@ -369,7 +369,7 @@ std::vector<TensorHeader> DescribeWeights(const qfn::Config& c, bool combined) {
   mixer("output_hc", false);
   add("per_layer_token_embd.weight", {c.ple_head_dim, c.ple_rows}, kBF16);
   for (const auto visit : c.Decoder().Layers()) {
-    const auto i = visit.position.layer;
+    const auto i = visit.ordinal;
     const bool recurrent = visit.mixer.recurrent;
     const auto prefix = "blk." + std::to_string(i) + ".";
     qfn::VisitLayerFields(

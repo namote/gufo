@@ -72,7 +72,7 @@ inline MtpProposal SampleMtpProposal(const MtpCandidateLogits& candidates,
 }
 
 /// Typical acceptance: the rule and thresholds are core's
-/// (src/core/typical_acceptance.hpp), shared with Inkling DSpark.
+/// (src/core/typical_acceptance.hpp).
 using sampling::kTypicalDelta;
 using sampling::kTypicalEpsilon;
 using sampling::TypicalProposal;

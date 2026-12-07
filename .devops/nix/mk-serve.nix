@@ -54,9 +54,8 @@
   preserveThinking ? null, # "on", "off", "auto"
   cacheDisk ? null,
   cacheDiskBytes ? null,
-  speculative ? null, # "dspark" (Inkling 2 Mini), "dflash2", "mtp", "off"
+  speculative ? null, # "dflash2", "mtp", "off"
   dflashModel ? null,
-  dsparkModel ? null,
   mtpModel ? null,
   draftTokens ? null,
   draftPolicy ? null,
@@ -97,7 +96,6 @@ let
     "max"
   ];
   validSpeculativeModes = [
-    "dspark"
     "dflash2"
     "mtp"
     "off"
@@ -218,10 +216,6 @@ let
       ++ lib.optionals (dflashModel != null) [
         "--dflash-model"
         (toString dflashModel)
-      ]
-      ++ lib.optionals (dsparkModel != null) [
-        "--dspark-model"
-        (toString dsparkModel)
       ]
       ++ lib.optionals (mtpModel != null) [
         "--mtp-model"

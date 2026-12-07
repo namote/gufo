@@ -44,16 +44,6 @@ bool LoadTextModel(const TextModelSpec& requested, LoadedTextModel& loaded,
   std::string why;
   auto reader = cli::OpenModelArtifact(requested.path, &why);
   if (!reader) {
-    auto unsized = core::GgufReader::OpenFile(requested.path, nullptr,
-                                              {.allow_unsized_tensors = true});
-    if (unsized) {
-      auto* entry = FindTextModelFactory(
-          unsized->GetMetadataString("general.architecture").value_or(""));
-      if (entry && entry->allow_unsized)
-        reader = std::move(unsized);
-    }
-  }
-  if (!reader) {
     SetError(error, "Failed to open model: " + why);
     return false;
   }

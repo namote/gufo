@@ -528,7 +528,6 @@ struct TextServeOptions : TextDraftOptions<std::size_t> {
   std::string reasoning_effort = "auto";
   std::string preserve_thinking = "auto";
   std::int64_t reasoning_budget = -1;
-  std::string dspark_model_path;
   std::size_t prefill_chunk_tokens = server::kDefaultDecodeActivePrefillTokens;
   std::size_t max_pending_requests = 16;
   // Defaults to --max-pending after parsing unless supplied.
@@ -600,8 +599,6 @@ struct TextServeOptions : TextDraftOptions<std::size_t> {
         "(default: -1)",
         "Reasoning Defaults", &reasoning_budget);
     RegisterDraftOptions(parser, *this, DraftCommand::kServe);
-    parser.AddOption("", "--dspark-model", "PATH", "DSpark drafter GGUF file",
-                     "Speculative", &dspark_model_path);
     parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",
@@ -1272,15 +1269,10 @@ int RunServe(std::span<const char* const> args) {
 
     opt.spec.session_count = session_count;
     auto& speculative_config = opt.spec.speculative_config;
-    if (opt.speculative_backend.empty() && !opt.dspark_model_path.empty()) {
-      opt.speculative_backend = "dspark";
-    }
     if (opt.speculative_backend.empty() || opt.speculative_backend == "off") {
       speculative_config.backend = server::TextSpeculativeBackend::kDisabled;
     } else if (opt.speculative_backend == "dflash2") {
       speculative_config.backend = server::TextSpeculativeBackend::kDFlash;
-    } else if (opt.speculative_backend == "dspark") {
-      speculative_config.backend = server::TextSpeculativeBackend::kDSpark;
     } else if (opt.speculative_backend == "mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kMtp;
     } else {
@@ -1307,9 +1299,7 @@ int RunServe(std::span<const char* const> args) {
       return 2;
     }
     speculative_config.draft_model_path =
-        speculative_config.backend == server::TextSpeculativeBackend::kDSpark
-            ? opt.dspark_model_path
-        : speculative_config.backend == server::TextSpeculativeBackend::kMtp
+        speculative_config.backend == server::TextSpeculativeBackend::kMtp
             ? opt.mtp_model_path
             : opt.dflash_model_path;
     speculative_config.max_draft_tokens =
@@ -1480,9 +1470,6 @@ int RunServe(std::span<const char* const> args) {
       const char* speculation =
           speculative_config.backend == server::TextSpeculativeBackend::kDFlash
               ? "dflash2"
-          : speculative_config.backend ==
-                  server::TextSpeculativeBackend::kDSpark
-              ? "dspark"
           : speculative_config.backend == server::TextSpeculativeBackend::kMtp
               ? "mtp"
               : "off";

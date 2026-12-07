@@ -1,9 +1,7 @@
 #ifndef GUFO_CORE_HIP_VMM_PAGES_HPP_
 #define GUFO_CORE_HIP_VMM_PAGES_HPP_
 
-// HIP virtual-memory building blocks shared by the scratch arena's VMM pages
-// (scratch_arena_vmm.cpp) and the extension session-state backend
-// (src/ext/session_state_hip.cpp).
+// HIP virtual-memory building blocks for the scratch arena.
 
 #include <hip/hip_runtime.h>
 

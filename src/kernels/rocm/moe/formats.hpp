@@ -5,7 +5,6 @@
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/core/weights/matrix.hpp"
-#include "src/kernels/rocm/moe/shape.hpp"
 
 namespace gufo::hip::moe {
 
@@ -92,45 +91,6 @@ constexpr bool Supports(FormatRole role, BankLayout bank, unsigned used = 0,
 constexpr bool PairedBank(BankLayout a, BankLayout b) {
   return a.format == b.format && a.rows == b.rows && a.cols == b.cols &&
          a.experts == b.experts;
-}
-
-struct ExpertPairShape {
-  int hidden, intermediate;
-};
-struct ExpertPairRecipe {
-  int integer_mode = -1;
-  bool exact{};
-};
-inline constexpr ExpertPairRecipe kPacked8Experts{0}, kPacked4Experts{1},
-    kExactExperts{.exact = true};
-using ExpertPairRegistry =
-    core::weights::KernelRegistry<ExpertPairShape, const ExpertPairRecipe*>;
-template<ExpertAlignment Alignment>
-constexpr bool ExpertPairFits(ExpertPairShape shape) {
-  return Alignment.Supports(shape.hidden, shape.intermediate);
-}
-inline constexpr ExpertPairRegistry::Entry kExpertPairs[]{
-    {{"expert_pair", Ggml::kQ8_0, "whole input blocks"},
-     ExpertPairFits<kQ8Experts>,
-     &kPacked8Experts},
-    {{"expert_pair", core::weights::kNvfp4, "whole input blocks"},
-     ExpertPairFits<kNvfp4Experts>,
-     &kPacked4Experts},
-    {{"expert_pair", core::weights::kMxfp8E4m3, "whole input blocks"},
-     ExpertPairFits<kMxExperts>,
-     &kExactExperts},
-    {{"expert_pair", Ggml::kBF16, "fragment alignment"},
-     ExpertPairFits<kBf16Experts>,
-     &kExactExperts},
-};
-inline constexpr ExpertPairRegistry kExpertPairRegistry(kExpertPairs);
-constexpr ExpertPairRecipe BindExpertPair(Ggml gate, Ggml down,
-                                          ExpertPairShape shape) {
-  if (gate == down)
-    if (const auto* recipe =
-            kExpertPairRegistry.Resolve("expert_pair", gate, shape))
-      return *recipe;
-  return {};
 }
 
 }  // namespace gufo::hip::moe

@@ -104,11 +104,6 @@ void CheckBatchRows() {
     throw std::runtime_error("invalid packed session geometry");
 }
 
-static_assert(JoinInputRows(8, 5, 4, 6).destination == 4);
-static_assert(JoinInputRows(8, 5, 10, 8).source == 2);
-static_assert(JoinInputRows(8, 5, 10, 8).count == 3);
-static_assert(JoinInputRows(8, 5, 13, 2).count == 0);
-
 void CheckSubmission() {
   struct Session : DecoderFrontier {
     unsigned position() const { return position_; }
@@ -357,7 +352,7 @@ void CheckRaggedPrefixes() {
 
 void CheckTrunkProgram() {
   using namespace gufo::families::decoder;
-  Definition<Residual::Add, Block::Dense> decoder{{4, 2}, {1, 3, 2}};
+  Definition<Residual::Add, Block::Dense> decoder{{6, 2}};
   auto graph = TrunkPlan(decoder);
   graph.input_visit = 3;
   const Buffer residual{"residual"};
@@ -390,7 +385,7 @@ void CheckTrunkProgram() {
        {"feed forward", FamilyKernel<&Trace::feed>}});
   if (program.visits() != 6 || program.input_visit() != 3 ||
       program.PlaceState(&trace) ||
-      trace.slots != std::vector<unsigned>{0, 1, 2, 4})
+      trace.slots != std::vector<unsigned>{0, 1, 2, 3})
     throw std::runtime_error(
         "state placement used the wrong visit or ignored a failure");
   for (auto [first, end] :
@@ -398,7 +393,7 @@ void CheckTrunkProgram() {
     if (!ExecutePlan(program.Segment(first, end), &trace))
       throw std::runtime_error("trunk segment rejected");
   if (trace.layers !=
-      std::vector<unsigned>{0, 10, 1, 11, 2, 12, 1, 13, 2, 14, 3, 15})
+      std::vector<unsigned>{0, 10, 1, 11, 2, 12, 3, 13, 4, 14, 5, 15})
     throw std::runtime_error(
         "trunk segment lost a visit or selected the wrong weights");
   try {

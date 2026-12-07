@@ -18,7 +18,7 @@ here were rechecked in the code on that date; they describe the starting
 point and leave with their Replaces entry.
 
 The package boundaries apply to all models. The decoder plan and migration
-below cover the text models (Qwen3.8 27B, Flash-Next/Qwen4, Inkling 2 Mini).
+below cover the text models (Qwen3.8 27B, Flash-Next/Qwen4).
 
 ## 1. Layers
 
@@ -48,8 +48,8 @@ layer and `src/cli/serve` stays serving; code moves only when its stage
 
 **Replaces:** model headers included from serving (`inference_backend.hpp`,
 `openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
-`src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
-below (`src/ext/text.hpp`, `src/core/quant/exl3/coverage.cpp`). The remaining
+`src/models/qwen/...`, `qwen4exp`); serving headers included from
+below (`src/core/quant/exl3/coverage.cpp`). The remaining
 reusable Qwen blocks belong in `src/families/qwen`.
 
 The Qwen family owns its pre-tokenizers, GGUF vocabulary binding, DFlash
@@ -77,9 +77,8 @@ ByteLevel vocabularies can resolve IDs after merging when intermediate
 symbols have no published ID. SentencePiece-style BPE supplies Unicode symbols
 with byte fallback to the same merge engine.
 
-The runtime chat layer owns tagged and compact JSON block scanning and shared
-tool schema serialization. Packages declare their block delimiters. Qwen
-template hashes select a format, with the prompt size allowances and JSON
+The runtime chat layer owns tagged tool call scanning and shared
+tool schema serialization. Qwen template hashes select a format, with the prompt size allowances and JSON
 formatting differences expressed as data.
 
 Upstream gufo reorganized along a similar layer direction after the fork
@@ -105,9 +104,8 @@ A model package contains its definition and the code that binds it:
    models supply their maps and any checkpoint-specific transformations.
 3. **Layer graph**: a pure function from config to the op list of one pass
    (section 3), built from family and runtime blocks.
-4. **Numerics, only where the math differs**: an op no other model has (for
-   example Inkling's MXFP8 decode) lives with the model until a second model
-   needs it, then moves down.
+4. **Numerics, only where the math differs**: an op with one consumer lives with the
+   model until a second model needs it, then moves down.
 
 A model may have one executor, one registration (section 8) and its own
 tests. Shared speculative decoding, cache identity, scheduling and kernels
@@ -158,20 +156,6 @@ permutations to the compressed storage and upload helpers. The checkpoint's
 template supplies the framing protocol, and its vision projector matches
 the decoder by output width.
 
-Inkling binds physical depth and the attention mask from GGUF metadata.
-The decoder definition expands the loop into visits and sizes their cache
-components. The common dense and expert tables qualify resident projections
-and select the packed or exact expert recipes. The package supplies the
-layer's tensor roles, including the companions of block-scaled weights.
-The GGUF matrix binder checks the rank and mapped payload of those named
-fields and owns widened data. The model's labels also drive weight enumeration
-and dense re-encoding.
-The draft loader and vision sidecar use the same tensor binder and visit
-definition. The vision projector binds its output width to the target
-embedding rows before publishing the loaded sidecar.
-The draft manifest binds the native checkpoint axes to its matrix roles and
-qualifies the resident kernel shapes. Context injection and proposal blocks
-bind their row workspaces and launches from that layout.
 
 ## 3. Plan and execute
 
@@ -215,21 +199,9 @@ outside recording and replay. Their receipt validates the entire submission
 before advancing positions and pooled-row counters. Packed decode and wide
 verification still resolve an append receipt per lane.
 
-Inkling verification holds a packed receipt across host selection. The
-receipt preserves each lane's original row offsets and epoch, including
-cancelled lanes. Full KV and sliding-window slots retain their committed
-rows while the receipt is open. The state plan retains convolution history
-and injects draft feature rows before publishing an accepted frontier.
-Prefill leases its convolution and draft checkpoints with the pass and
-validates ring coverage against the completed ubatch.
-Embedding patches bind to the overlap of the request's input rows and the
-current pass. Their device views travel with the pass across visit yields.
 Vision transformers share patch-budget scaling and the pre-normalized block
 schedule. Attention consumes Q/K/V from all chunks before their workspace is
 reused for the row-local residual projection and feed-forward block.
-Prepared verification lanes bind their input tokens at the same offsets
-used to resolve target rows. Linear selections stage their draw boundaries
-before execution and publish the boundary consumed by the request.
 
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the
@@ -257,10 +229,8 @@ The host fragments in `src/families/decoder/` assemble projections and
 their add-terms, Q/K normalization and RoPE, KV attention tiles, recurrent
 state updates, dense and expert MLPs, and residual or HC combines. Execution
 binds rows using separate query, KV, gate and expert-assignment strides.
-Inkling's second visit joins the controller message from its first pass.
-The decoder definition derives physical layer order, repeated visit slots,
-attention and recurrent plane indices, residual groups and message boundaries
-from the loaded config. Each visit lowers its mixer and feed-forward block
+The decoder definition derives the layer order and the attention and
+recurrent plane indices from the loaded config. Each visit lowers its mixer and feed-forward block
 in order. The normalized sublayer binds normalization, the block operation
 and its residual combine in sequence. A pass can bind fused kernels at
 those boundaries. The qwen4exp indexer selects attention blocks.
@@ -276,15 +246,9 @@ and cache offsets are operands of those launches. A producer passes its Q8 or
 half rows directly to its consumers. The shared expert and routed experts
 join before the MoE epilogue. HC combines publish their norm, deferred
 residual weights and inject row layout to the consuming mixer. A decode
-rewrite can execute the combine and the adjacent mixer in one launch. The 27B and Inkling executors also run bound
-plans for prompt, decode and verification. The 27B model shares programs
-between sessions with the same execution policy and device capabilities.
-Inkling binds the weight prefetch lane and the DSpark feature, injection
-and proposal launches when their weights become available.
-Its decode plans request a fence for each prefetch and use the executor's
-graph cache after binding session rows. The prefill visit program divides
-the mixer and expert work at the message overlap. A suspended prefill owns
-its spilled residual rows until its request finishes.
+rewrite can execute the combine and the adjacent mixer in one launch. The 27B
+executor runs bound plans for prompt, decode and verification, sharing programs between sessions with
+the same execution policy and device capabilities.
 
 **Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
 including the `!ablation.on()` checks. The unmerged `lora-fused` branch
@@ -355,13 +319,6 @@ is created when its first kernel moves in:
   model and at ragged ones, against the generic route or an independent
   formula, with a bound stated before measuring.
 
-The DSpark Markov state update and low-rank score projection stay with their
-only consumer until another family needs those operations.
-The appended attention shape binds its split budget and scratch from the
-same registration. The draft vocabulary selector ranks dictionary rows
-with stable token-ID ties and returns the chosen IDs in token order.
-Inkling's batched decode admits the resident convolution layout as a whole,
-and its projection and expert rules use their operand shapes independently.
 ## 5. One add-term contract
 
 LoRA, steering and abliteration all change a row `y` through a few
@@ -394,7 +351,7 @@ y += U t         then, optionally, rescale y to its norm before the step
   standalone launch until a real adapter is measured slow there. Only one
   real adapter exists today (head only, rank 24).
 
-The three executors bind projection terms with the shared rule in
+The text executors bind projection terms with the shared rule in
 `src/core/adapt/add_term_plan.hpp`. A launch reads the session's device
 word table and uses workspace reserved with its adapter bank.
 
@@ -409,7 +366,7 @@ word table and uses workspace reserved with its adapter bank.
 
 Two contracts live in `src/core/speculative`.
 
-- `DraftProvider` proposes from an anchor and checkpoints the request state it can restore. DFlash selects a block, MTP advances a chain, and DSpark advances Markov rows. Each binds its draft pass at load. A provider can also supply exact proposals from prompt lookup.
+- `DraftProvider` proposes from an anchor and checkpoints the request state it can restore. DFlash selects a block and MTP advances a chain. Each binds its draft pass at load. A provider can also supply exact proposals from prompt lookup.
 - `VerificationLoop` runs target verification, accepts a prefix, retains target rows, then commits the draft state and publishes the result. A failed lane never contributes rows to a batch commit. An untouched lane can recover its private state and retry independently.
 
 The shared `WidthPolicy` implements fixed and adaptive draft lengths. It prices feasible rows using the provider's measurements and acceptance history. Models own measured costs and calibration data. Kernel shape rules bound feasible rows.
@@ -429,16 +386,11 @@ built by it from named fields:
 A missing field is a compile or load error, never a silent default.
 
 The component cache uses `SlotAdapterBase` for restore admission and
-publication. Its codec adapter uses the same component descriptors to
-validate byte and row ranges, track coverage, and stage private state.
-Inkling binds its append rows and retained regions, window rings,
-convolution state, KVarN records and planes, and draft state to those codecs.
-The persisted component IDs, versions, and payload layouts are stable.
+publication. Persisted component IDs, versions, and payload layouts are stable.
 
 **Replaces:** `src/cli/serve/persistence_identity.cpp` (`kQwen4 ?
 "qwen4-35b-a3b" : "qwen38-flash-next"`, `adapters=none`, whole-binary
-`device_code`), `inkling2/runner.cpp` `BuildIdentity`, the identity strings
-in `inkling2/descriptor.hpp`. Existing disk caches are invalidated once when
+`device_code`). Existing disk caches are invalidated once when
 this lands.
 
 ## 8. Serving and the registry
@@ -464,9 +416,9 @@ this lands.
   models is a load-time capacity: one model per process was a fixed cap.
 
 **Replaces:** `InferenceBackend::load` with 17 parameters including
-`models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
+`models::qwen4exp::HcMode`; the
 option-validation string chain in `inference_backend.cpp`;
-`src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
+`src/cli/hc_mode_option.hpp`.
 Deleted as dead (every runner has `UsesComponentCache() == true`):
 `continuation_cache.*`, `continuation_disk_store.*` (3404 lines), their
 tests, the `UsesComponentCache` virtual and the old snapshot virtuals.
@@ -521,12 +473,12 @@ and the numerics policy are short and unblock everything. The plan comes
 before kernel consolidation because once launches are plan ops, swapping two
 per-model kernels for one shared kernel is a one-line launcher change checked
 by CPU plan tests; done the other way round, each merged kernel is re-wired
-by hand into three executors. The add-term fast paths come last because they
+by hand into each executor. The add-term fast paths come last because they
 go into each consolidated kernel once instead of into about ten kernels per
 model.
 
-Plan types live in runtime. Stage 4 builds the Flash-Next, 27B and Inkling
-plans on the CPU so the shared vocabulary covers all three. Stage 5 moves
+Plan types live in runtime. Stage 4 builds the Flash-Next and 27B
+plans on the CPU so the shared vocabulary covers both. Stage 5 moves
 common launches and route decisions into the kernel library.
 
 | Stage | Work | Effort | Check | Status |
@@ -535,26 +487,14 @@ common launches and route decisions into the kernel library.
 | 1 | Delete dead code: old continuation cache and tests, old snapshot virtuals, leftover agent branches. Add one CI check whose counts may only fall: model includes under `src/cli`, `__global__` kernels under `src/models`, `mutable` in executors, `kMax*`/`kBatch*` constants, architecture string comparisons | 1-2 days | build, CPU tests | 일부 |
 | 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass | 일부 |
 | 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models | HIP flags centralized; GPU qualification pending |
-| 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps | 일부 |
-| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling bind shared plans; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
+| 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps | 일부 |
+| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B bind shared plans; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
 | 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model | 일부 |
 | 7 | Cache adapters on one skeleton | 1 week | cache functional suites | 일부 |
 
 ### External-derived code to replace
 
-A new model is built from its architecture onto the shared layers
-(AGENTS.md, Structure first). The tree holds code that arrived the other
-way, pasted or ported from another implementation to get a model running.
-It stays until our own shared kernel is a net gain over it, then it is
-deleted; nothing new is added to it.
-
-| Code | Origin | Replaced in |
-| --- | --- | --- |
-| `src/models/inkling2/` and associated paths, 10,628 lines across 103 tracked source files. Engine 915, runner 1,102, draft 80, vision encoder 290, other vision sources 147, weights 130, HIP sources 983, text sources 1,180, tests 3,893, other package sources and headers 1,304, other `src/` paths 604. | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | §§2–7. |
-
-The counts track attribution to the integration commit using
-`git blame -w -M -C -C` over tracked C and C++ headers and C++ and HIP
-sources under `src/`.
+The list has no remaining entries.
 
 Stages 1 to 3 need no design work and can start at once. Efforts are the
 audit's estimates; none of the proposals has a performance measurement yet,

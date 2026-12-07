@@ -1495,7 +1495,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                     "draft_tokens_accepted": accepted}}]}))
             prepare("off", 0, 0)
             self.assertFalse(functional.execution_coverage(root, "off")["draft_execution_observed"])
-            for mode in ("dflash2", "mtp", "dspark"):
+            for mode in ("dflash2", "mtp"):
                 prepare(mode, 7, 4)
                 self.assertTrue(functional.execution_coverage(root, mode)["draft_execution_observed"])
                 with self.assertRaisesRegex(ValueError, "loaded modes"):

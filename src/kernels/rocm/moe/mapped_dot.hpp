@@ -53,7 +53,7 @@ __global__ __launch_bounds__(256) void MappedRows(
   if (r >= m)
     return;
   if constexpr (Active) {
-    // Four routed tokens share a decoded BF16/MXFP8 strip, as in the
+    // Four routed tokens share a decoded weight strip, as in the
     // four-token dense GEMV. A larger group uses consecutive strips of rows.
     const unsigned g = blockIdx.x, count = *groups.count;
     if (count > min(map.experts, map.pairs) || g >= count)

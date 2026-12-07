@@ -91,31 +91,4 @@ inline auto BindRows(const RowBuffers& buffers, TextMatrix role,
   return std::pair{x, buffers[output]};
 }
 
-// A repeated layer reuses its weights, but each visit owns its KV and
-// convolution history. A decode table and a session use the same indices.
-struct LayerVisit {
-  unsigned layer, slot;
-  constexpr bool repeated() const { return layer != slot; }
-
-  template<class Layers, class History>
-  auto Bind(const Layers& layers, History* history) const {
-    return std::pair<decltype((layers[layer])), History*>{layers[layer],
-                                                          history + slot};
-  }
-};
-// Messages are row-major [batch][layer][stream][channel]. Prompt jobs
-// operate on a single layer; the stream offset is identical for both passes.
-struct MessageRows {
-  unsigned first_layer, layers, streams, width;
-  constexpr unsigned stride() const { return layers * streams * width; }
-
-  template<class T>
-  T* Layer(T* base, unsigned layer) const {
-    return base + std::size_t{layer - first_layer} * streams * width;
-  }
-  template<class T>
-  T* Stream(T* layer, unsigned stream) const {
-    return layer + std::size_t{stream} * width;
-  }
-};
 }  // namespace gufo::families::decoder::binding

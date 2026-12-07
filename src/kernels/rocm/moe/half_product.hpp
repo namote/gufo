@@ -17,46 +17,6 @@ struct HalfItem {
   unsigned rows;
 };
 
-struct HalfItems {
-  const void* weights;
-  const _Float16* input;
-  const int* count;
-  const int* expert;
-  const int* first;
-  const int* rows;
-  const int* input_index;     // optional gather of the item rows
-  std::size_t expert_stride;  // bytes
-  __device__ unsigned Size() const { return *count; }
-  __device__ HalfItem operator()(unsigned i) const {
-    return {expert[i], first[i], unsigned(rows[i])};
-  }
-};
-
-// Dense tokens form regular tiles and need no uploaded routing table.
-struct RegularHalfItems {
-  const void* weights;
-  const _Float16* input;
-  unsigned tokens, tile;
-  static constexpr size_t expert_stride = 0;
-  static constexpr const int* input_index = nullptr;
-  __host__ __device__ unsigned Size() const {
-    return (tokens + tile - 1) / tile;
-  }
-  __device__ HalfItem operator()(unsigned i) const {
-    const unsigned first = i * tile;
-    return {0, int(first), min(tile, tokens - first)};
-  }
-};
-
-struct DenseRows {
-  static constexpr int kProducts = 1;
-  float* y;
-  int stride;
-  __device__ void Store(int, unsigned t, unsigned c, float value) const {
-    y[std::size_t{t} * stride + c] = value;
-  }
-};
-
 struct IndexedQ8Weights {
   __device__ HalfFragment operator()(const void* base, unsigned channels,
                                      unsigned col, unsigned k, unsigned b,
@@ -71,8 +31,8 @@ struct IndexedQ8Weights {
 // Eight wave32s cover 64 output channels and up to 128 input rows per item.
 // Each wave reuses two weight fragments across two 16-token tiles. Both K16
 // halves use the same stored Q8 scale. The half conversion precedes WMMA.
-template<unsigned ColumnGroups = 2, unsigned TokenTiles = 2, class Items,
-         class Output, class Weights = IndexedQ8Weights>
+template<unsigned ColumnGroups, unsigned TokenTiles, class Items, class Output,
+         class Weights>
 __global__ __launch_bounds__(256) void IndexedHalfGemm(Items items, Output out,
                                                        unsigned channels,
                                                        unsigned k,

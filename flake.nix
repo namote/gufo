@@ -574,12 +574,6 @@
                 cacheDisk = "/var/cache/gufo";
                 cacheDiskBytes = 1024;
               };
-              dsparkCmd = mkServe {
-                model = "/var/models/inkling2.gguf";
-                speculative = "dspark";
-                dsparkModel = "/var/models/dspark.gguf";
-                draftTokens = 3;
-              };
               mtpCmd = mkServe {
                 model = "/var/models/qwen-flash.gguf";
                 context = 409600;
@@ -637,13 +631,6 @@
               asr_str="${asrCmd}"
               echo "$asr_str" | grep -F -- "asr --model /var/models/qwen3-asr --context 1024"
 
-              dspark_cmd="${dsparkCmd}"
-              echo "$dspark_cmd" | grep -F -- "--speculative dspark"
-              echo "$dspark_cmd" | grep -F -- "--dspark-model /var/models/dspark.gguf"
-              echo "$dspark_cmd" | grep -F -- "--draft-tokens 3"
-              if echo "$dspark_cmd" | grep -E -- '--mtp-model|--draft-policy'; then
-                exit 1
-              fi
               mtp_cmd="${mtpCmd}"
               echo "$mtp_cmd" | grep -F -- "--context 409600 --enable-yarn"
               if echo "$cmd_str" | grep -F -- "--enable-yarn"; then

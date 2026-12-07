@@ -75,10 +75,9 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
-| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next, `kvarn-k6v6` on Inkling 2 Mini |
+| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
-| `--inkling-dense-precision` | `stored`; Inkling 2 Mini only |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh` |
@@ -90,25 +89,9 @@ quantized group records and only the valid FP16 sink and tail rows (layout
 versions 5 and 6; checkpoints of the earlier 3 and 4 are refused), and `--kv-pool-bytes` holds about 4.9 (k4v2) or
 3.7 (k4v4) times the FP16 tokens. Flash-Next defaults to FP16 KV and also accepts
 `kvarn-k4v4`, `kvarn-k6v6` and `kvarn-k8v8`. The 8-bit format stores one unsigned code per channel of each quantized key and value. The sink, recent rows and MTP attention KV retain FP16. With `--kv-pool-bytes 0`, each session allocates its own full-context KV.
-Inkling 2 Mini defaults to `kvarn-k6v6` for its 8 global visits (window rings
-and the DSpark layer stay FP16; see [KV-CACHE.md](KV-CACHE.md#inkling-2-mini))
-and also takes `fp16`, `kvarn-k4v2` and `kvarn-k4v4`. On a 9,176-token dump
-k6v6 adds +0.000 KL to decode and +0.004 to prefill over FP16 at the same
-speed, and stores 13,108 bytes per token of global K/V instead of 32,768.
 The type is part of the Qwen
 continuation identity (`kv_storage=` and the state ABI), so checkpoints made
 with one KV type are never restored into another.
-
-`--inkling-dense-precision stored|q8_0` (Inkling 2 Mini only) selects how the
-BF16 attention projections (q, k, v, gate, rel and output of every layer) and
-the LM head are served. `stored` keeps the file's types (the exact BF16
-kernels on the official conversion). `q8_0` quantizes them at load by
-llama.cpp's Q8_0 rule (byte for byte UD-Q4_K_XL's tensors) and runs the
-integer kernels UD-Q4_K_XL uses; the BF16 copies are not uploaded (2.21 GB
-of BF16 become 1.18 GB). The sink and conv-tap projections, the token
-embedding, the controllers and the experts stay as stored, and a file that is
-already Q8_0 is unchanged. The cache identity names the quantized matrices,
-so checkpoints of one precision are never restored into the other.
 
 `--recurrent-state fp32|fp16|bf16` selects how the GDN/DeltaNet recurrent
 state is stored; the arithmetic stays FP32. `fp16` widens the state on load
@@ -151,7 +134,7 @@ setting independently, including when changing thinking mode.
 | Qwen3.8 27B / Flash-Next, thinking off | 0.7 | 0.8 | 20 | 1.5 |
 
 Min-p and frequency penalty default to zero; repetition penalty is 1.0.
-AR and DFlash2/MTP/DSpark use the same target defaults.
+AR and DFlash2/MTP use the same target defaults.
 Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
 their own settings.
@@ -192,9 +175,6 @@ privacy-safe scheduler and stage metrics used by
 actual prefill work; cache use; logical concurrency; physical execution width;
 and the executed plan. Prompts, generated text, local paths, request IDs, and
 token IDs are excluded.
-
-With `--dspark-model <drafter.gguf>` (Inkling 2 Mini), DSpark is selected
-automatically unless `--speculative off` is explicit.
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix snapshots retain complete
@@ -267,9 +247,6 @@ Qwen27B sessions (FP16 rows or KVarN group records) map 256-token blocks from on
 pool as they write; there is no switch to turn this off. The pool holds every
 session's full context unless `--kv-pool-bytes N` sizes it (0, the default,
 keeps that size); admission waits while it cannot hold a request.
-On Inkling 2 Mini `--kv-pool-bytes N` caps the demand-mapped state pages every
-session's growing K/V takes (0 keeps every session's full context); it must
-hold one full-context session.
 Checkpoint payloads are allocated only when captured. Under pressure, optional
 copies give way before another conversation's last useful checkpoint.
 
@@ -476,8 +453,7 @@ Generated reasoning is returned as `reasoning_content` in ordinary and
 streaming Chat Completions responses. Per-model effort mappings and history
 policies are documented in the model cards under `docs/models/`.
 
-A model that writes its turn as blocks (Inkling 2 Mini) can think again after
-part of its answer. Chat Completions joins the turn's thoughts in
+An assistant message can contain interleaved reasoning and text blocks. Chat Completions joins the turn's thoughts in
 `reasoning_content` and its answer text in `content`. Responses returns one
 `reasoning` or `message` item per block, and Messages one `thinking` or `text`
 block, in order. Send them back in that order to keep the conversation cached.
@@ -1579,13 +1555,10 @@ penalties `[-2, 2]`, `han_scale` `(0, 1]`. Top-p zero keeps the highest-probabil
 omitted controls keep their model/CLI defaults.
 
 Typical acceptance speeds up speculative decoding of random-sampling
-requests on Qwen3.8-Flash-Next with MTP and on Inkling 2 Mini with DSpark. It
-is off by default: start the server with `--typical-acceptance on` or send
+requests on Qwen3.8-Flash-Next with MTP. It is off by default: start the server with `--typical-acceptance on` or send
 `typical_acceptance: true` (a Gufo extension; a boolean, `null` inherits). A
-draft the exact test turns down (Flash-Next's rejection test; on Inkling, the
-row's own sampled token differs from it) is then still kept when its
-probability p under the
-request's sampling distribution (after its filters, penalties and
+draft that fails the MTP rejection test is kept when its probability p under
+the request's sampling distribution (after its filters, penalties and
 temperature) satisfies p >= min(0.09, 0.3 * exp(-H)), H being that
 distribution's entropy (Medusa's typical acceptance). Tokens the filters
 remove are never kept. Three guards keep the exact rule (after Kyojin
@@ -1596,10 +1569,7 @@ remove are never kept. Three guards keep the exact rule (after Kyojin
   reasoning (until Qwen's `</think>` or `<tool_call>`, as for
   `han_scale_scope: answer`), only the exact rule applies. Raw
   `/completion` and `/v1/completions` prompts never track reasoning, so
-  there the whole output is answer. Inkling instead relaxes only inside an
-  answer text block or a call's body, by its own block state (for raw
-  prompts too, once its output reaches such a block): never in a thought
-  (also a second one), after a header, or for its framing and stop tokens;
+  there the whole output is answer;
 - repetition: a draft that would complete a 12-token sequence the reply
   already generated (a continued reply's own text included) at least twice
   in its last 2048 tokens is not relaxed.
@@ -1609,11 +1579,9 @@ remove are never kept. Three guards keep the exact rule (after Kyojin
   continued text still counts toward its 12-token history).
 
 The output then no longer follows the sampling distribution exactly.
-Greedy requests never reach it; other models, Flash-Next without MTP and
-Inkling without DSpark ignore it, and only an explicit generating request
-(once per process) or the server option asking for it on them logs a
-warning. Traces record the
-applied value, as `/props` does: false for greedy sampling.
+On other backends, the server logs a warning for the server option or the
+first explicit generating request. Traces and `/props` report the applied
+value, which is false for greedy sampling.
 
 Every text request's reply is watched for generation loops, in the shared
 scheduler path, so Qwen 27B and Flash-Next behave alike. Two rules run (after
@@ -1791,7 +1759,7 @@ requirements. Union and untyped arguments keep the native syntax, as in
 llama.cpp: when the union admits strings the value is raw text, and its typed
 alternatives (such as `null` or an object) are tried before the string, so Qwen
 cannot return the literal string `"null"` for a string/null union.
-A model with a native call syntax (Qwen, Inkling 2) never switches to a JSON
+A model with a native call syntax never switches to a JSON
 envelope, whatever the schema, strict flag or tool choice: as in llama.cpp
 `common/parsers/qwen3-coder.cpp`, every call uses the chat
 template's syntax and no instruction is added to the prompt. Native tags enforce
@@ -1804,22 +1772,8 @@ Historical calls render typed argument values with the chat template's
 `tojson` spelling (`", "` and `": "` separators, raw UTF-8), as llama.cpp's
 Jinja runtime does. Cache reuse requires identical tokens; normalizing an
 assistant's formatting can require replaying that suffix.
-Inkling 2 Mini (`inkling2_loop`) has its own native syntax, as upstream Gufo's
-Inkling dialect: the model writes a call as
-`<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`,
-and the server streams it without the block header and first name, as
-`<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`.
-The grammar covers that spelling from the invoke token: compact JSON arguments
-with keys in sorted order (the template re-renders history that way), and,
-where llama.cpp's order differs, required members first. A required call may be
-preceded only by llama.cpp's bounded `SPACE_RULE` whitespace. Under a grammar
-the thought is the model's own framing: `<|content_thinking|>` opens it and
-`<|end_message|><|message_model|><|content_text|>` (or a complete call header)
-closes it; the prompt ends at the assistant header, so the model may also
-answer or call directly. Responses still report reasoning separately; a
-response format applies to the answer after the thought.
 Constrained JSON keys follow schema order, with additional
-keys last (Inkling 2's tool arguments: sorted order). Impossible strict schemas
+keys last. Impossible strict schemas
 are rejected before generation.
 `tool_choice: "required"` and named choices constrain decoding to a declared
 call, with the same argument syntax as `auto`. Where
@@ -2075,7 +2029,7 @@ The official SDK supports typed parsing and streaming through
 `client.chat.completions.parse/stream(response_format=Model)` and
 `client.responses.parse/stream(text_format=Model)`.
 
-Constraints apply before target sampling in AR, DFlash2, MTP and DSpark, including
+Constraints apply before target sampling in AR, DFlash2 and MTP, including
 streaming, images and concurrent requests. Reasoning stays separate from JSON
 and counts toward the output budget. Changing the schema changes the cache prefix.
 
@@ -2380,7 +2334,7 @@ sampling fields gets, with `n_predict` and `max_tokens` -1 when no default
 limit is set.
 Its Gufo `typical_acceptance` is what such a request gets: true only when
 the default is on, samples randomly and the backend applies it (Flash-Next
-with MTP, Inkling 2 Mini with DSpark).
+with MTP).
 Its Gufo `han_scale` is the default Han scale, 1 on models that ignore it,
 and `han_scale_scope` its default scope, `all` on those models.
 Gufo's `logit_bias_profiles` lists the loaded

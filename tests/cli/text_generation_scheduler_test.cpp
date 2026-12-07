@@ -3924,8 +3924,8 @@ void TestStopPrefixFlushAndBatchIsolation() {
   }
 }
 
-// Text a runner holds back until a later token shows what it is (Inkling's
-// call headers) ends the reply when generation stops first: on a stop token
+// Text a runner holds for a possible call header ends the reply when
+// generation stops first: on a stop token
 // or the token limit, counting a final token that was never advanced, and
 // through the stop-sequence filter (upstream #1451).
 void TestHeldTextEndsTheReply() {
@@ -4639,8 +4639,8 @@ void TestPromptProgressCancellation() {
   }
 }
 
-// A runner may attach a prompt context to every request (Inkling 2 passes its
-// tool names). A context that declares itself independent of the
+// A runner may attach a prompt context to every request (for example, it can
+// pass its tool names). A context that declares itself independent of the
 // tokenization, and carries no cache inputs, keeps the replayed answer
 // aligned to its frontier (upstream #1154, #1427); any other context keeps
 // the rendered tokens. Submit gates AlignToLiveFrontier on this predicate.

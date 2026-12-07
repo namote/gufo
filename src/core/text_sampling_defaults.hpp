@@ -12,9 +12,6 @@ namespace gufo::sampling {
 enum class TextModelPreset {
   kUnspecified,
   kQwen38,
-  /// Inkling 2 Mini: its generation_config.json samples at temperature 1 with
-  /// no truncation (top_k 0, top_p 1, min_p 0), as upstream Gufo's provider.
-  kInkling2,
 };
 
 // Presence is independent of value: an explicit zero must override a preset.
@@ -54,8 +51,6 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
   result.logit_bias = configured.logit_bias;
   result.temperature = 1.0F;
   result.top_p = 0.95F;
-  if (model == TextModelPreset::kInkling2)
-    result.top_p = 1.0F;
   if (model == TextModelPreset::kQwen38) {
     result.top_k = 20;
     if (!thinking.value_or(true)) {

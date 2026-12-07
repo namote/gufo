@@ -22,7 +22,6 @@
 #include "src/families/qwen/chat_template.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/score_assistant.hpp"
-#include "src/models/inkling2/text/gufo_adapter.hpp"
 
 using gufo::tokenization::kImEnd;
 
@@ -1970,18 +1969,6 @@ void TestModelSamplingDefaults() {
                response.body.find("invalid_typical_acceptance") !=
                    std::string::npos,
            "Non-boolean typical acceptance is rejected");
-  }
-  backend.defaults.model = TextModelPreset::kInkling2;
-  backend.defaults.supplied = {};
-  for (const bool thinking : {false, true}) {
-    backend.reasoning_defaults_value.enabled = thinking;
-    config = send("");
-    Expect(config.temperature == 1.0F && config.top_p == 1.0F &&
-               config.top_k == 0 && config.min_p == 0.0F &&
-               config.presence_penalty == 0.0F &&
-               config.frequency_penalty == 0.0F &&
-               config.repeat_penalty == 1.0F,
-           "Inkling 2 defaults do not depend on reasoning");
   }
   backend.defaults.supplied = gufo::sampling::SamplingOverrides::All();
   config = send("");
@@ -7871,357 +7858,9 @@ void TestMessagesPrefill() {
          "Messages prefill rejects unsupported model families");
 }
 
-// Inkling 2 Mini's calls as its runner streams them (framing.hpp):
-// <|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>,
-// the block headers dropped and a thought streamed as
-// <|message_model|><|content_thinking|>...<|end_message|>.
-// Ported from upstream's TestProviderToolDialect (the ledger dialect), with
-// Inkling's syntax and kInkling2 in place of a registered identity.
-void TestInkling2ToolDialect() {
+void TestSingleReasoningSpan() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
-  using Initial = FakeBackend::InitialOutputState;
-  using Finish = FakeBackend::FinishReason;
-  const std::string tools = R"([
-    {"type":"function","function":{"name":"weather","parameters":{
-      "type":"object","properties":{"city":{"type":"string"},
-        "days":{"type":"integer"},"options":{"type":"object","properties":{
-          "metric":{"type":"boolean"}},"additionalProperties":false}},
-      "required":["city"],"additionalProperties":false}}},
-    {"type":"function","function":{"name":"clock","parameters":{
-      "type":"object","properties":{},"additionalProperties":false}}}])";
-  const std::string open = "<|content_invoke_tool_json|>";
-  const std::string close = "<|end_message|>";
-  const std::string weather =
-      open +
-      R"({"name":"weather","args":{"city":"Paris, \"FR\"","days":3,)"
-      R"("options":{"metric":true}}})" +
-      close;
-  const std::string weather_arguments =
-      R"({"city":"Paris, \"FR\"","days":3,"options":{"metric":true}})";
-  const std::string clock = open + R"({"name":"clock","args":{}})" + close;
-  // The thought's streamed delimiters (stream_dialect.hpp).
-  const std::string think = "<|message_model|><|content_thinking|>";
-  const std::string unthink = close;
-  // A thought that quotes a literal tag (I8 N2: a schema const the model
-  // repeats); only the control tokens' close ends it.
-  const std::string literal = R"(Schema const "<think>literal</think>" noted.)";
-  // Other dialects' markup, which this dialect treats as ordinary text.
-  const std::string foreign =
-      "Compare <tool_call>\n<function=weather>\n</function>\n</tool_call>, "
-      "<<invoke:clock>>{}<</invoke>> and </invoke>.";
-  // The dialect's own marker, quoted as an example.
-  const std::string quoted = "Write `" + open + "{}` to call it.";
-  struct Case {
-    std::string name;
-    std::string raw;
-    std::string choice;
-    std::vector<std::string> names;
-    std::vector<std::string> arguments;
-    std::string content;
-    std::string reasoning{};
-    Initial initial{Initial::kContent};
-    Finish finish{Finish::kStop};
-  };
-  const std::vector<Case> cases{
-      {"auto call after text",
-       "Checking. " + weather,
-       "auto",
-       {"weather"},
-       {weather_arguments},
-       "Checking."},
-      {"required call",
-       weather,
-       "required",
-       {"weather"},
-       {weather_arguments},
-       ""},
-      {"multiple calls",
-       weather + clock,
-       "auto",
-       {"weather", "clock"},
-       {weather_arguments, "{}"},
-       ""},
-      {"echoed closer", clock + close, "auto", {"clock"}, {"{}"}, ""},
-      {"foreign markers are prose", foreign, "auto", {}, {}, foreign},
-      {"foreign markers before a call",
-       foreign + "\n" + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       foreign},
-      {"quoted marker", quoted, "auto", {}, {}, quoted},
-      {"quoted marker before a call",
-       quoted + "\n" + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       quoted},
-      {"tool choice none", weather, "none", {}, {}, weather},
-      {"malformed arguments",
-       open + R"({"name":"weather","args":{"city":"Paris","days":}})" + close,
-       "auto",
-       {},
-       {},
-       open + R"({"name":"weather","args":{"city":"Paris","days":}})" + close},
-      {"undeclared tool",
-       open + R"({"name":"other","args":{}})" + close,
-       "auto",
-       {},
-       {},
-       open + R"({"name":"other","args":{}})" + close},
-      {"reasoning ends at a call",
-       "Need data, not <tool_call>." + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       "",
-       "Need data, not <tool_call>.",
-       Initial::kReasoning},
-      {"reasoning then call",
-       "Plan." + unthink + "Calling. " + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       "Calling.",
-       "Plan.",
-       Initial::kReasoning},
-      // A call header straight inside a thought: framing.hpp streams the
-      // thought's close before the call.
-      {"reasoning opened by the model, call inside it",
-       think + "Plan." + unthink + clock,
-       "required",
-       {"clock"},
-       {"{}"},
-       "",
-       "Plan.",
-       Initial::kAuto},
-      {"reasoning opened by the model",
-       think + "Plan." + unthink + weather,
-       "auto",
-       {"weather"},
-       {weather_arguments},
-       "",
-       "Plan.",
-       Initial::kAuto},
-      {"a literal </think> stays reasoning",
-       think + literal + unthink + "Answer.",
-       "auto",
-       {},
-       {},
-       "Answer.",
-       literal,
-       Initial::kAuto},
-      {"a literal </think> stays reasoning, no tools",
-       think + literal + unthink + "Answer.",
-       "none",
-       {},
-       {},
-       "Answer.",
-       literal,
-       Initial::kAuto},
-      {"a literal </think> stays reasoning before a call",
-       think + literal + unthink + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       "",
-       literal,
-       Initial::kAuto},
-      // A turn is a list of blocks: a later thought joins the reasoning in
-      // order and the content around it joins (#1427).
-      {"a later thought joins the reasoning",
-       think + "Plan." + unthink + "First." + think + "Doubt." + unthink +
-           "Second.",
-       "auto",
-       {},
-       {},
-       "First.Second.",
-       "Plan.Doubt.",
-       Initial::kAuto},
-      {"a first thought after the answer",
-       "Answer." + think + "Hmm." + unthink + "\nFinal.",
-       "none",
-       {},
-       {},
-       "Answer.Final.",
-       "Hmm.",
-       Initial::kAuto},
-      {"a later thought before a call",
-       think + "P." + unthink + "Text." + think + "Q." + unthink + clock,
-       "auto",
-       {"clock"},
-       {"{}"},
-       "Text.",
-       "P.Q.",
-       Initial::kAuto},
-      {"a later thought after a call",
-       think + "P." + unthink + clock + think + "Q." + unthink,
-       "auto",
-       {"clock"},
-       {"{}"},
-       "",
-       "P.Q.",
-       Initial::kAuto},
-      {"a literal </think> in a prompt-opened thought",
-       literal + unthink + "Answer.",
-       "auto",
-       {},
-       {},
-       "Answer.",
-       literal,
-       Initial::kReasoning},
-  };
-  for (const auto& item : cases)
-    for (const bool unconstrained : {false, true})
-      for (int api = 0; api < 3; ++api) {
-        // Unconstrained streaming stops at a marker whose quotation is still
-        // open; only constrained output is covered here.
-        if (unconstrained &&
-            (api == 0 || item.name == "quoted marker before a call"))
-          continue;
-        for (const bool stream : {false, true})
-          for (const bool bytewise : {false, true}) {
-            if (bytewise && !stream)
-              continue;
-            std::vector<std::string> pieces;
-            if (bytewise)
-              for (const char byte : item.raw)
-                pieces.emplace_back(1, byte);
-            else
-              pieces.push_back(item.raw);
-            const DialectRequest dialect{
-                .tool_choice = item.choice,
-                .tools = tools,
-                .unconstrained = unconstrained,
-            };
-            const auto out =
-                ToolBoundaryRequest(pieces, Format::kJsonBlocks, api, stream,
-                                    item.initial, item.finish, &dialect);
-            if (bytewise && item.name == "malformed arguments") {
-              // The call was streamed while it could still complete; its
-              // rejection then ends the stream with an error, never a call.
-              Expect(out.failed, "a streamed call that fails is an error");
-              continue;
-            }
-            if (out.failed || out.names != item.names ||
-                out.arguments != item.arguments ||
-                Trimmed(out.content) != item.content ||
-                Trimmed(out.reasoning) != item.reasoning)
-              std::cerr << "Inkling 2 case: " << item.name << " api=" << api
-                        << " stream=" << stream << " bytewise=" << bytewise
-                        << " unconstrained=" << unconstrained
-                        << "\ncontent: " << out.content
-                        << "\nreasoning: " << out.reasoning
-                        << "\ncalls: " << out.names.size() << '\n';
-            Expect(!out.failed && out.names == item.names &&
-                       out.arguments == item.arguments,
-                   "the Inkling 2 dialect parses exactly its own calls");
-            Expect(Trimmed(out.content) == item.content &&
-                       Trimmed(out.reasoning) == item.reasoning,
-                   "content and reasoning exclude only Inkling 2 markup");
-          }
-      }
-
-  // A truncated call streams the arguments it has closed, and its open string,
-  // but never becomes a final call.
-  const std::string truncated =
-      open + R"({"name":"weather","args":{"days":3,"city":"Par)";
-  std::vector<std::string> bytes;
-  for (const char byte : truncated)
-    bytes.emplace_back(1, byte);
-  const DialectRequest dialect{.tools = tools};
-  const auto streamed =
-      ToolBoundaryRequest(bytes, Format::kJsonBlocks, 0, true,
-                          Initial::kContent, Finish::kLength, &dialect);
-  Expect(!streamed.failed &&
-             streamed.names == std::vector<std::string>{"weather"} &&
-             streamed.arguments ==
-                 std::vector<std::string>{R"({"days":3,"city":"Par)"},
-         "partial Inkling 2 calls stream closed members and open strings");
-  Expect(Trimmed(streamed.content).empty(),
-         "partial Inkling 2 markup is not content");
-  for (int api = 0; api < 3; ++api) {
-    const auto buffered =
-        ToolBoundaryRequest({truncated}, Format::kJsonBlocks, api, false,
-                            Initial::kContent, Finish::kLength, &dialect);
-    Expect(!buffered.failed && buffered.names.empty() &&
-               Trimmed(buffered.content).empty(),
-           "a truncated Inkling 2 call is neither a call nor content");
-  }
-
-  // A required call that the model did not make is an error.
-  for (const bool stream : {false, true}) {
-    FakeBackend backend;
-    backend.tool_format = Format::kJsonBlocks;
-    backend.pieces = {"No call."};
-    auto body = gufo::json::parse(R"({"model":"test-model",
-      "messages":[{"role":"user","content":"go"}],"tool_choice":"required"})");
-    body["tools"] = gufo::json::parse(tools);
-    body["stream"] = stream;
-    const auto response =
-        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
-    std::string events;
-    if (stream)
-      response.streaming_body([&](std::string_view part) {
-        events += part;
-        return true;
-      });
-    Expect(stream ? events.find("\"error\"") != std::string::npos
-                  : response.status != 200,
-           "an unsatisfied required Inkling 2 call is an error");
-  }
-
-  // A plain chat without tools (the common Inkling request): a literal
-  // </think> inside the thought stays reasoning, buffered and streamed, whole
-  // or byte by byte. Under Qwen's format the same text has no reasoning
-  // delimiters, so <|end_message|> stays ordinary content.
-  for (const std::optional<Format>& format :
-       {std::optional<Format>{Format::kJsonBlocks},
-        std::optional<Format>{Format::kTaggedParameters}})
-    for (const bool stream : {false, true})
-      for (const bool bytewise : {false, true}) {
-        if (bytewise && !stream)
-          continue;
-        const std::string raw = think + literal + unthink + "Answer.";
-        FakeBackend backend;
-        backend.tool_format = format;
-        backend.initial_output_state_override = Initial::kAuto;
-        if (bytewise)
-          for (const char byte : raw)
-            backend.pieces.emplace_back(1, byte);
-        else
-          backend.pieces = {raw};
-        auto body = gufo::json::parse(R"({"model":"test-model",
-          "messages":[{"role":"user","content":"go"}]})");
-        body["stream"] = stream;
-        const auto response =
-            gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
-        std::string content, reasoning;
-        const auto collect = [&](const gufo::json::Value& event) {
-          for (const auto& choice : event.find("choices")->items()) {
-            const auto* message = choice.find(stream ? "delta" : "message");
-            content += message->member_str("content");
-            reasoning += message->member_str("reasoning_content");
-          }
-        };
-        if (stream)
-          response.streaming_body([&](std::string_view chunk) {
-            if (chunk != "data: [DONE]\n\n")
-              collect(
-                  gufo::json::parse(chunk.substr(chunk.find("data: ") + 6)));
-            return true;
-          });
-        else
-          collect(gufo::json::parse(response.body));
-        const bool inkling = format == Format::kJsonBlocks;
-        Expect(response.status == 200 &&
-                   Trimmed(reasoning) == (inkling ? literal : std::string()) &&
-                   Trimmed(content) == (inkling ? std::string("Answer.") : raw),
-               "a literal </think> in an Inkling thought stays reasoning "
-               "without tools; other formats keep the text as content");
-      }
-
-  // Qwen keeps one reasoning span: a later <think> is content, as before.
+  using Initial = gufo::server::TextGenerationBackend::InitialOutputState;
   for (const bool stream : {false, true}) {
     FakeBackend backend;
     backend.tool_format = Format::kTaggedParameters;
@@ -8253,33 +7892,10 @@ void TestInkling2ToolDialect() {
         "Qwen still ends reasoning at the first </think> and keeps later "
         "tags as content");
   }
-
-  // Under any other format the same text is no call.
-  for (const std::optional<Format>& format :
-       {std::optional<Format>{}, std::optional<Format>{Format::kJson},
-        std::optional<Format>{Format::kTaggedParameters}}) {
-    FakeBackend backend;
-    backend.tool_format = format;
-    backend.pieces = {clock};
-    auto body = gufo::json::parse(R"({"model":"test-model",
-      "messages":[{"role":"user","content":"go"}],"tool_choice":"auto"})");
-    body["tools"] = gufo::json::parse(tools);
-    const auto response =
-        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
-    const auto output = gufo::json::parse(response.body);
-    const auto* message = output.find("choices")->items()[0].find("message");
-    Expect(response.status == 200 && !message->contains("tool_calls") &&
-               message->member_str("content") == clock,
-           "only the Inkling 2 format's marker starts its calls");
-  }
 }
 
-// ChatMessage::parts (#1427): the client's order of text and thought parts,
-// read by Inkling's adapter in place and ignored by every other renderer.
 void TestOrderedParts() {
   using gufo::tokenization::ChatMessage;
-  using Kind = inkling2::text::ContentPart::Kind;
-  namespace adapter = inkling2::text::gufo_adapter;
   // Chat: reasoning_content is the first thought, thinking parts follow in
   // place among the text parts.
   {
@@ -8301,21 +7917,6 @@ void TestOrderedParts() {
                        {true, 2}, {false, 1}, {true, 4}, {false, 2}} &&
                m.OrderedParts(),
            "Chat records the parts in order with reasoning_content first");
-    gufo::server::ChatRequest request;
-    request.messages = {m};
-    const auto rendered = adapter::ToMessages(request).at(0);
-    Expect(rendered.content_kind == inkling2::text::Message::Content::kParts &&
-               rendered.reasoning_content.empty() &&
-               rendered.parts.size() == 4 &&
-               rendered.parts[0].kind == Kind::kThinking &&
-               rendered.parts[0].text == "R1" &&
-               rendered.parts[1].kind == Kind::kText &&
-               rendered.parts[1].text == "A" &&
-               rendered.parts[2].kind == Kind::kThinking &&
-               rendered.parts[2].text == "R2" &&
-               rendered.parts[3].kind == Kind::kText &&
-               rendered.parts[3].text == "B",
-           "Inkling's adapter renders each part in its place");
   }
   // Thinking parts belong to assistant turns only.
   {
@@ -8340,12 +7941,6 @@ void TestOrderedParts() {
     Expect(two.OrderedParts(), "two text parts keep their blocks");
     two.content += "!";
     Expect(!two.OrderedParts(), "parts that no longer cover read as legacy");
-    gufo::server::ChatRequest request;
-    request.messages = {legacy};
-    const auto rendered = adapter::ToMessages(request).at(0);
-    Expect(rendered.content_kind == inkling2::text::Message::Content::kString &&
-               rendered.content == "A" && rendered.reasoning_content == "T",
-           "the legacy shape renders as before");
   }
   // Messages: text and thinking blocks of a tool turn keep their order.
   {
@@ -8370,7 +7965,7 @@ void TestOrderedParts() {
 
 int main() {
   TestOrderedParts();
-  TestInkling2ToolDialect();
+  TestSingleReasoningSpan();
   TestChatFinalReasoningPhase();
   TestMessagesPrefill();
   TestContinueFinalMessage();
