@@ -31,13 +31,19 @@ struct AttentionProjectionOutput {
 // consume a full head, four HC streams or three preceding token rows in LDS.
 template<unsigned Tokens, unsigned Rows>
 struct ProjectedTile {
-  static constexpr unsigned kStoreTokens = Tokens;
+  static_assert(Rows % 32 == 0);
+  static constexpr unsigned kStoreTokens = Tokens, kStoreRows = Rows;
+  // The two half waves write adjacent tokens into disjoint LDS banks.
+  static constexpr unsigned kStorePitch = Rows + 16;
+  __device__ static constexpr unsigned Index(unsigned token, unsigned row) {
+    return token * kStorePitch + row;
+  }
   __device__ void Write(gemm::Fragment acc, unsigned t, unsigned r,
                         float* values) const {
     const unsigned col = r + threadIdx.x % 16;
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j)
-      values[(t + 2 * j + threadIdx.x % 32 / 16) * Rows + col] = acc[j];
+      values[Index(t + 2 * j + threadIdx.x % 32 / 16, col)] = acc[j];
   }
 };
 
@@ -58,7 +64,7 @@ struct AttentionEpilogue : ProjectedTile<16, 256> {
       float v[8], squares = 0;
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
-        v[j] = values[lt * 256 + j * 32 + lane];
+        v[j] = values[Index(lt, j * 32 + lane)];
         if (q || key)
           squares += WaveSum(v[j] * v[j]);
       }
@@ -108,7 +114,7 @@ struct MixEpilogue : ProjectedTile<16, 256> {
 #pragma unroll
       for (unsigned s = 0; s < 4; ++s)
         v = __fmaf_rn(__half2float(norm[(std::size_t(t) * 4 + s) * hidden + h]),
-                      SigmoidF(values[local * 256 + (i % 64) * 4 + s]), v);
+                      SigmoidF(values[Index(local, (i % 64) * 4 + s)]), v);
       v *= .25F;
       const auto at = std::size_t(t) * hidden + h;
       if (out)
@@ -128,11 +134,13 @@ struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 256> {
   unsigned tokens, rows, channels, checkpoint;
   __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
     constexpr unsigned history_rows = hip::recurrent::kSsmConvTaps - 1;
-    for (unsigned i = threadIdx.x; i < kStoreTokens * 256; i += blockDim.x) {
-      const unsigned local = i / 256, t = t0 + local, r = r0 + i % 256;
+    for (unsigned i = threadIdx.x; i < kStoreTokens * kStoreRows;
+         i += blockDim.x) {
+      const unsigned local = i / kStoreRows, col = i % kStoreRows;
+      const unsigned t = t0 + local, r = r0 + col;
       if (t >= tokens || r >= rows)
         continue;
-      const float current = values[i];
+      const float current = values[Index(local, col)];
       if (r >= channels || local < history_rows ||
           local >= kStoreTokens - history_rows || t + history_rows >= tokens ||
           (t < checkpoint && t + history_rows >= checkpoint))
@@ -141,7 +149,7 @@ struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 256> {
         const float4 w = *reinterpret_cast<const float4*>(taps + size_t(r) * 4);
         const auto preceding = [&](unsigned age) {
           return local >= age
-                     ? values[i - age * 256]
+                     ? values[Index(local - age, col)]
                      : history[size_t(history_rows + local - age) * channels +
                                r];
         };

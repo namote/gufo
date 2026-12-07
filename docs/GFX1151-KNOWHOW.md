@@ -6555,3 +6555,16 @@ product for all 16,252,928 finite F16 scale/code pairs. Compared with the
 register staging change alone, VGPR counts are 222 → 221 for attention,
 175 → 180 for HC mix, and 176 → 181 for recurrent projection, with zero
 scratch and spills on these three instances.
+
+The projected output stage adds 16 F32 values to each token's LDS pitch.
+The two half-waves write adjacent tokens and use disjoint 16-bank sets.
+The host index check covers all 4,096 attention/HC and 8,192 recurrent stage
+values. Final LDS is 17,408 bytes for attention and HC and 34,816 for
+recurrent projection, up 1,024 and 2,048 bytes respectively. Its effect on
+residency is unmeasured.
+
+A separately factored contraction incurred 512 bytes of scratch on three
+pre-existing 256 × 128 plain-weight variants. One shared K16 contraction
+loop and the weight-first LDS layout restored 228/229/228 VGPR and zero
+scratch on those variants. In the final code objects, attention, HC mix,
+and recurrent projection use 229/196/196 VGPR with zero scratch and spills.
