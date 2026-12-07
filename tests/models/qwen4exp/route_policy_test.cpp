@@ -1274,16 +1274,13 @@ void CheckGdnPlan() {
                                .q8 = true,
                                .side = true,
                                .q8_inputs = 3};
-  auto rotated = g;
-  rotated.prefill_rotate = true;
-  const unsigned projected_prefill =
-      decoder::kGdnProject | decoder::kGdnPrefill;
-  Require(decoder::SelectGdnPlan(rotated,
-                                 projected_prefill | decoder::kGdnRotationSpace)
-                      .output == decoder::GdnOutput::kPrefillRotated &&
-              decoder::SelectGdnPlan(rotated, projected_prefill).output ==
-                  decoder::GdnOutput::kFloat,
-          "prefill rotation requires its planned output storage");
+  decoder::GdnGeometry rotated{.decode_rotate = true};
+  Require(decoder::SelectGdnPlan(rotated, decoder::kGdnProject).output ==
+                  decoder::GdnOutput::kRotated &&
+              decoder::SelectGdnPlan(
+                  rotated, decoder::kGdnProject | decoder::kGdnPrefill)
+                      .output == decoder::GdnOutput::kFloat,
+          "prefill writes float rows and decode may rotate in the recurrence");
   const decoder::GdnPlanSet cache(g, kernels);
   const unsigned plain_out = decoder::kGdnProject | decoder::kGdnAdaptOutput;
   Require(execute(cache[plain_out].launches, 1).calls == "pfRo",

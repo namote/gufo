@@ -937,6 +937,9 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                                         : out;
   const bool fused_prefill = prefill_route && prefill_output && !rotate &&
                              FusedDeltaRowsShape(n_tokens);
+  const bool fuse_conv = fused_prefill && !convolved && stable_conv && conv_w &&
+                         qkv && qkv_stride >= channels && conv_state &&
+                         kernel == kSsmConvTaps && !conv_snapshots.At(0);
   const bool prefill_history = fused_prefill && convolved &&
                                kernel == kSsmConvTaps && k_heads <= v_heads &&
                                conv_snapshots.At(0) == nullptr;
@@ -970,7 +973,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     gemm::ProjectFp32(static_cast<core::GgmlType>(projection.type),
                       projection.w, projection.x, projection.out, n_tokens,
                       2 * v_heads, projection.k, stream);
-  if (!convolved && !fused_decode) {
+  if (!convolved && !fused_decode && !fuse_conv) {
     if (kernel == kSsmConvTaps) {
       const hip::recurrent::ConvRows rows{qkv,
                                           conv_state,
@@ -1002,10 +1005,13 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     }
   }
   const unsigned waves = kThreads / 32;
-  if (!saved_history && !prefill_history)
+  const auto shift_history = [&] {
     HistoryShiftKernel<<<Blocks(channels), kThreads, 0, stream>>>(
         qkv, qkv_stride, conv_state, conv_state, n_tokens, channels, kernel - 1,
         conv_snapshots);
+  };
+  if (!saved_history && !prefill_history && !fuse_conv)
+    shift_history();
   if (fused_decode) {
     const std::uint32_t blocks = channels / kThreads +
                                  (n_tokens * k_heads + waves - 1) / waves +
@@ -1069,12 +1075,13 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                         : out_q8 ? HeadOutput::kTiledQ8
                                  : HeadOutput::kFloat;
     ::gufo::hip::LaunchDeltaRows(
-        conv_scratch, qn, alpha_beta,
+        fuse_conv ? qkv : conv_scratch, qn, alpha_beta,
         ::gufo::hip::RecurrentStateIo::InPlace(nullptr, state), raw, 0,
         n_tokens, k_heads, v_heads,
         half_state ? ::gufo::hip::RecurrentStateStorage::kFp16
                    : ::gufo::hip::RecurrentStateStorage::kFp32,
-        stream, eps, a, dt, checkpoint.state, checkpoint.tokens, 0,
+        stream, eps, a, dt, checkpoint.state, checkpoint.tokens,
+        fuse_conv ? qkv_stride : 0,
         fused_prefill
             ? DeltaRowsOutput{.rows = prefill_output,
                               .packed = out_q8_1_rows,
@@ -1084,12 +1091,19 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                                        out_half ? out_half_stride : 0},
                               .format = format,
                               .history_input = qkv,
-                              .history = prefill_history ? conv_state : nullptr,
+                              .history = prefill_history || fuse_conv
+                                             ? conv_state
+                                             : nullptr,
                               .history_stride = qkv_stride,
-                              .boundary_taps =
-                                  tiled_boundary ? conv_w : nullptr,
-                              .boundary_out = conv_scratch}
+                              .boundary_taps = tiled_boundary || fuse_conv
+                                                   ? conv_w
+                                                   : nullptr,
+                              .boundary_out = conv_scratch,
+                              .raw_conv = fuse_conv}
             : DeltaRowsOutput{});
+    // CTAs sharing a key head all read the old history.
+    if (fuse_conv)
+      shift_history();
     if (fused_prefill)
       return true;
   } else {

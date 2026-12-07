@@ -11,15 +11,12 @@ namespace gufo::hip::exl3 {
 /// with input_rotated): consumer c's slab starts at out + c * 8 * k and holds
 /// the producer's rows rotated with suh[c], M = pass_rows
 /// (Exl3FastPassRows of the row count). count == 0: no slabs.
-/// Nonzero `row_major` (one consumer): the EXL3 prefill layout instead, the
-/// rotated rows [row][k] at `out`, the slab Exl3RotateRowsGrouped writes.
 struct Exl3InputSlabs {
   const std::uint16_t* suh[gufo::hip::kExl3FastMaxGroup]{};
   std::uint16_t* out{nullptr};
   std::uint32_t count{0};
   std::uint32_t pass_rows{0};
   std::uint32_t k{0};
-  std::uint32_t row_major{0};
 };
 
 #if defined(__HIPCC__)
@@ -47,14 +44,6 @@ __device__ __forceinline__ void RotateIntoSlabs(const float (&v)[4],
                                                 unsigned lane, unsigned first,
                                                 unsigned row,
                                                 const Exl3InputSlabs& slabs) {
-  if (slabs.row_major) {
-    float w[4] = {v[0], v[1], v[2], v[3]};
-    RotateInputSegment(
-        w, lane, first, reinterpret_cast<const _Float16*>(slabs.suh[0]),
-        reinterpret_cast<_Float16*>(slabs.out) + std::size_t{row} * slabs.k,
-        row, slabs.pass_rows, true);
-    return;
-  }
   for (unsigned c = 0; c < slabs.count; ++c) {
     const SlabTarget target = SlabOf(slabs, c);
     float w[4] = {v[0], v[1], v[2], v[3]};

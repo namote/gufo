@@ -92,7 +92,7 @@ struct Executor::DenseRun {
   }
   bool exl3_prefill() {
     return e.Exl3DensePrefill({&w}, {out}, x, rows, error, nullptr,
-                              launch.stream, launch.rotated_input, false);
+                              launch.stream, false);
   }
   bool exl3() {
     try {
@@ -265,7 +265,7 @@ struct Executor::GatedCall {
   }
   bool group() {
     return e.Exl3DensePrefill({&gate, &up}, {out, e.s_.shexp_gate}, x, rows,
-                              error, nullptr, launch.stream, nullptr, false);
+                              error, nullptr, launch.stream, false);
   }
   bool fused() {
     Q8Input q;
@@ -327,8 +327,8 @@ struct Executor::DenseGroup {
   bool sliced{}, direct{}, fast{}, prefill{};
   Exl3InputSlabs slab{};
   using Program = std::vector<core::plan::BoundLaunch>;
-  std::array<Program, 2> prefill_plans, decode_plans;
-  Program terms;
+  std::array<Program, 2> decode_plans;
+  Program prefill_plan, terms;
 };
 
 struct Executor::GroupRun {
@@ -378,6 +378,8 @@ struct Executor::GroupRun {
   void rotate() {
     gufo::hip::LaunchExl3RotateRowsGrouped(rotations, g.count, n,
                                            g.weights[0]->cols, stream);
+    if (e.diagnostics_active_)
+      ++e.cycle_diagnostics_.prefill_dense_rotation_groups;
   }
   void gemm() {
     for (unsigned i = 0; i < g.count; i = g.end[i]) {
@@ -521,20 +523,18 @@ std::shared_ptr<const Executor::DenseGroup> Executor::PrepareDenseGroup(
   const Buffer x{"x"}, rotated{"rotated", 0, Format::kF16},
       args{"arguments", 0, Format::kBytes}, y{"out"}, parent{"parent"};
   const auto shape = Shape::PassRows();
+  if (g->prefill) {
+    const bool copy = g->sliced && !g->direct;
+    LaunchList list{{x},
+                    {y},
+                    {{"prepare", shape, {x}, {args}},
+                     {"rotate", shape, {args, x}, {rotated}},
+                     {"gemm", shape, {args, rotated}, {copy ? parent : y}}}};
+    if (copy)
+      list.launches.push_back({"copy", shape, {parent}, {y}});
+    g->prefill_plan = BuildPlan(std::move(list), kernels);
+  }
   for (bool pre : {false, true}) {
-    if (g->prefill) {
-      LaunchList list{{x}, {y}, {{"prepare", shape, {x}, {args}}}};
-      if (pre)
-        list.inputs.push_back(rotated);
-      else
-        list.launches.push_back({"rotate", shape, {args, x}, {rotated}});
-      const bool copy = g->sliced && !g->direct;
-      list.launches.push_back(
-          {"gemm", shape, {args, rotated}, {copy ? parent : y}});
-      if (copy)
-        list.launches.push_back({"copy", shape, {parent}, {y}});
-      g->prefill_plans[pre] = BuildPlan(std::move(list), kernels);
-    }
     const Buffer in = pre && g->fast ? rotated : x;
     g->decode_plans[pre] =
         BuildPlan({{in},
@@ -586,21 +586,16 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
     AssignError(error, "compressed dense prefill exceeds rotation scratch");
     return false;
   }
-  const bool pre =
-      prefill ? (produced == slab && g.count == 1 && !g.sliced && rows <= piece)
-              : produced != nullptr;
-  const auto& program = prefill ? g.prefill_plans[pre] : g.decode_plans[pre];
+  const auto& program =
+      prefill ? g.prefill_plan : g.decode_plans[produced != nullptr];
   try {
     for (call.first = 0; call.first < rows; call.first += piece) {
       call.n = std::min(piece, rows - call.first);
       if (!RunLayerPlan(program, &call, error))
         return false;
-      if (prefill && diagnostics_active_) {
+      if (prefill && diagnostics_active_)
         cycle_diagnostics_.prefill_dense_rows +=
             std::uint64_t{call.n} * g.count;
-        ++cycle_diagnostics_.prefill_dense_rotation_groups;
-        cycle_diagnostics_.prefill_dense_prerotated += pre;
-      }
     }
     return true;
   } catch (const std::exception& ex) {
@@ -1029,10 +1024,10 @@ bool Executor::Exl3DensePrefill(
     std::initializer_list<const DeviceTensor*> weights,
     std::initializer_list<float*> outputs, const float* x, unsigned rows,
     std::string* error, const Exl3DenseWorkspace* workspace, hipStream_t stream,
-    const std::uint16_t* rotated, bool terms) {
+    bool terms) {
   const auto& group = *lora_pass_.plans->dense->groups.at(GroupOf(weights));
   return RunDenseGroup(group, outputs, x, rows, error, workspace, stream,
-                       rotated, true, 0) &&
+                       nullptr, true, 0) &&
          (!terms || ProjectionCall{*this, stream ? stream : stream_,
                                    group.bindings, outputs, x, rows, error}
                         .run(group.terms));

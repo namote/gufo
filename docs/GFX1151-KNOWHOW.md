@@ -6834,3 +6834,35 @@ existing arithmetic. The two options each launch once. Restoring a model
 kernel would add a duplicate contraction, while widening the shared
 operand reader adds five lines of F16 vector loads. Non-prefill plans
 keep their prepared library and vector routes.
+
+### 10k raw-QKV GDN prefill
+
+Claude's c03 serial trace attributes 155 + 5 ms to the base prefill
+convolution/recurrence and epilogue. The candidate's row-split recurrence,
+standalone Conv4 and epilogue total 265 + 61 + 68 ms. Kernel selection in
+10d fused pre-convolved GGML rows while the rotated prefill-output request
+prevented that rewrite for compressed inputs.
+
+The shared row-split GDN kernel can now read raw QKV and apply the
+chronological four-tap convolution in its input window. It uses the
+existing fused head output. This replaces Conv4, Q/K scale preparation,
+row-split and post-gate output with one launch on eligible raw rows.
+Compared with the simpler one-launch saving of just fusing the gate,
+reading and convolving the raw input removes the intermediate convolution
+buffer traffic and another launch. CTAs that share a key head must finish
+reading the old history before the existing history launch publishes the
+new state. The output projection rotates its own inputs, as in
+`1700ab736`. That adds one launch against a producer-rotated pass. On the
+traced 16 key / 48 value head shape, raw convolution executes 1.8 times
+as many channel evaluations as standalone Conv4. Include the standalone
+consumer rotation and history in the measurement. The projected saving
+is 40 ms over the serial trace. It discounts the 129 ms of Conv4 and
+post-gate launches for the additional input work and consumer rotation.
+This estimate and the GGML control require measurement.
+
+The host convolution and history simulation covers 42 cases with padded
+QKV rows, shared key heads, a partial window and prefixes. Maximum absolute
+error against the independent convolution formula was 3.57627869e-7.
+The F32 in-place raw input compile probe used 237 VGPRs, 24,896 LDS bytes,
+and 0 scratch or spills on pinned ROCm 10.1. Model-level comparison to the
+F32 reference remains for the GPU pass.

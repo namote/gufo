@@ -1033,9 +1033,6 @@ public:
     /// separately.
     std::uint64_t prefill_dense_rows{0}, prefill_dense_rotation_groups{0},
         prefill_dense_gemm_groups{0}, prefill_plain_rows{0};
-    /// Of prefill_dense_rotation_groups, those whose input the producer
-    /// epilogue had already rotated (no rotation launched).
-    std::uint64_t prefill_dense_prerotated{0};
     /// Prefill forks actually queued for the shared MLP.
     std::uint64_t prefill_shared_overlaps{0};
     /// Plain prefill rows using FP16 WMMA, including singleton/tail chunks.
@@ -1872,9 +1869,7 @@ private:
                         std::initializer_list<float*> outputs, const float* x,
                         std::uint32_t rows, std::string* error,
                         const Exl3DenseWorkspace* workspace = nullptr,
-                        hipStream_t launch_stream = nullptr,
-                        const std::uint16_t* rotated_input = nullptr,
-                        bool terms = true);
+                        hipStream_t launch_stream = nullptr, bool terms = true);
   std::shared_ptr<const DenseGroup> PrepareDenseGroup(
       std::initializer_list<const DeviceTensor*> weights) const;
   Exl3InputSlabs CompileExl3Slabs(
@@ -2142,13 +2137,6 @@ private:
   /// each layer's convolution history in the same launch.
   bool CommitGdnStates(Session& session, std::uint32_t keep, std::uint32_t n,
                        std::string* error_msg);
-  /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
-  /// Always on; ExecutorTestAccess turns it off to compare the separate
-  /// rotation bit for bit.
-  bool exl3_producer_rotation_{true};
-  /// The FP16 slab (and its elements) main-stream EXL3 dense prefill
-  /// rotates its input into.
-
   /// Slabs for `rows` (1..8) decode rows of the given complete EXL3 fast-path
   /// projections (equal k and rate), or count 0 when they do not apply.
   [[nodiscard]] Exl3InputSlabs Exl3Slabs(

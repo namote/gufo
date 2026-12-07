@@ -28,7 +28,6 @@ struct Executor::GdnPrograms {
     decltype(&W8A8Gemm) project_tiled{};
     RecurrentInputs<Scratch> inputs;
     Exl3InputSlabs decode_slab{};
-    const std::uint16_t* prefill_suh{};
     WeightType alpha_type{};
   };
   std::map<GdnGeometry, GdnPlanSet> shapes;
@@ -49,7 +48,6 @@ struct Executor::GdnRun {
   GdnCheckpoint checkpoint;
   GdnChain chain;
   const std::uint16_t* mixed_rotated;
-  std::uint16_t* prefill_slab;
   ConvertedRows mixed;
   Q8Input xq{};
   Exl3InputSlabs out_slabs{};
@@ -115,20 +113,12 @@ struct Executor::GdnRun {
     return recipe.output == GdnOutput::kHalfPadded ? l.ssm_out.cols + 32 : 0;
   }
   bool recur(bool fused_alpha) {
-    const auto value_dim = c().SsmValueDim();
     const bool half = recipe.output == GdnOutput::kHalf ||
                       recipe.output == GdnOutput::kHalfPadded;
     const bool tiled = recipe.output == GdnOutput::kTiled;
     if (recipe.output == GdnOutput::kRotated) {
       out_slabs = layer.decode_slab;
       out_slabs.pass_rows = gufo::hip::Exl3FastPassRows(n_tokens);
-    } else if (recipe.output == GdnOutput::kPrefillRotated) {
-      out_slabs.suh[0] = layer.prefill_suh;
-      out_slabs.out = prefill_slab;
-      out_slabs.count = 1;
-      out_slabs.pass_rows = n_tokens;
-      out_slabs.k = value_dim;
-      out_slabs.row_major = 1;
     }
     const auto& sc = e.s_;
     const auto& ab = l.ssm_alpha_beta;
@@ -227,7 +217,6 @@ void Executor::PrepareGdnPlans() {
     auto& loaded = programs->layers[i];
     const auto& ab = l.ssm_alpha_beta;
     const auto& w = l.ssm_out;
-    const auto output = w.exl3;
     const auto terms = ResidentTerms(l);
     loaded.term_key =
         (terms & route::kSsmInputTerms ? kGdnAdaptInput | kGdnTerms : 0U) |
@@ -272,9 +261,6 @@ void Executor::PrepareGdnPlans() {
               w.cols == c.SsmValueDim() && UnpaddedQ8(c.SsmValueDim()),
         .decode_rotate =
             loaded.decode_slab.count && loaded.decode_slab.k == c.SsmValueDim(),
-        .prefill_rotate = exl3_producer_rotation_ && w.is_full_descriptor() &&
-                          output->k == c.SsmValueDim() &&
-                          gufo::hip::Exl3PrefillSupported(*output),
         .side = SideBranchAvailable(),
         .prefill_side = runtime_.projection.stream() && alpha_type &&
                         *alpha_type == WeightType::kF16 && ab.cols == in.cols,
@@ -284,8 +270,6 @@ void Executor::PrepareGdnPlans() {
                 : unsigned(ActivationStorage(l.ssm_qkv).packed_rows) |
                       (unsigned(ActivationStorage(l.ssm_gate).packed_rows)
                        << 1)};
-    if (geometry.prefill_rotate)
-      loaded.prefill_suh = output->suh;
     loaded.plans = &programs->shapes.try_emplace(geometry, geometry, kernels)
                         .first->second;
   }
@@ -298,24 +282,17 @@ bool Executor::LinearAttention(
     bool projections_ready, bool project_output, GdnCheckpoint checkpoint,
     GdnChain chain, const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
   const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
-  auto* slab = exl3_dense_workspace_.input;
-  const auto capacity = exl3_dense_workspace_.elements;
-  const unsigned key =
-      (prefill_phase ? kGdnPrefill : 0U) |
-      (n_tokens > kVecBatch ? kGdnWide : 0U) |
-      (n_tokens >= 1024 ? kGdnPadded : 0U) |
-      (n_tokens <= scratch_rows_ ? kGdnFits : 0U) |
-      (speculative ? kGdnVerify : 0U) | (projections_ready ? kGdnReady : 0U) |
-      (project_output ? kGdnProject : 0U) |
-      (slab && n_tokens <= scratch_rows_ &&
-               std::uint64_t{n_tokens} * config().SsmValueDim() <= capacity
-           ? kGdnRotationSpace
-           : 0U) |
-      layer.term_key;
+  const unsigned key = (prefill_phase ? kGdnPrefill : 0U) |
+                       (n_tokens > kVecBatch ? kGdnWide : 0U) |
+                       (n_tokens >= 1024 ? kGdnPadded : 0U) |
+                       (n_tokens <= scratch_rows_ ? kGdnFits : 0U) |
+                       (speculative ? kGdnVerify : 0U) |
+                       (projections_ready ? kGdnReady : 0U) |
+                       (project_output ? kGdnProject : 0U) | layer.term_key;
   const auto& [recipe, launches] = (*layer.plans)[key];
   GdnRun run{*this,         l,        s,           layer,     recipe,     x,
              out,           n_tokens, speculative, error_msg, checkpoint, chain,
-             mixed_rotated, slab,     mixed};
+             mixed_rotated, mixed};
   return RunLayerPlan(launches, &run, error_msg);
 }
 

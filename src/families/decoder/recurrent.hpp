@@ -12,7 +12,6 @@ enum class GdnOutput {
   kNone,
   kFloat,
   kRotated,
-  kPrefillRotated,
   kQ8,
   kTiled,
   kHalf,
@@ -25,8 +24,7 @@ struct GdnGeometry {
   GdnInput input{};
   bool conv{};
   bool half_padded{};
-  bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{},
-      prefill_rotate{};
+  bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{};
   bool side{}, prefill_side{};
   unsigned q8_inputs{};  // bit 0: qkv, bit 1: gate
   auto operator<=>(const GdnGeometry&) const = default;
@@ -42,11 +40,10 @@ enum GdnPassBit : unsigned {
   kGdnVerify = 16,
   kGdnReady = 32,
   kGdnProject = 64,
-  kGdnRotationSpace = 128,
-  kGdnTerms = 256,
-  kGdnAdaptInput = 512,
-  kGdnAdaptAlpha = 1024,
-  kGdnAdaptOutput = 2048,
+  kGdnTerms = 128,
+  kGdnAdaptInput = 256,
+  kGdnAdaptAlpha = 512,
+  kGdnAdaptOutput = 1024,
 };
 
 struct GdnRecipe {
@@ -77,12 +74,9 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
       output = GdnOutput::kQ8;
     else if (!matrix && g.decode_rotate)
       output = GdnOutput::kRotated;
-    else if (prefill && g.prefill_rotate && (key & kGdnRotationSpace))
-      output = GdnOutput::kPrefillRotated;
   }
   if (input == GdnInput::kPacked && g.conv && prefill && wide && !verify &&
-      output != GdnOutput::kPrefillRotated && (key & kGdnFits) &&
-      !(key & kGdnAdaptInput))
+      (key & kGdnFits) && !(key & kGdnAdaptInput))
     input = GdnInput::kConvolved;
   const bool side =
       (input == GdnInput::kGroup && g.plain_alpha && !matrix && g.side) ||
@@ -118,8 +112,7 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
     output_rows = {{"gdn_out", 0, Format::kF16}};
   else if (output == GdnOutput::kQ8)
     output_rows.push_back({"gdn_q8_1", 0, Format::kQ8});
-  else if (output == GdnOutput::kRotated ||
-           output == GdnOutput::kPrefillRotated)
+  else if (output == GdnOutput::kRotated)
     output_rows.push_back({"ssm_out.rotated", 0, Format::kF16});
   LaunchList graph{{mixed, state, history}, {}, {}};
   const auto add = [&](std::string_view name, std::vector<Buffer> reads,

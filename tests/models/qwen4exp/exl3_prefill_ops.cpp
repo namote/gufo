@@ -890,8 +890,7 @@ void ExecutorGdnPrefillCase(bool linear_only) {
   struct Result {
     std::vector<float> hidden, logits, conv, recurrent;
   };
-  const auto run = [&](unsigned chunk, bool producer_rotation = true) {
-    Access::SetProducerRotation(exec, producer_rotation);
+  const auto run = [&](unsigned chunk) {
     auto session = exec.CreateSession(gufo::core::SessionMode::kAutoregressive,
                                       128, &error);
     Require(session != nullptr, error);
@@ -899,7 +898,7 @@ void ExecutorGdnPrefillCase(bool linear_only) {
                   std::vector<float>(c.vocab_size),
                   {},
                   {}};
-    std::uint64_t dense_rows = 0, rotations = 0, gemms = 0, prerotated = 0;
+    std::uint64_t dense_rows = 0, rotations = 0, gemms = 0;
     Require(exec.BeginMtpCycleDiagnostics(&error), error);
     for (unsigned first = 0; first < rows; first += chunk) {
       const auto count = std::min(chunk, rows - first);
@@ -909,7 +908,6 @@ void ExecutorGdnPrefillCase(bool linear_only) {
       // 5 GEMMs. Add the existing attention layer's exact totals.
       dense_rows += (linear_only ? 6 : std::uint64_t{14} + sparse) * count;
       rotations += linear_only ? 4 : 9 + sparse;
-      prerotated += producer_rotation;
       gemms += linear_only ? 5 : 11 + sparse;
       Require(linear_only
                   ? Access::PrefillLinearOnly(
@@ -932,8 +930,6 @@ void ExecutorGdnPrefillCase(bool linear_only) {
                 d.prefill_dense_rotation_groups == rotations &&
                 d.prefill_dense_gemm_groups == gemms,
             "GDN QKV/Z grouping or output X3 dispatch was reverted");
-    Require(d.prefill_dense_prerotated == prerotated,
-            "GDN output projection did not consume its planned rotation");
     Require(d.prefill_expert_rows == rows * (linear_only ? 1 : c.num_layers) &&
                 d.prefill_plain_rows != 0 && d.scaled_down_rows == 0,
             "GDN fixture must retain the prefill phase through both layers");
@@ -967,8 +963,6 @@ void ExecutorGdnPrefillCase(bool linear_only) {
   };
   const auto bulk = run(rows);
   check(bulk);
-  check(run(rows, false));
-  Access::SetProducerRotation(exec, true);
   for (unsigned chunk : {1U, 64U, 65U})
     check(run(chunk));
 }

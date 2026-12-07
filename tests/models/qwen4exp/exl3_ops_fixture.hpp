@@ -135,10 +135,6 @@ struct ExecutorTestAccess {
                     hipMemcpyDeviceToHost));
     return values;
   }
-  static void SetProducerRotation(Executor& exec, bool on) {
-    exec.exl3_producer_rotation_ = on;
-    exec.PrepareGdnPlans();
-  }
   static std::vector<float> PrefillResiduals(const Executor& exec,
                                              unsigned rows) {
     return Read<float>(exec.s_.res, std::size_t{rows} * exec.config().HcDim());
