@@ -1,6 +1,7 @@
 #ifndef GUFO_CORE_SPECULATIVE_VERIFICATION_LOOP_HPP_
 #define GUFO_CORE_SPECULATIVE_VERIFICATION_LOOP_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -263,6 +264,23 @@ public:
     return offsets_[lane + 1] - offsets_[lane];
   }
   [[nodiscard]] std::size_t Total() const { return offsets_.back(); }
+
+  // A retired lane has no target input, including its anchor.
+  template<class Token>
+  void BindInputs(std::size_t lane, Token anchor, std::span<const Token> draft,
+                  std::span<Token> packed) const {
+    if (packed.size() != Total() || lane >= offsets_.size() - 1)
+      throw std::invalid_argument("invalid packed verification inputs");
+    const auto count = Count(lane);
+    if (count != 0) {
+      if (draft.size() != count - 1)
+        throw std::invalid_argument(
+            "draft span differs from verification rows");
+      auto rows = packed.subspan(First(lane), count);
+      rows.front() = anchor;
+      std::ranges::copy(draft, rows.begin() + 1);
+    }
+  }
 
 private:
   PreparedBatchRows() = default;

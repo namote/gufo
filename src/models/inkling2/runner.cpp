@@ -525,11 +525,7 @@ public:
         throw std::invalid_argument("no LoRA adapter is loaded (--lora)");
       auto loras = std::make_shared<const adapt::SessionLoras>(
           registry->Select(request.lora));
-      context->cache_identity = ::gufo::server::AdaptedInputIdentity(
-          context->cache_identity, {.lora = loras->identity});
-      for (auto& prefix : context->cache_prefixes)
-        prefix.identity = ::gufo::server::AdaptedInputIdentity(
-            prefix.identity, {.lora = loras->identity});
+      context->BindAddTermIdentity({.lora = loras->identity});
       context->lora = std::move(loras);
     }
     // A text-only request without drafts, tools or adapters needs no
@@ -700,82 +696,68 @@ public:
       throw std::runtime_error("Inkling 2 Mini token selection has no logits");
     return Select(st, sampler, raw, st.session().position());
   }
-  /// Whether Inkling's runner-level masks (`budget_closed`, `call_required`)
-  /// allow `tok` in the current block state.
-  [[nodiscard]] bool RunnerAllowsToken(const Inkling2State& st,
-                                       g::TextRunnerToken tok) const {
-    if (st.budget_closed &&
-        (st.block == Block::kAfterHeader || st.block == Block::kTool) &&
-        tok == t_thinking_)
-      return false;
-    if (st.call_required &&
-        (st.block == Block::kAfterHeader || st.block == Block::kTool)) {
-      const auto& prefix = st.call_prefix;
-      const std::size_t V = engine_->config().n_vocab_text;
-      bool any_allowed = false;
-      auto check = [&](g::TextRunnerToken t) {
-        if (t < V) {
-          any_allowed = true;
-          if (t == tok)
-            return true;
-        }
-        return false;
-      };
-      if (prefix.empty() && check(t_invoke_))
-        return true;
-      if (prefix.empty() && st.block == Block::kAfterHeader &&
-          !st.budget_closed && !st.thought_closed && check(t_thinking_))
-        return true;
-      for (const auto& name : st.call_names) {
-        if (name.size() < prefix.size() ||
-            !std::equal(prefix.begin(), prefix.end(), name.begin()))
-          continue;
-        if (check(name.size() == prefix.size() ? t_invoke_
-                                               : name[prefix.size()]))
-          return true;
-      }
-      return !any_allowed;
-    }
-    return true;
+  static bool InToolHeader(const Inkling2State& st) {
+    return st.block == Block::kAfterHeader || st.block == Block::kTool;
   }
 
-  /// Applies Inkling's runner-level token masks (`budget_closed`,
-  /// `call_required`) to `raw`; returns `raw` unchanged when no mask applies.
+  bool VisitToolTokens(const Inkling2State& st, std::size_t vocab,
+                       auto visit) const {
+    const auto& prefix = st.call_prefix;
+    if (prefix.empty()) {
+      if (t_invoke_ < vocab && visit(t_invoke_))
+        return true;
+      if (st.block == Block::kAfterHeader && !st.budget_closed &&
+          !st.thought_closed && t_thinking_ < vocab && visit(t_thinking_))
+        return true;
+    }
+    for (const auto& name : st.call_names)
+      if (name.size() >= prefix.size() &&
+          std::equal(prefix.begin(), prefix.end(), name.begin()) &&
+          visit(name.size() == prefix.size() ? t_invoke_ : name[prefix.size()]))
+        return true;
+    return false;
+  }
+
+  [[nodiscard]] bool RunnerAllowsToken(const Inkling2State& st,
+                                       g::TextRunnerToken tok) const {
+    if (!InToolHeader(st))
+      return true;
+    if (st.budget_closed && tok == t_thinking_)
+      return false;
+    if (!st.call_required)
+      return true;
+    const auto vocab = engine_->config().n_vocab_text;
+    bool any = false;
+    const bool allowed = VisitToolTokens(st, vocab, [&](auto token) {
+      any |= token < vocab;
+      return token == tok && token < vocab;
+    });
+    return allowed || !any;
+  }
+
   [[nodiscard]] std::span<const float> ApplyRunnerMasks(
       const Inkling2State& st, std::span<const float> raw,
       std::vector<float>& masked) const {
+    const float blocked = -std::numeric_limits<float>::infinity();
     masked.clear();
-    if (st.budget_closed &&
-        (st.block == Block::kAfterHeader || st.block == Block::kTool)) {
+    if (!InToolHeader(st))
+      return raw;
+    if (st.call_required)
+      VisitToolTokens(st, raw.size(), [&](auto token) {
+        if (masked.empty())
+          masked.resize(raw.size(), blocked);
+        if (token < raw.size())
+          masked[token] = raw[token];
+        return false;
+      });
+    if (masked.empty() && st.budget_closed) {
       masked.assign(raw.begin(), raw.end());
       if (t_thinking_ < masked.size())
-        masked[t_thinking_] = -std::numeric_limits<float>::infinity();
-    }
-    if (st.call_required &&
-        (st.block == Block::kAfterHeader || st.block == Block::kTool)) {
-      std::vector<g::TextRunnerToken> allowed;
-      const auto& prefix = st.call_prefix;
-      if (prefix.empty() && t_invoke_ < raw.size())
-        allowed.push_back(t_invoke_);  // a call without the first name
-      if (prefix.empty() && st.block == Block::kAfterHeader &&
-          !st.budget_closed && !st.thought_closed && t_thinking_ < raw.size())
-        allowed.push_back(t_thinking_);  // a thought before the call
-      for (const auto& name : st.call_names) {
-        if (name.size() < prefix.size() ||
-            !std::equal(prefix.begin(), prefix.end(), name.begin()))
-          continue;
-        allowed.push_back(name.size() == prefix.size() ? t_invoke_
-                                                       : name[prefix.size()]);
-      }
-      if (!allowed.empty()) {
-        masked.assign(raw.size(), -std::numeric_limits<float>::infinity());
-        for (const auto t : allowed)
-          if (t < raw.size())
-            masked[t] = raw[t];
-      }
+        masked[t_thinking_] = blocked;
     }
     return masked.empty() ? raw : std::span<const float>(masked);
   }
+
   /// SelectNext's choice from the logits `raw` of the token before
   /// `position`, for the block state the committed tokens left.
   [[nodiscard]] g::TextDecodeSelection Select(Inkling2State& st,
@@ -1022,12 +1004,9 @@ public:
     std::array<std::uint64_t, Engine::kMaxVerifyRows + 1> draws{};
     std::array<g::TextRunnerToken, Engine::kMaxVerifyRows> sampled{};
     if (parallel) {
-      auto ahead = working;
-      for (int j = 0; j <= width; ++j) {
-        draws[j] = ahead.rng_state();
-        (void)ahead.Uniform();
-      }
-      draws[width + 1] = ahead.rng_state();
+      core::speculative::StageUniforms(working.rng_state(),
+                                       std::span(draws).first(width + 2),
+                                       [](std::size_t, double) {});
       const auto sample_row = [&](int j) {
         sampling::SamplerState s = working;
         s.SetRngState(draws[j]);
@@ -1404,6 +1383,17 @@ public:
     }
   };
 
+  static void BindLinearDraws(const sampling::SamplerState& sampler,
+                              std::span<Engine::LinearSample> rows,
+                              std::span<std::uint64_t> draws) {
+    const auto& config = sampler.config();
+    core::speculative::StageUniforms(
+        sampler.rng_state(), draws.first(rows.size() + 1),
+        [&](std::size_t row, double u) {
+          rows[row] = {config.temperature, config.min_p, u};
+        });
+  }
+
   bool VerifyDraft(const SingleDraft& draft, g::TextDecodeStep& step,
                    sampling::SamplerState& sampler) const {
     auto& st = draft.st;
@@ -1423,42 +1413,21 @@ public:
         mode.gpu_linear &&
         pos + static_cast<std::size_t>(draft.width) + 1 < capacities_.context;
     std::array<Engine::LinearSample, Engine::kMaxVerifyRows> ls{};
-    if (use_gpu_linear) {
-      auto ahead = working;
-      const auto& scfg = working.config();
-      for (int j = 0; j <= draft.width; ++j) {
-        gpu_draws[j] = ahead.rng_state();
-        ls[j] = {.temperature = scfg.temperature,
-                 .min_p = scfg.min_p,
-                 .u = ahead.Uniform()};
-      }
-      gpu_draws[draft.width + 1] = ahead.rng_state();
-    }
+    if (use_gpu_linear)
+      BindLinearDraws(working, std::span(ls).first(rows.size()), gpu_draws);
     std::optional<Engine::Verification> verification;
     if (draft.width == 0) {
       // Nothing to verify: a plain decode step (logits left on the device
       // when greedy or GPU-sampled).
       if (greedy) {
-        engine_->Step(ss, static_cast<std::int32_t>(draft.anchor), amax);
-      } else if (use_gpu_linear) {
-        const std::int32_t id = static_cast<std::int32_t>(draft.anchor);
-        Session* const sp = &ss;
-        const bool host = false;
-        engine_->DecodeBatchRows(
-            std::span<Session* const>(&sp, 1),
-            std::span<const std::int32_t>(&id, 1),
-            std::span<const bool>(&host, 1), nullptr, nullptr,
-            std::span<const Engine::LinearSample>(ls.data(), 1), gpu_samp);
+        engine_->Step(ss, rows.front(), amax);
       } else {
-        // the row's logits through the pinned buffer (the session keeps its
-        // copy on the device)
-        const std::int32_t id = static_cast<std::int32_t>(draft.anchor);
-        Session* const sp = &ss;
-        const bool host = true;
-        engine_->DecodeBatchRows(std::span<Session* const>(&sp, 1),
-                                 std::span<const std::int32_t>(&id, 1),
-                                 std::span<const bool>(&host, 1), &out,
-                                 nullptr);
+        Session* const session = &ss;
+        const bool host = !use_gpu_linear;
+        const auto linear = std::span(ls).first(use_gpu_linear ? 1 : 0);
+        engine_->DecodeBatchRows({&session, 1}, rows, {&host, 1},
+                                 host ? &out : nullptr, nullptr, linear,
+                                 use_gpu_linear ? gpu_samp : nullptr);
       }
     } else {
       verification.emplace(engine_->Verify(
@@ -1549,223 +1518,154 @@ public:
     const auto neural = batch.neural;
     const auto draft_ms = batch.draft_ms;
     const auto t1 = Clock::now();
-    if (layout.Total() == lanes.size()) {
-      // A batched one-token decode of the anchors; each request's next token
-      // is selected from its new logits and kept as the next anchor.
-      std::vector<Session*> sessions;
-      std::vector<std::int32_t> ids;
-      for (const auto& l : lanes) {
-        sessions.push_back(l.ss);
-        ids.push_back(l.anchor);
-      }
-      bool ok = !sessions.empty();
-      // greedy and GPU-linear rows avoid D2H logits; only host-sampled rows
-      // come to the host
-      std::vector<RowMode> modes(lanes.size());
-      auto host = std::make_unique<bool[]>(lanes.size());
-      auto gpu_lin = std::make_unique<bool[]>(lanes.size());
-      std::vector<std::int32_t> amax(lanes.size());
-      std::vector<std::int32_t> gpu_samp(lanes.size());
-      std::vector<Engine::LinearSample> ls(lanes.size());
-      std::vector<std::uint64_t> next_rng(lanes.size());
-      bool any_greedy = false, any_gpu_lin = false;
-      std::span<const float> out;
-      const std::size_t V = engine_->config().n_vocab_text;
-      if (ok) {
-        try {
-          for (std::size_t k = 0; k < lanes.size(); ++k) {
-            modes[k] = ModeOf(*lanes[k].st, working[lanes[k].i]);
-            gpu_lin[k] = modes[k].gpu_linear &&
-                         lanes[k].ss->position() + 1 < capacities_.context;
-            host[k] = !modes[k].greedy && !gpu_lin[k];
-            any_greedy = any_greedy || modes[k].greedy;
-            any_gpu_lin = any_gpu_lin || gpu_lin[k];
-            if (gpu_lin[k]) {
-              auto ahead = working[lanes[k].i];
-              const auto& scfg = ahead.config();
-              ls[k] = {.temperature = scfg.temperature,
-                       .min_p = scfg.min_p,
-                       .u = ahead.Uniform()};
-              next_rng[k] = ahead.rng_state();
-            }
-          }
-          engine_->DecodeBatchRows(
-              sessions, ids, std::span<const bool>(host.get(), lanes.size()),
-              &out, any_greedy ? amax.data() : nullptr,
-              any_gpu_lin ? std::span<const Engine::LinearSample>(ls)
-                          : std::span<const Engine::LinearSample>{},
-              any_gpu_lin ? gpu_samp.data() : nullptr);
-        } catch (...) {
-          for (const auto& l : lanes)
-            steps[l.i].failure = std::current_exception();
-          ok = false;
-        }
-      }
-      if (ok) {
-        // each request's selection on its own thread (host sampling over the
-        // vocabulary; the requests' states are disjoint)
-        std::size_t host_rows = 0;
-        for (std::size_t k = 0; k < lanes.size(); ++k)
-          host_rows += host[k] ? 1 : 0;
-        SelectHostRows(lanes.size(), host_rows, [&](std::size_t k) {
-          const auto& l = lanes[k];
-          try {
-            const std::size_t at = l.ss->position();
-            if (gpu_lin[k] || modes[k].greedy) {
-              l.st->pending = DeviceSelection(
-                  *l.st, working[l.i], at, k,
-                  gpu_lin[k] ? gpu_samp[k] : amax[k], !gpu_lin[k]);
-              if (gpu_lin[k] && at < capacities_.context)
-                working[l.i].SetRngState(next_rng[k]);
-            } else {
-              l.st->pending =
-                  Select(*l.st, working[l.i], out.subspan(k * V, V), at);
-            }
-          } catch (...) {
-            steps[l.i].failure = std::current_exception();
-          }
-        });
-        const double ms =
-            std::chrono::duration<double, std::milli>(Clock::now() - t1)
-                .count();
-        const std::lock_guard lock(dsp_mutex_);
-        if (nl >= 2 && nl <= DsparkCosts::kMaxRows)
-          costs_batch_.ObserveVerify(nl, ms);
-        // what a plain step of nl requests costs (verification steps of nl
-        // rows from fewer requests are cheaper and share costs_batch_)
-        double& plain = plain_batch_ms_[static_cast<std::size_t>(nl)];
-        plain = plain > 0 ? plain + 0.1 * (ms - plain) : ms;
-        if (neural)  // drafting that bought nothing
-          batch_backoff_[B].Observe(nl, ms + draft_ms, plain / std::max(nl, 1),
-                                    1.0);
-      }
-    } else {
-      std::vector<Session*> sessions;
-      std::vector<std::size_t> counts;
-      std::vector<std::int32_t> rows;
-      rows.reserve(layout.Total());
-      std::vector<std::size_t> keeps(lanes.size(), 0);
-      std::vector<bool> use_gpu_lin(lanes.size(), false);
-      std::vector<std::array<std::uint64_t, Engine::kMaxVerifyRows + 1>>
-          lane_draws(lanes.size());
-      std::array<Engine::LinearSample, Engine::kMaxVerifyRows> ls{};
-      bool any_greedy = false, any_host = false, any_gpu_lin = false;
+    const auto total = layout.Total();
+    const bool plain_step = total == lanes.size();
+    std::vector<Session*> sessions(lanes.size());
+    std::vector<std::size_t> counts(lanes.size());
+    std::vector<std::int32_t> tokens(total), argmax(total), sampled(total);
+    std::vector<Engine::LinearSample> samples(total);
+    std::vector<std::uint64_t> draws(total + lanes.size());
+    auto host = std::make_unique<bool[]>(lanes.size());
+    std::vector<bool> use_linear(lanes.size());
+    std::size_t host_rows = 0;
+    bool any_greedy = false, any_linear = false;
+    std::span<const float> out;
+    std::optional<Engine::Verification> verification;
+    const auto lane_draws = [&](std::size_t k) {
+      return std::span(draws).subspan(layout.First(k) + k, layout.Count(k) + 1);
+    };
+    try {
       for (std::size_t k = 0; k < lanes.size(); ++k) {
-        auto& l = lanes[k];
-        sessions.push_back(l.ss);
-        counts.push_back(layout.Count(k));
-        rows.push_back(l.anchor);
-        rows.insert(rows.end(), l.drafts, l.drafts + l.width);
-        l.pos = l.ss->position();
-        use_gpu_lin[k] =
-            l.mode.gpu_linear &&
-            l.pos + static_cast<std::size_t>(l.width) + 1 < capacities_.context;
-        if (use_gpu_lin[k]) {
-          auto ahead = working[l.i];
-          const auto& scfg = ahead.config();
-          for (int j = 0; j <= l.width; ++j) {
-            lane_draws[k][j] = ahead.rng_state();
-            ls[layout.First(k) + static_cast<std::size_t>(j)] = {
-                .temperature = scfg.temperature,
-                .min_p = scfg.min_p,
-                .u = ahead.Uniform()};
-          }
-          lane_draws[k][l.width + 1] = ahead.rng_state();
-          any_gpu_lin = true;
-        } else if (l.mode.greedy) {
-          any_greedy = true;
-        } else {
-          any_host = true;
-        }
+        auto& lane = lanes[k];
+        sessions[k] = lane.ss;
+        counts[k] = layout.Count(k);
+        layout.BindInputs(
+            k, lane.anchor,
+            std::span<const std::int32_t>(lane.drafts, lane.width),
+            std::span(tokens));
+        lane.pos = lane.ss->position();
+        if (plain_step)
+          lane.mode = ModeOf(*lane.st, working[lane.i]);
+        use_linear[k] =
+            lane.mode.gpu_linear && lane.pos + counts[k] < capacities_.context;
+        host[k] = !lane.mode.greedy && !use_linear[k];
+        host_rows += host[k] ? counts[k] : 0;
+        any_greedy |= lane.mode.greedy;
+        any_linear |= use_linear[k];
+        if (use_linear[k])
+          BindLinearDraws(
+              working[lane.i],
+              std::span(samples).subspan(layout.First(k), counts[k]),
+              lane_draws(k));
       }
-      std::span<const float> out;
-      std::int32_t amax[Engine::kMaxVerifyRows] = {};
-      std::int32_t gpu_samp[Engine::kMaxVerifyRows] = {};
-      bool ok = true;
-      std::optional<Engine::Verification> verification;
-      try {
-        verification.emplace(engine_->VerifyBatch(
-            sessions, counts, rows, any_host ? &out : nullptr,
-            any_greedy ? amax : nullptr,
-            any_gpu_lin
-                ? std::span<const Engine::LinearSample>(ls.data(), rows.size())
-                : std::span<const Engine::LinearSample>{},
-            any_gpu_lin ? gpu_samp : nullptr));
-      } catch (...) {
-        for (const auto& l : lanes)
-          steps[l.i].failure = std::current_exception();
-        ok = false;
-      }
-      const std::size_t V = engine_->config().n_vocab_text;
-      const auto rows_of = [&](std::size_t k) {
-        const auto& l = lanes[k];
-        return (l.mode.greedy || use_gpu_lin[k])
-                   ? std::span<const float>{}
-                   : out.subspan(layout.First(k) * V, layout.Count(k) * V);
-      };
-      int emitted = 0;
-      if (ok) {
-        // selections on a thread per request (disjoint states), then the
-        // commits in order
-        std::size_t host_rows = 0;
-        for (std::size_t k = 0; k < lanes.size(); ++k)
-          host_rows +=
-              (lanes[k].mode.greedy || use_gpu_lin[k]) ? 0 : layout.Count(k);
-        core::speculative::VerificationLoop::CommitBatch(
-            keeps,
-            [&](auto visit) { SelectHostRows(lanes.size(), host_rows, visit); },
-            [&](std::size_t k) {
-              auto& l = lanes[k];
-              if (l.st->cancelled && l.st->cancelled())
-                throw PrefillCancelled{};
-              return Resolve(
-                  *l.st, working[l.i], steps[l.i], l.budget, l.pos, l.width,
-                  l.drafts, rows_of(k), amax + layout.First(k), l.mode.greedy,
-                  l.copied || !l.typical ? 0 : l.width, layout.First(k),
-                  use_gpu_lin[k] ? (gpu_samp + layout.First(k)) : nullptr,
-                  use_gpu_lin[k] ? lane_draws[k].data() : nullptr);
-            },
-            [&](std::span<const std::size_t> retained) {
-              engine_->Retain(*verification, sessions, retained);
-            },
-            [&](std::size_t k, std::size_t keep) {
-              auto& l = lanes[k];
-              emitted += static_cast<int>(keep);
-              if (l.width > 0) {
-                steps[l.i].draft_rounds = 1;
-                steps[l.i].draft_tokens = static_cast<std::size_t>(l.width);
-                steps[l.i].draft_accepted_tokens = keep - 1;
-              }
-              if (l.copied && l.width > 0) {
-                steps[l.i].lookup_tokens = static_cast<std::size_t>(l.width);
-                steps[l.i].lookup_accepted_tokens = keep - 1;
-                l.st->lookup.Observe(
-                    l.copy_start, static_cast<std::size_t>(l.width), keep - 1);
-                l.st->copy_backoff.Observe(l.width, static_cast<int>(keep) - 1);
-              }
-              const std::lock_guard lock(dsp_mutex_);
-              DsparkCalibration& cal = Calibration(l);
-              for (int j = 0; j < l.width && j < static_cast<int>(keep); ++j)
-                cal.Observe(l.conf[j], j + 1 < static_cast<int>(keep));
-            },
-            [&](std::size_t k, std::exception_ptr error) {
-              steps[lanes[k].i].failure = error;
-            });
-      }
-      if (ok) {
-        const double ms =
-            std::chrono::duration<double, std::milli>(Clock::now() - t1)
-                .count();
-        const std::lock_guard lock(dsp_mutex_);
-        costs_batch_.ObserveVerify(static_cast<int>(rows.size()), ms);
-        const double plain = plain_batch_ms_[static_cast<std::size_t>(nl)];
-        batch_backoff_[B].Observe(
-            emitted,
-            std::chrono::duration<double, std::milli>(Clock::now() - t0)
-                .count(),
-            (plain > 0 ? plain : costs_batch_.Verify(nl)) / nl, 1.0);
-      }
+      const auto linear = std::span(samples).first(any_linear ? total : 0);
+      auto* best = any_greedy ? argmax.data() : nullptr;
+      auto* picks = any_linear ? sampled.data() : nullptr;
+      if (plain_step)
+        engine_->DecodeBatchRows(sessions, tokens, {host.get(), lanes.size()},
+                                 &out, best, linear, picks);
+      else
+        verification.emplace(engine_->VerifyBatch(sessions, counts, tokens,
+                                                  host_rows ? &out : nullptr,
+                                                  best, linear, picks));
+    } catch (...) {
+      const auto error = std::current_exception();
+      for (const auto& lane : lanes)
+        steps[lane.i].failure = error;
+      return false;
     }
+
+    const std::size_t vocab = engine_->config().n_vocab_text;
+    const auto rows_of = [&](std::size_t k) {
+      return host[k]
+                 ? out.subspan(layout.First(k) * vocab, layout.Count(k) * vocab)
+                 : std::span<const float>{};
+    };
+    if (plain_step) {
+      SelectHostRows(lanes.size(), host_rows, [&](std::size_t k) {
+        auto& lane = lanes[k];
+        try {
+          const auto at = lane.ss->position();
+          auto& sampler = working[lane.i];
+          if (host[k]) {
+            lane.st->pending = Select(*lane.st, sampler, rows_of(k), at);
+          } else {
+            lane.st->pending = DeviceSelection(
+                *lane.st, sampler, at, k,
+                use_linear[k] ? sampled[k] : argmax[k], !use_linear[k]);
+            if (use_linear[k] && at < capacities_.context)
+              sampler.SetRngState(lane_draws(k).back());
+          }
+        } catch (...) {
+          steps[lane.i].failure = std::current_exception();
+        }
+      });
+      const double ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+      const std::lock_guard lock(dsp_mutex_);
+      if (nl >= 2 && nl <= DsparkCosts::kMaxRows)
+        costs_batch_.ObserveVerify(nl, ms);
+      // what a plain step of nl requests costs (verification steps of nl
+      // rows from fewer requests are cheaper and share costs_batch_)
+      double& plain = plain_batch_ms_[static_cast<std::size_t>(nl)];
+      plain = plain > 0 ? plain + 0.1 * (ms - plain) : ms;
+      if (neural)  // drafting that bought nothing
+        batch_backoff_[B].Observe(nl, ms + draft_ms, plain / std::max(nl, 1),
+                                  1.0);
+      return true;
+    }
+    std::vector<std::size_t> keeps(lanes.size());
+    int emitted = 0;
+    core::speculative::VerificationLoop::CommitBatch(
+        keeps,
+        [&](auto visit) { SelectHostRows(lanes.size(), host_rows, visit); },
+        [&](std::size_t k) {
+          auto& l = lanes[k];
+          if (l.st->cancelled && l.st->cancelled())
+            throw PrefillCancelled{};
+          return Resolve(
+              *l.st, working[l.i], steps[l.i], l.budget, l.pos, l.width,
+              l.drafts, rows_of(k), argmax.data() + layout.First(k),
+              l.mode.greedy, l.copied || !l.typical ? 0 : l.width,
+              layout.First(k),
+              use_linear[k] ? sampled.data() + layout.First(k) : nullptr,
+              use_linear[k] ? lane_draws(k).data() : nullptr);
+        },
+        [&](std::span<const std::size_t> retained) {
+          engine_->Retain(*verification, sessions, retained);
+        },
+        [&](std::size_t k, std::size_t keep) {
+          auto& l = lanes[k];
+          emitted += static_cast<int>(keep);
+          if (l.width > 0) {
+            steps[l.i].draft_rounds = 1;
+            steps[l.i].draft_tokens = static_cast<std::size_t>(l.width);
+            steps[l.i].draft_accepted_tokens = keep - 1;
+          }
+          if (l.copied && l.width > 0) {
+            steps[l.i].lookup_tokens = static_cast<std::size_t>(l.width);
+            steps[l.i].lookup_accepted_tokens = keep - 1;
+            l.st->lookup.Observe(l.copy_start,
+                                 static_cast<std::size_t>(l.width), keep - 1);
+            l.st->copy_backoff.Observe(l.width, static_cast<int>(keep) - 1);
+          }
+          const std::lock_guard lock(dsp_mutex_);
+          DsparkCalibration& cal = Calibration(l);
+          for (int j = 0; j < l.width && j < static_cast<int>(keep); ++j)
+            cal.Observe(l.conf[j], j + 1 < static_cast<int>(keep));
+        },
+        [&](std::size_t k, std::exception_ptr error) {
+          steps[lanes[k].i].failure = error;
+        });
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+    const std::lock_guard lock(dsp_mutex_);
+    costs_batch_.ObserveVerify(static_cast<int>(total), ms);
+    const double plain = plain_batch_ms_[static_cast<std::size_t>(nl)];
+    batch_backoff_[B].Observe(
+        emitted,
+        std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+        (plain > 0 ? plain : costs_batch_.Verify(nl)) / nl, 1.0);
     return true;
   }
 

@@ -29,6 +29,7 @@
 
 namespace gufo::server {
 
+struct AddTermIdentity;
 struct ComponentCacheResources;
 
 using TextRunnerToken = ContinuationToken;
@@ -39,6 +40,7 @@ struct TextPromptContext {
   virtual ~TextPromptContext() = default;
   std::vector<std::uint8_t> cache_identity;
   std::vector<ContinuationInputPrefix> cache_prefixes;
+  void BindAddTermIdentity(AddTermIdentity terms);
   [[nodiscard]] std::span<const std::uint8_t> CacheIdentity(
       std::size_t token_count) const {
     return PrefixInputIdentity(cache_identity, cache_prefixes, token_count);

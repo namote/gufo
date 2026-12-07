@@ -689,6 +689,20 @@ void TestPreparedProviderRows() {
                rows.First(0) == 0 && rows.Count(0) == 1 && rows.First(1) == 1 &&
                rows.Count(1) == 0 && rows.First(2) == 1 && rows.Count(2) == 3,
            "native target receives post-proposal lanes and their row ranges");
+    const std::array<TokenId, 2> draft{40, 41};
+    std::array<TokenId, 4> input{};
+    rows.BindInputs<TokenId>(0, 20, {}, input);
+    rows.BindInputs<TokenId>(1, 30, {}, input);
+    rows.BindInputs<TokenId>(2, 39, draft, input);
+    Expect(input == std::array<TokenId, 4>{20, 39, 40, 41},
+           "target inputs preserve retained proposals and skip retired lanes");
+    std::uint64_t rng = 4123;
+    std::array<std::uint64_t, 4> boundaries{};
+    StageUniforms(rng, boundaries, [&](std::size_t row, double draw) {
+      Expect(boundaries[row] == rng && draw == gufo::sampling::Uniform(&rng),
+             "tentative uniforms match sequential sampler draws");
+    });
+    Expect(boundaries.back() == rng, "final draw boundary is publishable");
     return false;
   };
   Expect(!VerificationLoop::RunPreparedBatch(provider, lanes, target) &&

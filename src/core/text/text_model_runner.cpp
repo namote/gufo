@@ -9,10 +9,17 @@
 #endif
 
 #include "src/cache/component_resources.hpp"
+#include "src/cache/persistence_identity.hpp"
 #include "src/cache/slot.hpp"
 #include "src/core/platform/os_info.hpp"
 
 namespace gufo::server {
+
+void TextPromptContext::BindAddTermIdentity(AddTermIdentity terms) {
+  cache_identity = AdaptedInputIdentity(cache_identity, terms);
+  for (auto& prefix : cache_prefixes)
+    prefix.identity = AdaptedInputIdentity(prefix.identity, terms);
+}
 
 void TextModelRunner::SelectHostRows(
     std::size_t rows, std::size_t sampled,

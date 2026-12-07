@@ -362,11 +362,7 @@ TextPreparedPrompt SelectLora(
   auto loras = std::make_shared<const adapt::SessionLoras>(
       registry->Select(request.lora));
   auto context = CopyQwenContext(result.context);
-  context->cache_identity = ::gufo::server::AdaptedInputIdentity(
-      context->cache_identity, {.lora = loras->identity});
-  for (auto& prefix : context->cache_prefixes)
-    prefix.identity = ::gufo::server::AdaptedInputIdentity(
-        prefix.identity, {.lora = loras->identity});
+  context->BindAddTermIdentity({.lora = loras->identity});
   context->lora = std::move(loras);
   result.context = std::move(context);
   return result;

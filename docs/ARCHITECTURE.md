@@ -193,6 +193,9 @@ Prefill leases its convolution and draft checkpoints with the pass and
 validates ring coverage against the completed ubatch.
 Embedding patches bind to the overlap of the request's input rows and the
 current pass. Their device views travel with the pass across visit yields.
+Prepared verification lanes bind their input tokens at the same offsets
+used to resolve target rows. Linear selections stage their draw boundaries
+before execution and publish the boundary consumed by the request.
 
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the

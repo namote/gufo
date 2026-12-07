@@ -1,9 +1,24 @@
 #ifndef GUFO_CORE_SPECULATIVE_SAMPLING_HPP_
 #define GUFO_CORE_SPECULATIVE_SAMPLING_HPP_
 
+#include <stdexcept>
+
 #include "src/core/typical_acceptance.hpp"
 
 namespace gufo::core::speculative {
+
+// Tentative draws never mutate the request sampler. Each boundary can be
+// published independently after the corresponding target rows are accepted.
+inline void StageUniforms(std::uint64_t state,
+                          std::span<std::uint64_t> boundaries, auto draw) {
+  if (boundaries.empty())
+    throw std::invalid_argument("missing verification draw boundary");
+  for (std::size_t row = 0; row + 1 < boundaries.size(); ++row) {
+    boundaries[row] = state;
+    draw(row, sampling::Uniform(&state));
+  }
+  boundaries.back() = state;
+}
 
 struct SampledVerificationResult {
   sampling::TokenId token{0};
