@@ -39,8 +39,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/component_text_cache.hpp"
+#include "src/core/text/runner_pool.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/descriptor.hpp"
 #include "src/models/inkling2/tests/cache/fake_engine.hpp"
@@ -90,6 +90,9 @@ struct State final : TextRunnerState {
   ink::Inkling2Slot& slot;
   State(ink::Inkling2CacheAdapter& a, ink::Inkling2Slot& s)
       : adapter(a), slot(s) {}
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return session().position();
+  }
   void Invalidate() noexcept override { (void)adapter.Invalidate(slot); }
   [[nodiscard]] ink::Session& session() const { return slot.session(); }
 };
@@ -120,9 +123,6 @@ public:
     return {.state_capacity_bytes = std::size_t{1} << 40,
             .per_request_state_bytes = engine_->session_bytes(),
             .retained_snapshot_capacity_bytes = std::size_t{1} << 30};
-  }
-  std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{TextExecutionPlanKind::kSerial, 1}};
   }
   std::vector<TextRunnerToken> Tokenize(std::string_view) const override {
     return {1};
@@ -162,24 +162,27 @@ public:
     auto& inkling = dynamic_cast<ink::Inkling2CacheAdapter&>(a);
     return std::make_unique<State>(inkling, inkling.AsSlot(slot));
   }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    if (dynamic_cast<State&>(state).session().position() != position)
-      throw std::logic_error("restored position does not match the cache");
-  }
   bool HasDecodeFrontier(const TextRunnerState& state) const override {
     return dynamic_cast<const State&>(state).session().has_logits();
   }
-  TextPrefillStep Prefill(TextRunnerState& state,
-                          std::span<const TextRunnerToken> prompt,
-                          std::size_t offset,
-                          std::size_t budget) const override {
+  TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      const PrefillCheckpoint* checkpoint = nullptr) const override {
     auto& s = dynamic_cast<State&>(state);
     if (offset != s.session().position() || offset >= prompt.size())
       throw std::logic_error("prefill offset does not match the session");
     const auto consumed = Consumed(prompt, offset, budget);
     const auto ids = Ids(prompt.subspan(offset, consumed));
-    engine_->Forward(s.session(), ids);
+    if (checkpoint) {
+      ++through_calls;
+      const std::size_t boundaries[] = {checkpoint->position};
+      const ink::Block blocks[] = {ink::Block::kIdle};
+      s.adapter.PrefillThrough(s.slot, ids, boundaries, blocks,
+                               [&](std::size_t) { checkpoint->capture(); });
+    } else {
+      engine_->Forward(s.session(), ids);
+    }
     s.slot.block = ink::Block::kIdle;
     pass_ends.push_back(offset + consumed);
     return {.consumed_tokens = consumed,
@@ -197,30 +200,6 @@ public:
       return std::nullopt;
     return engine_->PrefillCheckpointScratchBytes();
   }
-  TextPrefillStep PrefillThrough(
-      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t budget, std::size_t boundary,
-      std::unique_ptr<TextRunnerSnapshot>* checkpoint,
-      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& capture)
-      const override {
-    ++through_calls;
-    auto& s = dynamic_cast<State&>(state);
-    const auto consumed = Consumed(prompt, offset, budget);
-    const auto ids = Ids(prompt.subspan(offset, consumed));
-    const std::size_t boundaries[] = {boundary};
-    const ink::Block blocks[] = {ink::Block::kIdle};
-    s.adapter.PrefillThrough(s.slot, ids, boundaries, blocks, [&](std::size_t) {
-      try {
-        *checkpoint = capture();
-      } catch (...) {
-        checkpoint->reset();
-      }
-    });
-    s.slot.block = ink::Block::kIdle;
-    pass_ends.push_back(offset + consumed);
-    return {.consumed_tokens = consumed,
-            .decode_ready = offset + consumed == prompt.size()};
-  }
   TextDecodeSelection SelectNext(TextRunnerState& state,
                                  sampling::SamplerState&) const override {
     auto& s = dynamic_cast<State&>(state);
@@ -234,9 +213,6 @@ public:
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& s = dynamic_cast<State&>(state);
     engine_->Decode(s.session(), static_cast<std::int32_t>(token));
-  }
-  std::size_t CheckpointPosition(const TextRunnerState& state) const override {
-    return dynamic_cast<const State&>(state).session().position();
   }
 
 private:

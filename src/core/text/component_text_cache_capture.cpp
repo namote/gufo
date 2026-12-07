@@ -1,7 +1,7 @@
 // Component cache leases: capture for disk and RAM, rewind points, host
 // copies of slot rows.
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/component_text_cache_impl.hpp"
+#include "src/core/text/component_text_cache.hpp"
+#include "src/core/text/component_text_cache_impl.hpp"
 
 namespace gufo::server {
 

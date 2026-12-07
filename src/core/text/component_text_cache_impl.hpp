@@ -1,7 +1,7 @@
 // Internal to the component_text_cache*.cpp parts: the shared helpers
 // and the Impl structs. Include nowhere else.
-#ifndef GUFO_CLI_SERVE_COMPONENT_TEXT_CACHE_IMPL_HPP_
-#define GUFO_CLI_SERVE_COMPONENT_TEXT_CACHE_IMPL_HPP_
+#ifndef GUFO_CORE_TEXT_COMPONENT_TEXT_CACHE_IMPL_HPP_
+#define GUFO_CORE_TEXT_COMPONENT_TEXT_CACHE_IMPL_HPP_
 
 #include <algorithm>
 #include <array>
@@ -22,11 +22,11 @@
 #include <utility>
 
 #include "src/cache/disk_catalog.hpp"
-#include "src/cli/serve/snapshot_pool.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/logging.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/core/text/snapshot_pool.hpp"
+#include "src/core/text/text_model_runner.hpp"
 
 namespace gufo::server {
 // Inline: the helpers have one definition shared by every part.
@@ -2287,4 +2287,4 @@ struct ComponentTextCache::Lease::Impl {
 
 }  // namespace gufo::server
 
-#endif  // GUFO_CLI_SERVE_COMPONENT_TEXT_CACHE_IMPL_HPP_
+#endif  // GUFO_CORE_TEXT_COMPONENT_TEXT_CACHE_IMPL_HPP_

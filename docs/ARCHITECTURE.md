@@ -24,10 +24,10 @@ names them; new code for them still follows the layer rule.
 ## 1. Layers
 
 ```
-serving   src/cli/serve, src/cli      HTTP, scheduler, component cache, CLI
+serving   src/cli/serve, src/cli      HTTP, scheduler, streaming transport, CLI
 models    src/models/<model>          config, weight map, layer graph
 families  src/families/<family>       graph blocks and text framing shared by a lineage
-runtime   src/core, src/cache         plan, executor, capacities, speculative, adapt, sampling, cache, registry
+runtime   src/core, src/cache         plan, executor, capacities, speculative, adapt, sampling, runner pool, component cache, registry
 kernels   src/kernels/rocm/<op>       device code by op family
 platform  src/core/platform           OS leaves
 ```
@@ -50,8 +50,8 @@ layer and `src/cli/serve` stays serving; code moves only when its stage
 **Replaces:** model headers included from serving (`inference_backend.hpp`,
 `openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
 `src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
-below (`src/models/inkling2/{descriptor,runner}.hpp`, `src/ext/text.hpp`,
-`src/core/quant/exl3/coverage.cpp`); models including each other (`qwen4exp`
+below (`src/ext/text.hpp`, `src/core/quant/exl3/coverage.cpp`); models
+including each other (`qwen4exp`
 and `inkling2` include `src/models/qwen/...`). `src/models/qwen` splits into
 the family (`src/families/qwen`: control tokens, chat templates, tokenizer, shared
 blocks) and the 27B model.
@@ -298,8 +298,12 @@ this lands.
 - Serving loads through `Load(ModelSpec)`: a path, the common options and a
   map of model options, which the CLI forwards without interpreting. The
   registry finds the entry; the entry validates its own options.
-- All runners implement the one runner interface and use the component
-  cache. There is one way to integrate a model.
+- The runtime text runner pool owns request admission, session leases,
+  component checkpoints, prefill boundaries, and token publication. The
+  shared runner drives autoregressive steps and dispatches verification at
+  the width supported by the loaded provider. Models bind the slot and run
+  the passes that produce logits, update state, and verify draft tokens.
+  Serving schedules ready requests and delivers their output streams.
 - Serving keeps registry-opened runners in a table keyed by model ID.
   The request's `model` field selects the runner. A single model occupies
   one entry and may be selected by omitting the field. The number of
@@ -307,9 +311,8 @@ this lands.
 
 **Replaces:** `InferenceBackend::load` with 17 parameters including
 `models::qwen4exp::HcMode` and `models::inkling2::DensePrecision`; the
-option-validation string chain in `inference_backend.cpp`; the 27B
-and Flash-Next runners inside `inference_backend.cpp` (5210 lines) move to
-their models; `src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
+option-validation string chain in `inference_backend.cpp`;
+`src/cli/{hc_mode_option,inkling_dense_precision_option}.hpp`.
 Deleted as dead (every runner has `UsesComponentCache() == true`):
 `continuation_cache.*`, `continuation_disk_store.*` (3404 lines), their
 tests, the `UsesComponentCache` virtual and the old snapshot virtuals.

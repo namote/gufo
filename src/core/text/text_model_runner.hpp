@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/cache/adapter.hpp"
@@ -47,7 +48,8 @@ struct TextPromptContext {
   /// sampled for that text (upstream #1154, #1427), as for a request without
   /// a context. A context with cache inputs is never rewritten. The default
   /// keeps the rendered tokens.
-  [[nodiscard]] virtual bool TokenizationIndependent() const { return false; }
+  bool tokenization_independent{};
+  bool requires_final_prompt_row{};
 };
 
 /// Whether a prompt with `context` may be aligned to a live frontier's
@@ -56,7 +58,7 @@ struct TextPromptContext {
 [[nodiscard]] inline bool AllowsFrontierAlignment(
     const TextPromptContext* context) {
   return context == nullptr ||
-         (context->TokenizationIndependent() &&
+         (context->tokenization_independent &&
           context->cache_identity.empty() && context->cache_prefixes.empty());
 }
 
@@ -257,11 +259,6 @@ struct TextRunnerResourceClaim {
   bool requires_device_runtime_lock{false};
 };
 
-struct TextRunnerMeasuredResources {
-  std::optional<std::size_t> per_request_state_bytes;
-  std::optional<std::size_t> temporary_scratch_bytes;
-};
-
 struct TextPrefillStep {
   std::size_t consumed_tokens{0};
   bool decode_ready{false};
@@ -307,6 +304,26 @@ class TextRunnerState : public ContinuationState {
 public:
   using CancellationCheck = std::function<bool()>;
 
+  template<class State>
+  const State& As() const {
+    if (const auto* typed = dynamic_cast<const State*>(this))
+      return *typed;
+    throw std::logic_error("execution state belongs to a different text model");
+  }
+  template<class State>
+  State& As() {
+    return const_cast<State&>(std::as_const(*this).As<State>());
+  }
+
+  // Number of committed rows that can be retained for this slot.
+  [[nodiscard]] virtual std::size_t CheckpointPosition() const = 0;
+  // Adapters that restore the underlying session already set this frontier.
+  virtual void ReconcileCheckpoint(std::size_t restored) {
+    if (CheckpointPosition() != restored)
+      throw std::logic_error(
+          "restored position does not match the cache frontier");
+  }
+
   /// Target verification steps completed by this state, when exposed by the
   /// verifier.
   [[nodiscard]] virtual std::optional<std::size_t> VerificationSteps() const {
@@ -348,17 +365,27 @@ public:
   /// keep the default no-op behavior.
   virtual void SetCancellationCheck(const CancellationCheck&) {}
 
-  /// Actual request-owned allocations when the provider can measure them.
-  [[nodiscard]] virtual TextRunnerMeasuredResources MeasuredResources()
-      const noexcept {
-    return {};
-  }
-
 private:
   bool stop_at_eos_{true};
   std::size_t resident_requests_{1};
   bool lone_prefill_{true};
   std::span<const TextRunnerToken> prefill_lookahead_;
+};
+
+// Sessions whose host facade tracks the committed row independently of its
+// device execution storage. Restoring a cache slot resets that facade.
+class PositionedTextRunnerState : public TextRunnerState {
+public:
+  [[nodiscard]] std::size_t CheckpointPosition() const noexcept final {
+    return position_;
+  }
+  void set_position(std::size_t position) noexcept { position_ = position; }
+  void ReconcileCheckpoint(std::size_t restored) override {
+    set_position(restored);
+  }
+
+protected:
+  std::size_t position_{};
 };
 
 /// Immutable model-owned continuation payload.
@@ -380,6 +407,11 @@ struct TextRunnerAdvance {
   std::reference_wrapper<TextRunnerState> state;
   TextRunnerToken token{0};
   std::exception_ptr* failure{nullptr};
+  void Fail(std::exception_ptr error) const {
+    if (!failure)
+      std::rethrow_exception(error);
+    *failure = std::move(error);
+  }
 };
 
 struct TextRunnerScoring {
@@ -417,11 +449,12 @@ public:
   /// configured sessions would not otherwise be admitted. Called once before
   /// any request state exists. Returns the bytes freed.
   virtual std::size_t ReleaseOptionalDeviceMemory() { return 0; }
-  [[nodiscard]] virtual std::vector<TextExecutionPlan> SupportedPlans()
-      const = 0;
+  [[nodiscard]] const std::vector<TextExecutionPlan>& SupportedPlans() const {
+    return plans_;
+  }
 
-  [[nodiscard]] virtual bool SupportsContinueFinalMessage() const {
-    return false;
+  [[nodiscard]] bool SupportsContinueFinalMessage() const {
+    return continue_final_message_;
   }
 
   /// Prepared before serving and shared by all constrained requests.
@@ -430,9 +463,8 @@ public:
   BuildConstraintVocabulary() const {
     return nullptr;
   }
-  [[nodiscard]] virtual sampling::JsonConstraint::ToolFormat ToolFormat()
-      const {
-    return sampling::JsonConstraint::ToolFormat::kJson;
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat() const {
+    return tool_format_;
   }
   /// Reuse a compiled grammar bound to this runner's vocabulary.
   [[nodiscard]] std::shared_ptr<const sampling::TokenConstraint> BindConstraint(
@@ -451,8 +483,8 @@ public:
     std::string_view forced_end;
     std::vector<std::string_view> ends;
   };
-  [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const {
-    return {"<think>", "</think>", {"</think>"}};
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const {
+    return reasoning_tags_;
   }
   /// The reasoning phase as a constraint grammar sees it (the tokens' own
   /// bytes), when that differs from this server's <think> spelling.
@@ -466,12 +498,12 @@ public:
   /// the grammar in a reasoning phase only for a kReasoning prompt, closed by
   /// </think>. Explicit markers also enable this phase for kAuto when
   /// `open` is set, so generated output may open a thought.
-  [[nodiscard]] virtual std::optional<ReasoningGrammarMarkup>
-  ReasoningGrammarMarkers(const ChatRequest&) const {
-    return std::nullopt;
+  [[nodiscard]] const std::optional<ReasoningGrammarMarkup>&
+  ReasoningGrammarMarkers() const {
+    return reasoning_markup_;
   }
   /// Zero when the vocabulary cannot be enumerated.
-  [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
+  [[nodiscard]] std::uint32_t VocabularySize() const { return vocab_size_; }
   /// A budget for a prompt that opens reasoning, or null when the tags are not
   /// single tokens in this vocabulary.
   /// `may_force` keeps the UTF-8 table an unlimited budget otherwise skips,
@@ -483,11 +515,6 @@ public:
 
   [[nodiscard]] virtual std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const = 0;
-  /// Tokenizes control text such as `</think>` as the template renders it.
-  [[nodiscard]] virtual std::vector<TextRunnerToken> TokenizeControl(
-      std::string_view text) const {
-    return Tokenize(text);
-  }
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;
   [[nodiscard]] virtual std::optional<TextPreparedPrompt> PreparePrompt(
@@ -503,7 +530,7 @@ public:
     return TextPreparedPrompt{std::move(*tokens), {}};
   }
   /// Whether PrepareScoring and ScoreTokens are implemented.
-  [[nodiscard]] virtual bool SupportsScoring() const { return false; }
+  [[nodiscard]] bool SupportsScoring() const { return scoring_; }
   /// Splits a `score_assistant` request (SplitScoringRequest) into the
   /// prompt its model renders before the final assistant content and that
   /// content's tokens. Throws std::invalid_argument for a request it cannot
@@ -529,7 +556,7 @@ public:
   virtual void ScoreBatch(std::span<const TextRunnerScoring> requests) const;
   /// Unfed rows (prompt rest and scored tokens) one shared scoring pass may
   /// hold across requests; zero when ScoreBatch shares no passes.
-  [[nodiscard]] virtual std::size_t ScoringPackRows() const { return 0; }
+  [[nodiscard]] std::size_t ScoringPackRows() const { return scoring_rows_; }
   /// Size a prompt without execution-context admission or inference. Image
   /// runners override this to include their model's visual token expansion.
   [[nodiscard]] virtual std::optional<std::size_t> CountPromptTokens(
@@ -550,7 +577,7 @@ public:
   /// Whether the model writes a turn as a list of blocks (a thought may
   /// follow answer text) and its renderer writes ChatMessage::parts in order
   /// (upstream #1427). Default false: one thought before the text.
-  [[nodiscard]] virtual bool ReplaysTurnBlocks() const { return false; }
+  [[nodiscard]] bool ReplaysTurnBlocks() const { return replay_turn_blocks_; }
   /// The generated reasoning tokens of `generated` (usage reasoning_tokens)
   /// for a runner whose thoughts open in its own output.
   /// If empty, the host counts up to the template's </think>
@@ -589,7 +616,6 @@ public:
   /// A single local request, with private execution storage. Component runners
   /// use the same adapter, leased slot and state binding as the scheduler.
   virtual std::shared_ptr<TextRunnerState> OpenLocalState() const;
-  virtual void ReconcileComponentState(TextRunnerState&, std::size_t) const;
   /// Whether restored component state can select its next token. A boundary
   /// captured between prefill passes cannot, so it serves only longer prompts.
   [[nodiscard]] virtual bool HasDecodeFrontier(const TextRunnerState&) const {
@@ -598,10 +624,9 @@ public:
   /// Whether a request with this context may reuse a cached state of its
   /// whole prompt. False makes its last prompt token run a pass (a
   /// detecting dynamic abliteration request scores it).
-  [[nodiscard]] virtual bool ReusesWholePrompt(
-      const TextPromptContext* context) const {
-    (void)context;
-    return true;
+  [[nodiscard]] bool ReusesWholePrompt(const TextPromptContext* context) const {
+    return !requires_final_prompt_row_ &&
+           !(context && context->requires_final_prompt_row);
   }
 
   /// Paged model rows: states take fixed-size blocks of rows from one pool
@@ -659,8 +684,10 @@ public:
   /// Optional first-token preview without advancing model state. The caller
   /// supplies a copy of the sampler; normal decoding must reproduce the token.
   /// This lets serving publish a token before capturing its prompt snapshot.
-  [[nodiscard]] virtual std::optional<TextDecodeSelection> PreviewFirstToken(
-      TextRunnerState&, sampling::SamplerState&) const {
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const {
+    if (preview_first_token_)
+      return SelectNext(state, sampler);
     return std::nullopt;
   }
   /// Reconciles model-private metadata after an exact mutable or restored
@@ -705,17 +732,18 @@ public:
     (void)state;
     return true;
   }
-  /// Tells a request state that its next execution will use a multi-request
-  /// batch. Runners with request-local speculative state may discard work that
-  /// the batched path cannot consume.
-  virtual void PrepareBatchExecution(TextRunnerState& state) const {
-    (void)state;
-  }
+  // The model calls capture synchronously while the boundary is readable.
+  // The checkpoint and its callback live only for this pass.
+  struct PrefillCheckpoint {
+    std::size_t position;
+    std::function<void()> capture;
+  };
   /// Processes at most max_input_tokens, yielding after one model-owned
   /// chunk even when the scheduler grants the whole remaining prompt.
   [[nodiscard]] virtual TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const = 0;
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* checkpoint = nullptr) const = 0;
   /// Returns a claim only when this chunk can capture the boundary and keep
   /// prefilling beyond it. Admission happens before allocating checkpoint
   /// state.
@@ -724,30 +752,19 @@ public:
       std::size_t, std::size_t) const {
     return std::nullopt;
   }
-  /// Component runners invoke the consumer synchronously while the coherent
-  /// boundary is readable. It must drain captures before execution resumes.
-  /// Native snapshot runners leave the consumer empty.
-  [[nodiscard]] virtual TextPrefillStep PrefillThrough(
-      TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
-      std::size_t, std::size_t, std::unique_ptr<TextRunnerSnapshot>*,
-      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& = {}) const {
-    throw std::logic_error("runner does not support in-pass checkpoints");
-  }
   [[nodiscard]] virtual TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const = 0;
   virtual void Advance(TextRunnerState& state, TextRunnerToken token) const = 0;
-  [[nodiscard]] virtual TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const;
   /// One step per decode, in order. One lane's failure never fails its
   /// peers: a lane that fails reports it in its step's `failure` (or its
   /// advance's `failure`) while the other lanes keep their results. Throw
   /// only when no lane's outcome can be told apart.
-  [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const;
   virtual void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const;
-  [[nodiscard]] virtual std::size_t CheckpointPosition(
-      const TextRunnerState& state) const = 0;
   /// Retain a safe executed frontier when cancellation interrupts publication
   /// of a completed speculative block. Called with cancellation checks cleared.
   virtual void PrepareCancellation(TextRunnerState&) const {}
@@ -796,6 +813,100 @@ public:
       const TextPromptContext*) const {
     return {};
   }
+
+protected:
+  // Interior pass ends respect the model's selection-block alignment,
+  // including a suffix that starts at an unaligned cached position.
+  static std::size_t PrefillRows(std::size_t offset, std::size_t remaining,
+                                 std::size_t budget, std::size_t capacity,
+                                 std::size_t alignment = 1) {
+    auto rows = std::min({remaining, budget, capacity});
+    const auto over = (offset + rows) % alignment;
+    if (rows < remaining && rows > over)
+      rows -= over;
+    return rows;
+  }
+  template<class Piece>
+  static TextDecodeSelection Selection(
+      TextRunnerToken token, bool stop,
+      std::optional<sampling::TokenLogprobs> logprobs, Piece piece) {
+    return {.stop = stop,
+            .token = token,
+            .piece = stop ? std::string{} : piece(token),
+            .logprobs = std::move(logprobs)};
+  }
+  template<class IsStop, class Piece>
+  static TextDecodeSelection SampleLogits(const TextRunnerState& state,
+                                          sampling::SamplerState& sampler,
+                                          std::span<const float> scores,
+                                          std::span<const float> raw,
+                                          std::size_t candidates,
+                                          IsStop is_stop, Piece piece) {
+    const auto token = sampler.Sample(scores);
+    return Selection(token, state.stop_at_eos() && is_stop(token),
+                     sampling::CollectLogprobs(
+                         raw, token, sampler.config().logprobs, candidates),
+                     piece);
+  }
+  // Prepare and commit failures belong to one lane. A failed shared device
+  // pass may have overwritten every participating state.
+  template<class Prepare, class Execute, class Commit>
+  void RunAdvanceBatch(std::span<const TextRunnerAdvance> advances,
+                       Prepare prepare, Execute execute, Commit commit) const {
+    std::vector<std::size_t> lanes;
+    lanes.reserve(advances.size());
+    for (std::size_t i = 0; i < advances.size(); ++i) {
+      try {
+        prepare(i, advances[i]);
+        lanes.push_back(i);
+      } catch (...) {
+        advances[i].Fail(std::current_exception());
+      }
+    }
+    if (lanes.empty())
+      return;
+    if (lanes.size() == 1) {
+      TextModelRunner::AdvanceBatch(advances.subspan(lanes.front(), 1));
+      return;
+    }
+    try {
+      execute();
+    } catch (...) {
+      for (auto i : lanes)
+        advances[i].Fail(std::current_exception());
+      return;
+    }
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+      const auto i = lanes[row];
+      try {
+        commit(row, advances[i]);
+      } catch (...) {
+        advances[i].Fail(std::current_exception());
+      }
+    }
+  }
+  // Zero means autoregressive. A verifier handles one through this many lanes.
+  std::size_t verification_width_{};
+  bool single_token_ar_{};
+  // Each verifier binds its own target/draft plans and publishes the draw state
+  // its algorithm committed. The runtime owns tentative samplers and outputs.
+  virtual void Verify(std::span<const TextRunnerDecode> decodes,
+                      std::span<sampling::SamplerState> working,
+                      std::span<TextDecodeStep> steps) const;
+  TextDecodeStep DecodeAutoregressive(TextRunnerState&, std::size_t,
+                                      sampling::SamplerState&) const;
+  // Set once during model construction. Tests may declare sparse widths.
+  void SetBatchWidth(std::size_t width);
+  std::vector<TextExecutionPlan> plans_{{}};
+  sampling::JsonConstraint::ToolFormat tool_format_{
+      sampling::JsonConstraint::ToolFormat::kJson};
+  ReasoningTags reasoning_tags_{"<think>", "</think>", {"</think>"}};
+  std::optional<ReasoningGrammarMarkup> reasoning_markup_;
+  std::uint32_t vocab_size_{};
+  std::size_t scoring_rows_{};
+  bool requires_final_prompt_row_{};
+  bool continue_final_message_{}, scoring_{}, replay_turn_blocks_{},
+      preview_first_token_{};
 
 private:
   mutable std::mutex constraint_mutex_;

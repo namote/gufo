@@ -83,6 +83,9 @@ public:
         session_(&slot.session()),
         adapter_(&adapter),
         block(slot.block) {}
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return session().position();
+  }
   void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
   [[nodiscard]] Session& session() const { return *session_; }
   [[nodiscard]] Inkling2Slot& slot() const { return *slot_; }
@@ -147,30 +150,12 @@ public:
     cancelled = check;
   }
   CancellationCheck cancelled;
-  [[nodiscard]] g::TextRunnerMeasuredResources MeasuredResources()
-      const noexcept override {
-    return {.per_request_state_bytes = session_->allocated_bytes(),
-            .temporary_scratch_bytes = 0};
-  }
 
 private:
   Inkling2Slot* slot_;
   Session* session_;
   cache::Adapter* adapter_;
 };
-
-Inkling2State& Require(g::TextRunnerState& s) {
-  auto* p = dynamic_cast<Inkling2State*>(&s);
-  if (p == nullptr)
-    throw std::logic_error("text runner state is not Inkling 2 Mini");
-  return *p;
-}
-const Inkling2State& Require(const g::TextRunnerState& s) {
-  const auto* p = dynamic_cast<const Inkling2State*>(&s);
-  if (p == nullptr)
-    throw std::logic_error("text runner state is not Inkling 2 Mini");
-  return *p;
-}
 
 /// One image of a request: its decoded pixels and, once a prefill needs them,
 /// its encoder rows (both shared through the runner's ImageCache).
@@ -200,9 +185,6 @@ struct Inkling2PromptContext final : g::TextPromptContext {
   /// another tokenization of the same text costs drafts, never output (and
   /// prefill replaces the copy history with the tokens it ran). Upstream
   /// #1427.
-  [[nodiscard]] bool TokenizationIndependent() const override {
-    return images.empty();
-  }
 };
 
 std::vector<std::int32_t> ToIds(std::span<const g::TextRunnerToken> t) {
@@ -211,16 +193,13 @@ std::vector<std::int32_t> ToIds(std::span<const g::TextRunnerToken> t) {
 
 class Inkling2Runner final : public g::HipTextModelRunner {
 public:
-  using MakeResources = decltype(Inkling2RunnerOptions::make_cache_resources);
   Inkling2Runner(std::shared_ptr<Engine> engine,
                  std::unique_ptr<::inkling2::text::Tokenizer> tok,
                  cache::Identity identity, bool durable,
-                 MakeResources make_resources,
                  core::speculative::WidthMode width_mode,
                  std::unique_ptr<vision::VisionEncoder> vision = nullptr,
                  std::string vision_identity = {})
-      : make_resources_(std::move(make_resources)),
-        engine_(std::move(engine)),
+      : engine_(std::move(engine)),
         ppb_(engine_->pages_per_block()),
         tok_(std::move(tok)),
         identity_(std::move(identity)),
@@ -232,6 +211,14 @@ public:
         batch_backoff_(capacities_.batch + 1),
         plain_batch_ms_(capacities_.batch + 1) {
     namespace d = ::inkling2::text::dialect;
+    verification_width_ = engine_->batch_capable() ? capacities_.batch : 0;
+    SetBatchWidth(verification_width_);
+    vocab_size_ = static_cast<std::uint32_t>(tok_->VocabSize());
+    tool_format_ = sampling::JsonConstraint::ToolFormat::kJsonBlocks;
+    replay_turn_blocks_ = true;
+    reasoning_tags_ = ga::BudgetTags();
+    reasoning_markup_ = ReasoningGrammarMarkup{std::string(d::kThinking),
+                                               std::string(d::kReasoningClose)};
     const auto id = [&](std::string_view spelling) {
       const auto t = tok_->FindSpecial(spelling);
       return t ? static_cast<g::TextRunnerToken>(*t)
@@ -288,13 +275,7 @@ public:
                                   kVisionScratchBytes + ImageCache::kRowsBytes;
     }
     c.resident_weights_bytes = weights.bytes;
-    std::size_t free_bytes = 0, total_bytes = 0;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
-      c.state_capacity_bytes = free_bytes;
-    c.retained_snapshot_capacity_bytes = g::HostSnapshotBudgetBytes();
-    c.retained_snapshot_ceiling_bytes = g::HostSnapshotCeilingBytes();
-    c.requires_device_runtime_lock = true;
-    return c;
+    return g::HipSessionClaim(c);
   }
   // ---- demand-mapped state: row admission (I6A-DESIGN.md §3.3) ----
   // One block is 1,024 rows of every global K/V stream (one page each).
@@ -320,7 +301,7 @@ public:
                         std::size_t rows) const override {
     if (!engine_->demand_mapped())
       return;
-    auto& session = Require(state).session();
+    auto& session = state.As<Inkling2State>().session();
     auto* memory = session.state();
     if (memory == nullptr)
       return;
@@ -345,12 +326,12 @@ public:
   void ReleaseRowBlocks(g::TextRunnerState& state) const noexcept override {
     if (!engine_->demand_mapped())
       return;
-    if (auto* memory = Require(state).session().state())
+    if (auto* memory = state.As<Inkling2State>().session().state())
       memory->ReleaseReservation();
   }
   [[nodiscard]] std::string MemoryReport(
       const g::TextRunnerState& state) const override {
-    const auto& session = Require(state).session();
+    const auto& session = state.As<Inkling2State>().session();
     std::ostringstream out;
     out << "session_fixed_bytes=" << session.allocated_bytes()
         << " session_state_pages=" << session.mapped_pages();
@@ -368,19 +349,6 @@ public:
           << " state_refused_capacity=" << c.refused_capacity;
     }
     return out.str();
-  }
-
-  [[nodiscard]] std::vector<g::TextExecutionPlan> SupportedPlans()
-      const override {
-    // Batched decode: one weight pass for the loaded number of
-    // sessions (AdvanceBatch).
-    std::vector<g::TextExecutionPlan> plans{
-        {.kind = g::TextExecutionPlanKind::kSerial, .physical_width = 1}};
-    if (engine_->batch_capable())
-      for (std::size_t w = 2; w <= capacities_.batch; ++w)
-        plans.push_back(
-            {.kind = g::TextExecutionPlanKind::kBatched, .physical_width = w});
-    return plans;
   }
 
   // ---- block framing ----
@@ -402,7 +370,7 @@ public:
       const g::TextRunnerState& state,
       std::optional<g::TextRunnerToken> unadvanced) const override {
     return inkling2::HeldText(
-        ft_, Require(state),
+        ft_, state.As<Inkling2State>(),
         unadvanced ? std::optional<std::uint32_t>(*unadvanced) : std::nullopt,
         [this](std::uint32_t id) { return tok_->TokenBytes(id); });
   }
@@ -418,42 +386,14 @@ public:
               std::string(tok_->TokenBytes(id)), tok_->IsStop(id)};
         });
   }
-  /// The streamed call spelling (stream_dialect.hpp): tools, tool_choice and
-  /// response formats are constrained and parsed in Inkling's own dialect.
-  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
-      const override {
-    return sampling::JsonConstraint::ToolFormat::kJsonBlocks;
-  }
-  /// A turn is a list of blocks: the model can think again after an answer
-  /// block, which streams as a later thought (framing.hpp) and replays from
-  /// ChatMessage::parts in place (gufo_adapter.hpp OrderedParts, #1427).
-  [[nodiscard]] bool ReplaysTurnBlocks() const override { return true; }
   /// The turn's first thought (framing.hpp ThoughtTokens); the prompt never
   /// opens one, so the host's </think> count does not apply.
   [[nodiscard]] std::optional<std::size_t> CountReasoningTokens(
       std::span<const g::TextRunnerToken> generated) const override {
     return ThoughtTokens(ft_, generated);
   }
-  /// Grammars see the tokens' own bytes. The prompt already wrote the
-  /// thought's header, so the model opens it with <|content_thinking|> alone
-  /// (the streamed opener would make it write a second header, or skip the
-  /// thought), and closes it with the answer block's framing, which the
-  /// streamed text drops. A call written after the thought ends the phase at
-  /// its header.
-  [[nodiscard]] std::optional<ReasoningGrammarMarkup> ReasoningGrammarMarkers(
-      const g::ChatRequest&) const override {
-    return ReasoningGrammarMarkup{
-        std::string(::inkling2::text::dialect::kThinking),
-        std::string(::inkling2::text::dialect::kReasoningClose)};
-  }
-  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return ga::BudgetTags();
-  }
   [[nodiscard]] bool IsControlToken(g::TextRunnerToken token) const override {
     return tok_->IsSpecial(token);
-  }
-  [[nodiscard]] std::uint32_t VocabularySize() const override {
-    return static_cast<std::uint32_t>(tok_->VocabSize());
   }
   [[nodiscard]] std::vector<g::TextRunnerToken> Tokenize(
       std::string_view text) const override {
@@ -610,7 +550,8 @@ public:
     // A text-only request without drafts, tools or adapters needs no
     // context: the cache then treats it as plain tokens. An image-free
     // context still allows live-frontier alignment
-    // (TokenizationIndependent()).
+    // when its cache identity is empty.
+    context->tokenization_independent = context->images.empty();
     const bool plain = context->images.empty() && context->tokens.empty() &&
                        !context->call_required && context->call_names.empty() &&
                        !context->lora;
@@ -633,7 +574,7 @@ public:
       g::TextRunnerState& state,
       std::shared_ptr<const g::TextPromptContext> context) const override {
     const auto* c = dynamic_cast<const Inkling2PromptContext*>(context.get());
-    auto& st = Require(state);
+    auto& st = state.As<Inkling2State>();
     // The request's adapters (its cache identity carries them, so a
     // restored or live state was computed with the same ones).
     engine_->ConfigureLora(st.session(), c != nullptr ? c->lora : nullptr);
@@ -661,14 +602,6 @@ public:
     st.lookup.Clear();
     st.lookup.BeginRequest();
   }
-  [[nodiscard]] g::OutputPhase InitialOutputState(
-      const g::ChatRequest&) const override {
-    // The prompt ends with the assistant header and the model chooses the
-    // block: a thought, an answer or a call. No effort level turns thinking
-    // off (level 0 is the minimum, per the model card), so reasoning "off"
-    // only lowers the effort and the model may still think.
-    return g::OutputPhase::kAuto;
-  }
   [[nodiscard]] std::string Decode(
       std::span<const g::TextRunnerToken> tokens) const override {
     return tok_->Decode(std::span<const ::inkling2::text::TokenId>(
@@ -680,35 +613,21 @@ public:
   /// around this model's adapter.
   [[nodiscard]] std::unique_ptr<g::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
-    if (!make_resources_)
-      throw std::logic_error("inkling2: no component-cache backing");
-    return make_resources_(std::make_unique<Inkling2CacheAdapter>(
-        engine_, identity_, durable_, engine_->ubatch()));
+    return g::CreateHipComponentCacheResources(
+        std::make_unique<Inkling2CacheAdapter>(engine_, identity_, durable_,
+                                               engine_->ubatch()));
   }
   [[nodiscard]] std::unique_ptr<g::TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
     return std::make_unique<Inkling2State>(static_cast<Inkling2Slot&>(slot),
                                            adapter);
   }
-  void ReconcileComponentState(g::TextRunnerState& state,
-                               std::size_t position) const override {
-    // The adapter's Validate set the frontier; the runner only checks it agrees
-    // with the cache.
-    if (Require(state).session().position() != position)
-      throw std::logic_error(
-          "Inkling 2 Mini restored position does not match the cache frontier");
-  }
   [[nodiscard]] bool HasDecodeFrontier(
       const g::TextRunnerState& state) const override {
-    return Require(state).session().has_logits();
+    return state.As<Inkling2State>().session().has_logits();
   }
 
   // ---- execution ----
-  [[nodiscard]] g::TextPrefillStep Prefill(
-      g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
-    return RunPrefill(state, prompt, offset, max_input_tokens, {}, {});
-  }
 
   [[nodiscard]] Block BlockAt(std::span<const g::TextRunnerToken> prompt,
                               std::size_t pos) const {
@@ -723,64 +642,31 @@ public:
       const g::TextRunnerState& state,
       std::span<const g::TextRunnerToken> prompt, std::size_t offset,
       std::size_t max_input_tokens, std::size_t boundary) const override {
-    const auto& st = Require(state);
+    const auto& st = state.As<Inkling2State>();
     if (offset != st.session().position() || offset >= prompt.size())
       return std::nullopt;
-    const std::size_t consumed = std::min<std::size_t>(
-        {prompt.size() - offset, std::max<std::size_t>(max_input_tokens, 1),
-         kMaxStepTokens});
+    const std::size_t consumed =
+        PrefillRows(offset, prompt.size() - offset,
+                    std::max<std::size_t>(max_input_tokens, 1), kMaxStepTokens);
     if (!engine_->CanCaptureInPass(offset, consumed, boundary))
       return std::nullopt;
     return engine_->PrefillCheckpointScratchBytes();
   }
 
-  /// Our contract's in-pass checkpoint: one boundary, captured by `capture`
-  /// while it is readable as the lease's component state.
-  [[nodiscard]] g::TextPrefillStep PrefillThrough(
-      g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens, std::size_t boundary,
-      std::unique_ptr<g::TextRunnerSnapshot>* checkpoint,
-      const std::function<std::unique_ptr<g::TextRunnerSnapshot>()>& capture)
-      const override {
-    if (checkpoint == nullptr || !capture)
-      throw std::logic_error(
-          "invalid Inkling 2 Mini in-pass checkpoint request");
-    const std::size_t boundaries[] = {boundary};
-    return RunPrefill(state, prompt, offset, max_input_tokens, boundaries,
-                      [&](std::size_t) {
-                        try {
-                          *checkpoint = capture();
-                        } catch (...) {
-                          // Optional retention may refuse; the live
-                          // prefill stays valid.
-                          checkpoint->reset();
-                        }
-                      });
-  }
-  /// Prefills one chunk like Prefill, capturing each of the ascending
-  /// `boundaries` the chunk covers without ending a pass there. `consume`
-  /// runs with each boundary's index while that boundary is readable.
-  [[nodiscard]] g::TextPrefillStep RunPrefill(
+  [[nodiscard]] g::TextPrefillStep Prefill(
       g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens,
-      std::span<const std::size_t> boundaries,
-      const std::function<void(std::size_t)>& consume) const {
-    auto& st = Require(state);
+      const PrefillCheckpoint* checkpoint = nullptr) const override {
+    auto& st = state.As<Inkling2State>();
     if (offset != st.session().position() || offset >= prompt.size())
       throw std::logic_error("invalid Inkling 2 Mini prefill range");
-    if (!boundaries.empty() &&
-        (!consume || boundaries.size() > Engine::kMaxPassCheckpoints))
+    const std::size_t consumed =
+        PrefillRows(offset, prompt.size() - offset,
+                    std::max<std::size_t>(max_input_tokens, 1), kMaxStepTokens);
+    if (checkpoint &&
+        !engine_->CanCaptureInPass(offset, consumed, checkpoint->position))
       throw std::logic_error(
-          "invalid Inkling 2 Mini in-pass checkpoint request");
-    const std::size_t consumed = std::min<std::size_t>(
-        {prompt.size() - offset, std::max<std::size_t>(max_input_tokens, 1),
-         kMaxStepTokens});
-    for (std::size_t i = 0; i < boundaries.size(); ++i) {
-      if ((i > 0 && boundaries[i] <= boundaries[i - 1]) ||
-          !engine_->CanCaptureInPass(offset, consumed, boundaries[i]))
-        throw std::logic_error(
-            "invalid Inkling 2 Mini in-pass checkpoint boundary");
-    }
+          "invalid Inkling 2 Mini in-pass checkpoint boundary");
     const auto ids = ToIds(prompt.subspan(offset, consumed));
     PrefillYield yield{1, {}, st.cancelled};
     std::vector<InputRows> rows;
@@ -796,24 +682,14 @@ public:
       }
     }
     const auto* cancel = yield.cancelled ? &yield : nullptr;
-    double capture_ms = 0;
-    if (boundaries.empty()) {
-      engine_->Forward(st.session(), ids, {}, cancel, rows);
-    } else {
-      std::vector<Block> blocks;
-      blocks.reserve(boundaries.size());
-      for (const std::size_t b : boundaries)
-        blocks.push_back(BlockAt(prompt, b));
+    if (checkpoint) {
+      const std::size_t boundaries[] = {checkpoint->position};
+      const Block blocks[] = {BlockAt(prompt, checkpoint->position)};
       st.adapter().PrefillThrough(
           st.slot(), ids, boundaries, blocks,
-          [&](std::size_t index) {
-            const auto t0 = std::chrono::steady_clock::now();
-            consume(index);
-            capture_ms += std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - t0)
-                              .count();
-          },
-          cancel, rows);
+          [&](std::size_t) { checkpoint->capture(); }, cancel, rows);
+    } else {
+      engine_->Forward(st.session(), ids, {}, cancel, rows);
     }
     st.block = Block::kIdle;
     const auto done = offset + consumed;
@@ -823,15 +699,13 @@ public:
     }
     if (done == prompt.size())
       st.block = BlockAt(prompt, done);
-    return {.consumed_tokens = consumed,
-            .decode_ready = done == prompt.size(),
-            .checkpoint_ms = capture_ms};
+    return {.consumed_tokens = consumed, .decode_ready = done == prompt.size()};
   }
 
   [[nodiscard]] g::TextDecodeSelection SelectNext(
       g::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
-    auto& st = Require(state);
+    auto& st = state.As<Inkling2State>();
     if (st.pending) {  // a DSpark cycle drew it already
       auto sel = std::move(*st.pending);
       st.pending.reset();
@@ -930,18 +804,13 @@ public:
       st.budget_closed = true;
     std::vector<float> masked;
     const std::span<const float> logits = ApplyRunnerMasks(st, raw, masked);
-    const auto token = static_cast<g::TextRunnerToken>(sampler.Sample(logits));
-    const bool stop = st.stop_at_eos() && tok_->IsStop(token);
-    return {.stop = stop,
-            .token = token,
-            .piece = stop ? std::string{} : Piece(st, token),
-            .logprobs = sampling::CollectLogprobs(
-                raw, token,
-                sampler.config().logprobs)};  // the model's own distribution
+    return SampleLogits(
+        st, sampler, logits, raw, 0, [&](auto id) { return tok_->IsStop(id); },
+        [&](auto id) { return Piece(st, id); });
   }
   void Advance(g::TextRunnerState& state,
                g::TextRunnerToken token) const override {
-    auto& st = Require(state);
+    auto& st = state.As<Inkling2State>();
     const std::int32_t id = static_cast<std::int32_t>(token);
     engine_->Decode(st.session(), id);
     CommitToken(st, token);
@@ -959,29 +828,20 @@ public:
       g::TextModelRunner::AdvanceBatch(advances);
       return;
     }
-    std::vector<Inkling2State*> states;
     std::vector<Session*> sessions;
     std::vector<std::int32_t> ids;
-    for (const auto& a : advances) {
-      states.push_back(&Require(a.state.get()));
-      sessions.push_back(&states.back()->session());
-      ids.push_back(static_cast<std::int32_t>(a.token));
-    }
-    try {
-      engine_->DecodeBatch(sessions, ids);
-    } catch (...) {
-      // A failed step leaves the sessions unchanged or half-advanced: report it
-      // to every lane.
-      for (const auto& a : advances) {
-        if (a.failure != nullptr)
-          *a.failure = std::current_exception();
-        else
-          throw;
-      }
-      return;
-    }
-    for (std::size_t i = 0; i < advances.size(); ++i)
-      CommitToken(*states[i], advances[i].token);
+    sessions.reserve(advances.size());
+    ids.reserve(advances.size());
+    RunAdvanceBatch(
+        advances,
+        [&](std::size_t, const g::TextRunnerAdvance& lane) {
+          sessions.push_back(&lane.state.get().As<Inkling2State>().session());
+          ids.push_back(static_cast<std::int32_t>(lane.token));
+        },
+        [&] { engine_->DecodeBatch(sessions, ids); },
+        [&](std::size_t, const g::TextRunnerAdvance& lane) {
+          CommitToken(lane.state.get().As<Inkling2State>(), lane.token);
+        });
   }
   /// Runs f(0 .. n - 1), of which `sampled` make a host sampler pass over
   /// the vocabulary. Up to kSerialRows of those run one after another on this
@@ -1978,16 +1838,14 @@ public:
   /// W proposals (W from gufo::core::speculative::WidthPolicy::Prefix); Resolve
   /// keeps the proposals the request's own selections confirm. So every emitted
   /// token and draw is the one plain decoding gives.
-  [[nodiscard]] g::TextDecodeStep DecodeStep(
-      g::TextRunnerState& state, std::size_t max_tokens,
-      sampling::SamplerState& sampler) const override {
-    if (!engine_->batch_capable())
-      return g::TextModelRunner::DecodeStep(state, max_tokens, sampler);
+  g::TextDecodeStep VerifyOne(const g::TextRunnerDecode& lane,
+                              sampling::SamplerState& working) const {
+    const auto max_tokens = lane.max_tokens;
+    auto& sampler = lane.sampler.get();
     g::TextDecodeStep step;
     if (max_tokens == 0)
       return step;
-    auto& st = Require(state);
-    sampling::SamplerState working(sampler);
+    auto& st = lane.state.get().As<Inkling2State>();
     g::TextDecodeSelection anchor = TakeAnchor(st, working);
     if (anchor.stop) {
       step.stop = true;
@@ -2024,23 +1882,21 @@ public:
   /// Without proposals the step is a batched one-token decode. Every row has
   /// the arithmetic of the request's lone one-token decode, so each request's
   /// tokens and draws are those of plain decoding.
-  [[nodiscard]] std::vector<g::TextDecodeStep> DecodeBatch(
-      std::span<const g::TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || decodes.size() > capacities_.batch ||
-        !engine_->batch_capable())
-      return g::TextModelRunner::DecodeBatch(decodes);
+  void Verify(std::span<const g::TextRunnerDecode> decodes,
+              std::span<sampling::SamplerState> working,
+              std::span<g::TextDecodeStep> steps) const override {
+    if (decodes.size() == 1) {
+      steps.front() = VerifyOne(decodes.front(), working.front());
+      return;
+    }
     const auto t0 = Clock::now();
-    std::vector<g::TextDecodeStep> steps(decodes.size());
-    std::vector<sampling::SamplerState> working;
-    working.reserve(decodes.size());
     std::vector<DraftLane> lanes;
     for (std::size_t i = 0; i < decodes.size(); ++i) {
-      working.emplace_back(decodes[i].sampler.get());
       auto& step = steps[i];
       step.execution_plan = {.kind = g::TextExecutionPlanKind::kBatched,
                              .physical_width = decodes.size()};
       try {
-        auto& st = Require(decodes[i].state.get());
+        auto& st = decodes[i].state.get().As<Inkling2State>();
         g::TextDecodeSelection anchor = TakeAnchor(st, working[i]);
         if (anchor.stop || decodes[i].max_tokens == 0) {
           step.stop = anchor.stop;
@@ -2067,14 +1923,8 @@ public:
         });
     for (std::size_t i = 0; i < decodes.size(); ++i)
       decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-    return steps;
   }
 
-  [[nodiscard]] std::optional<g::TextDecodeSelection> PreviewFirstToken(
-      g::TextRunnerState& state,
-      sampling::SamplerState& sampler) const override {
-    return SelectNext(state, sampler);
-  }
   /// The encoder's workspace grows to the largest image seen (up to ~1 GiB)
   /// and is needed only while one is encoded. Upstream releases it when the
   /// scheduler goes idle; this fork's scheduler has no idle hook yet, so it
@@ -2085,10 +1935,6 @@ public:
     std::lock_guard<std::mutex> lock(vision_mutex_);
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
     vision_->ReleaseWorkspace();
-  }
-  [[nodiscard]] std::size_t CheckpointPosition(
-      const g::TextRunnerState& state) const override {
-    return Require(state).session().position();
   }
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
     const std::shared_lock gate(CaptureGate());
@@ -2145,7 +1991,6 @@ private:
     e.rows = std::move(rows);
   }
 
-  MakeResources make_resources_;
   std::shared_ptr<Engine> engine_;
   // Growing regions per session (pages per row block), fixed after load.
   std::size_t ppb_;
@@ -2426,8 +2271,8 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     }
     return std::make_shared<Inkling2Runner>(
         std::shared_ptr<Engine>(std::move(engine)), std::move(tok), identity,
-        durable, options.make_cache_resources, options.width_mode,
-        std::move(vision), std::move(vision_identity));
+        durable, options.width_mode, std::move(vision),
+        std::move(vision_identity));
   } catch (const std::exception& e) {
     if (error)
       *error = std::string("inkling2: ") + e.what();

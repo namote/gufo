@@ -354,7 +354,6 @@
         "src/core/text/**",
         "src/core/text_sampling*",
         "src/cli/serve/text*",
-        "src/cli/serve/component_text*",
         "src/cli/serve/continuation*",
         "src/cli/serve/openai*",
         "src/cli/serve/messages*",

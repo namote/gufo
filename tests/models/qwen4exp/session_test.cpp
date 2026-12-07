@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "src/cli/serve/inference_backend.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/hip/kv_block_pool.hpp"
+#include "src/core/text/runner_pool.hpp"
 #include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
 #include "src/models/qwen4exp/engine.hpp"

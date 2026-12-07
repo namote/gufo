@@ -1,9 +1,9 @@
-#ifndef GUFO_SERVER_TEXT_MODEL_RUNNER_HPP_
-#define GUFO_SERVER_TEXT_MODEL_RUNNER_HPP_
+#ifndef GUFO_CORE_TEXT_RUNNER_POOL_HPP_
+#define GUFO_CORE_TEXT_RUNNER_POOL_HPP_
 
-#include "src/cli/serve/text_generation_backend.hpp"
-#include "src/cli/serve/text_publication_wait.hpp"
+#include "src/core/text/component_cache_metrics.hpp"
 #include "src/core/text/text_model_runner.hpp"
+#include "src/core/text/text_publication_wait.hpp"
 
 namespace gufo::server {
 
@@ -97,7 +97,6 @@ public:
     [[nodiscard]] std::size_t ReservedDecodeTokens() const noexcept;
 
     void LogMemory(std::string_view reason, bool force = false) const noexcept;
-    void PrepareBatchExecution();
     /// `lone`: nothing else is in flight beside this step
     /// (TextRunnerState::SetLonePrefill).
     [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens,
@@ -281,4 +280,4 @@ private:
 
 }  // namespace gufo::server
 
-#endif  // GUFO_SERVER_TEXT_MODEL_RUNNER_HPP_
+#endif  // GUFO_CORE_TEXT_RUNNER_POOL_HPP_

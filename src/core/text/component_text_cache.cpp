@@ -1,6 +1,6 @@
-#include "src/cli/serve/component_text_cache.hpp"
+#include "src/core/text/component_text_cache.hpp"
 
-#include "src/cli/serve/component_text_cache_impl.hpp"
+#include "src/core/text/component_text_cache_impl.hpp"
 
 // Component cache admission: slot selection, cold reassignment, row
 // reclaim, idle write-back and acquisition.
@@ -1091,7 +1091,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     }
     // Restore/reset may clear the attachment; install this request again.
     impl_->runner->SetPromptContext(*request.state, context);
-    impl_->runner->ReconcileComponentState(*request.state, request.cached);
+    request.state->ReconcileCheckpoint(request.cached);
     request.restore_time =
         request.restored
             ? std::chrono::duration<double, std::milli>(Clock::now() - started)

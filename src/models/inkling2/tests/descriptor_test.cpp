@@ -14,8 +14,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/component_text_cache.hpp"
+#include "src/core/text/runner_pool.hpp"
 #include "tests/cache/fake_adapter.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -39,6 +39,9 @@ struct State final : TextRunnerState {
   FakeAdapter& adapter;
   cache::Slot& slot;
   State(FakeAdapter& a, cache::Slot& s) : adapter(a), slot(s) {}
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return adapter.Positions(slot).front().valid_rows;
+  }
   void Invalidate() noexcept override { (void)adapter.Invalidate(slot); }
 };
 
@@ -56,9 +59,6 @@ public:
     return {.state_capacity_bytes = 1ULL << 30,
             .per_request_state_bytes = 256,
             .retained_snapshot_capacity_bytes = 1ULL << 22};
-  }
-  std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{TextExecutionPlanKind::kSerial, 1}};
   }
   std::vector<TextRunnerToken> Tokenize(std::string_view) const override {
     return {1};
@@ -98,11 +98,10 @@ public:
       cache::Adapter& a, cache::Slot& slot) const override {
     return std::make_unique<State>(dynamic_cast<FakeAdapter&>(a), slot);
   }
-  void ReconcileComponentState(TextRunnerState&, std::size_t) const override {}
   TextPrefillStep Prefill(TextRunnerState& state,
                           std::span<const TextRunnerToken> prompt,
-                          std::size_t offset,
-                          std::size_t budget) const override {
+                          std::size_t offset, std::size_t budget,
+                          const PrefillCheckpoint* = nullptr) const override {
     auto& s = dynamic_cast<State&>(state);
     const auto count = std::min(budget, prompt.size() - offset);
     s.adapter.Append(s.slot, prompt.subspan(offset, count),
@@ -119,10 +118,6 @@ public:
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& s = dynamic_cast<State&>(state);
     s.adapter.Append(s.slot, {&token, 1}, {&token, 1});
-  }
-  std::size_t CheckpointPosition(const TextRunnerState& state) const override {
-    const auto& s = dynamic_cast<const State&>(state);
-    return s.adapter.Positions(s.slot).front().valid_rows;
   }
 };
 

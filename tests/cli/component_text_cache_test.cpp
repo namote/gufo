@@ -1,4 +1,4 @@
-#include "src/cli/serve/component_text_cache.hpp"
+#include "src/core/text/component_text_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,10 +21,10 @@
 #include <thread>
 #include <utility>
 
-#include "src/cli/serve/snapshot_pool.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/logging.hpp"
+#include "src/core/text/runner_pool.hpp"
+#include "src/core/text/snapshot_pool.hpp"
 #include "tests/cache/fake_adapter.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -38,10 +38,14 @@ struct State final : TextRunnerState {
   cache::Slot& slot;
   State(FakeAdapter& adapter, cache::Slot& slot)
       : adapter(adapter), slot(slot) {}
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return adapter.Positions(slot).front().valid_rows;
+  }
   void Invalidate() noexcept override { (void)adapter.Invalidate(slot); }
 };
 class Runner : public TextModelRunner {
 public:
+  Runner() { SetBatchWidth(2); }
   mutable FakeAdapter* adapter{};
   bool defer_idle{};
   // Throws once from SetPromptContext, as an Acquire failure after restore
@@ -106,10 +110,6 @@ public:
     return {.state_capacity_bytes = 1ULL << 30,
             .per_request_state_bytes = 256,
             .retained_snapshot_capacity_bytes = 1ULL << 22};
-  }
-  std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{TextExecutionPlanKind::kSerial, 1},
-            {TextExecutionPlanKind::kBatched, 2}};
   }
   std::vector<TextRunnerToken> Tokenize(std::string_view) const override {
     return {1};
@@ -183,19 +183,22 @@ public:
       cache::Adapter& adapter, cache::Slot& slot) const override {
     return std::make_unique<State>(dynamic_cast<FakeAdapter&>(adapter), slot);
   }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    const auto& s = dynamic_cast<State&>(state);
-    assert(s.adapter.Positions(s.slot).front().valid_rows == position);
-  }
-  TextPrefillStep Prefill(TextRunnerState& state,
-                          std::span<const TextRunnerToken> prompt,
-                          std::size_t offset,
-                          std::size_t budget) const override {
+  TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t budget,
+      const PrefillCheckpoint* checkpoint = nullptr) const override {
     auto& s = dynamic_cast<State&>(state);
     const auto count = std::min(budget, prompt.size() - offset);
-    s.adapter.Append(s.slot, prompt.subspan(offset, count),
-                     prompt.subspan(offset, count));
+    auto input = prompt.subspan(offset, count);
+    if (checkpoint) {
+      ++through_calls;
+      const auto head = input.first(checkpoint->position - offset);
+      s.adapter.Append(s.slot, head, head);
+      checkpoint->capture();
+      in_pass_points.push_back(checkpoint->position);
+      input = input.subspan(head.size());
+    }
+    s.adapter.Append(s.slot, input, input);
     pass_ends.push_back(offset + count);
     return {count, offset + count == prompt.size()};
   }
@@ -208,28 +211,6 @@ public:
                ? std::optional<std::size_t>(1)
                : std::nullopt;
   }
-  TextPrefillStep PrefillThrough(
-      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t budget, std::size_t boundary,
-      std::unique_ptr<TextRunnerSnapshot>* checkpoint,
-      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& capture)
-      const override {
-    ++through_calls;
-    auto& s = dynamic_cast<State&>(state);
-    const auto count = std::min(budget, prompt.size() - offset);
-    const auto head = prompt.subspan(offset, boundary - offset);
-    s.adapter.Append(s.slot, head, head);
-    try {
-      *checkpoint = capture();
-    } catch (...) {
-      checkpoint->reset();
-    }
-    const auto tail = prompt.subspan(boundary, offset + count - boundary);
-    s.adapter.Append(s.slot, tail, tail);
-    in_pass_points.push_back(boundary);
-    pass_ends.push_back(offset + count);
-    return {count, offset + count == prompt.size()};
-  }
   TextDecodeSelection SelectNext(TextRunnerState& state,
                                  sampling::SamplerState&) const override {
     auto& s = dynamic_cast<State&>(state);
@@ -240,10 +221,6 @@ public:
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& s = dynamic_cast<State&>(state);
     s.adapter.Append(s.slot, {&token, 1}, {&token, 1});
-  }
-  std::size_t CheckpointPosition(const TextRunnerState& state) const override {
-    const auto& s = dynamic_cast<const State&>(state);
-    return s.adapter.Positions(s.slot).front().valid_rows;
   }
 };
 // Waits until a prefix of `prompt` at least `tokens` long is cached: disk
@@ -693,17 +670,19 @@ void PartialFrontierDoesNotServeAnEqualPrompt() {
   class FrontierRunner final : public Runner {
   public:
     mutable std::vector<std::size_t> ready;
-    TextPrefillStep Prefill(TextRunnerState& state,
-                            std::span<const TextRunnerToken> prompt,
-                            std::size_t offset,
-                            std::size_t budget) const override {
-      const auto step = Runner::Prefill(state, prompt, offset, budget);
+    TextPrefillStep Prefill(
+        TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t budget,
+        const PrefillCheckpoint* checkpoint = nullptr) const override {
+      const auto step =
+          Runner::Prefill(state, prompt, offset, budget, checkpoint);
       if (step.decode_ready)
-        ready.push_back(CheckpointPosition(state));
+        ready.push_back(state.CheckpointPosition());
       return step;
     }
     bool HasDecodeFrontier(const TextRunnerState& state) const override {
-      return std::ranges::find(ready, CheckpointPosition(state)) != ready.end();
+      return std::ranges::find(ready, state.CheckpointPosition()) !=
+             ready.end();
     }
   };
   for (const bool replace_slot : {false, true}) {
@@ -737,9 +716,7 @@ void PartialReuseRequestsRunTheirLastPromptToken() {
   // checkpoint of the whole prompt is reused, and the estimate agrees.
   class LastTokenRunner final : public Runner {
   public:
-    bool ReusesWholePrompt(const TextPromptContext*) const override {
-      return false;
-    }
+    LastTokenRunner() { requires_final_prompt_row_ = true; }
   };
   auto runner = std::make_shared<LastTokenRunner>();
   TextRunnerPool pool(runner, 1);
@@ -1517,12 +1494,17 @@ void ShortReplayRestoresTheQueuedWrite() {
       std::shared_ptr<Gate> gate = std::make_shared<Gate>();
       bool interrupt_decode{};
       mutable bool fail_decode{};
-      TextDecodeStep DecodeStep(
-          TextRunnerState& state, std::size_t max_tokens,
-          sampling::SamplerState& sampler) const override {
-        if (!std::exchange(fail_decode, false))
-          return TextModelRunner::DecodeStep(state, max_tokens, sampler);
-        auto& s = dynamic_cast<State&>(state);
+      HeldRunner() { verification_width_ = 1; }
+      void Verify(std::span<const TextRunnerDecode> decodes,
+                  std::span<sampling::SamplerState>,
+                  std::span<TextDecodeStep> steps) const override {
+        const auto& lane = decodes.front();
+        if (!std::exchange(fail_decode, false)) {
+          steps.front() =
+              DecodeAutoregressive(lane.state, lane.max_tokens, lane.sampler);
+          return;
+        }
+        auto& s = dynamic_cast<State&>(lane.state.get());
         // Like Flash-Next cancellation mid-verification: execution is
         // unusable, but no mutation has overwritten the captured prefix.
         s.adapter.FailExecution(s.slot);

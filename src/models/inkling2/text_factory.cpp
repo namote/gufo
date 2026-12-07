@@ -1,6 +1,6 @@
 #include "src/cache/persistence_identity.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/core/text/request_memory_budget.hpp"
 #include "src/models/inkling2/config.hpp"
@@ -154,10 +154,6 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
                 DiskCacheEnabled(spec.disk_cache_config)
                     ? spec.disk_cache_config.draft_model_artifact_fingerprint
                     : std::string{},
-            .make_cache_resources =
-                [](std::unique_ptr<cache::Adapter> adapter) {
-                  return CreateHipComponentCacheResources(std::move(adapter));
-                },
         },
         &why);
     if (runner == nullptr) {

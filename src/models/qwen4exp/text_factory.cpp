@@ -22,6 +22,7 @@
 #include "src/models/qwen4exp/activation_collection.hpp"
 #include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
+#include "src/models/qwen4exp/runtime/executor.hpp"
 #include "src/models/qwen4exp/text_runner.hpp"
 
 namespace gufo::server {
@@ -50,69 +51,31 @@ std::vector<std::int32_t> QwenFlashNextEngineTokens(
   return converted;
 }
 
-class QwenFlashNextTextRunnerState final : public TextRunnerState {
+class QwenFlashNextTextRunnerState final : public PositionedTextRunnerState {
 public:
   QwenFlashNextTextRunnerState(QwenFlashNextSession& session,
                                cache::Adapter& adapter, cache::Slot& slot)
       : session_(&session), adapter_(&adapter), slot_(&slot) {}
-  /// A state owning its session, for runners without a component cache
-  /// (KVarN K/V): the session pool's slots, invalidated by a session reset.
-  explicit QwenFlashNextTextRunnerState(
-      std::unique_ptr<QwenFlashNextSession> session)
-      : owned_(std::move(session)), session_(owned_.get()) {}
-
   void Invalidate() noexcept override {
     session_->SetCancellationCheck({});
-    if (adapter_ != nullptr)
-      (void)adapter_->Invalidate(*slot_);
-    else
-      session_->ResetForReuse();
+    (void)adapter_->Invalidate(*slot_);
     position_ = 0;
   }
   void SetCancellationCheck(const CancellationCheck& check) override {
     session_->SetCancellationCheck(check);
   }
-  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
-      const noexcept override {
-    return {.per_request_state_bytes = session_->AllocatedBytes(),
-            .temporary_scratch_bytes = 0};
-  }
 
   [[nodiscard]] QwenFlashNextSession& session() const { return *session_; }
   [[nodiscard]] models::qwen4exp::ContinuationAdapter& adapter() const {
-    if (adapter_ == nullptr)
-      throw std::logic_error("Flash-Next state has no continuation adapter");
     return dynamic_cast<models::qwen4exp::ContinuationAdapter&>(*adapter_);
   }
   [[nodiscard]] cache::Slot& slot() const { return *slot_; }
-  [[nodiscard]] std::size_t position() const noexcept { return position_; }
-  void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
-  std::unique_ptr<QwenFlashNextSession> owned_;
   QwenFlashNextSession* session_{};
   cache::Adapter* adapter_{};
   cache::Slot* slot_{};
-  std::size_t position_{0};
 };
-
-QwenFlashNextTextRunnerState& RequireQwenFlashNextState(
-    TextRunnerState& state) {
-  auto* qfn = dynamic_cast<QwenFlashNextTextRunnerState*>(&state);
-  if (qfn == nullptr) {
-    throw std::logic_error("text runner state is not Qwen3.8-Flash-Next");
-  }
-  return *qfn;
-}
-
-const QwenFlashNextTextRunnerState& RequireQwenFlashNextState(
-    const TextRunnerState& state) {
-  const auto* qfn = dynamic_cast<const QwenFlashNextTextRunnerState*>(&state);
-  if (qfn == nullptr) {
-    throw std::logic_error("text runner state is not Qwen3.8-Flash-Next");
-  }
-  return *qfn;
-}
 
 class QwenFlashNextTextRunner final : public QwenChatRunner {
 public:
@@ -128,6 +91,12 @@ public:
         model_(std::move(model)),
         use_mtp_(use_mtp),
         max_draft_tokens_(max_draft_tokens) {
+    SetBatchWidth(models::qwen4exp::rocm::kBatchSessions);
+    vocab_size_ = model_->config().GenerationVocabSize();
+    verification_width_ = use_mtp_ ? models::qwen4exp::rocm::kBatchSessions : 0;
+    single_token_ar_ = true;
+    scoring_ = true;
+    scoring_rows_ = QwenFlashNextSession::ScorePackRows(*model_);
     if (kv_pool_bytes) {
       const auto geometry =
           model_->KvGeometry(use_mtp_ ? core::SessionMode::kSpeculative
@@ -211,10 +180,6 @@ public:
     return std::make_unique<QwenFlashNextTextRunnerState>(
         flash.GetSession(slot), adapter, slot);
   }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    RequireQwenFlashNextState(state).set_position(position);
-  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -238,7 +203,7 @@ public:
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp_,
                 .batched_multi_token_decode = use_mtp_,
-                .batched_multi_token_decode_max_width = use_mtp_ ? 8u : 0u,
+                .batched_multi_token_decode_max_width = verification_width_,
                 .prefix_reuse = true,
                 .in_pass_checkpoint = !model_->Kvarn() && !kv_pool_,
                 .partial_prefill_retention = true,
@@ -266,12 +231,12 @@ public:
   }
   void ReserveRowBlocks(TextRunnerState& state,
                         std::size_t rows) const override {
-    auto& flash = RequireQwenFlashNextState(state);
+    auto& flash = state.As<QwenFlashNextTextRunnerState>();
     flash.adapter().ReserveKvRows(
         flash.slot(), static_cast<std::uint32_t>(rows), kRowBlockMargin);
   }
   void ReleaseRowBlocks(TextRunnerState& state) const noexcept override {
-    auto& flash = RequireQwenFlashNextState(state);
+    auto& flash = state.As<QwenFlashNextTextRunnerState>();
     flash.adapter().ReleaseKvReservation(flash.slot());
   }
 
@@ -363,16 +328,8 @@ public:
   }
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
-      capacity = free_bytes;
-    // Admission charges complete snapshot payloads. Flash-Next can retain
-    // mutable state and protected K/V rows in private device storage.
-    return {
+    return HipSessionClaim({
         .resident_weights_bytes = model_->ResidentBytes(),
-        .state_capacity_bytes = capacity,
         .deferred_shared_bytes = model_->DeferredScratchBytes(),
         .per_request_state_bytes =
             model_->BaseSessionBytes(
@@ -389,24 +346,7 @@ public:
         // Runtime scratch is shared and already allocated at model load;
         // reserve its remaining lazy buffers once from aggregate capacity.
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
-        .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
-        .requires_device_runtime_lock = true,
-    };
-  }
-
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    std::vector<TextExecutionPlan> plans{
-        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
-    for (std::size_t width = 2; width <= 8; ++width) {
-      plans.push_back(
-          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
-    }
-    return plans;
-  }
-
-  [[nodiscard]] std::uint32_t VocabularySize() const override {
-    return model_->config().GenerationVocabSize();
+    });
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -442,7 +382,6 @@ public:
     return table ? table->List() : AbliterationProfileList{};
   }
 
-  [[nodiscard]] bool SupportsScoring() const override { return true; }
   [[nodiscard]] TextScoringPrompt PrepareScoring(
       const ChatRequest& request) const override {
     const auto table = model_->Abliteration();
@@ -457,8 +396,8 @@ public:
   [[nodiscard]] std::vector<sampling::TokenLogprobs> ScoreTokens(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::span<const TextRunnerToken> tokens) const override {
-    auto& qfn = RequireQwenFlashNextState(state);
-    if (qfn.position() > prompt.size())
+    auto& qfn = state.As<QwenFlashNextTextRunnerState>();
+    if (qfn.CheckpointPosition() > prompt.size())
       throw std::logic_error(
           "Qwen3.8-Flash-Next scoring state is past its prompt");
     std::vector<sampling::TokenLogprobs> scored;
@@ -473,10 +412,6 @@ public:
     return scored;
   }
 
-  [[nodiscard]] std::size_t ScoringPackRows() const override {
-    return QwenFlashNextSession::ScorePackRows(*model_);
-  }
-
   // Requests whose rest fits one pass share prompt passes
   // (QwenFlashNextSession::ScoreBatch).
   void ScoreBatch(std::span<const TextRunnerScoring> requests) const override {
@@ -488,7 +423,7 @@ public:
     prompts.reserve(requests.size());
     tokens.reserve(requests.size());
     for (std::size_t i = 0; i < requests.size(); ++i) {
-      auto& qfn = RequireQwenFlashNextState(requests[i].state.get());
+      auto& qfn = requests[i].state.get().As<QwenFlashNextTextRunnerState>();
       prompts.push_back(QwenFlashNextEngineTokens(requests[i].prompt));
       tokens.push_back(QwenFlashNextEngineTokens(requests[i].tokens));
       items.push_back({&qfn.session(), prompts.back(), tokens.back(),
@@ -496,7 +431,7 @@ public:
     }
     QwenFlashNextSession::ScoreBatch(items);
     for (std::size_t i = 0; i < requests.size(); ++i) {
-      auto& qfn = RequireQwenFlashNextState(requests[i].state.get());
+      auto& qfn = requests[i].state.get().As<QwenFlashNextTextRunnerState>();
       if (ok[i]) {
         qfn.set_position(qfn.session().Position());
         continue;
@@ -513,7 +448,7 @@ public:
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override {
-    auto& session = RequireQwenFlashNextState(state).session();
+    auto& session = state.As<QwenFlashNextTextRunnerState>().session();
     // The request's own snapshot of the profiles, never the current one.
     auto table = ContextAbliterationTable(context.get());
     session.ConfigureAbliteration(AbliterationSelected(context), table);
@@ -539,7 +474,7 @@ public:
     if (!dynamic_cast<const DynamicAbliterationContext*>(context.get()))
       return nullptr;
     const auto report =
-        RequireQwenFlashNextState(state).session().DynamicReport();
+        state.As<QwenFlashNextTextRunnerState>().session().DynamicReport();
     if (!report || report->phase != "prefill" || report->triggered.empty())
       return nullptr;
     // The trigger's profile and its companions, each with its defaults: the
@@ -562,7 +497,7 @@ public:
   [[nodiscard]] std::optional<AbliterationReport> DynamicAbliteration(
       TextRunnerState& state) const override {
     const auto report =
-        RequireQwenFlashNextState(state).session().DynamicReport();
+        state.As<QwenFlashNextTextRunnerState>().session().DynamicReport();
     if (!report)
       return std::nullopt;
     return AbliterationReport{
@@ -577,26 +512,18 @@ public:
     };
   }
 
-  // A detecting request reuses at most prompt.size() - 1 cached tokens: its
-  // last prompt token must run the scored pass (an exact repeat of a cached
-  // prompt would otherwise skip detection).
-  [[nodiscard]] bool ReusesWholePrompt(
-      const TextPromptContext* context) const override {
-    return dynamic_cast<const DynamicAbliterationContext*>(context) == nullptr;
-  }
-
   [[nodiscard]] bool LiveStateReusable(
       const TextRunnerState& state) const override {
     const auto* active =
-        RequireQwenFlashNextState(state).session().ActiveAbliteration();
+        state.As<QwenFlashNextTextRunnerState>().session().ActiveAbliteration();
     return !(active && active->dynamic_from);
   }
 
   void PreparePrefixReuse(
       TextRunnerState& state,
       std::span<const TextRunnerToken> prefix) const override {
-    const auto& qfn = RequireQwenFlashNextState(state);
-    if (qfn.position() != prefix.size()) {
+    const auto& qfn = state.As<QwenFlashNextTextRunnerState>();
+    if (qfn.CheckpointPosition() != prefix.size()) {
       throw std::logic_error(
           "Qwen3.8-Flash-Next reused prefix does not match checkpoint");
     }
@@ -605,9 +532,10 @@ public:
 
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
-    auto& qfn = RequireQwenFlashNextState(state);
-    if (offset != qfn.position()) {
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* checkpoint = nullptr) const override {
+    auto& qfn = state.As<QwenFlashNextTextRunnerState>();
+    if (offset != qfn.CheckpointPosition()) {
       throw std::logic_error(
           "Qwen3.8-Flash-Next prefill offset does not match retained state");
     }
@@ -618,27 +546,43 @@ public:
     const std::size_t remaining = prompt.size() - offset;
     // A step whose budget allows more than a narrow pass (nothing decodes
     // beside it) takes a wide pass when its scratch can be mapped now.
-    const std::size_t consumed = StepTokens(
-        offset, max_input_tokens, remaining,
-        StepCapacity(remaining, max_input_tokens, state.lone_prefill()));
+    const std::size_t consumed = PrefillRows(
+        offset, remaining, max_input_tokens,
+        checkpoint
+            ? StepThrough(remaining, max_input_tokens, state.lone_prefill())
+            : StepCapacity(remaining, max_input_tokens, state.lone_prefill()),
+        std::max(1u, model_->config().compress_ratio));
     const std::size_t next_position = offset + consumed;
     const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
-    // The next step most likely takes the same budget; its n-gram rows are
-    // read during this one and used for the tokens it shares. A step ending
-    // at a cache frontier continues into the pool's lookahead.
-    const auto rest = next_position == prompt.size()
-                          ? state.prefill_lookahead()
-                          : prompt.subspan(next_position);
-    const std::size_t after = rest.size();
-    const auto next = QwenFlashNextEngineTokens(rest.subspan(
-        0, std::min<std::size_t>(
-               {max_input_tokens, after,
-                StepCapacity(after, max_input_tokens, state.lone_prefill())})));
-    std::string error;
-    qfn.session().SetDynamicPromptLength(prompt.size());
-    if (!qfn.session().Sync(prefix, &error, next)) {
-      qfn.set_position(0);
-      throw std::runtime_error("Qwen3.8-Flash-Next prefill failed: " + error);
+    if (checkpoint) {
+      qfn.session().SetDynamicPromptLength(prompt.size());
+      try {
+        qfn.adapter().PrefillThrough(
+            qfn.slot(), prefix,
+            static_cast<std::uint32_t>(checkpoint->position),
+            checkpoint->capture);
+      } catch (...) {
+        qfn.set_position(0);
+        throw;
+      }
+    } else {
+      // The next step most likely takes the same budget; its n-gram rows are
+      // read during this one and used for the tokens it shares. A step ending
+      // at a cache frontier continues into the pool's lookahead.
+      const auto rest = next_position == prompt.size()
+                            ? state.prefill_lookahead()
+                            : prompt.subspan(next_position);
+      const std::size_t after = rest.size();
+      const auto next = QwenFlashNextEngineTokens(rest.subspan(
+          0, std::min<std::size_t>({max_input_tokens, after,
+                                    StepCapacity(after, max_input_tokens,
+                                                 state.lone_prefill())})));
+      std::string error;
+      qfn.session().SetDynamicPromptLength(prompt.size());
+      if (!qfn.session().Sync(prefix, &error, next)) {
+        qfn.set_position(0);
+        throw std::runtime_error("Qwen3.8-Flash-Next prefill failed: " + error);
+      }
     }
     qfn.set_position(next_position);
     return {
@@ -651,10 +595,11 @@ public:
       const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t budget,
       std::size_t boundary) const override {
-    const auto& qfn = RequireQwenFlashNextState(state);
-    const auto consumed = StepTokens(
-        offset, budget, prompt.size() - offset,
-        StepThrough(prompt.size() - offset, budget, state.lone_prefill()));
+    const auto& qfn = state.As<QwenFlashNextTextRunnerState>();
+    const auto consumed = PrefillRows(
+        offset, prompt.size() - offset, budget,
+        StepThrough(prompt.size() - offset, budget, state.lone_prefill()),
+        std::max(1u, model_->config().compress_ratio));
     if (boundary <= offset + 1 || boundary >= offset + consumed ||
         offset + consumed - boundary > model_->PrefillCheckpointTail())
       return std::nullopt;
@@ -663,55 +608,23 @@ public:
     return bytes ? std::optional<std::size_t>(bytes) : std::nullopt;
   }
 
-  [[nodiscard]] TextPrefillStep PrefillThrough(
-      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t budget, std::size_t boundary,
-      std::unique_ptr<TextRunnerSnapshot>* checkpoint,
-      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& capture)
-      const override {
-    auto& qfn = RequireQwenFlashNextState(state);
-    if (!checkpoint || !capture || offset != qfn.position())
-      throw std::logic_error("invalid component in-pass checkpoint request");
-    const auto consumed = StepTokens(
-        offset, budget, prompt.size() - offset,
-        StepThrough(prompt.size() - offset, budget, state.lone_prefill()));
-    const auto next_position = offset + consumed;
-    const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
-    double capture_ms = 0;
-    qfn.session().SetDynamicPromptLength(prompt.size());
-    try {
-      qfn.adapter().PrefillThrough(
-          qfn.slot(), prefix, static_cast<std::uint32_t>(boundary), [&] {
-            const auto started = std::chrono::steady_clock::now();
-            try {
-              *checkpoint = capture();
-            } catch (...) {
-              // Optional retention may refuse; the complete live prefill is
-              // valid.
-              checkpoint->reset();
-            }
-            capture_ms += std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - started)
-                              .count();
-          });
-    } catch (...) {
-      qfn.set_position(0);
-      throw;
-    }
-    qfn.set_position(next_position);
-    return {.consumed_tokens = consumed,
-            .decode_ready = next_position == prompt.size(),
-            .checkpoint_ms = capture_ms};
-  }
-
   // The engine stops before committing EOS when the request enables it.
   // Every returned token is committed work and is emitted exactly once.
-  void ResolveStepTokens(
-      QwenFlashNextTextRunnerState&, bool engine_stopped,
-      std::span<const std::int32_t> tokens, TextDecodeStep* step,
-      const QwenFlashNextSession::DecodeResult& decoded) const {
-    step->stop = engine_stopped;
+  void FinishVerification(QwenFlashNextTextRunnerState& state,
+                          const QwenFlashNextSession::SpeculativeStats& before,
+                          const QwenFlashNextSession::DecodeResult& decoded,
+                          TextDecodeStep* step) const {
+    state.set_position(state.session().Position());
+    const auto stats = state.session().Statistics();
+    step->draft_rounds = stats.cycles - before.cycles;
+    step->draft_tokens = stats.drafted - before.drafted;
+    step->draft_accepted_tokens = stats.accepted - before.accepted;
+    step->lookup_tokens = stats.lookup - before.lookup;
+    step->lookup_accepted_tokens =
+        stats.lookup_accepted - before.lookup_accepted;
+    step->stop = decoded.stop;
     step->terminal_logprobs = decoded.terminal_logprobs;
+    const auto& tokens = decoded.tokens;
     step->selections.reserve(tokens.size());
     for (const std::int32_t token : tokens) {
       step->selections.push_back({
@@ -728,8 +641,8 @@ public:
 
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    auto& qfn = RequireQwenFlashNextState(state);
-    if (qfn.position() >= max_context_) {
+    auto& qfn = state.As<QwenFlashNextTextRunnerState>();
+    if (qfn.CheckpointPosition() >= max_context_) {
       return {.stop = true, .piece = {}};
     }
     const auto logits = qfn.session().Logits();
@@ -738,14 +651,10 @@ public:
           "Qwen3.8-Flash-Next token selection has no logits");
     }
     const auto logical = model_->config().GenerationVocabSize();
-    const auto token =
-        static_cast<std::int32_t>(sampler.Sample(logits.first(logical)));
-    const bool stop = EndsTurn(qfn, *model_, token);
-    return {.stop = stop,
-            .token = static_cast<TextRunnerToken>(token),
-            .piece = stop ? std::string{} : model_->TokenText(token),
-            .logprobs = sampling::CollectLogprobs(
-                logits, token, sampler.config().logprobs, logical)};
+    return SampleLogits(
+        state, sampler, logits.first(logical), logits, logical,
+        [&](auto id) { return model_->IsStopToken(id); },
+        [&](auto id) { return model_->TokenText(id); });
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
@@ -754,35 +663,26 @@ public:
       throw std::invalid_argument(
           "Qwen3.8-Flash-Next token ID exceeds engine range");
     }
-    auto& qfn = RequireQwenFlashNextState(state);
+    auto& qfn = state.As<QwenFlashNextTextRunnerState>();
     std::string error;
     if (!qfn.session().Evaluate(static_cast<std::int32_t>(token), &error)) {
       throw std::runtime_error("Qwen3.8-Flash-Next decode failed: " + error);
     }
-    qfn.set_position(qfn.position() + 1);
+    qfn.set_position(qfn.CheckpointPosition() + 1);
   }
 
-  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
-      TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    return SelectNext(state, sampler);
-  }
-
-  [[nodiscard]] TextDecodeStep DecodeStep(
-      TextRunnerState& state, std::size_t max_tokens,
-      sampling::SamplerState& sampler) const override {
-    if (!use_mtp_ || max_tokens == 1) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
-    }
+  TextDecodeStep VerifyOne(const TextRunnerDecode& lane,
+                           sampling::SamplerState& working_sampler) const {
+    const auto max_tokens = lane.max_tokens;
     if (max_tokens == 0) {
       throw std::invalid_argument(
           "Qwen3.8-Flash-Next MTP decode budget must be at least one token");
     }
-    auto& qfn = RequireQwenFlashNextState(state);
-    if (qfn.position() >= max_context_) {
+    auto& qfn = lane.state.get().As<QwenFlashNextTextRunnerState>();
+    if (qfn.CheckpointPosition() >= max_context_) {
       return {.selections = {}, .stop = true};
     }
     const auto stats_before = qfn.session().Statistics();
-    sampling::SamplerState working_sampler = sampler;
     QwenFlashNextSession::DecodeResult decoded;
     std::string error;
     // Use the same request policy as SelectNext and the batched MTP path.
@@ -799,17 +699,9 @@ public:
     }
     // The pool accepts the returned tokens once. Publish the RNG and residual
     // draw so the next batch retains the rejection-conditioned distribution.
-    sampler.CopyDrawStateFrom(working_sampler);
+    lane.sampler.get().CopyDrawStateFrom(working_sampler);
     TextDecodeStep step;
-    ResolveStepTokens(qfn, decoded.stop, decoded.tokens, &step, decoded);
-    qfn.set_position(qfn.session().Position());
-    const auto stats_after = qfn.session().Statistics();
-    step.draft_rounds = stats_after.cycles - stats_before.cycles;
-    step.draft_tokens = stats_after.drafted - stats_before.drafted;
-    step.draft_accepted_tokens = stats_after.accepted - stats_before.accepted;
-    step.lookup_tokens = stats_after.lookup - stats_before.lookup;
-    step.lookup_accepted_tokens =
-        stats_after.lookup_accepted - stats_before.lookup_accepted;
+    FinishVerification(qfn, stats_before, decoded, &step);
     return step;
   }
 
@@ -820,51 +712,48 @@ public:
     }
     std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
     std::vector<QwenFlashNextSession::AdvanceRequest> requests;
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max())) {
-        throw std::invalid_argument("Flash-Next token exceeds engine range");
-      }
-      requests.push_back(
-          {&RequireQwenFlashNextState(advance.state.get()).session(),
-           static_cast<std::int32_t>(advance.token),
-           &outcomes[requests.size()]});
-    }
-    std::string error;
-    (void)QwenFlashNextSession::EvaluateBatch(requests, &error);
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      const auto& advance = advances[i];
-      if (!outcomes[i].completed) {
-        auto failure = std::make_exception_ptr(std::runtime_error(
-            "Flash-Next advance failed: " + outcomes[i].error));
-        if (!advance.failure)
-          std::rethrow_exception(failure);
-        *advance.failure = failure;
-        continue;
-      }
-      auto& state = RequireQwenFlashNextState(advance.state.get());
-      state.set_position(state.session().Position());
-    }
+    requests.reserve(advances.size());
+    RunAdvanceBatch(
+        advances,
+        [&](std::size_t i, const TextRunnerAdvance& lane) {
+          if (lane.token > static_cast<TextRunnerToken>(
+                               std::numeric_limits<std::int32_t>::max()))
+            throw std::invalid_argument(
+                "Flash-Next token exceeds engine range");
+          auto& state = lane.state.get().As<QwenFlashNextTextRunnerState>();
+          requests.push_back({&state.session(),
+                              static_cast<std::int32_t>(lane.token),
+                              &outcomes[i]});
+        },
+        [&] { (void)QwenFlashNextSession::EvaluateBatch(requests); },
+        [&](std::size_t row, const TextRunnerAdvance& lane) {
+          const auto& outcome = *requests[row].outcome;
+          if (!outcome.completed)
+            throw std::runtime_error("Flash-Next advance failed: " +
+                                     outcome.error);
+          auto& state = lane.state.get().As<QwenFlashNextTextRunnerState>();
+          state.set_position(state.session().Position());
+        });
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || !use_mtp_) {
-      return TextModelRunner::DecodeBatch(decodes);
+  void Verify(std::span<const TextRunnerDecode> decodes,
+              std::span<sampling::SamplerState> samplers,
+              std::span<TextDecodeStep> steps) const override {
+    if (decodes.size() == 1) {
+      steps.front() = VerifyOne(decodes.front(), samplers.front());
+      return;
     }
     const auto count = decodes.size();
-    std::vector<sampling::SamplerState> samplers;
     std::vector<QwenFlashNextSession::DecodeResult> results(count);
     std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
     std::vector<QwenFlashNextSession::SpeculativeStats> before;
     std::vector<QwenFlashNextSession::DecodeRequest> requests;
-    samplers.reserve(count);
     before.reserve(count);
     requests.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+      auto& state = decodes[i].state.get().As<QwenFlashNextTextRunnerState>();
       auto& session = state.session();
-      auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
+      auto& sampler = samplers[i];
       before.push_back(session.Statistics());
       requests.push_back({&session, decodes[i].max_tokens, &sampler,
                           &results[i], state.stop_at_eos(), &outcomes[i]});
@@ -874,45 +763,27 @@ public:
     const auto active_count = static_cast<std::size_t>(std::count_if(
         results.begin(), results.end(),
         [](const auto& result) { return !result.tokens.empty(); }));
-    std::vector<TextDecodeStep> steps(count);
     for (std::size_t i = 0; i < count; ++i) {
       if (!outcomes[i].completed) {
         steps[i].failure = std::make_exception_ptr(
             std::runtime_error("Flash-Next MTP failed: " + outcomes[i].error));
         continue;
       }
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+      auto& state = decodes[i].state.get().As<QwenFlashNextTextRunnerState>();
       decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
-      state.set_position(state.session().Position());
       auto& step = steps[i];
-      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step,
-                        results[i]);
+      FinishVerification(state, before[i], results[i], &step);
       if (active_count > 1 && !results[i].tokens.empty()) {
         step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
                                .physical_width = active_count};
       }
-      const auto stats = state.session().Statistics();
-      step.draft_rounds = stats.cycles - before[i].cycles;
-      step.draft_tokens = stats.drafted - before[i].drafted;
-      step.draft_accepted_tokens = stats.accepted - before[i].accepted;
-      // A request whose peers dropped out runs a single-session step,
-      // which can use prompt lookup.
-      step.lookup_tokens = stats.lookup - before[i].lookup;
-      step.lookup_accepted_tokens =
-          stats.lookup_accepted - before[i].lookup_accepted;
     }
-    return steps;
-  }
-
-  [[nodiscard]] std::size_t CheckpointPosition(
-      const TextRunnerState& state) const override {
-    return RequireQwenFlashNextState(state).position();
   }
 
   [[nodiscard]] TextRunnerNgramRows NgramRows(
       const TextRunnerState& state) const override {
     const auto totals =
-        RequireQwenFlashNextState(state).session().NgramRowTotals();
+        state.As<QwenFlashNextTextRunnerState>().session().NgramRowTotals();
     return {totals.rows, totals.dedup_rows, totals.cache_hits,
             totals.disk_reads};
   }
@@ -991,21 +862,6 @@ private:
   mutable std::uint64_t logged_wide_maps_{0};
   mutable std::uint64_t logged_wide_refusals_{0};
   mutable std::string logged_wide_refused_;
-  /// Tokens one prefill step takes from `offset`. A step the pass capacity
-  /// ends before the prompt stops on a selection block (prefill_alignment),
-  /// as the serving runner ends budget-limited ones, so the next step
-  /// continues the prompt exactly from an unaligned reused frontier too.
-  [[nodiscard]] std::size_t StepTokens(std::size_t offset, std::size_t budget,
-                                       std::size_t remaining,
-                                       std::size_t capacity) const noexcept {
-    auto count = std::min({budget, remaining, capacity});
-    const std::size_t ratio =
-        std::max<std::uint32_t>(1, model_->config().compress_ratio);
-    if (const auto over = (offset + count) % ratio;
-        count < remaining && count > over)
-      count -= over;
-    return count;
-  }
   std::shared_ptr<RequestMemoryBudget> image_memory_ =
       std::make_shared<RequestMemoryBudget>();
   std::shared_ptr<QwenFlashNextModel> model_;

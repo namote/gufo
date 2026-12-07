@@ -1,7 +1,7 @@
 // Component cache prompt alignment: the text matching that aligns a
 // prompt to the live frontier it continues.
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/component_text_cache_impl.hpp"
+#include "src/core/text/component_text_cache.hpp"
+#include "src/core/text/component_text_cache_impl.hpp"
 
 namespace gufo::server {
 

@@ -1,5 +1,5 @@
-#ifndef GUFO_SERVER_SNAPSHOT_POOL_HPP_
-#define GUFO_SERVER_SNAPSHOT_POOL_HPP_
+#ifndef GUFO_CORE_TEXT_SNAPSHOT_POOL_HPP_
+#define GUFO_CORE_TEXT_SNAPSHOT_POOL_HPP_
 
 #include <algorithm>
 #include <chrono>

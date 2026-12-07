@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/runner_pool.hpp"
 
 namespace gufo::server {
 

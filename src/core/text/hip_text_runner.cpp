@@ -2,6 +2,22 @@
 
 namespace gufo::server {
 
+TextRunnerResourceClaim HipSessionClaim(TextRunnerResourceClaim claim,
+                                        bool device_snapshots) {
+  std::size_t available = 0, total = 0;
+  if (hipMemGetInfo(&available, &total) == hipSuccess)
+    claim.state_capacity_bytes = available;
+  const auto ceiling = device_snapshots && claim.state_capacity_bytes
+                           ? available
+                           : std::numeric_limits<std::size_t>::max();
+  claim.retained_snapshot_capacity_bytes =
+      std::min(HostSnapshotBudgetBytes(), ceiling);
+  claim.retained_snapshot_ceiling_bytes =
+      std::min(HostSnapshotCeilingBytes(), ceiling);
+  claim.requires_device_runtime_lock = true;
+  return claim;
+}
+
 std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     std::unique_ptr<cache::Adapter> adapter,
     std::function<std::size_t()> pending_memory) {

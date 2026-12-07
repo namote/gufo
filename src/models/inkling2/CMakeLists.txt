@@ -55,9 +55,6 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_inkling2_hip PUBLIC
     gufo_inkling2 gufo_core gufo_cache gufo_cache_hip hip::host)
 
-  # The text runner on the server's TextModelRunner contract. Its base
-  # class and pool live in the serving sources, so only the targets that
-  # compile them (gufo and the serving tests) link it.
   add_library(gufo_inkling2_runner STATIC runner.cpp)
   target_link_libraries(gufo_inkling2_runner PUBLIC gufo_inkling2_hip)
 endif()
@@ -110,16 +107,10 @@ if (BUILD_TESTING)
 
   add_executable(inkling2_framing_test tests/framing_test.cpp)
   target_link_libraries(inkling2_framing_test PRIVATE gufo_inkling2)
-  # The runner descriptor against the server's pool validation and a
-  # component-cache fake (the serving sources, as component_text_cache_test).
+  # Validate the descriptor with the runtime pool and a component-cache fake.
   add_executable(inkling2_descriptor_test
-    tests/descriptor_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
-  target_link_libraries(inkling2_descriptor_test PRIVATE gufo_cache_fake
+    tests/descriptor_test.cpp)
+  target_link_libraries(inkling2_descriptor_test PRIVATE gufo_inkling2 gufo_cache_fake
     gufo_core gufo_logging)
   target_include_directories(inkling2_descriptor_test PRIVATE
     ${PROJECT_SOURCE_DIR})
@@ -132,12 +123,7 @@ if (BUILD_TESTING)
     tests/cache/cache_tree_test.cpp
     tests/cache/fake_engine.cpp
     tests/cache/memfd_pages.cpp
-    cache_adapter.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp)
+    cache_adapter.cpp)
   target_link_libraries(inkling2_cache_tree_test PRIVATE gufo_inkling2
     gufo_cache_fake gufo_core gufo_logging)
   target_include_directories(inkling2_cache_tree_test PRIVATE

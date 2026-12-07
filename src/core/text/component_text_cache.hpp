@@ -1,5 +1,5 @@
-#ifndef GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
-#define GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
+#ifndef GUFO_CORE_TEXT_COMPONENT_TEXT_CACHE_HPP_
+#define GUFO_CORE_TEXT_COMPONENT_TEXT_CACHE_HPP_
 
 #include <chrono>
 #include <functional>
@@ -10,8 +10,8 @@
 #include "src/cache/component_resources.hpp"
 #include "src/cache/continuation_types.hpp"
 #include "src/cache/streaming.hpp"
-#include "src/cli/serve/component_cache_metrics.hpp"
-#include "src/cli/serve/text_publication_wait.hpp"
+#include "src/core/text/component_cache_metrics.hpp"
+#include "src/core/text/text_publication_wait.hpp"
 
 namespace gufo::server {
 class TextModelRunner;

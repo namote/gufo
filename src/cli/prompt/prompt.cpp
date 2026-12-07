@@ -281,7 +281,7 @@ std::string GenerateResponse(PromptModel& model, const PromptOptions& options,
       offset = count;
     } else
       state.Invalidate();
-  } else if (runner.CheckpointPosition(state))
+  } else if (state.CheckpointPosition())
     state.Invalidate();
   runner.SetPromptContext(state, prompt->context);
   if (options.verbose)
@@ -350,7 +350,7 @@ std::string GenerateResponse(PromptModel& model, const PromptOptions& options,
   model.retained = prompt->tokens;
   model.retained.insert(model.retained.end(), generated.begin(),
                         generated.end());
-  const auto position = runner.CheckpointPosition(state);
+  const auto position = state.CheckpointPosition();
   if (position <= model.retained.size())
     model.retained.resize(position);
   else

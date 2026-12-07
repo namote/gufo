@@ -2,13 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "src/cache/adapter.hpp"
-#include "src/cache/component_resources.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/speculative/draft_policy.hpp"
@@ -54,12 +51,6 @@ struct Inkling2RunnerOptions {
   /// configured; empty otherwise (checkpoints then stay in this process).
   std::string model_artifact_fingerprint;
   std::string draft_model_artifact_fingerprint;
-  /// The server's HIP component-cache backing (snapshot arenas, staging,
-  /// transfer streams) for an adapter: inference_backend.cpp's
-  /// CreateHipComponentCacheResources.
-  std::function<std::unique_ptr<server::ComponentCacheResources>(
-      std::unique_ptr<cache::Adapter>)>
-      make_cache_resources;
 };
 
 /// The context to serve without --context (state_budget.hpp

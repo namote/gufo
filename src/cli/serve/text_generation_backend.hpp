@@ -15,13 +15,13 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/chat/request.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
+#include "src/core/text/component_cache_metrics.hpp"
 #include "src/core/text/profile.hpp"
 #include "src/core/text/request_too_large.hpp"
 #include "src/core/text_sampling_defaults.hpp"

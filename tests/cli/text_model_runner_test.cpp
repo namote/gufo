@@ -1,5 +1,3 @@
-#include "src/cli/serve/text_model_runner.hpp"
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -22,6 +20,7 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/core/text/runner_pool.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "tests/cli/fake_text_cache.hpp"
@@ -46,7 +45,6 @@ using gufo::server::TextRunnerAdvance;
 using gufo::server::TextRunnerCapabilities;
 using gufo::server::TextRunnerDescriptor;
 using gufo::server::TextRunnerDiskCacheOptions;
-using gufo::server::TextRunnerMeasuredResources;
 using gufo::server::TextRunnerPool;
 using gufo::server::TextRunnerResourceClaim;
 using gufo::server::TextRunnerState;
@@ -75,13 +73,11 @@ struct FakeStats {
 
 class FakeState final : public TextRunnerState {
 public:
-  FakeState(std::shared_ptr<FakeStats> stats, std::size_t measured_bytes,
-            FakeFrontier& state)
+  FakeState(std::shared_ptr<FakeStats> stats, FakeFrontier& state)
       : position(state.position),
         decode_count(state.decode_count),
         frontier(state.frontier),
-        stats_(std::move(stats)),
-        measured_bytes_(measured_bytes) {}
+        stats_(std::move(stats)) {}
 
   void SetCancellationCheck(const CancellationCheck& is_cancelled) override {
     cancellation_armed = static_cast<bool>(is_cancelled);
@@ -94,19 +90,14 @@ public:
 
   bool cancellation_armed{false};
 
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return position;
+  }
   void Invalidate() noexcept override {
     ++stats_->invalidations;
     position = 0;
     decode_count = 0;
     frontier.reset();
-  }
-
-  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
-      const noexcept override {
-    return {
-        .per_request_state_bytes = measured_bytes_,
-        .temporary_scratch_bytes = 16,
-    };
   }
 
   std::size_t& position;
@@ -115,7 +106,6 @@ public:
 
 private:
   std::shared_ptr<FakeStats> stats_;
-  std::size_t measured_bytes_;
 };
 
 FakeState& RequireFakeState(TextRunnerState& state) {
@@ -136,13 +126,17 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
 
 class FakeRunner : public TextModelRunner {
 public:
-  FakeRunner(std::shared_ptr<FakeStats> stats, std::size_t measured_bytes = 64,
+  using TextModelRunner::RunAdvanceBatch;
+
+  FakeRunner(std::shared_ptr<FakeStats> stats,
              std::size_t state_capacity_bytes = 256,
              std::size_t retained_snapshot_capacity_bytes = 256)
       : stats_(std::move(stats)),
-        measured_bytes_(measured_bytes),
         state_capacity_bytes_(state_capacity_bytes),
-        retained_snapshot_capacity_bytes_(retained_snapshot_capacity_bytes) {}
+        retained_snapshot_capacity_bytes_(retained_snapshot_capacity_bytes) {
+    plans_.insert(plans_.end(), {{TextExecutionPlanKind::kBatched, 2},
+                                 {TextExecutionPlanKind::kBatched, 4}});
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -166,23 +160,6 @@ public:
         .retained_snapshot_capacity_bytes = retained_snapshot_capacity_bytes_,
         .retained_snapshot_ceiling_bytes = retained_snapshot_ceiling_bytes,
         .requires_device_runtime_lock = false,
-    };
-  }
-
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {
-        {
-            .kind = TextExecutionPlanKind::kSerial,
-            .physical_width = 1,
-        },
-        {
-            .kind = TextExecutionPlanKind::kBatched,
-            .physical_width = 2,
-        },
-        {
-            .kind = TextExecutionPlanKind::kBatched,
-            .physical_width = 4,
-        },
     };
   }
 
@@ -222,14 +199,9 @@ public:
     adapter->restored = [s = stats_] { ++s->snapshot_restores; };
     return gufo::server::testing::FakeTextResources(std::move(adapter));
   }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    if (RequireFakeState(state).position != position)
-      throw std::logic_error("fake state and cache position disagree");
-  }
   std::unique_ptr<TextRunnerState> BindComponentState(
       gufo::cache::Adapter&, gufo::cache::Slot& slot) const override {
-    return std::make_unique<FakeState>(stats_, measured_bytes_,
+    return std::make_unique<FakeState>(stats_,
                                        static_cast<FakeTextSlot&>(slot).state);
   }
 
@@ -245,7 +217,8 @@ public:
 
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* = nullptr) const override {
     auto& fake = RequireFakeState(state);
     if (offset != fake.position || offset >= prompt.size()) {
       throw std::logic_error("invalid fake prefill position");
@@ -307,14 +280,8 @@ public:
     }
   }
 
-  [[nodiscard]] std::size_t CheckpointPosition(
-      const TextRunnerState& state) const override {
-    return RequireFakeState(state).position;
-  }
-
 protected:
   std::shared_ptr<FakeStats> stats_;
-  std::size_t measured_bytes_;
   std::size_t state_capacity_bytes_;
   std::size_t retained_snapshot_capacity_bytes_;
 
@@ -474,11 +441,46 @@ void TestBatchedAdvancePreservesIndependentRequests() {
   second.Invalidate();
 }
 
+void TestPartialBatchAdvance() {
+  auto stats = std::make_shared<FakeStats>();
+  FakeRunner runner(stats);
+  FakeFrontier a, b, c;
+  FakeState first(stats, a), middle(stats, b), last(stats, c);
+  std::array<std::exception_ptr, 3> failures{};
+  const std::array<TextRunnerAdvance, 3> lanes{{{first, 10, &failures[0]},
+                                                {middle, 11, &failures[1]},
+                                                {last, 12, &failures[2]}}};
+  for (bool fail_pass : {false, true}) {
+    failures = {};
+    std::vector<TextRunnerToken> committed;
+    runner.RunAdvanceBatch(
+        lanes,
+        [](std::size_t index, const TextRunnerAdvance&) {
+          if (index == 1)
+            throw std::invalid_argument("unready lane");
+        },
+        [fail_pass] {
+          if (fail_pass)
+            throw std::runtime_error("pass failed");
+        },
+        [&](std::size_t row, const TextRunnerAdvance& lane) {
+          Expect(row == committed.size(), "surviving rows are contiguous");
+          committed.push_back(lane.token);
+        });
+    Expect(failures[1] && bool(failures[0]) == fail_pass &&
+               bool(failures[2]) == fail_pass,
+           "failures belong to participating lanes");
+    Expect(fail_pass ? committed.empty()
+                     : committed == std::vector<TextRunnerToken>{10, 12},
+           "only surviving rows of a successful pass commit");
+  }
+}
+
 void TestResourceClaimsAreValidatedBeforeAllocation() {
   auto stats = std::make_shared<FakeStats>();
   std::string message;
   try {
-    auto runner = std::make_shared<FakeRunner>(stats, 64, 159);
+    auto runner = std::make_shared<FakeRunner>(stats, 159);
     TextRunnerPool pool(runner, 2);
   } catch (const std::invalid_argument& error) {
     message = error.what();
@@ -497,7 +499,7 @@ void TestMultipleRunnerAdmissionAndCacheIsolation() {
   auto stats = std::make_shared<FakeStats>();
   std::size_t pending = 0;
   const auto runner = [&](std::size_t free) {
-    return std::make_shared<FakeRunner>(stats, 64, free);
+    return std::make_shared<FakeRunner>(stats, free);
   };
   // A separate allocation consumes free memory during load. Its bytes do
   // not belong to this model's slots and cannot offset this model's claim.
@@ -557,7 +559,8 @@ public:
   }
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* = nullptr) const override {
     armed_during_prefill.push_back(RequireFakeState(state).cancellation_armed);
     return SnapshotRunner::Prefill(state, prompt, offset, max_input_tokens);
   }
@@ -567,7 +570,7 @@ public:
 class InterruptedPrefillRunner final : public SnapshotRunner {
 public:
   InterruptedPrefillRunner(std::shared_ptr<FakeStats> stats, bool& cancelled)
-      : SnapshotRunner(std::move(stats), 64, 256, 1), cancelled_(cancelled) {}
+      : SnapshotRunner(std::move(stats), 256, 1), cancelled_(cancelled) {}
   TextRunnerDescriptor Descriptor() const override {
     auto descriptor = SnapshotRunner::Descriptor();
     descriptor.capabilities.partial_prefill_retention = true;
@@ -576,8 +579,8 @@ public:
   }
   TextPrefillStep Prefill(TextRunnerState& state,
                           std::span<const TextRunnerToken> prompt,
-                          std::size_t offset,
-                          std::size_t max_input_tokens) const override {
+                          std::size_t offset, std::size_t max_input_tokens,
+                          const PrefillCheckpoint* = nullptr) const override {
     if (!offset)
       return SnapshotRunner::Prefill(state, prompt, offset, max_input_tokens);
     armed = RequireFakeState(state).cancellation_armed;
@@ -660,7 +663,7 @@ void TestCancelledPrefillRetainsCompletedChunks() {
   for (const bool retains : {false, true}) {
     auto stats = std::make_shared<FakeStats>();
     const auto partial =
-        std::make_shared<PartialRetentionRunner>(stats, 64, 256, 1);
+        std::make_shared<PartialRetentionRunner>(stats, 256, 1);
     std::shared_ptr<TextModelRunner> runner =
         retains ? std::static_pointer_cast<TextModelRunner>(partial)
                 : std::make_shared<SnapshotRunner>(stats);
@@ -1030,15 +1033,16 @@ void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
 // TestProviderToolDialectSelection).
 void TestInkling2ConstrainedRequests() {
   using Constraint = gufo::sampling::JsonConstraint;
-  using Initial = gufo::server::TextGenerationBackend::InitialOutputState;
+  using Initial = gufo::server::OutputPhase;
   class InklingRunner final : public FakeRunner {
   public:
     InklingRunner(bool markers, Initial initial)
-        : FakeRunner(std::make_shared<FakeStats>()),
-          markers_(markers),
-          initial_(initial) {}
-    Constraint::ToolFormat ToolFormat() const override {
-      return Constraint::ToolFormat::kJsonBlocks;
+        : FakeRunner(std::make_shared<FakeStats>()), initial_(initial) {
+      tool_format_ = Constraint::ToolFormat::kJsonBlocks;
+      if (markers)
+        reasoning_markup_ = ReasoningGrammarMarkup{
+            "<|content_thinking|>",
+            "<|end_message|><|message_model|><|content_text|>"};
     }
     std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
     BuildConstraintVocabulary() const override {
@@ -1051,17 +1055,8 @@ void TestInkling2ConstrainedRequests() {
     Initial InitialOutputState(const ChatRequest&) const override {
       return initial_;
     }
-    std::optional<ReasoningGrammarMarkup> ReasoningGrammarMarkers(
-        const ChatRequest&) const override {
-      if (!markers_)
-        return std::nullopt;
-      return ReasoningGrammarMarkup{
-          "<|content_thinking|>",
-          "<|end_message|><|message_model|><|content_text|>"};
-    }
 
   private:
-    bool markers_;
     Initial initial_;
   };
   const auto accepts = [](const Constraint& grammar, std::string_view text) {
@@ -1174,9 +1169,8 @@ void TestServerInstructionsAreFraming() {
   class ConstraintRunner final : public FakeRunner {
   public:
     explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format)
-        : FakeRunner(std::make_shared<FakeStats>()), format_(format) {}
-    gufo::sampling::JsonConstraint::ToolFormat ToolFormat() const override {
-      return format_;
+        : FakeRunner(std::make_shared<FakeStats>()) {
+      tool_format_ = format;
     }
     std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
     BuildConstraintVocabulary() const override {
@@ -1186,9 +1180,6 @@ void TestServerInstructionsAreFraming() {
                 std::string(1, static_cast<char>(id)), false};
           });
     }
-
-  private:
-    gufo::sampling::JsonConstraint::ToolFormat format_;
   };
   // Only runners without a native call syntax use the JSON envelope and its
   // instruction; a native runner never switches syntax for a schema (#383).
@@ -1428,13 +1419,13 @@ void TestReasoningBudgetIncludesAssistantPrefix() {
   class ReasoningRunner final : public FakeRunner {
   public:
     ReasoningRunner() : FakeRunner(std::make_shared<FakeStats>()) {}
-    std::vector<TextRunnerToken> TokenizeControl(
+    std::vector<TextRunnerToken> Tokenize(
         std::string_view text) const override {
       if (text == "<think>")
         return {10};
       if (text == "</think>")
         return {11};
-      return {};
+      return FakeRunner::Tokenize(text);
     }
   } runner;
   const std::vector<TextRunnerToken> prompt{5, 10, 1, 2, 3};
@@ -1467,6 +1458,7 @@ int main() {
   TestAbandonedRequestRollsBackState();
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
+  TestPartialBatchAdvance();
   TestResourceClaimsAreValidatedBeforeAllocation();
   TestMultipleRunnerAdmissionAndCacheIsolation();
   TestMeminfoAvailableExcludesFreeCma();

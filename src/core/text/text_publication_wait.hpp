@@ -1,5 +1,5 @@
-#ifndef GUFO_SERVER_TEXT_PUBLICATION_WAIT_HPP_
-#define GUFO_SERVER_TEXT_PUBLICATION_WAIT_HPP_
+#ifndef GUFO_CORE_TEXT_TEXT_PUBLICATION_WAIT_HPP_
+#define GUFO_CORE_TEXT_TEXT_PUBLICATION_WAIT_HPP_
 
 #include <algorithm>
 #include <array>
@@ -136,4 +136,4 @@ private:
 }  // namespace detail
 }  // namespace gufo::server
 
-#endif  // GUFO_SERVER_TEXT_PUBLICATION_WAIT_HPP_
+#endif  // GUFO_CORE_TEXT_TEXT_PUBLICATION_WAIT_HPP_

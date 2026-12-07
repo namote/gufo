@@ -2193,8 +2193,7 @@ struct TextGenerationScheduler::Impl {
       try {
         const auto& runner = runner_pool->runner();
         for (const auto end : runner.ReasoningBudgetTags().ends)
-          if (const auto tokens = runner.TokenizeControl(end);
-              tokens.size() == 1)
+          if (const auto tokens = runner.Tokenize(end); tokens.size() == 1)
             ends.push_back(tokens.front());
       } catch (const std::exception&) {
         // A runner that cannot tokenize its tags leaves the phase open.
@@ -3198,14 +3197,6 @@ struct TextGenerationScheduler::Impl {
           multi_token_decode && resident_count > 1 && !prefilling.empty() &&
           runner_pool->SelectDecodePlan(resident_count).kind ==
               TextExecutionPlanKind::kBatched;
-      if (preparing_multi_token_batch) {
-        for (const auto& pending : prefilling) {
-          pending->runner_request.PrepareBatchExecution();
-        }
-        for (const auto& ready : decoding) {
-          ready->runner_request.PrepareBatchExecution();
-        }
-      }
       // Give simultaneous new requests one bounded chunk to form their first
       // batch. Once decoding starts, every due decoder runs before more
       // prefill.

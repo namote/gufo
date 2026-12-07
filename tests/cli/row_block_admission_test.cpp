@@ -2,7 +2,7 @@
 #include <iostream>
 #include <stdexcept>
 
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/runner_pool.hpp"
 
 namespace {
 void Require(bool ok) {

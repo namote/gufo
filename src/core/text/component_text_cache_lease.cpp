@@ -1,7 +1,7 @@
 // Component cache lease API: lookup results, snapshot capture and
 // publication, commit and invalidation.
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/cli/serve/component_text_cache_impl.hpp"
+#include "src/core/text/component_text_cache.hpp"
+#include "src/core/text/component_text_cache_impl.hpp"
 
 namespace gufo::server {
 

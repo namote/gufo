@@ -307,7 +307,6 @@ struct FakeControl {
   std::atomic<std::size_t> decode_calls{0};
   std::mutex decode_residents_mutex;
   std::vector<std::size_t> decode_residents;  ///< per multi-token DecodeStep
-  std::atomic<std::size_t> batch_preparations{0};
   std::atomic<std::int64_t> first_request_advance_ns{0};
   bool incremental_prefill{true};
   std::size_t prefill_capacity{std::numeric_limits<std::size_t>::max()};
@@ -375,6 +374,14 @@ public:
       row_blocks.insert(row_blocks.end(), fresh.begin(), fresh.end());
     }
   }
+  [[nodiscard]] std::size_t CheckpointPosition() const override {
+    return position;
+  }
+  void ReconcileCheckpoint(std::size_t restored) override {
+    if (control_->on_admission)
+      control_->on_admission();
+    TextRunnerState::ReconcileCheckpoint(restored);
+  }
   void Invalidate() noexcept override {
     ReleaseRows();
     control_->RecordInvalidation();
@@ -401,18 +408,20 @@ FakeState& RequireFakeState(TextRunnerState& state) {
   return *fake;
 }
 
-const FakeState& RequireFakeState(const TextRunnerState& state) {
-  const auto* fake = dynamic_cast<const FakeState*>(&state);
-  if (fake == nullptr) {
-    throw std::logic_error("unexpected scheduler fake state");
-  }
-  return *fake;
-}
-
 class FakeRunner final : public TextModelRunner {
 public:
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
-      : control_(std::move(control)) {}
+      : control_(std::move(control)) {
+    if (control_->supports_batched_advance)
+      plans_.insert(plans_.end(), {{TextExecutionPlanKind::kBatched, 2},
+                                   {TextExecutionPlanKind::kBatched, 4}});
+    if (control_->tool_call_ends_reasoning)
+      reasoning_tags_.ends.push_back("<tool_call>");
+    scoring_rows_ = control_->scoring_pack_rows;
+    preview_first_token_ = control_->preview_first_token;
+    verification_width_ =
+        control_->batched_multi_token_decode ? 4 : control_->multi_token_decode;
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
@@ -486,33 +495,9 @@ public:
     };
   }
 
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    std::vector<TextExecutionPlan> plans{{
-        .kind = TextExecutionPlanKind::kSerial,
-        .physical_width = 1,
-    }};
-    if (control_->supports_batched_advance) {
-      plans.push_back({
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = 2,
-      });
-      plans.push_back({
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = 4,
-      });
-    }
-    return plans;
-  }
-
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     return {static_cast<TextRunnerToken>(text.size())};
-  }
-
-  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    if (control_->tool_call_ends_reasoning)
-      return {"<think>", "</think>", {"</think>", "<tool_call>"}};
-    return TextModelRunner::ReasoningBudgetTags();
   }
 
   [[nodiscard]] std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
@@ -553,13 +538,6 @@ public:
     adapter->invalidated = [c = control_] { c->RecordInvalidation(); };
     adapter->captured = control_->snapshot_callback;
     return gufo::server::testing::FakeTextResources(std::move(adapter));
-  }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    if (control_->on_admission)
-      control_->on_admission();
-    if (RequireFakeState(state).position != position)
-      throw std::logic_error("fake state and cache position disagree");
   }
   std::unique_ptr<TextRunnerState> BindComponentState(
       gufo::cache::Adapter&, gufo::cache::Slot& slot) const override {
@@ -624,14 +602,10 @@ public:
     return report;
   }
 
-  void PrepareBatchExecution(TextRunnerState& state) const override {
-    (void)RequireFakeState(state);
-    control_->batch_preparations.fetch_add(1, std::memory_order_relaxed);
-  }
-
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* = nullptr) const override {
     auto& fake = RequireFakeState(state);
     if (offset != fake.position || prompt.empty()) {
       throw std::logic_error("invalid scheduler fake prefill");
@@ -778,10 +752,6 @@ public:
     return scored;
   }
 
-  [[nodiscard]] std::size_t ScoringPackRows() const override {
-    return control_->scoring_pack_rows;
-  }
-
   void ScoreBatch(std::span<const TextRunnerScoring> requests) const override {
     {
       const std::lock_guard<std::mutex> lock(control_->mutex);
@@ -800,14 +770,6 @@ public:
     if (control_->held_text.empty())
       return {};
     return control_->held_text + (unadvanced ? "*" : "");
-  }
-
-  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
-      TextRunnerState& state,
-      gufo::sampling::SamplerState& sampler) const override {
-    if (!control_->preview_first_token)
-      return std::nullopt;
-    return SelectNext(state, sampler);
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
@@ -864,12 +826,12 @@ public:
           std::memory_order_relaxed);
   }
 
-  [[nodiscard]] TextDecodeStep DecodeStep(
-      TextRunnerState& state, std::size_t max_tokens,
-      gufo::sampling::SamplerState& sampler) const override {
-    if (!control_->multi_token_decode) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
-    }
+  TextDecodeStep VerifyOne(const gufo::server::TextRunnerDecode& lane,
+                           gufo::sampling::SamplerState& working) const {
+    const auto max_tokens = lane.max_tokens;
+    auto& state = lane.state.get();
+    if (!control_->multi_token_decode)
+      return DecodeAutoregressive(state, max_tokens, lane.sampler);
     auto& fake = RequireFakeState(state);
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no multi-token frontier");
@@ -883,7 +845,6 @@ public:
     step.selections.reserve(count);
     // As speculative runners do: a working copy accepts the step's tokens;
     // the pool's sampler accepts them after the step.
-    auto working = sampler;
     for (std::size_t index = 0; index < count; ++index) {
       auto selection = SelectNext(state, working);
       if (selection.stop) {
@@ -901,11 +862,22 @@ public:
     return step;
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const gufo::server::TextRunnerDecode> decodes) const override {
+  void Verify(std::span<const gufo::server::TextRunnerDecode> decodes,
+              std::span<gufo::sampling::SamplerState> working,
+              std::span<TextDecodeStep> steps) const override {
+    if (decodes.size() == 1) {
+      steps.front() = VerifyOne(decodes.front(), working.front());
+      return;
+    }
     if (control_->throw_decode_batch)
       throw std::runtime_error("injected whole-batch failure");
-    auto steps = TextModelRunner::DecodeBatch(decodes);
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      try {
+        steps[i] = VerifyOne(decodes[i], working[i]);
+      } catch (...) {
+        steps[i].failure = std::current_exception();
+      }
+    }
     const auto width = std::min(control_->actual_batch_width, decodes.size());
     for (std::size_t index = 0; index < steps.size(); ++index) {
       if (control_->malformed_decode_label ==
@@ -919,7 +891,6 @@ public:
                                                : TextExecutionPlanKind::kSerial,
                              .physical_width = width};
     }
-    return steps;
   }
 
   void AdvanceBatch(
@@ -934,11 +905,6 @@ public:
       control_->advance_batches.push_back(std::move(labels));
     }
     TextModelRunner::AdvanceBatch(advances);
-  }
-
-  [[nodiscard]] std::size_t CheckpointPosition(
-      const TextRunnerState& state) const override {
-    return RequireFakeState(state).position;
   }
 
   void Idle() const override {
@@ -1262,6 +1228,11 @@ void TestSharedPrefixWaitRequiresSnapshots() {
 // first, whose device work delayed the capture's copy on the GPU.
 std::size_t CapturesOverlappingPeerWork(std::chrono::milliseconds settle) {
   auto control = SharedPrefixControl(true);
+  // Keep peer work outstanding until both requests are present and let
+  // the capture worker enter its callback during a peer pass.
+  control->block_prefill_label = 2;
+  control->slow_prefill_label = 2;
+  control->slow_prefill_time = std::chrono::milliseconds(5);
   std::atomic<std::size_t> captures{0}, overlapped{0};
   control->snapshot_callback = [&] {
     const auto before = control->Events().size();
@@ -1287,7 +1258,9 @@ std::size_t CapturesOverlappingPeerWork(std::chrono::milliseconds settle) {
     return tokens;
   };
   auto peer = scheduler->Submit(prompt(2, 3000), 2, 0.0F);
+  control->WaitForPrefill(2);
   auto first = scheduler->Submit(prompt(1, 300), 2, 0.0F);
+  control->ReleasePrefill();
   (void)first.Wait();
   (void)peer.Wait();
   Expect(captures.load() > 0, "the requests capture checkpoints");
@@ -1884,8 +1857,14 @@ void TestMultiTokenRunnerCanSwitchToBatchedExecution() {
   Expect(result_a.draft_rounds == 0 && result_b.draft_rounds == 0 &&
              result_a.draft_tokens == 0 && result_b.draft_tokens == 0,
          "target batching bypasses per-request draft steps");
-  Expect(control->batch_preparations.load(std::memory_order_relaxed) >= 2,
-         "both resident states are prepared before target batching");
+  const auto batches = control->AdvanceBatches();
+  Expect(std::ranges::any_of(batches,
+                             [](auto labels) {
+                               std::ranges::sort(labels);
+                               return labels ==
+                                      std::vector<TextRunnerToken>{1, 2};
+                             }),
+         "the target pass receives both resident states together");
 }
 
 void TestSerialDecodeStepReportsResidentRequests() {
@@ -4666,19 +4645,14 @@ void TestPromptProgressCancellation() {
 // aligned to its frontier (upstream #1154, #1427); any other context keeps
 // the rendered tokens. Submit gates AlignToLiveFrontier on this predicate.
 void TestPromptContextAllowsFrontierAlignment() {
-  struct Context final : gufo::server::TextPromptContext {
-    bool independent{false};
-    [[nodiscard]] bool TokenizationIndependent() const override {
-      return independent;
-    }
-  };
+  using Context = gufo::server::TextPromptContext;
   using gufo::server::AllowsFrontierAlignment;
   Expect(AllowsFrontierAlignment(nullptr), "no context aligns");
   const gufo::server::TextPromptContext plain;
-  Expect(!plain.TokenizationIndependent() && !AllowsFrontierAlignment(&plain),
+  Expect(!plain.tokenization_independent && !AllowsFrontierAlignment(&plain),
          "a default context keeps the rendered tokens");
   Context independent;
-  independent.independent = true;
+  independent.tokenization_independent = true;
   Expect(AllowsFrontierAlignment(&independent),
          "an independent context without inputs aligns");
   Context with_identity = independent;

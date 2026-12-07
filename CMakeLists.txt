@@ -323,6 +323,11 @@ add_library(gufo_core STATIC
   src/core/media/embedding.cpp
   src/core/media/audio.cpp
   src/core/text/text_model_runner.cpp
+  src/core/text/component_text_cache.cpp
+  src/core/text/component_text_cache_capture.cpp
+  src/core/text/component_text_cache_frontier.cpp
+  src/core/text/component_text_cache_lease.cpp
+  src/core/text/runner_pool.cpp
   src/testing/compare/logit_comparator.cpp
   src/eval/dataset.cpp
   src/eval/extract.cpp
@@ -419,7 +424,8 @@ if (ENGINE_ENABLE_HIP)
   target_include_directories(gufo_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR})
-  target_link_libraries(gufo_core PUBLIC gufo_hip_host hip::host roc::hipblas
+  target_sources(gufo_core PRIVATE src/core/text/hip_text_runner.cpp)
+  target_link_libraries(gufo_core PUBLIC gufo_cache_hip gufo_hip_host hip::host roc::hipblas
     roc::hipblaslt roc::rocblas)
 endif()
 
@@ -434,7 +440,7 @@ add_library(gufo_text_models STATIC
 target_link_libraries(gufo_text_models PUBLIC gufo_core)
 if(ENGINE_ENABLE_HIP)
   target_sources(gufo_text_models PRIVATE src/models/qwen/benchmark.cpp src/models/qwen4exp/benchmark.cpp
-    src/core/text/hip_text_runner.cpp src/families/qwen/runner_prompt.cpp)
+    src/families/qwen/runner_prompt.cpp)
   target_link_libraries(gufo_text_models PUBLIC gufo_cache_hip gufo_verification)
 endif()
 
@@ -496,11 +502,6 @@ add_executable(gufo
   src/cli/transcribe/transcribe.cpp
   src/cli/video/video.cpp
   src/cli/serve/serve.cpp
-  src/cli/serve/component_text_cache.cpp
-  src/cli/serve/component_text_cache_capture.cpp
-  src/cli/serve/component_text_cache_frontier.cpp
-  src/cli/serve/component_text_cache_lease.cpp
-  src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
   src/eval/http_client.cpp
@@ -923,11 +924,6 @@ if (BUILD_TESTING)
 
   add_executable(component_text_cache_test
     tests/cli/component_text_cache_test.cpp
-    src/cli/serve/component_text_cache.cpp
-    src/cli/serve/component_text_cache_capture.cpp
-    src/cli/serve/component_text_cache_frontier.cpp
-    src/cli/serve/component_text_cache_lease.cpp
-    src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(component_text_cache_test PRIVATE gufo_cache_fake gufo_core gufo_logging)
   add_test(NAME component_text_cache_test COMMAND component_text_cache_test)
@@ -945,12 +941,7 @@ if (BUILD_TESTING)
   set_tests_properties(row_block_admission_test PROPERTIES LABELS "cpu;cli;cache")
 
   add_executable(text_model_runner_test
-    tests/cli/text_model_runner_test.cpp
-    src/cli/serve/component_text_cache.cpp
-    src/cli/serve/component_text_cache_capture.cpp
-    src/cli/serve/component_text_cache_frontier.cpp
-    src/cli/serve/component_text_cache_lease.cpp
-  src/cli/serve/text_model_runner.cpp)
+    tests/cli/text_model_runner_test.cpp)
   target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache_fake)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
   set_tests_properties(text_model_runner_test PROPERTIES
@@ -964,11 +955,6 @@ if (BUILD_TESTING)
 
   add_executable(text_generation_scheduler_test
     tests/cli/text_generation_scheduler_test.cpp
-    src/cli/serve/component_text_cache.cpp
-    src/cli/serve/component_text_cache_capture.cpp
-    src/cli/serve/component_text_cache_frontier.cpp
-    src/cli/serve/component_text_cache_lease.cpp
-  src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(text_generation_scheduler_test PRIVATE gufo_logging gufo_core gufo_cache_fake)
   add_test(NAME text_generation_scheduler_test

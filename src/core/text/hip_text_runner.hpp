@@ -15,21 +15,6 @@
 
 namespace gufo::server {
 
-// A selected token ends the turn only when the request admits EOS and the token
-// is one of the model's stop tokens. The engine stops there itself and the stop
-// is reported by the engine, so this stays per-request state.
-template<typename State, typename Tokens>
-bool EndsTurn(const State& state, const Tokens& tokens, int token) {
-  return state.stop_at_eos() && tokens.IsStopToken(token);
-}
-// Reports one batched-advance lane's failure to its own slot, so its peers
-// keep their results; rethrows when the caller gave the lane no slot.
-inline void FailAdvanceLane(const TextRunnerAdvance& advance,
-                            std::exception_ptr failure) {
-  if (!advance.failure)
-    std::rethrow_exception(failure);
-  *advance.failure = std::move(failure);
-}
 // Owns a four-byte device buffer and a private stream from load, so probing
 // a lost context needs no allocation. HIP context loss is sticky: after a GPU
 // reset even this memset fails with a hard error. Only such an error marks the
@@ -38,6 +23,7 @@ inline void FailAdvanceLane(const TextRunnerAdvance& advance,
 class HipTextModelRunner : public TextModelRunner {
 public:
   HipTextModelRunner() {
+    preview_first_token_ = true;
     HIP_CHECK(hipStreamCreateWithFlags(&probe_stream_, hipStreamNonBlocking));
     if (const auto error = hipMalloc(&probe_buffer_, sizeof(std::uint32_t));
         error != hipSuccess) {
@@ -96,6 +82,10 @@ private:
   void* probe_buffer_{};
   mutable bool probe_pending_{false};
 };
+
+// Add current device and host admission budgets to model-owned byte counts.
+TextRunnerResourceClaim HipSessionClaim(TextRunnerResourceClaim claim,
+                                        bool device_snapshots = false);
 
 std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     std::unique_ptr<cache::Adapter> adapter,

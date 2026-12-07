@@ -4,15 +4,14 @@
 
 namespace gufo::server::qwen_factory {
 namespace {
-struct CpuState final : TextRunnerState {
+struct CpuState final : PositionedTextRunnerState {
   CpuState(std::shared_ptr<const models::CpuModel> model, std::uint32_t context)
       : generator(std::move(model), context) {}
   void Invalidate() noexcept override {
     generator.Reset();
-    position = 0;
+    set_position(0);
   }
   models::QwenGenerator generator;
-  std::size_t position{};
 };
 
 class CpuRunner final : public TextModelRunner {
@@ -30,9 +29,6 @@ public:
         .max_context = config.context_length ? config.context_length : 4096};
   }
   TextRunnerResourceClaim ResourceClaim() const override { return {}; }
-  std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{}};
-  }
   std::shared_ptr<TextRunnerState> OpenLocalState() const override {
     return std::make_shared<CpuState>(model_, Descriptor().max_context);
   }
@@ -60,17 +56,17 @@ public:
   }
   TextPrefillStep Prefill(TextRunnerState& state,
                           std::span<const TextRunnerToken> prompt,
-                          std::size_t offset,
-                          std::size_t budget) const override {
+                          std::size_t offset, std::size_t budget,
+                          const PrefillCheckpoint* = nullptr) const override {
     auto& cpu = static_cast<CpuState&>(state);
-    if (offset != cpu.position || offset > prompt.size() ||
+    if (offset != cpu.CheckpointPosition() || offset > prompt.size() ||
         prompt.size() > Descriptor().max_context)
       throw std::invalid_argument("invalid CPU prefill frontier");
     const auto count = std::min(budget, prompt.size() - offset);
     for (auto token : prompt.subspan(offset, count))
       Advance(cpu, token);
     return {.consumed_tokens = count,
-            .decode_ready = cpu.position == prompt.size()};
+            .decode_ready = cpu.CheckpointPosition() == prompt.size()};
   }
   TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -82,13 +78,11 @@ public:
   }
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& cpu = static_cast<CpuState&>(state);
-    if (cpu.position >= Descriptor().max_context)
+    if (cpu.CheckpointPosition() >= Descriptor().max_context)
       throw std::length_error("CPU context exhausted");
-    cpu.generator.Forward(token, static_cast<std::uint32_t>(cpu.position));
-    ++cpu.position;
-  }
-  std::size_t CheckpointPosition(const TextRunnerState& state) const override {
-    return static_cast<const CpuState&>(state).position;
+    cpu.generator.Forward(token,
+                          static_cast<std::uint32_t>(cpu.CheckpointPosition()));
+    cpu.set_position(cpu.CheckpointPosition() + 1);
   }
 
 private:

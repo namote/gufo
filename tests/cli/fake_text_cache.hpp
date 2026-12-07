@@ -5,7 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "src/cli/serve/component_text_cache.hpp"
+#include "src/core/text/component_text_cache.hpp"
 #include "tests/cache/fake_adapter.hpp"
 
 namespace gufo::server::testing {

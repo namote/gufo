@@ -127,11 +127,6 @@ if (ENGINE_ENABLE_HIP)
     "gpu;hip;dflash;dflash2;kernels")
   target_link_libraries(qwen_dflash_noncausal_attention_ops_test PRIVATE hip::host)
   add_library(qwen_serving_test_support STATIC
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
   target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_text_models

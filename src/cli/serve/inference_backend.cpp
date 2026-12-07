@@ -115,7 +115,7 @@ struct InferenceBackend::Impl {
         if (const auto tags = state_->scheduler->runner().ReasoningBudgetTags();
             !tags.ends.empty())
           reasoning_end_ =
-              state_->scheduler->runner().TokenizeControl(tags.ends.front());
+              state_->scheduler->runner().Tokenize(tags.ends.front());
     }
 
     Result Wait(const TokenCallback& on_token,

@@ -23,8 +23,17 @@ std::span<const tokenization::ChatTool> PromptTools(
 
 }  // namespace
 
-TextModelRunner::ReasoningTags QwenChatRunner::ReasoningBudgetTags() const {
-  return {
+QwenChatRunner::QwenChatRunner(
+    const tokenization::QwenTokenizer& tokenizer,
+    std::shared_ptr<models::qwen::vision::Encoder> encoder,
+    std::uint32_t max_context, tokenization::ChatTemplateFamily family)
+    : tokenizer_(tokenizer),
+      encoder_(std::move(encoder)),
+      max_context_(max_context),
+      chat_family_(family) {
+  tool_format_ = sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+  continue_final_message_ = true;
+  reasoning_tags_ = {
       tokenization::kThinkStart,
       std::string_view(kQwenForcedThinkEnd.data(), kQwenForcedThinkEnd.size()),
       {tokenization::kThinkEnd, tokenization::kToolCallStart}};

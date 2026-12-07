@@ -1,4 +1,4 @@
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/text/runner_pool.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -11,9 +11,9 @@
 #include <stdexcept>
 #include <utility>
 
-#include "src/cli/serve/component_text_cache.hpp"
 #include "src/core/json.hpp"
 #include "src/core/logging.hpp"
+#include "src/core/text/component_text_cache.hpp"
 
 namespace gufo::server {
 
@@ -80,18 +80,17 @@ std::optional<ChatRequest> ConstrainChatRequest(
                                 std::move(message));
   }
   const auto initial = runner.InitialOutputState(request);
-  if (const auto markers = runner.ReasoningGrammarMarkers(request)) {
+  if (const auto markers = runner.ReasoningGrammarMarkers()) {
     // The runner's own markers (upstream ConstrainChatRequest): reasoning the
     // prompt opened may still repeat the opener; otherwise the model may open
     // it itself.
-    if (initial == TextGenerationBackend::InitialOutputState::kReasoning)
+    if (initial == OutputPhase::kReasoning)
       grammar =
           sampling::JsonConstraint::WithReasoning(grammar, markers->close);
-    else if (initial == TextGenerationBackend::InitialOutputState::kAuto &&
-             !markers->open.empty())
+    else if (initial == OutputPhase::kAuto && !markers->open.empty())
       grammar = sampling::JsonConstraint::WithReasoning(grammar, markers->close,
                                                         markers->open);
-  } else if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
+  } else if (initial == OutputPhase::kReasoning) {
     grammar = sampling::JsonConstraint::WithReasoning(grammar);
   }
   if (request.continue_final_message) {
@@ -554,7 +553,7 @@ struct TextRunnerPool::Request::Impl {
     }
     snapshot_bytes = 0;
     try {
-      if (runner->CheckpointPosition(*state) != snapshot_tokens.size()) {
+      if (state->CheckpointPosition() != snapshot_tokens.size()) {
         lease->SkipSnapshot(SnapshotEventReason::kCaptureFailure, 0,
                             snapshot_tokens.size());
         return;
@@ -681,7 +680,7 @@ struct TextRunnerPool::Request::Impl {
           !capabilities.fork)
         return;
       const auto& state = dynamic_cast<const TextRunnerState&>(lease->state());
-      if (runner->CheckpointPosition(state) != position)
+      if (state.CheckpointPosition() != position)
         return;
       const auto prefix =
           std::span<const TextRunnerToken>(prompt).first(position);
@@ -979,14 +978,6 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   return position;
 }
 
-void TextRunnerPool::Request::PrepareBatchExecution() {
-  if (!*this) {
-    throw std::logic_error("text runner request is empty");
-  }
-  impl_->runner->PrepareBatchExecution(
-      dynamic_cast<TextRunnerState&>(impl_->lease->state()));
-}
-
 TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
                                                  bool lone) {
   if (!*this) {
@@ -1080,10 +1071,21 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   const auto model_prompt =
       std::span<const TextRunnerToken>(impl_->prompt).first(frontier);
   std::unique_ptr<TextRunnerSnapshot> captured;
-  const std::function<std::unique_ptr<TextRunnerSnapshot>()> capture =
-      in_pass ? std::function<std::unique_ptr<TextRunnerSnapshot>()>(
-                    [&] { return impl_->lease->Capture(); })
-              : std::function<std::unique_ptr<TextRunnerSnapshot>()>{};
+  double capture_ms = 0;
+  TextModelRunner::PrefillCheckpoint checkpoint{snapshot_position, {}};
+  if (in_pass)
+    checkpoint.capture = [&] {
+      const auto start = std::chrono::steady_clock::now();
+      try {
+        captured = impl_->lease->Capture();
+      } catch (...) {
+        // Refusing optional retention does not invalidate the live pass.
+        captured.reset();
+      }
+      capture_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    };
   // A runner must either roll back an interrupted step or finish it before
   // cancellation can retain the completed conversation frontier.
   const auto capabilities = impl_->runner->Descriptor().capabilities;
@@ -1114,15 +1116,13 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
   auto step =
-      in_pass ? impl_->runner->PrefillThrough(
-                    state, model_prompt, impl_->prefill_offset,
-                    max_input_tokens, snapshot_position, &captured, capture)
-              : impl_->runner->Prefill(state, model_prompt,
-                                       impl_->prefill_offset, max_input_tokens);
+      impl_->runner->Prefill(state, model_prompt, impl_->prefill_offset,
+                             max_input_tokens, in_pass ? &checkpoint : nullptr);
+  step.checkpoint_ms += capture_ms;
   if (step.interrupted) {
     if (!capabilities.prefill_rollback || step.consumed_tokens ||
         step.decode_ready || !impl_->cancelled || !impl_->cancelled() ||
-        impl_->runner->CheckpointPosition(state) != impl_->prefill_offset)
+        state.CheckpointPosition() != impl_->prefill_offset)
       throw std::runtime_error("invalid interrupted prefill frontier");
     impl_->state_reusable = true;
     throw std::runtime_error("generation cancelled");
@@ -1358,7 +1358,7 @@ TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {
   std::vector<ContinuationToken> checkpoint = impl_->prompt;
   checkpoint.insert(checkpoint.end(), impl_->generated.begin(),
                     impl_->generated.end());
-  const std::size_t position = impl_->runner->CheckpointPosition(state);
+  const std::size_t position = state.CheckpointPosition();
   if (position < impl_->lease->cached_tokens() ||
       position > checkpoint.size()) {
     throw std::runtime_error(
@@ -1451,7 +1451,7 @@ TextRunnerPool::Request::Cancel() noexcept {
       if (impl_->decode_ready)
         checkpoint.insert(checkpoint.end(), impl_->generated.begin(),
                           impl_->generated.end());
-      const auto position = impl_->runner->CheckpointPosition(state);
+      const auto position = state.CheckpointPosition();
       if (position < impl_->lease->cached_tokens() ||
           position > checkpoint.size())
         throw std::runtime_error(

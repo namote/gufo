@@ -154,15 +154,19 @@ std::size_t HostSnapshotCeilingBytes() {
   return ClampToSize(SnapshotCeilingBytes(SampleHostMemory()));
 }
 
+void TextModelRunner::SetBatchWidth(std::size_t width) {
+  plans_ = {{}};
+  for (std::size_t lanes = 2; lanes <= width; ++lanes)
+    plans_.push_back({TextExecutionPlanKind::kBatched, lanes});
+}
+
 void TextModelRunner::AdvanceBatch(
     std::span<const TextRunnerAdvance> advances) const {
   for (const auto& advance : advances) {
     try {
       Advance(advance.state.get(), advance.token);
     } catch (...) {
-      if (!advance.failure)
-        throw;
-      *advance.failure = std::current_exception();
+      advance.Fail(std::current_exception());
     }
   }
 }
@@ -181,7 +185,7 @@ void TextModelRunner::ScoreBatch(
   }
 }
 
-TextDecodeStep TextModelRunner::DecodeStep(
+TextDecodeStep TextModelRunner::DecodeAutoregressive(
     TextRunnerState& state, std::size_t max_tokens,
     sampling::SamplerState& sampler) const {
   if (max_tokens == 0) {
@@ -205,8 +209,37 @@ TextDecodeStep TextModelRunner::DecodeStep(
   };
 }
 
+void TextModelRunner::Verify(std::span<const TextRunnerDecode>,
+                             std::span<sampling::SamplerState>,
+                             std::span<TextDecodeStep>) const {
+  throw std::logic_error("text runner has no verification provider");
+}
+
+TextDecodeStep TextModelRunner::DecodeStep(
+    TextRunnerState& state, std::size_t max_tokens,
+    sampling::SamplerState& sampler) const {
+  if (!verification_width_ || (single_token_ar_ && max_tokens == 1))
+    return DecodeAutoregressive(state, max_tokens, sampler);
+  const TextRunnerDecode lane{state, max_tokens, sampler};
+  auto working = sampler;
+  TextDecodeStep step;
+  Verify({&lane, 1}, {&working, 1}, {&step, 1});
+  if (step.failure)
+    std::rethrow_exception(step.failure);
+  return step;
+}
+
 std::vector<TextDecodeStep> TextModelRunner::DecodeBatch(
     std::span<const TextRunnerDecode> decodes) const {
+  if (decodes.size() >= 2 && decodes.size() <= verification_width_) {
+    std::vector<TextDecodeStep> steps(decodes.size());
+    std::vector<sampling::SamplerState> working;
+    working.reserve(decodes.size());
+    for (const auto& lane : decodes)
+      working.push_back(lane.sampler.get());
+    Verify(decodes, working, steps);
+    return steps;
+  }
   std::vector<TextDecodeStep> steps;
   steps.reserve(decodes.size());
   for (const auto& decode : decodes) {
@@ -250,10 +283,6 @@ std::shared_ptr<TextRunnerState> TextModelRunner::OpenLocalState() const {
   auto session = std::make_shared<Session>(*this, HostSnapshotCeilingBytes());
   return std::shared_ptr<TextRunnerState>(session, session->state.get());
 }
-void TextModelRunner::ReconcileComponentState(TextRunnerState&,
-                                              std::size_t) const {
-  throw std::logic_error("text runner has no component position binding");
-}
 
 std::shared_ptr<const sampling::TokenConstraint>
 TextModelRunner::BindConstraint(
@@ -287,15 +316,15 @@ TextModelRunner::BuildReasoningBudget(std::size_t tokens,
                                       std::span<const TextRunnerToken> prompt,
                                       bool may_force) const {
   const auto tags = ReasoningBudgetTags();
-  const auto start = TokenizeControl(tags.start);
-  auto forced = TokenizeControl(tags.forced_end);
+  const auto start = Tokenize(tags.start);
+  auto forced = Tokenize(tags.forced_end);
   if (start.size() != 1 || forced.empty())
     return nullptr;
   auto budget = std::make_shared<sampling::ReasoningBudget>();
   budget->tokens = tokens;
   budget->forced.assign(forced.begin(), forced.end());
   for (const auto end : tags.ends) {
-    const auto token = TokenizeControl(end);
+    const auto token = Tokenize(end);
     if (token.size() != 1)
       return nullptr;
     budget->ends.push_back(token.front());

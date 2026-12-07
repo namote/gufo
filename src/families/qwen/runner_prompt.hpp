@@ -14,11 +14,6 @@ namespace gufo::server {
 
 class QwenChatRunner : public HipTextModelRunner {
 public:
-  sampling::JsonConstraint::ToolFormat ToolFormat() const override {
-    return sampling::JsonConstraint::ToolFormat::kTaggedParameters;
-  }
-  ReasoningTags ReasoningBudgetTags() const override;
-  bool SupportsContinueFinalMessage() const override { return true; }
   OutputPhase InitialOutputState(const ChatRequest&) const override;
   std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
     return tokenizer_.Encode(text);
@@ -41,11 +36,7 @@ protected:
   QwenChatRunner(const tokenization::QwenTokenizer& tokenizer,
                  std::shared_ptr<models::qwen::vision::Encoder> encoder,
                  std::uint32_t max_context,
-                 tokenization::ChatTemplateFamily family)
-      : tokenizer_(tokenizer),
-        encoder_(std::move(encoder)),
-        max_context_(max_context),
-        chat_family_(family) {}
+                 tokenization::ChatTemplateFamily family);
   // The model retained by the concrete runner owns this tokenizer.
   const tokenization::QwenTokenizer& tokenizer_;
   const std::shared_ptr<models::qwen::vision::Encoder> encoder_;
@@ -75,6 +66,7 @@ struct AbliterationPromptContext final : QwenImageContext {
 /// with a `trigger` is loaded: it starts OFF (the OFF cache identity) and
 /// its detectors may turn one profile ON mid-request (R2 A1).
 struct DynamicAbliterationContext final : QwenImageContext {
+  DynamicAbliterationContext() { requires_final_prompt_row = true; }
   /// The profiles (and detectors) snapshotted when the request was
   /// prepared.
   std::shared_ptr<const adapt::AbliterationTable> table;

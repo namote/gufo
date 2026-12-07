@@ -57,7 +57,7 @@ struct QwenSpeculativeOptions : core::speculative::SpeculativeOptions {
       core::speculative::WidthMode::kAdaptive};
 };
 
-class QwenTextRunnerState final : public TextRunnerState {
+class QwenTextRunnerState final : public PositionedTextRunnerState {
 public:
   QwenTextRunnerState(std::shared_ptr<const hip::QwenGpuModel> model,
                       models::qwen::ContinuationAdapter& adapter,
@@ -122,6 +122,11 @@ public:
   };
   [[nodiscard]] PrefillScope BeginPrefill() { return PrefillScope(*this); }
 
+  void ReconcileCheckpoint(std::size_t restored) override {
+    set_position(restored);
+    if (!frontier())
+      set_frontier(0);  // A partial prefill computes logits on its next pass.
+  }
   void Invalidate() noexcept override { (void)InvalidateChecked(); }
   /// Invalidate, returning whether the slot (target and draft) was reset.
   [[nodiscard]] bool InvalidateChecked() noexcept {
@@ -136,24 +141,6 @@ public:
     rollback_tokens_.clear();
     rollback_logits_.clear();
     return reset;
-  }
-
-  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
-      const noexcept override {
-    try {
-      auto usage = executor_->GetMemoryUsage();
-      if (draft_backend_ != nullptr) {
-        const auto draft = draft_backend_->GetMemoryUsage();
-        usage.request_state_bytes += draft.request_state_bytes;
-        usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
-      }
-      return {
-          .per_request_state_bytes = usage.request_state_bytes,
-          .temporary_scratch_bytes = usage.temporary_scratch_bytes,
-      };
-    } catch (...) {
-      return {};
-    }
   }
 
   [[nodiscard]] bool HasDecodeFrontier() const {
@@ -372,9 +359,8 @@ public:
   }
 
   [[nodiscard]] TextDecodeStep DecodeSpeculative(
-      std::size_t max_tokens, sampling::SamplerState& sampler) {
+      std::size_t max_tokens, sampling::SamplerState& working_sampler) {
     TextDecodeStep result;
-    sampling::SamplerState working_sampler = sampler;
     if (PrepareSpeculativeDecode(max_tokens, working_sampler, result)) {
       const auto request = VerificationRequest(
           max_tokens - result.selections.size(), working_sampler);
@@ -383,13 +369,10 @@ public:
           request.max_emitted_tokens, working_sampler);
       FinishSpeculativeDecode(std::move(verification), working_sampler, result);
     }
-    sampler.SetRngState(working_sampler.rng_state());
     return result;
   }
 
   [[nodiscard]] hip::QwenGpuExecutor& executor() const { return *executor_; }
-  [[nodiscard]] std::size_t position() const noexcept { return position_; }
-  void set_position(std::size_t position) noexcept { position_ = position; }
   [[nodiscard]] const std::optional<TextRunnerToken>& frontier()
       const noexcept {
     return frontier_;
@@ -407,21 +390,10 @@ public:
     const auto logits = executor_->CopyLastLogits();
     return {logits.begin(), logits.end()};
   }
-  void RestoreFrontierLogits(std::vector<float> logits) {
-    frontier_logits_ = std::move(logits);
-  }
-  [[nodiscard]] const std::vector<TextRunnerToken>& pending_tokens()
-      const noexcept {
-    return resume_tokens_;
-  }
   void set_pending_token(std::optional<TextRunnerToken> token) {
     resume_tokens_.clear();
     if (token)
       resume_tokens_.push_back(*token);
-  }
-  void RestorePendingTokens(std::span<const TextRunnerToken> tokens) {
-    resume_tokens_.assign(tokens.begin(), tokens.end());
-    rollback_position_.reset();
   }
 
 private:
@@ -454,7 +426,6 @@ private:
   models::qwen::ContinuationAdapter* adapter_{};
   cache::Slot* slot_{};
   std::vector<TextRunnerToken> sequence_;
-  std::size_t position_{0};
   std::optional<TextRunnerToken>& frontier_;
   std::vector<float>& frontier_logits_;
   bool& frontier_published_;
@@ -464,21 +435,6 @@ private:
   std::vector<float> rollback_logits_;
 };
 
-QwenTextRunnerState& RequireQwenState(TextRunnerState& state) {
-  auto* qwen = dynamic_cast<QwenTextRunnerState*>(&state);
-  if (qwen == nullptr) {
-    throw std::logic_error("text runner state is not Qwen");
-  }
-  return *qwen;
-}
-
-const QwenTextRunnerState& RequireQwenState(const TextRunnerState& state) {
-  const auto* qwen = dynamic_cast<const QwenTextRunnerState*>(&state);
-  if (qwen == nullptr) {
-    throw std::logic_error("text runner state is not Qwen");
-  }
-  return *qwen;
-}
 class QwenTextRunner final : public QwenChatRunner {
 public:
   QwenTextRunner(
@@ -507,6 +463,15 @@ public:
                                 speculative_options_.max_draft_tokens)
                           : 0U,
             max_context)) {
+    SetBatchWidth(capacities_.batch);
+    verification_width_ =
+        dflash_model_
+            ? capacities_.batch
+            : std::size_t(!speculative_options_.local_mtp_path.empty());
+    vocab_size_ =
+        model_->GetConfig().generation_vocab_size
+            ? model_->GetConfig().generation_vocab_size
+            : static_cast<std::uint32_t>(model_->GetTokenizer().GetVocabSize());
     if (auto* bank = model_->LoraDevice())
       bank->DescribeCapacity(capacities_);
     Logger::Info("loader",
@@ -606,17 +571,9 @@ public:
         model_, dynamic_cast<models::qwen::ContinuationAdapter&>(adapter), slot,
         speculative_options_);
   }
-  void ReconcileComponentState(TextRunnerState& state,
-                               std::size_t position) const override {
-    auto& qwen = RequireQwenState(state);
-    qwen.set_position(position);
-    if (!qwen.frontier())
-      qwen.set_frontier(
-          0);  // Partial prefill: the suffix computes its frontier.
-  }
   [[nodiscard]] bool HasDecodeFrontier(
       const TextRunnerState& state) const override {
-    return RequireQwenState(state).HasDecodeFrontier();
+    return state.As<QwenTextRunnerState>().HasDecodeFrontier();
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -672,7 +629,7 @@ public:
   }
   void ReserveRowBlocks(TextRunnerState& state,
                         std::size_t rows) const override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     const auto reserved = qwen.adapter().ReserveKvRows(
         qwen.slot(), static_cast<std::uint32_t>(rows), kRowBlockMargin);
     Logger::Info(
@@ -684,7 +641,7 @@ public:
             " total=" + std::to_string(kv_pool_->blocks()));
   }
   void ReleaseRowBlocks(TextRunnerState& state) const noexcept override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     const auto unused = qwen.adapter().ReleaseKvReservation(qwen.slot());
     try {
       Logger::Info(
@@ -733,53 +690,11 @@ public:
       usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
       weights.Add(dflash_model_->GetPackedWeightBytes());
     }
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
-      capacity = free_bytes;
-    }
-    // Snapshot buffers are device allocations, but on a unified-memory APU
-    // they are carved from the same RAM as every host allocation, and HIP's
-    // free figure does not see host pressure. Cap them by the host budget too.
-    std::size_t snapshot_capacity = HostSnapshotBudgetBytes();
-    std::size_t snapshot_ceiling = HostSnapshotCeilingBytes();
-    if (capacity.has_value()) {
-      snapshot_capacity = std::min(snapshot_capacity, *capacity);
-      snapshot_ceiling = std::min(snapshot_ceiling, *capacity);
-    }
-    return {
-        .resident_weights_bytes = weights.bytes,
-        .state_capacity_bytes = capacity,
-        .per_request_state_bytes = usage.request_state_bytes,
-        .temporary_scratch_bytes = usage.temporary_scratch_bytes,
-        .retained_snapshot_capacity_bytes = snapshot_capacity,
-        .retained_snapshot_ceiling_bytes = snapshot_ceiling,
-        .requires_device_runtime_lock = true,
-    };
-  }
-
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    std::vector<TextExecutionPlan> plans{
-        {
-            .kind = TextExecutionPlanKind::kSerial,
-            .physical_width = 1,
-        },
-    };
-    for (std::size_t width = 2; width <= capacities_.batch; ++width) {
-      plans.push_back({
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = width,
-      });
-    }
-    return plans;
-  }
-
-  [[nodiscard]] std::uint32_t VocabularySize() const override {
-    return model_->GetConfig().generation_vocab_size
-               ? model_->GetConfig().generation_vocab_size
-               : static_cast<std::uint32_t>(
-                     model_->GetTokenizer().GetVocabSize());
+    return HipSessionClaim(
+        {.resident_weights_bytes = weights.bytes,
+         .per_request_state_bytes = usage.request_state_bytes,
+         .temporary_scratch_bytes = usage.temporary_scratch_bytes},
+        /*device_snapshots=*/true);
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -794,7 +709,7 @@ public:
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     auto abliteration = AbliterationSelected(context);
     const auto* active = qwen.executor().ActiveAbliteration();
     if (abliteration ? !active || active->identity != abliteration->identity
@@ -826,73 +741,47 @@ public:
   void PreparePrefixReuse(
       TextRunnerState& state,
       std::span<const TextRunnerToken> prefix) const override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     qwen.PreparePrefixReuse(prefix);
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) const override {
-    auto& qwen = RequireQwenState(state);
+      std::size_t offset, std::size_t max_input_tokens,
+      const PrefillCheckpoint* = nullptr) const override {
+    auto& qwen = state.As<QwenTextRunnerState>();
     // Keep the entry recurrence pinned so cancellation can stop between
     // layers without discarding already completed prompt work.
     auto activity = qwen.BeginPrefill();
     try {
-      if (offset != qwen.position()) {
-        throw std::logic_error(
-            "Qwen prefill offset does not match retained state");
-      }
-      if (offset >= prompt.size()) {
-        throw std::logic_error("Qwen prefill has no remaining input");
-      }
-      max_input_tokens = std::min<std::size_t>(
-          max_input_tokens, qwen.executor().GetMaxPromptBatch());
-      if (max_input_tokens != 0 && offset != 0 &&
+      if (offset != qwen.CheckpointPosition() || offset >= prompt.size())
+        throw std::logic_error("invalid Qwen prefill range");
+      const auto rows =
+          PrefillRows(offset, prompt.size() - offset, max_input_tokens,
+                      qwen.executor().GetMaxPromptBatch());
+      const bool ready = offset + rows == prompt.size();
+      if (rows && offset &&
           qwen.ResumeGeneratedToken(prompt[offset],
-                                    offset + 1 == prompt.size())) {
+                                    offset + 1 == prompt.size()))
         return {.consumed_tokens = 1,
                 .decode_ready = offset + 1 == prompt.size()};
-      }
+      const auto input = prompt.subspan(offset, rows);
       if (qwen.speculative()) {
-        if (offset == 0) {
-          const auto consumed = std::min(max_input_tokens, prompt.size());
-          if (consumed == 0) {
-            throw std::logic_error(
-                "Qwen prefill requires a nonzero token budget");
-          }
-          qwen.PrimeSpeculative(prompt.first(consumed),
-                                consumed == prompt.size());
-          return {.consumed_tokens = consumed,
-                  .decode_ready = consumed == prompt.size()};
-        }
-        const std::size_t consumed =
-            std::min(max_input_tokens, prompt.size() - offset);
-        if (consumed == 0) {
+        if (!rows)
           throw std::logic_error(
-              "Qwen DFlash retained prefix has no suffix to prefill");
-        }
-        qwen.ExtendSpeculative(prompt.subspan(offset, consumed),
-                               offset + consumed == prompt.size());
-        return {
-            .consumed_tokens = consumed,
-            .decode_ready = offset + consumed == prompt.size(),
-        };
+              "Qwen prefill requires a nonzero token budget");
+        if (offset == 0)
+          qwen.PrimeSpeculative(input, ready);
+        else
+          qwen.ExtendSpeculative(input, ready);
+      } else {
+        const auto frontier = qwen.executor().ForwardPromptBatch(
+            input, static_cast<std::uint32_t>(offset), ready);
+        qwen.set_position(offset + rows);
+        if (ready)
+          qwen.set_frontier(frontier);
       }
-
-      const std::size_t consumed =
-          std::min(max_input_tokens, prompt.size() - offset);
-      const bool decode_ready = offset + consumed == prompt.size();
-      const auto frontier = qwen.executor().ForwardPromptBatch(
-          prompt.subspan(offset, consumed), static_cast<std::uint32_t>(offset),
-          decode_ready);
-      qwen.set_position(offset + consumed);
-      if (decode_ready) {
-        qwen.set_frontier(frontier);
-      }
-      return {
-          .consumed_tokens = consumed,
-          .decode_ready = decode_ready,
-      };
+      return {.consumed_tokens = rows, .decode_ready = ready};
     } catch (const hip::QwenPrefillCancelled&) {
       activity.Rollback();
       return {.interrupted = true};
@@ -901,7 +790,7 @@ public:
 
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     const TextRunnerToken token = qwen.SelectFrontier(sampler);
     auto logprobs =
         sampler.config().logprobs
@@ -909,24 +798,17 @@ public:
                   qwen.CopyFrontierLogits(), token, sampler.config().logprobs,
                   model_->GetConfig().GenerationVocabSize())
             : std::nullopt;
-    if (EndsTurn(qwen, model_->GetTokenizer(), token))
-      return {.stop = true,
-              .token = token,
-              .piece = {},
-              .logprobs = std::move(logprobs)};
-    // Keep the selected token separate from the argmax frontier: sampled
-    // cancellation and prompt snapshot restore must not replace that argmax.
-    qwen.set_pending_token(token);
-    return {
-        .stop = false,
-        .token = token,
-        .piece = std::string(model_->GetTokenizer().DecodeToken(token)),
-        .logprobs = std::move(logprobs),
-    };
+    return Selection(
+        token, state.stop_at_eos() && model_->GetTokenizer().IsStopToken(token),
+        std::move(logprobs), [&](auto id) {
+          // A sampled token and the checkpoint's argmax frontier are distinct.
+          qwen.set_pending_token(id);
+          return std::string(model_->GetTokenizer().DecodeToken(id));
+        });
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
-    auto& qwen = RequireQwenState(state);
+    auto& qwen = state.As<QwenTextRunnerState>();
     if (qwen.speculative()) {
       throw std::logic_error(
           "Qwen DFlash decoding requires a multi-token decode step");
@@ -935,39 +817,26 @@ public:
       throw std::logic_error("Qwen decode state has no retained frontier");
     }
     const auto frontier = qwen.executor().ForwardToken(
-        token, static_cast<std::uint32_t>(qwen.position()));
-    qwen.set_position(qwen.position() + 1);
+        token, static_cast<std::uint32_t>(qwen.CheckpointPosition()));
+    qwen.set_position(qwen.CheckpointPosition() + 1);
     qwen.set_frontier(frontier);
   }
 
-  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
-      TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    return SelectNext(state, sampler);
-  }
-
-  [[nodiscard]] TextDecodeStep DecodeStep(
-      TextRunnerState& state, std::size_t max_tokens,
-      sampling::SamplerState& sampler) const override {
-    auto& qwen = RequireQwenState(state);
-    if (!qwen.speculative()) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+  void Verify(std::span<const TextRunnerDecode> decodes,
+              std::span<sampling::SamplerState> samplers,
+              std::span<TextDecodeStep> steps) const override {
+    if (decodes.size() == 1) {
+      const auto& lane = decodes.front();
+      steps.front() =
+          lane.state.get().As<QwenTextRunnerState>().DecodeSpeculative(
+              lane.max_tokens, samplers.front());
+      lane.sampler.get().SetRngState(samplers.front().rng_state());
+      return;
     }
-    return qwen.DecodeSpeculative(max_tokens, sampler);
-  }
-
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (dflash_model_ == nullptr || decodes.size() < 2 ||
-        decodes.size() > capacities_.batch) {
-      return TextModelRunner::DecodeBatch(decodes);
-    }
-    std::vector<TextDecodeStep> steps(decodes.size());
     std::vector<QwenTextRunnerState*> states;
-    std::vector<sampling::SamplerState> samplers;
     std::vector<core::speculative::VerificationLoop::StepRequest> requests;
     std::vector<std::size_t> indices;
     states.reserve(decodes.size());
-    samplers.reserve(decodes.size());
     requests.reserve(decodes.size());
     indices.reserve(decodes.size());
     // A lane that fails its own preparation or publication fails alone; its
@@ -979,10 +848,10 @@ public:
     };
     for (std::size_t index = 0; index < decodes.size(); ++index) {
       const auto& decode = decodes[index];
-      auto& sampler = samplers.emplace_back(decode.sampler.get());
+      auto& sampler = samplers[index];
       states.push_back(nullptr);
       try {
-        auto& state = RequireQwenState(decode.state.get());
+        auto& state = decode.state.get().As<QwenTextRunnerState>();
         states.back() = &state;
         // VerifyBatch rejects the whole batch for one invalid sampler.
         sampler.config().Validate();
@@ -1020,7 +889,6 @@ public:
     for (std::size_t index = 0; index < decodes.size(); ++index)
       if (!steps[index].failure)
         decodes[index].sampler.get().SetRngState(samplers[index].rng_state());
-    return steps;
   }
 
   void AdvanceBatch(
@@ -1034,71 +902,36 @@ public:
           "Qwen batched decode width is outside the loaded capacity");
     }
 
-    // A lane that fails its own checks stays out of the pass and fails
-    // alone; its peers advance. Nothing is mutated before these checks.
     std::vector<hip::QwenGpuBatchItem> items;
-    std::vector<QwenTextRunnerState*> states;
-    std::vector<const TextRunnerAdvance*> lanes;
-    items.reserve(advances.size());
-    states.reserve(advances.size());
-    lanes.reserve(advances.size());
-    for (const auto& advance : advances) {
-      try {
-        auto& qwen = RequireQwenState(advance.state.get());
-        if (!qwen.frontier().has_value()) {
-          throw std::logic_error("Qwen batched state has no retained frontier");
-        }
-        const auto position = static_cast<std::uint32_t>(qwen.position());
-        qwen.executor().CheckBatchLane(position);
-        states.push_back(&qwen);
-        items.push_back({
-            .executor = &qwen.executor(),
-            .token_id = advance.token,
-            .position = position,
-        });
-        lanes.push_back(&advance);
-      } catch (...) {
-        FailAdvanceLane(advance, std::current_exception());
-      }
-    }
-    if (lanes.size() == 1) {
-      try {
-        Advance(lanes.front()->state.get(), lanes.front()->token);
-      } catch (...) {
-        FailAdvanceLane(*lanes.front(), std::current_exception());
-      }
-      return;
-    }
-    if (lanes.empty())
-      return;
-
-    // A failure inside the shared pass cannot be told apart per lane: every
-    // lane in it may have written its rows and recurrent state.
     std::vector<tokenization::TokenId> frontiers;
-    try {
-      frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
-      if (frontiers.size() != states.size()) {
-        throw std::runtime_error(
-            "Qwen batched decode returned an invalid frontier count");
-      }
-    } catch (...) {
-      const auto failure = std::current_exception();
-      for (const auto* lane : lanes)
-        FailAdvanceLane(*lane, failure);
-      return;
-    }
-    for (std::size_t index = 0; index < states.size(); ++index) {
-      states[index]->set_position(states[index]->position() + 1);
-      states[index]->set_frontier(frontiers[index]);
-    }
+    items.reserve(advances.size());
+    RunAdvanceBatch(
+        advances,
+        [&](std::size_t, const TextRunnerAdvance& lane) {
+          auto& state = lane.state.get().As<QwenTextRunnerState>();
+          if (!state.frontier())
+            throw std::logic_error(
+                "Qwen batched state has no retained frontier");
+          const auto position =
+              static_cast<std::uint32_t>(state.CheckpointPosition());
+          state.executor().CheckBatchLane(position);
+          items.push_back({&state.executor(), lane.token, position});
+        },
+        [&] {
+          frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
+          if (frontiers.size() != items.size())
+            throw std::runtime_error(
+                "Qwen batched decode returned an invalid frontier count");
+        },
+        [&](std::size_t row, const TextRunnerAdvance& lane) {
+          auto& state = lane.state.get().As<QwenTextRunnerState>();
+          state.set_position(state.CheckpointPosition() + 1);
+          state.set_frontier(frontiers[row]);
+        });
   }
 
-  [[nodiscard]] std::size_t CheckpointPosition(
-      const TextRunnerState& state) const override {
-    return RequireQwenState(state).position();
-  }
   void PrepareCancellation(TextRunnerState& state) const override {
-    RequireQwenState(state).PrepareCancellation();
+    state.As<QwenTextRunnerState>().PrepareCancellation();
   }
 
 private:

@@ -237,11 +237,6 @@ if (ENGINE_ENABLE_HIP)
     gufo_qwen4exp_reference)
 
   add_executable(qwen4exp_session_test EXCLUDE_FROM_ALL session_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_capture.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_frontier.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/component_text_cache_lease.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/serve/text_model_runner.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
   target_link_libraries(qwen4exp_session_test PRIVATE gufo_logging gufo_text_models gufo_qwen4exp gufo_cache_hip
