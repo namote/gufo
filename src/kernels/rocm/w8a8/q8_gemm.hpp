@@ -111,10 +111,22 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
   constexpr int kWaveRowTiles = kRowTiles / WM;
   constexpr int kWaveTokTiles = kTokTiles / WN;
 
-  __shared__ int32x4_t s_a[BK][kRowTiles][32];
-  __shared__ float s_dw[BK][kRowTiles][16];
-  __shared__ int32x4_t s_b[BK][kTokTiles][32];
-  __shared__ float s_dx[BK][kTokTiles][16];
+  constexpr unsigned kOutputStride = SiluHalf ? 36 : 32;
+  constexpr unsigned kOutputBytes = 8 * 16 * kOutputStride * sizeof(float);
+  constexpr unsigned kABytes = BK * kRowTiles * 32 * sizeof(int32x4_t);
+  constexpr unsigned kDwBytes = BK * kRowTiles * 16 * sizeof(float);
+  constexpr unsigned kBBytes = BK * kTokTiles * 32 * sizeof(int32x4_t);
+  constexpr unsigned kDxBytes = BK * kTokTiles * 16 * sizeof(float);
+  constexpr unsigned kInputBytes = kABytes + kDwBytes + kBBytes + kDxBytes;
+  static_assert(kWaveRowTiles % 2 == 0);
+  __shared__ __attribute__((aligned(16))) unsigned char
+      lds[kInputBytes > kOutputBytes ? kInputBytes : kOutputBytes];
+  auto* s_a = reinterpret_cast<int32x4_t(*)[kRowTiles][32]>(lds);
+  auto* s_dw = reinterpret_cast<float (*)[kRowTiles][16]>(lds + kABytes);
+  auto* s_b =
+      reinterpret_cast<int32x4_t(*)[kTokTiles][32]>(lds + kABytes + kDwBytes);
+  auto* s_dx = reinterpret_cast<float (*)[kTokTiles][16]>(lds + kABytes +
+                                                          kDwBytes + kBBytes);
 
   const auto* w_blocks = static_cast<const Q8_0Block*>(w);
   const std::size_t num_blocks = k / 32;
@@ -298,22 +310,11 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     __syncthreads();
   }
 
-  // Transpose each 16x16 result tile through LDS so the global stores cover 16
-  // consecutive rows of one token instead of 16 separate cache lines.
-  __syncthreads();
+  // The K panels are dead after the last stage. Reuse them for the stores.
   if constexpr (FusedSwiGluQuant) {
-    // The fused epilogue owns two 256-float slots per wave and never touches
-    // `y`, so it takes the whole of both staging arrays. The conditions are
-    // written against the flag because clang checks a static_assert in a
-    // discarded `if constexpr` branch once the enclosing template is
-    // instantiated, and the narrow tiles do not satisfy them.
-    static_assert(!FusedSwiGluQuant || kWaveRowTiles == 2,
-                  "the fused SwiGLU epilogue needs a wave to own one whole "
-                  "32-element quantization block");
-    static_assert(
-        !FusedSwiGluQuant || (sizeof(s_a) >= WM * WN * 256 * sizeof(float) &&
-                              sizeof(s_b) >= WM * WN * 256 * sizeof(float)),
-        "the fused epilogue stages two output tiles per wave");
+    static_assert(!FusedSwiGluQuant ||
+                  (kWaveRowTiles == 2 && kABytes >= 8 * 256 * sizeof(float) &&
+                   kBBytes >= 8 * 256 * sizeof(float)));
     BlockedSwiGluQuantEpilogue<kWaveTokTiles, StoreActivationSum>(
         acc[0], acc[1],
         reinterpret_cast<float*>(&s_a[0][0][0]) + (wave_id * 256),
@@ -331,42 +332,47 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       return v;
     }
   };
-  float* tile_scratch =
-      reinterpret_cast<float*>(&s_a[0][0][0]) + (wave_id * 256);
+  // Pair the row tiles so each wave stores a full 32-channel span per token.
+  float* scratch = reinterpret_cast<float*>(lds) + wave_id * 16 * kOutputStride;
+  const unsigned channel = (lane_id & 1) * 16;
+  const unsigned token = lane_id / 2;
+  const float* src = scratch + token * kOutputStride + channel;
+  const bool aligned =
+      reinterpret_cast<std::uintptr_t>(y) % alignof(float4) == 0 && m % 4 == 0;
 #pragma unroll
-  for (int i = 0; i < kWaveRowTiles; ++i) {
+  for (int i = 0; i < kWaveRowTiles; i += 2) {
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[i][j][l];
+        const unsigned at = sub_lane * kOutputStride + 2 * l + half_id;
+        scratch[at] = acc[i][j][l];
+        scratch[at + 16] = acc[i + 1][j][l];
       }
       __builtin_amdgcn_wave_barrier();
-      const std::size_t r0 =
-          r_block +
-          static_cast<std::size_t>((((wave_row * kWaveRowTiles) + i) * 16));
-      const std::size_t t0 =
-          t_block +
-          static_cast<std::size_t>((((wave_tok * kWaveTokTiles) + j) * 16));
-      // One uniform branch per 16x16 tile instead of eight per-lane predicates,
-      // which is where most of the kernel's exec-mask traffic came from.
-      if (t0 + 16 <= batch && r0 + 16 <= m) {
-        const std::size_t out_base = (t0 * m) + r0;
+      const std::size_t r0 = r_block + (wave_row * kWaveRowTiles + i) * 16;
+      const std::size_t tok =
+          t_block + (wave_tok * kWaveTokTiles + j) * 16 + token;
+      if (tok < batch && r0 + 32 <= m && aligned) {
+        auto* dst = y + tok * m + r0 + channel;
 #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-          const int flat = (s * 32) + lane_id;
-          y[out_base + (static_cast<std::size_t>(flat >> 4) * m) +
-            static_cast<std::size_t>(flat & 15)] = output(tile_scratch[flat]);
-        }
-      } else {
-#pragma unroll
-        for (int s = 0; s < 8; ++s) {
-          const int flat = (s * 32) + lane_id;
-          const std::size_t tok = t0 + static_cast<std::size_t>(flat >> 4);
-          const std::size_t r = r0 + static_cast<std::size_t>(flat & 15);
-          if (tok < batch && r < m) {
-            y[(tok * m) + r] = output(tile_scratch[flat]);
+        for (int q = 0; q < 16; q += 4) {
+          const float4 v = *reinterpret_cast<const float4*>(src + q);
+          if constexpr (SiluHalf) {
+            *reinterpret_cast<__half2*>(dst + q) =
+                __halves2half2(output(v.x), output(v.y));
+            *reinterpret_cast<__half2*>(dst + q + 2) =
+                __halves2half2(output(v.z), output(v.w));
+          } else {
+            *reinterpret_cast<float4*>(dst + q) = v;
           }
+        }
+      } else if (tok < batch) {
+#pragma unroll
+        for (int q = 0; q < 16; ++q) {
+          const std::size_t r = r0 + channel + q;
+          if (r < m)
+            y[tok * m + r] = output(src[q]);
         }
       }
       __builtin_amdgcn_wave_barrier();
