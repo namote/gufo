@@ -68,12 +68,10 @@ __device__ __forceinline__ void PackedRowDot(
     }
   };
   unsigned b = lane / 2;
-  if (prefetched) {
-    if (b < blocks)
-      accumulate(b, *prefetched);
-    b += 16;
-  }
-  for (; b < blocks; b += 16)
+  if (prefetched && b < blocks)
+    accumulate(b, *prefetched);
+#pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
+  for (b += prefetched ? 16 : 0; b < blocks; b += 16)
     accumulate(b, FetchPackedWeight(weights[b], half));
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t) {

@@ -7032,3 +7032,22 @@ host check covered 144 softmax and sigmoid rows and 1,834 choices,
 including ties, bias, NaNs, infinities and ragged expert counts. Every
 ID and weight also matched the previous implementation bit for bit.
 Projected saving is 8 ms in the serial trace. GPU timing is pending.
+
+### 10m Packed-Q8 singleton load overlap
+
+In the matched GGUF P16/N64 trace, shared RowGemm is 1,711.5 ms
+against about 1,616 ms for the three control row kernels combined.
+The packed row product issues two iterations per singleton strip.
+The plain singleton ISA has eight global loads before the first wait,
+up from four. The loop still traverses K in the same order and
+handles the already-prefetched strip through the same contraction.
+The former dense F16 two-strip experiment used a different reader and
+does not qualify this Q8 schedule.
+
+The locked singleton plain kernel uses 20 → 30 VGPR, SiLU-Q8 uses
+27 → 39 and fused HC stays at 133. All have zero scratch. The host
+check passed 456 existing packed Q8 and affine cases at their F32
+bound plus 42 prefetched and ordinary singleton comparisons. The
+singleton pairs with the same inputs also matched bit for bit.
+Projected saving is 15 ms of the serial trace. Verify the three
+outputs and the fused HC control against the immediate parent.
