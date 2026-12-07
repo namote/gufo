@@ -7511,3 +7511,15 @@ Flash-Next pp2048; HEAD 902 ms routed, 731 ms tiled, GDN 204 ms):
 - EXL3 activation on the shared SiLU (caee499a1): ActivateExpertRows
   71 → 66 ms. Kept.
 Run the preflight before every trace, not once per session.
+
+### 10u prefill GDN row scheduling (kept)
+
+Both state rows' FMA chains in one basic block (all four lanes store the
+staged row, raw-row store moved to the epilogue, LDS-only barrier) and the
+epilogue's gate/norm loads hoisted before the loop (5700f69e0, 4f000d322).
+Serial pp2048 after preflight: BatchedDeltaNetRowSplit GGUF 204 → 154 ms
+(1700ab736 GdnPrefill+SsmConvBoundary: 146), EXL3 212 → 179 ms
+(GdnPrefillConv: 155). Normal pp2048: EXL3 1,373 → 1,395 tok/s (base 1,437);
+GGUF 1,749 → 1,739 (base 1,916), unchanged because GDN overlaps the side
+stream in normal runs. Attention block-table lookup (A1) is not on the
+pp2048 bench path (null table), so it was not changed.
