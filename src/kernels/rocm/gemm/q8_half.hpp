@@ -21,16 +21,8 @@ struct Q8HalfTile : Output {
       row = (row % 4) * (rows / 4) + row / 4;
     return w[std::size_t{row} * blocks + c / 32];
   }
-  __device__ float Weight(unsigned r, unsigned c) const {
-    const auto& b = Block(r, c);
-    return __half2float(b.d) * b.qs[c % 32];
-  }
-  __device__ uint4 Weight8(unsigned r, unsigned c) const {
-    const auto& b = Block(r, c);
-    return __builtin_bit_cast(uint4, Q8HalfWeights<8>(b, c % 32));
-  }
-  __device__ float Activation(unsigned, unsigned t, unsigned c) const {
-    return __half2float(x[t * ldx + c]);
+  __device__ Q8HalfStrip<8> FetchWeight8(unsigned r, unsigned c) const {
+    return Q8HalfStrip<8>::Fetch(Block(r, c), c % 32);
   }
   __device__ uint4 Activation8(unsigned, unsigned t, unsigned c) const {
     uint4 strip;

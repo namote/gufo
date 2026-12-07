@@ -41,27 +41,36 @@ __device__ __forceinline__ Fragment Accumulate(HalfFragment a, HalfFragment b,
 }
 
 template<bool BF16, bool IsWeight, class Tile>
-__device__ __forceinline__ uint4 MatrixStrip(const Tile& tile, unsigned term,
-                                             unsigned row, unsigned k0,
-                                             unsigned k) {
-  if (row >= unsigned(IsWeight ? tile.rows : tile.tokens))
-    return {};
-  if (k0 + 8 <= k) {
-    if constexpr (IsWeight && requires { tile.Weight8(row, k0); })
-      return tile.Weight8(row, k0);
-    if constexpr (!IsWeight && requires { tile.Activation8(term, row, k0); })
-      return tile.Activation8(term, row, k0);
-  }
-  std::uint16_t bits[8]{};
-#pragma unroll
-  for (unsigned i = 0; i < 8; ++i)
-    if (k0 + i < k) {
-      if constexpr (IsWeight)
-        bits[i] = MatrixBits<BF16>(tile.Weight(row, k0 + i));
-      else
-        bits[i] = MatrixBits<BF16>(tile.Activation(term, row, k0 + i));
+__device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
+                                            unsigned row, unsigned k0,
+                                            unsigned k) {
+  if constexpr (requires { tile.FetchWeight8(row, k0); }) {
+    // Packed tiles cover whole K32 blocks. Clamp the fetch for ragged rows
+    // so the load results can stay live in registers until LDS commit.
+    if constexpr (IsWeight)
+      return tile.FetchWeight8(min(row, tile.rows - 1), k0);
+    else
+      return tile.Activation8(term, min(row, tile.tokens - 1), k0);
+  } else {
+    if (row >= unsigned(IsWeight ? tile.rows : tile.tokens))
+      return uint4{};
+    if (k0 + 8 <= k) {
+      if constexpr (IsWeight && requires { tile.Weight8(row, k0); })
+        return tile.Weight8(row, k0);
+      if constexpr (!IsWeight && requires { tile.Activation8(term, row, k0); })
+        return tile.Activation8(term, row, k0);
     }
-  return __builtin_bit_cast(uint4, bits);
+    std::uint16_t bits[8]{};
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+      if (k0 + i < k) {
+        if constexpr (IsWeight)
+          bits[i] = MatrixBits<BF16>(tile.Weight(row, k0 + i));
+        else
+          bits[i] = MatrixBits<BF16>(tile.Activation(term, row, k0 + i));
+      }
+    return __builtin_bit_cast(uint4, bits);
+  }
 }
 
 // Cooperative K32 panels reuse each weight across all token waves. Native
@@ -95,11 +104,14 @@ __global__ __launch_bounds__(32 * RowWaves *
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
-  constexpr bool prefetch = !BF16 && Terms == 1 && Tokens >= 128;
+  constexpr bool raw_weights = requires { tile.FetchWeight8(0, 0); };
+  constexpr bool prefetch =
+      !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
   constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
   constexpr unsigned a_strips = (Tokens * 4 + lanes - 1) / lanes;
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
-  uint4 next_w[w_strips], next_a[a_strips];
+  decltype(MatrixStrip<BF16, true>(tile, 0, r0, 0, k)) next_w[w_strips];
+  uint4 next_a[a_strips];
   // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
   const auto swizzle = [](unsigned row, unsigned col) {
     return (col ^ ((row / 2) & 3)) * 8;
@@ -111,21 +123,29 @@ __global__ __launch_bounds__(32 * RowWaves *
 #pragma unroll
     for (unsigned i = 0; i < Strips; ++i) {
       const unsigned strip = tid + i * lanes;
-      if (strip < height * 4)
+      if ((raw_weights && height * 4 % lanes == 0) || strip < height * 4)
         panel[i] = MatrixStrip<BF16, Weight>(tile, term, start + strip / 4,
                                              k0 + strip % 4 * 8, k);
     }
   };
-  const auto commit = [&]<unsigned Height, unsigned Strips>(
+  const auto commit = [&]<bool Weight, unsigned Height, unsigned Strips>(
                           std::uint16_t (&panel)[Height][pitch],
-                          const uint4(&data)[Strips]) {
+                          const auto(&data)[Strips]) {
 #pragma unroll
     for (unsigned i = 0; i < Strips; ++i) {
       const unsigned strip = tid + i * lanes;
-      if (strip < Height * 4) {
+      if ((raw_weights && Height * 4 % lanes == 0) || strip < Height * 4) {
         const unsigned row = strip / 4;
-        __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &data[i],
-                         sizeof(uint4));
+        uint4 bits;
+        if constexpr (requires { data[i].Decode(); })
+          bits = __builtin_bit_cast(uint4, data[i].Decode());
+        else
+          bits = data[i];
+        if constexpr (raw_weights)
+          if (row + (Weight ? r0 : t0) >= (Weight ? tile.rows : tile.tokens))
+            bits = {};
+        __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &bits,
+                         sizeof(bits));
       }
     }
   };
@@ -143,12 +163,12 @@ __global__ __launch_bounds__(32 * RowWaves *
   for (unsigned k0 = 0; k0 < k; k0 += 32) {
     if constexpr (!prefetch)
       fetch.template operator()<true>(next_w, k0, 0);
-    commit(w, next_w);
+    commit.template operator()<true>(w, next_w);
 #pragma unroll
     for (unsigned term = 0; term < Terms; ++term) {
       if constexpr (!prefetch)
         fetch.template operator()<false>(next_a, k0, term);
-      commit(a, next_a);
+      commit.template operator()<false>(a, next_a);
       __syncthreads();
       if constexpr (prefetch) {
         if (k0 + 32 < k) {

@@ -23,9 +23,10 @@ struct IndexedQ8Weights {
                                      unsigned col, unsigned k, unsigned b,
                                      unsigned h, unsigned product) const {
     const auto* weights = static_cast<const Q8_0Block*>(base);
-    return Q8HalfWeights<16>(
-        weights[(std::size_t(product) * channels + col) * (k / 32) + b],
-        h * 16);
+    return Q8HalfStrip<16>::Fetch(
+               weights[(std::size_t(product) * channels + col) * (k / 32) + b],
+               h * 16)
+        .Decode();
   }
 };
 

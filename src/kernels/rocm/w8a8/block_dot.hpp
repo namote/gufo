@@ -16,14 +16,24 @@ static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
 // Eight values stage one dense-panel strip. Sixteen fill a routed WMMA operand.
 template<int Width>
-__device__ inline auto Q8HalfWeights(const Q8_0Block& block, unsigned offset) {
+struct Q8HalfStrip {
   using Codes = std::int8_t __attribute__((ext_vector_type(Width)));
   using Halves = _Float16 __attribute__((ext_vector_type(Width)));
-  Codes codes;
-  __builtin_memcpy(&codes, block.qs + offset, sizeof(codes));
-  return __builtin_convertvector(codes, Halves) *
-         static_cast<_Float16>(__half2float(block.d));
-}
+  std::uint32_t codes[Width / 4];
+  // A whole VGPR per scale avoids merging half-registers after the load.
+  std::uint32_t scale_bits;
+
+  __device__ static Q8HalfStrip Fetch(const Q8_0Block& block, unsigned offset) {
+    Q8HalfStrip raw;
+    __builtin_memcpy(&raw.codes, block.qs + offset, sizeof(codes));
+    raw.scale_bits = __builtin_bit_cast(std::uint16_t, block.d);
+    return raw;
+  }
+  __device__ Halves Decode() const {
+    return __builtin_convertvector(__builtin_bit_cast(Codes, codes), Halves) *
+           static_cast<_Float16>(__half2float(__ushort_as_half(scale_bits)));
+  }
+};
 
 constexpr std::size_t kQ8KBlockSize = 256;
 
