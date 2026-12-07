@@ -7354,3 +7354,31 @@ Serial Flash-Next GGUF pp2048 (after preflight):
 - 171ee2964 alone is a wash: without it RoutedF16Product 910 → 898 ms and
   TiledGemm 729 → 740 ms. Kept for the smaller source.
 - P=16 N=64 decode trace: RowGemm 1,669 → 1,664 ms, HcMix 336 → 337 ms.
+
+### 10s GDN prefill FP32 dot accumulation
+
+Claude's preflighted serial Flash-Next GGUF pp2048 traces (`ser-base`,
+`pr-cand`) put the 108 prefill recurrence launches at 136.462 ms in
+`1700ab736`, plus 11.423 ms for its boundary launches, and 214.935 ms in
+`gufo-10r`. Each lane now runs its two independent row contractions
+through the existing F32 `DotStrip` FMAs in increasing key order, and the
+wave reads decay from a scalar register. State correction, reduction
+geometry, the launch count and the boundary write are unchanged.
+
+Pinned gfx1151 ISA for the traced F32 instance: the token-loop body
+back edge at 0x64c84 (10r) becomes 0x63368, with 1,799 → 1,680 static
+instructions in that span and 213 → 206 VGPRs. Vector loads, vector
+memory wait sites, barriers, LDS and zero scratch are unchanged in the
+instance. All 24 instances retain their scratch and LDS sizes. A
+decay-broadcast-only compile removed 26 instructions from the same
+span, with 212 VGPRs. Interleaving the rows without the FMA chain
+produced that same schedule. The 10 ms projection assumes that the
+removed multiply/add issues save about 5% of the 10r recurrence time.
+The ISA and the previously flat VOPD-only GDN result do not establish
+a device speedup.
+
+Against the independent scalar F32 recurrence the host test's maximum
+relative L2 error was 6.07085e-7 for outputs and 1.3026e-7 for state over
+2,235 token steps. The per-key FMA changes prefill rounding. The decode
+float4 dot retains its existing arithmetic. Matched device time and
+full-model quality are pending.

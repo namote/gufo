@@ -8,11 +8,13 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/recurrent/conv.hpp"
 #include "src/kernels/rocm/recurrent/epilogue.hpp"
 #include "src/kernels/rocm/recurrent/gates.hpp"
@@ -140,16 +142,7 @@ __device__ __forceinline__ void RowReduce2(float& u, float& p) {
 
 }  // namespace
 
-// kKeysPerLane lanes cooperate on one state row and each lane carries
-// kRowsPerLane independent rows, so the resident wave count is
-// num_heads * 16384 / (32 * kKeysPerLane * kRowsPerLane). Every base pointer is
-// block-uniform and advances by one scalar add per token, and every
-// lane-dependent index is loop-invariant, which keeps the token loop free of
-// 64-bit address arithmetic.
-//
-// A `kDiverge` pass loads the state from `deltanet_in` (the buffer pinned for
-// rollback) and stores to `deltanet_state`; in place, `deltanet_in` is unused
-// and the single restrict pointer keeps today's aliasing contract and code.
+// Diverging passes read the rollback buffer and write the new state.
 template<detail::RecurrentStateElement StateT, int kKeysPerLane,
          int kRowsPerLane, bool kPrefetch, bool kDiverge, bool FuseHead,
          bool FuseConv>
@@ -364,35 +357,39 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     const float inv_k_norm = scales[0];
     const float q_scale = scales[1];
     const float kq_dot = inv_k_norm * q_scale * scales[2];
-    const float alpha_h =
+    const float alpha =
         FuseHead ? scales[3]
         : decay_weights
             ? recurrent::Decay(ab_base[0], decay_weights[h], time_bias[h])
             : ab_base[0];
-    const float beta_h = FuseHead        ? scales[4]
-                         : decay_weights ? recurrent::Beta(ab_base[num_heads])
-                                         : ab_base[1];
-    // Each state row belongs to one subgroup, which reads its value
-    // before the subgroup's first lane replaces it with the result.
+    const float decay = __builtin_bit_cast(
+        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, alpha)));
+    const recurrent::DeltaRule rule{
+        decay, FuseHead        ? scales[4]
+               : decay_weights ? recurrent::Beta(ab_base[num_heads])
+                               : ab_base[1]};
     const auto* values = FuseHead ? staged_rows[slot][frame] : v_base;
-
-    const recurrent::DeltaRule rule{alpha_h, beta_h};
+    float u[kRowsPerLane]{}, p[kRowsPerLane]{};
+#pragma unroll
+    for (int vi = 0; vi < kVec; ++vi) {
+#pragma unroll
+      for (int r = 0; r < kRowsPerLane; ++r) {
+        s_reg[r][vi] = rule.DecayState(s_reg[r][vi]);
+        using Strip = std::array<float, 4>;
+        const auto state = __builtin_bit_cast(Strip, s_reg[r][vi]);
+        u[r] = gemm::DotStrip<4>(
+            state.data(), __builtin_bit_cast(Strip, kv[vi]).data(), u[r]);
+        p[r] = gemm::DotStrip<4>(
+            state.data(), __builtin_bit_cast(Strip, qv[vi]).data(), p[r]);
+      }
+    }
 #pragma unroll
     for (int r = 0; r < kRowsPerLane; ++r) {
-      float u = 0.0F;
-      float p = 0.0F;
-#pragma unroll
-      for (int vi = 0; vi < kVec; ++vi) {
-        const float4 decayed = rule.DecayState(s_reg[r][vi]);
-        s_reg[r][vi] = decayed;
-        u += rule.Dot(decayed, kv[vi]);
-        p += rule.Dot(decayed, qv[vi]);
-      }
-      RowReduce2<kLanesPerRow>(u, p);
+      RowReduce2<kLanesPerRow>(u[r], p[r]);
       const int row = row0 + (r * kRowGroups);
-      const float d = rule.Gain(rule.Error(values[row], u * inv_k_norm));
+      const float d = rule.Gain(rule.Error(values[row], u[r] * inv_k_norm));
       if (seg == 0) {
-        const float value = rule.Correct(p * q_scale, kq_dot, d);
+        const float value = rule.Correct(p[r] * q_scale, kq_dot, d);
         if constexpr (FuseHead)
           staged_rows[slot][frame][row] = value;
         if (o_base)
