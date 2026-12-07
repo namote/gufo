@@ -225,6 +225,16 @@ void CheckEpilogue(unsigned tokens, unsigned hidden, bool subnormal) {
   expected = gufo::test::moe::Residual(residual, half_block, inject, parts,
                                        hidden, 4, prior, prior_w);
   const auto normalized = gufo::test::moe::Normalize(expected, gamma, hidden);
+  HipBuffer<float> d_norm_f32(kResidual);
+  Upload(&d_res_norm, residual);
+  if (!q::HcCombineMoeF16(
+          d_res_norm.get(), d_half.get(), d_weights.get(), d_shared.get(),
+          d_gate.get(), kGateStride, kSlots, d_inject.get(), parts,
+          d_gamma.get(), nullptr, nullptr, tokens, hidden, 4, 1e-6F, nullptr,
+          d_prior.get(), d_prior_w.get(), nullptr, nullptr, d_norm_f32.get()))
+    throw std::runtime_error("float MoE residual rejected");
+  Near(Download(&d_res_norm, kResidual), expected, "float MoE residual");
+  Near(Download(&d_norm_f32, kResidual), normalized, "float MoE norm");
   HipBuffer<float> d_next_inject(tokens * 4 * parts);
   HipBuffer<float> d_next_inject_w(hidden * 4 * 4);
   const auto next_inject_weights = MakeValues(hidden * 4 * 4, 0xDED123U, 0.1F);

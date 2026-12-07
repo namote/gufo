@@ -1476,6 +1476,7 @@ static void CheckDenseAndCombine() {
                  hc_names);
   };
   const CombineGeometry wide{true, true, true, false, false, true},
+      float_combine{false, true, true, false, false, true},
       prompt{false, true, false, true, true, true};
   Require(combine(wide, MoeRows::kVector, Norm | NextMixer) ==
                   Names{"next_mixer"} &&
@@ -1483,11 +1484,18 @@ static void CheckDenseAndCombine() {
                   Names{"sum_vector", "ablate", "hc_q8"} &&
               combine(wide, MoeRows::kHalf, Norm | Matrix | HalfResidual) ==
                   Names{"hc_moe_half"} &&
+              combine(float_combine, MoeRows::kHalf,
+                      Norm | Matrix | HalfResidual) == Names{"hc_moe_half"} &&
               combine(wide, MoeRows::kHalf, Matrix | HalfResidual | Ablate) ==
                   Names{"settle_residual", "sum_half", "ablate", "hc"} &&
               combine(prompt, MoeRows::kExl3,
                       Matrix | Prompt | Norm | FitsNorm) == Names{"hc"},
           "MoE combine honors prior residual and ablation barriers");
+  Require(
+      !SelectCombine(float_combine, unsigned(MoeRows::kHalf) | Norm | Matrix |
+                                        HalfResidual | InjectPartials)
+           .partials,
+      "float expert combine reserves the next mixer's inject step");
   const auto slots = [&](CombineGeometry geometry, MoeRows rows, unsigned key) {
     return BuildCombinePlan(SelectCombine(geometry, unsigned(rows) | key), hc);
   };

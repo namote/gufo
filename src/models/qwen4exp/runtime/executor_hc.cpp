@@ -145,12 +145,13 @@ struct Executor::CombineCall {
   }
   bool moe_half() {
     const float* fused_inject = plan.partials ? mixer.inject : nullptr;
-    return HcCombineMoeF16(res, reinterpret_cast<const __half*>(s.down_e),
-                           s.weights, s.shexp_out, s.router + c.num_experts,
-                           c.num_experts + 1, c.num_experts_used, s.inject,
-                           parts, gamma, s.xn_half, s.xn_q8t, rows,
-                           c.hidden_size, c.hc_count, c.rms_eps, e.stream_,
-                           prior.block_out, prior.w, s.inject, fused_inject);
+    return HcCombineMoeF16(
+        res, reinterpret_cast<const __half*>(s.down_e), s.weights, s.shexp_out,
+        s.router + c.num_experts, c.num_experts + 1, c.num_experts_used,
+        s.inject, parts, gamma, s.xn_half, s.xn_q8t, rows, c.hidden_size,
+        c.hc_count, c.rms_eps, e.stream_, prior.block_out, prior.w, s.inject,
+        fused_inject,
+        plan.norm == decoder::CombineNorm::kFloat && gamma ? s.xn : nullptr);
   }
   bool combine() {
     Exl3PrefillMoeRows expert{};

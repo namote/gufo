@@ -38,8 +38,6 @@ inline CombineLayout SelectCombine(CombineGeometry g, unsigned key) {
   const bool wide = norm && matrix && g.wide;
   const bool shared = rows == MoeRows::kExl3 && prefill && g.four_lane &&
                       !ablate && !wide && !prior;
-  const bool half =
-      rows == MoeRows::kHalf && g.half_experts && !ablate && g.wide && matrix;
   const bool mixer = (rows == MoeRows::kBlock || rows == MoeRows::kVector) &&
                      !ablate && !matrix && norm && (key & NextMixer) &&
                      !prior && !(key & PriorResidual);
@@ -52,6 +50,8 @@ inline CombineLayout SelectCombine(CombineGeometry g, unsigned key) {
           ? CombineNorm::kDecode
       : half_norm ? (g.tiled_norm ? CombineNorm::kTiled : CombineNorm::kHalf)
                   : CombineNorm::kFloat;
+  const bool half = rows == MoeRows::kHalf && g.half_experts && !ablate &&
+                    matrix && (wide || format == CombineNorm::kFloat);
   const bool scale =
       (format == CombineNorm::kHalf || format == CombineNorm::kTiled) &&
       !(key & FullNorm);
@@ -64,7 +64,7 @@ inline CombineLayout SelectCombine(CombineGeometry g, unsigned key) {
           (prior && !half) || ((key & PriorResidual) && !shared),
           defer,
           bool(key & (HalfResidual | PriorResidual)),
-          bool(key & InjectPartials) && norm && (half ? prior : wide && defer),
+          bool(key & InjectPartials) && wide && (half ? prior : defer),
           scale,
           norm && !scale && !wide};
 }

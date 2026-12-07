@@ -234,23 +234,31 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
-                     float* inject_out, const float* inject_w) {
+                     float* inject_out, const float* inject_w,
+                     float* xn_float) {
   CheckInPlaceInject(inject, inject_parts, inject_out, inject_w, hidden);
   static_assert(kThreads == 256);
   if (!route::HcHalfExpertCombine(streams, hidden) ||
-      (gamma != nullptr && xn_q8 == nullptr) ||
-      (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
+      (gamma != nullptr && xn_float == nullptr && xn_q8 == nullptr) ||
+      (inject_w != nullptr &&
+       (gamma == nullptr || prior_out == nullptr || xn_float != nullptr))) {
     return false;
   }
-  const auto combine =
-      inject_w ? HcCombineVec4Kernel<__half, false, true, HalfExpertRows>
-               : HcCombineVec4Kernel<__half, false, false, HalfExpertRows>;
-  hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
-                     (HalfExpertRows{expert_out, weights, shared_out, gate,
-                                     gate_stride, used}),
-                     inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
-                     nullptr, inject_w, inject_out, nullptr, nullptr,
-                     (DeferredResidual{prior_out, prior_w}));
+  const HalfExpertRows expert{expert_out, weights,     shared_out,
+                              gate,       gate_stride, used};
+  const auto launch = [&](auto combine, auto* norm, void* tiled) {
+    hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
+                       expert, inject, inject_parts, gamma, norm, tiled, hidden,
+                       eps, nullptr, inject_w, inject_out, nullptr, nullptr,
+                       (DeferredResidual{prior_out, prior_w}));
+  };
+  if (xn_float)
+    launch(HcCombineVec4Kernel<float, false, false, HalfExpertRows>, xn_float,
+           nullptr);
+  else
+    launch(inject_w ? HcCombineVec4Kernel<__half, false, true, HalfExpertRows>
+                    : HcCombineVec4Kernel<__half, false, false, HalfExpertRows>,
+           xn, xn_q8);
   return true;
 }
 
