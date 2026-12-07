@@ -65,12 +65,12 @@ constexpr DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
   if (g.weight == W::kExl3)
     return {.family = prefill ? F::kExl3Prefill : F::kExl3,
             .pieces = prefill ? DensePieces::kPass : DensePieces::kScratch};
+  if (prefill && ((g.weight != W::kQ8 && g.stable) ||
+                  (g.weight == W::kHalf && g.half_gemm)))
+    return {F::kPlainPrefill, key & DenseHalf ? C::kNone : C::kHalf,
+            DensePieces::kScratch};
   if (g.weight != W::kQ8 && g.stable)
-    return prefill
-               ? DenseLayout{.family = F::kPlainPrefill,
-                             .convert = key & DenseHalf ? C::kNone : C::kHalf,
-                             .pieces = DensePieces::kScratch}
-               : DenseLayout{F::kStable};
+    return {F::kStable};
   if (key & DenseBatch) {
     if (g.weight != W::kQ8)
       return {F::kSmall};

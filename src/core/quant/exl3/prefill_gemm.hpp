@@ -98,12 +98,6 @@ void LaunchExl3PrefillBucketInner(
     std::uint32_t tile_rows, const std::uint16_t* input, float* inner,
     std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
     quant::exl3::Codebook codebook, hipStream_t stream);
-// y[r][j] = sum_i w[j][i] * x[r][i] for unquantized FP16 weights w
-// [m][k] and FP16 rows x [rows][k]; FP32 accumulation in one WMMA chain per
-// output in K order (independent of rows or tiling). k % 16 == 0.
-void LaunchPlainF16PrefillGemm(const void* w, const void* x, float* y,
-                               std::size_t rows, std::uint32_t m,
-                               std::uint32_t k, hipStream_t stream);
 // LaunchExl3PrefillBucketInner with FP16 outputs: each value (divided first
 // by 2^row_exponents[row] when that entry is positive; row_exponents is
 // indexed by the packed input row and may be null) rounded once to FP16.

@@ -473,11 +473,6 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
                         hipStream_t stream);
-/// EXL3 plain prefill uses F16 activations and F16-rounded F16/BF16/F32
-/// weights with F32 output.
-bool PlainPrefillGemm(const void* w, WeightType type, const __half* x,
-                      float* out, std::size_t batch, std::size_t m,
-                      std::size_t k, hipStream_t stream);
 /// DenseF16Gemm over Q8_0 weights storing each FP32 sum as F16 (RNE): the
 /// EXL3 prefill HC up projection's gate rows. Requires m % 8 == 0.
 bool HcUpF16Gemm(const void* w, const __half* x, __half* gate,

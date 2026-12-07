@@ -6811,3 +6811,26 @@ Separate QKVZ from the SSM output projection, where K6144 gives G=1 in the
 shared raster and G=5 in the control. Record L2 hit rate and DRAM bytes,
 and attribute the stream overlap before changing the raster. Candidate
 GPU timing and model quality measurements are pending.
+
+### 10k Flash-Next c03 dense F16 prefill
+
+Claude's two serial `bench -p 2048 -n 32` samples per build agree within
+0.5%. Against `1700ab736`, c03 prefill was 1,395 → 1,013 tok/s, decode
+28.0 → 25.5 tok/s, and GPU busy time 4,120 → 5,420 ms. HalfPrefillGemm
+and DenseF16GEMM summed to 1,988 ms on the base. HalfPrefillGemm and
+TiledGemm summed to 2,881 ms on the candidate. These are kernel-family
+aggregates, which include non-HC work.
+
+The dense plan binds the shared 128-output × 64-token X3 kernel for
+resident F16 prefill with K aligned to 16 and either N ≥ 4096 or K ≥ 8192.
+`1700ab736` records 0.59 vs 1.09 ms for 320 → 10240 and 0.76 vs 0.88 ms
+for 10240 → 320 at 2048 tokens. These are historical operator comparisons
+against the earlier dense tile. Across 577 reassigned launches, the mean
+0.31 ms saving projects to about 180 ms if they match those two full-width
+shapes in equal proportions. Per-shape launch counts and candidate speed
+are unmeasured. The generic tile covers other resident shapes. Both
+container formats bind the same rule, with resident Q8 using its own
+existing arithmetic. The two options each launch once. Restoring a model
+kernel would add a duplicate contraction, while widening the shared
+operand reader adds five lines of F16 vector loads. Non-prefill plans
+keep their prepared library and vector routes.

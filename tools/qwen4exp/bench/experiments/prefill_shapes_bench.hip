@@ -1,4 +1,4 @@
-// Flash-Next EXL3 prefill microbenchmarks at the production shapes (W3): plain HC operand (PlainPrefillGemm FP16 WMMA
+// Flash-Next EXL3 prefill microbenchmarks at the production shapes (W3): plain HC operand (selected FP16 WMMA
 // vs ProjectFp32), X3 trellis WMMA (LaunchExl3PrefillGemm) vs
 // reconstruct-once to FP16 + the Flash-Next FP16 WMMA GEMM. Linked against
 // the build's libraries (tools/qwen4exp/bench/experiments/prefill_shapes_bench.sh).
@@ -14,7 +14,7 @@
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 
 namespace fn = gufo::models::qwen4exp::rocm;
 using gufo::quant::exl3::BitRate;
@@ -148,11 +148,10 @@ int main(int argc, char** argv) {
     const float narrow = TimeIt(
         [&] { fn::NarrowActivations(x, xh, false, std::size_t(rows) * k, nullptr); },
         reps);
+    const auto plain = fn::ResolvePlainPrefill(fn::WeightType::kF16, n, k);
     const float wmma = TimeIt(
         [&] {
-          fn::PlainPrefillGemm(w, fn::WeightType::kF16,
-                               reinterpret_cast<const __half*>(xh), y, rows, n,
-                               k, nullptr);
+          plain(w, reinterpret_cast<const __half*>(xh), y, rows, n, k, nullptr);
         },
         reps);
     std::printf(

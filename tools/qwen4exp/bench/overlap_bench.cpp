@@ -100,8 +100,9 @@ int main(int argc, char** argv) {
     CheckHip(hipStreamCreateWithFlags(&sa, hipStreamNonBlocking), "stream");
     CheckHip(hipStreamCreateWithFlags(&sb, hipStreamNonBlocking), "stream");
     const auto dense = [&](hipStream_t s) {
-      gufo::hip::LaunchPlainF16PrefillGemm(w_dense, x_dense, y_dense, tokens,
-                                           kDenseOut, kHidden, s);
+      if (!gufo::hip::LaunchPlainF16PrefillGemm(w_dense, x_dense, y_dense,
+                                                tokens, kDenseOut, kHidden, s))
+        throw std::runtime_error("plain F16 prefill GEMM failed");
     };
     const auto down = [&](hipStream_t s) {
       (void)q::W8A8Gemm(w_down_q8, xn_q8t, lo, tokens, kRank, kHc, s);

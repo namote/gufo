@@ -650,8 +650,9 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     }
     const decoder::DenseGeometry geometry{
         family, format_.stable_projections,
-        route::DenseF16Shape(w.rows, w.cols) &&
-            w.cols <= model_->max_half_cols(),
+        family == W::kHalf ? gufo::hip::gemm::PreferWidePlainF16(w.rows, w.cols)
+                           : route::DenseF16Shape(w.rows, w.cols) &&
+                                 w.cols <= model_->max_half_cols(),
         library};
     auto table = kernels;
     if (library)
@@ -680,7 +681,7 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
         &slot,
         DensePrograms::Weight{
             &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
-            plain ? ResolvePlainPrefill(*plain) : nullptr,
+            plain ? ResolvePlainPrefill(*plain, w.rows, w.cols) : nullptr,
             plain ? ResolveSmallGemm(*plain) : nullptr, packed, tiled,
             packed_rows && geometry.half_gemm, decode, descriptors});
   };

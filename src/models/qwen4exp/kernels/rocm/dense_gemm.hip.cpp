@@ -1,5 +1,7 @@
 #include "src/models/qwen4exp/kernels/rocm/dense_gemm.hpp"
 
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
@@ -82,10 +84,12 @@ bool PlainPrefill(const void* w, const __half* x, float* out, std::size_t batch,
 }
 }  // namespace
 
-PlainPrefillLaunch ResolvePlainPrefill(WeightType type) {
+PlainPrefillLaunch ResolvePlainPrefill(WeightType type, std::size_t m,
+                                       std::size_t k) {
   switch (type) {
     case WeightType::kF16:
-      return PlainPrefill<WeightType::kF16>;
+      return gemm::PreferWidePlainF16(m, k) ? hip::LaunchPlainF16PrefillGemm
+                                            : UnquantizedF16Gemm;
     case WeightType::kBF16:
       return PlainPrefill<WeightType::kBF16>;
     case WeightType::kF32:
@@ -94,13 +98,6 @@ PlainPrefillLaunch ResolvePlainPrefill(WeightType type) {
       return nullptr;
   }
 }
-bool PlainPrefillGemm(const void* w, WeightType type, const __half* x,
-                      float* out, std::size_t batch, std::size_t m,
-                      std::size_t k, hipStream_t stream) {
-  const auto gemm = ResolvePlainPrefill(type);
-  return gemm && gemm(w, x, out, batch, m, k, stream);
-}
-
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   if (m == 0 || batch == 0 || k == 0)
@@ -151,7 +148,6 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
   return hipGetLastError() == hipSuccess;
 }
 
-// Loaded at executor creation (code_objects.hpp).
 const CodeObjectAnchor kCodeObject{
     gemm::TiledGemm<false, 256, 128, 8, 1, 1,
                     gemm::Q8HalfTile<dense_gemm::ConvEpilogue>>};

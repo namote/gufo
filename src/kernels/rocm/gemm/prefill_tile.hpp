@@ -10,6 +10,10 @@ constexpr bool PreferTiledProjection(std::size_t outputs, std::size_t k) {
   return outputs > 0 && outputs <= k && k % 16 == 0;
 }
 
+constexpr bool PreferWidePlainF16(std::size_t outputs, std::size_t k) {
+  return k && k % 16 == 0 && outputs && (outputs >= 4096 || k >= 8192);
+}
+
 enum class PrefillTile { kNarrow, kWide, kWideHalf, kCompact, kWeightReuse };
 
 // A wide workgroup covers 256 tokens. When the entire grid fits on the CUs,

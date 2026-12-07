@@ -115,19 +115,16 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       throw std::runtime_error("unexpected half prefill weight format");
   }
 }
-void LaunchPlainF16PrefillGemm(const void* w, const void* x, float* y,
-                               std::size_t rows, std::uint32_t m,
-                               std::uint32_t k, hipStream_t stream) {
-  if (w == nullptr || x == nullptr || y == nullptr || m == 0 || k == 0 ||
-      k % 16 != 0) {
-    throw std::invalid_argument("plain F16 prefill GEMM: unsupported call");
-  }
-  if (rows == 0)
-    return;
-  gemm::LaunchTiled<false>(static_cast<const __half*>(w),
-                           static_cast<const __half*>(x), y, rows, m, k, k, k,
-                           m, stream);
-  HIP_CHECK(hipGetLastError());
+bool LaunchPlainF16PrefillGemm(const void* w, const __half* x, float* y,
+                               std::size_t rows, std::size_t m, std::size_t k,
+                               hipStream_t stream) {
+  if (!w || !x || !y || !rows || !m || !k || k % 16)
+    return false;
+  HalfPrefillGemmKernel<128, 64, 4, 2, core::GgmlType::kF16,
+                        HalfEpilogue::kStore>
+      <<<dim3((rows + 63) / 64, (m + 127) / 128), 256, 0, stream>>>(
+          w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr);
+  return hipGetLastError() == hipSuccess;
 }
 
 void LaunchBatchedQuantGEMMFp16(gufo::core::GgmlType type, const void* w,

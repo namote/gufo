@@ -245,7 +245,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   // Hoisted 64-bit row bases, clamped so an out-of-range row reads row m-1 and
   // is masked out at the store instead of branching in the K loop.
   const std::uint8_t* w_row[PFA];
-  const std::size_t row_bytes = gufo::hip::QuantRowBytes(Type, k);
+  const std::size_t row_bytes = Type == core::GgmlType::kF16
+                                    ? std::size_t(k) * sizeof(short)
+                                    : gufo::hip::QuantRowBytes(Type, k);
   const std::size_t up_row_bytes = gufo::hip::QuantRowBytes(UpType, k);
   if constexpr (!Trellis) {
 #pragma unroll
@@ -374,6 +376,11 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             const auto packed = LoadIqHalf<Type>(w_row[p], unsigned(kk));
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
+          } else if constexpr (Type == core::GgmlType::kF16) {
+            const auto* src =
+                reinterpret_cast<const uint4*>(w_row[p] + std::size_t(kk) * 32);
+            ra[p][0] = src[0];
+            ra[p][1] = src[1];
           } else {
             gufo::hip::QuantSub16 q;
             gufo::hip::DecodeQuantSub16<true>(Type, w_row[p], kk, q);

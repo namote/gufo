@@ -1476,6 +1476,12 @@ static void CheckDenseAndCombine() {
               trace(head[DenseWideHead | DenseTiled].launches, dense_names) ==
                   Names{"head_q6_tiled"},
           "wide Q6_K prompt projection uses its tiled activation");
+  const DensePlans wide_half({DenseWeight::kHalf, false, true, true}, kernels);
+  Require(trace(wide_half[DensePrefill | DenseMatrix].launches, dense_names) ==
+                  Names{"half", "plain_prefill"} &&
+              trace(wide_half[DenseMatrix].launches, dense_names) ==
+                  Names{"half", "hgemm"},
+          "wide resident F16 uses the plain tile only for prefill");
   constexpr auto hc_names = std::to_array<std::string_view>(
       {"settle_residual", "sum_half", "sum_vector", "sum_exl3", "ablate",
        "hc_moe_half", "next_mixer", "hc_wide", "hc_q8", "hc"});

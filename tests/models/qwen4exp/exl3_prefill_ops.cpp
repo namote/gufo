@@ -392,13 +392,13 @@ void PlainPrefillHalf() {
       auto* half = buffers.Make<std::uint16_t>(input.size());
       gpu::NarrowActivations(x, half, false, input.size(), nullptr);
       auto* y = buffers.Make<float>(rows * n + 8);
+      const auto gemm = gpu::ResolvePlainPrefill(wt, n, k);
       const auto project = [&](unsigned chunk) {
         Check(hipMemset(y, 0xA5, (rows * n + 8) * sizeof(float)));
         for (unsigned first = 0; first < rows; first += chunk)
           Require(
-              gpu::PlainPrefillGemm(
-                  w, wt, reinterpret_cast<const __half*>(half + first * k),
-                  y + first * n, std::min(chunk, rows - first), n, k, nullptr),
+              gemm(w, reinterpret_cast<const __half*>(half + first * k),
+                   y + first * n, std::min(chunk, rows - first), n, k, nullptr),
               "plain FP16 WMMA shape supported");
         const auto guard = Access::Read<std::uint32_t>(y + rows * n, 8);
         Require(

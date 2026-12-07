@@ -106,7 +106,7 @@ struct ExecutorTestAccess {
     const auto type = weight.type == core::GgmlType::kF32    ? WeightType::kF32
                       : weight.type == core::GgmlType::kBF16 ? WeightType::kBF16
                                                              : WeightType::kF16;
-    const auto gemm = ResolvePlainPrefill(type);
+    const auto gemm = ResolvePlainPrefill(type, weight.rows, weight.cols);
     if (!gemm || weight.cols > exec.half_input_cols_)
       return false;
     for (unsigned first = 0; first < rows; first += exec.scratch_rows_) {

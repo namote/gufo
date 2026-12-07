@@ -1,5 +1,5 @@
 // FP16 GEMM core comparison at the Flash-Next dense prefill shapes:
-// our kernels (UnquantizedF16Gemm, PlainPrefillGemm on F16 weights) against
+// the generic tile and selected F16 projection against
 // every hipBLASLt solution the library reports for FP16 x FP16 -> FP32
 // (F32 compute), row-major out[M][N] = x[M][K] * w[N][K]^T.
 //
@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "tests/core/dense_reference.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
@@ -148,19 +148,16 @@ int main(int argc, char** argv) {
         } else {
           std::cout << "  ours UnquantizedF16Gemm unsupported\n";
         }
-        ok = q::PlainPrefillGemm(dw, q::WeightType::kF16, dx, dy, m, s.n, s.k,
-                                 nullptr);
+        const auto plain =
+            q::ResolvePlainPrefill(q::WeightType::kF16, s.n, s.k);
+        ok = plain(dw, dx, dy, m, s.n, s.k, nullptr);
         if (ok) {
-          const double ms = TimeMs(
-              [&] {
-                (void)q::PlainPrefillGemm(dw, q::WeightType::kF16, dx, dy, m,
-                                          s.n, s.k, nullptr);
-              },
-              7);
-          std::cout << "  ours PlainPrefillGemm(F16) " << ms << " ms " << tf(ms)
+          const double ms =
+              TimeMs([&] { (void)plain(dw, dx, dy, m, s.n, s.k, nullptr); }, 7);
+          std::cout << "  ours selected F16 projection " << ms << " ms " << tf(ms)
                     << " TFLOPS\n";
         } else {
-          std::cout << "  ours PlainPrefillGemm(F16) unsupported\n";
+          std::cout << "  ours selected F16 projection unsupported\n";
         }
         // hipBLASLt.
         Layouts l(m, s.n, s.k);
