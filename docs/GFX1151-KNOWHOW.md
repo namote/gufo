@@ -7248,3 +7248,14 @@ cached and uncached results exactly for 1–33 rank blocks, including
 the later panels, inactive lanes and padded input stride. Estimated
 saving is 10 ms from removing repeated LDS dependencies in the up
 loop. The matched run must check that estimate and wide-token occupancy.
+
+### 10o/10p measured and reverted
+
+- Routed half bucket grid capped at ceil(slots / tile_rows) (eb6cbf869):
+  RoutedF16Product 935 → 974 ms (serial pp2048) and 188 → 281 ms in the
+  P=16 N=64 trace. Fewer blocks serialise skewed buckets. Reverted; the
+  capacity-sized grid with early exit stays.
+- HC up reusing the first packed activation panel (72cbc6c68):
+  HcMixQ8Fused 336 → 354 ms (P=16 N=64). Reverted.
+- Kept 10o indexed K-quant scale decode and F32 affine accumulation:
+  decode RowGemm 1,677 → 1,666 ms.
