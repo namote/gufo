@@ -7685,3 +7685,12 @@ rise from 50/56 to 92/87 VGPRs. The 21 TiledGemm function bodies in the
 dense prefill object match the control. Forty host cases passed the
 independent F32 element reference. Matched decode and prefill timing is
 pending.
+
+### 10z batched affine strip loads, measured (after preflight)
+
+Q4_K/Q5_K block head read as one 16-byte copy, half loop unrolled, both x
+strips loaded before the first dot (bbc7e5931): GGUF decode RowGemm
+3,237 → 3,207 ms (P16 N128); prefill RowGemm 873 → 860 ms, TiledGemm
+745 → 718 ms (1700ab736 DenseF16GEMM: 728). Kept.
+Normal bench vs 1700ab736 (alternating, -r 2): GGUF pp2048 1,798 vs 1,921,
+tg128 30.95 vs 31.75; EXL3 pp2048 1,402 vs 1,438, tg128 29.85 vs 29.75.
