@@ -7411,3 +7411,39 @@ packed scratch. A rolled variant kept zero scratch but increased
 the traced canonical variant from 244 to 249 VGPRs. Neither
 schedule establishes a 5 ms saving, so the tail changes were
 discarded.
+
+### 10s Other Flash-Next GGUF pp2048 ISA screens
+
+The preflighted `ser-base` / `pr-cand` graphs associate the
+singleton HC mixer with 146.852 → 168.703 ms in 3,008 launches.
+Its static vector waits are 84 → 126 and LDS read sites 15 → 104,
+with 157 → 133 VGPRs. The different down/up schedules and the
+earlier failed activation-reuse trial leave the cost unresolved.
+
+Router and GDN decode take 29.279 → 43.154 and 32.792 → 44.215 ms.
+The singleton projection on the shared kernel has repeated
+`vmcnt(0)` waits where the baseline projection starts its dot with
+`vmcnt(6)`. Removing the common `RowDots` scheduler fence in an
+isolated compile removed three wait sites from each singleton
+and reduced static instructions from 1,517 to 1,368 for Router
+and 2,588 to 2,438 for GDN decode. Both retain the same vector-load
+counts and zero scratch. There is no supported 5 ms projection per
+kernel, so the schedule has not been adopted.
+
+Summing like-named row kernels gives 846.880 → 874.136 ms across
+10,950 → 11,433 launches. The largest Q8 output group is already
+221.341 → 220.068 ms. The Q4_K gate/up projection group is
+160.725 → 184.727 ms across 1,880 launches. The two shared input
+representations account for 148.426 and 36.301 ms of that total.
+The larger static ISA body and different CTA geometry do not
+isolate the extra time to a single branch or wait.
+
+TiledGemm alone is 728.991 ms on `pr-cand`; 252 native half
+prefill launches add 31.413 ms, with 737.766 ms in the control's
+DenseF16GEMM group. Replacing the native 128×64 half store with
+the existing linear TiledGemm yields 217 → 129 VGPRs and 24 → 12
+KiB LDS, with zero scratch. The new shape uses two barriers per
+K32 where the half tile uses two per K64. Enabling its prefetch
+leaves immediate vector waits after b128 loads in the hot loop,
+including 0x4419c → 0x441ac and 0x442b8 → 0x442c8. This offsets
+the evidence for a 5 ms gain, so the native half launch remains.
