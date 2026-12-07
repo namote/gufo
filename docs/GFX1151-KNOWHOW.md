@@ -7460,3 +7460,8 @@ Serial Flash-Next GGUF pp2048 (after preflight):
   scalar/branch instructions per K32): Q4_K pair 486 → 521 ms, Q5_1 down
   324 → 320 ms, total 910 → 945 ms. Rejected; the half-outer order stays.
   Instruction count is not this kernel's limit.
+- Routed weight prefetch two groups ahead (serial pp2048): for every format,
+  Q5_1 down 324 → 313 ms and Q4_K pair 486 → 501 ms; only for one-step groups
+  (Q5_1, Q8_0), Q5_1 down 324 → 339 ms. Rejected. This kernel moves ±25 ms
+  with code layout alone; further source-level tuning needs an ISA-pinned
+  check, not more trials.
