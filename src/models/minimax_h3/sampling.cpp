@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/families/diffusion/flow_schedule.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -24,17 +25,6 @@ constexpr double kFrameRescale = 5.0 / 3.0;
 constexpr float kVideoSigmaShift = 12.0F;
 constexpr float kAudioSigmaShift = 3.0F;
 constexpr std::uint32_t kDitModalities = 3;
-
-float ShiftSigma(float base, float shift) noexcept {
-  // Diffusers evaluates these as distinct eager float32 tensor operations.
-  // Volatile temporaries prevent the host compiler from contracting the
-  // denominator multiply/add into an FMA.
-  const volatile float numerator = shift * base;
-  const volatile float shifted_offset = (shift - 1.0F) * base;
-  const volatile float denominator = 1.0F + shifted_offset;
-  const volatile float result = numerator / denominator;
-  return result;
-}
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -187,21 +177,19 @@ std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
   // Match torch.linspace(1, 0, evaluations + 1, dtype=float32), including its
   // halfway split and fused multiply-add rounding. The split computes the
   // second half from the exact endpoint, avoiding accumulated endpoint error.
-  const int points = evaluations + 1;
-  const int halfway = points / 2;
+  using namespace families::diffusion;
+  const int halfway = (evaluations + 1) / 2;
   const float step = -1.0F / static_cast<float>(evaluations);
-  for (int index = 0; index <= evaluations; ++index) {
-    const float base =
-        index < halfway
-            ? std::fma(step, static_cast<float>(index), 1.0F)
-            : std::fma(-step, static_cast<float>(evaluations - index), 0.0F);
-    schedule.video[static_cast<std::size_t>(index)] =
-        ShiftSigma(base, kVideoSigmaShift);
-    schedule.audio[static_cast<std::size_t>(index)] =
-        ShiftSigma(base, kAudioSigmaShift);
-  }
-  schedule.video.back() = 0.0F;
-  schedule.audio.back() = 0.0F;
+  FillShiftedSigmas<FlowShiftArithmetic::RoundedProducts>(
+      std::array{SigmaTrack{schedule.video, kVideoSigmaShift},
+                 SigmaTrack{schedule.audio, kAudioSigmaShift}},
+      [&](std::size_t i) {
+        const int index = static_cast<int>(i);
+        return index < halfway
+                   ? std::fma(step, static_cast<float>(index), 1.0F)
+                   : std::fma(-step, static_cast<float>(evaluations - index),
+                              0.0F);
+      });
   return schedule;
 }
 

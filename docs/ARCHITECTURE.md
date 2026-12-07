@@ -67,6 +67,10 @@ window and filter geometry, spectral transform, accumulation precision and
 log scaling. Runtime media code decodes RIFF/WAV with input-specific PCM and
 duration policies.
 
+The diffusion family generates shifted sigma tracks on a common time grid.
+Packages choose the grid, shift and arithmetic and apply terminal stretching
+when required by their schedule.
+
 The runtime text layer owns ranked BPE and the byte alphabet. Vocabulary
 binding supplies the initial symbols, merge rules and special-token policy.
 ByteLevel vocabularies can resolve IDs after merging when intermediate

@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/families/diffusion/flow_schedule.hpp"
 #include "src/models/qwen_image_21/model.hpp"
 
 namespace gufo::models::qwen_image_21 {
@@ -169,14 +170,14 @@ std::vector<float> FlowSigmas(int steps, int image_tokens) {
   const double mu = 0.5 + (image_tokens - 256) * (0.9 - 0.5) / (8192 - 256);
   const float shift = static_cast<float>(std::exp(mu));
   std::vector<float> sigmas(steps + 1);
-  for (int i = 0; i < steps; ++i) {
-    const float t = static_cast<float>(1.0 - static_cast<double>(i) / steps);
-    sigmas[i] = shift / (shift + (1.0F / t - 1.0F));
-  }
+  using namespace families::diffusion;
+  FillShiftedSigmas<FlowShiftArithmetic::Reciprocal>(
+      std::array{SigmaTrack{sigmas, shift}}, [&](std::size_t i) {
+        return static_cast<float>(1.0 - static_cast<double>(i) / steps);
+      });
   const float scale = (1.0F - sigmas[steps - 1]) / (1.0F - 0.02F);
   for (int i = 0; i < steps; ++i)
     sigmas[i] = 1.0F - (1.0F - sigmas[i]) / scale;
-  sigmas[steps] = 0;
   return sigmas;
 }
 
