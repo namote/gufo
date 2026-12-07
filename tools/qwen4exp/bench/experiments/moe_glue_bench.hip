@@ -99,8 +99,8 @@ int main() {
   const auto rot_old = [&] {
     const ex::bucket::PackedRows packed{d_off, d_slots, experts};
     hipLaunchKernelGGL((fnr::RotateExpertRows<true>), dim3(hidden / 128, A),
-                       dim3(fnr::kPairRotationThreads), 0, nullptr, dg, du,
-                       packed, d_x, ga, ua, hidden, used);
+                       dim3(32), 0, nullptr, dg, du, packed, d_x, ga, ua,
+                       hidden, used);
   };
   const auto rot_new = [&] {
     hipLaunchKernelGGL((ex::bucket::RotateGateUpTokens<true>),
