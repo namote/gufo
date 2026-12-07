@@ -28,6 +28,8 @@ __device__ __forceinline__ void ReadDotStrip(const T* row, unsigned col,
       out[j] = j < k - col ? row[col + j] : T{};
 }
 
+// Grouped inputs reuse the loaded weight strips across their token rows.
+// Fused producers use short strips to issue more reads at the same time.
 template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8, class W,
          class Inputs>
 __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
@@ -38,8 +40,7 @@ __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
-  for (unsigned col = lane * Width; col < k;
-       col += min(k - col, Strips * wave_strip)) {
+  for (unsigned col = lane * Width; col < k; col += Strips * wave_strip) {
     W w[Strips][Width];
 #pragma unroll
     for (unsigned s = 0; s < Strips; ++s)
@@ -112,8 +113,7 @@ struct LinearRows {
   __device__ void Project(unsigned r, unsigned t, unsigned n,
                           unsigned k) const {
     float sums[Tokens];
-    RowDots<Tokens, Tokens == 1 ? 2 : 1>(w + size_t(r) * k, x + size_t(t) * ldx,
-                                         k, ldx, n, sums);
+    RowDots(w + size_t(r) * k, x + size_t(t) * ldx, k, ldx, n, sums);
     if (threadIdx.x % 32 == 0) {
       for (unsigned j = 0; j < n; ++j) {
         if constexpr (requires { output(r, sums[j]); })
