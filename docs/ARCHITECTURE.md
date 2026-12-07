@@ -525,11 +525,11 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (workspace, visit and graph orchestration in `engine.cpp`, request preparation and proposal orchestration in `runner.cpp`, draft execution and context in `dspark.cpp`, vision forward and preprocessing in `vision/`, and remaining tensor-role binding in `weights.cpp`) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | Packed verification and prefill frontier receipts, component codecs, draft attention and vocabulary rules, host selection scheduling, token framing and input joins, and draft and vision tensor admission use the contracts in §§2–7. |
+| `src/models/inkling2/` and associated paths, 10,950 lines across 103 tracked source files. Engine 915, runner 1,102, draft 80, vision encoder 290, other vision sources 147, weights 130, HIP sources 983, text sources 1,502, tests 3,893, other package sources and headers 1,304, other `src/` paths 604. | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | §§2–7. |
 
-Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
-headers). Code without such a note was not traced; no strix-llama.cpp-derived
-path is marked in the tree.
+The counts track attribution to the integration commit using
+`git blame -w -M -C -C` over tracked C and C++ headers and C++ and HIP
+sources under `src/`.
 
 Stages 1 to 3 need no design work and can start at once. Efforts are the
 audit's estimates; none of the proposals has a performance measurement yet,
