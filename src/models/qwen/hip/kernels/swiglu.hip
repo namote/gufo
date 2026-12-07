@@ -16,11 +16,5 @@ void LaunchFusedSwiGLUGEMV(const void* gate_w, core::GgmlType gate_type,
   gemm::LaunchRowMap(map, 1, intermediate_size, hidden_size, stream);
 }
 
-bool TryLaunchPackedQuantSwiGLUFp32(core::GgmlType type, const void* w,
-                                    const float* x, float* y,
-                                    std::size_t tokens, std::size_t ff,
-                                    std::size_t k, hipStream_t stream) {
-  return ggml::TryPackedSwiGlu(type, w, x, y, tokens, ff, k, stream);
-}
 }  // namespace gufo::hip
 #endif

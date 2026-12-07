@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_EXL3_WEIGHTS_HPP_
-#define GUFO_MODELS_QWEN_EXL3_WEIGHTS_HPP_
+#ifndef GUFO_MODELS_QWEN_NATIVE_WEIGHTS_HPP_
+#define GUFO_MODELS_QWEN_NATIVE_WEIGHTS_HPP_
 
 // Qwen3.5 / Qwen3.8 (GGUF architecture qwen35) tensors from an EXL3
 // checkpoint, in the layout llama.cpp's convert_hf_to_gguf.py writes for the
@@ -30,7 +30,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/checkpoint.hpp"
-#include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/weight_storage.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models::qwen_exl3 {
@@ -81,7 +81,7 @@ public:
   [[nodiscard]] bool IsProjection(std::string_view gguf_name) const;
 
   /// Host copy of the EXL3 projection `gguf_name` (block-permuted).
-  [[nodiscard]] QwenExl3HostLinear PrepareLinear(
+  [[nodiscard]] quant::exl3::OwnedLinear PrepareLinear(
       std::string_view gguf_name) const;
 
 private:
@@ -106,15 +106,6 @@ struct LoadedExl3 {
 [[nodiscard]] std::optional<LoadedExl3> LoadFromDirectory(
     const core::GgufReader& metadata, std::string* error, int threads = 8);
 
-/// The effective weight of `linear` as BF16 [n][k] (no reorders), the X1
-/// computation; used to check host copies against Source::Produce.
-void EffectiveBf16(const quant::exl3::DeviceLinear& linear, std::uint16_t* out,
-                   int threads);
-
-/// BF16 of `value`, round to nearest even (NaN stays NaN).
-[[nodiscard]] std::uint16_t FloatToBf16(float value) noexcept;
-[[nodiscard]] float Bf16ToFloat(std::uint16_t value) noexcept;
-
 }  // namespace gufo::models::qwen_exl3
 
-#endif  // GUFO_MODELS_QWEN_EXL3_WEIGHTS_HPP_
+#endif  // GUFO_MODELS_QWEN_NATIVE_WEIGHTS_HPP_

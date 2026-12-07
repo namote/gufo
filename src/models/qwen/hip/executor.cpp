@@ -13,7 +13,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/speculative/sampling.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
+#include "src/models/qwen/hip/projection_rows.hpp"
 
 namespace gufo::hip {
 namespace {

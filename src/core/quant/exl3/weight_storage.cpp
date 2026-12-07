@@ -1,11 +1,15 @@
 #include "src/core/quant/exl3/weight_storage.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "src/core/mapped_safetensors.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
+#include "src/core/quant/exl3/format.hpp"
+#include "src/core/quant/host_convert.hpp"
 
 namespace gufo::quant::exl3 {
 using core::weights::Exl3HostLinear;
@@ -13,6 +17,10 @@ using core::weights::Matrix;
 namespace {
 [[noreturn]] void Fail(const std::string& message) {
   throw std::runtime_error("native checkpoint weights: " + message);
+}
+std::size_t Destination(std::span<const std::size_t> permutation,
+                        std::size_t index) {
+  return permutation.empty() ? index : permutation[index];
 }
 }  // namespace
 
@@ -158,6 +166,112 @@ void Exl3MatVec(const Exl3HostLinear& host, std::span<const float> x,
                 std::span<float> y, bool decode_storage) {
   GemvReference(host.view, host.input_blocks, host.output_blocks, x, y,
                 decode_storage);
+}
+
+OwnedLinear CopyPermutedLinear(const Linear& lin,
+                               std::span<const std::size_t> in_dest,
+                               std::span<const std::size_t> out_dest) {
+  const std::size_t k = lin.in_features, n = lin.out_features;
+  const std::size_t words = static_cast<std::size_t>(lin.rate.TileWords());
+  const std::size_t tiles_k = k / 16, tiles_n = n / 16;
+  OwnedLinear h;
+  h.trellis.resize(tiles_k * tiles_n * words);
+  h.suh.resize(k);
+  h.svh.resize(n);
+  std::vector<std::size_t> row_tile(tiles_k), col_tile(tiles_n);
+  for (std::size_t t = 0; t < tiles_k; ++t)
+    row_tile[t] = Destination(in_dest, t * 16) / 16;
+  for (std::size_t t = 0; t < tiles_n; ++t)
+    col_tile[t] = Destination(out_dest, t * 16) / 16;
+  for (std::size_t tk = 0; tk < tiles_k; ++tk) {
+    for (std::size_t tn = 0; tn < tiles_n; ++tn) {
+      std::memcpy(
+          h.trellis.data() + (row_tile[tk] * tiles_n + col_tile[tn]) * words,
+          lin.trellis + (tk * tiles_n + tn) * words, words * 2);
+    }
+  }
+  for (std::size_t i = 0; i < k; ++i)
+    h.suh[Destination(in_dest, i)] = lin.suh[i];
+  for (std::size_t j = 0; j < n; ++j)
+    h.svh[Destination(out_dest, j)] = lin.svh[j];
+  h.view.trellis = h.trellis.data();
+  h.view.suh = h.suh.data();
+  h.view.svh = h.svh.data();
+  h.view.k = static_cast<std::uint32_t>(k);
+  h.view.n = static_cast<std::uint32_t>(n);
+  h.view.rate = lin.rate;
+  h.view.codebook = lin.codebook;
+  return h;
+}
+
+// Effective BF16 weight of an EXL3 linear, written [out][in] with reorders.
+void MaterializeLinearBf16(const Linear& lin, std::uint16_t* out, int threads,
+                           std::span<const std::size_t> in_dest,
+                           std::span<const std::size_t> out_dest) {
+  const std::size_t k = lin.in_features;
+  const std::size_t n = lin.out_features;
+  constexpr std::size_t kChunk = 512;  // columns per work item (x 128)
+  const std::size_t chunks = (n + kChunk - 1) / kChunk;
+  std::vector<double> suh(k), svh(n);
+  for (std::size_t i = 0; i < k; ++i)
+    suh[i] = HalfToDouble(lin.suh[i]);
+  for (std::size_t j = 0; j < n; ++j)
+    svh[j] = HalfToDouble(lin.svh[j]);
+
+  std::atomic<std::size_t> next{0};
+  auto work = [&] {
+    std::vector<std::uint16_t> inner;
+    std::vector<double> block;
+    std::vector<double> column(k);
+    for (std::size_t c = next++; c < chunks; c = next++) {
+      const std::size_t n0 = c * kChunk;
+      const std::size_t w = std::min(kChunk, n - n0);
+      inner.resize(k * w);
+      DequantInnerColumns(lin.trellis, k, n, lin.rate, lin.codebook, n0, w,
+                          inner.data());
+      block.assign(k * w, 0.0);
+      for (std::size_t i = 0; i < k * w; ++i)
+        block[i] = HalfToDouble(inner[i]);
+      // H_k along each column, then scale rows by suh.
+      for (std::size_t j = 0; j < w; ++j) {
+        for (std::size_t i = 0; i < k; ++i)
+          column[i] = block[i * w + j];
+        HadamardBlocks(std::span<double>(column));
+        for (std::size_t i = 0; i < k; ++i)
+          block[i * w + j] = column[i] * suh[i];
+      }
+      // H_n within each 128-column block of every row, then scale by svh.
+      for (std::size_t i = 0; i < k; ++i) {
+        std::span<double> row(block.data() + i * w, w);
+        HadamardBlocks(row);
+        for (std::size_t j = 0; j < w; ++j) {
+          out[Destination(out_dest, n0 + j) * k + Destination(in_dest, i)] =
+              quant::FloatToBf16RneQuietNan(
+                  static_cast<float>(row[j] * svh[n0 + j]));
+        }
+      }
+    }
+  };
+  const int count = std::max(1, threads);
+  std::vector<std::thread> pool;
+  for (int t = 1; t < count; ++t)
+    pool.emplace_back(work);
+  work();
+  for (auto& t : pool)
+    t.join();
+}
+
+void EffectiveBf16(const DeviceLinear& linear, std::uint16_t* out,
+                   int threads) {
+  Linear lin;
+  lin.in_features = linear.k;
+  lin.out_features = linear.n;
+  lin.rate = linear.rate;
+  lin.codebook = linear.codebook;
+  lin.trellis = linear.trellis;
+  lin.suh = linear.suh;
+  lin.svh = linear.svh;
+  MaterializeLinearBf16(lin, out, threads);
 }
 
 }  // namespace gufo::quant::exl3

@@ -1,9 +1,13 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <stdexcept>
 
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/core/weights/tensor_ref.hpp"
+#include "src/kernels/rocm/activation/swiglu.hpp"
 
 namespace gufo::hip {
 /// y[r][0..n) = x[r][0..k) W for `rows` rows of an EXL3 projection; strides
@@ -80,5 +84,88 @@ inline void LaunchExl3Projections(std::span<const Exl3FastTarget> outputs,
                          x_stride, output.y_stride);
   }
 }
+
+inline bool CanGroupExl3(
+    std::initializer_list<const quant::exl3::DeviceLinear*> weights,
+    const quant::exl3::ReferenceScratch* scratch) {
+  if (!scratch || weights.size() > kExl3FastMaxGroup)
+    return false;
+  const auto ws = scratch->FastWorkspace();
+  std::array<Exl3FastTarget, kExl3FastMaxGroup> targets{};
+  std::size_t at = 0;
+  for (auto* descriptor : weights) {
+    if (!descriptor)
+      return false;
+    targets[at++] = {descriptor, nullptr, descriptor->n};
+  }
+  return Exl3FastGroupSupported(std::span(targets).first(at), ws);
+}
+inline bool CanFuseExl3Mlp(const quant::exl3::DeviceLinear* gate,
+                           const quant::exl3::DeviceLinear* up,
+                           const quant::exl3::DeviceLinear* down,
+                           const quant::exl3::ReferenceScratch* scratch) {
+  return scratch && gate && up && down &&
+         Exl3FastMlpSupported(
+             {gate, up, down, nullptr, nullptr, nullptr, down->n},
+             scratch->FastWorkspace());
+}
+
+/// The FFN of `rows` rows: out = down(silu(x gate) * (x up)). Decode and
+/// verify rows run the fused MLP (two GEMV launches per 8 rows, no FP32
+/// activation); otherwise gate/up, SwiGLU into `activation`, then down.
+/// gate_y, up_y and activation are rows x intermediate FP32 scratch; out has
+/// rows of hidden floats.
+inline void LaunchExl3SwiGLUMlp(const core::weights::TensorRef& gate,
+                                const core::weights::TensorRef& up,
+                                const core::weights::TensorRef& down,
+                                const float* x, std::size_t rows, float* gate_y,
+                                float* up_y, float* activation, float* out,
+                                const quant::exl3::ReferenceScratch* scratch,
+                                hipStream_t stream, bool grouped, bool fused,
+                                bool input_rotated = false) {
+  if (scratch == nullptr || gate.exl3 == nullptr || up.exl3 == nullptr ||
+      down.exl3 == nullptr) {
+    throw std::logic_error("EXL3 MLP without descriptors or workspace");
+  }
+  if (fused && rows <= kExl3FastMaxRows) {
+    const auto workspace = scratch->FastWorkspace();
+    const Exl3FastMlp mlp{gate.exl3, up.exl3, down.exl3,   gate_y,
+                          up_y,      out,     down.exl3->n};
+
+    LaunchExl3FastMlp(mlp, x, gate.exl3->k, rows, workspace, stream,
+                      input_rotated && rows == 1);
+    return;
+  }
+  const Exl3FastTarget gate_up[] = {{gate.exl3, gate_y, gate.exl3->n},
+                                    {up.exl3, up_y, up.exl3->n}};
+  LaunchExl3Projections(gate_up, x, rows, scratch, stream, grouped);
+  const auto elements = rows * gate.exl3->n;
+  activation::SwiGlu(gate_y, up_y, activation, nullptr, 1, elements, elements,
+                     stream);
+  LaunchExl3Projection(down.exl3, activation, rows, out, scratch, stream);
+}
+
+// The norm writes one rotation slab per consumer. The following projection
+// group uses these descriptors in the same order.
+struct Exl3NormGroup {
+  std::array<const quant::exl3::DeviceLinear*, kExl3FastMaxGroup> inputs{};
+  std::size_t count{};
+  static Exl3NormGroup Bind(
+      const quant::exl3::ReferenceScratch* scratch, unsigned width,
+      std::initializer_list<const core::weights::TensorRef*> weights) {
+    Exl3NormGroup group;
+    if (!scratch || !scratch->fast_input || !weights.size() ||
+        weights.size() > group.inputs.size() ||
+        width > scratch->fast_input_elements / weights.size() /
+                    kExl3FastRotatedRows)
+      return {};
+    for (auto* w : weights) {
+      if (!w->exl3 || w->exl3->k != width || !Exl3FastSupported(*w->exl3))
+        return {};
+      group.inputs[group.count++] = w->exl3;
+    }
+    return group;
+  }
+};
 
 }  // namespace gufo::hip

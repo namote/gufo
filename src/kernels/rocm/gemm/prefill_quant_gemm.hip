@@ -3,13 +3,14 @@
 
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/kernels/rocm/activation/tiled.hpp"
+#include "src/kernels/rocm/gemm/prefill_formats.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/kernels/rocm/ggml/prefill.hpp"
 #include "src/kernels/rocm/ggml/projection.hpp"
 #include "src/kernels/rocm/norm/rows.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
-#include "src/kernels/rocm/gemm/projection_ops.hpp"
-#include "src/kernels/rocm/rotation/ops.hpp"
 
 namespace gufo::hip {
 
@@ -94,11 +95,17 @@ void LaunchBatchedDualQuantGEMMPreQuantized(
                                      stream);
 }
 
+bool FitsFusedSwiGluGemmEpilogue(std::size_t batch, std::size_t m,
+                                 std::size_t q8_out_bytes) noexcept {
+  return w8a8::SwiGluTiledShape(batch, m) &&
+         Q8ActTiledBytes(batch, m) + Q8ActSumBytes(batch, m) <= q8_out_bytes;
+}
+
 bool IsFusedSwiGluGemmEpilogueSupported(core::GgmlType type, std::size_t batch,
                                         std::size_t m,
                                         std::size_t q8_out_bytes) noexcept {
-  return type == core::GgmlType::kQ8_0 && w8a8::SwiGluTiledShape(batch, m) &&
-         Q8ActTiledBytes(batch, m) + Q8ActSumBytes(batch, m) <= q8_out_bytes;
+  return detail::SupportsTiledSwiGluWeights(type, 0) &&
+         FitsFusedSwiGluGemmEpilogue(batch, m, q8_out_bytes);
 }
 
 void LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(

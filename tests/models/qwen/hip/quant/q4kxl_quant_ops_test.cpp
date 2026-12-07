@@ -494,7 +494,7 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
   for (const std::size_t batch : {14U, 16U, 32U, 48U, 64U}) {
     HIP_CHECK(
         hipMemset(batched.data(), 0xFF, max_batch * rows * sizeof(float)));
-    const bool launched = gufo::hip::TryLaunchPackedQuantSwiGLUFp32(
+    const bool launched = gufo::hip::ggml::TryPackedSwiGlu(
         format.type, weights.data(), input.data(), batched.data(), batch, rows,
         columns, nullptr);
     const auto actual = batched.CopyToHost();
@@ -945,8 +945,7 @@ int main(int argc, char** argv) {
   }
   TestFp16Norm();
   for (const auto& format : kFormats) {
-    if (format.type == gufo::core::GgmlType::kQ8_0 ||
-        gufo::hip::detail::IsHalfPrefillLowBit(format.type))
+    if (gufo::hip::detail::HalfPrefillRecipe(format.type))
       TestFp16Prefill(format, 4097, 257);
     if (format.type == gufo::core::GgmlType::kQ4_K ||
         format.type == gufo::core::GgmlType::kQ5_K) {

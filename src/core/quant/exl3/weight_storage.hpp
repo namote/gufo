@@ -17,6 +17,28 @@ struct WeightStorage {
   std::map<std::string, Tensor, std::less<>> supplementary;
 };
 
+// A checkpoint layout adapter may need to own permuted code and scale
+// arrays before the ordinary upload binder can place their descriptors.
+struct OwnedLinear {
+  std::vector<std::uint16_t> trellis, suh, svh;
+  DeviceLinear view;
+};
+
+struct OwnedWeightStorage {
+  std::vector<OwnedLinear> host;
+  std::vector<DeviceLinear> device;
+  std::shared_ptr<void> device_buffer;
+  std::size_t device_bytes = 0;
+};
+
+OwnedLinear CopyPermutedLinear(const Linear& lin,
+                               std::span<const std::size_t> in_dest,
+                               std::span<const std::size_t> out_dest);
+void MaterializeLinearBf16(const Linear& lin, std::uint16_t* out, int threads,
+                           std::span<const std::size_t> in_dest = {},
+                           std::span<const std::size_t> out_dest = {});
+void EffectiveBf16(const DeviceLinear& linear, std::uint16_t* out, int threads);
+
 using WeightShapes = std::map<std::string, std::vector<std::int64_t>>;
 
 core::weights::Matrix BindExl3LinearBank(WeightStorage& storage,

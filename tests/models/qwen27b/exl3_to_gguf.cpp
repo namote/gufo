@@ -1,6 +1,6 @@
 // X1 correctness path tool: Qwen3.8 27B tensors
 // in the llama.cpp qwen35 layout from an EXL3 checkpoint
-// (src/models/qwen/exl3_weights.hpp).
+// (src/models/qwen/native_weights.hpp).
 //
 //   exl3_to_gguf compare EXL3_DIR GGUF_SHARD... [--only SUBSTRING] [--threads
 //   N]
@@ -39,8 +39,9 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/models/qwen/exl3_weights.hpp"
+#include "src/core/quant/host_convert.hpp"
 #include "src/models/qwen/native_metadata.hpp"
+#include "src/models/qwen/native_weights.hpp"
 
 namespace {
 
@@ -78,7 +79,7 @@ float ValueOf(GgmlType type, const void* data, std::size_t i) {
   }
   std::uint16_t b;
   std::memcpy(&b, static_cast<const std::uint8_t*>(data) + 2 * i, 2);
-  return qe::Bf16ToFloat(b);
+  return gufo::quant::Bf16ToFloat(b);
 }
 
 int Compare(const std::string& exl3_dir, const std::vector<std::string>& shards,
@@ -367,7 +368,7 @@ int Load(const std::string& exl3_dir, int threads) {
       std::vector<std::uint8_t> expect(plan->bytes);
       source.Produce(*plan, expect, threads);
       std::vector<std::uint16_t> got(plan->bytes / 2);
-      qe::EffectiveBf16(*ref->exl3, got.data(), threads);
+      gufo::quant::exl3::EffectiveBf16(*ref->exl3, got.data(), threads);
       const bool same =
           std::memcmp(expect.data(), got.data(), plan->bytes) == 0;
       std::cout << "host copy " << name << (same ? " equals" : " DIFFERS FROM")

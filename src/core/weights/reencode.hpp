@@ -2,10 +2,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "src/core/quant/ggml_dequant.hpp"
 
 namespace gufo::core::weights {
+
+using ReferenceRowEncoder = void (*)(std::span<const float>, std::uint8_t*);
+ReferenceRowEncoder ResolveReferenceRowEncoder(GgmlType type,
+                                               std::size_t width) noexcept;
 
 inline constexpr std::size_t kQ8_0BlockElements = 32;
 inline constexpr std::size_t kQ8_0BlockBytes = 34;

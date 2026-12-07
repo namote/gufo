@@ -35,10 +35,10 @@ bool HalfPromptWeights(const models::QwenModelWeights& weights) {
       if (!used)
         continue;
       const auto& tensor = layer.*text_matrices[id];
-      if (!(tensor.type == core::GgmlType::kQ8_0 ||
-            detail::IsHalfPrefillLowBit(tensor.type)))
+      const auto* recipe = detail::HalfPrefillRecipe(tensor.type);
+      if (!recipe)
         return false;
-      low_bit_ffn |= id >= Wg && detail::IsHalfPrefillLowBit(tensor.type);
+      low_bit_ffn |= id >= Wg && recipe->low_bit;
     }
   }
   return low_bit_ffn;
@@ -571,13 +571,9 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
     };
     unsigned common =
         (p->half ? Half : 0u) | (p->half && r.directions ? Direction : 0u);
-    for (auto member : text_matrices) {
-      const auto* exl = (w.*member).exl3;
-      if (!exl || arena_.GetMaxBatch() < Exl3WmmaMinRows(*exl))
-        continue;
-      common |= Exl3WmmaMinRows(*exl) == kExl3WmmaMinRowsLarge ? LargeExl3Wmma
-                                                               : SmallExl3Wmma;
-    }
+    for (auto member : text_matrices)
+      common |=
+          detail::DescriptorPrefillBand((w.*member).exl3, arena_.GetMaxBatch());
     auto& layer = p->layers.emplace_back();
     layer.telemetry = ResolveQwenLayerRouteWithReasons(
         policy_, QwenExecutionMode::kPrefill, !block.mixer.recurrent);
@@ -586,11 +582,14 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
                  (terms(QwenSite::kInputs) ? InputTerms : 0u) |
                  (terms(QwenSite::kWriter) ? WriterTerms : 0u),
              PromptMixer);
-    layer.ffn =
-        make(common | (w.ffn_gate.type == core::GgmlType::kQ8_0 ? Dual : 0u) |
-                 (terms(QwenSite::kGateUp) ? GateTerms : 0u) |
-                 (terms(QwenSite::kDown) ? DownTerms : 0u),
-             PromptFfn);
+    layer.ffn = make(
+        common |
+            (detail::SupportsTiledSwiGluWeights(w.ffn_gate.type, c.hidden_size)
+                 ? Dual
+                 : 0u) |
+            (terms(QwenSite::kGateUp) ? GateTerms : 0u) |
+            (terms(QwenSite::kDown) ? DownTerms : 0u),
+        PromptFfn);
   }
   p->trunk = {families::decoder::TrunkPlan(c.Decoder()),
               {{"attention", FamilyKernel<&PromptTrunk::Mix>},
@@ -665,12 +664,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     throw std::runtime_error("prompt launch failed");
   const bool half = UsesFp16Prefill(batch_size);
   const unsigned shape =
-      (batch_size >= kExl3WmmaMinRowsLarge ? LargeExl3Wmma : 0u) |
-      (batch_size >= kExl3WmmaMinRows ? SmallExl3Wmma : 0u) |
-      (half ? Half : 0u) | (kvarn_pass ? KvarnShort : 0u) |
-      (frame.settings ? Direction : 0u) |
-      (IsFusedSwiGluGemmEpilogueSupported(
-           core::GgmlType::kQ8_0, batch_size, config.intermediate_size,
+      detail::DescriptorPrefillRows(batch_size) | (half ? Half : 0u) |
+      (kvarn_pass ? KvarnShort : 0u) | (frame.settings ? Direction : 0u) |
+      (FitsFusedSwiGluGemmEpilogue(
+           batch_size, config.intermediate_size,
            batch_size * config.intermediate_size * sizeof(float))
            ? Dual
            : 0u);

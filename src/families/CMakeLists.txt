@@ -1,5 +1,5 @@
 target_sources(gufo_core PRIVATE
-  qwen/vision/exl3_weights.cpp
+  qwen/vision/native_weights.cpp
   qwen/qwen2_bpe.cpp
   qwen/dflash/weights.cpp
   qwen/dflash/safetensors.cpp

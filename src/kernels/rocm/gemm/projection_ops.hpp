@@ -104,6 +104,8 @@ void LaunchBatchedDualQuantGEMMPreQuantized(
 /// (opt-c192-swiglu-epilogue). `q8_out_bytes` is the capacity of the buffer the
 /// fused epilogue will write the [batch, m] Q8_1 activation into; a caller that
 /// reuses a differently shaped scratch has to pass its real size.
+[[nodiscard]] bool FitsFusedSwiGluGemmEpilogue(
+    std::size_t batch, std::size_t m, std::size_t q8_out_bytes) noexcept;
 [[nodiscard]] bool IsFusedSwiGluGemmEpilogueSupported(
     core::GgmlType type, std::size_t batch, std::size_t m,
     std::size_t q8_out_bytes) noexcept;

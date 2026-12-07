@@ -723,7 +723,12 @@ void RunDispatch(const std::string& type, std::size_t rows, std::size_t columns,
     std::vector<Geometry> geometries;
     geometries.push_back(
         {"production", [&, n](const void* w) {
-           if (swiglu && TryLaunchPackedQuantSwiGLUFp32(
+#if defined(GUFO_BENCH_BASELINE)
+           const auto packed_swiglu = TryLaunchPackedQuantSwiGLUFp32;
+#else
+           const auto packed_swiglu = ggml::TryPackedSwiGlu;
+#endif
+           if (swiglu && packed_swiglu(
                              quant_type, w, input.Get(), output.Get(), n, rows,
                              columns, nullptr))
              return;

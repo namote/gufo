@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/kernels/rocm/gemm/prefill_formats.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/launch_plan.hpp"
@@ -13,8 +14,8 @@ inline bool PromptQuant(const QwenTensorRef& w) {
   return quant::SupportsBlockDot(w.type);
 }
 enum PromptShape : unsigned {
-  LargeExl3Wmma = 1,
-  SmallExl3Wmma = 512,
+  LargeExl3Wmma = hip::detail::kLargeDescriptorRows,
+  SmallExl3Wmma = hip::detail::kSmallDescriptorRows,
   Half = 2,
   Dual = 4,
   KvarnShort = 8,
@@ -51,11 +52,9 @@ struct PromptFragment : Fragment {
     const auto op = [&](auto name) {
       return Op(name, {resident, x}, {y}, m, k, r);
     };
-    if (weight.exl3) {
-      const auto threshold = hip::Exl3WmmaMinRows(*weight.exl3);
-      const auto bucket = threshold == hip::kExl3WmmaMinRowsLarge
-                              ? LargeExl3Wmma
-                              : SmallExl3Wmma;
+    if (families::decoder::HasDescriptorProjection(weight, m, k)) {
+      const auto bucket =
+          hip::detail::DescriptorPrefillBand(weight.exl3, SIZE_MAX);
       return op(key & bucket ? "exl3_wmma" : "exl3");
     }
     if (half())
@@ -243,7 +242,9 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
       mlp.gate = matrix(Wg);
       mlp.up = f.Op("half_up_swiglu", {gate, in}, {act});
     }
-  } else if (!f.half() && paired && w.ffn_gate.type == core::GgmlType::kQ8_0 &&
+  } else if (!f.half() && paired &&
+             hip::detail::SupportsTiledSwiGluWeights(w.ffn_gate.type,
+                                                     c.hidden_size) &&
              (key & Dual) && !(key & (GateTerms | DownTerms)) && !rotated &&
              PromptQuant(w.ffn_down)) {
     mlp.gate = f.Op("pair_q8_swiglu", {in}, {act});

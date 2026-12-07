@@ -44,8 +44,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/output_head.hpp"
+#include "src/models/qwen/hip/projection_rows.hpp"
 
 namespace json = gufo::json;
 using Token = gufo::tokenization::TokenId;
@@ -298,7 +298,7 @@ public:
     // heads keep the null workspace. It carries the same X2b fast-path slabs
     // as the session arena (QwenGpuArena::AllocateExl3), so the replayed
     // head takes the production head's path and reproduces its logits.
-    if (gufo::hip::IsExl3(weights.output)) {
+    if (weights.output.exl3) {
       exl3_.rotated_elements = hidden;
       exl3_.weight_elements = std::size_t{64} << 20U;
       HipCheck(

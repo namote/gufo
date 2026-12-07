@@ -11,6 +11,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/core/quant/host_convert.hpp"
+#include "src/core/weights/kernel_registry.hpp"
 
 namespace gufo::core::weights {
 
@@ -160,4 +161,49 @@ void DecodeFloatRows(GgmlType stored, GgmlType resident,
   });
 }
 
+namespace {
+
+using Registry = KernelRegistry<std::size_t, ReferenceRowEncoder>;
+constexpr bool Nonempty(std::size_t width) {
+  return width > 0;
+}
+
+void EncodeFloat(std::span<const float> row, std::uint8_t* out) {
+  std::memcpy(out, row.data(), row.size() * sizeof(float));
+}
+
+void EncodeBfloat(std::span<const float> row, std::uint8_t* out) {
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    const std::uint16_t half = gufo::quant::FloatToBf16Rne(row[i]);
+    std::memcpy(out + i * sizeof(half), &half, sizeof(half));
+  }
+}
+
+void EncodeBlock(std::span<const float> row, std::uint8_t* out) {
+  static_assert(sizeof(gufo::quant::block_q8_0) ==
+                gufo::quant::kQ8_0RefBlockBytes);
+  for (std::size_t b = 0; b < row.size() / gufo::quant::kQ8_0RefBlockElements;
+       ++b) {
+    gufo::quant::EncodeQ8_0BlockRef(
+        row.data() + b * gufo::quant::kQ8_0RefBlockElements,
+        out + b * gufo::quant::kQ8_0RefBlockBytes);
+  }
+}
+
+constexpr Registry::Entry kReferenceRows[]{
+    {{"reference_row", GgmlType::kF32, "nonempty"}, Nonempty, EncodeFloat},
+    {{"reference_row", GgmlType::kBF16, "nonempty"}, Nonempty, EncodeBfloat},
+    {{"reference_row", GgmlType::kQ8_0, "blocks"},
+     [](std::size_t width) {
+       return width && width % quant::kQ8_0RefBlockElements == 0;
+     },
+     EncodeBlock},
+};
+constexpr Registry kRegistry(kReferenceRows);
+}  // namespace
+
+ReferenceRowEncoder ResolveReferenceRowEncoder(GgmlType type,
+                                               std::size_t width) noexcept {
+  return kRegistry.Resolve("reference_row", type, width);
+}
 }  // namespace gufo::core::weights

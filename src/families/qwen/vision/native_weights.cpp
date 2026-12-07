@@ -1,4 +1,4 @@
-#include "src/families/qwen/vision/exl3_weights.hpp"
+#include "src/families/qwen/vision/native_weights.hpp"
 
 #include <bit>
 #include <cmath>
@@ -24,7 +24,7 @@ json::Value ReadJson(const std::filesystem::path& path) {
 void ValidateMetadata(const std::filesystem::path& path, unsigned width) {
   const auto config = ReadJson(path / "config.json");
   const auto* vision = config.find("vision_config");
-  if (!vision || !vision->is_object() || (width != 2560 && width != 5120))
+  if (!vision || !vision->is_object() || !width)
     Fail("missing or incompatible vision_config/output width");
   ValidateVisionConfig(*vision, width);
   ValidateProcessorConfig(ReadJson(path / "preprocessor_config.json"));

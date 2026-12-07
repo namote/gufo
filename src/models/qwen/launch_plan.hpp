@@ -2,6 +2,7 @@
 
 #include "src/families/decoder/binding.hpp"
 #include "src/families/decoder/blocks.hpp"
+#include "src/families/decoder/projection.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models::qwen {
@@ -74,8 +75,12 @@ inline core::plan::LaunchList TextHead(const QwenModelWeights& w, bool prefill,
         {{"normed"}});
   families::decoder::AppendProjection(
       f.list,
-      f.Op(w.output.exl3 ? "head_exl3" : "head", {{"normed"}}, {{"logits"}},
-           w.config.vocab_size, w.config.hidden_size),
+      f.Op(families::decoder::HasDescriptorProjection(
+               w.output, w.config.vocab_size, w.config.hidden_size)
+               ? "head_exl3"
+               : "head",
+           {{"normed"}}, {{"logits"}}, w.config.vocab_size,
+           w.config.hidden_size),
       f.Op(terms ? "head_terms" : "", {{"hidden"}, {"normed"}, {"logits"}},
            {{"logits"}}));
   if (sample)
@@ -95,7 +100,10 @@ inline core::plan::LaunchList DecodeMixer(const ModelConfig& c,
       state{"state", attention ? 0 : c.SsmLayerIndex(l)};
   const Buffer matrix{attention ? "q_weight" : "qkv_weight", l};
   Fragment f{{{hidden, matrix, kv, state}, {out}, {}}, l};
-  const auto ex = attention ? w.attn_q.exl3 : w.attn_qkv.exl3;
+  const bool grouped = families::decoder::HasDescriptorProjection(
+      attention ? w.attn_q : w.attn_qkv,
+      attention ? 2 * c.AttentionSize() : c.SsmQkvSize(), c.hidden_size);
+  const unsigned writer_in = attention ? c.AttentionSize() : c.ssm_inner_size;
   families::decoder::Normalized(
       [&] {
         f.Add(fused_norm           ? "input_norm_exl3"
@@ -107,7 +115,7 @@ inline core::plan::LaunchList DecodeMixer(const ModelConfig& c,
         mixer.Select(
             [&] {
               f.Add(
-                  ex ? "exl3_qkv" : "qkv", {matrix, x}, {qkv, k, v},
+                  grouped ? "exl3_qkv" : "qkv", {matrix, x}, {qkv, k, v},
                   2 * (c.AttentionSize() + c.num_key_value_heads * c.head_dim),
                   c.hidden_size);
               f.Term(t.inputs, adapt::AddTerm::kLora, "qkv_terms",
@@ -129,7 +137,7 @@ inline core::plan::LaunchList DecodeMixer(const ModelConfig& c,
                   });
             },
             [&] {
-              if (ex) {
+              if (grouped) {
                 f.Add("exl3_qkvz", {matrix, x}, {qkv, z});
                 f.Add("gemv", {x}, {alpha}, c.ssm_time_step_rank, c.hidden_size,
                       Wa);
@@ -147,10 +155,12 @@ inline core::plan::LaunchList DecodeMixer(const ModelConfig& c,
           f.Add("rotate_writer", {ctx}, {ctx});
         families::decoder::AppendProjection(
             f.list,
-            f.Op((attention ? w.attn_output : w.ssm_out).exl3 ? "exl3" : "gemv",
-                 {ctx}, {out}, c.hidden_size,
-                 attention ? c.AttentionSize() : c.ssm_inner_size,
-                 attention ? Wo : Ws),
+            f.Op(families::decoder::HasDescriptorProjection(
+                     attention ? w.attn_output : w.ssm_out, c.hidden_size,
+                     writer_in)
+                     ? "exl3"
+                     : "gemv",
+                 {ctx}, {out}, c.hidden_size, writer_in, attention ? Wo : Ws),
             f.Op(t.writer ? "writer_terms" : "", {ctx, out}, {out}));
       },
       [&] {
@@ -177,13 +187,14 @@ inline core::plan::LaunchList DecodeFfn(const ModelConfig& c,
               {h}, {x});
       },
       [&] {
-        const bool ex = bool(w.ffn_gate.exl3);
-        if (ex && !(split_gate || down_term))
+        const bool grouped = families::decoder::HasDescriptorProjection(
+            w.ffn_gate, c.intermediate_size, c.hidden_size);
+        if (grouped && !(split_gate || down_term))
           f.Add("exl3_mlp", {x}, {out});
         else {
           families::decoder::Mlp mlp{};
-          if (split_gate || ex) {
-            if (ex)
+          if (split_gate || grouped) {
+            if (grouped)
               mlp.gate = f.Op("exl3_gate_up", {x}, {g, u});
             else {
               mlp.gate = f.Op("gemv", {x}, {g}, c.intermediate_size,
@@ -200,8 +211,11 @@ inline core::plan::LaunchList DecodeFfn(const ModelConfig& c,
             f.Add("rotate_down", {a}, {a});
           families::decoder::AppendProjection(
               f.list,
-              f.Op(w.ffn_down.exl3 ? "exl3" : "gemv", {a}, {out}, c.hidden_size,
-                   c.intermediate_size, Wd),
+              f.Op(families::decoder::HasDescriptorProjection(
+                       w.ffn_down, c.hidden_size, c.intermediate_size)
+                       ? "exl3"
+                       : "gemv",
+                   {a}, {out}, c.hidden_size, c.intermediate_size, Wd),
               f.Op(t.down ? "down_terms" : "", {a, out}, {out}));
         }
       },

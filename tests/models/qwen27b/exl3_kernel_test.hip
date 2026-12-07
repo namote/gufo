@@ -28,9 +28,9 @@
 
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
+#include "src/core/quant/exl3/projection.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 
@@ -921,7 +921,7 @@ void TestDispatch(std::mt19937& rng) {
                      v = make(kHidden, 256), gate = make(kHidden, kInter),
                      up = make(kHidden, kInter), down = make(kInter, kHidden);
   const auto ref = [](const DeviceLinear& lin) {
-    gufo::models::QwenTensorRef r;
+    gufo::core::weights::TensorRef r;
     r.data = lin.trellis;
     r.num_elements = static_cast<std::size_t>(lin.k) * lin.n;
     r.exl3 = &lin;
@@ -988,7 +988,7 @@ void TestDispatch(std::mt19937& rng) {
     CheckOutputs(cpu_v, a[2], b[2], rows, v.n, tag);
     // Decode/verify MLP vs the direct fused GEMV MLP.
     gufo::hip::LaunchExl3SwiGLUMlp(rg, ru, rd, d_x, rows, g, u, act, out_a,
-                                   &scratch, nullptr, {true, true, true});
+                                   &scratch, nullptr, true, true);
     const gufo::hip::Exl3FastMlp mlp{&gate, &up, &down, g, u, out_b, kHidden};
     gufo::hip::LaunchExl3FastMlp(mlp, d_x, kHidden, rows, ws, nullptr);
     Check(hipDeviceSynchronize());

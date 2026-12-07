@@ -22,8 +22,8 @@ sampling::TextModelPreset SamplingPresetOf(const core::GgufReader& reader) {
   // for artifacts that must carry one), neither of which declares a preset.
   if (!reader.GetMetadataString("tokenizer.chat_template").has_value())
     return sampling::TextModelPreset::kUnspecified;
-  const auto chat_template = tokenization::QwenChatTemplate::CreateFromGguf(
-      reader, nullptr, RequiresPinnedChatTemplate(reader));
+  const auto chat_template =
+      tokenization::QwenChatTemplate::CreateFromGguf(reader, nullptr);
   return chat_template != nullptr
              ? SamplingPresetFor(chat_template->GetProfile())
              : sampling::TextModelPreset::kUnspecified;

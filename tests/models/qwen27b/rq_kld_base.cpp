@@ -33,8 +33,8 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/output_head.hpp"
+#include "src/models/qwen/hip/projection_rows.hpp"
 
 namespace json = gufo::json;
 using Token = gufo::tokenization::TokenId;
@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
     // as the session arena (QwenGpuArena::AllocateExl3), so the replayed
     // head takes the production head's path and reproduces its logits.
     gufo::quant::exl3::ReferenceScratch exl3{};
-    if (gufo::hip::IsExl3(model->GetWeights().output)) {
+    if (model->GetWeights().output.exl3) {
       exl3.rotated_elements = hidden;
       exl3.weight_elements = std::size_t{64} << 20U;
       HipCheck(hipMalloc(&exl3.rotated, exl3.rotated_elements * sizeof(float)),

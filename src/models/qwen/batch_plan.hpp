@@ -22,11 +22,16 @@ inline constexpr auto& matrices = text_matrices;
 using Matrix = TextMatrix;
 using enum TextMatrix;
 
-inline std::string_view Projection(const QwenTensorRef& w) {
-  if (w.exl3)
-    return "Exl3Projection";
-  if (w.type == core::GgmlType::kBF16)
-    return "ExactBf16GEMMFp32SmallBatch";
+inline std::string_view Projection(const QwenTensorRef& w, unsigned cols,
+                                   unsigned inner) {
+  if (const auto* recipe =
+          families::decoder::ResolveDenseWeight(w, cols, inner)) {
+    using enum families::decoder::DenseWeight;
+    if (*recipe == kExl3)
+      return "Exl3Projection";
+    if (*recipe == kBfloat)
+      return "ExactBf16GEMMFp32SmallBatch";
+  }
   const auto format = DescribeQwenGemmFormat(w.type);
   return format.quantized && format.hip_decode_direct ? "BatchedQuantGEMMFp32"
                                                       : "GEMV";
@@ -37,7 +42,7 @@ inline core::plan::Launch MatrixOp(LaunchList& list, const QwenTensorRef& w,
   const auto [x, y] = RowsFor(id);
   Buffer weight{"matrix", id};
   list.inputs.push_back(weight);
-  return {Projection(w),
+  return {Projection(w, cols, inner),
           Shape::PassRows(cols, inner),
           {RowSlot(x), weight},
           {RowSlot(packed ? Packed : y)}};
@@ -52,38 +57,26 @@ enum Class : unsigned {
   ControlRows = 32
 };
 struct Layout {
-  bool verify, fused_qk, packed_control, packed_gate, fused_gate, split_exl3;
+  bool verify, fused_qk, packed_control, packed_gate, fused_gate, grouped_gate,
+      split_gate;
   auto operator<=>(const Layout&) const = default;
 };
-inline bool Adjacent(const QwenTensorRef& a, const QwenTensorRef& b,
-                     std::size_t n) {
-  if (!a.data || a.exl3 || b.exl3 || a.type != b.type || a.num_elements != n ||
-      b.num_elements != n)
-    return false;
-  const auto bytes = a.EncodedSizeBytes();
-  return bytes && bytes <= a.available_bytes / 2 &&
-         static_cast<const std::byte*>(a.data) + bytes == b.data;
-}
 struct LayerShape {
-  bool qk{}, control{}, packed{}, fused{}, exl{};
+  bool qk{}, control{}, packed{}, fused{}, grouped_gate{};
   LayerShape(const QwenLayerWeights& l, const ModelConfig& c,
              const hip::QwenExecutionPolicy& policy) {
-    using T = core::GgmlType;
     qk = hip::ResolveQwenLayerRoute(policy, hip::QwenExecutionMode::kDecode,
                                     true)
              .fuse_qk_norm_rope_kv &&
          hip::detail::IsFusedQkNormSupported(c.head_dim);
-    control = c.ssm_time_step_rank == 48 && c.hidden_size == 5120 &&
-              l.ssm_alpha.type == T::kQ8_0 &&
-              Adjacent(l.ssm_alpha, l.ssm_beta,
-                       std::size_t{c.ssm_time_step_rank} * c.hidden_size);
-    const auto t = l.ffn_gate.type;
-    fused = t == T::kQ4_K || t == T::kQ5_K || t == T::kIQ4_XS;
-    packed = hip::ggml::PackedSwiGluShape(c.intermediate_size, c.hidden_size) &&
-             (fused || t == T::kQ6_K || t == T::kQ8_0) &&
-             Adjacent(l.ffn_gate, l.ffn_up,
-                      std::size_t{c.intermediate_size} * c.hidden_size);
-    exl = l.ffn_gate.exl3 != nullptr;
+    control = hip::ggml::BindPackedPair("control", l.ssm_alpha, l.ssm_beta,
+                                        {c.ssm_time_step_rank, c.hidden_size});
+    const auto* gate = hip::ggml::BindPackedPair(
+        "gate_up", l.ffn_gate, l.ffn_up, {c.intermediate_size, c.hidden_size});
+    packed = gate != nullptr;
+    fused = gate && gate->fused_activation;
+    grouped_gate = families::decoder::HasDescriptorProjection(
+        l.ffn_gate, c.intermediate_size, c.hidden_size);
   }
   Layout operator()(unsigned key) const {
     const bool available = packed && !(key & SplitGate);
@@ -93,7 +86,8 @@ struct LayerShape {
             control && bool(key & ControlRows),
             available && !fuse && bool(key & PackedRows),
             fuse,
-            exl && bool(key & (SplitGate | SplitDown))};
+            grouped_gate,
+            bool(key & (SplitGate | SplitDown))};
   }
 };
 using Terms = TextTerms;
@@ -145,7 +139,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
         [&] {
           mixer.Select(
               [&] {
-                if (l.attn_q.exl3)
+                if (HasDescriptorProjection(l.attn_q, 2 * a, h))
                   add("Exl3Qkv", {Norm}, {Qkv, K, V});
                 else {
                   proj(Wq, 2 * a, h);
@@ -177,7 +171,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
                 proj(Wo, h, a);
               },
               [&] {
-                if (l.attn_qkv.exl3)
+                if (HasDescriptorProjection(l.attn_qkv, c.SsmQkvSize(), h))
                   add("Exl3QkvGate", {Norm}, {Qkv, Gate});
                 else {
                   proj(Wqkv, c.SsmQkvSize(), h);
@@ -216,7 +210,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
         },
         [&] {
           Mlp mlp{};
-          if (l.ffn_gate.exl3 && !shape.split_exl3)
+          if (shape.grouped_gate && !shape.split_gate)
             mlp.gate = op("Exl3SwiGLUMlp", {Norm}, {FfnOut});
           else {
             if (shape.fused_gate)
@@ -225,7 +219,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
               mlp.gate = matrix(Wg, 2 * ff, h, true);
               mlp.activation = op("PackedSwiGLU", {Packed}, {Activation});
             } else {
-              if (l.ffn_gate.exl3)
+              if (shape.grouped_gate)
                 mlp.gate = op("Exl3GateUp", {Norm}, {FfnGate, Up});
               else {
                 mlp.gate = matrix(Wg, ff, h);
@@ -235,7 +229,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
                                  {FfnGate, Up});
               mlp.activation = op("BatchedSwiGLU", {FfnGate, Up}, {Activation});
             }
-            if (!l.ffn_gate.exl3 && l.rotation.ffn_down_in)
+            if (!shape.grouped_gate && l.rotation.ffn_down_in)
               mlp.down_input = op("RotateDown", {Activation}, {Activation}, ff);
             mlp.down = matrix(Wd, h, ff);
             mlp.down_term =

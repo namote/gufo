@@ -17,15 +17,14 @@
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/pages.hpp"
 #include "src/core/platform/prefault.hpp"
-#include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/families/qwen/chat_template.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/adaptation.hpp"
-#include "src/models/qwen/exl3_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/native_weights.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
 #include "src/models/qwen/weight_map.hpp"
 
@@ -118,58 +117,6 @@ std::vector<models::QwenTensorRef*> Exl3Refs(models::QwenModelWeights& w) {
   return refs;
 }
 
-// Uploads every EXL3 projection into one allocation (every trellis and scale
-// vector 256-byte aligned), rebinds the references to the device descriptors
-// and drops the host copies. Returns the device bytes, or 0 on failure.
-std::size_t UploadExl3(models::QwenModelWeights& weights,
-                       std::string* error_msg) {
-  const auto refs = Exl3Refs(weights);
-  auto storage = std::make_shared<models::QwenExl3Storage>();
-  core::WeightBudget budget;
-  for (const auto* ref : refs) {
-    const auto& h = *ref->exl3;
-    if (!quant::exl3::FastKernelsSupport(h.codebook, h.rate, h.k, h.n)) {
-      if (error_msg)
-        *error_msg = "unsupported EXL3 projection dimensions or trellis format";
-      return 0;
-    }
-    budget.Add(Exl3LinearBytes(h));
-  }
-  auto buffer = std::make_shared<core::hip::DeviceBuffer<>>();
-  if (!buffer->Allocate(budget.bytes, error_msg, "EXL3 projections"))
-    return 0;
-  auto* base = buffer->get();
-  storage->device_bytes = buffer->bytes();
-  storage->device_buffer = std::shared_ptr<void>(std::move(buffer), base);
-  storage->device.reserve(refs.size());  // views must not move
-  std::size_t offset = 0;
-  try {
-    for (auto* ref : refs) {
-      quant::exl3::DeviceLinear view;
-      core::weights::Exl3HostLinear host;
-      host.view = *ref->exl3;
-      if (!PutExl3Linear(host, nullptr, 0, base + offset, view, error_msg))
-        return 0;
-      offset += Exl3LinearBytes(view);
-      storage->device.push_back(view);
-      ref->exl3 = &storage->device.back();
-      ref->data = view.trellis;
-      ref->available_bytes = view.TrellisBytes();
-    }
-  } catch (const std::exception& e) {
-    if (error_msg != nullptr)
-      *error_msg = e.what();
-    return 0;
-  }
-  weights.exl3_storage = storage;  // releases the host copies
-  std::vector<const quant::exl3::DeviceLinear*> views;
-  views.reserve(storage->device.size());
-  for (const auto& view : storage->device)
-    views.push_back(&view);
-  quant::exl3::LogReferencePath("qwen", views);
-  return storage->device_bytes;
-}
-
 }  // namespace
 
 QwenGpuModel::QwenGpuModel(
@@ -234,29 +181,31 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   // The artifact as opened: a native pack's reader is replaced below.
   const auto artifact = reader;
 
-  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(
-          *reader, error_msg,
-          models::qwen::RequiresPinnedChatTemplate(*reader))) {
+  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
+                                                            error_msg)) {
     return nullptr;
   }
 
   std::optional<models::QwenModelWeights> weights_opt;
-  if (reader->GetMetadataBool(quant::exl3::kNativeKey).value_or(false)) {
-    // The projections retain EXL3 storage. Other tensors share one packed
-    // region with the original typed metadata.
-    auto loaded = models::qwen_exl3::LoadFromDirectory(*reader, error_msg);
-    if (!loaded)
+  using enum quant::exl3::CheckpointSource;
+  switch (quant::exl3::ClassifyCheckpoint(*reader)) {
+    case kNativePack: {
+      // The projections retain EXL3 storage. Other tensors share one packed
+      // region with the original typed metadata.
+      auto loaded = models::qwen_exl3::LoadFromDirectory(*reader, error_msg);
+      if (!loaded)
+        return nullptr;
+      reader = std::move(loaded->reader);
+      weights_opt = std::move(loaded->weights);
+      break;
+    }
+    case kUnsupportedSidecar:
+      if (error_msg)
+        *error_msg = quant::exl3::kUnsupportedSidecarMessage;
       return nullptr;
-    reader = std::move(loaded->reader);
-    weights_opt = std::move(loaded->weights);
-  } else if (reader->FindMetadata(quant::exl3::kCheckpointKey)) {
-    if (error_msg != nullptr)
-      *error_msg =
-          "EXL3 metadata sidecar files are not supported; pass the EXL3 pack "
-          "directory";
-    return nullptr;
-  } else {
-    weights_opt = models::QwenModelWeights::LoadFromGguf(*reader, error_msg);
+    case kRows:
+      weights_opt = models::QwenModelWeights::LoadFromGguf(*reader, error_msg);
+      break;
   }
   if (!weights_opt.has_value()) {
     return nullptr;
@@ -322,8 +271,13 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     return nullptr;
   }
 
-  if (weights_opt->exl3_storage && !UploadExl3(*weights_opt, error_msg))
-    return nullptr;
+  if (weights_opt->exl3_storage) {
+    auto resident =
+        UploadPackedProjections(Exl3Refs(*weights_opt), "qwen", error_msg);
+    if (!resident)
+      return nullptr;
+    weights_opt->exl3_storage = std::move(resident);
+  }
 
   // Before UploadRotationSigns: a rotated input group's A is folded with
   // the host sign vectors.

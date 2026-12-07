@@ -28,6 +28,7 @@
 #include "src/families/qwen/vision/config.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
+#include "src/families/qwen/vision/native_weights.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/attention/strided_blas.hpp"
@@ -36,7 +37,6 @@
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/norm/affine.hpp"
 #include "src/kernels/rocm/vision/patch.hpp"
-#include "src/families/qwen/vision/exl3_weights.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {
@@ -472,10 +472,10 @@ struct Encoder::Impl {
 
   struct ProjectionScratch {
     Allocation input, rotated, output, inner_float, inner_half;
-    ProjectionScratch(std::size_t rows, std::size_t inner)
+    ProjectionScratch(std::size_t rows, std::size_t inner, std::size_t width)
         : input(rows * kMergeHidden * sizeof(float)),
           rotated(rows * kMergeHidden * sizeof(std::uint16_t)),
-          output(rows * 5120 * sizeof(float)),
+          output(rows * NativeVisionProjectionWidth(width) * sizeof(float)),
           inner_float(inner ? inner * sizeof(float) : 0),
           inner_half(inner ? inner * sizeof(std::uint16_t) : 0) {}
   };
@@ -570,8 +570,20 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
   auto directory = native ? target : target.parent_path();
   for (unsigned level = 0; level < (native ? 1U : 2U); ++level) {
     const auto path = directory / "mmproj-BF16.gguf";
-    if (std::filesystem::is_regular_file(path))
-      return std::make_shared<Encoder>(path, width);
+    if (std::filesystem::is_regular_file(path)) {
+      std::string error;
+      const auto candidate = core::GgufReader::OpenFile(
+          path, &error, {.tensor_headers_only = true});
+      if (!candidate)
+        throw std::invalid_argument(error);
+      const auto projection =
+          candidate->GetMetadataUint32("clip.vision.projection_dim");
+      if (!projection || !*projection)
+        throw std::invalid_argument(
+            "vision sidecar has no valid projection dimension");
+      if (*projection == width)
+        return std::make_shared<Encoder>(path, width);
+    }
     directory = directory.parent_path();
   }
   return {};
@@ -650,7 +662,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     std::unique_ptr<Impl::ProjectionScratch> projection;
     if (impl_->exl3)
       projection = std::make_unique<Impl::ProjectionScratch>(
-          chunk, impl_->max_inner_elements);
+          chunk, impl_->max_inner_elements, impl_->output_width);
     const auto gemm = [&](const std::string& name, const T* input,
                           float* output, unsigned rows, unsigned out,
                           unsigned in) {

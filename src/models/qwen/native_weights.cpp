@@ -1,13 +1,11 @@
-#include "src/models/qwen/exl3_weights.hpp"
+#include "src/models/qwen/native_weights.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <thread>
 
 #include "src/core/gguf_config_schema.hpp"
 #include "src/core/quant/exl3/format.hpp"
@@ -175,97 +173,22 @@ std::optional<Recipe> RecipeFor(std::string_view name, const Geometry& g,
   return std::nullopt;
 }
 
-// Effective BF16 weight of an EXL3 linear, written [out][in] with reorders.
-void ProduceLinear(const exl3::Linear& lin, const Geometry& g,
-                   Reorder out_order, Reorder in_order, std::uint16_t* out,
-                   int threads) {
-  const std::size_t k = lin.in_features;
-  const std::size_t n = lin.out_features;
-  constexpr std::size_t kChunk = 512;  // columns per work item (x 128)
-  const std::size_t chunks = (n + kChunk - 1) / kChunk;
-  std::vector<std::size_t> in_dest(k), out_dest(n);
-  for (std::size_t i = 0; i < k; ++i)
-    in_dest[i] = Destination(in_order, i, k, g);
-  for (std::size_t j = 0; j < n; ++j)
-    out_dest[j] = Destination(out_order, j, n, g);
-  std::vector<double> suh(k), svh(n);
-  for (std::size_t i = 0; i < k; ++i)
-    suh[i] = exl3::HalfToDouble(lin.suh[i]);
-  for (std::size_t j = 0; j < n; ++j)
-    svh[j] = exl3::HalfToDouble(lin.svh[j]);
-
-  std::atomic<std::size_t> next{0};
-  auto work = [&] {
-    std::vector<std::uint16_t> inner;
-    std::vector<double> block;
-    std::vector<double> column(k);
-    for (std::size_t c = next++; c < chunks; c = next++) {
-      const std::size_t n0 = c * kChunk;
-      const std::size_t w = std::min(kChunk, n - n0);
-      inner.resize(k * w);
-      exl3::DequantInnerColumns(lin.trellis, k, n, lin.rate, lin.codebook, n0,
-                                w, inner.data());
-      block.assign(k * w, 0.0);
-      for (std::size_t i = 0; i < k * w; ++i)
-        block[i] = exl3::HalfToDouble(inner[i]);
-      // H_k along each column, then scale rows by suh.
-      for (std::size_t j = 0; j < w; ++j) {
-        for (std::size_t i = 0; i < k; ++i)
-          column[i] = block[i * w + j];
-        exl3::HadamardBlocks(std::span<double>(column));
-        for (std::size_t i = 0; i < k; ++i)
-          block[i * w + j] = column[i] * suh[i];
-      }
-      // H_n within each 128-column block of every row, then scale by svh.
-      for (std::size_t i = 0; i < k; ++i) {
-        std::span<double> row(block.data() + i * w, w);
-        exl3::HadamardBlocks(row);
-        for (std::size_t j = 0; j < w; ++j) {
-          out[out_dest[n0 + j] * k + in_dest[i]] =
-              FloatToBf16(static_cast<float>(row[j] * svh[n0 + j]));
-        }
-      }
-    }
-  };
-  const int count = std::max(1, threads);
-  std::vector<std::thread> pool;
-  for (int t = 1; t < count; ++t)
-    pool.emplace_back(work);
-  work();
-  for (auto& t : pool)
-    t.join();
+std::vector<std::size_t> Permutation(Reorder order, std::size_t width,
+                                     const Geometry& geometry) {
+  std::vector<std::size_t> destination;
+  if (order != Reorder::kNone) {
+    destination.resize(width);
+    for (std::size_t i = 0; i < width; ++i)
+      destination[i] = Destination(order, i, width, geometry);
+  }
+  return destination;
 }
-
-}  // namespace
-
-void EffectiveBf16(const quant::exl3::DeviceLinear& linear, std::uint16_t* out,
-                   int threads) {
-  exl3::Linear lin;
-  lin.in_features = linear.k;
-  lin.out_features = linear.n;
-  lin.rate = linear.rate;
-  lin.codebook = linear.codebook;
-  lin.trellis = linear.trellis;
-  lin.suh = linear.suh;
-  lin.svh = linear.svh;
-  ProduceLinear(lin, Geometry{}, Reorder::kNone, Reorder::kNone, out, threads);
-}
-
-namespace {
 
 std::size_t ElementBytes(core::GgmlType type) {
   return type == core::GgmlType::kF32 ? 4 : 2;
 }
 
 }  // namespace
-
-std::uint16_t FloatToBf16(float value) noexcept {
-  return quant::FloatToBf16RneQuietNan(value);
-}
-
-float Bf16ToFloat(std::uint16_t value) noexcept {
-  return quant::Bf16ToFloat(value);
-}
 
 std::optional<Geometry> GeometryFromGguf(const core::GgufReader& reader,
                                          std::string* error) try {
@@ -303,12 +226,12 @@ std::optional<TensorPlan> Source::Plan(std::string_view gguf_name,
     return std::nullopt;
   };
   if (!recipe)
-    return fail("no EXL3 source mapping");
+    return fail("no native source mapping");
   TensorPlan plan;
   plan.gguf_name = std::string(gguf_name);
   if (recipe->kind == Kind::kLinear) {
     if (!checkpoint_.IsQuantized(recipe->source))
-      return fail("no EXL3 linear " + recipe->source);
+      return fail("no native linear " + recipe->source);
     const auto lin = checkpoint_.GetLinear(recipe->source);
     plan.type = core::GgmlType::kBF16;
     plan.ne = {lin.in_features, lin.out_features};
@@ -362,8 +285,10 @@ void Source::Produce(const TensorPlan& plan, std::span<std::uint8_t> out,
   const auto& g = geometry_;
   if (recipe->kind == Kind::kLinear) {
     const auto lin = checkpoint_.GetLinear(recipe->source);
-    ProduceLinear(lin, g, recipe->out_order, recipe->in_order,
-                  reinterpret_cast<std::uint16_t*>(out.data()), threads);
+    exl3::MaterializeLinearBf16(
+        lin, reinterpret_cast<std::uint16_t*>(out.data()), threads,
+        Permutation(recipe->in_order, lin.in_features, geometry_),
+        Permutation(recipe->out_order, lin.out_features, geometry_));
     return;
   }
   const auto& t = *checkpoint_.Find(recipe->source);
@@ -379,7 +304,8 @@ void Source::Produce(const TensorPlan& plan, std::span<std::uint8_t> out,
       for (std::size_t r = 0; r < rows; ++r) {
         const auto d = Destination(recipe->out_order, r, rows, g);
         for (std::size_t c = 0; c < cols; ++c) {
-          u16[d * cols + c] = FloatToBf16(t.Value(r * cols + c));
+          u16[d * cols + c] =
+              quant::FloatToBf16RneQuietNan(t.Value(r * cols + c));
         }
       }
       break;
@@ -445,11 +371,11 @@ bool Source::IsProjection(std::string_view gguf_name) const {
   return recipe && recipe->kind == Kind::kLinear;
 }
 
-QwenExl3HostLinear Source::PrepareLinear(std::string_view gguf_name) const {
+exl3::OwnedLinear Source::PrepareLinear(std::string_view gguf_name) const {
   const auto recipe = RecipeFor(gguf_name, geometry_, checkpoint_);
   if (!recipe || recipe->kind != Kind::kLinear) {
     throw std::runtime_error(std::string(gguf_name) +
-                             " is not an EXL3 projection");
+                             " is not a compressed projection");
   }
   const auto lin = checkpoint_.GetLinear(recipe->source);
   const std::size_t k = lin.in_features, n = lin.out_features;
@@ -458,37 +384,9 @@ QwenExl3HostLinear Source::PrepareLinear(std::string_view gguf_name) const {
       !AcceptsWidth(recipe->out_order, n, geometry_))
     throw std::invalid_argument(std::string(gguf_name) +
                                 ": incompatible projection shape or bias");
-  const std::size_t words = static_cast<std::size_t>(lin.rate.TileWords());
-  const std::size_t tiles_k = k / 16, tiles_n = n / 16;
-  QwenExl3HostLinear h;
-  h.gguf_name = std::string(gguf_name);
-  h.trellis.resize(tiles_k * tiles_n * words);
-  h.suh.resize(k);
-  h.svh.resize(n);
-  std::vector<std::size_t> row_tile(tiles_k), col_tile(tiles_n);
-  for (std::size_t t = 0; t < tiles_k; ++t)
-    row_tile[t] = Destination(recipe->in_order, t * 16, k, geometry_) / 16;
-  for (std::size_t t = 0; t < tiles_n; ++t)
-    col_tile[t] = Destination(recipe->out_order, t * 16, n, geometry_) / 16;
-  for (std::size_t tk = 0; tk < tiles_k; ++tk) {
-    for (std::size_t tn = 0; tn < tiles_n; ++tn) {
-      std::memcpy(
-          h.trellis.data() + (row_tile[tk] * tiles_n + col_tile[tn]) * words,
-          lin.trellis + (tk * tiles_n + tn) * words, words * 2);
-    }
-  }
-  for (std::size_t i = 0; i < k; ++i)
-    h.suh[Destination(recipe->in_order, i, k, geometry_)] = lin.suh[i];
-  for (std::size_t j = 0; j < n; ++j)
-    h.svh[Destination(recipe->out_order, j, n, geometry_)] = lin.svh[j];
-  h.view.trellis = h.trellis.data();
-  h.view.suh = h.suh.data();
-  h.view.svh = h.svh.data();
-  h.view.k = static_cast<std::uint32_t>(k);
-  h.view.n = static_cast<std::uint32_t>(n);
-  h.view.rate = lin.rate;
-  h.view.codebook = lin.codebook;
-  return h;
+  return exl3::CopyPermutedLinear(lin,
+                                  Permutation(recipe->in_order, k, geometry_),
+                                  Permutation(recipe->out_order, n, geometry_));
 }
 
 std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
@@ -496,13 +394,14 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
   const auto directory = metadata.GetMetadataString(exl3::kCheckpointKey);
   auto fail = [&](const std::string& why) -> std::optional<LoadedExl3> {
     if (error != nullptr)
-      *error = "EXL3 pack " + std::string(directory.value_or("")) + ": " + why;
+      *error =
+          "native pack " + std::string(directory.value_or("")) + ": " + why;
     return std::nullopt;
   };
   try {
-    if (!directory ||
-        !metadata.GetMetadataBool(exl3::kNativeKey).value_or(false))
-      return fail("metadata is not from a native EXL3 pack directory");
+    if (!directory || exl3::ClassifyCheckpoint(metadata) !=
+                          exl3::CheckpointSource::kNativePack)
+      return fail("metadata is not from a native native pack directory");
     // The checkpoint must be the one the metadata was built from.
     qwen::ValidateNativeSources(metadata);
     std::string why;
@@ -535,7 +434,7 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
               source.Produce(plain[i], out, threads);
             });
 
-    auto storage = std::make_shared<QwenExl3Storage>();
+    auto storage = std::make_shared<exl3::OwnedWeightStorage>();
     const auto projections = names.size() - plain.size();
     storage->host.reserve(projections);  // views must not move
     std::vector<std::pair<std::string, QwenTensorRef>> refs;
@@ -545,9 +444,6 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
         continue;
       storage->host.push_back(source.PrepareLinear(name));
       auto& h = storage->host.back();
-      h.view.trellis = h.trellis.data();
-      h.view.suh = h.suh.data();
-      h.view.svh = h.svh.data();
       QwenTensorRef ref;
       ref.data = h.trellis.data();
       ref.num_elements = static_cast<std::size_t>(h.view.k) * h.view.n;

@@ -304,15 +304,16 @@ struct QwenGpuExecutor::BatchFrame {
     LaunchBatchedResidualAdd(read(op), read(op, 1), write(op), rows, h, st);
   }
   void exl_ffn(const Op&) {
-    LaunchExl3SwiGLUMlp(l().ffn_gate, l().ffn_up, l().ffn_down, buffers[Norm],
-                        rows, buffers[FfnGate], buffers[Up],
-                        buffers[Activation], buffers[FfnOut],
-                        arena.Exl3Scratch(), st, owner.programs_->exl3[layer]);
+    LaunchExl3SwiGLUMlp(
+        l().ffn_gate, l().ffn_up, l().ffn_down, buffers[Norm], rows,
+        buffers[FfnGate], buffers[Up], buffers[Activation], buffers[FfnOut],
+        arena.Exl3Scratch(), st, owner.programs_->exl3[layer].gate_up,
+        owner.programs_->exl3[layer].mlp);
   }
   void packed_fused(const Op&) {
-    if (!TryLaunchPackedQuantSwiGLUFp32(l().ffn_gate.type, l().ffn_gate.data,
-                                        buffers[Norm], buffers[Activation],
-                                        rows, ff, h, st))
+    if (!ggml::TryPackedSwiGlu(l().ffn_gate.type, l().ffn_gate.data,
+                               buffers[Norm], buffers[Activation], rows, ff, h,
+                               st))
       throw std::logic_error("invalid packed gate plan");
   }
   void packed_swiglu(const Op&) {

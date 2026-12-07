@@ -1,3 +1,4 @@
+#include "src/families/decoder/trunk_plan.hpp"
 #include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/gemm/projection_bands.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
@@ -306,6 +307,63 @@ void CheckSingle() {
         {"q8_norm", "pair_q8_swiglu", "q8_gemm", "writer_direction", "residual",
          "residual_direction"});
 }
+void CheckSizeFromMetadata() {
+  using gufo::core::GgufReader;
+  using Value = core::GgufValueType;
+  const auto metadata = GgufReader::FromMetadata(
+      {{"general.architecture", {Value::kString, std::string_view("qwen35")}},
+       {"general.name",
+        {Value::kString, std::string_view("Synthetic dense decoder")}},
+       {"qwen35.block_count", {Value::kUint32, std::uint64_t{44}}},
+       {"qwen35.embedding_length", {Value::kUint32, std::uint64_t{3072}}},
+       {"qwen35.feed_forward_length", {Value::kUint32, std::uint64_t{10240}}},
+       {"qwen35.attention.key_length", {Value::kUint32, std::uint64_t{256}}},
+       {"qwen35.rope.dimension_count", {Value::kUint32, std::uint64_t{64}}}});
+  std::string error;
+  const auto dimensions = ExtractModelConfig(*metadata, &error);
+  if (!dimensions || dimensions->num_layers != 44 ||
+      dimensions->hidden_size != 3072 || dimensions->intermediate_size != 10240)
+    throw std::runtime_error("synthetic dense decoder configuration: " + error);
+  const auto& config = *dimensions;
+  const auto trunk = families::decoder::TrunkPlan(config.Decoder());
+  if (trunk.boundaries.size() != 44 || trunk.graph.launches.size() != 88 ||
+      config.FullAttentionLayerCount() != 11)
+    throw std::runtime_error("synthetic dense decoder topology");
+
+  models::QwenLayerWeights weights;
+  for (auto member : text_matrices)
+    (weights.*member).type = T::kBF16;
+  const auto mix =
+      core::plan::BuildPlan(PromptMixer(config, weights, 3, 0, {}), table);
+  const auto feed =
+      core::plan::BuildPlan(PromptFfn(config, weights, 3, 0, {}), table);
+  const auto has_projection = [](const auto& ops, unsigned cols,
+                                 unsigned inner) {
+    return std::ranges::any_of(ops, [&](const auto& op) {
+      return op.shape.cols == cols && op.shape.inner == inner;
+    });
+  };
+  if (!has_projection(mix, 2 * config.AttentionSize(), 3072) ||
+      !has_projection(feed, 10240, 3072) || !has_projection(feed, 3072, 10240))
+    throw std::runtime_error("synthetic dense decoder projection shape");
+
+  const auto elements =
+      std::size_t{config.hidden_size} * config.ssm_time_step_rank;
+  const auto bytes = quant::EncodedSizeBytes(T::kQ8_0, elements);
+  std::vector<std::byte> controls(2 * bytes + 1);
+  weights.ssm_alpha = {controls.data(), T::kQ8_0, elements, controls.size()};
+  weights.ssm_beta = {controls.data() + bytes, T::kQ8_0, elements, bytes};
+  const auto policy = hip::QwenExecutionPolicy::Production();
+  if (!batch::LayerShape(weights, config, policy)(batch::ControlRows)
+           .packed_control)
+    throw std::runtime_error(
+        "synthetic decoder lost packed recurrent controls");
+  weights.ssm_beta.data = controls.data() + bytes + 1;
+  if (batch::LayerShape(weights, config, policy)(batch::ControlRows)
+          .packed_control)
+    throw std::runtime_error("synthetic decoder packed nonadjacent controls");
+}
+
 void CheckWorkspace() {
   using families::decoder::Workspace;
   alignas(256) std::array<std::byte, 1024> slab{};
@@ -353,6 +411,7 @@ void CheckWorkspace() {
 }  // namespace
 int main() {
   CheckWorkspace();
+  CheckSizeFromMetadata();
   constexpr auto replay_names = std::to_array<std::string_view>(
       {"StageRows", "StagedRecurrence", "Recurrence"});
   constexpr families::decoder::HybridLayers layers{3, 2};

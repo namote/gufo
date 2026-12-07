@@ -109,8 +109,6 @@ struct ModelConfig {
 [[nodiscard]] std::optional<ModelConfig> ExtractModelConfig(
     const core::GgufReader& reader, std::string* error_msg = nullptr);
 
-[[nodiscard]] bool RequiresPinnedChatTemplate(const core::GgufReader& reader);
-
 }  // namespace gufo::models::qwen
 
 #endif  // GUFO_MODELS_QWEN_MODEL_CONFIG_HPP_

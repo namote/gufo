@@ -12,42 +12,13 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/quant/host_convert.hpp"
 #include "src/core/quant/rotation.hpp"
+#include "src/core/weights/reencode.hpp"
 #include "src/families/qwen/gguf_vocab.hpp"
 #include "src/models/qwen/weight_map.hpp"
 
 namespace gufo::models {
 namespace {
-
-// One FP32 row encoded back to `type`, with the reference rounding of each
-// format (ggml quantize_row_q8_0_ref for Q8_0).
-void EncodeRow(core::GgmlType type, std::span<const float> row,
-               std::uint8_t* out) {
-  switch (type) {
-    case core::GgmlType::kF32:
-      std::memcpy(out, row.data(), row.size() * sizeof(float));
-      return;
-    case core::GgmlType::kBF16:
-      for (std::size_t i = 0; i < row.size(); ++i) {
-        const std::uint16_t half = gufo::quant::FloatToBf16Rne(row[i]);
-        std::memcpy(out + i * sizeof(half), &half, sizeof(half));
-      }
-      return;
-    case core::GgmlType::kQ8_0:
-      static_assert(sizeof(gufo::quant::block_q8_0) ==
-                    gufo::quant::kQ8_0RefBlockBytes);
-      for (std::size_t b = 0;
-           b < row.size() / gufo::quant::kQ8_0RefBlockElements; ++b) {
-        gufo::quant::EncodeQ8_0BlockRef(
-            row.data() + b * gufo::quant::kQ8_0RefBlockElements,
-            out + b * gufo::quant::kQ8_0RefBlockBytes);
-      }
-      return;
-    default:
-      return;
-  }
-}
 
 // Folds ssm_alpha and ssm_beta of every DeltaNet layer into the rotated
 // basis, W' = W·D·H with the attn_in (hidden-width) signs, re-encoded in
@@ -65,15 +36,12 @@ bool FoldAlphaBeta(QwenModelWeights& weights, const std::uint32_t* bits,
       continue;
     }
     for (const auto* tensor : {&layer.ssm_alpha, &layer.ssm_beta}) {
-      if (tensor->type != core::GgmlType::kF32 &&
-          tensor->type != core::GgmlType::kBF16 &&
-          tensor->type != core::GgmlType::kQ8_0) {
+      if (!core::weights::ResolveReferenceRowEncoder(tensor->type, k)) {
         if (error_msg != nullptr) {
           *error_msg = "Rotated GGUF refused: blk." + std::to_string(i) +
                        " ssm_alpha/ssm_beta type " +
                        std::string(core::ToString(tensor->type)) +
-                       " cannot be folded into the rotated attn_in basis "
-                       "(F32, BF16 and Q8_0 are supported)";
+                       " cannot be folded into the rotated attn_in basis";
         }
         return false;
       }
@@ -90,6 +58,8 @@ bool FoldAlphaBeta(QwenModelWeights& weights, const std::uint32_t* bits,
       continue;
     }
     for (auto* tensor : {&layer.ssm_alpha, &layer.ssm_beta}) {
+      const auto encode =
+          core::weights::ResolveReferenceRowEncoder(tensor->type, k);
       const std::size_t rows = tensor->num_elements / k;
       const std::size_t row_bytes = tensor->EncodedSizeBytes() / rows;
       std::uint8_t* destination = storage->data() + offset;
@@ -98,7 +68,7 @@ bool FoldAlphaBeta(QwenModelWeights& weights, const std::uint32_t* bits,
             static_cast<const std::uint8_t*>(tensor->data) + r * row_bytes;
         quant::Dequantize(tensor->type, source, row.data(), k);
         gufo::quant::rotation::RotateRow(row, signs);
-        EncodeRow(tensor->type, row, destination + r * row_bytes);
+        encode(row, destination + r * row_bytes);
       }
       tensor->data = destination;
       tensor->available_bytes = total - offset;

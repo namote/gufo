@@ -133,7 +133,7 @@ struct DecodeCall {
                                s.decode.normed.data(), h, 1e-6F,
                                std::span(group->inputs).first(group->count),
                                exl3->FastWorkspace(), stream))
-      throw std::logic_error("bound EXL3 norm rejected");
+      throw std::logic_error("bound descriptor input norm rejected");
   }
   void ffn_norm() {
     LaunchRMSNorm(s.decode.hidden.data(),
@@ -244,10 +244,11 @@ struct DecodeCall {
                                   intermediate, stream);
   }
   void exl3_mlp() {
-    LaunchExl3SwiGLUMlp(
-        w().ffn_gate, w().ffn_up, w().ffn_down, s.decode.normed.data(), 1,
-        s.ffn.gate.data(), s.ffn.up.data(), s.ffn.activation.data(),
-        s.ffn.out.data(), exl3, stream, exl_groups, ffn_rotated);
+    LaunchExl3SwiGLUMlp(w().ffn_gate, w().ffn_up, w().ffn_down,
+                        s.decode.normed.data(), 1, s.ffn.gate.data(),
+                        s.ffn.up.data(), s.ffn.activation.data(),
+                        s.ffn.out.data(), exl3, stream, exl_groups.gate_up,
+                        exl_groups.mlp, ffn_rotated);
   }
   void gate_swiglu() {
     LaunchFusedSwiGLUGEMV(w().ffn_gate.data, w().ffn_gate.type, w().ffn_up.data,
@@ -444,7 +445,11 @@ void QwenGpuExecutor::BindDecodePlans(QwenPassPrograms& result) const {
     b.mixer_mask =
         attn && !arena_.UsesKvarn() &&
         result.split_k_threshold == detail::kSplitKDecodeAttentionMinContext;
-    b.ffn_mask = unsigned(t.gate) | 2 * unsigned(t.down && w.ffn_gate.exl3);
+    b.ffn_mask =
+        unsigned(t.gate) |
+        2 * unsigned(t.down &&
+                     families::decoder::HasDescriptorProjection(
+                         w.ffn_gate, c.intermediate_size, c.hidden_size));
     for (unsigned i = 0; i <= b.mixer_mask; ++i)
       b.mixer[i] = BuildPlan(
           models::qwen::DecodeMixer(c, w, l, b.fused, arena_.UsesKvarn(), i,

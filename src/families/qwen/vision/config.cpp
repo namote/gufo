@@ -89,8 +89,7 @@ void ValidateVisionConfig(const core::GgufReader& reader, unsigned width) {
   for (const auto& [field, expected] : dimensions)
     vision.Expect<unsigned>({{field, expected}});
   vision.Expect<unsigned>({{gg::projection_dim, width}, {gg::image_size, 768}});
-  if ((width != 5120 && width != 2560 && width != 2048) ||
-      reader.GetMetadataString("general.architecture") != "clip" ||
+  if (!width || reader.GetMetadataString("general.architecture") != "clip" ||
       reader.GetMetadataString("general.type") != "mmproj" ||
       !clip.Boolean("has_vision_encoder") || !clip.Boolean("use_gelu") ||
       clip.String("projector_type") != "qwen3vl_merger" ||

@@ -34,8 +34,8 @@ QwenGenerator::QwenGenerator(std::shared_ptr<const CpuModel> model,
 
 std::shared_ptr<const CpuModel> CpuModel::Load(const core::GgufReader& reader,
                                                std::string* error_msg) {
-  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(
-          reader, error_msg, qwen::RequiresPinnedChatTemplate(reader))) {
+  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(reader,
+                                                            error_msg)) {
     return nullptr;
   }
   auto weights_opt = QwenModelWeights::LoadFromGguf(reader, error_msg);

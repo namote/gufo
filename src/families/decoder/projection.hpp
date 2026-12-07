@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "src/core/weights/kernel_registry.hpp"
+#include "src/core/weights/tensor_ref.hpp"
 #include "src/families/decoder/blocks.hpp"
 
 namespace gufo::families::decoder {
@@ -133,6 +134,17 @@ inline constexpr DenseRegistry::Entry kDenseKernels[]{
 };
 }  // namespace detail
 inline constexpr DenseRegistry kDenseRegistry(detail::kDenseKernels);
+
+inline const DenseWeight* ResolveDenseWeight(
+    const core::weights::TensorRef& tensor, unsigned out, unsigned in) {
+  const auto format = tensor.exl3 ? std::nullopt : std::optional{tensor.type};
+  return kDenseRegistry.Resolve("dense", format, {out, in});
+}
+inline bool HasDescriptorProjection(const core::weights::TensorRef& tensor,
+                                    unsigned out, unsigned in) {
+  const auto* selected = ResolveDenseWeight(tensor, out, in);
+  return selected && *selected == DenseWeight::kExl3;
+}
 
 struct DenseActivations {
   bool packed_rows{}, tiled_rows{};

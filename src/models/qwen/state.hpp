@@ -14,34 +14,13 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
-#include "src/core/quant/exl3/device.hpp"
+#include "src/core/quant/exl3/weight_storage.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/core/weights/tensor_ref.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models {
-
-/// Host copy of an EXL3 projection in the GGUF layout (block-permuted).
-struct QwenExl3HostLinear {
-  std::string gguf_name;
-  std::vector<std::uint16_t> trellis;
-  std::vector<std::uint16_t> suh;
-  std::vector<std::uint16_t> svh;
-  quant::exl3::DeviceLinear view;  // pointers into the vectors above
-};
-
-/// Owner of the EXL3 projections the layer refs' `exl3` descriptors point
-/// into: the host copies after loading, then one device allocation after
-/// upload (which replaces the host storage). Neither vector is resized after
-/// the refs are bound.
-struct QwenExl3Storage {
-  std::vector<QwenExl3HostLinear> host;
-  std::vector<quant::exl3::DeviceLinear> device;
-  /// The device allocation `device` points into; its deleter frees it.
-  std::shared_ptr<void> device_buffer;
-  std::size_t device_bytes = 0;
-};
 
 using QwenTensorRef = core::weights::TensorRef;
 
@@ -115,7 +94,7 @@ struct QwenModelWeights {
   std::size_t folded_bytes = 0;
   /// Owns the EXL3 projections the layer refs' `exl3` pointers use (null for
   /// GGUF checkpoints).
-  std::shared_ptr<const QwenExl3Storage> exl3_storage;
+  std::shared_ptr<const quant::exl3::OwnedWeightStorage> exl3_storage;
   double fold_seconds = 0.0;
 
   [[nodiscard]] bool IsRotated() const noexcept {

@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <string_view>
 
+#include "src/core/gguf_reader.hpp"
+
 namespace gufo::quant::exl3 {
 
 /// GGUF metadata key naming the EXL3 checkpoint directory of a metadata
@@ -18,6 +20,18 @@ inline constexpr std::string_view kCheckpointKey = "gufo.exl3.checkpoint";
 /// GGUF metadata key set (true) on metadata built in memory from an EXL3
 /// directory instead of read from a file.
 inline constexpr std::string_view kNativeKey = "gufo.exl3.native";
+
+enum class CheckpointSource { kRows, kNativePack, kUnsupportedSidecar };
+inline CheckpointSource ClassifyCheckpoint(const core::GgufReader& reader) {
+  if (reader.GetMetadataBool(kNativeKey).value_or(false))
+    return CheckpointSource::kNativePack;
+  return reader.FindMetadata(kCheckpointKey)
+             ? CheckpointSource::kUnsupportedSidecar
+             : CheckpointSource::kRows;
+}
+inline constexpr std::string_view kUnsupportedSidecarMessage =
+    "EXL3 metadata sidecar files are not supported; pass the EXL3 pack "
+    "directory";
 
 /// Index of element `index` of a linear-attention value dimension after the
 /// grouped -> tiled head reorder of llama.cpp's convert_hf_to_gguf.py

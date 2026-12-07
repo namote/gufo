@@ -1184,13 +1184,8 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
       return false;
     if (!spec.max_context)
       spec.max_context = config->context_length;
-    if (config->hidden_size == 5120) {
-      vision = models::qwen::vision::Encoder::Open(
-          spec.path, spec.vision_model_path, 5120);
-    } else if (!spec.vision_model_path.empty()) {
-      throw std::invalid_argument(
-          "image input supports Qwen3.8-27B and Flash-Next");
-    }
+    vision = models::qwen::vision::Encoder::Open(
+        spec.path, spec.vision_model_path, config->hidden_size);
   } catch (const std::exception& e) {
     SetError(error, e.what());
     return false;

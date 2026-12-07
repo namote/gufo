@@ -251,7 +251,7 @@ void TestRenderedPromptBoundFollowsContext() {
 
 void TestGgufTemplateExtraction() {
   GgufTemplateBuilder builder;
-  builder.AddMetadataString("general.name", "Qwen3.8-27B");
+  builder.AddMetadataString("general.name", "Renamed dense checkpoint");
   std::string reference = ReadText(GUFO_QWEN38_CHAT_TEMPLATE_REFERENCE);
   Expect(!reference.empty(), "Pinned Qwen template reference is readable");
   if (reference.ends_with('\n')) {
@@ -302,10 +302,15 @@ void TestGgufTemplateExtraction() {
                gufo::models::qwen::SamplingPresetOf(*bare_reader) ==
                    gufo::sampling::TextModelPreset::kUnspecified,
            "An artifact without a template declares no preset");
+    const auto fallback =
+        gufo::tokenization::QwenChatTemplate::CreateFromGguf(*bare_reader);
+    Expect(fallback && fallback->GetProfile() == Profile::kLegacyChatMl,
+           "Template-less metadata keeps the legacy formatter");
   }
 
   GgufTemplateBuilder lookalike_builder;
-  lookalike_builder.AddMetadataString("general.name", "Qwen3.8-27B");
+  lookalike_builder.AddMetadataString("general.name",
+                                      "Renamed dense checkpoint");
   lookalike_builder.AddMetadataString(
       "tokenizer.chat_template",
       "{% set enable_thinking = true %}{% set preserve_thinking = true %}"

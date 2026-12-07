@@ -126,6 +126,13 @@ The shared checkpoint binder owns plain and compressed weight views,
 supplementary tensor validation, and mapped n-gram layouts. The package
 specifies the tensor names, row permutations, and required metadata.
 
+The dense Qwen package binds attention, recurrent and feed-forward matrices to
+the decoder plans. The common GEMM tables qualify packed pairs and half
+prefill. Native weights supply the tensor names and recurrent head
+permutations to the compressed storage and upload helpers. The checkpoint's
+template supplies the framing protocol, and its vision projector matches
+the decoder by output width.
+
 ## 3. Plan and execute
 
 A model executor runs the shared planning and execution contract. A forward

@@ -21,7 +21,7 @@
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen/exl3_weights.hpp"
+#include "src/models/qwen/native_weights.hpp"
 #include "src/models/qwen/native_metadata.hpp"
 
 namespace {

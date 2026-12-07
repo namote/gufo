@@ -6,7 +6,7 @@ add_library(gufo_qwen STATIC
   oracles.cpp
   state.cpp
   weights.cpp
-  exl3_weights.cpp
+  native_weights.cpp
   native_metadata.cpp
   ssm.cpp
   forward.cpp

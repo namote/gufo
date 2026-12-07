@@ -6,12 +6,19 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "src/core/quant/exl3/format.hpp"
+
 namespace gufo::models::qwen::vision {
 
 /// Row-local stages (patch embedding, layer norms, projections, FFN, merger)
 /// run over at most this many patches at a time. Images up to 4096 patches
 /// (1024x1024) run in one chunk, the unchunked graph. Multiple of 4 so a chunk
 /// holds whole 2x2 merge groups.
+inline std::size_t NativeVisionProjectionWidth(std::size_t output) {
+  constexpr auto block = quant::exl3::kHadamardSize;
+  return std::max(std::size_t{4608}, (output + block - 1) / block * block);
+}
+
 inline constexpr std::uint32_t kEncodeChunkRows = 4096;
 /// Bound for one attention tile's FP32 scores plus probabilities. Tiles stay
 /// 128 rows (64 at 4096 patches) up to 10,922 patches.
@@ -77,9 +84,10 @@ inline ImageMemory EstimateImageMemory(std::uint32_t width,
   // FP32/FP16 rotated inputs and an FP32 output. Non-WMMA EXL3 rates reuse one
   // decoded-inner slab per image. Charge the largest supported matrix, even
   // for K6 packs whose fast kernels do not need that slab.
+  const auto projection_width = NativeVisionProjectionWidth(output_width);
   const std::size_t native_scratch =
-      native_exl3 ? rows * (4608 * 4 + 4608 * 2 + 5120 * 4) +
-                        std::size_t{4608} * std::max(4608U, output_width) * 6
+      native_exl3 ? rows * (4608 * 4 + 4608 * 2 + projection_width * 4) +
+                        std::size_t{4608} * projection_width * 6
                   : 0;
   return {embedding, whole + chunk + native_scratch};
 }

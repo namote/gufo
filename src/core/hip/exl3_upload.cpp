@@ -3,6 +3,9 @@
 #include <stdexcept>
 
 #include "src/core/hip/pinned_upload.hpp"
+#include "src/core/quant/exl3/coverage.hpp"
+#include "src/core/quant/exl3/layout.hpp"
+#include "src/core/text/capacities.hpp"
 
 namespace gufo::hip {
 std::size_t Exl3AlignedBytes(std::size_t bytes) {
@@ -85,4 +88,55 @@ bool PutExl3Linear(const core::weights::Exl3HostLinear& h, WeightUpload* file,
   return scales(h.view.suh, h.suh_offset, l.k, h.input_blocks, l.suh) &&
          scales(h.view.svh, h.svh_offset, l.n, h.output_blocks, l.svh);
 }
+std::shared_ptr<quant::exl3::OwnedWeightStorage> UploadPackedProjections(
+    std::span<core::weights::TensorRef* const> refs, std::string_view model,
+    std::string* error_msg) {
+  auto storage = std::make_shared<quant::exl3::OwnedWeightStorage>();
+  core::WeightBudget budget;
+  for (const auto* ref : refs) {
+    const auto& h = *ref->exl3;
+    if (!quant::exl3::FastKernelsSupport(h.codebook, h.rate, h.k, h.n)) {
+      if (error_msg)
+        *error_msg = "unsupported EXL3 projection dimensions or trellis format";
+      return nullptr;
+    }
+    budget.Add(Exl3LinearBytes(h));
+  }
+  auto buffer = std::make_shared<core::hip::DeviceBuffer<>>();
+  if (!buffer->Allocate(budget.bytes, error_msg, "EXL3 projections"))
+    return nullptr;
+  auto* base = buffer->get();
+  storage->device_bytes = buffer->bytes();
+  storage->device_buffer = std::shared_ptr<void>(std::move(buffer), base);
+  storage->device.reserve(refs.size());  // views must not move
+  std::size_t offset = 0;
+  try {
+    for (auto* ref : refs) {
+      quant::exl3::DeviceLinear view;
+      core::weights::Exl3HostLinear host;
+      host.view = *ref->exl3;
+      if (!PutExl3Linear(host, nullptr, 0, base + offset, view, error_msg))
+        return nullptr;
+      offset += Exl3LinearBytes(view);
+      storage->device.push_back(view);
+    }
+  } catch (const std::exception& e) {
+    if (error_msg != nullptr)
+      *error_msg = e.what();
+    return nullptr;
+  }
+  std::vector<const quant::exl3::DeviceLinear*> views;
+  views.reserve(storage->device.size());
+  for (const auto& view : storage->device)
+    views.push_back(&view);
+  quant::exl3::LogReferencePath(model, views);
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    const auto& view = storage->device[i];
+    refs[i]->exl3 = &view;
+    refs[i]->data = view.trellis;
+    refs[i]->available_bytes = view.TrellisBytes();
+  }
+  return storage;
+}
+
 }  // namespace gufo::hip
