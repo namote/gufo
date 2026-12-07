@@ -1,4 +1,3 @@
-#include "src/kernels/rocm/embedding/gather.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -8,6 +7,7 @@
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/embedding/gather.hpp"
 #include "src/kernels/rocm/moe/exl3_activation.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 
@@ -22,32 +22,28 @@ void Check() {
     throw std::runtime_error(std::string("EXL3: ") + hipGetErrorString(status));
 }
 
-// The same input rotation feeds one bank or a paired gate/up projection.
+// A paired workgroup rotates the two banks concurrently, one wave per bank.
+constexpr unsigned kPairRotationThreads = 2 * 32;
 template<bool Paired, class Rows>
 __global__ void RotateExpertRows(const ex::DeviceLinear* gate,
                                  const ex::DeviceLinear* up, Rows rows,
                                  const float* input, std::uint16_t* gate_out,
                                  std::uint16_t* up_out, unsigned width,
                                  unsigned divisor) {
-  const unsigned lane = threadIdx.x, first = blockIdx.x * 128 + lane * 4;
+  const unsigned lane = threadIdx.x % 32, first = blockIdx.x * 128 + lane * 4;
+  const bool second = Paired && threadIdx.x >= 32;
+  const auto* bank = second ? up : gate;
+  auto* out = reinterpret_cast<_Float16*>(second ? up_out : gate_out);
   for (unsigned row = blockIdx.y; row < rows.Count(); row += gridDim.y) {
     const auto e = rows.Expert(row);
     const auto at = std::size_t{row} * width;
-    float x[4];
+    float v[4];
     __builtin_memcpy(
-        x, input + std::size_t{rows.Slot(row) / divisor} * width + first,
-        sizeof(x));
-    const auto rotate = [&](const ex::DeviceLinear* bank,
-                            std::uint16_t* output) {
-      float v[4];
-      __builtin_memcpy(v, x, sizeof(v));
-      arithmetic::RotateInputSegment(
-          v, lane, first, reinterpret_cast<const _Float16*>(bank[e].suh),
-          reinterpret_cast<_Float16*>(output) + at, 0, 1, true);
-    };
-    rotate(gate, gate_out);
-    if constexpr (Paired)
-      rotate(up, up_out);
+        v, input + std::size_t{rows.Slot(row) / divisor} * width + first,
+        sizeof(v));
+    arithmetic::RotateInputSegment(
+        v, lane, first, reinterpret_cast<const _Float16*>(bank[e].suh),
+        out + at, 0, 1, true);
   }
 }
 
@@ -778,7 +774,8 @@ void Exl3ScatterExpertBuckets(const float* packed, const std::int32_t* slots,
                               std::uint32_t width, hipStream_t stream) {
   if (assignments != 0 && width != 0) {
     hip::embedding::CopyIndexedRows<float, std::int32_t, true>
-        <<<assignments, 256, 0, stream>>>(packed, slots, out, width, assignments);
+        <<<assignments, 256, 0, stream>>>(packed, slots, out, width,
+                                          assignments);
     Check();
   }
 }
@@ -963,17 +960,17 @@ void PrefillExperts(const ExpertMlp& layer, const float* x,
       scratch.buckets, scratch.bucket_count, scratch.max_buckets, stream,
       scratch.inverse, scratch.input,
       std::size_t{assignments} * g.cols * sizeof(std::uint16_t));
-  // One gathered read of x feeds both rotations. The up rows go to
-  // scratch.out, free until the down projection writes it.
+  // The up rows go to scratch.out until the down projection writes it.
   auto* up_input = reinterpret_cast<std::uint16_t*>(scratch.out);
   if (raw_only)
     Exl3RotateGateUpTokens(g.device, u.device, x, scratch.input, up_input, ids,
                            scratch.inverse, rows, g.cols, used, stream);
   else
-    RotateExpertRows<true><<<dim3(g.cols / 128, assignments), 32, 0, stream>>>(
-        g.device, u.device,
-        bucket::PackedRows{scratch.offsets, scratch.slots, g.experts}, x,
-        scratch.input, up_input, g.cols, used);
+    RotateExpertRows<true>
+        <<<dim3(g.cols / 128, assignments), kPairRotationThreads, 0, stream>>>(
+            g.device, u.device,
+            bucket::PackedRows{scratch.offsets, scratch.slots, g.experts}, x,
+            scratch.input, up_input, g.cols, used);
   if (trace != nullptr)
     Snapshot(trace->gate_up_input, scratch.input,
              std::size_t{assignments} * g.cols * sizeof(std::uint16_t), stream);
@@ -1079,10 +1076,11 @@ void Exl3RoutedGate(const ExpertMlp& l, const float* x, const std::int32_t* ids,
   }
   // The assignment-row launches stride their rows like LaunchRouted.
   const unsigned grid_rows = RoutedGridRows(assignments, s);
-  RotateExpertRows<true><<<dim3(g.cols / 128, grid_rows), 32, 0, stream>>>(
-      g.device, u.device, bucket::AssignedRows{ids, assignments}, x,
-      s.routed_input, s.routed_input + std::size_t{assignments} * g.cols,
-      g.cols, used);
+  RotateExpertRows<true>
+      <<<dim3(g.cols / 128, grid_rows), kPairRotationThreads, 0, stream>>>(
+          g.device, u.device, bucket::AssignedRows{ids, assignments}, x,
+          s.routed_input, s.routed_input + std::size_t{assignments} * g.cols,
+          g.cols, used);
   if (trace != nullptr)
     Snapshot(trace->gate_up_input, s.routed_input,
              std::size_t{2} * assignments * g.cols * sizeof(std::uint16_t),

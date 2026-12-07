@@ -7064,3 +7064,24 @@ loop. The locked F16-projection, F32-state kernel shrinks from 15,256
 to 14,904 bytes with unchanged 120 VGPR, 79 SGPR and zero scratch.
 An independent FP32 convolution check covered 14,562 output values
 and their history and rollback writes. Projected saving is 2 ms.
+
+### 10m Paired expert input rotation
+
+In the c03 P16/N64 serial trace, paired assignment rotation is
+29.459 → 37.404 ms across 3,072 launches against `1700ab736`.
+The baseline used separate CTAs for the two banks. The shared
+one-wave body ran the two ordered butterflies in series. Its
+paired workgroup now runs one wave for each bank, in one launch
+with the existing row/segment grid. Per-bank input and metadata
+reads are independent, and the waves store to disjoint planes.
+The packed prefill caller uses the same launch shape. Token-ordered
+streaming prefill keeps its token grouping.
+
+The host check matched 442,368 values against independent F32
+scale and Hadamard calculations followed by half rounding. It
+covers separate sign vectors, permuted assignments, row-strided
+grids, and one-bank calls. The pinned assignment-order kernel uses
+29 → 22 VGPRs, zero scratch, and 2,020 → 1,308 bytes of device code.
+Projected saving is 6 ms on the serial
+trace. Confirm the activation stage cost and paired arithmetic on
+device before retention.
