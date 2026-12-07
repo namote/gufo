@@ -7465,3 +7465,34 @@ Serial Flash-Next GGUF pp2048 (after preflight):
   (Q5_1, Q8_0), Q5_1 down 324 → 339 ms. Rejected. This kernel moves ±25 ms
   with code layout alone; further source-level tuning needs an ISA-pinned
   check, not more trials.
+
+### 10t EXL3 packed gate/up activation
+
+The preflighted serialized c03 traces (`x2-base`, `x4-cand`) have
+144 packed activation launches each. Of those, 94 full-size
+launches take 46.299 → 61.343 ms (`1700ab736` → `gufo-10s`).
+The other 1,536 launches are decode assigned-row activations in
+both traces. Their durations are 8.291 → 8.927 ms, with the old
+trace recording them as `RestoreActivateScale` and the current
+trace including them in `ActivateExpertRows`.
+
+The base and current packed restore both assign one 160-thread
+CTA to a 640-channel row and use the same exponent reduction,
+one block barrier and 256 bytes of LDS. The base build's fast
+arithmetic gives four exponential and four reciprocal sites.
+The current strict exponential and general division emit six
+range/correction sequences and twelve `v_div_scale_f32` sites.
+The shared EXL3 restore uses the common SiLU operation with
+the fast exponential and a reciprocal multiply. Only the
+unscaled call sites can request the intermediate activation;
+the scaled call sites already supplied null. This keeps the
+launch geometry and half exponent contract. Estimate: 5 ms of
+the 15 ms packed restore gap. EXL3 uses the same SiLU in decode.
+GPU timing and model quality remain unmeasured for this change.
+
+Pinned gfx1151 ISA for the packed instance has 948 → 790 static
+instructions, 26 → 24 VGPRs and 13 vector wait sites on both sides.
+The exponential exponent-adjustment sites drop from six to zero
+and `v_div_scale_f32` sites from twelve to eight. The host SiLU
+formula check over 262,145 values gives a maximum error of
+1.398e-7 scaled by max(1, |SiLU|), and the CPU EXL3 reference passes.

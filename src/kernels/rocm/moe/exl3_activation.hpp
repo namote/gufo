@@ -58,8 +58,7 @@ __device__ __forceinline__ void RotateActivation(
   arithmetic::RestoreOutputValues(other, lane, up_signs + first);
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
-    const float g = result[j];
-    result[j] = ::gufo::hip::activation::GatedValue(g, g) * other[j];
+    result[j] = ::gufo::hip::activation::SiluF(result[j]) * other[j];
     if (activation)
       activation[j] = result[j];
   }
@@ -210,7 +209,8 @@ __global__ __launch_bounds__(1024) void ActivateExpertRows(
                      reinterpret_cast<const _Float16*>(gate[e].svh),
                      reinterpret_cast<const _Float16*>(up[e].svh),
                      reinterpret_cast<const _Float16*>(down[e].suh), lane,
-                     first, values, activation ? activation + offset : nullptr);
+                     first, values,
+                     !Scale && activation ? activation + offset : nullptr);
     Half4Bits packed;
     if constexpr (Scale) {
       std::uint16_t bits[4];
