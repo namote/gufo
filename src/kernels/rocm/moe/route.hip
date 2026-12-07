@@ -162,8 +162,7 @@ struct RouterFusedState {
   unsigned exited;  ///< selection blocks finished
 };
 
-// Batched softmax shares weight reads across token rows. For independent
-// sigmoid rows, the last projection block of each row selects its experts.
+// For an independent token row, the last projection block selects experts.
 template<WeightType type, unsigned tokens, unsigned MaxExperts,
          bool Sigmoid = false>
 __launch_bounds__(kThreads) __global__
@@ -173,15 +172,16 @@ __launch_bounds__(kThreads) __global__
                            const float* bias, float scale) {
   constexpr unsigned rows_per_block = kThreads / 32;
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
-  unsigned token = Sigmoid ? blockIdx.y : 0;
+  const unsigned token = Sigmoid ? blockIdx.y : 0;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
   if (row < m)
     ProjectRow<type, tokens, Sigmoid ? 2 : 4, Sigmoid ? 8 : 4>(
         w, x + size_t(token) * k, logits + size_t(token) * m, m, k, row,
         threadIdx.x % 32);
-  if constexpr (Sigmoid) {
+  if constexpr (Sigmoid || tokens == 1) {
     __shared__ bool last;
-    auto* counter = static_cast<unsigned*>(state) + token;
+    auto* counter = Sigmoid ? static_cast<unsigned*>(state) + token
+                            : &static_cast<RouterFusedState*>(state)->done;
     __threadfence();
     __syncthreads();
     if (!threadIdx.x)
@@ -193,8 +193,8 @@ __launch_bounds__(kThreads) __global__
     if (!last)
       return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    Select<true, MaxExperts>(logits, m, ids, weights, experts, used, token,
-                             bias, scale);
+    Select<Sigmoid, MaxExperts>(logits, m, ids, weights, experts, used, token,
+                                bias, Sigmoid ? scale : 1.f);
     __syncthreads();
     if (!threadIdx.x)
       FusedClear(counter);
@@ -224,10 +224,10 @@ void LaunchRouterFused(const void* w, const float* x, float* logits,
                        float* weights, std::uint32_t n_experts,
                        std::uint32_t top_k, void* state, hipStream_t stream) {
   constexpr std::uint32_t kRows = kThreads / 32;
-  hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>),
-                     dim3((m + kRows - 1) / kRows + tokens), dim3(kThreads), 0,
-                     stream, w, x, logits, m, k, ids, weights, n_experts, top_k,
-                     state, nullptr, 1.f);
+  const unsigned blocks = (m + kRows - 1) / kRows + (tokens == 1 ? 0 : tokens);
+  hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>), dim3(blocks),
+                     dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                     weights, n_experts, top_k, state, nullptr, 1.f);
 }
 
 template<WeightType type>

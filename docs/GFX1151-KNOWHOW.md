@@ -7129,3 +7129,22 @@ The singleton builds to 16,008 bytes against 16,520, with 133 VGPRs,
 the ordinary packer against independent F32 for 1,280 codes, their
 headers and the padding. The launch count is unchanged. Projected
 saving is 2 ms. GPU timing remains pending.
+
+### 10n Singleton fused softmax router
+
+The GGUF P16/N64 serial trace reports 51 → 77 ms against
+`1700ab736`. The singleton softmax router shares the existing
+last-producer selection schedule with independent sigmoid rows.
+The last projection block selects the singleton's experts after
+acquiring the other projection blocks' logits. This removes one
+selection CTA and its wait from each singleton launch. Batched
+softmax still needs parallel selection blocks. The top-k
+reduction, tie handling and F32 expressions stay the same.
+
+Pinned compile output changes only the three singleton softmax
+instances. Their 54 VGPRs and zero scratch are unchanged, SGPRs
+are 42 → 40 and the LDS flag adds 4 bytes. The EXL3 tiled selector
+has identical code. The host routed check validates F32 results and
+counter reuse through 24 calls with different producer orders.
+Projected serial saving is 5 ms. GPU speed and correctness are
+pending.
