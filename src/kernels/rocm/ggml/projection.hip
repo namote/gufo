@@ -273,10 +273,10 @@ bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
         return hipGetLastError() == hipSuccess;
     const Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
     if (!VisitFormat(type, [&]<Type Format>() {
-          RowGemm<1><<<dim3(t, 1 + (m - 1) / 8), 256, 0, stream>>>(
+          gemm::LaunchRowMap(
               MappedProjection<WeightFormat<Format>, DirectRows<X>>{
                   w, nullptr, {x}, y, nullptr, unsigned(m), map},
-              t, m, k);
+              t, m, k, stream);
         }))
       return false;
   }
@@ -315,29 +315,22 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       (!map.ids && !map.offsets && map.experts != 1))
     return false;
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
-    const dim3 grid(map.entries, 1 + (m - 1) / 8);
+    const auto launch = [&]<class Weight>(Weight weight, auto input) {
+      gemm::LaunchRowMap(
+          MappedProjection<Weight, decltype(input)>{w, other, input, out,
+                                                    second, m, map, weight},
+          map.entries, m, k, stream);
+    };
     if (plain) {
       if (format != Input::kF32)
         return false;
-      auto launch = [&](auto weight) {
-        RowGemm<1><<<grid, 256, 0, stream>>>(
-            MappedProjection<decltype(weight), moe::FloatInputs>{
-                w,
-                other,
-                {static_cast<const float*>(x)},
-                out,
-                second,
-                m,
-                map,
-                weight},
-            map.entries, m, k);
-      };
+      const moe::FloatInputs input{static_cast<const float*>(x)};
       if (type == Type::kF32)
-        launch(moe::ScalarWeight<float>{});
+        launch(moe::ScalarWeight<float>{}, input);
       else if (type == Type::kF16)
-        launch(moe::ScalarWeight<__half>{});
+        launch(moe::ScalarWeight<__half>{}, input);
       else
-        launch(moe::ScalarWeight<hip_bfloat16>{});
+        launch(moe::ScalarWeight<hip_bfloat16>{}, input);
       return hipGetLastError() == hipSuccess;
     }
     switch (format) {
@@ -345,16 +338,8 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         return Tiled(type, w, other, x, out, second, m, k, map, stream);
       case Input::kF32:
         if (!VisitFormat(type, [&]<Type Format>() {
-              RowGemm<1><<<grid, 256, 0, stream>>>(
-                  MappedProjection<WeightFormat<Format>, DirectRows<float>>{
-                      w,
-                      other,
-                      {static_cast<const float*>(x)},
-                      out,
-                      second,
-                      m,
-                      map},
-                  map.entries, m, k);
+              launch(WeightFormat<Format>{},
+                     DirectRows<float>{static_cast<const float*>(x)});
             }))
           return false;
         break;
@@ -362,16 +347,8 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         if (map.ldx % 32)
           return false;
         if (!VisitFormat(type, [&]<Type Format>() {
-              RowGemm<1><<<grid, 256, 0, stream>>>(
-                  MappedProjection<WeightFormat<Format>, PackedRows>{
-                      w,
-                      other,
-                      {static_cast<const w8a8::Q8_1Block*>(x)},
-                      out,
-                      second,
-                      m,
-                      map},
-                  map.entries, m, k);
+              launch(WeightFormat<Format>{},
+                     PackedRows{static_cast<const w8a8::Q8_1Block*>(x)});
             }))
           return false;
         break;

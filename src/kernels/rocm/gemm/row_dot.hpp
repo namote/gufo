@@ -31,11 +31,10 @@ __device__ __forceinline__ void ReadDotStrip(const T* row, unsigned col,
 // Grouped inputs reuse the loaded weight strips across their token rows.
 // Fused producers use short strips to issue more reads at the same time.
 template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
-         bool ChainAcrossStrips = Width == 4, class W, class Inputs>
-__device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
-                                            unsigned k, unsigned count,
-                                            float (&sums)[Tokens]) {
-  using X = std::remove_cvref_t<decltype(*input(0))>;
+         bool ChainAcrossStrips = Width == 4, class W, class X>
+__device__ __forceinline__ void RowDots(const W* weights, const X* input,
+                                        unsigned k, size_t stride,
+                                        unsigned count, float (&sums)[Tokens]) {
   constexpr unsigned wave_strip = 32 * Width;
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
@@ -49,7 +48,7 @@ __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
     for (unsigned tok = 0; tok < Tokens; ++tok) {
       if (tok >= count)
         break;
-      const X* x = input(tok);
+      const X* x = input + tok * stride;
       X values[Strips][Width];
 #pragma unroll
       for (unsigned s = 0; s < Strips; ++s)
@@ -73,15 +72,6 @@ __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
       sums[t] += __shfl_xor(sums[t], off, 32);
 }
 
-template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
-         bool ChainAcrossStrips = Width == 4, class W, class X>
-__device__ __forceinline__ void RowDots(const W* weights, const X* input,
-                                        unsigned k, size_t stride,
-                                        unsigned count, float (&sums)[Tokens]) {
-  RowDotsFrom<Tokens, Strips, Width, ChainAcrossStrips>(
-      weights, [&](unsigned t) { return input + t * stride; }, k, count, sums);
-}
-
 template<class Map>
 __host__ __device__ constexpr unsigned RowChannels() {
   if constexpr (requires { Map::kChannels; })
@@ -89,14 +79,19 @@ __host__ __device__ constexpr unsigned RowChannels() {
   return 8;
 }
 
-template<unsigned Tokens, class Map>
+template<unsigned Tokens, class Map, bool SplitK = false>
 __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
   constexpr bool indexed = requires { Map::kIndexed; };
-  const unsigned row = (indexed ? blockIdx.y : blockIdx.x) * RowChannels<Map>();
+  constexpr unsigned channels = RowChannels<Map>() / (SplitK ? 2 : 1);
+  const unsigned row = (indexed ? blockIdx.y : blockIdx.x) * channels;
   const unsigned t = (indexed ? blockIdx.x : blockIdx.y) * Tokens;
   const auto count = min(Tokens, tokens - t);
-  if constexpr (RowChannels<Map>() > 8) {
+  if constexpr (SplitK) {
+    __shared__ float other[channels];
+    map.template Project<Tokens, true>(row + threadIdx.x / 64, t, count, k,
+                                       rows, other);
+  } else if constexpr (channels > 8) {
     map.template ProjectGroup<Tokens>(row, t, count, k);
   } else if (const unsigned r = row + threadIdx.x / 32; r < rows) {
     map.template Project<Tokens>(r, t, count, k);
@@ -115,12 +110,25 @@ struct LinearRows {
   Y* y;
   size_t ldx, ldy;
   Output output{};
-  template<unsigned Tokens>
-  __device__ void Project(unsigned r, unsigned t, unsigned n,
-                          unsigned k) const {
-    float sums[Tokens];
-    RowDots(w + size_t(r) * k, x + size_t(t) * ldx, k, ldx, n, sums);
-    if (threadIdx.x % 32 == 0) {
+  template<unsigned Tokens, bool SplitK = false>
+  __device__ void Project(unsigned r, unsigned t, unsigned n, unsigned k,
+                          unsigned rows = 0, float* other = nullptr) const {
+    static_assert(!SplitK || Tokens == 1);
+    const unsigned part = SplitK ? (threadIdx.x / 32) % 2 : 0;
+    const unsigned depth = SplitK ? k / 2 : k, offset = part * depth;
+    const bool leader = threadIdx.x % 32 == 0;
+    float sums[Tokens]{};
+    if (!SplitK || r < rows)
+      RowDots(w + size_t(r) * k + offset, x + size_t(t) * ldx + offset, depth,
+              ldx, n, sums);
+    if constexpr (SplitK) {
+      if (leader && part)
+        other[threadIdx.x / 64] = sums[0];
+      __syncthreads();
+    }
+    if (leader && (!SplitK || (!part && r < rows))) {
+      if constexpr (SplitK)
+        sums[0] += other[threadIdx.x / 64];
       for (unsigned j = 0; j < n; ++j) {
         if constexpr (requires { output(r, sums[j]); })
           y[(size_t(t) + j) * ldy + r] = Y(output(r, sums[j]));
@@ -139,7 +147,10 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
   constexpr unsigned channels = RowChannels<Map>();
   constexpr unsigned threads = 32 * (channels < 8 ? channels : 8);
   const unsigned blocks = 1 + (rows - 1) / channels;
-  if (tokens == 1)
+  if constexpr (requires { Map::kIndexed; })
+    RowGemm<1>
+        <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
+  else if (tokens == 1)
     RowGemm<1><<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
   else
     RowGemm<4><<<dim3(blocks, 1 + (tokens - 1) / 4), threads, 0, stream>>>(
@@ -150,7 +161,18 @@ template<class W, class X, class Output = Identity, class Y = float>
 void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
                 unsigned k, size_t ldx, size_t ldy, hipStream_t stream,
                 Output output = {}) {
-  LaunchRowMap(LinearRows<W, X, Output, Y>{w, x, y, ldx, ldy, output}, tokens,
-               rows, k, stream);
+  using Map = LinearRows<W, X, Output, Y>;
+  const Map map{w, x, y, ldx, ldy, output};
+  if constexpr (std::is_same_v<W, __half> && std::is_same_v<X, float>) {
+    // TEMPORARY(unmeasured): split long singleton dots across two waves.
+    constexpr unsigned channels = RowChannels<Map>();
+    if (tokens == 1 && rows && rows <= k / 32 && k % (2 * 32 * 8) == 0) {
+      RowGemm<1, Map, true>
+          <<<1 + (rows - 1) / (channels / 2), 32 * channels, 0, stream>>>(
+              map, tokens, rows, k);
+      return;
+    }
+  }
+  LaunchRowMap(map, tokens, rows, k, stream);
 }
 }  // namespace gufo::hip::gemm

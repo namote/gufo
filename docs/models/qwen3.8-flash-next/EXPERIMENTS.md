@@ -1,5 +1,10 @@
 # Qwen3.8 Flash-Next experiments
 
+**Pending decode timing.** The shared F16/F32 singleton row projection
+splits aligned K across two waves when K is at least one wave width per
+output row. Confirm the crossover with c03 P16/N64 and keep the wide-row
+control. [Decode row projection](../../GFX1151-KNOWHOW.md#10m-narrow-singleton-plain-row-projection).
+
 ## Flash-Next K8V8 and group quantizer precision, December 2, 2026
 
 Rejected the fast-math K8 writer. One uniform K tile had four codes that

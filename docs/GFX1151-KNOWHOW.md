@@ -6969,3 +6969,26 @@ It checked the packing inputs and destination offsets with host stores.
 Projected c03 saving is 12 ms (about 2 µs across 6,144 launches).
 Compare the sum of the plain and row-Q8 kernels with the old float
 kernel. Device timing and model quality are pending.
+
+### 10m Narrow singleton plain row projection
+
+On c03 P16/N64, the control `1700ab736` uses one wave per output row.
+Its `10u` argument stages ten four-value reads per lane before doing
+the FMAs. The shared four-wave kernel also uses one wave per row, but
+the 80-block fused SiLU shape takes about 50 µs against 42 µs. The
+2,560-block projection is already faster on the shared kernel (24
+against 30 µs). A single global launch can give the narrow shape 160
+blocks by putting two independent K halves in one block for each row.
+It adds one CTA barrier and 8 bytes of LDS. Each half uses the existing
+row dot, and the writer applies SiLU once after the FP32 sum. The weight
+read floor for this shape is 27.3 µs at the measured 240 GB/s ceiling.
+
+The split compile uses 26 VGPRs, 21 SGPRs and zero scratch. The eight
+existing plain instances have identical machine code. Indexed GGML
+launches now use the same dispatcher and keep their grid shape. Of
+36 compiled indexed instances, 33 are byte-identical and three differ
+in two instruction words each. Seven host geometry checks against a
+sequential F32 dot covered both launch geometries, padded rows, K tails
+and strides, with maximum absolute error 3.4570694e-6. The projected
+serial saving is 20 ms. Confirm timing and the independent
+`qwen4exp.hc_down_f16` operator check on the GPU before adopting.
