@@ -88,49 +88,91 @@ __global__ __launch_bounds__(32 * RowWaves *
                          return unsigned(blockIdx.y * Tokens);
                      }(),
                  r0 = tile.first_row;
-  constexpr unsigned pitch = 40;
+  constexpr unsigned pitch = 32;
   __shared__ __attribute__((aligned(16))) std::uint16_t w[Rows][pitch],
       a[Tokens][pitch];
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
+  constexpr bool prefetch = !BF16 && Terms == 1 && Tokens >= 128;
+  constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
+  constexpr unsigned a_strips = (Tokens * 4 + lanes - 1) / lanes;
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
-  for (unsigned k0 = 0; k0 < k; k0 += 32) {
-    for (unsigned strip = tid; strip < Rows * 4; strip += lanes) {
-      const unsigned row = strip / 4, col = strip % 4 * 8;
-      const uint4 bits =
-          MatrixStrip<BF16, true>(tile, 0, r0 + row, k0 + col, k);
-      __builtin_memcpy(&w[row][col], &bits, sizeof(bits));
+  uint4 next_w[w_strips], next_a[a_strips];
+  // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
+  const auto swizzle = [](unsigned row, unsigned col) {
+    return (col ^ ((row / 2) & 3)) * 8;
+  };
+  const auto fetch = [&]<bool Weight, unsigned Strips>(
+                         auto(&panel)[Strips], unsigned k0, unsigned term) {
+    constexpr unsigned height = Weight ? Rows : Tokens;
+    const unsigned start = Weight ? r0 : t0;
+#pragma unroll
+    for (unsigned i = 0; i < Strips; ++i) {
+      const unsigned strip = tid + i * lanes;
+      if (strip < height * 4)
+        panel[i] = MatrixStrip<BF16, Weight>(tile, term, start + strip / 4,
+                                             k0 + strip % 4 * 8, k);
     }
+  };
+  const auto commit = [&]<unsigned Height, unsigned Strips>(
+                          std::uint16_t (&panel)[Height][pitch],
+                          const uint4(&data)[Strips]) {
+#pragma unroll
+    for (unsigned i = 0; i < Strips; ++i) {
+      const unsigned strip = tid + i * lanes;
+      if (strip < Height * 4) {
+        const unsigned row = strip / 4;
+        __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &data[i],
+                         sizeof(uint4));
+      }
+    }
+  };
+  const auto fragment = [&](const std::uint16_t (&row)[pitch], unsigned r,
+                            unsigned col) {
+    uint4 bits[2];
+    __builtin_memcpy(bits, &row[swizzle(r, col)], sizeof(uint4));
+    __builtin_memcpy(bits + 1, &row[swizzle(r, col + 1)], sizeof(uint4));
+    return __builtin_bit_cast(HalfFragment, bits);
+  };
+  if constexpr (prefetch) {
+    fetch.template operator()<true>(next_w, 0, 0);
+    fetch.template operator()<false>(next_a, 0, 0);
+  }
+  for (unsigned k0 = 0; k0 < k; k0 += 32) {
+    if constexpr (!prefetch)
+      fetch.template operator()<true>(next_w, k0, 0);
+    commit(w, next_w);
 #pragma unroll
     for (unsigned term = 0; term < Terms; ++term) {
-      for (unsigned strip = tid; strip < Tokens * 4; strip += lanes) {
-        const unsigned row = strip / 4, col = strip % 4 * 8;
-        const uint4 bits =
-            MatrixStrip<BF16, false>(tile, term, t0 + row, k0 + col, k);
-        __builtin_memcpy(&a[row][col], &bits, sizeof(bits));
-      }
+      if constexpr (!prefetch)
+        fetch.template operator()<false>(next_a, k0, term);
+      commit(a, next_a);
       __syncthreads();
+      if constexpr (prefetch) {
+        if (k0 + 32 < k) {
+          fetch.template operator()<true>(next_w, k0 + 32, 0);
+          fetch.template operator()<false>(next_a, k0 + 32, 0);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
 #pragma unroll
       for (int k16 = 0; k16 < 32; k16 += 16) {
-        struct WFrag {
-          HalfFragment bits;
-        };
-        WFrag weights[nr];
+        HalfFragment weights[nr];
 #pragma unroll
-        for (int r = 0; r < nr; ++r)
-          __builtin_memcpy(&weights[r].bits, &w[wr + r * 16 + lane % 16][k16],
-                           sizeof(HalfFragment));
+        for (int r = 0; r < nr; ++r) {
+          const unsigned row = wr + r * 16 + lane % 16;
+          weights[r] = fragment(w[row], row, k16 / 8);
+        }
 #pragma unroll
         for (int t = 0; t < nt; ++t) {
-          HalfFragment activation;
-          __builtin_memcpy(&activation, &a[wt + t * 16 + lane % 16][k16],
-                           sizeof(activation));
+          const unsigned row = wt + t * 16 + lane % 16;
+          const HalfFragment activation = fragment(a[row], row, k16 / 8);
 #pragma unroll
           for (int r = 0; r < nr; ++r) {
             auto& acc = split_bf16 ? parts[t][r] : sums[t][r];
-            acc = Accumulate<BF16>(activation, weights[r].bits, acc);
+            acc = Accumulate<BF16>(activation, weights[r], acc);
           }
         }
       }
@@ -240,6 +282,20 @@ struct LinearTile {
   }
 };
 
+// Wide prompts amortize K-panel fetches across 128 tokens. A small
+// output needs narrower workgroups to expose enough independent tiles.
+template<class Launch>
+void DispatchHalfPrefill(unsigned tokens, unsigned rows, Launch launch) {
+  if (tokens <= 32 || rows < 64)
+    launch.template operator()<64, 32, 4, 2>();
+  else if (tokens < 96)
+    launch.template operator()<128, 64, 4, 2>();
+  else if (rows <= 512)
+    launch.template operator()<64, 128, 2, 4>();
+  else
+    launch.template operator()<256, 128, 4, 2>();
+}
+
 template<bool BF16, class W, class X>
 void LaunchTiled(const W* w, const X* x, float* y, unsigned tokens,
                  unsigned rows, unsigned k, size_t ldw, size_t ldx, size_t ldy,
@@ -247,13 +303,18 @@ void LaunchTiled(const W* w, const X* x, float* y, unsigned tokens,
   if (!rows || !tokens)
     return;
   LinearTile<BF16, W, X> map{w, x, ldw, ldx, 0, tokens, rows, 0, {y, ldy}};
-  if (tokens <= 32 || rows < 64)
-    TiledGemm<BF16, 64, 32, 4, 2>
-        <<<dim3((rows + 63) / 64, (tokens + 31) / 32), 256, 0, stream>>>(map,
-                                                                         k);
-  else
-    TiledGemm<BF16, 128, 64, 4, 2>
-        <<<dim3((rows + 127) / 128, (tokens + 63) / 64), 256, 0, stream>>>(map,
-                                                                           k);
+  const auto launch =
+      [&]<int Rows, int Tokens, int RowWaves, int TokenWaves>() {
+        TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves>
+            <<<dim3((rows + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
+               32 * RowWaves * TokenWaves, 0, stream>>>(map, k);
+      };
+  if constexpr (!BF16) {
+    DispatchHalfPrefill(tokens, rows, launch);
+  } else if (tokens <= 32 || rows < 64) {
+    launch.template operator()<64, 32, 4, 2>();
+  } else {
+    launch.template operator()<128, 64, 4, 2>();
+  }
 }
 }  // namespace gufo::hip::gemm

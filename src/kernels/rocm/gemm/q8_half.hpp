@@ -54,4 +54,15 @@ void LaunchQ8Half(const void* w, const __half* x, unsigned tokens, unsigned m,
       <<<dim3((width + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
          32 * RowWaves * TokenWaves, 0, stream>>>(tile, k);
 }
+
+template<class Output>
+void LaunchQ8HalfPrefill(const void* w, const __half* x, unsigned tokens,
+                         unsigned rows, unsigned k, std::size_t ldx,
+                         Output output, hipStream_t stream) {
+  DispatchHalfPrefill(tokens, rows,
+                      [&]<int Rows, int Tokens, int RowWaves, int TokWaves>() {
+                        LaunchQ8Half<Rows, Tokens, RowWaves, TokWaves>(
+                            w, x, tokens, rows, k, ldx, output, stream);
+                      });
+}
 }  // namespace gufo::hip::gemm
