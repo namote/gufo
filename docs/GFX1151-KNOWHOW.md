@@ -7694,3 +7694,17 @@ strips loaded before the first dot (bbc7e5931): GGUF decode RowGemm
 745 → 718 ms (1700ab736 DenseF16GEMM: 728). Kept.
 Normal bench vs 1700ab736 (alternating, -r 2): GGUF pp2048 1,798 vs 1,921,
 tg128 30.95 vs 31.75; EXL3 pp2048 1,402 vs 1,438, tg128 29.85 vs 29.75.
+
+### Device fast math (kept)
+
+1700ab736 compiled HIP with `-O3 -ffast-math -fno-finite-math-only`; the
+numerics refactor (407f8215d) set `-O3 -fno-fast-math` for host and device
+alike, which also turned device divides into IEEE divides (e.g. SiLU).
+Device code now takes `-ffast-math -fno-finite-math-only` through
+`-Xarch_device`; host reference code and the IEEE sources stay strict
+(`-Xarch_device -fno-fast-math -ffp-contract=off` for those). Measured after
+preflight, alternating with the 10z build: EXL3 tg128 29.86 → 30.13 (two
+rounds), GGUF tg128 30.97 → 30.92 (neutral), GGUF pp2048 1,795 → 1,812;
+serial RoutedF16Product 898 → 886 ms. CPU ctest: the same 3 pre-existing
+failures. Quality vs 1700ab736 (top-20 KL mean): c03 0.0017, GGUF 0.0027,
+Qwen4 0.0184 (0.0238 before).

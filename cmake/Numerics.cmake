@@ -1,8 +1,9 @@
 # Production, operator tests, and standalone HIP tools share these flags.
 # Ordered sums and non-finite values are required by host reference code
-# inside mixed HIP units. Qualify the default against production on gfx1151.
-set(gufo_hip_default -O3 -fno-fast-math)
-set(gufo_ieee_rounding -ffp-contract=off)
+# inside mixed HIP units, so host code stays strict; device code takes fast
+# math with finite-math off (1700ab736 production flags, KNOWHOW).
+set(gufo_hip_default -O3 -fno-fast-math -Xarch_device -ffast-math -Xarch_device -fno-finite-math-only)
+set(gufo_ieee_rounding -ffp-contract=off -Xarch_device -fno-fast-math -Xarch_device -ffp-contract=off)
 
 function(gufo_ieee_sources target)
   foreach(source IN LISTS ARGN)
