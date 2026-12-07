@@ -321,7 +321,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         gufo::hip::QuantSub16 q;
         gufo::hip::DecodeQuantSub16<true>(UpType, w_row[p], kk, q);
         const auto packed =
-            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<UpType>(q));
+            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
         ra[p][0] = packed.low;
         ra[p][1] = packed.high;
       }
@@ -373,7 +373,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             gufo::hip::QuantSub16 q;
             gufo::hip::DecodeQuantSub16<true>(Type, w_row[p], kk, q);
             const auto packed =
-                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<Type>(q));
+                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
           }
@@ -423,7 +423,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       if constexpr (UpRaw) {
         gufo::hip::QuantSub16 q = DecodeRaw<UpType>(raw_up[p]);
         const auto packed =
-            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<UpType>(q));
+            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
         StoreSwizzled(dst, packed.low, packed.high, row);
       } else if constexpr (CacheIqHeader &&
                            UpType == gufo::core::GgmlType::kIQ4_XS) {
@@ -464,7 +464,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           } else if constexpr (DecodeStage != 0) {
             gufo::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
             const auto packed =
-                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<Type>(q));
+                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
             StoreSwizzled(dst, packed.low, packed.high, row);
           } else if constexpr (CacheIqHeader &&
                                Type == gufo::core::GgmlType::kIQ4_XS) {

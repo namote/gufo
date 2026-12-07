@@ -111,12 +111,12 @@ struct Weights {
     if constexpr (Type == core::GgmlType::kQ8_0) {
       return raw.Decode();
     } else {
-      QuantSub16 group;
+      QuantSub16 group{};
       if constexpr (Type == core::GgmlType::kQ5_1)
         DecodeFiveBitRow(raw, h, group);
       else
         group = raw.Decode(block, h);
-      return DecodeHalfAffine<Type>(group);
+      return DecodeHalfAffine(group);
     }
   }
 };

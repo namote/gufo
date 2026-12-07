@@ -85,8 +85,8 @@ void LaunchBatchedRMSNormFp16(const float* input, const float* residual,
                               std::size_t batch, std::size_t dim, float eps,
                               hipStream_t stream,
                               const std::uint32_t* signs = nullptr);
-// Packed GGUF weights decode to FP16 inside the kernel. The product uses
-// FP16 activations and FP32 accumulation in K16 order.
+// Packed GGUF weights are scaled in FP32, rounded to FP16 inside the kernel,
+// then multiplied by FP16 activations with FP32 accumulation in K16 order.
 // K must be divisible by 256 for K-quant weights.
 void LaunchBatchedQuantGEMMFp16(core::GgmlType type, const void* weights,
                                 const void* input, float* output,
