@@ -33,6 +33,8 @@ quant::exl3::WorkspaceShape ExpertWorkspace(const Config& c) {
 }  // namespace
 
 Session::~Session() {
+  if (owner_ && owner_->wide_lease_.owner == this)
+    owner_->wide_lease_ = {};
   if (owner_)
     for (const auto& key : abliteration_unions_)
       owner_->ReleaseUnion(key);
@@ -755,6 +757,8 @@ void Executor::ProjectResidual(float* res, const Session& session,
 }
 
 void Session::DropGdnChain() const noexcept {
+  if (owner_ && owner_->wide_lease_.owner == this)
+    owner_->wide_lease_ = {};
   const std::lock_guard lock(chain_.mutex);
   chain_.rows = 0;
   chain_.round = 0;

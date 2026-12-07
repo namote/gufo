@@ -126,6 +126,83 @@ void CheckSubmission() {
     throw std::runtime_error("checkpoint, output or alignment cut lost");
 }
 
+void CheckStateJournal() {
+  struct Lane {
+    unsigned position{}, saved{}, live{}, restores{};
+    std::uint64_t epoch{};
+  };
+  StatePlanBuilder slots;
+  slots.BeginWrite([](void* frame) {
+    auto& lane = *static_cast<Lane*>(frame);
+    lane.saved = lane.live;
+    return true;
+  });
+  const StateOp restore = [](void* frame) {
+    auto& lane = *static_cast<Lane*>(frame);
+    lane.live = lane.saved;
+    ++lane.restores;
+    return true;
+  };
+  slots.Abort(restore);
+  slots.Abort(restore);
+
+  const SegmentRows a{0, 5, 2}, b{5, 3, 2};
+  const std::array<unsigned, 8> updates{2, 3, 5, 7, 11, 13, 17, 19};
+  for (unsigned fault = 0; fault != 4; ++fault) {
+    for (auto keep : {1U, 2U, 3U, 5U}) {
+      Lane target, cancelled;
+      AppendReceipt a_write, b_write;
+      a_write.Bind(target.position, target.epoch, a.count);
+      b_write.Bind(cancelled.position, cancelled.epoch, b.count);
+      if (!a_write.BeginWrite() || a_write.BeginWrite() ||
+          !b_write.BeginWrite())
+        throw std::runtime_error("lane armed with the wrong epoch");
+      // Before base, first write, middle of the first segment, after hidden.
+      const std::array<unsigned, 4> writes{0, 1, 2, b.count};
+      const bool base = fault != 0 && slots.Prepare(&cancelled);
+      for (unsigned i = 0; i < writes[fault]; ++i)
+        cancelled.live += updates[b.first + i];
+      const StateJournal journal{true, base, writes[fault] != 0, fault == 3};
+      bool invalidated = false;
+      const bool restored = journal.Resolve(
+          [&] {
+            return b_write.Resolve(0, [&](auto end) {
+              return end == 0 && (!base || slots.Restore(&cancelled));
+            });
+          },
+          [&] { invalidated = true; });
+      const auto prefix = a.prefix(keep);
+      const bool retained = a_write.Resolve(keep, [&](auto end) {
+        for (unsigned segment = 0; segment <= prefix.segment; ++segment) {
+          const auto count = segment == prefix.segment ? prefix.rows : a.width;
+          for (unsigned row = 0; row < count; ++row)
+            target.live += updates[a.offset(segment) + row];
+        }
+        return end == keep;
+      });
+      const std::array<unsigned, 5> expected{2, 5, 10, 17, 28};
+      if (!retained || a_write.BeginWrite() ||
+          (restored && b_write.BeginWrite()) ||
+          a.offset(prefix.segment) + prefix.rows - 1 != keep - 1 ||
+          target.position != keep || target.live != expected[keep - 1] ||
+          cancelled.position || cancelled.restores != (base && fault != 3) ||
+          (restored && cancelled.live) || restored == invalidated ||
+          invalidated != (fault == 3))
+        throw std::runtime_error("state journal affected another lane");
+    }
+  }
+
+  Lane stale;
+  AppendReceipt receipt;
+  receipt.Bind(stale.position, stale.epoch, 1);
+  if (!receipt.BeginWrite())
+    throw std::runtime_error("valid state lease rejected");
+  ++stale.epoch;
+  if (receipt.Resolve(1, [&](auto) { return slots.Restore(&stale); }) ||
+      stale.position || stale.restores)
+    throw std::runtime_error("stale state lease executed a retain operation");
+}
+
 void CheckTrunkProgram() {
   using namespace gufo::families::decoder;
   Definition<Residual::Add, Block::Dense> decoder{{4, 2}, {1, 3, 2}};
@@ -328,6 +405,7 @@ void CheckTermOperands() {
 int main() {
   CheckBatchRows();
   CheckSubmission();
+  CheckStateJournal();
   CheckTrunkProgram();
   CheckPrefixState();
   CheckTermOperands();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/core/text/launch_plan.hpp"
+#include "src/core/text/state_plan.hpp"
 
 namespace gufo::core::plan {
 
@@ -14,19 +15,19 @@ struct BlockList {
 
 // Reading and writing a snapshot use the same region layout. Payload order
 // can differ from launch order (e.g. all recurrent states before KV rows).
-struct StateOperations {
+struct SlotCodec {
   unsigned order{};
   Kernel regions{};
   // One submission for all visits sharing this state family. Batched
   // recurrent restores must see all layers in a single device dispatch.
-  bool (*commit)(void*){};
+  StateOp retain{}, begin_write{}, abort{};
 };
 
 struct BlockBinding {
   BlockBinding(Kernel launch, Kernel declare_state = nullptr)
       : launch(launch), declare_state(declare_state) {}
   Kernel launch, declare_state;
-  StateOperations state;
+  SlotCodec state;
 };
 using BlockTable = std::map<std::string_view, BlockBinding>;
 
@@ -76,17 +77,17 @@ public:
       if (block->second.declare_state)
         slots_.emplace_back(i, block->second.declare_state);
       const auto state = block->second.state;
-      if (state.regions || state.commit)
+      if (state.regions || state.retain || state.begin_write || state.abort)
         state_.push_back({i, state});
     }
     std::stable_sort(state_.begin(), state_.end(),
                      [](const auto& a, const auto& b) {
                        return a.second.order < b.second.order;
                      });
-    for (const auto& slot : state_) {
-      const auto commit = slot.second.commit;
-      if (commit && std::ranges::find(commits_, commit) == commits_.end())
-        commits_.push_back(commit);
+    for (const auto& [_, codec] : state_) {
+      state_plan_.BeginWrite(codec.begin_write);
+      state_plan_.Retain(codec.retain);
+      state_plan_.Abort(codec.abort);
     }
     if (offsets_.size() > 2) {
       auto launches = std::span(ops);
@@ -116,10 +117,7 @@ public:
         return false;
     return true;
   }
-  bool CommitState(void* frame) const {
-    return std::ranges::all_of(commits_,
-                               [frame](auto commit) { return commit(frame); });
-  }
+  const StatePlanBuilder& state_plan() const { return state_plan_; }
   std::span<const BoundLaunch> Segment(unsigned first, unsigned end) const {
     if (first > end || end >= offsets_.size())
       throw std::out_of_range("block visit range");
@@ -131,8 +129,8 @@ public:
 private:
   void* backend_{};
   int input_visit_ = -1;
-  std::vector<bool (*)(void*)> commits_;
-  std::vector<std::pair<std::size_t, StateOperations>> state_;
+  StatePlanBuilder state_plan_;
+  std::vector<std::pair<std::size_t, SlotCodec>> state_;
   std::vector<BoundLaunch> ops_;
   std::vector<std::size_t> offsets_;
   std::vector<std::pair<std::size_t, Kernel>> slots_;
@@ -148,6 +146,9 @@ struct DecoderFrontier {
 
   void BeginTarget(std::uint32_t pending, bool segmented = false) {
     ++mutation_epoch_;
+    SetTargetWindow(pending, segmented);
+  }
+  void SetTargetWindow(std::uint32_t pending, bool segmented) {
     spec_base_ = position_;
     spec_tokens_ = pending;
     segmented_speculation_ = segmented;
@@ -173,7 +174,7 @@ struct DecoderFrontier {
       if (keep < rows)
         slots.Protect(position);
       spec_tokens_ = 0;
-      if (program.CommitState(&slots) && slots.Finish()) {
+      if (program.state_plan().Keep(&slots) && slots.Finish()) {
         if (keep < rows)
           position_ = position;
         return true;

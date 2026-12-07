@@ -146,7 +146,7 @@ bool Executor::AllocateBatch(std::string* error) {
     for (std::uint32_t i = 0; i < kBatchSessions; ++i)
       std::construct_at(batch_candidates_host_ + i);
   }
-  // Mapped GDN descriptors of a multi-session batch (ForwardBatchImpl).
+  // Mapped GDN descriptors of a multi-session batch (SubmitPackedTarget).
   if (lora_pass_.plans->batch->gdn_supported) {
     const std::size_t bytes =
         std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
@@ -808,6 +808,7 @@ struct Executor::MtpBatchPass {
   std::span<const MtpBatchItem> items;
   std::span<const unsigned> offsets, final_rows;
   std::span<LoraPassSpan> lora_spans;
+  std::span<core::plan::AppendReceipt> writes;
   const Scratch& base;
   unsigned rows;
   bool cache_only;
@@ -864,7 +865,8 @@ struct Executor::MtpBatchPass {
         continue;
       if (e.diagnostics_active_)
         e.cycle_diagnostics_.cache_only_rows += items[i].tokens.size();
-      ++session.mutation_epoch_;
+      if (!writes[i].BeginWrite())
+        return Fail(error, "stale draft cache write");
       session.mtp_.residual_valid = false;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       auto view = e.RowScratch(base, offsets[i]);
@@ -899,7 +901,8 @@ struct Executor::MtpBatchPass {
           return false;
         continue;
       }
-      ++session.mutation_epoch_;
+      if (!writes[i].BeginWrite())
+        return Fail(error, "stale draft cache write");
       session.mtp_.residual_valid = false;
       const LoraPassScope lora_session(e, session);
       Session::AttentionState attention;
@@ -1211,23 +1214,22 @@ void Executor::BindMtpBatchPlans() {
     });
 }
 
-bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
-                               std::string* error) {
-  DiagnosticPhase diagnostic(
-      *this,
-      diagnostics_active_ &&
-              std::ranges::all_of(
-                  items, [](const auto& item) { return item.hidden_row >= 0; })
-          ? DiagnosticStage::kCatchUp
-          : DiagnosticStage::kDraft);
+bool Executor::SubmitMtpBatch(std::span<const MtpBatchItem> items,
+                              std::string* error) {
+  const auto stage = [&](auto cohort) {
+    return diagnostics_active_ &&
+                   std::ranges::all_of(
+                       cohort,
+                       [](const auto& item) { return item.hidden_row >= 0; })
+               ? DiagnosticStage::kCatchUp
+               : DiagnosticStage::kDraft;
+  };
+  DiagnosticPhase diagnostic(*this, stage(items));
   const Config& c = config();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
     return Fail(error, "invalid MTP body batch");
   }
-  std::array<std::uint32_t, kBatchSessions> offsets{};
-  std::array<std::uint32_t, kBatchSessions> final_rows{};
-  const auto packed =
-      core::BatchRows::PackTokens(items, scratch_rows_, offsets);
+  const auto packed = core::BatchRows::PackTokens(items, scratch_rows_, {});
   using Error = core::BatchRows::Error;
   if (packed.error == Error::Duplicate)
     return Fail(error, "MTP body requests must be independent");
@@ -1235,9 +1237,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     return Fail(error, "MTP body batch exceeds executor capacity");
   if (packed.error != Error::None)
     return Fail(error, "invalid MTP body request");
-  const auto rows = packed.total;
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    const auto& item = items[i];
+  for (const auto& item : items) {
     const auto n = item.tokens.size();
     if (item.session->owner_ != this || !item.session->mtp_enabled_ ||
         n > kDecodeRows ||
@@ -1253,42 +1253,38 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
         return Fail(error, "MTP token out of range");
     }
-    final_rows[i] = offsets[i] + static_cast<std::uint32_t>(n) - 1;
   }
-  const bool adapted = items.front().session->HasBodyTerms();
-  const auto next = std::ranges::find_if(items, [&](const auto& item) {
-    return item.session->HasBodyTerms() != adapted;
-  });
-  if (next != items.end()) {
-    const auto count = static_cast<std::size_t>(next - items.begin());
-    return MtpForwardBatch(items.first(count), error) &&
-           MtpForwardBatch(items.subspan(count), error);
-  }
-  const bool kv_route = MtpCacheSupported();
-  const auto kv_only_items = static_cast<std::size_t>(std::ranges::count_if(
-      items, [](const auto& item) { return item.kv_only; }));
-  if (kv_only_items >= 2 && kv_only_items != items.size())
-    mixed_kv_only_cohorts_.fetch_add(1, std::memory_order_relaxed);
-  if (kv_route && kv_only_items != 0 && kv_only_items != items.size()) {
-    // A session catching up only its draft KV takes the KV-only route
-    // whatever its peers do, so its rows match a step it runs alone. The
-    // mixed cohort runs as two sub-batches; each synchronizes its stream
-    // before the next reuses the pinned token and control buffers.
-    std::array<MtpBatchItem, kBatchSessions> split{};
-    std::ranges::partition_copy(items, split.begin(),
-                                split.begin() + kv_only_items,
-                                [](const auto& item) { return item.kv_only; });
-    return MtpForwardBatch(std::span(split.data(), kv_only_items), error) &&
-           MtpForwardBatch(std::span(split.data() + kv_only_items,
-                                     items.size() - kv_only_items),
-                           error);
-  }
+  std::array<MtpBatchItem, kBatchSessions> split{};
+  return core::BatchRows::ForCohorts(
+      items, std::span<MtpBatchItem>(split),
+      [](const auto& item) { return item.session->HasBodyTerms(); },
+      [](const auto& item) { return item.kv_only; }, MtpCacheSupported(),
+      [&](std::size_t count, std::size_t total) {
+        if (count >= 2 && count != total)
+          mixed_kv_only_cohorts_.fetch_add(1, std::memory_order_relaxed);
+      },
+      [&](auto cohort, bool cache_only) {
+        DiagnosticPhase packed(*this, stage(cohort));
+        return RunMtpCohort(cohort, cache_only, error);
+      });
+}
+
+bool Executor::RunMtpCohort(std::span<const MtpBatchItem> items,
+                            bool cache_only, std::string* error) {
   if (!AnyActive(items))
     return true;
   if (items.size() == 1) {
     const auto& item = items.front();
     return MtpForward(*item.session, item.tokens, item.hidden_row,
                       {.kv_only = item.kv_only}, error);
+  }
+  std::array<std::uint32_t, kBatchSessions> offsets{}, final_rows{};
+  std::array<core::plan::AppendReceipt, kBatchSessions> writes;
+  unsigned rows = 0;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    offsets[i] = rows;
+    rows += items[i].tokens.size();
+    final_rows[i] = rows - 1;
   }
   for (const auto& item : items) {
     auto& session = *item.session;
@@ -1305,13 +1301,13 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   }
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    const auto& session = *item.session;
+    auto& session = *item.session;
+    writes[i].Bind(session.mtp_.position, session.mutation_epoch_,
+                   static_cast<std::uint32_t>(item.tokens.size()));
     session.StageInput(item.tokens, tokens_host_ + offsets[i],
                        batch_controls_[i], item.hidden_row);
   }
   const Scratch base = s_;
-  // A mixed cohort was split above, so every row shares one route.
-  const bool cache_only = kv_route && kv_only_items == items.size();
   const auto body = [&]() {
     if (!AnyActive(items))
       return true;
@@ -1324,30 +1320,36 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     const LoraPassScope lora_scope(*this,
                                    std::span(lora_spans.data(), items.size()),
                                    BatchHasBodyTerms(items));
-    MtpBatchPass pass{*this, items, offsets,    final_rows, lora_spans,
-                      base,  rows,  cache_only, error};
+    MtpBatchPass pass{*this,  items, offsets, final_rows, lora_spans,
+                      writes, base,  rows,    cache_only, error};
     return core::plan::ExecutePlan(mtp_batch_plans_[cache_only], &pass);
   };
   if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
         return Check(status, error);
       }))
     return false;
-  for (const auto& item : items) {
-    if (item.session->Cancelled())
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto& item = items[i];
+    auto& session = *item.session;
+    if (session.Cancelled())
       continue;
-    item.session->mtp_.position += item.tokens.size();
+    if (!writes[i].Resolve(item.tokens.size(), [&](std::uint32_t end) {
+          session.mtp_.blocks =
+              PooledBlocksAt(config(), end, session.mtp_.blocks).after;
+          session.mtp_.residual_valid = !item.kv_only;
+          return true;
+        }))
+      return Fail(error, "stale draft publication");
     if (diagnostics_active_ && item.hidden_row >= 0)
       cycle_diagnostics_.catch_up_rows += item.tokens.size();
-    item.session->mtp_.residual_valid = !item.kv_only;
-    item.session->mtp_.blocks = PooledBlocksAt(c, item.session->mtp_.position,
-                                               item.session->mtp_.blocks)
-                                    .after;
   }
   return true;
 }
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) {
+  if (wide_lease_.owner && items.size() > 1)
+    return Fail(error, "wide verification still owns the packed output");
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kHead);
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
@@ -1539,48 +1541,31 @@ std::array<bool, kBatchSessions> Executor::BatchRowTerms(
 
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
                             std::string* error) {
-  return ForwardBatchImpl(items, nullptr, error);
+  return SubmitPackedTarget(items, nullptr, error);
 }
 
 bool Executor::ForwardWide(Session& session,
                            std::span<const std::int32_t> tokens,
                            std::string* error) {
   const BatchItem item{&session, tokens, true};
-  // A pass that fails, throws or is cancelled puts the session back where it
-  // was (UndoWidePass): the bases ForwardBatchImpl takes before its first
-  // layer restore every recurrent state and history it may have advanced;
-  // positions only advance on success. Should the undo itself fail, the
-  // layers' states are mixed (some at the end of their segments, some
-  // untouched) and the session refuses commits and rollbacks until a reset
-  // or restore (DropGdnChain).
   session.wide_pass_undone_ = false;
-  WideProgress progress;
-  const std::uint64_t epoch = session.mutation_epoch_;
+  if (wide_lease_.owner && wide_lease_.owner != &session)
+    return Fail(error, "wide verification already owns the segment records");
   const NgramHistory ngram = session.ngram_;
-  const auto undo = [&](std::string* undo_error) {
-    // Nothing of this pass touched the session before its batch began
-    // (mutation_epoch_): what ran before (a pending batch's commit) stays.
-    if (session.mutation_epoch_ == epoch ||
-        UndoWidePass(session, ngram, progress, undo_error)) {
-      session.wide_pass_undone_ = true;
-      return;
-    }
-    if (progress.gdn_written) {
-      const std::lock_guard lock(session.chain_.mutex);
-      session.chain_.broken = true;
-    }
-  };
-  bool ok = false;
+  WideSlotFrame slots{*this, session, ngram, {}, error};
+  bool ok;
   try {
-    ok = ForwardBatchImpl(std::span(&item, 1), &progress, error);
+    ok = SubmitPackedTarget(std::span(&item, 1), &slots, error);
   } catch (...) {
-    undo(nullptr);
+    slots.error = nullptr;
+    session.wide_pass_undone_ = slots.Recover();
     throw;
   }
   if (ok && !session.Cancelled())
     return true;
   std::string undo_error;
-  undo(&undo_error);
+  slots.error = &undo_error;
+  session.wide_pass_undone_ = slots.Recover();
   if (ok)  // cancelled: the pass skipped its remaining layers
     (void)session.CheckCancellation(error);
   else if (!session.wide_pass_undone_ && !undo_error.empty() &&
@@ -1589,9 +1574,20 @@ bool Executor::ForwardWide(Session& session,
   return false;
 }
 
-bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
-                                WideProgress* wide, std::string* error) {
+void Executor::AbandonWide(Session& session) {
+  if (wide_lease_.owner != &session)
+    return;
+  wide_lease_ = {};
+  const std::lock_guard lock(session.chain_.mutex);
+  session.chain_.broken = true;
+}
+
+bool Executor::SubmitPackedTarget(std::span<const BatchItem> items,
+                                  WideSlotFrame* wide, std::string* error) {
   static_assert(kWideSegmentRows == kDecodeRows);
+  if (wide_lease_.owner &&
+      (items.size() != 1 || items.front().session != wide_lease_.owner))
+    return Fail(error, "wide verification still owns the packed output");
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -1602,8 +1598,6 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
     return Fail(error, "decode batch must contain 1..8 sessions");
   }
   std::array<std::uint32_t, kBatchSessions> offsets{};
-  std::array<bool, kBatchSessions> sparse{};
-  std::array<std::uint32_t, kBatchSessions> complete{};
   const auto packed =
       core::BatchRows::PackTokens(items, scratch_rows_, offsets);
   using Error = core::BatchRows::Error;
@@ -1613,6 +1607,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
     return Fail(error, "decode batch exceeds executor capacity");
   if (packed.error != Error::None)
     return Fail(error, "invalid session or chain in decode batch");
+  std::array<core::plan::AppendReceipt, kBatchSessions> writes;
   const auto rows = packed.total;
   const auto max_tokens = packed.widest;
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1635,13 +1630,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         return Fail(error, "token out of range");
       }
     }
-    const auto pooled =
-        PooledBlocksAt(c,
-                       item.session->position_ +
-                           static_cast<std::uint32_t>(item.tokens.size()),
-                       item.session->blocks_);
-    sparse[i] = pooled.sparse;
-    complete[i] = pooled.complete;
+    writes[i].Bind(item.session->position_, item.session->mutation_epoch_,
+                   static_cast<std::uint32_t>(item.tokens.size()));
   }
   if (!AnyActive(items))
     return true;
@@ -1663,10 +1653,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   // A chain stored below (MaterializeGdn on the stream) must be complete
   // before anything returns: a later reader of an emptied chain copies the
   // states on other streams.
-  struct ChainDrain {
-    hipStream_t stream;
-    ~ChainDrain() { (void)hipStreamSynchronize(stream); }
-  } chain_drain{stream_};
+  TargetWorkspace work{.e = *this,
+                       .drain_status = wide ? &wide->drain_status : nullptr};
   for (const auto& item : items) {
     if (!item.session->Cancelled())
       item.session->PreserveSnapshots(item.session->position_,
@@ -1687,17 +1675,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                    static_cast<std::uint32_t>(item.tokens.size()), error))
       return false;
   }
-  // A wide chain's later segments roll back through executor-owned rows.
-  const auto segment_count =
-      wide ? (static_cast<std::uint32_t>(items[0].tokens.size()) + kDecodeRows -
-              1) /
-                 kDecodeRows
-           : 1U;
+  const core::plan::SegmentRows wide_rows{0, rows, kDecodeRows};
   if (wide) {
     auto& session = *items[0].session;
     if (session.ngram_snapshots_.size() < items[0].tokens.size() - 1)
       session.ngram_snapshots_.resize(items[0].tokens.size() - 1);
-    if (!EnsureWideSegments(segment_count - 1, error))
+    if (!EnsureWideSegments(wide_rows.segments() - 1, error))
       return false;
   }
   // Segments of one item: rows [offset, offset + count) start at position
@@ -1705,49 +1688,35 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   // verification passes of at most kDecodeRows would.
   struct Segment {
     std::uint32_t offset, count, start, blocks;
-    bool sparse;
-    std::uint32_t complete;
-    const std::uint32_t* position;
-    const std::uint32_t* first_block;
+    PooledBlocks pooled;
+    const Session::Control* control;
   };
+  std::array<Segment,
+             std::max<std::size_t>(kBatchSessions, kWideRows / kDecodeRows)>
+      segments;
   const auto segments_of = [&](std::size_t i) {
-    std::array<Segment, kWideRows / kDecodeRows> out{};
-    std::size_t used = 0;
-    auto& session = *items[i].session;
-    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-    if (!wide) {
-      out[used++] = {offsets[i],
-                     n,
-                     session.position_,
-                     session.blocks_,
-                     sparse[i],
-                     complete[i],
-                     &session.control_->position,
-                     &session.control_->blocks};
-      return std::pair(out, used);
-    }
-    std::uint32_t blocks = session.blocks_;
-    for (std::uint32_t first = 0, s = 0; first < n; first += kDecodeRows, ++s) {
-      const auto count = std::min(kDecodeRows, n - first);
-      const auto start = session.position_ + first;
-      const auto end = start + count;
-      const auto seg = PooledBlocksAt(c, end, blocks);
-      const bool seg_sparse = seg.sparse;
-      const auto seg_complete = seg.complete;
-      auto* control = s == 0 ? session.control_ : wide_controls_ + s;
-      out[used++] = {offsets[i] + first,
-                     count,
-                     start,
-                     blocks,
-                     seg_sparse,
-                     seg_complete,
-                     &control->position,
-                     &control->blocks};
-      if (seg_sparse)
-        blocks = seg_complete;
-    }
-    return std::pair(out, used);
+    return wide ? std::span(segments).first(wide_rows.segments())
+                : std::span(segments).subspan(i, 1);
   };
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& session = *items[i].session;
+    auto start = session.position_;
+    auto blocks = session.blocks_;
+    const auto lane_segments = segments_of(i);
+    for (std::size_t j = 0; j < lane_segments.size(); ++j) {
+      const auto n = wide ? wide_rows.rows(j)
+                          : static_cast<std::uint32_t>(items[i].tokens.size());
+      const auto pooled = PooledBlocksAt(c, start + n, blocks);
+      lane_segments[j] = {wide ? wide_rows.offset(j) : offsets[i],
+                          n,
+                          start,
+                          blocks,
+                          pooled,
+                          j == 0 ? session.control_ : wide_controls_ + j};
+      start += n;
+      blocks = pooled.after;
+    }
+  }
   if (!AllocateBatch(error)) {
     return false;
   }
@@ -1762,13 +1731,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     auto& session = *item.session;
-    session.BeginTarget(
+    if (!writes[i].BeginWrite())
+      return Fail(error, "stale packed target write");
+    session.SetTargetWindow(
         item.speculative ? static_cast<std::uint32_t>(item.tokens.size()) : 0,
         wide != nullptr);
-    // The pending wide batch's rows are the executor's from here on, also
-    // when the pass below fails (RollbackWide still owns them).
-    if (wide)
-      wide_owner_ = &session;
+    if (wide) {
+      wide->journal.armed = true;
+      wide_lease_ = {&session, session.mutation_epoch_, wide_rows};
+    }
     session.StageInput(item.tokens, tokens_host_ + offsets[i],
                        batch_controls_[i]);
     if (c.ple_layer >= 0) {
@@ -1815,34 +1786,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       }
     }
     if (wide) {
-      // The pre-pass recurrent states and histories, for RollbackWide and a
-      // failed or cancelled pass (UndoWidePass): one launch (a state copy
-      // and its history copy per layer), plus the PLE history.
-      const auto& session = *items[0].session;
-      const std::size_t conv_elems = c.ConvHistoryElements();
-      const auto bases = session.GatherGdnLayers(
-          stream_, error, [&](auto& entry, std::size_t il, const auto& l) {
-            entry = {
-                wide_base_[il], l.state, {}, wide_conv_base_[il], l.conv_state};
-          });
-      if (!bases)
+      if (!runtime_.programs().sequence.state_plan().Prepare(wide))
         return false;
-      RestoreGdnLayers(*bases, options_.recurrent_state, 0, 1,
-                       c.ssm_num_k_heads, c.ssm_num_v_heads, conv_elems,
-                       stream_);
-      if (!Check(hipGetLastError(), error) ||
-          (session.ple_history_ != nullptr &&
-           !Check(hipMemcpyAsync(wide_ple_base_, session.ple_history_,
-                                 std::size_t{c.PleConvHistory()} * c.HcDim() *
-                                     sizeof(float),
-                                 hipMemcpyDeviceToDevice, stream_),
-                  error)))
-        return false;
-      wide->bases_taken = true;
+      wide->journal.base = true;
       // Later segments read their own positions; their controls stage in
       // the batch slots a single-session pass leaves unused.
-      const auto [segs, count] = segments_of(0);
-      for (std::size_t s = 1; s < count; ++s) {
+      const auto segs = segments_of(0);
+      for (std::size_t s = 1; s < segs.size(); ++s) {
         batch_controls_[s] = batch_controls_[0];
         batch_controls_[s].position = segs[s].start;
         batch_controls_[s].blocks = segs[s].blocks;
@@ -1853,6 +1803,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
           return false;
       }
     }
+    if (wide)
+      wide->journal.written = true;
     if (!Check(hipMemcpyAsync(base.tokens, tokens_host_,
                               rows * sizeof(std::int32_t),
                               hipMemcpyHostToDevice, stream_),
@@ -1893,28 +1845,21 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         if (item.session->Cancelled() || !c.IsPleLayer(il))
           continue;
         auto& session = *item.session;
-        const auto [segs, count] = segments_of(i);
-        for (std::size_t s = 0; s < count; ++s) {
+        const auto segs = segments_of(i);
+        for (std::size_t s = 0; s < segs.size(); ++s) {
           s_ = RowScratch(base, segs[s].offset);
-          bool ok = true;
-          if (s == 0) {
-            ok =
-                Ple(l, session, segs[s].count, s_.res, item.speculative, error);
-          } else {
-            // The segment starts from the history the previous one left;
-            // keep it for a rollback to this segment's first row.
-            auto& seg = wide_segments_[s - 1];
+          auto records =
+              item.speculative ? session.ple_snapshots_ : RollbackRows{};
+          if (s != 0) {
+            const auto& seg = wide_segments_[s - 1];
             if (!Check(hipMemcpyAsync(seg.ple_start, session.ple_history_,
-                                      std::size_t{c.PleConvHistory()} *
-                                          c.HcDim() * sizeof(float),
+                                      c.PleHistoryElements() * sizeof(float),
                                       hipMemcpyDeviceToDevice, stream_),
                        error))
               return false;
-            std::swap(session.ple_snapshots_, seg.ple);
-            ok = Ple(l, session, segs[s].count, s_.res, true, error);
-            std::swap(session.ple_snapshots_, seg.ple);
+            records = seg.ple;
           }
-          if (!ok)
+          if (!Ple(l, session, segs[s].count, s_.res, records, error))
             return false;
         }
       }
@@ -1949,7 +1894,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         }
         const auto recurrent = [&] {
           if (wide) {
-            const auto [segs, count] = segments_of(i);
+            const auto segs = segments_of(i);
             const std::size_t conv_bytes =
                 c.ConvHistoryElements() * sizeof(float);
             const auto& live = session.linear_[il];
@@ -1960,11 +1905,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
             // records. After the pass the live state holds all rows (a full
             // acceptance commits nothing), wide_state_ the last segment's
             // start, and wide_base_ (copied before the first layer) the state
-            // before the pass: RollbackWide restores a shorter prefix from
+            // before the pass: segment retention restores a shorter prefix from
             // those. FP16 state rounds once per segment boundary, as
-            // consecutive verifications would; RollbackWide replays the same
-            // chain.
-            for (std::size_t s = 0; s < count; ++s) {
+            // consecutive verifications would; segment retention replays the
+            // same chain.
+            for (std::size_t s = 0; s < segs.size(); ++s) {
               s_ = RowScratch(base, segs[s].offset);
               auto state = live;
               if (s != 0) {
@@ -1980,12 +1925,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                 state.state_snapshots = seg.state[il];
                 state.conv_snapshots = seg.conv[il];
               }
-              wide->gdn_written = true;
-              const GdnChain chain{.store = count > 1,
-                                   .store_to = count == 1      ? nullptr
-                                               : s == 0        ? wide_state_[il]
-                                               : s + 1 < count ? nullptr
-                                                               : live.state};
+              const GdnChain chain{.store = segs.size() > 1,
+                                   .store_to = segs.size() == 1 ? nullptr
+                                               : s == 0 ? wide_state_[il]
+                                               : s + 1 < segs.size()
+                                                   ? nullptr
+                                                   : live.state};
               if (!LinearAttention(l, state, s_.mixed, s_.block_out,
                                    segs[s].count, true, error, true, false, {},
                                    chain))
@@ -2012,9 +1957,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
           return true;
         };
         const auto attend = [&] {
-          const auto [segs, count] = segments_of(i);
+          const auto segs = segments_of(i);
           auto& attention = session.attention_[il];
-          for (std::size_t s = 0; s < count; ++s) {
+          for (std::size_t s = 0; s < segs.size(); ++s) {
             const auto& seg = segs[s];
             if (wide) {
               auto seg_view = RowScratch(base, seg.offset);
@@ -2022,20 +1967,17 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                   base.qg + std::size_t{seg.offset} * layout.query_stride;
               s_ = seg_view;
             }
-            const auto pool = seg.sparse && seg.complete > seg.blocks
-                                  ? seg.complete - seg.blocks
-                                  : 0;
             BatchCall call{*this, l, seg.count, error};
             call.session = &session;
             call.layer = il;
             call.start = seg.start;
-            call.pool = pool;
-            call.position = seg.position;
-            call.first_block = seg.first_block;
-            call.sparse = seg.sparse;
+            call.pool = seg.pooled.pool;
+            call.position = &seg.control->position;
+            call.first_block = &seg.control->blocks;
+            call.sparse = seg.pooled.sparse;
             // Finish this group before the next verification segment reads
             // it.
-            const bool finish = attention.kvarn_k && s + 1 < count &&
+            const bool finish = attention.kvarn_k && s + 1 < segs.size() &&
                                 KvarnEndsGroup(seg.start + seg.count);
             if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
                               error))
@@ -2122,9 +2064,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       if (items[i].session->Cancelled() || !items[i].session->mtp_enabled_)
         continue;
       // No base keeps these rows: past here a failed wide pass cannot be
-      // undone (UndoWidePass).
+      // undone (wide state restore).
       if (wide)
-        wide->hidden_written = true;
+        wide->journal.clobbered = true;
       if (!Check(hipMemcpyAsync(
                      items[i].session->mtp_.target_hidden, s_.res,
                      static_cast<std::size_t>(n) * c.HcDim() * sizeof(float),
@@ -2142,9 +2084,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                         base.mixed, batch_logits_, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };
-  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
-        return Check(status, error);
-      }))
+  if (!runtime_.RunPacked(
+          s_, base, body,
+          [&](hipError_t status) { return Check(status, error); },
+          work.drain_status))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (diagnostics_active_ && items[i].speculative)
@@ -2155,11 +2098,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       KeepDetectorScores(*items[i].session, offsets[i],
                          static_cast<std::uint32_t>(items[i].tokens.size()),
                          items[i].session->position_, false);
-    items[i].session->position_ += items[i].tokens.size();
-    if (sparse[i]) {
-      items[i].session->blocks_ = complete[i];
-    }
-    if (items[i].session->kvarn_ && !FinishKvarn(*items[i].session, error))
+    auto& session = *items[i].session;
+    if (!writes[i].Resolve(items[i].tokens.size(), [&](auto) {
+          if (session.kvarn_ && !FinishKvarn(session, error))
+            return false;
+          session.blocks_ = segments_of(i).back().pooled.after;
+          return true;
+        }))
       return false;
   }
   batch_rows_ = rows;
@@ -2171,15 +2116,19 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
     dflash_tap_first_ = 0;
     dflash_tap_rows_ = rows;
   }
+  work.drain = ple_pending_;
   return true;
 }
 
 bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
                                  float* logits, std::string* error) {
-  if (rows == 0 || rows > std::max(options_.max_logit_rows, wide_rows_) ||
+  const auto wide_rows =
+      wide_lease_.owner ? wide_lease_.rows.count : wide_rows_;
+  if (rows == 0 || rows > std::max(options_.max_logit_rows, wide_rows) ||
       offset > batch_rows_ || rows > batch_rows_ - offset) {
     return Fail(error, "logit rows outside the completed decode batch");
   }
+  wide_rows_ = wide_rows;
   const std::size_t vocab = config().vocab_size;
   selected_logits_ = batch_logits_ + static_cast<std::size_t>(offset) * vocab;
   // The pinned staging buffer holds max_logit_rows rows; a wide

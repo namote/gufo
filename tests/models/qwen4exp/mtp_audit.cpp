@@ -481,7 +481,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     std::array<q::rocm::Executor::MtpBatchItem, 2> batch{};
     for (unsigned i = 0; i < 2; ++i)
       batch[i] = {sessions[i].get(), std::span(&next[i], 1), -1};
-    Require(exec.MtpForwardBatch(batch, &error), error);
+    Require(exec.SubmitMtpBatch(batch, &error), error);
     std::array<q::MtpCandidateLogits, 2> candidates;
     std::array<q::rocm::Executor::MtpHeadItem, 2> heads{};
     std::array<std::int32_t, 2> greedy{};
@@ -556,7 +556,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
             "recursive proposal accepted an omitted predictor residual");
         q::rocm::Executor::MtpBatchItem body{
             replay_session.get(), std::span(replay_tokens).last(1), -1};
-        Require(!exec.MtpForwardBatch(std::span(&body, 1), &error),
+        Require(!exec.SubmitMtpBatch(std::span(&body, 1), &error),
                 "batched proposal accepted an omitted predictor residual");
       }
       const auto rows = Access::Read(*replay_session, c);
@@ -616,7 +616,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
                               {.candidates = &expected[i]}, &error),
               error);
     }
-    Require(exec.MtpForwardBatch(batch, &error) && exec.MtpHeads(heads, &error),
+    Require(exec.SubmitMtpBatch(batch, &error) && exec.MtpHeads(heads, &error),
             error);
     for (unsigned i = 0; i < 2; ++i) {
       CheckCandidates(expected[i], actual[i], catchup_logits[i],
@@ -804,7 +804,7 @@ void AuditMtpCosts(q::rocm::Executor& exec,
                                width == 1});
           }
           const auto catchup_start = Clock::now();
-          Require(exec.MtpForwardBatch(catchup, &error), error);
+          Require(exec.SubmitMtpBatch(catchup, &error), error);
           const double catchup_ms = elapsed(catchup_start);
           std::vector<std::vector<std::int32_t>> chains(concurrency);
           for (unsigned i = 0; i < concurrency; ++i)
@@ -828,7 +828,7 @@ void AuditMtpCosts(q::rocm::Executor& exec,
               std::vector<q::rocm::Executor::MtpBatchItem> body;
               for (unsigned i = 0; i < concurrency; ++i)
                 body.push_back({sessions[i].get(), {&next[i], 1}, -1});
-              Require(exec.MtpForwardBatch(body, &error), error);
+              Require(exec.SubmitMtpBatch(body, &error), error);
             }
             std::vector<q::rocm::Executor::MtpHeadItem> heads;
             for (unsigned i = 0; i < concurrency; ++i)

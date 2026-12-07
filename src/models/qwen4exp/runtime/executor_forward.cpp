@@ -312,8 +312,10 @@ struct Executor::TrunkCall : TargetOperands {
     if (!session.CheckCancellation(error_msg))
       return false;
     const DeviceLayer& l = layers[il];
-    if (c.IsPleLayer(il) && !e.Ple(l, session, n, scratch.res, speculative,
-                                   error_msg, checkpoint)) {
+    if (c.IsPleLayer(il) &&
+        !e.Ple(l, session, n, scratch.res,
+               speculative ? session.ple_snapshots_ : RollbackRows{}, error_msg,
+               checkpoint)) {
       return false;
     }
     const bool every_row = session.observe_all_rows_;
@@ -508,13 +510,15 @@ struct Executor::PrefixCommit {
   }
   bool Finish() const {
     const auto& c = e.config();
+    const auto* selected = session.segmented_speculation_
+                               ? e.batch_logits_
+                               : e.VerificationLogits();
     if (logits &&
-        !Check(
-            hipMemcpyAsync(
-                e.logits_host_,
-                e.VerificationLogits() + std::size_t{keep - 1} * c.vocab_size,
-                c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, e.stream_),
-            "frontier download", error))
+        !Check(hipMemcpyAsync(e.logits_host_,
+                              selected + std::size_t{keep - 1} * c.vocab_size,
+                              c.vocab_size * sizeof(float),
+                              hipMemcpyDeviceToHost, e.stream_),
+               "frontier download", error))
       return false;
     if (keep == rows && !logits)
       return rows <= 1 || chained ||
@@ -611,11 +615,28 @@ void Executor::BindTrunk() {
   bindings.emplace("output head",
                    core::plan::ResidentKernel<Executor, &TrunkCall::Output>);
   BindSnapshotSlots(bindings);
-  bindings.at("recurrent").state.commit = [](void* frame) {
+  bindings.at("recurrent").state.retain = [](void* frame) {
     return static_cast<PrefixCommit*>(frame)->Recurrent();
   };
-  bindings.at("embed input").state.commit = [](void* frame) {
+  bindings.at("embed input").state.retain = [](void* frame) {
     return static_cast<PrefixCommit*>(frame)->Ple();
+  };
+  auto& recurrent = bindings.at("recurrent").state;
+  recurrent.begin_write = [](void* frame) {
+    return static_cast<WideSlotFrame*>(frame)->TransferRecurrent(false);
+  };
+  recurrent.abort = [](void* frame) {
+    return static_cast<WideSlotFrame*>(frame)->TransferRecurrent(true);
+  };
+  auto& input = bindings.at("embed input").state;
+  input.begin_write = [](void* frame) {
+    return static_cast<WideSlotFrame*>(frame)->TransferPle(false);
+  };
+  input.abort = [](void* frame) {
+    return static_cast<WideSlotFrame*>(frame)->TransferPle(true);
+  };
+  bindings.at("attention").state.abort = [](void* frame) {
+    return static_cast<WideSlotFrame*>(frame)->RestoreAppend();
   };
   programs.sequence = {std::move(graph), bindings, this};
   runtime_.Bind(std::move(programs));
@@ -630,70 +651,14 @@ Executor::TargetWorkspace::~TargetWorkspace() {
     if (e.ple_pending_)
       (void)e.WaitPle(nullptr);
     e.FinishPrefetch();
-    (void)hipStreamSynchronize(e.stream_);
+    const auto status = hipStreamSynchronize(e.stream_);
+    if (drain_status && status != hipSuccess)
+      *drain_status = status;
   }
   if (restore)
     e.s_ = *restore;
   if (wide)
     e.UseRows(e.narrow_s_, e.narrow_extras_, e.options_.max_batch);
-}
-
-bool Executor::StageTargetInput(std::span<const LaneRequest> requests,
-                                const core::plan::PassFrame& frame,
-                                Session::Control* controls, bool provisional,
-                                std::string* error) {
-  for (const auto& request : requests)
-    request.session->PreserveSnapshots(request.expected,
-                                       request.session->mtp_.position);
-  if (!frame.Arm(provisional)) {
-    AssignError(error, "target submission is stale");
-    return false;
-  }
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    const auto& request = requests[i];
-    const auto& row = frame.lanes[i];
-    request.session->StageInput(request.tokens, tokens_host_ + row.first,
-                                controls[i]);
-    if (!request.targets.empty())
-      std::ranges::copy(request.targets, score_targets_host_ + row.output);
-  }
-  return true;
-}
-
-bool Executor::BindLanes(std::span<const LaneRequest> requests,
-                         core::plan::PassFrame& frame, unsigned capacity,
-                         std::string* error) const {
-  using Error = core::BatchRows::Error;
-  const auto status = frame.Bind(
-      requests, capacity,
-      [](Session& session) -> core::plan::DecoderFrontier& { return session; });
-  if (status != Error::None) {
-    AssignError(error, status == Error::Duplicate
-                           ? "submission names a session twice"
-                       : status == Error::Capacity
-                           ? "token batch exceeds the batch limit"
-                           : "invalid session or rows in submission");
-    return false;
-  }
-  const auto valid_token = [vocab = config().vocab_size](auto token) {
-    return token >= 0 && static_cast<unsigned>(token) < vocab;
-  };
-  for (const auto& lane : requests) {
-    if (lane.session->owner_ != this ||
-        !core::BatchRows::FitsContext(lane.expected, lane.tokens.size(),
-                                      lane.session->max_context_)) {
-      AssignError(error, "invalid session or context is full");
-      return false;
-    }
-    if (!std::ranges::all_of(lane.tokens, valid_token) ||
-        !std::ranges::all_of(lane.targets, valid_token)) {
-      AssignError(error, "token out of range");
-      return false;
-    }
-    if (!lane.session->CheckCancellation(error))
-      return false;
-  }
-  return true;
 }
 
 bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
@@ -714,7 +679,8 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
   wide_rows_ = 0;
   core::plan::LaneRows row;
   core::plan::PassFrame frame{std::span(&row, 1)};
-  if (!BindLanes(std::span(&request, 1), frame, pass_rows(), error))
+  if (!frame.Admit(std::span(&request, 1), pass_rows(), this,
+                   config().vocab_size, error))
     return false;
   auto& session = *request.session;
   const auto n = frame.rows;
@@ -778,8 +744,8 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
     return false;
   }
   try {
-    if (!StageTargetInput(std::span(&request, 1), frame, control_host_,
-                          speculative, error)) {
+    if (!frame.Stage(std::span(&request, 1), control_host_, tokens_host_,
+                     score_targets_host_, speculative, error)) {
       session.ngram_ = previous;
       return false;
     }
@@ -910,7 +876,7 @@ bool Executor::CommitPendingSpeculation(Session& session,
   if (!n)
     return true;
   PrefixCommit commit{*this, session, n, n, false, error_msg};
-  if (runtime_.programs().sequence.CommitState(&commit))
+  if (runtime_.programs().sequence.state_plan().Keep(&commit))
     return true;
   const std::lock_guard lock(session.chain_.mutex);
   session.chain_.broken = true;

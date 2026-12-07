@@ -55,5 +55,34 @@ struct BatchRows {
                           std::size_t context) {
     return start <= context && count <= context - start;
   }
+
+  // Preserve order across runs of the primary route. Within a run the
+  // secondary route can use a separate physical submission with its own rows.
+  template<class Item>
+  static bool ForCohorts(std::span<const Item> pending, std::span<Item> scratch,
+                         auto primary, auto secondary, bool split, auto observe,
+                         auto submit) {
+    while (!pending.empty()) {
+      const auto route = primary(pending.front());
+      const auto end = std::ranges::find_if(
+          pending, [&](const Item& item) { return primary(item) != route; });
+      const auto run = pending.first(end - pending.begin());
+      pending = pending.subspan(run.size());
+      const auto count =
+          static_cast<std::size_t>(std::ranges::count_if(run, secondary));
+      observe(count, run.size());
+      if (split && count && count != run.size()) {
+        std::ranges::partition_copy(run, scratch.begin(),
+                                    scratch.begin() + count, secondary);
+        const auto packed = std::span<const Item>(scratch).first(run.size());
+        if (!submit(packed.first(count), true) ||
+            !submit(packed.subspan(count), false))
+          return false;
+      } else if (!submit(run, split && count == run.size())) {
+        return false;
+      }
+    }
+    return true;
+  }
 };
 }  // namespace gufo::core

@@ -137,6 +137,14 @@ wait, and captured segments wait outside recording and replay. A receipt
 owns each lane's publication marks. Resolve validates the entire submission
 before advancing its positions and pooled-row counters.
 
+Block bindings declare slot codecs for snapshot regions and grouped state
+operations. Wide verification uses the codec plan to take and restore the
+recurrent and PLE bases. Its segment geometry fixes which GDN, convolution and
+PLE records a retained prefix reads and keeps attention's packed row offsets
+stable across visits. A failed pass can reopen a KVarN group from its FP16
+tail. Batched draft writes acquire a lane epoch at their first cache write
+and publish through an append receipt after queue completion.
+
 **CPU-testable.** Plans are data. Tests build the plan for every model
 config, pass kind, ragged row count and add-term combination without a GPU
 and check invariants: every slot is written before it is read, in the format

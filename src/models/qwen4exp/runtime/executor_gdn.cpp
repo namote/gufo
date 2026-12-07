@@ -1,5 +1,6 @@
 // Gated DeltaNet (linear attention) layers and their state commit.
 
+#include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/recurrent.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -367,8 +368,17 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
 #endif
   if (n <= 1)
     return true;  // a one-token batch updates its state in place
-  if (session.segmented_speculation_)
-    return RollbackWide(session, keep, n, error_msg);
+  if (session.segmented_speculation_) {
+    const auto lease = wide_lease_;
+    if (lease.owner != &session || lease.epoch != session.mutation_epoch_ ||
+        lease.rows.count != n) {
+      AssignError(error_msg, "rollback outside the wide verification");
+      return false;
+    }
+    wide_lease_ = {};
+    return SegmentedRecurrent{*this, session, lease.rows, error_msg}.Retain(
+        keep);
+  }
   const Config& c = config();
   const bool conv = keep < n;
   const auto batch = session.GatherGdnLayers(
@@ -383,153 +393,137 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
   return Check(hipGetLastError(), "state commit", error_msg);
 }
 
-bool Executor::RollbackWide(Session& session, std::uint32_t keep,
-                            std::uint32_t n, std::string* error_msg) {
-  // ForwardWide ran consecutive segments of kWideSegmentRows rows (the last
-  // may be shorter). Segment 0 used the session's rollback rows, segment
-  // s >= 1 wide_segments_[s - 1]. After the pass the live state holds every
-  // row, wide_state_ the last segment's start and wide_base_ the state
-  // before the pass (ForwardBatchImpl).
-  // Keeping every row leaves the states and histories as the pass left
-  // them: nothing to commit, whatever owns the wide rows now.
-  if (keep == n && n > kWideSegmentRows) {
-    if (wide_owner_ == &session)
-      wide_owner_ = nullptr;
+bool Executor::SegmentedRecurrent::Retain(std::uint32_t keep) {
+  const auto n = rows.count;
+  if (keep == n)
     return true;
-  }
-  constexpr std::uint32_t kRows = kWideSegmentRows;
-  const std::uint32_t last = (n - 1) / kRows;
-  if (wide_owner_ != &session || keep == 0 || keep > n ||
-      wide_segments_.size() < last || wide_state_.empty()) {
-    AssignError(error_msg, "rollback outside the wide verification");
-    return false;
-  }
-  wide_owner_ = nullptr;
-  const Config& c = config();
-  const std::uint32_t segment = (keep - 1) / kRows;
-  const std::uint32_t local = keep - segment * kRows;
-  const auto count = [&](std::uint32_t s) {
-    return std::min(kRows, n - s * kRows);
-  };
+  auto& e = executor;
+  const auto& c = e.config();
+  const auto last = rows.segments() - 1;
+  const auto [segment, local, whole] = rows.prefix(keep);
   const auto records = [&](std::uint32_t s, std::size_t il) -> RollbackRows {
     return s == 0 ? session.linear_[il].state_snapshots
-                  : wide_segments_[s - 1].state[il];
+                  : e.wide_segments_[s - 1].state[il];
   };
   // Whole kept segment: its end history is the next segment's start, or
   // the live history after the last one. Otherwise that segment's row.
-  const bool whole = local == count(segment);
   const auto conv_source = [&](std::size_t il) -> const float* {
     return whole ? (segment == last ? nullptr
-                                    : wide_segments_[segment].conv_start[il])
+                                    : e.wide_segments_[segment].conv_start[il])
                  : (segment == 0 ? session.linear_[il].conv_snapshots
-                                 : wide_segments_[segment - 1].conv[il])
+                                 : e.wide_segments_[segment - 1].conv[il])
                        .rows[local - 1];
   };
-  // Keeping every row leaves the live state and histories as the pass left
-  // them. Otherwise the commit starts from the kept segment's start:
-  // wide_state_ for the last segment, wide_base_ (then every earlier
-  // segment in full) before it.
-  if (keep < n) {
-    const std::uint32_t first = segment == last ? last : 0;
-    const auto& from = segment == last ? wide_state_ : wide_base_;
-    const std::size_t conv_elems = c.ConvHistoryElements();
-    for (std::uint32_t s = first; s <= segment; ++s) {
-      const std::uint32_t rows = s < segment ? kRows : local;
-      const auto batch = session.GatherGdnLayers(
-          stream_, error_msg, [&](auto& entry, std::size_t il, const auto& l) {
-            entry = {l.state, s == first ? from[il] : nullptr, records(s, il),
-                     l.conv_state, s == segment ? conv_source(il) : nullptr};
-          });
-      if (!batch)
-        return false;
-      RestoreGdnLayers(*batch, options_.recurrent_state, rows, count(s),
-                       c.ssm_num_k_heads, c.ssm_num_v_heads, conv_elems,
-                       stream_);
-      if (!Check(hipGetLastError(), "wide state commit", error_msg))
-        return false;
-    }
+  // The last segment has its own base. Earlier segments replay from the
+  // pass base to preserve the original rounding boundaries.
+  const std::uint32_t first = segment == last ? last : 0;
+  const auto& from = segment == last ? e.wide_state_ : e.wide_base_;
+  const std::size_t conv_elems = c.ConvHistoryElements();
+  for (std::uint32_t s = first; s <= segment; ++s) {
+    const std::uint32_t rows = s < segment ? this->rows.width : local;
+    const auto batch = session.GatherGdnLayers(
+        e.stream_, error, [&](auto& entry, std::size_t il, const auto& l) {
+          entry = {l.state, s == first ? from[il] : nullptr, records(s, il),
+                   l.conv_state, s == segment ? conv_source(il) : nullptr};
+        });
+    if (!batch)
+      return false;
+    RestoreGdnLayers(*batch, e.options_.recurrent_state, rows,
+                     this->rows.rows(s), c.ssm_num_k_heads, c.ssm_num_v_heads,
+                     conv_elems, e.stream_);
+    if (!Check(hipGetLastError(), "wide state commit", error))
+      return false;
   }
   if (session.ple_history_ != nullptr) {
     const float* ple =
-        whole ? (segment == last ? nullptr : wide_segments_[segment].ple_start)
-              : (segment == 0 ? session.ple_snapshots_
-                              : wide_segments_[segment - 1].ple)
-                    .rows[local - 1];
+        whole
+            ? (segment == last ? nullptr : e.wide_segments_[segment].ple_start)
+            : (segment == 0 ? session.ple_snapshots_
+                            : e.wide_segments_[segment - 1].ple)
+                  .rows[local - 1];
     if (ple != nullptr &&
         !Check(hipMemcpyAsync(
                    session.ple_history_, ple,
                    std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
-                   hipMemcpyDeviceToDevice, stream_),
-               "wide PLE rollback", error_msg))
+                   hipMemcpyDeviceToDevice, e.stream_),
+               "wide PLE rollback", error))
       return false;
   }
   return true;
 }
 
-bool Executor::UndoWidePass(Session& session, const NgramHistory& ngram,
-                            const WideProgress& progress,
-                            std::string* error_msg) {
-  // Positions, pooled blocks and the MTP frontier advance only when the pass
-  // succeeds; KV rows past the position are unread. What the pass may have
-  // advanced in place: the recurrent states (each layer's last segment),
-  // the convolution and PLE histories, and the host n-gram history.
-  // Nothing changes when the undo is refused.
-  if (progress.hidden_written) {
-    AssignError(error_msg,
-                "the pass already overwrote the MTP target hidden rows");
-    return false;
-  }
-  // KVarN: the tail (flushed_end, written_end) advances only in FinishKvarn,
-  // on success; kvarn_pass_ is replanned by the next pass. PlanKvarn's flush
-  // quantizes groups before group_floor(start) from committed ring rows (none
-  // while flushed_end >= group_floor(position), which every committed state
-  // keeps). The pass's FP16 rows land in ring slots of positions
-  // [start - kKvarnRingTokens, end - kKvarnRingTokens), all before the cell
-  // of `start` (the ring holds a cell plus two groups, a pass at most 64
-  // rows): no reader and no capture (cell rows from the cell start) reads
-  // them. A pass crossing a group end quantizes the group holding `start`
-  // in place, rows past `start` included. When that group was already
-  // flushed (a rollback rewound into it), its records no longer match the
-  // committed rows: reopen it as the next pass would (flushed_end at its
-  // floor, as a restore sets it); its committed rows are in the ring.
-  if (session.kvarn_ && !session.kvarn_pass_.prefill &&
-      session.kvarn_pass_.start == session.spec_base_ &&
-      session.kvarn_pass_.start < session.kvarn_tail_.flushed_end) {
+bool Executor::WideSlotFrame::RestoreAppend() {
+  // A rewound group may have been quantized in place with rejected rows.
+  // Reopen it from the committed FP16 tail.
+  if (journal.written && session.kvarn_ && !session.kvarn_pass_.prefill &&
+      session.kvarn_pass_.start == session.spec_base_)
     session.kvarn_tail_.flushed_end =
-        std::max(hip::kKvarnSinkTokens,
-                 session.kvarn_pass_.start >> hip::kKvarnGroupShift
-                                                  << hip::kKvarnGroupShift);
-  }
-  const Config& c = config();
-  if (progress.bases_taken) {
-    // Every linear layer, reached or not: an unreached one copies its own
-    // value back. One launch when it fits.
-    const std::size_t conv_elems = c.ConvHistoryElements();
-    const auto live = session.GatherGdnLayers(
-        stream_, error_msg, [&](auto& entry, std::size_t il, const auto& l) {
-          entry = {
-              l.state, wide_base_[il], {}, l.conv_state, wide_conv_base_[il]};
-        });
-    if (!live)
-      return false;
-    RestoreGdnLayers(*live, options_.recurrent_state, 0, 1, c.ssm_num_k_heads,
-                     c.ssm_num_v_heads, conv_elems, stream_);
-    if (!Check(hipGetLastError(), "wide pass undo", error_msg) ||
-        (session.ple_history_ != nullptr &&
-         !Check(hipMemcpyAsync(
-                    session.ple_history_, wide_ple_base_,
-                    std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
-                    hipMemcpyDeviceToDevice, stream_),
-                "wide pass undo", error_msg)))
-      return false;
-  }
-  if (!Check(hipStreamSynchronize(stream_), "wide pass undo", error_msg))
-    return false;
-  session.ngram_ = ngram;
-  session.spec_tokens_ = 0;
-  if (wide_owner_ == &session)
-    wide_owner_ = nullptr;
+        hip::KvarnTailBase(session.spec_base_, session.kvarn_tail_.flushed_end);
   return true;
+}
+
+bool Executor::WideSlotFrame::TransferRecurrent(bool restore) {
+  if (restore && !journal.base)
+    return true;
+  auto& e = executor;
+  const auto& c = e.config();
+  const auto layers = session.GatherGdnLayers(
+      e.stream_, error, [&](auto& entry, std::size_t il, const auto& l) {
+        entry = restore ? GdnRestoreLayer{l.state,
+                                          e.wide_base_[il],
+                                          {},
+                                          l.conv_state,
+                                          e.wide_conv_base_[il]}
+                        : GdnRestoreLayer{e.wide_base_[il],
+                                          l.state,
+                                          {},
+                                          e.wide_conv_base_[il],
+                                          l.conv_state};
+      });
+  if (!layers)
+    return false;
+  RestoreGdnLayers(*layers, e.options_.recurrent_state, 0, 1, c.ssm_num_k_heads,
+                   c.ssm_num_v_heads, c.ConvHistoryElements(), e.stream_);
+  return Check(hipGetLastError(), "wide recurrent base", error);
+}
+
+bool Executor::WideSlotFrame::TransferPle(bool restore) {
+  if (!session.ple_history_ || (restore && !journal.base))
+    return true;
+  auto* live = session.ple_history_;
+  auto* base = executor.wide_ple_base_;
+  return Check(
+      hipMemcpyAsync(restore ? live : base, restore ? base : live,
+                     executor.config().PleHistoryElements() * sizeof(float),
+                     hipMemcpyDeviceToDevice, executor.stream_),
+      "wide PLE base", error);
+}
+
+bool Executor::WideSlotFrame::Recover() {
+  auto& e = executor;
+  if (!journal.armed) {
+    const std::lock_guard lock(session.chain_.mutex);
+    session.chain_.broken |= drain_status != hipSuccess;
+    return !session.chain_.broken;
+  }
+  e.wide_lease_ = {};
+  journal.clobbered |= drain_status != hipSuccess;
+  return journal.Resolve(
+      [&] {
+        const bool restored =
+            e.runtime_.programs().sequence.state_plan().Restore(this);
+        if (!Check(hipStreamSynchronize(e.stream_), "wide state restore",
+                   error) ||
+            !restored)
+          return false;
+        session.ngram_ = ngram;
+        session.spec_tokens_ = 0;
+        return true;
+      },
+      [&] {
+        const std::lock_guard lock(session.chain_.mutex);
+        session.chain_.broken = true;
+      });
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

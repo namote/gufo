@@ -137,7 +137,7 @@ void Executor::FinishPrefetch() {
 }
 
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
-                   float* res, bool speculative, std::string* error_msg,
+                   float* res, RollbackRows records, std::string* error_msg,
                    PrefillCheckpoint* checkpoint) {
   const Config& c = config();
   const std::uint32_t hc_dim = c.HcDim();
@@ -162,8 +162,7 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                   checkpoint->state->ple_history_, checkpoint->tokens, hc_dim,
                   c.PleConvHistory(), stream_);
   PleConv(s_.ple_norm, l.ple_conv1d.f32(), session.ple_history_, s_.ple_conv,
-          speculative ? session.ple_snapshots_ : RollbackRows{}, n, hc_dim,
-          c.ple_conv_kernel, c.ple_ngram_size, stream_);
+          records, n, hc_dim, c.ple_conv_kernel, c.ple_ngram_size, stream_);
   PleInject(res, s_.ple_gated, s_.ple_conv,
             static_cast<std::size_t>(n) * hc_dim, stream_);
   return true;

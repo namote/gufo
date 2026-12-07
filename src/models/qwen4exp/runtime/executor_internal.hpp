@@ -60,6 +60,7 @@ struct Executor::TargetWorkspace {
   const Scratch* restore{};
   bool wide{}, drain{true};
   Session* dirty_chain{};
+  hipError_t* drain_status{};
   ~TargetWorkspace();
 };
 

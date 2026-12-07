@@ -90,7 +90,7 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
   }
   Require(exec.BeginMtpCycleDiagnostics(&error), error);
   if (batched)
-    Require(exec.MtpForwardBatch(items, &error), error);
+    Require(exec.SubmitMtpBatch(items, &error), error);
   else
     Require(exec.MtpForward(*cached[0], tokens[0], hidden_rows[0],
                             {.kv_only = true}, &error),
@@ -117,7 +117,7 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
           "fixture cannot distinguish scaled and unscaled pooled keys");
   // Eager -> capture -> replay of the same scalar cache-only shape, at new
   // positions with changed tokens. The ragged batch above remains a real
-  // MtpForwardBatch call; none of these checks substitutes projection helpers.
+  // SubmitMtpBatch call; none of these checks substitutes projection helpers.
   std::size_t captured_graphs = 0;
   for (unsigned pass = 0; pass < 3; ++pass) {
     const std::array<std::int32_t, 3> more{

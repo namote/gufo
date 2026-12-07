@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "src/core/text/batch_rows.hpp"
@@ -81,6 +82,63 @@ struct PassFrame {
       outputs += lanes[i].selected;
     }
     return Error::None;
+  }
+
+  template<class Session>
+  bool Admit(std::span<const LaneRequest<Session>> requests,
+             std::uint32_t capacity, const void* owner, std::uint32_t vocab,
+             std::string* error) {
+    using Error = BatchRows::Error;
+    const auto status =
+        Bind(requests, capacity,
+             [](Session& session) -> DecoderFrontier& { return session; });
+    if (status != Error::None)
+      return Reject(error, status == Error::Duplicate
+                               ? "submission names a session twice"
+                           : status == Error::Capacity
+                               ? "token batch exceeds the batch limit"
+                               : "invalid session or rows in submission");
+    const auto valid = [vocab](auto t) {
+      return t >= 0 && static_cast<std::uint32_t>(t) < vocab;
+    };
+    for (const auto& lane : requests) {
+      if (lane.session->SubmissionOwner() != owner ||
+          !BatchRows::FitsContext(lane.expected, lane.tokens.size(),
+                                  lane.session->max_context()))
+        return Reject(error, "invalid session or context is full");
+      if (!std::ranges::all_of(lane.tokens, valid) ||
+          !std::ranges::all_of(lane.targets, valid))
+        return Reject(error, "token out of range");
+      if (!lane.session->CheckCancellation(error))
+        return false;
+    }
+    return true;
+  }
+
+  template<class Session, class Control>
+  bool Stage(std::span<const LaneRequest<Session>> requests, Control* controls,
+             std::int32_t* tokens, std::int32_t* targets, bool provisional,
+             std::string* error) const {
+    for (const auto& request : requests)
+      request.session->ProtectTarget(request.expected);
+    if (!Arm(provisional))
+      return Reject(error, "target submission is stale");
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      const auto& request = requests[i];
+      const auto& row = lanes[i];
+      request.session->StageInput(request.tokens, tokens + row.first,
+                                  controls[i]);
+      if (!request.targets.empty())
+        std::ranges::copy(request.targets, targets + row.output);
+    }
+    return true;
+  }
+
+private:
+  static bool Reject(std::string* error, const char* message) {
+    if (error)
+      *error = message;
+    return false;
   }
 };
 

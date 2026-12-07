@@ -1455,7 +1455,7 @@ bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
     items.push_back({session.session_.get(), replays[i], hidden_row,
                      propose.empty() || !propose[i]});
   }
-  return items.empty() || exec.MtpForwardBatch(items, error_msg);
+  return items.empty() || exec.SubmitMtpBatch(items, error_msg);
 }
 
 std::size_t Session::PassTokens(std::size_t remaining, bool prefill,
@@ -2783,7 +2783,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   ApplyDynamicAbliteration();
   valid_ = false;
-  bool undone = false;
+  bool attempted_wide = false;
   const DecodeRequest request{this, max_tokens, &sampler, result, stop_at_eos};
   PendingDecode proposal;
   MtpDraftProvider<DecodeRequest, PendingDecode, ProposalWork> provider{
@@ -2799,20 +2799,34 @@ bool Session::DecodeStep(std::size_t max_tokens,
                     : pending.gpu_verification ? nullptr
                                                : verify_logits_.data();
     auto& exec = *model_->executor_;
+    const auto finish = [&] {
+      const bool ok = core::speculative::VerificationLoop::CommitPrefix(
+          [&] { return ResolveDecode(request, pending, error_msg); },
+          [&](auto keep) { return RetainTarget(pending, keep, error_msg); },
+          [&](auto keep) {
+            return PublishDecode(request, pending, keep, error_msg);
+          });
+      return valid_ = ok;
+    };
     if (pending.chain.size() > exec.max_speculative()) {
       // A wide copy (ProposeOne).
       if (!pending.gpu_verification)
         verify_logits_.resize(std::max(
             verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-      if (!exec.ForwardWide(*session_, pending.chain, error_msg)) {
-        undone = session_->WidePassUndone();
+      attempted_wide = true;
+      if (!exec.ForwardWide(*session_, pending.chain, error_msg))
         return false;
-      }
+      struct ReleaseWide {
+        rocm::Executor& executor;
+        rocm::Session& session;
+        ~ReleaseWide() { executor.AbandonWide(session); }
+      } release{exec, *session_};
       if (!exec.SelectBatchLogits(
               0, static_cast<std::uint32_t>(pending.chain.size()),
               pending.gpu_verification ? nullptr : verify_logits_.data(),
               error_msg))
         return false;
+      return finish();
     } else if (!exec.Forward(
                    *session_, pending.chain, pending.chain.size(), logits,
                    pending.speculative ? rocm::Executor::ForwardMode::kVerify
@@ -2820,17 +2834,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
                    error_msg)) {
       return false;
     }
-    const bool ok = core::speculative::VerificationLoop::CommitPrefix(
-        [&] { return ResolveDecode(request, pending, error_msg); },
-        [&](auto keep) { return RetainTarget(pending, keep, error_msg); },
-        [&](auto keep) {
-          return PublishDecode(request, pending, keep, error_msg);
-        });
-    valid_ = ok;
-    return ok;
+    return finish();
   };
   return core::speculative::VerificationLoop::RunPrepared(
-      provider, request, verify, [&] { return undone; });
+      provider, request, verify,
+      [&] { return attempted_wide && session_->WidePassUndone(); });
 }
 
 template<class Request>
@@ -3069,7 +3077,7 @@ Session::ProposalWork::ProposeBatch(
         bodies.push_back({requests[i].session->session_.get(),
                           std::span<const std::int32_t>(&p.draft, 1), -1});
     }
-    if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
+    if (!bodies.empty() && !exec.SubmitMtpBatch(bodies, error_msg))
       return std::nullopt;
   }
   // In an all-greedy cohort, full copies can widen verification far beyond

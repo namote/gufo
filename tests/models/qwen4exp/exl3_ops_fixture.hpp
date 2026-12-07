@@ -41,7 +41,7 @@ namespace gufo::models::qwen4exp::rocm {
 
 // No alternate executor implementation: this access supplies a small resident
 // model, seeds the known trunk hidden rows and reads the surviving state of
-// real public MtpForward/MtpForwardBatch calls. Production owns no test
+// real public MtpForward/SubmitMtpBatch calls. Production owns no test
 // buffers.
 struct ExecutorTestAccess {
   static void Hip(hipError_t status) {

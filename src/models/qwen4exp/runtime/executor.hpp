@@ -94,7 +94,7 @@ struct SnapshotHeader;
 using SnapshotRows = std::array<std::uint32_t, 4>;
 struct PrefillCheckpoint;
 
-/// Sessions one batched pass packs (ForwardBatch, MtpForwardBatch, a
+/// Sessions one batched pass packs (ForwardBatch, SubmitMtpBatch, a
 /// decode cohort; ModelOptions::decode_concurrency's limit).
 inline constexpr std::uint32_t kBatchSessions = 8;
 /// Rows per session a batched decode verifies at once, and the row count of
@@ -279,6 +279,12 @@ public:
 
 private:
   friend class Executor;
+  friend struct core::plan::PassFrame;
+
+  const void* SubmissionOwner() const { return owner_; }
+  void ProtectTarget(std::uint32_t start) {
+    PreserveSnapshots(start, mtp_.position);
+  }
   friend struct ExecutorTestAccess;
   friend struct PrefillCheckpoint;
   friend class gufo::models::qwen4exp::ContinuationAdapter;
@@ -780,6 +786,7 @@ public:
   [[nodiscard]] bool ForwardWide(Session& session,
                                  std::span<const std::int32_t> tokens,
                                  std::string* error_msg);
+  void AbandonWide(Session& session);
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,
@@ -851,9 +858,9 @@ public:
                                     std::string* error_msg) const;
   /// Runs independent short predictor chains with shared projections and
   /// private attention caches, positions and carried hidden states.
-  [[nodiscard]] bool MtpForwardBatch(std::span<const MtpBatchItem> items,
-                                     std::string* error_msg);
-  /// Test statistic: MtpForwardBatch cohorts that mixed two or more KV-only
+  [[nodiscard]] bool SubmitMtpBatch(std::span<const MtpBatchItem> items,
+                                    std::string* error_msg);
+  /// Test statistic: SubmitMtpBatch cohorts that mixed two or more KV-only
   /// catch-ups with sessions that also propose, counted once per validated
   /// top-level call whether or not the model splits it.
   [[nodiscard]] std::uint64_t MixedKvOnlyCohorts() const noexcept {
@@ -1510,7 +1517,7 @@ private:
   /// claimable.
   void FinishPrefetch();
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
-           bool speculative, std::string* error_msg,
+           RollbackRows records, std::string* error_msg,
            PrefillCheckpoint* checkpoint = nullptr);
   struct GdnRun;
   void PrepareGdnPlans();
@@ -1620,9 +1627,6 @@ private:
   bool Sequence(const LaneRequest& request, float* logits, ForwardMode mode,
                 std::string* error, PrefillCheckpoint* checkpoint,
                 std::span<const std::int32_t> next, bool scoring);
-  bool BindLanes(std::span<const LaneRequest> requests,
-                 core::plan::PassFrame& frame, unsigned capacity,
-                 std::string* error) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   struct MixerPass {
     unsigned layer, rows, start, pool;
@@ -1635,10 +1639,6 @@ private:
                     const std::uint16_t* rotated, std::string* error);
   struct TargetOperands;
   struct TargetWorkspace;
-  bool StageTargetInput(std::span<const LaneRequest> requests,
-                        const core::plan::PassFrame& frame,
-                        Session::Control* controls, bool provisional,
-                        std::string* error);
   void BindTargetIO(core::plan::BlockList& graph, bool packed) const;
   struct ScoreFrame;
   core::plan::BlockProgram BindScoreProgram();
@@ -1651,6 +1651,8 @@ private:
   void EmbedMtpRows(unsigned rows);
   bool ProjectMtpRows(unsigned rows, std::string* error);
   struct MtpPass;
+  bool RunMtpCohort(std::span<const MtpBatchItem> items, bool cache_only,
+                    std::string* error);
   struct MtpBatchPass;
   struct MtpHeadPass;
   std::array<std::vector<core::plan::BoundLaunch>, 2> mtp_batch_plans_;
@@ -1740,15 +1742,19 @@ private:
   /// Decode passes chain their recurrent state (GdnChainWords). Always on;
   /// GPU tests turn it off for reference runs (ExecutorTestAccess).
   bool gdn_chain_enabled_{true};
-  // Progress of a single wide verification, also used to undo a partial pass.
-  struct WideProgress {
-    bool bases_taken{}, gdn_written{}, hidden_written{};
+  struct WideSlotFrame {
+    Executor& executor;
+    Session& session;
+    const NgramHistory& ngram;
+    core::plan::StateJournal journal;
+    std::string* error;
+    hipError_t drain_status{hipSuccess};
+
+    bool TransferRecurrent(bool restore);
+    bool TransferPle(bool restore);
+    bool RestoreAppend();
+    bool Recover();
   };
-  /// Puts `session` back to its state before a failed or cancelled
-  /// ForwardWide (see Session::WidePassUndone). False when a device copy
-  /// fails; the caller then marks the recurrent state inconsistent.
-  bool UndoWidePass(Session& session, const NgramHistory& ngram,
-                    const WideProgress& progress, std::string* error_msg);
   /// Whether 1-8-row decode passes run the Q8_0 shared expert on
   /// runtime_.projection.stream() (upstream #1048/#1107). Their graphs then
   /// fork and join once per MoE layer; what those dependencies cost depends on
@@ -2055,7 +2061,7 @@ private:
   /// live state (GdnChain::store/store_to). Before the pass the live state is
   /// copied to wide_base_. So after the pass the live state holds every row
   /// (a full acceptance commits nothing), wide_state_ the last segment's
-  /// start and wide_base_ the state before the pass (RollbackWide). For the
+  /// start and wide_base_ the state before the pass. For the
   /// Flash-Next geometry (36 linear layers) that is 45.7 MiB per segment
   /// past the first plus 216 MiB of wide_state_ and wide_base_ (108 MiB for
   /// FP16 state), 536 MiB at 64 rows (WideSegmentFloats and PlaceHistory),
@@ -2072,20 +2078,23 @@ private:
   std::vector<WideSegment> wide_segments_;
   std::vector<void*> wide_state_;  ///< per layer, linear layers only
   /// Per linear layer: the live state before the pending wide verification
-  /// (the last segment writes the live state; RollbackWide restores a
+  /// (the last segment writes the live state; prefix retention restores a
   /// prefix that ends before the last segment from here).
   std::vector<void*> wide_base_;
   /// Per linear layer: the convolution history before the pending wide
   /// pass; and the PLE history (or null without PLE). With wide_base_ they
-  /// let a failed or cancelled ForwardWide undo itself (UndoWidePass).
+  /// let a failed or cancelled ForwardWide undo itself.
   std::vector<float*> wide_conv_base_;
   float* wide_ple_base_{nullptr};
   std::vector<float*> wide_allocations_;
   Session::Control* wide_controls_{nullptr};
   /// Rows of the completed wide verification, or 0.
   std::uint32_t wide_rows_{0};
-  /// The session whose pending speculative batch is wide (compared only).
-  const Session* wide_owner_{nullptr};
+  struct WideLease {
+    const Session* owner{};
+    std::uint64_t epoch{};
+    core::plan::SegmentRows rows{};
+  } wide_lease_;
   std::uint32_t copy_rows_cap_{kWideRows};
   /// Compact sampled candidates of a wide verification's rows.
   std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
@@ -2099,12 +2108,16 @@ private:
     std::size_t bytes{};
   };
   HistoryPlanes PlaceHistory(unsigned copies, void* base = nullptr) const;
-  bool ForwardBatchImpl(std::span<const BatchItem> items, WideProgress* wide,
-                        std::string* error);
-  /// Commits or cuts back the recurrent, convolution and PLE state of a
-  /// pending wide batch of `n` rows to `keep` (Rollback).
-  bool RollbackWide(Session& session, std::uint32_t keep, std::uint32_t n,
-                    std::string* error_msg);
+  bool SubmitPackedTarget(std::span<const BatchItem> items, WideSlotFrame* wide,
+                          std::string* error);
+  struct SegmentedRecurrent {
+    Executor& executor;
+    Session& session;
+    core::plan::SegmentRows rows;
+    std::string* error;
+
+    bool Retain(std::uint32_t keep);
+  };
   const float* selected_logits_{nullptr};
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;
@@ -2165,7 +2178,7 @@ private:
   /// Writes the taps of tap layer `il` for pass rows [first, first + rows)
   /// of `res` (the materialized post-layer residual of every row) to buffer
   /// rows [0, rows). Device work only: graph replays repeat it, so the pass
-  /// entry points (Forward, ForwardBatchImpl) record dflash_tap_*_.
+  /// Target submissions record dflash_tap_*_.
   void CaptureDFlashTaps(std::uint32_t il, const float* res,
                          std::uint32_t first, std::uint32_t rows) const;
   std::int32_t* score_targets_{nullptr};

@@ -168,18 +168,23 @@ public:
 
   // Each segment borrows a different view of the row workspace. Drain its
   // pending reads before returning that workspace to the next submission.
-  bool RunPacked(auto& live, const auto& base, auto&& work,
-                 auto&& check) const {
+  bool RunPacked(auto& live, const auto& base, auto&& work, auto&& check,
+                 hipError_t* drain_status = nullptr) const {
+    const auto drain = [&] {
+      const auto status = hipStreamSynchronize(stream);
+      live = base;
+      if (drain_status)
+        *drain_status = status;
+      return status;
+    };
     bool ok;
     try {
       ok = work();
     } catch (...) {
-      (void)hipStreamSynchronize(stream);
-      live = base;
+      drain();
       throw;
     }
-    const auto status = hipStreamSynchronize(stream);
-    live = base;
+    const auto status = drain();
     return ok && check(status);
   }
 

@@ -47,8 +47,7 @@ struct Executor::ScoreFrame : TargetOperands {
       const LoraPassScope lora(e, session);
       const auto& row = frame.lanes[i];
       const auto n = row.count;
-      if (c.IsPleLayer(il) &&
-          !e.Ple(l, session, n, scratch.res, false, error_msg))
+      if (c.IsPleLayer(il) && !e.Ple(l, session, n, scratch.res, {}, error_msg))
         return false;
       HcMixed mixed;
       if (!e.HcMix(l.hc_attn, scratch.res, scratch.mixed, scratch.inject, n,
@@ -137,7 +136,8 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
   }
   std::array<core::plan::LaneRows, kScorePackSessions> lanes;
   core::plan::PassFrame frame{std::span(lanes).first(items.size())};
-  if (!BindLanes(items, frame, options_.max_batch, error_msg))
+  if (!frame.Admit(items, options_.max_batch, this, config().vocab_size,
+                   error_msg))
     return false;
   const auto& c = config();
   const auto rows = frame.rows;
@@ -200,7 +200,8 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
       return false;
     session.BeforeAppend(false, n);
   }
-  if (!StageTargetInput(items, frame, score_controls_, false, error_msg))
+  if (!frame.Stage(items, score_controls_, tokens_host_, score_targets_host_,
+                   false, error_msg))
     return false;
   if (c.ple_layer >= 0) {
     if (ngram_ == nullptr) {

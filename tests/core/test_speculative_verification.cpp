@@ -958,10 +958,16 @@ void TestPlannedGreedyProviders() {
     mtp.chain = {3};
     m::qwen4exp::MtpDraftProvider<MtpRequest, NativeLane, CpuMtp> mtp_provider(
         wrong);
+    const auto rng = sampler.rng_state();
     Expect(!Loop::RunPrepared(
-               mtp_provider, mtp, [](auto&) { return false; },
+               mtp_provider, mtp,
+               [&](auto&) {
+                 (void)sampler.Uniform();
+                 return false;
+               },
                [] { return true; }) &&
                session.device_position == 0 && session.draft_token_ == 0 &&
+               sampler.rng_state() == rng &&
                session.lookup_.Save().request_start == session.lookup_.kNoState,
            "MTP rollback lost its saved boundary");
     run(mtp_provider, mtp);
