@@ -61,7 +61,7 @@ __device__ __forceinline__ Fragment Accumulate(HalfFragment a, HalfFragment b,
   }
 }
 
-template<bool BF16, bool IsWeight, unsigned Width = 8, class Tile>
+template<bool BF16, bool IsWeight, class Tile>
 __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
                                             unsigned row, unsigned k0,
                                             unsigned k) {
@@ -69,7 +69,7 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
     // Packed tiles cover whole K32 blocks. Clamp ragged fetches so the
     // loads can stay live in registers until LDS commit.
     if constexpr (IsWeight)
-      return tile.template FetchWeight<Width>(row, k0);
+      return tile.template FetchWeight<8>(row, k0);
     else
       return tile.Activation8(term, min(row, tile.tokens - 1), k0);
   } else {
@@ -148,13 +148,10 @@ __global__ __launch_bounds__(32 * RowWaves *
   constexpr bool raw_weights = requires { tile.template FetchWeight<8>(0, 0); };
   constexpr bool prefetch =
       !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
-  constexpr unsigned weight_width = raw_weights ? 16 : 8;
-  constexpr unsigned w_strips =
-      (Rows * (32 / weight_width) + lanes - 1) / lanes;
+  constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
   constexpr unsigned a_strips = (Tokens * 4 + lanes - 1) / lanes;
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
-  decltype(MatrixStrip<BF16, true, weight_width>(tile, 0, r0, 0,
-                                                 k)) next_w[w_strips];
+  decltype(MatrixStrip<BF16, true>(tile, 0, r0, 0, k)) next_w[w_strips];
   uint4 next_a[panels][a_strips];
   // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
   const auto swizzle = [](unsigned row, unsigned col) {
@@ -164,47 +161,32 @@ __global__ __launch_bounds__(32 * RowWaves *
                          auto(&panel)[Strips], unsigned k0, unsigned term) {
     constexpr unsigned height = Weight ? Rows : Tokens;
     const unsigned start = Weight ? r0 : t0;
-    constexpr unsigned width = Weight ? weight_width : 8;
-    constexpr unsigned per_row = pitch / width;
 #pragma unroll
     for (unsigned i = 0; i < Strips; ++i) {
       const unsigned strip = tid + i * lanes;
-      if ((raw_weights && height * per_row % lanes == 0) ||
-          strip < height * per_row)
-        panel[i] = MatrixStrip<BF16, Weight, width>(
-            tile, term, start + strip / per_row, k0 + strip % per_row * width,
-            k);
+      if ((raw_weights && height * 4 % lanes == 0) || strip < height * 4)
+        panel[i] = MatrixStrip<BF16, Weight>(tile, term, start + strip / 4,
+                                             k0 + strip % 4 * 8, k);
     }
   };
   const auto commit = [&]<bool Weight, unsigned Height, unsigned Strips>(
                           std::uint16_t (&panel)[Height][pitch],
                           const auto(&data)[Strips]) {
-    constexpr unsigned width = Weight ? weight_width : 8;
-    constexpr unsigned per_row = pitch / width;
 #pragma unroll
     for (unsigned i = 0; i < Strips; ++i) {
       const unsigned strip = tid + i * lanes;
-      if ((raw_weights && Height * per_row % lanes == 0) ||
-          strip < Height * per_row) {
-        const unsigned row = strip / per_row;
-        const unsigned first = (strip % per_row) * (width / 8);
-        if constexpr (raw_weights && Weight) {
-          // Two LDS strips share one block scale in this lane.
-          const auto decoded = data[i].Decode();
-          uint4 bits[2];
-          __builtin_memcpy(bits, &decoded, sizeof(bits));
-          __builtin_memcpy(&panel[row][swizzle(row, first)], &bits[0],
-                           sizeof(uint4));
-          __builtin_memcpy(&panel[row][swizzle(row, first + 1)], &bits[1],
-                           sizeof(uint4));
-        } else {
-          uint4 bits = data[i];
-          if constexpr (raw_weights)
-            if (row + t0 >= tile.tokens)
-              bits = {};
-          __builtin_memcpy(&panel[row][swizzle(row, first)], &bits,
-                           sizeof(bits));
-        }
+      if ((raw_weights && Height * 4 % lanes == 0) || strip < Height * 4) {
+        const unsigned row = strip / 4;
+        uint4 bits;
+        if constexpr (requires { data[i].Decode(); })
+          bits = __builtin_bit_cast(uint4, data[i].Decode());
+        else
+          bits = data[i];
+        if constexpr (raw_weights && !Weight)
+          if (row + t0 >= tile.tokens)
+            bits = {};
+        __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &bits,
+                         sizeof(bits));
       }
     }
   };
