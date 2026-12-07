@@ -225,10 +225,14 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   const bool expose_raw = raw_out && (!FuseHead || output.rows != raw_out);
   float* o_base = expose_raw ? raw_out + (h * kRowSplitDim) : nullptr;
 
-  const auto stage = [&](unsigned token, unsigned slot, const float* q,
-                         const float* k, const float* v, const float* gates) {
-    if (unsigned(wave) >= batch_size - token)
-      return;
+  struct HeadInput {
+    float4 q, k, v;
+    float gate;
+  };
+  const auto fetch = [&](unsigned token, const float* q, const float* k,
+                         const float* v, const float* gates) -> HeadInput {
+    if (token >= batch_size || unsigned(wave) >= batch_size - token)
+      return {};
     const auto offset = wave * qkv_size + lane * 4;
     const unsigned pos = token + wave;
     const bool boundary =
@@ -256,28 +260,33 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       return result;
     };
     const bool owns_key = unsigned(h) < num_key_heads;
-    const auto q4 = load(q, kh, owns_key);
-    const auto k4 = load(k, num_key_heads + kh, owns_key);
-    const auto v4 = load(v, 2 * num_key_heads + h, true);
-    const unsigned key = (lane % kVec) * kLanesPerRow + lane / kVec;
-    staged_q[slot][wave][key] = q4;
-    staged_k[slot][wave][key] = k4;
-    *reinterpret_cast<float4*>(staged_rows[slot][wave] + lane * 4) = v4;
-    const float3 scales = DeltaKqScales(q4, k4, eps);
-    auto* dst = staged_scales[slot][wave];
     const auto* ab = gates + std::size_t(wave) * num_heads * 2;
+    return {load(q, kh, owns_key), load(k, num_key_heads + kh, owns_key),
+            load(v, 2 * num_key_heads + h, true),
+            lane < 2 ? ab[lane ? (decay_weights ? num_heads : 1) : 0] : 0.F};
+  };
+  const auto stage = [&](unsigned token, unsigned slot, HeadInput in) {
+    if (unsigned(wave) >= batch_size - token)
+      return;
+    const unsigned key = (lane % kVec) * kLanesPerRow + lane / kVec;
+    staged_q[slot][wave][key] = in.q;
+    staged_k[slot][wave][key] = in.k;
+    *reinterpret_cast<float4*>(staged_rows[slot][wave] + lane * 4) = in.v;
+    const float3 scales = DeltaKqScales(in.q, in.k, eps);
+    auto* dst = staged_scales[slot][wave];
     if (lane == 0) {
       dst[0] = scales.x;
       dst[1] = scales.y;
       dst[2] = scales.z;
       dst[3] = decay_weights
-                   ? recurrent::Decay(ab[0], decay_weights[h], time_bias[h])
-                   : ab[0];
-      dst[4] = decay_weights ? recurrent::Beta(ab[num_heads]) : ab[1];
+                   ? recurrent::Decay(in.gate, decay_weights[h], time_bias[h])
+                   : in.gate;
+    } else if (lane == 1) {
+      dst[4] = decay_weights ? recurrent::Beta(in.gate) : in.gate;
     }
   };
   if constexpr (FuseHead) {
-    stage(0, 0, q_base, k_base, v_base, ab_base);
+    stage(0, 0, fetch(0, q_base, k_base, v_base, ab_base));
     __syncthreads();
   }
 
@@ -293,12 +302,19 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     }
   }
 
+  HeadInput next{};
   for (unsigned t = 0; t < batch_size; ++t) {
     float4 kv[kVec];
     float4 qv[kVec];
     const unsigned frame = t % window;
     const unsigned slot = (t / window) % 2;
     if constexpr (FuseHead) {
+      // Fetch the following window before computing the current one. Its
+      // register strips reach LDS only when the current window is complete.
+      if (frame == 0 && batch_size - t > window)
+        next = fetch(t + window, q_base + window * qkv_size,
+                     k_base + window * qkv_size, v_base + window * qkv_size,
+                     ab_base + window * num_heads * 2);
 #pragma unroll
       for (int vi = 0; vi < kVec; ++vi) {
         const auto key = vi * kLanesPerRow + seg;
@@ -388,8 +404,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     if constexpr (FuseHead) {
       if (frame + 1 == window || t + 1 == batch_size) {
         if (t + 1 < batch_size)
-          stage(t + 1, slot ^ 1, q_base + qkv_size, k_base + qkv_size,
-                v_base + qkv_size, ab_base + num_heads * 2);
+          stage(t + 1, slot ^ 1, next);
         __syncthreads();
         if (unsigned(wave) <= frame) {
           const std::size_t token = t - frame + wave;
