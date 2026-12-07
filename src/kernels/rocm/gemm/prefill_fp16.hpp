@@ -82,7 +82,8 @@ void LaunchBatchedSwiGLUFp16(const float* gate, const float* up, void* output,
 void LaunchBatchedRMSNormFp16(const float* input, const float* residual,
                               const float* weight, float* sum_out, void* output,
                               std::size_t batch, std::size_t dim, float eps,
-                              hipStream_t stream);
+                              hipStream_t stream,
+                              const std::uint32_t* signs = nullptr);
 // Packed GGUF weights are scaled in FP32, rounded to FP16 inside the kernel,
 // then multiplied by FP16 activations with FP32 accumulation in K16 order.
 // K must be divisible by 256 for K-quant weights.
@@ -111,14 +112,6 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     core::GgmlType gate_type, core::GgmlType up_type, const void* gate_weights,
     const void* up_weights, const void* input, void* output, std::size_t batch,
     std::size_t m, std::size_t k, hipStream_t stream);
-/// LaunchBatchedRMSNormFp16 (no residual) with the row rotated before the
-/// FP16 conversion.
-void LaunchBatchedRMSNormRotatedFp16(const float* x, const float* weight,
-                                     void* out, std::size_t batch,
-                                     std::size_t dim, float eps,
-                                     const std::uint32_t* signs,
-                                     hipStream_t stream = nullptr);
-
 /// SiLU(gate) * up, rotated, then rounded to FP16 [batch, k] (the half
 /// prefill ffn_down input).
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,

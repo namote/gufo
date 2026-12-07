@@ -21,8 +21,8 @@
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/projection_ops.hpp"
-#include "src/kernels/rocm/rotation/ops.hpp"
 #include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 #include "tests/core/dense_reference.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/core/quant/rotation_reference.hpp"
@@ -271,8 +271,8 @@ void TestDecodeNorm() {
     Device<float> dx(x), dw(w), plain(dim), rotated(dim);
     Device<std::uint32_t> signs(bits);
     gufo::hip::LaunchRMSNorm(dx.get(), dw.get(), plain.get(), dim, 1e-6F);
-    gufo::hip::LaunchRMSNormRotated(dx.get(), dw.get(), rotated.get(), dim,
-                                    1e-6F, signs.get());
+    gufo::hip::LaunchRMSNorm(dx.get(), dw.get(), rotated.get(), dim, 1e-6F,
+                             nullptr, signs.get());
     auto normalized = x;
     NormalizeRowsCpu(normalized, w);
     const auto unrotated = plain.Read();
@@ -297,9 +297,9 @@ void TestBatchedNorm() {
     Device<std::uint32_t> signs(bits);
     gufo::hip::LaunchBatchedRMSNorm(dx.get(), dw.get(), plain.get(), nullptr,
                                     batch, dim, 1e-6F);
-    gufo::hip::LaunchBatchedRMSNormRotated(dx.get(), dw.get(), rotated.get(),
-                                           bf16.get(), batch, dim, 1e-6F,
-                                           signs.get());
+    gufo::hip::LaunchBatchedRMSNorm(dx.get(), dw.get(), rotated.get(),
+                                    bf16.get(), batch, dim, 1e-6F, nullptr,
+                                    signs.get());
     auto normalized = x;
     NormalizeRowsCpu(normalized, w);
     const auto unrotated = plain.Read();
@@ -362,9 +362,9 @@ void TestFp16Norm() {
     Device<float> dx(x), dw(w);
     Device<std::uint16_t> half(batch * dim);
     Device<std::uint32_t> signs(bits);
-    gufo::hip::LaunchBatchedRMSNormRotatedFp16(dx.get(), dw.get(), half.get(),
-                                               batch, dim, 1e-6F, signs.get(),
-                                               nullptr);
+    gufo::hip::LaunchBatchedRMSNormFp16(dx.get(), nullptr, dw.get(), nullptr,
+                                        half.get(), batch, dim, 1e-6F, nullptr,
+                                        signs.get());
     auto normalized = x;
     NormalizeRowsCpu(normalized, w);
     const auto got = half.Read();

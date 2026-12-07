@@ -210,22 +210,14 @@ struct QwenGpuExecutor::BatchFrame {
   template<auto Weight, auto Rotation, bool Rotated>
   void norm(const Op& op) {
     const auto* gamma = static_cast<const float*>((l().*Weight).data);
-    if constexpr (Rotated)
-      LaunchBatchedRMSNormRotated(read(op), gamma, write(op), nullptr, rows, h,
-                                  1e-6F, l().rotation.*Rotation, st);
-    else
-      LaunchBatchedRMSNorm(read(op), gamma, write(op), nullptr, rows, h, 1e-6F,
-                           st);
+    LaunchBatchedRMSNorm(read(op), gamma, write(op), nullptr, rows, h, 1e-6F,
+                         st, Rotated ? l().rotation.*Rotation : nullptr);
   }
   template<bool Rotated>
   void head_norm(const Op& op) {
     const auto* gamma = static_cast<const float*>(weights.output_norm.data);
-    if constexpr (Rotated)
-      LaunchBatchedRMSNormRotated(read(op), gamma, write(op), nullptr, rows, h,
-                                  1e-6F, weights.head_in_rotation, st);
-    else
-      LaunchBatchedRMSNorm(read(op), gamma, write(op), nullptr, rows, h, 1e-6F,
-                           st);
+    LaunchBatchedRMSNorm(read(op), gamma, write(op), nullptr, rows, h, 1e-6F,
+                         st, Rotated ? weights.head_in_rotation : nullptr);
   }
   QwenProjectionRows projection(const Op& op) {
     return {matrix(op),    read(op),       write(op), rows,

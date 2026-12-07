@@ -170,18 +170,11 @@ struct PromptCall {
         LaunchBatchedFusedRMSNormQuantizeQ8_1(
             x, residual, weight, sum, a.d_scratch_q8_act, n, h, 1e-6F, stream);
     } else if constexpr (format == NormFormat::Half) {
-      if constexpr (rotated)
-        LaunchBatchedRMSNormRotatedFp16(x, weight, a.d_scratch_bf16, n, h,
-                                        1e-6F, signs, stream);
-      else
-        LaunchBatchedRMSNormFp16(x, nullptr, weight, nullptr, a.d_scratch_bf16,
-                                 n, h, 1e-6F, stream);
-    } else if constexpr (rotated)
-      LaunchBatchedRMSNormRotated(x, weight, a.d_normed, a.d_scratch_bf16, n, h,
-                                  1e-6F, signs, stream);
-    else
+      LaunchBatchedRMSNormFp16(x, nullptr, weight, nullptr, a.d_scratch_bf16, n,
+                               h, 1e-6F, stream, rotated ? signs : nullptr);
+    } else
       LaunchBatchedRMSNorm(x, weight, a.d_normed, a.d_scratch_bf16, n, h, 1e-6F,
-                           stream);
+                           stream, rotated ? signs : nullptr);
   }
   void batch_embed() {
     LaunchBatchedEmbeddingLookup(weights.token_embd.data,

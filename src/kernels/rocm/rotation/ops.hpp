@@ -26,19 +26,6 @@ void LaunchRotateRowsFp32(float* x, const std::uint32_t* signs,
                           std::size_t rows, std::size_t k,
                           hipStream_t stream = nullptr);
 
-/// LaunchRMSNorm followed by the rotation of its FP32 output row.
-void LaunchRMSNormRotated(const float* x, const float* weight, float* out,
-                          std::size_t dim, float eps,
-                          const std::uint32_t* signs,
-                          hipStream_t stream = nullptr);
-
-/// LaunchBatchedRMSNorm with the FP32 (and optional BF16) output rotated.
-void LaunchBatchedRMSNormRotated(const float* x, const float* weight,
-                                 float* out, void* out_bf16,
-                                 std::size_t batch_size, std::size_t dim,
-                                 float eps, const std::uint32_t* signs,
-                                 hipStream_t stream = nullptr);
-
 /// LaunchBatchedFusedRMSNormQuantizeQ8_1 with the normed row rotated in LDS
 /// before the tiled Q8_1 quantization.
 void LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(

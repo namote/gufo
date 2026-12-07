@@ -24,11 +24,8 @@ struct HeadCall : QwenOutputRow {
   template<bool rotated>
   void Norm() {
     const auto* w = static_cast<const float*>(weights.output_norm.data);
-    if constexpr (rotated)
-      LaunchRMSNormRotated(hidden, w, normed, c().hidden_size, 1e-6F,
-                           weights.head_in_rotation, stream);
-    else
-      LaunchRMSNorm(hidden, w, normed, c().hidden_size, 1e-6F, stream);
+    LaunchRMSNorm(hidden, w, normed, c().hidden_size, 1e-6F, stream,
+                  rotated ? weights.head_in_rotation : nullptr);
   }
   void Dense() {
     LaunchGEMV(weights.output.data, weights.output.type, normed, logits,
@@ -120,9 +117,9 @@ struct DecodeCall {
                   s.decode.normed.data(), h, 1e-6F, stream);
   }
   void input_norm_rotated() {
-    LaunchRMSNormRotated(
+    LaunchRMSNorm(
         s.decode.hidden.data(), static_cast<const float*>(w().attn_norm.data),
-        s.decode.normed.data(), h, 1e-6F, w().rotation.attn_in, stream);
+        s.decode.normed.data(), h, 1e-6F, stream, w().rotation.attn_in);
   }
   template<bool Ffn>
   void norm_exl3() {
@@ -141,9 +138,9 @@ struct DecodeCall {
                   s.decode.normed.data(), h, 1e-6F, stream);
   }
   void ffn_norm_rotated() {
-    LaunchRMSNormRotated(
+    LaunchRMSNorm(
         s.decode.hidden.data(), static_cast<const float*>(w().ffn_norm.data),
-        s.decode.normed.data(), h, 1e-6F, w().rotation.ffn_in, stream);
+        s.decode.normed.data(), h, 1e-6F, stream, w().rotation.ffn_in);
   }
   template<Exl3Group Group>
   void exl_group() {

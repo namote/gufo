@@ -9,18 +9,10 @@ namespace gufo::hip {
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
                               std::size_t batch, std::size_t dim, float eps,
-                              hipStream_t stream) {
+                              hipStream_t stream, const std::uint32_t* signs) {
   norm::RmsRows(x, dim, weight, nullptr, dim, dim, batch, eps, stream,
-                static_cast<_Float16*>(out), nullptr, 1, nullptr, residual,
+                static_cast<_Float16*>(out), nullptr, 1, signs, residual,
                 sum_out);
-}
-void LaunchBatchedRMSNormRotatedFp16(const float* x, const float* weight,
-                                     void* out, std::size_t batch,
-                                     std::size_t dim, float eps,
-                                     const std::uint32_t* signs,
-                                     hipStream_t stream) {
-  norm::RmsRows(x, dim, weight, nullptr, dim, dim, batch, eps, stream,
-                static_cast<_Float16*>(out), nullptr, 1, signs);
 }
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
                                    void* out_fp16, std::size_t batch,

@@ -1,20 +1,13 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/elementwise/rows.hpp"
-#include "src/kernels/rocm/norm/rows.hpp"
-#include "src/kernels/rocm/rotation/ops.hpp"
 #include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/norm/rows.hpp"
 
 namespace gufo::hip {
 void LaunchRMSNorm(const float* x, const float* weight, float* out,
-                   std::size_t dim, float eps, hipStream_t stream) {
-  norm::RmsRows(x, dim, weight, out, dim, dim, 1, eps, stream);
-}
-
-void LaunchRMSNormRotated(const float* x, const float* weight, float* out,
-                          std::size_t dim, float eps,
-                          const std::uint32_t* signs, hipStream_t stream) {
-  norm::RmsRows(x, dim, weight, out, dim, dim, 1, eps, stream, nullptr, nullptr,
-                1, signs);
+                   std::size_t dim, float eps, hipStream_t stream,
+                   const std::uint32_t* signs) {
+  LaunchBatchedRMSNorm(x, weight, out, nullptr, 1, dim, eps, stream, signs);
 }
 
 void LaunchPerHeadRMSNorm(const float* x, const float* weight, float* out,
@@ -26,16 +19,8 @@ void LaunchPerHeadRMSNorm(const float* x, const float* weight, float* out,
 
 void LaunchBatchedRMSNorm(const float* x, const float* weight, float* out,
                           void* out_bf16, std::size_t batch_size,
-                          std::size_t dim, float eps, hipStream_t stream) {
-  norm::RmsRows(x, dim, weight, out, dim, dim, batch_size, eps, stream, nullptr,
-                static_cast<hip_bfloat16*>(out_bf16));
-}
-
-void LaunchBatchedRMSNormRotated(const float* x, const float* weight,
-                                 float* out, void* out_bf16,
-                                 std::size_t batch_size, std::size_t dim,
-                                 float eps, const std::uint32_t* signs,
-                                 hipStream_t stream) {
+                          std::size_t dim, float eps, hipStream_t stream,
+                          const std::uint32_t* signs) {
   norm::RmsRows(x, dim, weight, out, dim, dim, batch_size, eps, stream, nullptr,
                 static_cast<hip_bfloat16*>(out_bf16), 1, signs);
 }
