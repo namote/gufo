@@ -44,49 +44,20 @@ __device__ inline float FiniteOrZero(float value) {
   return (__float_as_uint(value) & 0x7f800000U) == 0x7f800000U ? 0.F : value;
 }
 
-template<class Weight, class InputRows, bool Active = false>
-__global__ __launch_bounds__(256) void MappedRows(
-    const void* w, const void* other, InputRows input, float* y, float* second,
-    unsigned m, unsigned k, Rows map, Weight format = {},
-    ActiveGroups groups = {}) {
-  const auto r = blockIdx.y * 8 + threadIdx.x / 32;
-  if (r >= m)
-    return;
-  if constexpr (Active) {
-    // Four routed tokens share a decoded weight strip, as in the
-    // four-token dense GEMV. A larger group uses consecutive strips of rows.
-    const unsigned g = blockIdx.x, count = *groups.count;
-    if (count > min(map.experts, map.pairs) || g >= count)
-      return;
-    const unsigned expert = groups.expert[g], first = groups.first[g],
-                   rows = groups.size[g];
-    if (expert >= map.experts || first > map.pairs || rows > map.pairs - first)
-      return;
-    const float scale = map.scale ? map.scale[expert] : 1.f;
-    for (unsigned base = 0; base < rows; base += 4) {
-      const unsigned n = min(4u, rows - base);
-      unsigned dst[4]{}, src[4]{};
-#pragma unroll
-      for (unsigned j = 0; j < 4; ++j)
-        if (j < n) {
-          dst[j] = groups.sorted[first + base + j];
-          const auto token = dst[j] / map.input_divisor;
-          if (dst[j] >= map.pairs || token >= InputCount(map))
-            dst[j] = map.pairs;
-          else
-            src[j] = token;
-        }
-      float sums[4]{};
-      input.DotRows(format, w, std::size_t(expert) * m + r, k, src, n, map.ldx,
-                    sums);
-      if (threadIdx.x % 32 == 0)
-#pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-          if (j < n && dst[j] < map.pairs)
-            y[std::size_t(dst[j]) * map.ldy + r] = sums[j] * scale;
-    }
-  } else {
-    const auto pair = Locate(map, blockIdx.x);
+template<class Weight, class InputRows>
+struct MappedProjection {
+  static constexpr bool kIndexed = true;
+  const void *w, *other;
+  InputRows input;
+  float *y, *second;
+  unsigned m;
+  Rows map;
+  Weight format{};
+  template<unsigned Tokens>
+  __device__ void Project(unsigned r, unsigned job, unsigned,
+                          unsigned k) const {
+    static_assert(Tokens == 1);
+    const auto pair = Locate(map, job);
     if (pair.output >= map.pairs || pair.input >= InputCount(map))
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
@@ -127,5 +98,5 @@ __global__ __launch_bounds__(256) void MappedRows(
         second[off] = next;
     }
   }
-}
+};
 }  // namespace gufo::hip::moe

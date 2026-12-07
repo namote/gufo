@@ -128,6 +128,7 @@ STAGE_MAPS: dict[str, list[tuple[str, str]]] = {
     ],
     "qwen-flash": [
         ("MappedRows", "ggml: indexed projections"),
+        ("MappedProjection", "ggml: indexed projections"),
         ("ExpertTiles", "moe: int8 projections"),
         ("IndexedHalfGemm", "moe: f16 projections"),
         ("IndexedQ8HalfGemm", "moe: f16 projections"),

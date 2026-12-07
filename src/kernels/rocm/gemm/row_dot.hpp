@@ -92,10 +92,11 @@ __device__ __forceinline__ float RowDot(const W* w, const X* x, unsigned k) {
 template<unsigned Tokens, class Map>
 __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
-  const unsigned r = blockIdx.x * 8 + threadIdx.x / 32, t = blockIdx.y * Tokens;
-  if (r >= rows)
-    return;
-  map.template Project<Tokens>(r, t, min(Tokens, tokens - t), k);
+  constexpr bool indexed = requires { Map::kIndexed; };
+  const unsigned r = (indexed ? blockIdx.y : blockIdx.x) * 8 + threadIdx.x / 32;
+  const unsigned t = (indexed ? blockIdx.x : blockIdx.y) * Tokens;
+  if (r < rows)
+    map.template Project<Tokens>(r, t, min(Tokens, tokens - t), k);
 }
 
 struct Identity {

@@ -1,8 +1,4 @@
 #pragma once
-#include <stdexcept>
-
-#include "src/kernels/rocm/moe/dispatch.hpp"
-#include "src/kernels/rocm/moe/mapped_dot.hpp"
 namespace gufo::hip::moe {
 struct FloatInputs {
   const float* x;
@@ -52,21 +48,4 @@ struct ScalarWeight {
       values[j] = i * width + j < k ? float(p[i * width + j]) : 0.f;
   }
 };
-template<class Weight, bool Active = false>
-void ProjectPlain(Weight weight, const void* w, const float* x, float* out,
-                  unsigned m, unsigned k, Rows map, unsigned jobs,
-                  hipStream_t stream, ActiveGroups groups = {}) {
-  if constexpr (Active)
-    if (!groups.sorted || !groups.first || !groups.size || !groups.expert ||
-        !groups.count)
-      throw std::invalid_argument("missing compact expert groups");
-  if (!Dispatch(map, m, k, [&](const Rows& normalized) {
-        MappedRows<Weight, FloatInputs, Active>
-            <<<dim3(jobs, (m + 7) / 8), 256, 0, stream>>>(
-                w, nullptr, {x}, out, nullptr, m, k, normalized, weight,
-                groups);
-        return true;
-      }))
-    throw std::invalid_argument("invalid expert row shape");
-}
 }  // namespace gufo::hip::moe

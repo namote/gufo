@@ -1,6 +1,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/ggml/dispatch.hpp"
 #include "src/kernels/rocm/ggml/grouped.hpp"
@@ -22,9 +23,10 @@ struct WeightFormat {
   __device__ constexpr operator Type() const { return Format; }
 };
 
+using gemm::RowGemm;
 using moe::FiniteOrZero;
 using moe::InputCount;
-using moe::MappedRows;
+using moe::MappedProjection;
 using moe::ValidBounds;
 
 struct PackedRows {
@@ -271,9 +273,10 @@ bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
         return hipGetLastError() == hipSuccess;
     const Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
     if (!VisitFormat(type, [&]<Type Format>() {
-          MappedRows<WeightFormat<Format>>
-              <<<dim3(t, 1 + (m - 1) / 8), 256, 0, stream>>>(
-                  w, nullptr, DirectRows<X>{x}, y, nullptr, m, k, map);
+          RowGemm<1><<<dim3(t, 1 + (m - 1) / 8), 256, 0, stream>>>(
+              MappedProjection<WeightFormat<Format>, DirectRows<X>>{
+                  w, nullptr, {x}, y, nullptr, unsigned(m), map},
+              t, m, k);
         }))
       return false;
   }
@@ -286,8 +289,9 @@ hipError_t PrepareProjection() {
     return status;
   hipFuncAttributes attributes{};
   return hipFuncGetAttributes(
-      &attributes, reinterpret_cast<const void*>(
-                       MappedRows<WeightFormat<Type::kQ4_K>, PackedRows>));
+      &attributes,
+      reinterpret_cast<const void*>(
+          RowGemm<1, MappedProjection<WeightFormat<Type::kQ4_K>, PackedRows>>));
 }
 
 bool ProjectRows(Type type, const void* w, const float* x, float* y,
@@ -316,9 +320,17 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       if (format != Input::kF32)
         return false;
       auto launch = [&](auto weight) {
-        MappedRows<decltype(weight)><<<grid, 256, 0, stream>>>(
-            w, other, moe::FloatInputs{static_cast<const float*>(x)}, out,
-            second, m, k, map, weight);
+        RowGemm<1><<<grid, 256, 0, stream>>>(
+            MappedProjection<decltype(weight), moe::FloatInputs>{
+                w,
+                other,
+                {static_cast<const float*>(x)},
+                out,
+                second,
+                m,
+                map,
+                weight},
+            map.entries, m, k);
       };
       if (type == Type::kF32)
         launch(moe::ScalarWeight<float>{});
@@ -333,9 +345,16 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         return Tiled(type, w, other, x, out, second, m, k, map, stream);
       case Input::kF32:
         if (!VisitFormat(type, [&]<Type Format>() {
-              MappedRows<WeightFormat<Format>><<<grid, 256, 0, stream>>>(
-                  w, other, DirectRows<float>{static_cast<const float*>(x)},
-                  out, second, m, k, map);
+              RowGemm<1><<<grid, 256, 0, stream>>>(
+                  MappedProjection<WeightFormat<Format>, DirectRows<float>>{
+                      w,
+                      other,
+                      {static_cast<const float*>(x)},
+                      out,
+                      second,
+                      m,
+                      map},
+                  map.entries, m, k);
             }))
           return false;
         break;
@@ -343,9 +362,16 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         if (map.ldx % 32)
           return false;
         if (!VisitFormat(type, [&]<Type Format>() {
-              MappedRows<WeightFormat<Format>><<<grid, 256, 0, stream>>>(
-                  w, other, PackedRows{static_cast<const w8a8::Q8_1Block*>(x)},
-                  out, second, m, k, map);
+              RowGemm<1><<<grid, 256, 0, stream>>>(
+                  MappedProjection<WeightFormat<Format>, PackedRows>{
+                      w,
+                      other,
+                      {static_cast<const w8a8::Q8_1Block*>(x)},
+                      out,
+                      second,
+                      m,
+                      map},
+                  map.entries, m, k);
             }))
           return false;
         break;

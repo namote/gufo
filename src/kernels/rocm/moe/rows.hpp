@@ -17,8 +17,4 @@ struct Rows {
   unsigned source_rows{};  // physical input rows; zero uses ceil(pairs/divisor)
 };
 
-// Compact group descriptors cover only nonempty expert buckets.
-struct ActiveGroups {
-  const int *sorted{}, *expert{}, *first{}, *size{}, *count{};
-};
 }  // namespace gufo::hip::moe
