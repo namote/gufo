@@ -166,6 +166,11 @@ __host__ __device__ constexpr std::size_t QuantBlockQK(core::GgmlType t) {
 // unpack the (scale, minimum) pair for Q5_K from the packed
 // 12-byte scales array. index 0..7; mirrors CPU GetQ4ScaleMin in
 // ggml_dequant.cpp (Q5_K uses the same scale/min encoding as Q4_K).
+__device__ inline unsigned KScale(unsigned low, unsigned high, unsigned block) {
+  const unsigned lower = low & 63U, upper = (high & 15U) | ((low >> 6U) << 4U);
+  return lower ^ ((lower ^ upper) & (0U - (block >> 2U)));
+}
+
 template<bool SharedScales = false>
 __device__ inline void GetQKScaleMin(std::size_t index,
                                      const std::uint8_t* packed,
@@ -179,15 +184,8 @@ __device__ inline void GetQKScaleMin(std::size_t index,
     const unsigned low = packed[base];
     const unsigned middle = packed[base + 4];
     const unsigned high = packed[base + 8];
-    const unsigned upper_mask = 0U - static_cast<unsigned>(index >> 2U);
-    const unsigned lower_scale = low & 63U;
-    const unsigned upper_scale = (high & 15U) | ((low >> 6U) << 4U);
-    const unsigned lower_minimum = middle & 63U;
-    const unsigned upper_minimum = (high >> 4U) | ((middle >> 6U) << 4U);
-    sc = static_cast<std::uint8_t>(lower_scale ^
-                                   ((lower_scale ^ upper_scale) & upper_mask));
-    m = static_cast<std::uint8_t>(
-        lower_minimum ^ ((lower_minimum ^ upper_minimum) & upper_mask));
+    sc = KScale(low, high, index);
+    m = KScale(middle, high >> 4, index);
     return;
   }
   if (index < 4) {
@@ -272,6 +270,39 @@ struct QuantSub16 {
   float offset;
 };
 
+// Keep the affine arithmetic in F32. Rounding d*scale or dmin*min to
+// half can lose the entire result when the two terms nearly cancel.
+__device__ __forceinline__ auto DecodeHalfAffine(const QuantSub16& weight) {
+  using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
+  using FloatPair = float __attribute__((ext_vector_type(2)));
+  using Halves = _Float16 __attribute__((ext_vector_type(16)));
+  HalfPair values[8];
+  const auto convert = [&](__half2 pair) {
+    const auto q =
+        __builtin_convertvector(__builtin_bit_cast(HalfPair, pair), FloatPair);
+    return __builtin_convertvector(q * weight.scale - weight.offset, HalfPair);
+  };
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    values[2 * i] = convert(ByteCodePair<false, false>(weight.w[i]));
+    values[2 * i + 1] = convert(ByteCodePair<false, true>(weight.w[i]));
+  }
+  return __builtin_bit_cast(Halves, values);
+}
+
+template<bool FiveBit>
+__device__ inline void DecodeAffineCodes(unsigned block,
+                                         const std::uint32_t (&low)[4],
+                                         const std::uint32_t* high,
+                                         QuantSub16& out) {
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    out.w[i] = (low[i] >> (4 * (block & 1))) & 0x0f0f0f0f;
+    if constexpr (FiveBit)
+      out.w[i] |= ((high[i] >> block) & 0x01010101) << 4;
+  }
+}
+
 /// Loads sixteen consecutive weight bytes as four 32-bit words. Quant blocks
 /// are not word aligned (block_q4_K is 144 bytes, block_q6_K 210), so this must
 /// go through memcpy rather than a reinterpreting load.
@@ -344,18 +375,9 @@ __device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
     __builtin_memcpy(q.w, r.low, 16);
     q.scale = __half2float(r.d);
   } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-    unsigned mask = 0u - (sb >> 2), lo = r.sc0 & 63,
-             up = (r.sc2 & 15) | ((r.sc0 >> 6) << 4), lm = r.sc1 & 63,
-             um = (r.sc2 >> 4) | ((r.sc1 >> 6) << 4);
-    q.scale = __half2float(r.d) * static_cast<float>(lo ^ ((lo ^ up) & mask));
-    q.offset =
-        __half2float(r.dmin) * static_cast<float>(lm ^ ((lm ^ um) & mask));
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i) {
-      q.w[i] = (r.low[i] >> (4 * (sb & 1))) & 0x0f0f0f0f;
-      if constexpr (Type == GgmlType::kQ5_K)
-        q.w[i] |= ((r.high[i] >> sb) & 0x01010101) << 4;
-    }
+    q.scale = __half2float(r.d) * KScale(r.sc0, r.sc2, sb);
+    q.offset = __half2float(r.dmin) * KScale(r.sc1, r.sc2 >> 4, sb);
+    DecodeAffineCodes<Type == GgmlType::kQ5_K>(sb, r.low, r.high, q);
   } else if constexpr (Type == GgmlType::kQ6_K) {
     q.scale = __half2float(r.d) * static_cast<float>(r.signed_scale);
     unsigned seg = sb % 4;
@@ -380,10 +402,14 @@ __device__ inline void DecodeFiveBitRow(const Block& block, unsigned half,
   if constexpr (affine)
     out.offset = -__half2float(__ushort_as_half(block.minimum));
 #pragma unroll
-  for (unsigned i = 0; i < 16; ++i) {
-    const int code =
-        ((block.low[i] >> shift) & 15U) | (((high >> i) & 1U) << 4);
-    out.q[i] = code - (affine ? 0 : 16);
+  for (unsigned i = 0; i < 4; ++i) {
+    std::uint32_t low;
+    __builtin_memcpy(&low, block.low + 4 * i, sizeof(low));
+    // Spread the four high bits to bit 4 of their respective bytes.
+    const auto top = ((((high >> (4 * i)) & 15U) * 0x01020408U) & 0x08080808U)
+                     << 1;
+    const auto codes = ((low >> shift) & 0x0f0f0f0fU) | top;
+    out.w[i] = affine ? codes : SubBytes(codes, 0x10101010U);
   }
 }
 
@@ -392,13 +418,7 @@ __device__ inline void DecodeAffineSub16(const Block& block, unsigned sb32,
                                          const std::uint32_t (&low)[4],
                                          const std::uint32_t (&high)[4],
                                          QuantSub16& out) {
-  const unsigned shift = (sb32 & 1U) * 4;
-#pragma unroll
-  for (unsigned i = 0; i < 4; ++i) {
-    out.w[i] = (low[i] >> shift) & 0x0F0F0F0FU;
-    if constexpr (std::is_same_v<Block, Q5KBlock>)
-      out.w[i] |= ((high[i] >> sb32) & 0x01010101U) << 4;
-  }
+  DecodeAffineCodes<std::is_same_v<Block, Q5KBlock>>(sb32, low, high, out);
   std::uint8_t scale, minimum;
   GetQKScaleMin<SharedScales>(sb32, block.scales, scale, minimum);
   out.scale = __half2float(block.d) * static_cast<float>(scale);

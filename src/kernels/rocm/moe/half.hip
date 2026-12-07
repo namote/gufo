@@ -39,11 +39,8 @@ struct KQuantGroup {
   using Block =
       std::conditional_t<Type == core::GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
   static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
-  struct Header {
-    __half d, dmin;
-    decltype(Block::scales) scales;
-  } header;
-  static_assert(sizeof(Header) == sizeof(uint4));
+  unsigned scales, upper;
+  float delta;
   std::uint32_t low[kBlocks / 2][4];
   std::uint32_t high[Type == core::GgmlType::kQ5_K ? 4 : 1];
 
@@ -51,7 +48,11 @@ struct KQuantGroup {
                                       unsigned half) {
     const auto& b = static_cast<const Block*>(row)[group];
     KQuantGroup raw{};
-    __builtin_memcpy(&raw.header, &b, sizeof(raw.header));
+    uint4 header;
+    __builtin_memcpy(&header, &b, sizeof(header));
+    raw.scales = half ? header.z : header.y;
+    raw.upper = header.w >> (half * 4);
+    raw.delta = __half2float(__ushort_as_half(header.x >> (half * 16)));
 #pragma unroll
     for (unsigned i = 0; i < kBlocks / 2; ++i)
       LoadQuantWords16(b.qs + i * 32 + half * 16, raw.low[i]);
@@ -60,19 +61,18 @@ struct KQuantGroup {
     return raw;
   }
 
-  __device__ QuantSub16 Decode(unsigned block) const {
-    const unsigned scale = block & 3;
-    RawWeights<Type> r{};
-    r.d = header.d;
-    r.dmin = header.dmin;
-    r.sc0 = header.scales[scale];
-    r.sc1 = header.scales[scale + 4];
-    r.sc2 = header.scales[scale + 8];
-    r.sub = block * 2;
-    __builtin_memcpy(r.low, low[block / 2], sizeof(r.low));
-    if constexpr (Type == core::GgmlType::kQ5_K)
-      __builtin_memcpy(r.high, high, sizeof(r.high));
-    return DecodeRaw(r);
+  __device__ QuantSub16 Decode(unsigned block, unsigned half) const {
+    const unsigned shift = (block & 3) * 8;
+    const float own =
+        delta * KScale((scales >> shift) & 255, upper >> shift, block);
+    const float peer = __builtin_bit_cast(
+        float, XorLane(__builtin_bit_cast(unsigned, own), 16));
+    QuantSub16 out;
+    out.scale = half ? peer : own;
+    out.offset = half ? own : peer;
+    DecodeAffineCodes<Type == core::GgmlType::kQ5_K>(block, low[block / 2],
+                                                     high, out);
+    return out;
   }
 };
 
@@ -115,12 +115,8 @@ struct Weights {
       if constexpr (Type == core::GgmlType::kQ5_1)
         DecodeFiveBitRow(raw, h, group);
       else
-        group = raw.Decode(block);
-      HalfFragment values;
-#pragma unroll
-      for (unsigned j = 0; j < 16; ++j)
-        values[j] = _Float16(group.scale * group.q[j] - group.offset);
-      return values;
+        group = raw.Decode(block, h);
+      return DecodeHalfAffine(group);
     }
   }
 };

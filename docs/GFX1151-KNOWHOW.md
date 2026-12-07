@@ -6690,3 +6690,17 @@ activation and affine decode changes together use 0 bytes of routed
 scratch and add 256 bytes of LDS per block. At 128 rows, paired Q4_K
 and single Q5_K change from 165/176 to 151/162 VGPRs. The launch and
 K16 accumulation order are unchanged.
+
+The routed K-quant decode assigns the scale and minimum to opposite
+half-waves and exchanges one F32 coefficient per lane per K32. The shared
+packed byte-to-half conversion feeds the F32 affine expression for Q4_K,
+Q5_K and Q5_1. Rounding either K-quant coefficient to F16 first can
+overflow or destroy cancellation. Q5_1 also expands four high bits at a
+time, using the same packed extractor for the signed Q5_0 format.
+Compared with control, static VALU instruction counts for the paired
+Q4_K and single Q5_K/Q5_1 128-row code objects change from
+2,273/2,043/1,320 to 2,226/2,047/1,254 across both routed changes.
+The host ran the routed kernel body against the independent F32
+reference with half-rounded operands and found zero absolute and
+relative L2 error for Q4_K, Q5_K, Q5_1 and Q8_0. Model-level quality,
+actual bank conflict rates and prefill throughput await GPU measurement.
