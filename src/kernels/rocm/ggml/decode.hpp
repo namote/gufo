@@ -269,31 +269,27 @@ struct QuantSub16 {
   float offset;
 };
 
-// Keep the affine arithmetic in F32. Rounding d*scale or dmin*min to
-// half can lose the entire result when the two terms nearly cancel.
-template<bool Signed = false>
+// Center the unsigned affine codes before rounding their scale and residual.
+template<core::GgmlType Type>
 __device__ __forceinline__ auto DecodeHalfAffine(const QuantSub16& weight) {
-  using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
-  using FloatPair = float __attribute__((ext_vector_type(2)));
+  using core::GgmlType;
   using Halves = _Float16 __attribute__((ext_vector_type(16)));
-  HalfPair values[8];
-  const auto convert = [&](__half2 pair) {
-    const auto q =
-        __builtin_convertvector(__builtin_bit_cast(HalfPair, pair), FloatPair);
-    if constexpr (Signed)
-      return HalfPair{static_cast<_Float16>(__fsub_rn(
-                          __fmul_rn(q[0], weight.scale), weight.offset)),
-                      static_cast<_Float16>(__fsub_rn(
-                          __fmul_rn(q[1], weight.scale), weight.offset))};
-    else
-      return __builtin_convertvector(q * weight.scale - weight.offset,
-                                     HalfPair);
+  constexpr bool affine = Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K ||
+                          Type == GgmlType::kQ5_1;
+  const float s = weight.scale, o = weight.offset;
+  const float c = affine && s != 0 ? fminf(fmaxf(rintf(o / s), 0), 1023) : 0;
+  const auto splat = [](float x) {
+    return __half2half2(__float2half_rn(fminf(fmaxf(x, -65504), 65504)));
   };
+  const auto scale = splat(s), residual = splat(affine ? fmaf(c, s, -o) : 0);
+  const unsigned bias = ((affine ? 0xe400U : 0xe480U) + unsigned(c)) * 0x10001U;
+  __half2 values[8];
 #pragma unroll
-  for (unsigned i = 0; i < 4; ++i) {
-    values[2 * i] = convert(ByteCodePair<Signed, false>(weight.w[i]));
-    values[2 * i + 1] = convert(ByteCodePair<Signed, true>(weight.w[i]));
-  }
+  for (unsigned i = 0; i < 8; ++i)
+    values[i] =
+        __hfma2(i % 2 ? ByteCodePair<!affine, true>(weight.w[i / 2], bias)
+                      : ByteCodePair<!affine, false>(weight.w[i / 2], bias),
+                scale, residual);
   return __builtin_bit_cast(Halves, values);
 }
 
@@ -407,6 +403,8 @@ __device__ inline void DecodeFiveBitRow(const Block& block, unsigned half,
   constexpr bool affine = requires { block.minimum; };
   if constexpr (affine)
     out.offset = -__half2float(__ushort_as_half(block.minimum));
+  else
+    out.offset = 0;
 #pragma unroll
   for (unsigned i = 0; i < 4; ++i) {
     std::uint32_t low;

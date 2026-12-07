@@ -7259,3 +7259,58 @@ loop. The matched run must check that estimate and wide-token occupancy.
   HcMixQ8Fused 336 → 354 ms (P=16 N=64). Reverted.
 - Kept 10o indexed K-quant scale decode and F32 affine accumulation:
   decode RowGemm 1,677 → 1,666 ms.
+
+### 10q Centered packed F16 GGML weights
+
+The existing routed and dense FP16 kernels share the GGML operand decoder.
+For Q4_K, Q5_K and Q5_1 it centers the integer codes at
+`clamp(rint(o/s), 0, 1023)` (`0` when `s = 0`) and forms the residual
+`c*s - o` in F32. The packed byte conversion folds the center into its
+F16 addition. Each decoded pair uses one byte permutation, one packed
+addition and one packed FMA. This replaces the F32 affine per pair
+without adding a launch. Signed formats use the same decoder with
+zero center and residual. Indexed RowGemm still uses the F32 row dot.
+
+Claude's CPU scan of the Flash-Next UD-Q4_K_XL checkpoint covered 308
+million Q4_K blocks (max `d*sc = 0.1224`, max `dmin*m = 1.203`) and
+1.13 billion Q5_1 blocks (max `31*d = 1.089`, max `|m| = 0.695`).
+The F16 coefficient conversions clamp to ±65,504. The former
+overflow/cancellation fixture (`s = o = 129024`, `q = 1`) yields zero.
+The clamp protects the coefficients. Extreme valid encodings outside
+the scan can still lose accuracy or overflow in the F16 FMA. For
+example, `s = 129024, o = 64512, q = 1` gives 992 versus F32 64512, and
+`s = 41236, o = 642800, q = 14` gives −Inf versus F32 −65496.
+
+The previous host operand check allowed zero error relative to the
+F32 formula rounded to half. The in-range weight allowance is now
+`2 * ulp_f16(|w_f32|) + 2^-24` against the independent F32 definition.
+It accounts for rounding both coefficients and the packed FMA result
+before WMMA. The routed operator reference propagates this weight
+allowance through the dot and retains the accumulation and epilogue
+allowances. The 10p trial's relative `2^-10` bound rejected the case
+`−9.55859375 → −9.546875`, which is within the new bound.
+
+On the CPU, 23.04 million independently dequantized synthetic weights
+passed. The largest fractions of the bound were 0.8594 for Q4_K,
+0.8437 for Q5_K, 0.5000 for Q5_1 and 0.2500 for signed Q5_0. Ten
+simulated routed cases (including ragged buckets, paired and gated
+output) had relative L2 error of 0.000189–0.000488 against the F32 dot.
+A separate peer screen covered 46.83 million finite near-cancellation
+cases with a maximum bound fraction of 0.8711. Q5_0 is covered by the
+operand test and currently has no half-GEMM dispatch.
+
+In the pinned 128-row routed builds, static VALU sites rose from 2,117
+to 2,258 for paired Q4_K, from 1,855 to 2,006 for single Q5_K, and from
+1,113 to 1,133 for single Q5_1. The centered coefficients add work
+outside the packed pair evaluation. Q4_K pair code grew from 27,952
+to 29,100 bytes, and Q5_1 down code from 16,064 to 16,204 bytes. These
+two instances use 151 VGPRs and zero scratch in both builds. An early
+reciprocal-based center screen compiled to 28,500 and 16,140 bytes
+respectively, with the same VGPRs and scratch. The candidate uses F32
+division to preserve the requested center rounding. The two indexed
+Q4_K/Q5_1 paths retain their previous device code.
+
+The candidate targets the gap against production `1700ab736`
+(462 → 534 ms for routed Q4_K gate/up and 287 → 357 ms for routed
+Q5_1 down in serial pp2048). GPU timings, model KL/greedy and the
+net-gain decision are pending the combined pass.

@@ -36,8 +36,8 @@ bool Project(q::WeightType type, const void* w, const void* x, const int* ids,
       k, ggml::ExpertRows(tokens, experts, used, ids), input, nullptr);
 }
 
-// The stored half weights and half activations enter each WMMA product.
-// Account for F32 accumulation plus the final F16 conversion in the epilogue.
+// Bound the packed affine operands against the F32 definition before adding
+// the accumulation error. Q8_0 still rounds its F32 weights directly to F16.
 gufo::test::Q8Reference HalfDot(q::WeightType fmt,
                                 const std::vector<uint8_t>& bytes, size_t row,
                                 std::span<const __half> x,
@@ -46,14 +46,25 @@ gufo::test::Q8Reference HalfDot(q::WeightType fmt,
   const auto stride = gufo::quant::QuantizedRowBytes(type, x.size());
   gufo::quant::Dequantize(type, bytes.data() + row * stride, w.data(),
                           x.size());
+  const bool affine = fmt == q::WeightType::kQ4_K ||
+                      fmt == q::WeightType::kQ5_K ||
+                      fmt == q::WeightType::kQ5_1;
   float dot = 0;
-  double mag = 0;
+  double mag = 0, decode_error = 0;
   for (size_t j = 0; j < x.size(); ++j) {
-    const float a = __half2float(x[j]), b = __half2float(__float2half(w[j]));
+    const float a = __half2float(x[j]);
+    const float b = affine ? w[j] : __half2float(__float2half(w[j]));
+    if (affine) {
+      const int exp = std::ilogb(std::max(std::abs(b), 0x1p-14f));
+      decode_error +=
+          std::abs(double(a)) * (std::ldexp(2., exp - 10) + 0x1p-24);
+    }
     dot = std::fma(a, b, dot);
     mag += std::abs(double(a) * b);
   }
-  return {dot, (8 + x.size()) * std::numeric_limits<float>::epsilon() * mag};
+  return {dot, decode_error + (8 + x.size()) *
+                                  std::numeric_limits<float>::epsilon() *
+                                  (mag + decode_error)};
 }
 bool HalfCovers(gufo::test::Q8Reference ref, __half h) {
   ref.error += (std::abs(ref.value) + ref.error) * 0x1p-11 + 0x1p-25;

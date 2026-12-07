@@ -15,9 +15,9 @@ struct Q8_0Block {
 static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
 template<bool Signed, bool Upper>
-__device__ __forceinline__ __half2 ByteCodePair(unsigned codes) {
+__device__ __forceinline__ __half2 ByteCodePair(
+    unsigned codes, unsigned bias = Signed ? 0xe480e480U : 0xe400e400U) {
   constexpr unsigned selectors = Upper ? 0x03070206U : 0x01050004U;
-  constexpr unsigned bias = Signed ? 0xe480e480U : 0xe400e400U;
   const unsigned u = Signed ? codes ^ 0x80808080U : codes;
   // Insert bytes into the mantissa at 1024, where the F16 ULP is one.
   const auto bits = __builtin_amdgcn_perm(u, 0x64646464U, selectors);
