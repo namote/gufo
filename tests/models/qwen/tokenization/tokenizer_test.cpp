@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/text/byte_bpe.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 
 using gufo::tokenization::kEndOfText;
@@ -410,6 +411,20 @@ void TestAddedTokenMergeOverride() {
          "added-token priority applies to the byte-level merge result");
 }
 
+void TestBatchedByteBpe() {
+  using gufo::tokenization::ByteBpe;
+  ByteBpe bpe;
+  const ByteBpe::Vocabulary vocab{{"aba", 1}, {"abab", 2}};
+  const std::vector<ByteBpe::Pair> pairs{{"ab", "a"}, {"a", "b"}, {"ab", "ab"}};
+  Expect(bpe.Load(vocab, pairs), "byte merge table loads");
+  std::vector<std::uint32_t> ids;
+  Expect(bpe.EncodePiece("abab", &ids) && ids == std::vector<std::uint32_t>{2},
+         "all current occurrences merge before newly eligible pairs");
+  ids.clear();
+  Expect(bpe.EncodePiece("aba", &ids) && ids == std::vector<std::uint32_t>{1},
+         "symbols need vocabulary IDs only after the last merge");
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +437,7 @@ int main() {
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
   TestAddedTokenMergeOverride();
+  TestBatchedByteBpe();
   std::cout << "All QwenTokenizer tests passed successfully!\n";
   return 0;
 }

@@ -312,6 +312,7 @@ add_library(gufo_core STATIC
   src/core/media/audio.cpp
   src/core/text/text_model_runner.cpp
   src/core/text/tokenizer_metadata.cpp
+  src/core/text/byte_bpe.cpp
   src/core/text/component_text_cache.cpp
   src/core/text/component_text_cache_capture.cpp
   src/core/text/component_text_cache_frontier.cpp

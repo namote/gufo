@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/text/ranked_bpe.hpp"
+
 namespace gufo::models::embedding_gemma2 {
 
 /// Gemma SentencePiece-style BPE tokenizer for EmbeddingGemma 2. It reproduces
@@ -59,10 +61,7 @@ public:
 private:
   Tokenizer() = default;
 
-  struct Merge {
-    std::uint32_t rank{0};
-    std::uint32_t new_id{0};
-  };
+  using Merge = tokenization::MergeRule;
 
   // U+2581 LOWER ONE EIGHTH BLOCK, the replacement for every ASCII space.
   static constexpr std::string_view kSpaceSymbol = "\xE2\x96\x81";

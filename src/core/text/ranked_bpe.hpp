@@ -11,7 +11,9 @@ struct MergeRule {
   uint32_t rank, token;
 };
 
-template<class Find>
+enum class RankedMergeMode { kSingle, kBatchRank };
+
+template<RankedMergeMode mode = RankedMergeMode::kSingle, class Find>
 std::vector<uint32_t> MergeRanked(std::vector<uint32_t> word_tokens,
                                   uint32_t invalid, Find find) {
   using TokenId = uint32_t;
@@ -57,17 +59,14 @@ std::vector<uint32_t> MergeRanked(std::vector<uint32_t> word_tokens,
     offer(i, i + 1);
   }
 
-  while (!candidates.empty()) {
-    const Candidate best = candidates.top();
-    candidates.pop();
+  const auto apply = [&](const Candidate& best) {
     const std::size_t right = following[best.index];
     if (word_tokens[best.index] != best.left || right == kNoSymbol ||
-        word_tokens[right] != best.right) {
-      continue;  // A neighbouring merge already replaced this pair.
-    }
+        word_tokens[right] != best.right)
+      return true;  // A neighbouring merge already replaced this pair.
 
     if (best.result == invalid)
-      break;
+      return false;
     word_tokens[best.index] = best.result;
     const std::size_t after = following[right];
     following[best.index] = after;
@@ -81,6 +80,35 @@ std::vector<uint32_t> MergeRanked(std::vector<uint32_t> word_tokens,
     }
     if (after != kNoSymbol) {
       offer(best.index, after);
+    }
+    return true;
+  };
+
+  std::vector<Candidate> batch;
+  while (!candidates.empty()) {
+    const Candidate best = candidates.top();
+    candidates.pop();
+    if constexpr (mode == RankedMergeMode::kBatchRank) {
+      // This merge table assigns a distinct rank to each pair. Apply all
+      // current occurrences before any newly eligible pair can run.
+      batch.clear();
+      while (!candidates.empty() && candidates.top().rank == best.rank) {
+        batch.push_back(candidates.top());
+        candidates.pop();
+      }
+    }
+    if (!apply(best))
+      break;
+    if constexpr (mode == RankedMergeMode::kBatchRank) {
+      bool valid = true;
+      for (const auto& candidate : batch) {
+        if (!apply(candidate)) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid)
+        break;
     }
   }
 

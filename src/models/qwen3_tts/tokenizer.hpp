@@ -1,13 +1,14 @@
 #ifndef GUFO_MODELS_QWEN3_TTS_TOKENIZER_HPP_
 #define GUFO_MODELS_QWEN3_TTS_TOKENIZER_HPP_
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "src/core/text/byte_bpe.hpp"
 
 namespace gufo::models::qwen3_tts {
 
@@ -38,7 +39,7 @@ public:
                                            std::string* error = nullptr) const;
 
   [[nodiscard]] std::size_t vocabulary_size() const noexcept {
-    return vocab_.size() + added_tokens_.size();
+    return base_vocabulary_size_ + added_tokens_.size();
   }
 
 private:
@@ -50,15 +51,11 @@ private:
   [[nodiscard]] bool EncodePlain(std::string_view text,
                                  std::vector<std::uint32_t>* ids,
                                  std::string* error) const;
-  [[nodiscard]] bool ApplyBpe(std::string_view piece,
-                              std::vector<std::uint32_t>* ids,
-                              std::string* error) const;
 
-  std::unordered_map<std::string, std::uint32_t> vocab_;
-  std::unordered_map<std::string, std::uint32_t> merge_ranks_;
   std::unordered_map<std::string, std::uint32_t> added_tokens_;
   std::vector<AddedToken> added_alternatives_;
-  std::array<std::string, 256> byte_encoder_;
+  tokenization::ByteBpe bpe_;
+  std::size_t base_vocabulary_size_{0};
 };
 
 }  // namespace gufo::models::qwen3_tts

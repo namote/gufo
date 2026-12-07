@@ -11,17 +11,16 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <optional>
 #include <utility>
 
 #include "src/core/json_file.hpp"
+#include "src/core/text/byte_alphabet.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
 
 constexpr std::size_t kMaximumTokenizerBytes = 32U << 20U;
-constexpr char kPairSeparator = '\0';
 
 struct Codepoint {
   std::uint32_t value{0};
@@ -42,26 +41,6 @@ const json::Value& RequireField(const json::Value& object,
     throw std::runtime_error("missing tokenizer field " + std::string(name));
   }
   return *value;
-}
-
-std::string AppendCodepoint(std::uint32_t value) {
-  std::string output;
-  if (value <= 0x7FU) {
-    output.push_back(static_cast<char>(value));
-  } else if (value <= 0x7FFU) {
-    output.push_back(static_cast<char>(0xC0U | (value >> 6U)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  } else if (value <= 0xFFFFU) {
-    output.push_back(static_cast<char>(0xE0U | (value >> 12U)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 6U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  } else {
-    output.push_back(static_cast<char>(0xF0U | (value >> 18U)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 12U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 6U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  }
-  return output;
 }
 
 bool DecodeUtf8(std::string_view text, std::vector<Codepoint>* output,
@@ -278,29 +257,6 @@ bool Pretokenize(std::string_view input, std::vector<std::string>* pieces,
   return true;
 }
 
-std::string PairKey(std::string_view left, std::string_view right) {
-  std::string key;
-  key.reserve(left.size() + right.size() + 1);
-  key.append(left);
-  key.push_back(kPairSeparator);
-  key.append(right);
-  return key;
-}
-
-std::vector<std::string> SplitCodepoints(std::string_view text) {
-  std::vector<Codepoint> points;
-  std::string unused;
-  if (!DecodeUtf8(text, &points, &unused)) {
-    throw std::runtime_error("tokenizer contains invalid UTF-8");
-  }
-  std::vector<std::string> result;
-  result.reserve(points.size());
-  for (const Codepoint& point : points) {
-    result.emplace_back(text.substr(point.begin, point.end - point.begin));
-  }
-  return result;
-}
-
 bool OptionalFalse(const json::Value& object, std::string_view name) {
   const json::Value* value = object.find(name);
   return value == nullptr || (value->is_bool() && !value->as_bool());
@@ -308,7 +264,8 @@ bool OptionalFalse(const json::Value& object, std::string_view name) {
 
 }  // namespace
 
-void Tokenizer::ValidatePinnedContract(const Tokenizer& tokenizer) {
+void Tokenizer::ValidatePinnedContract(const Tokenizer& tokenizer,
+                                       std::size_t base_vocabulary_size) {
   static constexpr std::array<std::pair<std::string_view, std::uint32_t>, 14>
       kSpecials = {{
           {tokenization::kEndOfText, 151643},
@@ -326,7 +283,7 @@ void Tokenizer::ValidatePinnedContract(const Tokenizer& tokenizer) {
           {tokenization::kImagePad, 151655},
           {tokenization::kVideoPad, 151656},
       }};
-  if (tokenizer.vocab_.size() != kBaseVocabularySize ||
+  if (base_vocabulary_size != kBaseVocabularySize ||
       tokenizer.vocabulary_size() != kTokenizerVocabularySize) {
     throw std::runtime_error("pinned H3 tokenizer vocabulary size mismatch");
   }
@@ -363,6 +320,7 @@ bool Tokenizer::Load(const std::filesystem::path& path,
     }
 
     Tokenizer tokenizer;
+    tokenization::ByteBpe::Vocabulary vocabulary;
     std::uint32_t maximum_id = 0;
     for (const auto& [symbol, identifier] :
          RequireField(model, "vocab").require_object()) {
@@ -371,13 +329,13 @@ bool Tokenizer::Load(const std::filesystem::path& path,
         throw std::runtime_error("tokenizer vocabulary ID is out of range");
       }
       const auto id = static_cast<std::uint32_t>(parsed);
-      if (!tokenizer.vocab_.emplace(symbol, id).second) {
+      if (!vocabulary.emplace(symbol, id).second) {
         throw std::runtime_error("duplicate tokenizer vocabulary symbol");
       }
       maximum_id = std::max(maximum_id, id);
     }
 
-    std::uint32_t rank = 0;
+    std::vector<tokenization::ByteBpe::Pair> pairs;
     for (const json::Value& entry :
          RequireField(model, "merges").require_array()) {
       std::string left;
@@ -398,11 +356,10 @@ bool Tokenizer::Load(const std::filesystem::path& path,
         left = pair[0].require_string();
         right = pair[1].require_string();
       }
-      if (left.empty() || right.empty() ||
-          !tokenizer.merge_ranks_.emplace(PairKey(left, right), rank).second) {
-        throw std::runtime_error("invalid or duplicate tokenizer merge");
-      }
-      ++rank;
+      pairs.emplace_back(std::move(left), std::move(right));
+    }
+    if (!tokenizer.bpe_.Load(vocabulary, pairs)) {
+      throw std::runtime_error("invalid or duplicate tokenizer merge");
     }
 
     const json::Value* added_value = root.find("added_tokens");
@@ -436,7 +393,7 @@ bool Tokenizer::Load(const std::filesystem::path& path,
     tokenizer.inverse_added_.resize(static_cast<std::size_t>(maximum_id) + 1);
     tokenizer.inverse_added_present_.resize(
         static_cast<std::size_t>(maximum_id) + 1, false);
-    for (const auto& [symbol, id] : tokenizer.vocab_) {
+    for (const auto& [symbol, id] : vocabulary) {
       if (tokenizer.inverse_vocab_present_[id]) {
         throw std::runtime_error("duplicate tokenizer vocabulary ID");
       }
@@ -458,18 +415,8 @@ bool Tokenizer::Load(const std::filesystem::path& path,
                         return left.content < right.content;
                       });
 
-    tokenizer.byte_decoder_.fill(-1);
-    std::uint32_t extra = 0;
-    for (std::uint32_t byte = 0; byte < 256; ++byte) {
-      const bool visible = (byte >= '!' && byte <= '~') ||
-                           (byte >= 0xA1U && byte <= 0xACU) ||
-                           (byte >= 0xAEU && byte <= 0xFFU);
-      const std::uint32_t codepoint = visible ? byte : 256U + extra++;
-      tokenizer.byte_encoder_[byte] = AppendCodepoint(codepoint);
-      tokenizer.byte_decoder_[codepoint] = static_cast<std::int16_t>(byte);
-    }
     if (options.require_pinned_h3_contract) {
-      ValidatePinnedContract(tokenizer);
+      ValidatePinnedContract(tokenizer, vocabulary.size());
     }
     *output = std::move(tokenizer);
     return true;
@@ -480,61 +427,6 @@ bool Tokenizer::Load(const std::filesystem::path& path,
   }
 }
 
-bool Tokenizer::ApplyBpe(std::string_view piece,
-                         std::vector<std::uint32_t>* ids,
-                         std::string* error) const {
-  std::string encoded;
-  for (const unsigned char byte : piece) {
-    encoded.append(byte_encoder_[byte]);
-  }
-  std::vector<std::string> symbols;
-  try {
-    symbols = SplitCodepoints(encoded);
-  } catch (const std::exception& exception) {
-    SetError(error, exception.what());
-    return false;
-  }
-  while (symbols.size() > 1) {
-    std::optional<std::uint32_t> best_rank;
-    std::size_t best = 0;
-    for (std::size_t index = 0; index + 1 < symbols.size(); ++index) {
-      const auto found =
-          merge_ranks_.find(PairKey(symbols[index], symbols[index + 1]));
-      if (found != merge_ranks_.end() &&
-          (!best_rank.has_value() || found->second < *best_rank)) {
-        best_rank = found->second;
-        best = index;
-      }
-    }
-    if (!best_rank.has_value()) {
-      break;
-    }
-    const std::string left = symbols[best];
-    const std::string right = symbols[best + 1];
-    std::vector<std::string> merged;
-    merged.reserve(symbols.size() - 1);
-    for (std::size_t index = 0; index < symbols.size();) {
-      if (index + 1 < symbols.size() && symbols[index] == left &&
-          symbols[index + 1] == right) {
-        merged.push_back(left + right);
-        index += 2;
-      } else {
-        merged.push_back(std::move(symbols[index++]));
-      }
-    }
-    symbols = std::move(merged);
-  }
-  for (const std::string& symbol : symbols) {
-    const auto found = vocab_.find(symbol);
-    if (found == vocab_.end()) {
-      SetError(error, "BPE symbol is absent from vocabulary");
-      return false;
-    }
-    ids->push_back(found->second);
-  }
-  return true;
-}
-
 bool Tokenizer::EncodePlain(std::string_view text,
                             std::vector<std::uint32_t>* ids,
                             std::string* error) const {
@@ -543,7 +435,8 @@ bool Tokenizer::EncodePlain(std::string_view text,
     return false;
   }
   for (const std::string& piece : pieces) {
-    if (!ApplyBpe(piece, ids, error)) {
+    if (!bpe_.EncodePiece(piece, ids)) {
+      SetError(error, "BPE symbol is absent from vocabulary");
       return false;
     }
   }
@@ -640,13 +533,14 @@ bool Tokenizer::Decode(const std::vector<std::uint32_t>& ids, std::string* text,
       SetError(error, "invalid byte-level token");
       return false;
     }
+    const auto& alphabet = tokenization::ByteAlphabet::Get().bytes;
     for (const Codepoint& point : points) {
-      if (point.value >= byte_decoder_.size() ||
-          byte_decoder_[point.value] < 0) {
+      const auto byte = alphabet.find(point.value);
+      if (byte == alphabet.end()) {
         SetError(error, "invalid byte-level token");
         return false;
       }
-      bytes.push_back(static_cast<char>(byte_decoder_[point.value]));
+      bytes.push_back(static_cast<char>(byte->second));
     }
   }
   flush();

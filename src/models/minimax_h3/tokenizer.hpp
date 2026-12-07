@@ -1,13 +1,14 @@
 #ifndef GUFO_MODELS_MINIMAX_H3_TOKENIZER_HPP_
 #define GUFO_MODELS_MINIMAX_H3_TOKENIZER_HPP_
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "src/core/text/byte_bpe.hpp"
 
 namespace gufo::minimax_h3 {
 
@@ -54,21 +55,16 @@ private:
   [[nodiscard]] bool EncodePlain(std::string_view text,
                                  std::vector<std::uint32_t>* ids,
                                  std::string* error) const;
-  [[nodiscard]] bool ApplyBpe(std::string_view piece,
-                              std::vector<std::uint32_t>* ids,
-                              std::string* error) const;
-  static void ValidatePinnedContract(const Tokenizer& tokenizer);
+  static void ValidatePinnedContract(const Tokenizer& tokenizer,
+                                     std::size_t base_vocabulary_size);
 
-  std::unordered_map<std::string, std::uint32_t> vocab_;
   std::vector<std::string> inverse_vocab_;
   std::vector<bool> inverse_vocab_present_;
-  std::unordered_map<std::string, std::uint32_t> merge_ranks_;
   std::unordered_map<std::string, std::uint32_t> added_tokens_;
   std::vector<std::string> inverse_added_;
   std::vector<bool> inverse_added_present_;
   std::vector<AddedToken> added_alternatives_;
-  std::array<std::string, 256> byte_encoder_;
-  std::array<std::int16_t, 324> byte_decoder_{};
+  tokenization::ByteBpe bpe_;
 };
 
 }  // namespace gufo::minimax_h3

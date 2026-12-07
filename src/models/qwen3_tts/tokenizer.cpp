@@ -1,13 +1,12 @@
 #include "src/models/qwen3_tts/tokenizer.hpp"
 
+#include <unicode/utf8.h>
+
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <limits>
-#include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -20,15 +19,8 @@
 namespace gufo::models::qwen3_tts {
 namespace {
 
-constexpr char kPairSeparator = '\0';
 constexpr std::size_t kMaximumVocabularyBytes = 16U << 20U;
 constexpr std::size_t kMaximumTokenizerConfigBytes = 1U << 20U;
-
-struct Codepoint {
-  std::uint32_t value{0};
-  std::size_t begin{0};
-  std::size_t end{0};
-};
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -56,94 +48,15 @@ std::string ReadFile(const std::filesystem::path& path,
   return contents;
 }
 
-std::string AppendCodepoint(std::uint32_t value) {
-  std::string output;
-  if (value <= 0x7FU) {
-    output.push_back(static_cast<char>(value));
-  } else if (value <= 0x7FFU) {
-    output.push_back(static_cast<char>(0xC0U | (value >> 6U)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  } else if (value <= 0xFFFFU) {
-    output.push_back(static_cast<char>(0xE0U | (value >> 12U)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 6U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  } else {
-    output.push_back(static_cast<char>(0xF0U | (value >> 18U)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 12U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | ((value >> 6U) & 0x3FU)));
-    output.push_back(static_cast<char>(0x80U | (value & 0x3FU)));
-  }
-  return output;
-}
-
-bool DecodeUtf8(std::string_view text, std::vector<Codepoint>* output,
-                std::string* error) {
-  output->clear();
-  for (std::size_t index = 0; index < text.size();) {
-    const std::size_t begin = index;
-    const auto first = static_cast<unsigned char>(text[index++]);
-    std::uint32_t value = 0;
-    std::size_t continuation = 0;
-    if (first <= 0x7FU) {
-      value = first;
-    } else if (first >= 0xC2U && first <= 0xDFU) {
-      value = first & 0x1FU;
-      continuation = 1;
-    } else if (first >= 0xE0U && first <= 0xEFU) {
-      value = first & 0x0FU;
-      continuation = 2;
-    } else if (first >= 0xF0U && first <= 0xF4U) {
-      value = first & 0x07U;
-      continuation = 3;
-    } else {
-      SetError(error, "Qwen3-TTS prompt is not valid UTF-8");
+bool IsValidUtf8(std::string_view text) {
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(text.data());
+  for (std::size_t offset = 0; offset < text.size();) {
+    UChar32 codepoint;
+    U8_NEXT(bytes, offset, text.size(), codepoint);
+    if (codepoint < 0)
       return false;
-    }
-    if (continuation > text.size() - index) {
-      SetError(error, "Qwen3-TTS prompt is not valid UTF-8");
-      return false;
-    }
-    for (std::size_t offset = 0; offset < continuation; ++offset) {
-      const auto next = static_cast<unsigned char>(text[index++]);
-      if ((next & 0xC0U) != 0x80U) {
-        SetError(error, "Qwen3-TTS prompt is not valid UTF-8");
-        return false;
-      }
-      value = (value << 6U) | (next & 0x3FU);
-    }
-    if ((continuation == 1 && value < 0x80U) ||
-        (continuation == 2 &&
-         (value < 0x800U || (value >= 0xD800U && value <= 0xDFFFU))) ||
-        (continuation == 3 && (value < 0x10000U || value > 0x10FFFFU))) {
-      SetError(error, "Qwen3-TTS prompt is not valid UTF-8");
-      return false;
-    }
-    output->push_back({value, begin, index});
   }
   return true;
-}
-
-std::string PairKey(std::string_view left, std::string_view right) {
-  std::string key;
-  key.reserve(left.size() + right.size() + 1);
-  key.append(left);
-  key.push_back(kPairSeparator);
-  key.append(right);
-  return key;
-}
-
-std::vector<std::string> SplitCodepoints(std::string_view text) {
-  std::vector<Codepoint> points;
-  std::string error;
-  if (!DecodeUtf8(text, &points, &error)) {
-    throw std::runtime_error("Qwen3-TTS tokenizer contains invalid UTF-8");
-  }
-  std::vector<std::string> result;
-  result.reserve(points.size());
-  for (const Codepoint& point : points) {
-    result.emplace_back(text.substr(point.begin, point.end - point.begin));
-  }
-  return result;
 }
 
 }  // namespace
@@ -164,14 +77,14 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
     }
 
     Tokenizer tokenizer;
+    tokenization::ByteBpe::Vocabulary entries;
     for (const auto& [symbol, identifier] : vocabulary.members()) {
       if (!identifier.is_number()) {
         throw std::runtime_error("vocabulary ID must be numeric");
       }
       const std::size_t parsed = identifier.as_size();
       if (parsed > std::numeric_limits<std::uint32_t>::max() ||
-          !tokenizer.vocab_.emplace(symbol, static_cast<std::uint32_t>(parsed))
-               .second) {
+          !entries.emplace(symbol, static_cast<std::uint32_t>(parsed)).second) {
         throw std::runtime_error("invalid or duplicate vocabulary entry");
       }
     }
@@ -181,21 +94,19 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
       throw std::runtime_error("cannot open " +
                                (model_root / "merges.txt").string());
     }
-    std::uint32_t rank = 0;
+    std::vector<tokenization::ByteBpe::Pair> pairs;
     qwen::ReadQwen2Merges(merges, [&](const std::string& line) {
       const std::size_t separator = line.find(' ');
       if (separator == std::string::npos || separator == 0 ||
           separator + 1 == line.size()) {
         throw std::runtime_error("invalid tokenizer merge entry");
       }
-      if (!tokenizer.merge_ranks_
-               .emplace(PairKey(line.substr(0, separator),
-                                line.substr(separator + 1)),
-                        rank++)
-               .second) {
-        throw std::runtime_error("duplicate tokenizer merge entry");
-      }
+      pairs.emplace_back(line.substr(0, separator), line.substr(separator + 1));
     });
+    if (!tokenizer.bpe_.Load(entries, pairs)) {
+      throw std::runtime_error("duplicate tokenizer merge entry");
+    }
+    tokenizer.base_vocabulary_size_ = entries.size();
 
     const json::Value* decoder = tokenizer_config.find("added_tokens_decoder");
     if (decoder == nullptr || !decoder->is_object()) {
@@ -226,14 +137,6 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
                         return left.content < right.content;
                       });
 
-    std::uint32_t extra = 0;
-    for (std::uint32_t byte = 0; byte < 256; ++byte) {
-      const bool visible = (byte >= '!' && byte <= '~') ||
-                           (byte >= 0xA1U && byte <= 0xACU) ||
-                           (byte >= 0xAEU && byte <= 0xFFU);
-      tokenizer.byte_encoder_[byte] =
-          AppendCodepoint(visible ? byte : 256U + extra++);
-    }
     *output = std::move(tokenizer);
     return true;
   } catch (const std::exception& exception) {
@@ -241,61 +144,6 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
                         std::string(exception.what()));
     return false;
   }
-}
-
-bool Tokenizer::ApplyBpe(std::string_view piece,
-                         std::vector<std::uint32_t>* ids,
-                         std::string* error) const {
-  std::string encoded;
-  for (const unsigned char byte : piece) {
-    encoded.append(byte_encoder_[byte]);
-  }
-  std::vector<std::string> symbols;
-  try {
-    symbols = SplitCodepoints(encoded);
-  } catch (const std::exception& exception) {
-    SetError(error, exception.what());
-    return false;
-  }
-  while (symbols.size() > 1) {
-    std::optional<std::uint32_t> best_rank;
-    std::size_t best = 0;
-    for (std::size_t index = 0; index + 1 < symbols.size(); ++index) {
-      const auto found =
-          merge_ranks_.find(PairKey(symbols[index], symbols[index + 1]));
-      if (found != merge_ranks_.end() &&
-          (!best_rank.has_value() || found->second < *best_rank)) {
-        best_rank = found->second;
-        best = index;
-      }
-    }
-    if (!best_rank.has_value()) {
-      break;
-    }
-    const std::string left = symbols[best];
-    const std::string right = symbols[best + 1];
-    std::vector<std::string> merged;
-    merged.reserve(symbols.size() - 1);
-    for (std::size_t index = 0; index < symbols.size();) {
-      if (index + 1 < symbols.size() && symbols[index] == left &&
-          symbols[index + 1] == right) {
-        merged.push_back(left + right);
-        index += 2;
-      } else {
-        merged.push_back(std::move(symbols[index++]));
-      }
-    }
-    symbols = std::move(merged);
-  }
-  for (const std::string& symbol : symbols) {
-    const auto found = vocab_.find(symbol);
-    if (found == vocab_.end()) {
-      SetError(error, "Qwen3-TTS BPE symbol is absent from vocabulary");
-      return false;
-    }
-    ids->push_back(found->second);
-  }
-  return true;
 }
 
 bool Tokenizer::EncodePlain(std::string_view text,
@@ -309,7 +157,8 @@ bool Tokenizer::EncodePlain(std::string_view text,
     return false;
   }
   for (const std::string& piece : pieces) {
-    if (!ApplyBpe(piece, ids, error)) {
+    if (!bpe_.EncodePiece(piece, ids)) {
+      SetError(error, "Qwen3-TTS BPE symbol is absent from vocabulary");
       return false;
     }
   }
@@ -322,8 +171,8 @@ bool Tokenizer::Encode(std::string_view text, std::vector<std::uint32_t>* ids,
     SetError(error, "Qwen3-TTS token output is required");
     return false;
   }
-  std::vector<Codepoint> validated;
-  if (!DecodeUtf8(text, &validated, error)) {
+  if (!IsValidUtf8(text)) {
+    SetError(error, "Qwen3-TTS prompt is not valid UTF-8");
     return false;
   }
   ids->clear();

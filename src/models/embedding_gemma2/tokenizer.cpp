@@ -1,7 +1,9 @@
 #include "src/models/embedding_gemma2/tokenizer.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <utility>
 
 namespace gufo::models::embedding_gemma2 {
 namespace {
@@ -45,28 +47,6 @@ std::size_t Utf8CharLength(std::string_view text, std::size_t pos) {
     return 1;
   }
   return length;
-}
-
-struct Symbol {
-  std::uint32_t id;
-  std::int32_t prev;
-  std::int32_t next;
-  bool alive;
-};
-
-struct PendingMerge {
-  std::uint32_t rank;
-  std::uint32_t position;
-  std::uint32_t new_id;
-  // The pair this entry was queued for. Comparing it on pop detects stale
-  // entries cheaply.
-  std::uint32_t left_id;
-  std::uint32_t right_id;
-};
-
-// Heap order: smallest rank first, then leftmost position.
-bool MergeAfter(const PendingMerge& a, const PendingMerge& b) {
-  return a.rank != b.rank ? a.rank > b.rank : a.position > b.position;
 }
 
 }  // namespace
@@ -113,87 +93,28 @@ void Tokenizer::EncodeSegment(std::string_view text,
     }
   }
 
-  std::vector<Symbol> symbols;
+  std::vector<std::uint32_t> symbols;
   symbols.reserve(word.size());
-  auto add_symbol = [&symbols](std::uint32_t id) {
-    const auto index = static_cast<std::int32_t>(symbols.size());
-    if (index > 0) {
-      symbols.back().next = index;
-    }
-    symbols.push_back({id, index - 1, -1, true});
-  };
   for (std::size_t i = 0; i < word.size();) {
     const std::size_t length = Utf8CharLength(word, i);
     const std::string_view piece = std::string_view(word).substr(i, length);
     i += length;
     const auto it = ids_.find(piece);
     if (it != ids_.end()) {
-      add_symbol(it->second);
+      symbols.push_back(it->second);
       continue;
     }
     for (const char byte : piece) {
-      add_symbol(byte_tokens_[static_cast<unsigned char>(byte)]);
+      symbols.push_back(byte_tokens_[static_cast<unsigned char>(byte)]);
     }
   }
 
-  // Linked-list BPE. A heap holds candidate merges ordered by rank, then
-  // position. Popping detects stale entries.
-  std::vector<PendingMerge> heap;
-  heap.reserve(symbols.size());
-  for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
-    if (const Merge* merge = FindMerge(symbols[i].id, symbols[i + 1].id)) {
-      heap.push_back({merge->rank, static_cast<std::uint32_t>(i), merge->new_id,
-                      symbols[i].id, symbols[i + 1].id});
-    }
-  }
-  std::make_heap(heap.begin(), heap.end(), MergeAfter);
-  while (!heap.empty()) {
-    std::pop_heap(heap.begin(), heap.end(), MergeAfter);
-    const PendingMerge top = heap.back();
-    heap.pop_back();
-    Symbol& left = symbols[top.position];
-    if (!left.alive || left.next < 0) {
-      continue;
-    }
-    const auto right_index = static_cast<std::size_t>(left.next);
-    const Symbol right = symbols[right_index];
-    if (left.id != top.left_id || right.id != top.right_id) {
-      // The neighbours changed. The entry is still usable only if the new
-      // pair merges into the same token.
-      const Merge* current = FindMerge(left.id, right.id);
-      if (current == nullptr || current->new_id != top.new_id) {
-        continue;
-      }
-    }
-    left.id = top.new_id;
-    left.next = right.next;
-    symbols[right_index].alive = false;
-    if (right.next >= 0) {
-      symbols[static_cast<std::size_t>(right.next)].prev =
-          static_cast<std::int32_t>(top.position);
-    }
-    if (left.prev >= 0) {
-      const Symbol& before = symbols[static_cast<std::size_t>(left.prev)];
-      if (const Merge* merge = FindMerge(before.id, left.id)) {
-        heap.push_back({merge->rank, static_cast<std::uint32_t>(left.prev),
-                        merge->new_id, before.id, left.id});
-        std::push_heap(heap.begin(), heap.end(), MergeAfter);
-      }
-    }
-    if (left.next >= 0) {
-      const Symbol& after = symbols[static_cast<std::size_t>(left.next)];
-      if (const Merge* merge = FindMerge(left.id, after.id)) {
-        heap.push_back(
-            {merge->rank, top.position, merge->new_id, left.id, after.id});
-        std::push_heap(heap.begin(), heap.end(), MergeAfter);
-      }
-    }
-  }
-  for (const Symbol& symbol : symbols) {
-    if (symbol.alive) {
-      out->push_back(symbol.id);
-    }
-  }
+  const auto merged = tokenization::MergeRanked(
+      std::move(symbols), std::numeric_limits<std::uint32_t>::max(),
+      [this](std::uint32_t left, std::uint32_t right) {
+        return FindMerge(left, right);
+      });
+  out->insert(out->end(), merged.begin(), merged.end());
 }
 
 std::vector<std::uint32_t> Tokenizer::Encode(std::string_view text,
