@@ -7,6 +7,7 @@
 #include "src/kernels/rocm/attention/selected.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/kv/cell.hpp"
+#include "src/kernels/rocm/sync.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::attention {
@@ -57,16 +58,6 @@ __device__ inline float BlockMax(float v, float* shared) {
 
 inline unsigned Blocks(std::size_t count) {
   return static_cast<unsigned>((count + kThreads - 1) / kThreads);
-}
-
-// A barrier for kernels whose waves exchange data through LDS only.
-// __syncthreads also waits for every outstanding global load and drops the
-// L0 cache, which serializes register prefetches behind the barrier. The
-// global inputs are read-only here, so completing LDS traffic is enough.
-__device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
-  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-  __builtin_amdgcn_s_barrier();
-  asm volatile("" ::: "memory");
 }
 
 template<WeightType Type>

@@ -297,7 +297,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
   for (std::uint32_t key_start = key_begin; key_start < max_visible;
        key_start += kKeys) {
     // --- stage K from the registers the previous iteration prefetched
-    attention::SyncLds();
+    SyncLds();
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
@@ -306,7 +306,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       *reinterpret_cast<uint4*>(&kv_lds[(key_row * kWmmaKStride) + d8]) =
           k_cur[n];
     }
-    attention::SyncLds();
+    SyncLds();
 
     // --- prefetch the next key tile. Everything below covers its latency.
     const std::uint32_t next_start = key_start + kKeys;
@@ -331,7 +331,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
       }
     }
-    attention::SyncLds();
+    SyncLds();
 
     // --- online softmax: kSoftmaxLanes threads per query row ---
     {
@@ -389,7 +389,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       if (seg == 0)
         row_scale[rg] = prior_scale;
     }
-    attention::SyncLds();
+    SyncLds();
 
     // The unpacked path shares each scale across both dimension tiles. Packed
     // V instead rescales immediately before PV, shortening register lifetimes
@@ -431,7 +431,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
           kv_lds[((v_slice + (j * 8) + i) * kVtStride) + v_key] = packed[i];
         }
       }
-      attention::SyncLds();
+      SyncLds();
     }
 
     // --- O += P V ---
@@ -539,7 +539,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     row_max[tid / kSoftmaxLanes] = running_max;
     row_sum[tid / kSoftmaxLanes] = running_sum;
   }
-  attention::SyncLds();
+  SyncLds();
 
   // --- epilogue ---
 #pragma unroll

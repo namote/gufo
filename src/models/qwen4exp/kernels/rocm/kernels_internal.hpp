@@ -68,7 +68,6 @@ __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
 }
 
 using hip::attention::Blocks;
-using hip::attention::SyncLds;
 
 using ::gufo::hip::Q8_0Block;
 
