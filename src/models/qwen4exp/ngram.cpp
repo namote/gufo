@@ -97,23 +97,16 @@ NgramTable::~NgramTable() {
 std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
-  // IQ4_NL: 32 weights in 18 bytes; Q8_0: 32 weights in 34 bytes (fp16 scale
-  // and 32 int8); BF16: one weight in 2 bytes.
-  const bool blocked =
-      type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ8_0;
-  const std::size_t block = blocked ? 32 : 1;
-  const std::size_t block_bytes = type == core::GgmlType::kIQ4_NL ? 18
-                                  : type == core::GgmlType::kQ8_0 ? 34
-                                                                  : 2;
-  if ((!blocked && type != core::GgmlType::kBF16) || row_dim == 0 ||
-      row_dim % block != 0) {
+  const auto* layout = core::weights::ResolveNgramRow(type, row_dim);
+  if (!layout) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported n-gram table format";
     }
     return nullptr;
   }
-  auto t = Prepare(file, file_offset, rows, row_dim, type,
-                   row_dim / block * block_bytes, error_msg);
+  auto t =
+      Prepare(file, file_offset, rows, row_dim, layout->decode,
+              std::size_t{row_dim / layout->block} * layout->bytes, error_msg);
   if (t)
     t->Start();
   return t;
@@ -121,10 +114,10 @@ std::unique_ptr<NgramTable> NgramTable::Open(
 
 std::unique_ptr<NgramTable> NgramTable::Prepare(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
-    std::uint32_t row_dim, core::GgmlType type, std::size_t row_bytes,
-    std::string* error_msg) {
+    std::uint32_t row_dim, core::weights::NgramRowDecoder decode,
+    std::size_t row_bytes, std::string* error_msg) {
   std::unique_ptr<NgramTable> t(new NgramTable());
-  t->type_ = type;
+  t->decode_ = decode;
   t->row_dim_ = row_dim;
   t->row_bytes_ = row_bytes;
   t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
@@ -165,8 +158,8 @@ std::unique_ptr<NgramTable> NgramTable::ForModel(
     const ModelWeights& weights, std::string* error_msg) {
   if (reader.GetMetadataBool(quant::exl3::kNativeKey).value_or(false))
     try {
-      return OpenExl3(Exl3Ngram::PackFiles(model_path), weights.config,
-                      error_msg);
+      return OpenExl3(quant::exl3::NgramTable::PackFiles(model_path),
+                      weights.config, error_msg);
     } catch (const std::exception& e) {
       if (error_msg)
         *error_msg = e.what();
@@ -177,16 +170,31 @@ std::unique_ptr<NgramTable> NgramTable::ForModel(
               t.rows, weights.config.ple_head_dim, t.type, error_msg);
 }
 
+void ValidateNativeNgram(const quant::exl3::NgramTable& native,
+                         const Config& config) {
+  if (config.ple_layer < 0 ||
+      config.ple_heads > config.ple_head_offsets.size() ||
+      config.ple_ngram_size > config.ple_multipliers.size())
+    throw std::invalid_argument("model and table hash geometry differ");
+  native.Validate(
+      "model.language_model.layers." + std::to_string(config.ple_layer) +
+          ".ple.ple_embedding.ngram_embedding",
+      config.ple_rows, config.ple_head_dim,
+      std::span(config.ple_head_offsets).first(config.ple_heads),
+      std::span(config.ple_head_vocab).first(config.ple_heads),
+      std::span(config.ple_multipliers).first(config.ple_ngram_size));
+}
+
 std::unique_ptr<NgramTable> NgramTable::OpenExl3(
     std::span<const std::filesystem::path> files, const Config& config,
     std::string* error_msg) {
   try {
-    auto native = Exl3Ngram::Open(files);
-    native.Validate(config);
+    auto native = quant::exl3::NgramTable::Open(files, Config::kMaxPleHeads);
+    ValidateNativeNgram(native, config);
     // The table owns the file descriptor before the temporary mapping is
     // released. Its geometry is final before the readers start.
     auto table = Prepare(native.files.front().PlatformHandle(), 0,
-                         config.ple_rows, native.dim, core::GgmlType::kBF16,
+                         config.ple_rows, native.dim, nullptr,
                          2 * (1 + std::size_t{native.dim} * native.bits / 16),
                          error_msg);
     if (!table)
@@ -257,13 +265,8 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
       const float value = product + head_bias_[head * row_dim_ + i];
       dst[i] = quant::exl3::HalfToDouble(quant::exl3::HalfFromDouble(value));
     }
-  } else if (type_ == core::GgmlType::kIQ4_NL) {
-    gufo::quant::DequantizeIQ4_NL(src, dst, row_dim_);
-  } else if (type_ == core::GgmlType::kQ8_0) {
-    gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else {
-    core::weights::DecodeRowsF32(core::GgmlType::kBF16, src, row_bytes_, 1,
-                                 row_dim_, dst);
+    decode_(src, dst, row_dim_);
   }
 }
 

@@ -89,13 +89,14 @@ bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
       std::vector<std::uint16_t> svh(std::size_t{pairs} * t.out);
       for (std::uint32_t e = 0; e < pairs; ++e) {
         if (w->exl3[e].n != t.out || w->exl3[e].svh == nullptr) {
-          AssignError(detail, what + ": EXL3 expert output width differs");
+          AssignError(detail,
+                      what + ": compressed expert output width differs");
           return false;
         }
         if (!Check(
                 hipMemcpy(svh.data() + std::size_t{e} * t.out, w->exl3[e].svh,
                           t.out * sizeof(std::uint16_t), hipMemcpyDeviceToHost),
-                "EXL3 svh download", detail))
+                "output scales download", detail))
           return false;
       }
       folded = t.b;

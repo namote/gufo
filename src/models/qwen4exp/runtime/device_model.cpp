@@ -21,9 +21,9 @@
 #include "src/core/quant/exl3/experts.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/reencode.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/draft_prefix.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
 
@@ -441,11 +441,11 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     return false;
   };
   if (output_.empty() || output_.rows == 0 ||
-      (output_.exl3 == nullptr && output_bytes_ % output_.rows != 0))
+      (output_.has_rows() && output_bytes_ % output_.rows != 0))
     return fail("draft vocabulary needs a row-addressable output head");
   if (prefix_rows == 0 || prefix_rows >= config_.GenerationVocabSize())
     return fail("draft vocabulary prefix must leave rows out");
-  if (output_.exl3 != nullptr && prefix_rows % 128 != 0)
+  if (prefix_rows % output_.RowAlignment() != 0)
     return fail("draft prefix must cover complete Hadamard segments");
   for (const auto id : specials) {
     if (id < static_cast<std::int32_t>(prefix_rows) ||
@@ -670,11 +670,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->output_q6k_ = uploaded.output_q6k;
   // The head's bytes as uploaded (re-encoded to Q8_0, or BF16 converted to
   // F16 in place). A trellis head uses the ID table and has zero row bytes.
-  m->output_bytes_ = uploaded.output.exl3 != nullptr
-                         ? 0
-                         : std::size_t{uploaded.output.rows} *
-                               core::weights::UploadedRowBytes(
-                                   uploaded.output.type, uploaded.output.cols);
+  m->output_bytes_ =
+      std::size_t{uploaded.output.rows} * uploaded.output.EncodedRowBytes();
   m->hc_head_ = uploaded.hc_head;
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;

@@ -13,14 +13,14 @@
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
-#include "src/kernels/rocm/ggml/sketch.hpp"
+#include "src/kernels/rocm/ggml/draft_encoding.hpp"
+#include "src/kernels/rocm/ggml/packed_projection.hpp"
 #include "src/kernels/rocm/kv/quantize_groups.hpp"
 #include "src/kernels/rocm/moe/exl3_projection.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/residual/types.hpp"
 #include "src/kernels/rocm/sampling/scores.hpp"
-#include "src/kernels/rocm/w8a8/projection_ops.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -397,8 +397,8 @@ bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
                    std::uint32_t k_padded, void* x_q8, hipStream_t stream);
 /// Rows (decode/verify tokens) HcDownSiluQ8_1 takes.
 constexpr std::uint32_t kHcDecodeMaxRows = 8;
-using hip::w8a8::HcDownSiluQ8_1;
-using hip::w8a8::PrepareHcDecodeKernels;
+using hip::ggml::HcDownSiluQ8_1;
+using hip::ggml::PrepareHcDecodeKernels;
 
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
 void Swiglu(float* gate, const float* up, std::size_t count,
@@ -435,42 +435,17 @@ void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
 /// magnitudes in the F16 normal range; one thread per element).
 void ConvertBf16ToF16InPlace(void* data, std::size_t count, hipStream_t stream);
 
-using hip::w8a8::Q8TiledBytes;
-using hip::w8a8::QuantizeQ8Tiled;
+using hip::ggml::Q8TiledBytes;
+using hip::ggml::QuantizeQ8Tiled;
 
-/// Rows of the EXL3 head the 4-bit draft copy converts per pass.
-inline constexpr std::uint32_t kDraftHeadQ4KChunkRows = 2048;
-/// Floats each of BuildDraftHeadQ4K's two scratch buffers needs.
-std::size_t DraftHeadQ4KChunkFloats(std::uint32_t cols);
-/// GGML Q4_K bytes (rows x head.k / 256 blocks of 144 bytes) of the first
-/// `rows` output rows of an EXL3 projection, quantized from its exact dense
-/// values with ggml's reference quantize_row_q4_K_ref arithmetic. For the
-/// MTP draft head prefix (DeviceModel::SetDraftVocab); head.k % 256 == 0 and
-/// rows % 128 == 0. Throws std::runtime_error on a launch failure.
-void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
-                       std::uint32_t rows, void* q4k, float* scratch_a,
-                       float* scratch_b, hipStream_t stream);
-/// GGML Q4_K bytes of `rows` Q8_0 rows (cols % 256 == 0): each superblock's
-/// dequantized values through the same quantize_row_q4_K_ref arithmetic
-/// (encode_q4k.hpp). The Q4_K draft head prefix of a Q8_0 head (upstream
-/// #1459). Throws std::runtime_error on a launch failure.
-void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
-                       std::uint32_t cols, hipStream_t stream);
-/// Two-bit codes of 32 draft-head weights (upstream #1459): weight
-/// 16 h + 4 s + b is bits 8 b + 2 s of words[h], so (word >> 2 s) &
-/// 0x03030303 holds the codes of four consecutive weights in the byte order
-/// of their Q8_1 inputs. Code c stands for (c - 1.5) times the group's scale.
-using DraftSketchGroup = ::gufo::hip::ggml::SketchGroup;
-/// A two-bit sketch of Q4_K rows (cols % 256 == 0, at most 256 groups of
-/// 32): per group one DraftSketchGroup and one byte e, the group's scale
-/// being row_scales[row] * 2^(-e / 16). Throws std::runtime_error on a
-/// launch failure.
-void SketchQ4K(const void* q4k, DraftSketchGroup* codes, std::uint8_t* scales,
-               float* row_scales, std::size_t rows, std::uint32_t cols,
-               hipStream_t stream);
-using hip::w8a8::HcDownF16Gemm;
-using hip::w8a8::QuantizeHalfQ8_0;
-using hip::w8a8::W8A8Gemm;
+using hip::ggml::BuildDraftHeadQ4K;
+using hip::ggml::DraftHeadQ4KChunkFloats;
+using hip::ggml::QuantizeQ8_0ToQ4K;
+using hip::ggml::SketchQ4K;
+using DraftSketchGroup = hip::ggml::SketchGroup;
+using hip::ggml::HcDownF16Gemm;
+using hip::ggml::QuantizeHalfQ8_0;
+using hip::ggml::W8A8Gemm;
 
 /// Stacked Q8_0 QKV projection, head normalization and partial RoPE.
 /// Each tile covers one 256-dimensional head with 64 rotary coordinates.

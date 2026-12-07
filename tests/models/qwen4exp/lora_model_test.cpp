@@ -58,8 +58,8 @@
 #include "src/core/sampling.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/engine.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/native_metadata.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/reference.hpp"
 

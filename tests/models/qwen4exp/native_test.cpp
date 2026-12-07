@@ -144,10 +144,11 @@ void SplitRows() {
   const auto second = dir / "ngram_embedding-00002-of-00002.safetensors";
   for (unsigned bits : {3U, 8U}) {
     Fixture(first, bits, true, second);
-    const auto files = q::Exl3Ngram::PackFiles(dir);
+    const auto files = gufo::quant::exl3::NgramTable::PackFiles(dir);
     Check(files.size() == 2 && files[0] == first && files[1] == second,
           "split table parts discovered in order");
-    const auto layout = q::Exl3Ngram::Open(files);
+    const auto layout =
+        gufo::quant::exl3::NgramTable::Open(files, q::Config::kMaxPleHeads);
     Check(layout.segments.size() == 2 && layout.segments[0].file == 0 &&
               layout.segments[1].file == 1,
           "split shards keep their part");
@@ -165,7 +166,9 @@ void SplitRows() {
   const auto rejects = [&](const char* why, const char* reason) {
     std::string message;
     try {
-      (void)q::Exl3Ngram::Open(q::Exl3Ngram::PackFiles(dir));
+      (void)gufo::quant::exl3::NgramTable::Open(
+          gufo::quant::exl3::NgramTable::PackFiles(dir),
+          q::Config::kMaxPleHeads);
     } catch (const std::exception& e) {
       message = e.what();
     }
@@ -233,8 +236,9 @@ void RingWidths() {
     g_dim = dim;
     Fixture(path, 1, false);
     try {
-      (void)q::Exl3Ngram::Open(
-          std::span<const std::filesystem::path>(&path, 1));
+      (void)gufo::quant::exl3::NgramTable::Open(
+          std::span<const std::filesystem::path>(&path, 1),
+          q::Config::kMaxPleHeads);
       Check(false, "ring width " + std::to_string(dim) + " accepted");
     } catch (const std::runtime_error& e) {
       Check(std::string_view(e.what()).find("unsupported ring geometry") !=
@@ -448,8 +452,9 @@ void Pack(const std::filesystem::path& path) {
                 std::vector<gufo::tokenization::TokenId>{
                     static_cast<std::uint32_t>(i)},
             "native added token is atomic");
-  const auto files = q::Exl3Ngram::PackFiles(path);
-  auto layout = q::Exl3Ngram::Open(files);
+  const auto files = gufo::quant::exl3::NgramTable::PackFiles(path);
+  auto layout =
+      gufo::quant::exl3::NgramTable::Open(files, q::Config::kMaxPleHeads);
   auto table = q::NgramTable::OpenExl3(files, *config, &error);
   Check(table != nullptr, error);
   std::vector<std::uint32_t> ids{

@@ -4,10 +4,10 @@
 #include <tuple>
 
 #include "src/core/adapt/add_term_plan.hpp"
+#include "src/families/decoder/moe.hpp"
 #include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/projection_bands.hpp"
-#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
@@ -79,7 +79,7 @@ struct Executor::DenseRun {
     if (packed(head.data, nullptr, launch.input.q8, out, head.rows, rows,
                head.cols, launch.stream))
       return true;
-    AssignError(error, "Q6_K output head projection failed");
+    AssignError(error, "native output head projection failed");
     return false;
   }
   bool tiled_head() {
@@ -87,7 +87,7 @@ struct Executor::DenseRun {
     if (tiled(head.data, nullptr, launch.input.tiled, out, head.rows, rows,
               head.cols, launch.stream))
       return true;
-    AssignError(error, "tiled Q6_K head projection failed");
+    AssignError(error, "tiled native head projection failed");
     return false;
   }
   bool exl3_prefill() {
@@ -196,7 +196,7 @@ struct Executor::DenseRun {
     if (W8A8Gemm(w.data, launch.input.tiled, out, rows, w.rows, w.cols,
                  launch.stream))
       return true;
-    AssignError(error, "W8A8 GEMM failed");
+    AssignError(error, "tiled projection failed");
     return false;
   }
   bool pack_rows() {
@@ -216,7 +216,7 @@ struct Executor::DenseRun {
     if (packed(w.data, nullptr, launch.input.q8, out, w.rows, rows, w.cols,
                launch.stream))
       return true;
-    AssignError(error, "Q8_0 GEMV failed");
+    AssignError(error, "packed row projection failed");
     return false;
   }
   static core::plan::KernelTable Kernels() {
@@ -275,7 +275,7 @@ struct Executor::GatedCall {
     if (packed(up.data, gate.data, q.data, out, up.rows, rows, up.cols,
                launch.stream))
       return true;
-    AssignError(error, "gated Q8_0 GEMV failed");
+    AssignError(error, "gated packed row projection failed");
     return false;
   }
   void swiglu() {
@@ -291,7 +291,7 @@ struct Executor::GatedCall {
     return SwigluQ8Tiled(out, e.s_.shexp_gate, e.s_.x_q8t, rows, up.rows,
                          launch.stream);
   }
-  enum class Route { kPair, kGroup, kFused, kHalf, kTiled };
+  using Route = decoder::SharedGateRoute;
   using Cache = core::plan::PlanCache<Route>;
   static auto Plan(Route r, bool terms) {
     using namespace core::plan;
@@ -303,24 +303,7 @@ struct Executor::GatedCall {
                               {"swiglu", FamilyKernel<&G::swiglu>},
                               {"swiglu_half", FamilyKernel<&G::half>},
                               {"swiglu_tiled", FamilyKernel<&G::tiled>}};
-    const Buffer x{"mixed"}, a{"gate"}, b{"up"};
-    const auto format = r == Route::kHalf    ? Format::kF16
-                        : r == Route::kTiled ? Format::kQ8
-                                             : Format::kF32;
-    const Buffer y{"shared_activation", 0, format};
-    LaunchList list{{x}, {y}, {}};
-    const decoder::RowLaunch op{};
-    if (r == Route::kFused)
-      decoder::AppendDenseMlp(list, {.gate = op("fused", {x}, {y})});
-    else
-      decoder::AppendDenseMlp(
-          list, {.gate = op(r == Route::kGroup ? "group" : "pair", {x}, {a, b}),
-                 .gate_term = op(terms ? "terms" : "", {x, a, b}, {a, b}),
-                 .activation = op(r == Route::kHalf    ? "swiglu_half"
-                                  : r == Route::kTiled ? "swiglu_tiled"
-                                                       : "swiglu",
-                                  {a, b}, {y})});
-    return BuildPlan(std::move(list), kernels);
+    return decoder::BuildSharedGatePlan(r, terms, kernels);
   }
 };
 
@@ -329,7 +312,8 @@ using GroupKey = std::array<const DeviceTensor*, 3>;
 GroupKey GroupOf(std::span<const DeviceTensor* const> weights) {
   GroupKey key{};
   if (weights.empty() || weights.size() > key.size())
-    throw std::invalid_argument("EXL3 dense group requires 1..3 projections");
+    throw std::invalid_argument(
+        "compressed dense group requires 1..3 projections");
   std::copy(weights.begin(), weights.end(), key.begin());
   return key;
 }
@@ -371,7 +355,7 @@ struct Executor::GroupRun {
       const auto& l = *w.exl3;
       if (g.sliced && !g.direct &&
           e.exl3_.slice_elements < std::size_t{n} * l.n) {
-        AssignError(error, "EXL3 dense prefill slice exceeds scratch");
+        AssignError(error, "compressed dense prefill slice exceeds scratch");
         return false;
       }
       const auto begin = g.direct ? w.output_begin : 0U;
@@ -415,7 +399,7 @@ struct Executor::GroupRun {
                      w.rows * sizeof(float), e.exl3_.slice + w.output_begin,
                      w.exl3->n * sizeof(float), w.rows * sizeof(float), n,
                      hipMemcpyDeviceToDevice, stream),
-                 "EXL3 dense prefill slice", error))
+                 "compressed dense prefill slice", error))
         return false;
     }
     return true;
@@ -571,7 +555,7 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
                              hipStream_t stream, const std::uint16_t* produced,
                              bool prefill, std::size_t shape_basis) {
   if (outputs.size() != g.outputs || (prefill && !g.prefill)) {
-    AssignError(error, "unsupported EXL3 group geometry or precision");
+    AssignError(error, "unsupported compressed group geometry or precision");
     return false;
   }
   if (!rows)
@@ -599,7 +583,7 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
                      ? static_cast<unsigned>(gufo::hip::kExl3FastMaxRows)
                      : rows);
   if (prefill && (!slab || !piece || !call.rotations || !call.gemms)) {
-    AssignError(error, "EXL3 dense prefill exceeds rotation scratch");
+    AssignError(error, "compressed dense prefill exceeds rotation scratch");
     return false;
   }
   const bool pre =
@@ -631,19 +615,18 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
   using W = decoder::DenseWeight;
   const auto group = [&](std::initializer_list<const DeviceTensor*> weights) {
     if (std::ranges::any_of(weights,
-                            [](const auto* w) { return w->exl3 != nullptr; }))
+                            [](const auto* w) { return w->has_descriptor(); }))
       cache->groups.try_emplace(GroupOf(weights), PrepareDenseGroup(weights));
   };
   auto bind = [&](const DeviceTensor& w, const DeviceTensor& slot,
                   bool head = false) {
     if (w.empty() || !w.rows || !w.cols)
       return;
-    if (w.exl3 && &w == &slot)
+    if (w.has_descriptor() && &w == &slot)
       group({&slot});
     const auto* recipe = decoder::kDenseRegistry.Resolve(
         head ? "native_head" : "dense",
-        w.exl3 ? std::nullopt
-               : std::optional{head ? model_->output_q6k().type : w.type},
+        head ? model_->output_q6k().row_format() : w.row_format(),
         {w.rows, w.cols});
     if (!recipe)
       throw std::invalid_argument("unregistered resident projection format");
@@ -677,10 +660,10 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
               ? core::plan::FamilyKernel<&DenseRun::prepared_gemm<true>>
               : core::plan::FamilyKernel<&DenseRun::prepared_gemm<false>>;
     const auto it = cache->layouts.try_emplace(geometry, geometry, table).first;
-    const bool plain = !head && !w.exl3 && family != W::kQ8;
-    const auto type = plain ? SmallType(w.type) : WeightType::kF32;
+    const auto plain = hip::gemm::PlainWeightType(w.row_format());
+    const bool packed_rows = !head && ActivationStorage(w).packed_rows;
     std::array<Exl3DecodeKernels, 2> decode{};
-    if (w.exl3)
+    if (w.has_descriptor())
       decode = {ResolveExl3Decode(w, exl3_, true),
                 ResolveExl3Decode(w, exl3_side_, true)};
     const auto type_for_launch = head ? model_->output_q6k().type : w.type;
@@ -690,16 +673,16 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
         head ? ggml::ResolvePackedProjection(ggml::PackedOp::kTiledHead,
                                              type_for_launch, w.cols)
              : nullptr;
-    if ((family == W::kQ8 && !packed) || (head && (!packed || !tiled)))
+    if ((packed_rows && !packed) || (head && (!packed || !tiled)))
       throw std::invalid_argument("unregistered packed projection kernel");
     const auto binding = BindTermWeight(slot);
     cache->weights.emplace(
         &slot,
         DensePrograms::Weight{
             &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
-            plain ? ResolvePlainPrefill(type) : nullptr,
-            plain ? ResolveSmallGemm(type) : nullptr, packed, tiled,
-            family == W::kQ8 && geometry.half_gemm, decode, descriptors});
+            plain ? ResolvePlainPrefill(*plain) : nullptr,
+            plain ? ResolveSmallGemm(*plain) : nullptr, packed, tiled,
+            packed_rows && geometry.half_gemm, decode, descriptors});
   };
   auto mixer = [&](const DeviceMixer& m) {
     for (const auto* w : {&m.down, &m.down_q8, &m.up, &m.inject})
@@ -739,12 +722,14 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
       const auto& up = l.shexp_up;
       const auto& gate = l.shexp_gate;
       const auto& down = l.shexp_down;
-      const bool group = gate.exl3 && up.exl3 && gate.cols == up.cols;
-      const auto gated =
-          gate.type == up.type && up.rows == gate.rows && up.cols == gate.cols
-              ? ggml::ResolvePackedProjection(ggml::PackedOp::kGated, up.type,
-                                              up.cols)
-              : nullptr;
+      const bool group =
+          gate.has_descriptor() && up.has_descriptor() && gate.cols == up.cols;
+      const auto type = up.row_format();
+      const auto gated = type && type == gate.row_format() &&
+                                 up.rows == gate.rows && up.cols == gate.cols
+                             ? ggml::ResolvePackedProjection(
+                                   ggml::PackedOp::kGated, *type, up.cols)
+                             : nullptr;
       const auto down_plan = cache->weights.find(&down);
       const bool packed = down.cols == up.rows &&
                           down_plan != cache->weights.end() &&
@@ -777,7 +762,8 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     cache->mixer_half.push_back(
         !(ResidentTerms(l) & (route::kSsmInputTerms | route::kAlphaTerms)) &&
         l.linear && in != cache->weights.end() && in->second.half_route &&
-        l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        hip::gemm::PlainWeightType(l.ssm_alpha_beta.row_format()) ==
+            WeightType::kF16 &&
         l.ssm_alpha_beta.cols == l.ssm_in.cols);
   };
   for (const auto& l : model_->layers())
@@ -828,7 +814,7 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
   }
   const std::array widths{rows, std::max(1U, scratch_rows_), kDecodeRows};
   const auto piece = widths[static_cast<unsigned>(p.layout.pieces)];
-  if (diagnostics_active_ && prefill_phase && format_.exl3_weights &&
+  if (diagnostics_active_ && prefill_phase && format_.descriptor_workspace &&
       family != DenseFamily::kExl3Prefill && family != DenseFamily::kHead &&
       family != DenseFamily::kTiledHead)
     cycle_diagnostics_.prefill_plain_rows += rows;

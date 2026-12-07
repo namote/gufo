@@ -21,8 +21,6 @@
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/kv/kv_read.hpp"
-#include "src/kernels/rocm/w8a8/row_q8.hpp"
-#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 
@@ -40,9 +38,6 @@ __device__ __forceinline__ float SoftplusF(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
 using ::gufo::hip::XorLane;
-using ::gufo::hip::w8a8::Materialize;
-using ::gufo::hip::w8a8::Q8_1Block;
-using ::gufo::hip::w8a8::QuantizeQ8_1Lane;
 using hip::activation::SiluF;
 
 using hip::attention::WaveSum;

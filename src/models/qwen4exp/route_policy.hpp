@@ -15,7 +15,6 @@
 #include "src/kernels/rocm/attention/selected_shape.hpp"
 #include "src/kernels/rocm/recurrent/projection_registry.hpp"
 #include "src/kernels/rocm/residual/mix_registry.hpp"
-#include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/qwen4exp/config.hpp"
 
 namespace gufo::models::qwen4exp::route {

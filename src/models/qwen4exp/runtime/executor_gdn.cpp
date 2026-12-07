@@ -158,10 +158,9 @@ struct Executor::GdnRun {
             c().ssm_conv_kernel, recipe.row_split,
             recipe.input == GdnInput::kConvolved, c().rms_eps, e.stream_,
             half ? reinterpret_cast<__half*>(sc.gdn_out) : nullptr, checkpoint,
-            half_stride(),
-            recipe.output == GdnOutput::kQ8 ? sc.gdn_q8_1 : nullptr, z_ready,
-            e.format_.stable_conv, out_slabs.count ? &out_slabs : nullptr,
-            e.options_.recurrent_state,
+            half_stride(), recipe.writes_packed_rows() ? sc.gdn_q8_1 : nullptr,
+            z_ready, e.format_.stable_conv,
+            out_slabs.count ? &out_slabs : nullptr, e.options_.recurrent_state,
             e.stream_ != e.runtime_.projection.stream() ? e.gdn_fused_state_
                                                         : nullptr,
             fused_alpha ? GdnAlphaBeta{ab.data, layer.alpha_type, x, ab.cols,

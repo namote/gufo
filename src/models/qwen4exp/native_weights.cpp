@@ -1,14 +1,9 @@
-#include "src/models/qwen4exp/exl3_weights.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 
-#include <algorithm>
 #include <cmath>
-#include <cstring>
-#include <limits>
 #include <map>
 #include <stdexcept>
 
-#include "src/core/mapped_safetensors.hpp"
-#include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/exl3/packed_sidecar.hpp"
 #include "src/families/qwen/native_pack.hpp"
@@ -19,67 +14,32 @@ namespace {
 namespace ex = quant::exl3;
 
 [[noreturn]] void Fail(const std::string& message) {
-  throw std::runtime_error("qwen4exp EXL3: " + message);
+  throw std::runtime_error("qwen4exp native weights: " + message);
 }
 
 struct Binder {
   Exl3Storage& storage;
   const Config& c;
 
-  std::string_view Name(const std::string& name) {
-    storage.names.push_back(name);
-    return storage.names.back();
-  }
-
   TensorRef Plain(const std::string& name, std::uint32_t cols,
                   std::uint32_t rows = 1, bool f32 = false,
                   bool plus_one = false, bool neg_exp = false,
                   bool v_order = false, bool qkv_order = false) {
-    const auto* t = storage.checkpoint->Find(name);
-    const bool owned = t == nullptr && storage.supplementary.contains(name);
-    if (owned)
-      t = &storage.supplementary.at(name);
-    if (t == nullptr || t->Elements() != std::int64_t{cols} * rows ||
-        t->shape.empty() ||
-        (rows > 1 &&
-         (t->shape[0] != rows || (cols > 1 && t->shape.back() != cols))) ||
-        !t->FloatType())
-      Fail("invalid unquantized operand " + name);
-    TensorRef ref;
-    ref.data = t->data;
-    ref.cols = cols;
-    ref.rows = rows;
-    ref.type = *t->FloatType();
-    ref.shard = t->shard;
-    ref.file_offset = t->file_offset;
-    ref.name = Name(name);
-    ref.safetensors = !owned;
-    ref.memory_owned = owned;
-    if (!f32 && !v_order && !qkv_order)
-      return ref;
-    storage.converted.emplace_back(std::size_t{cols} * rows * 4);
-    auto* out = storage.converted.back().data();
     const auto qk = 2 * c.SsmKeyDim();
-    for (std::uint32_t r = 0; r < rows; ++r) {
-      const auto dest =
-          qkv_order && r >= qk
-              ? qk + Exl3VHeadDestination(r - qk, c.ssm_head_dim, c)
-          : v_order ? Exl3VHeadDestination(r, 1, c)
-                    : r;
-      for (std::uint32_t col = 0; col < cols; ++col) {
-        const auto i = std::size_t{r} * cols + col;
-        float value = t->Value(i);
-        if (plus_one)
-          value += 1.0F;
-        if (neg_exp)
-          value = -std::exp(value);
-        std::memcpy(out + (std::size_t{dest} * cols + col) * 4, &value, 4);
-      }
-    }
-    ref.data = out;
-    ref.type = core::GgmlType::kF32;
-    ref.memory_owned = true;
-    return ref;
+    const auto row_index = [&](std::uint32_t r) {
+      if (qkv_order && r >= qk)
+        return qk + Exl3VHeadDestination(r - qk, c.ssm_head_dim, c);
+      return v_order ? Exl3VHeadDestination(r, 1, c) : r;
+    };
+    const auto transform = [&](float x) {
+      if (plus_one)
+        x += 1.0F;
+      return neg_exp ? -std::exp(x) : x;
+    };
+    auto operand = ex::BindPlainWeight(storage, name, cols, rows);
+    if (f32 || v_order || qkv_order)
+      ex::ConvertPlainWeight(storage, operand, row_index, transform);
+    return operand.view;
   }
 
   TensorRef Linear(const std::string& module, std::uint32_t k, std::uint32_t n,
@@ -208,7 +168,9 @@ std::shared_ptr<Exl3Storage> Open(const std::filesystem::path& path,
                                   const core::GgufReader& metadata, Config& c,
                                   bool mtp) {
   if (!metadata.GetMetadataBool(quant::exl3::kNativeKey).value_or(false))
-    Fail("EXL3 metadata sidecars are not supported; pass the pack directory");
+    Fail(
+        "pass the native weight pack directory instead of its metadata "
+        "sidecar");
   const auto rows =
       metadata.GetMetadataStringArray("tokenizer.ggml.tokens").size();
   c.generation_vocab_size =
@@ -229,47 +191,6 @@ std::shared_ptr<Exl3Storage> Open(const std::filesystem::path& path,
 
 }  // namespace
 
-TensorRef BindExl3LinearBank(Exl3Storage& storage, const std::string& module,
-                             std::uint32_t k, std::uint32_t n,
-                             std::uint32_t experts) {
-  if (experts == 0 || (experts > 1 && module.find("{}") == std::string::npos))
-    Fail("invalid expert bank " + module);
-  // Commit storage only after the entire bank has validated.
-  std::vector<Exl3HostLinear> bank;
-  bank.reserve(experts);
-  for (std::uint32_t e = 0; e < experts; ++e) {
-    auto name = module;
-    if (name.find("{}") != std::string::npos)
-      name.replace(name.find("{}"), 2, std::to_string(e));
-    const auto lin = storage.checkpoint->GetLinear(name, k, n, false);
-    if (!bank.empty() && (lin.rate != bank.front().view.rate ||
-                          lin.codebook != bank.front().view.codebook))
-      Fail("mixed expert formats in bank " + module + " at " + name);
-    const auto* trellis = storage.checkpoint->Find(name + ".trellis");
-    const auto* suh = storage.checkpoint->Find(name + ".suh");
-    const auto* svh = storage.checkpoint->Find(name + ".svh");
-    if (suh->shard != trellis->shard || svh->shard != trellis->shard)
-      Fail("projection quartet spans shards: " + name);
-    Exl3HostLinear host;
-    host.view = {lin.trellis, lin.suh, lin.svh, k, n, lin.rate, lin.codebook};
-    host.shard = trellis->shard;
-    host.trellis_offset = trellis->file_offset;
-    host.suh_offset = suh->file_offset;
-    host.svh_offset = svh->file_offset;
-    bank.push_back(std::move(host));
-  }
-  storage.linears.push_back(std::move(bank));
-  storage.names.push_back(module);
-  TensorRef ref;
-  ref.data = storage.linears.back().front().view.trellis;
-  ref.cols = k;
-  ref.rows = n;
-  ref.experts = experts;
-  ref.name = storage.names.back();
-  ref.exl3 = storage.linears.back();
-  return ref;
-}
-
 void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
                          const std::filesystem::path& patch) {
   const std::string prefix = "mtp.hyper_connection_mixer.";
@@ -278,62 +199,7 @@ void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
       {prefix + "hc_norm.weight", {width}},
       {prefix + "input_mix_weight_down.weight", {c.hc_low_rank, width}},
       {prefix + "input_mix_weight_up.weight", {width, c.hc_low_rank}}};
-  if (!patch.empty()) {
-    const auto file = core::MappedSafetensors::Open(
-        patch, platform::MapHint::kNone, 64U << 20);
-    const auto& reader = file.reader;
-    for (const auto& [name, entry] : reader.header.members()) {
-      if (name == "__metadata__")
-        continue;
-      const auto expected = shapes.find(name);
-      if (expected == shapes.end())
-        Fail("unexpected tensor in MTP mixer patch " + name);
-      ex::Tensor tensor;
-      const auto layout = core::SafetensorsReader::Decode(
-          entry, [](const auto& number) { return number.as_size(SIZE_MAX); });
-      if (!layout)
-        Fail("invalid MTP mixer patch tensor " + name);
-      tensor.dtype_name = layout->dtype;
-      const unsigned element = tensor.dtype_name == "F32" ? 4 : 2;
-      tensor.dtype = tensor.dtype_name == "F16"    ? ex::DType::kF16
-                     : tensor.dtype_name == "BF16" ? ex::DType::kBF16
-                     : tensor.dtype_name == "F32"  ? ex::DType::kF32
-                                                   : ex::DType::kOther;
-      if (tensor.dtype == ex::DType::kOther ||
-          layout->shape.size() != expected->second.size())
-        Fail("invalid MTP mixer patch tensor " + name);
-      if (!std::equal(layout->shape.begin(), layout->shape.end(),
-                      expected->second.begin()))
-        Fail("MTP mixer patch geometry mismatch " + name);
-      tensor.shape = expected->second;
-      if (layout->begin == SIZE_MAX || layout->end == SIZE_MAX)
-        Fail("invalid MTP mixer patch offset " + name);
-      if (!layout->InBounds(reader.payload_size) ||
-          !layout->MatchesBytes(element))
-        Fail("MTP mixer patch payload mismatch " + name);
-      tensor.bytes = layout->end - layout->begin;
-      const auto* bytes =
-          reinterpret_cast<const std::uint8_t*>(file.Payload()) + layout->begin;
-      if (const auto* existing = storage.checkpoint->Find(name)) {
-        if (existing->dtype != tensor.dtype ||
-            existing->shape != tensor.shape ||
-            existing->bytes != tensor.bytes ||
-            std::memcmp(existing->data, bytes, tensor.bytes) != 0)
-          Fail("in-shard MTP mixer differs from patch " + name);
-      } else {
-        storage.converted.emplace_back(bytes, bytes + tensor.bytes);
-        tensor.data = storage.converted.back().data();
-        storage.supplementary.insert_or_assign(name, std::move(tensor));
-      }
-    }
-  }
-  for (const auto& [name, shape] : shapes) {
-    const auto* tensor = storage.checkpoint->Find(name);
-    if (tensor == nullptr && storage.supplementary.contains(name))
-      tensor = &storage.supplementary.at(name);
-    if (tensor == nullptr || tensor->shape != shape || !tensor->FloatType())
-      Fail("missing/invalid MTP mixer operand " + name);
-  }
+  ex::BindSupplementaryWeights(storage, patch, shapes, "MTP mixer");
 }
 
 std::uint32_t Exl3VHeadDestination(std::uint32_t index, std::uint32_t dim,
@@ -364,7 +230,7 @@ void PrepareExl3HcQ8(Exl3Storage& storage, const Config& config,
   }
   storage.hc_q8 = quant::exl3::OpenPackedSidecar(
       model, "hc_q8", "gufo.flash-next.hc-q8.v1", storage.checkpoint.get(),
-      matrices, kHcSidecarFormat);
+      matrices, kHcSidecarFormat, "qwen4exp HC Q8");
 }
 
 void ApplyExl3HcMode(Exl3Storage& storage, const Config& config,
@@ -387,17 +253,6 @@ void ApplyExl3HcMode(Exl3Storage& storage, const Config& config,
         model.string());
 }
 
-namespace {
-// One startup line per load naming the projections no fast kernel takes.
-void LogKernelCoverage(std::string_view model, const Exl3Storage& storage) {
-  std::vector<const ex::DeviceLinear*> views;
-  for (const auto& bank : storage.linears)
-    for (const auto& host : bank)
-      views.push_back(&host.view);
-  ex::LogReferencePath(model, views);
-}
-}  // namespace
-
 std::optional<ModelWeights> LoadExl3Model(const std::filesystem::path& path,
                                           const core::GgufReader& metadata,
                                           HcMode hc_mode, std::string* error) {
@@ -414,7 +269,8 @@ std::optional<ModelWeights> LoadExl3Model(const std::filesystem::path& path,
     Binder b{storage, w.config};
     w.token_embd = b.Plain("model.language_model.embed_tokens.weight",
                            w.config.hidden_size, w.config.vocab_size);
-    if (w.token_embd.type != core::GgmlType::kBF16)
+    constexpr auto kEmbeddingFormat = core::GgmlType::kBF16;
+    if (w.token_embd.type != kEmbeddingFormat)
       Fail("embedding must remain BF16");
     w.output = b.Linear("lm_head", w.config.hidden_size, w.config.vocab_size);
     w.hc_head = b.Mixer("model.language_model.hyper_connection_mixer.", false);
@@ -422,7 +278,7 @@ std::optional<ModelWeights> LoadExl3Model(const std::filesystem::path& path,
       w.layers.push_back(b.Layer(i, false));
     // Log value kept from the package's old name: the event line is
     // user-visible and may be read by log scrapers.
-    LogKernelCoverage("qwen38_flash_next", storage);
+    ex::LogWeightCoverage("qwen38_flash_next", storage);
     return w;
   } catch (const std::exception& e) {
     if (error)
@@ -441,7 +297,7 @@ std::optional<MtpWeights> LoadExl3Mtp(const std::filesystem::path& path,
     if (!config)
       return std::nullopt;
     if (!config->MtpMatches(trunk.config) || !trunk.exl3_storage)
-      Fail("MTP EXL3 metadata does not match trunk");
+      Fail("native MTP metadata does not match trunk");
     w.config = *config;
     w.exl3_storage = Open(path, metadata, w.config, true);
     const auto source = trunk.exl3_storage->checkpoint->GetMappedRegions();
@@ -456,19 +312,13 @@ std::optional<MtpWeights> LoadExl3Mtp(const std::filesystem::path& path,
     Binder b{*w.exl3_storage, w.config};
     w.block = b.Layer(0, true);
     // Old package name kept on purpose (see the trunk call above).
-    LogKernelCoverage("qwen38_flash_next_mtp", *w.exl3_storage);
+    ex::LogWeightCoverage("qwen38_flash_next_mtp", *w.exl3_storage);
     return w;
   } catch (const std::exception& e) {
     if (error)
       *error = e.what();
     return std::nullopt;
   }
-}
-
-void Exl3MatVec(const Exl3HostLinear& host, std::span<const float> x,
-                std::span<float> y, bool decode_storage) {
-  ex::GemvReference(host.view, host.input_blocks, host.output_blocks, x, y,
-                    decode_storage);
 }
 
 }  // namespace gufo::models::qwen4exp

@@ -17,6 +17,7 @@ struct SidecarMatrix {
 std::shared_ptr<Checkpoint> OpenPackedSidecar(
     const std::filesystem::path& model, std::string_view stem,
     std::string_view schema, const Checkpoint* original,
-    std::span<const SidecarMatrix> matrices, core::GgmlType format);
+    std::span<const SidecarMatrix> matrices, core::GgmlType format,
+    std::string_view label);
 
 }  // namespace gufo::quant::exl3

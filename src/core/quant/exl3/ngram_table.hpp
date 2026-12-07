@@ -1,20 +1,21 @@
-#ifndef GUFO_MODELS_QWEN4EXP_EXL3_NGRAM_HPP_
-#define GUFO_MODELS_QWEN4EXP_EXL3_NGRAM_HPP_
+#ifndef GUFO_CORE_QUANT_EXL3_NGRAM_TABLE_HPP_
+#define GUFO_CORE_QUANT_EXL3_NGRAM_TABLE_HPP_
 
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/platform/mapped_file.hpp"
-#include "src/models/qwen4exp/config.hpp"
 
-namespace gufo::models::qwen4exp {
+namespace gufo::quant::exl3 {
 
 // Native embedding rings are not EXL3 matrix tiles: no Hadamard rotation.
 // Keep compressed rows on disk, including non-contiguous shard tensors and
 // tables split over several safetensors files.
-struct Exl3Ngram {
+struct NgramTable {
   struct Segment {
     std::uint64_t first, rows, offset;
     std::uint32_t file;  ///< index into `files`
@@ -36,9 +37,14 @@ struct Exl3Ngram {
   /// Opens one table from `files` (one or more parts with identical codec
   /// metadata). The hash metadata lives in exactly one part; row shards may
   /// lie in any part but must be unique and cover every row in order.
-  static Exl3Ngram Open(std::span<const std::filesystem::path> files);
-  void Validate(const Config& config) const;
+  static NgramTable Open(std::span<const std::filesystem::path> files,
+                         std::size_t capacity);
+  void Validate(std::string_view tensor, std::uint64_t expected_rows,
+                std::uint32_t width,
+                std::span<const std::uint32_t> head_offsets,
+                std::span<const std::uint32_t> head_vocab,
+                std::span<const std::uint64_t> layer_multipliers) const;
 };
 
-}  // namespace gufo::models::qwen4exp
+}  // namespace gufo::quant::exl3
 #endif

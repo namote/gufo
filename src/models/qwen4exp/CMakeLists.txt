@@ -4,8 +4,7 @@ add_library(gufo_qwen4exp STATIC
   abliteration.cpp
   adaptation.cpp
   activation_collection.cpp
-  exl3_ngram.cpp
-  exl3_weights.cpp
+  native_weights.cpp
   config.cpp
   continuation_layout.cpp
   ngram.cpp

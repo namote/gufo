@@ -122,8 +122,9 @@ supplies the display name. The optional boolean
 reader derives the legacy default from tokenizer metadata. MTP bootstraps
 from the family’s measured default and updates its estimates from cycles.
 
-**Replaces:** the remaining format-specific route choices in
-`qwen4exp/route_policy.hpp` move beside the kernels they select.
+The shared checkpoint binder owns plain and compressed weight views,
+supplementary tensor validation, and mapped n-gram layouts. The package
+specifies the tensor names, row permutations, and required metadata.
 
 ## 3. Plan and execute
 
@@ -275,7 +276,9 @@ is created when its first kernel moves in:
   launchers from the down/up pair and optional resident down copy. The
   package declares the calibrated sidecar tensor map and the shared reader
   verifies its packed layout and checkpoint identity.
-  Load-time draft-prefix encoders are package extensions. The placement
+  Load-time draft-prefix encoders are package extensions backed by the
+  shared row encoders. The resident head binds the decoder's arithmetic
+  policy while each layer binds the formats its own kernels consume. The placement
   rules record the resident encoding before a tensor is sized and uploaded.
 
 - **Our own kernels.** Libraries we link (hipBLASLt, hipBLAS) are fine.

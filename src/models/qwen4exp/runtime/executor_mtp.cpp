@@ -90,8 +90,9 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 }
 
 void Executor::BindDraftHead() {
-  draft_head_launch_ = format_.exl3_weights ? &Executor::DraftLogitsBase<true>
-                                            : &Executor::DraftLogitsBase<false>;
+  draft_head_launch_ = format_.descriptor_workspace
+                           ? &Executor::DraftLogitsBase<true>
+                           : &Executor::DraftLogitsBase<false>;
 }
 
 template<bool Compressed>
@@ -113,7 +114,7 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
               sk.row_scales, prefix.data, x, logits, s_.draft_sketch_maximum,
               static_cast<int>(prefix.rows), static_cast<int>(prefix.cols),
               kDraftSketchMargin, stream_) != 0) {
-        AssignError(error_msg, "Q4_K draft head sketch failed");
+        AssignError(error_msg, "compact draft head sketch failed");
         return false;
       }
     } else if (!DraftPrefixQ4K(x, logits, error_msg)) {
@@ -153,7 +154,7 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
   if (!gufo::hip::ggml::ProjectRows(prefix.type, prefix.data, x, logits, rows,
                                     prefix.rows, prefix.cols, prefix.cols,
                                     prefix.rows, stream_)) {
-    AssignError(error_msg, "Q4_K draft head projection failed");
+    AssignError(error_msg, "compact draft head projection failed");
     return false;
   }
   return true;
@@ -166,7 +167,7 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
-  if (diagnostics_active_ && draft == nullptr && format_.exl3_weights)
+  if (diagnostics_active_ && draft == nullptr && format_.descriptor_workspace)
     cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
   HcMixed mixed;
   if (!HcMix(head, res, s_.mixed, nullptr, 1, error_msg, false, false, {},

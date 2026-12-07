@@ -328,6 +328,8 @@ add_library(gufo_core STATIC
   src/core/quant/exl3/format.cpp
   src/core/quant/exl3/checkpoint.cpp
   src/core/quant/exl3/packed_sidecar.cpp
+  src/core/quant/exl3/ngram_table.cpp
+  src/core/quant/exl3/weight_storage.cpp
   src/core/quant/exl3/coverage.cpp
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
@@ -366,6 +368,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/ggml/projection.hip
     src/kernels/rocm/ggml/rows.hip
     src/kernels/rocm/ggml/sketch.hip
+    src/kernels/rocm/ggml/draft_encoding.hip
     src/kernels/rocm/moe/exl3.hip
     src/kernels/rocm/moe/exl3_projection.cpp
     src/kernels/rocm/moe/group.hip

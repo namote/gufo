@@ -8,8 +8,9 @@
 #include <numeric>
 
 #include "src/core/quant/exl3/cpu_projection.hpp"
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -48,6 +49,20 @@ std::vector<float> QuantizedInput(std::span<const float> input) {
   }
   return result;
 }
+
+using InputRound = decltype(&QuantizedInput);
+using InputRegistry = core::weights::KernelRegistry<bool, InputRound>;
+constexpr InputRegistry::Entry kReferenceInputs[]{
+    {{"decode_projection", core::GgmlType::kQ8_0, "rounded_input"},
+     [](bool) { return true; },
+     QuantizedInput},
+};
+constexpr InputRegistry kReferenceInputsRegistry(kReferenceInputs);
+
+InputRound ResolveInputRound(core::GgmlType format) {
+  return kReferenceInputsRegistry.Resolve("decode_projection", format, true);
+}
+
 }  // namespace
 
 void ReferenceModel::MatVec(const TensorRef& weight, std::uint64_t expert,
@@ -68,9 +83,8 @@ void ReferenceModel::MatVec(const TensorRef& weight, std::uint64_t expert,
     cpu::MatVec(weight, expert, x, out);
     return;
   }
-  const auto quantized = weight.type == core::GgmlType::kQ8_0
-                             ? QuantizedInput(x)
-                             : std::vector<float>{};
+  const auto round = ResolveInputRound(weight.type);
+  const auto quantized = round ? round(x) : std::vector<float>{};
   if (!quantized.empty())
     x = quantized;
   std::vector<float> row(weight.cols);
@@ -608,11 +622,11 @@ bool ReferenceModel::MtpStep(const MtpWeights& mtp, std::int32_t token,
   cpu::RmsNorm(norm, static_cast<const float*>(l.nextn_hnorm.data), c_.rms_eps);
   if (trace)
     copy(norm, trace->normalized_hidden);
-  if (storage_ == Storage::kDecode &&
-      l.nextn_eh_proj.type == core::GgmlType::kQ8_0) {
-    embedding = QuantizedInput(embedding);
-    norm = QuantizedInput(norm);
-  }
+  if (storage_ == Storage::kDecode)
+    if (const auto round = ResolveInputRound(l.nextn_eh_proj.type)) {
+      embedding = round(embedding);
+      norm = round(norm);
+    }
   // Read the original combined GGUF rows, independently of GPU repacking.
   // Separate double accumulators implement fc_embedding + fc_hidden.
   std::vector<float> res(D), row(2 * H);

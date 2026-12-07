@@ -1,4 +1,4 @@
-#include "src/models/qwen4exp/exl3_ngram.hpp"
+#include "src/core/quant/exl3/ngram_table.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -12,7 +12,7 @@
 #include "src/core/mapped_safetensors.hpp"
 #include "src/core/quant/exl3/format.hpp"
 
-namespace gufo::models::qwen4exp {
+namespace gufo::quant::exl3 {
 namespace {
 [[noreturn]] void Fail(const std::string& s) {
   throw std::runtime_error("EXL3 n-gram: " + s);
@@ -34,7 +34,7 @@ unsigned Decimal(const json::Value& meta, const char* key) {
 }
 }  // namespace
 
-std::vector<std::filesystem::path> Exl3Ngram::PackFiles(
+std::vector<std::filesystem::path> NgramTable::PackFiles(
     const std::filesystem::path& directory) {
   const auto single = directory / "ngram_embedding.safetensors";
   std::error_code ec;
@@ -80,10 +80,11 @@ std::vector<std::filesystem::path> Exl3Ngram::PackFiles(
   return out;
 }
 
-Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
+NgramTable NgramTable::Open(std::span<const std::filesystem::path> paths,
+                            std::size_t capacity) {
   if (paths.empty() || paths.size() > 4096)
     Fail("invalid table part count");
-  Exl3Ngram out;
+  NgramTable out;
   struct Entry {
     std::string dtype;
     std::vector<std::uint64_t> shape;
@@ -156,7 +157,7 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
   };
   const auto& bias = at(".head_bias");
   if (bias.dtype != "F16" || bias.shape.size() != 2 ||
-      bias.shape[1] != out.dim || bias.shape[0] > Config::kMaxPleHeads)
+      bias.shape[1] != out.dim || bias.shape[0] > capacity)
     Fail("invalid head bias");
   for (std::uint64_t i = 0; i < bias.end - bias.begin; i += 2) {
     std::uint16_t h;
@@ -169,8 +170,7 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
   const auto integers = [&](const char* suffix,
                             std::vector<std::uint64_t>& dst) {
     const auto& e = at(suffix);
-    if (e.dtype != "I64" || e.shape.size() != 1 ||
-        e.shape[0] > Config::kMaxPleHeads)
+    if (e.dtype != "I64" || e.shape.size() != 1 || e.shape[0] > capacity)
       Fail("invalid hash metadata");
     for (std::uint64_t i = 0; i < e.end - e.begin; i += 8) {
       std::int64_t v;
@@ -217,19 +217,18 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
   return out;
 }
 
-void Exl3Ngram::Validate(const Config& c) const {
-  if (c.ple_layer < 0 ||
-      prefix != "model.language_model.layers." + std::to_string(c.ple_layer) +
-                    ".ple.ple_embedding.ngram_embedding" ||
-      multipliers.size() > c.ple_multipliers.size() ||
-      offsets.size() > c.ple_head_offsets.size() ||
-      c.ple_rows != offsets.back() + vocab.back() || c.ple_head_dim != dim ||
-      c.ple_heads != offsets.size() || c.ple_ngram_size != multipliers.size() ||
-      c.ple_rows > rows ||
-      !std::equal(offsets.begin(), offsets.end(), c.ple_head_offsets.begin()) ||
-      !std::equal(vocab.begin(), vocab.end(), c.ple_head_vocab.begin()) ||
-      !std::equal(multipliers.begin(), multipliers.end(),
-                  c.ple_multipliers.begin()))
+void NgramTable::Validate(
+    std::string_view tensor, std::uint64_t expected_rows, std::uint32_t width,
+    std::span<const std::uint32_t> head_offsets,
+    std::span<const std::uint32_t> head_vocab,
+    std::span<const std::uint64_t> layer_multipliers) const {
+  if (prefix != tensor || offsets.empty() || vocab.empty() ||
+      expected_rows != offsets.back() + vocab.back() || width != dim ||
+      head_offsets.size() != offsets.size() ||
+      layer_multipliers.size() != multipliers.size() || expected_rows > rows ||
+      !std::ranges::equal(offsets, head_offsets) ||
+      !std::ranges::equal(vocab, head_vocab) ||
+      !std::ranges::equal(multipliers, layer_multipliers))
     Fail("model and table hash geometry differ");
 }
-}  // namespace gufo::models::qwen4exp
+}  // namespace gufo::quant::exl3

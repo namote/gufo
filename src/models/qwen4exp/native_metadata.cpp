@@ -6,8 +6,9 @@
 
 #include "src/core/config_schema.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/quant/exl3/ngram_table.hpp"
 #include "src/families/qwen/native_pack.hpp"
-#include "src/models/qwen4exp/exl3_ngram.hpp"
+#include "src/models/qwen4exp/ngram.hpp"
 
 namespace gufo::models::qwen4exp {
 std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
@@ -18,14 +19,14 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     if (reader && reader->FindMetadata(quant::exl3::kCheckpointKey)) {
       if (error)
         *error =
-            "EXL3 metadata sidecar files are not supported; pass the EXL3 "
-            "pack directory";
+            "pass the native weight pack directory instead of its metadata "
+            "sidecar";
       return nullptr;
     }
     return reader;
   }
   try {
-    const auto ngram_files = Exl3Ngram::PackFiles(path);
+    const auto ngram_files = quant::exl3::NgramTable::PackFiles(path);
     std::vector<std::string> ngram_names;
     for (const auto& file : ngram_files)
       ngram_names.push_back(file.filename().string());
@@ -35,7 +36,8 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
         "mtp_hyper_connection_mixer_patch.safetensors", "hc_q8.json"};
     qwen::NativePackMetadata pack(path, "qwen4_exp_text", required, kOptional);
     config::Object c(pack.text_config());
-    auto ngram = Exl3Ngram::Open(ngram_files);
+    auto ngram =
+        quant::exl3::NgramTable::Open(ngram_files, Config::kMaxPleHeads);
     pack.Text("general.architecture", "qwen4exp");
     using namespace gufo::config;
     auto ratios = pack.Decoder("qwen4exp.", c);
@@ -120,7 +122,7 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     auto parsed = Config::FromGguf(*result, true, error);
     if (!parsed)
       return nullptr;
-    ngram.Validate(*parsed);
+    ValidateNativeNgram(ngram, *parsed);
     return result;
   } catch (const std::exception& e) {
     if (error)

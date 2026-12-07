@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "src/core/quant/ggml_gemm.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 
 namespace gufo::models::qwen4exp::cpu {
 void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,

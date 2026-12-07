@@ -14,7 +14,7 @@ Everything here is in `gufo::models::qwen4exp`; the GPU code is in its
 | --- | --- |
 | `route_policy.hpp` | Kernel routes. Config-level routes are decided once (`RoutePolicyFor`, stored by the executor); shape-level predicates take the actual launch shape. Upload re-encoding by tensor role and stored format (`UploadEncodingFor`) |
 | `config.*`, `rope_scaling.*`, `native_metadata.*` | Architecture parameters from GGUF or a native EXL3 pack, static YaRN, native pack metadata |
-| `weights.*`, `exl3_weights.*`, `exl3_ngram.*`, `ngram.*` | Host weight views (GGUF and EXL3 descriptors) and the PLE n-gram embedding tables |
+| `weights.*`, `native_weights.*`, `ngram.*` | Host weight views (GGUF and EXL3 descriptors) and the PLE n-gram embedding tables |
 | `engine.*` | The Gufo-facing API: one resident model, sessions, shared projection batches |
 | `continuation_*` | Continuation-cache adapter: state inventory, capacity checks and hooks |
 | `mtp_*.hpp`, `draft_vocab.hpp`, `continuation_hooks.hpp` | MTP draft policy, the default cost table, sampling and the draft vocabulary; host callbacks of adapter-owned sessions |

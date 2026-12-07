@@ -14,7 +14,7 @@
 namespace gufo::quant::exl3 {
 namespace {
 [[noreturn]] void Fail(const std::string& message) {
-  throw std::runtime_error("packed sidecar: " + message);
+  throw std::runtime_error(message);
 }
 std::string ReadManifest(const std::filesystem::path& path) {
   if (!std::filesystem::is_regular_file(path) ||
@@ -55,7 +55,8 @@ constexpr PackedLayout kPackedRegistry(kPackedLayouts);
 std::shared_ptr<Checkpoint> OpenPackedSidecar(
     const std::filesystem::path& model, std::string_view stem,
     std::string_view schema, const Checkpoint* checkpoint,
-    std::span<const SidecarMatrix> matrices, core::GgmlType format) {
+    std::span<const SidecarMatrix> matrices, core::GgmlType format,
+    std::string_view label) try {
   const auto directory = model / stem;
   const auto receipt = model / (std::string(stem) + ".json");
   if (!std::filesystem::exists(directory) &&
@@ -102,5 +103,7 @@ std::shared_ptr<Checkpoint> OpenPackedSidecar(
     check(*tensor, name);
   }
   return packed;
+} catch (const std::exception& error) {
+  throw std::runtime_error(std::string(label) + ": " + error.what());
 }
 }  // namespace gufo::quant::exl3

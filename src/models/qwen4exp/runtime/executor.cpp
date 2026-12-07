@@ -8,7 +8,6 @@
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
-#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -867,7 +866,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
-  e->format_ = FormatPolicy::For(model);
+  e->format_ = families::decoder::ResolveExecutionPolicy(
+      model.output().row_format(), model.output().rows);
   e->embed_tokens_ =
       ResolveEmbedTokens(model.token_embd().type, model.token_embd().cols);
   if (!e->embed_tokens_) {
@@ -907,6 +907,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // request pays a load on its first launch of a kernel prefill did not use.
   if (!Check(hip::moe::PrepareRouterModule(), "MoE router module", error_msg) ||
       !Check(LoadCodeObjects(), "kernel code object load", error_msg) ||
+      !Check(hip::ggml::PrepareDraftEncoding(), "draft encoders load",
+             error_msg) ||
       !Check(hip::recurrent::PrepareGdnModule(), "recurrent kernel module",
              error_msg))
     return nullptr;
@@ -979,8 +981,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
-  if (e->format_.exl3_weights) {
-    if (!Check(quant::exl3::PrepareExperts(), "EXL3 expert module", error_msg))
+  if (e->format_.descriptor_workspace) {
+    if (!Check(quant::exl3::PrepareExperts(), "compressed expert module",
+               error_msg))
       return nullptr;
     quant::exl3::BindDecode(
         ExpertWorkspace(c), c.vocab_size, kMtpDraftExtraRows, e->max_pass_rows_,
@@ -992,14 +995,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // F32 plain weights do not contribute to max_half_cols during upload.
   // EXL3 prefill nevertheless narrows their inputs, including F32 HC/PLE.
   e->half_input_cols_ =
-      e->format_.exl3_weights
+      e->format_.descriptor_workspace
           ? std::max(
                 {model.max_half_cols(), hc_dim, hidden,
                  std::size_t{c.PleEmbeddingDim()}, std::size_t{c.SsmValueDim()},
                  std::size_t{c.AttentionQDim()}, std::size_t{c.hc_low_rank},
                  std::size_t{c.expert_ff}, std::size_t{c.shared_expert_ff}})
           : model.max_half_cols();
-  if (e->format_.exl3_weights) {
+  if (e->format_.descriptor_workspace) {
     e->hc_down_q8_ = !model.layers().empty();
     for (const auto& layer : model.layers())
       e->hc_down_q8_ = e->hc_down_q8_ && !layer.hc_attn.down_q8.empty() &&
@@ -1221,7 +1224,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   const std::size_t slots = T * c.num_experts_used;
   const auto expert_shape = ExpertWorkspace(c);
   quant::exl3::BucketLayout buckets{};
-  if (format_.exl3_weights) {
+  if (format_.descriptor_workspace) {
     buckets = quant::exl3::PlanBuckets(expert_shape, rows, error_msg);
     if (!buckets.bytes)
       return false;
@@ -1236,7 +1239,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
       std::any_of(model.layers().begin(), model.layers().end(), ggml_experts);
   extras = {};
   families::decoder::Workspace w(rows, allocate);
-  if (format_.exl3_weights)
+  if (format_.descriptor_workspace)
     quant::exl3::BindRows(
         extras.quant, expert_shape, rows, buckets, exl3_, exl3_dense_workspace_,
         exl3_shared_workspace_,
@@ -2130,8 +2133,9 @@ std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
 }
 
 bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) {
-  if (diagnostics_active_ || !format_.exl3_weights) {
-    AssignError(error_msg, "MTP cycle diagnostics require idle EXL3 executor");
+  if (diagnostics_active_ || !format_.descriptor_workspace) {
+    AssignError(error_msg,
+                "MTP cycle diagnostics require an idle descriptor executor");
     return false;
   }
   if (!Check(hipStreamSynchronize(stream_), "diagnostic cycle start",

@@ -19,7 +19,8 @@ endfunction()
 
 function(gufo_apply_ieee_sources)
   # KVarN writers need the rounded product in the compensated variance.
-  gufo_ieee_sources(gufo_core src/kernels/rocm/attention/kvarn.hip)
+  gufo_ieee_sources(gufo_core src/kernels/rocm/attention/kvarn.hip
+                    src/kernels/rocm/ggml/draft_encoding.hip)
   gufo_ieee_sources(gufo_core src/kernels/rocm/kv/quantize.hip src/kernels/rocm/kv/paged_records.hip)
   gufo_ieee_sources(kvarn_decode_bench tools/bench/kvarn_decode_bench.hip)
   # The post-norm gate preserves the scaled state before the gate product.

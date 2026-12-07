@@ -82,6 +82,12 @@ struct DeviceTensor {
   [[nodiscard]] std::optional<core::GgmlType> row_format() const noexcept {
     return has_descriptor() ? std::nullopt : std::optional{type};
   }
+  [[nodiscard]] std::size_t EncodedRowBytes() const noexcept {
+    return has_descriptor() ? 0 : UploadedRowBytes(type, cols);
+  }
+  [[nodiscard]] unsigned RowAlignment() const noexcept {
+    return has_descriptor() ? quant::exl3::kHadamardSize : 1;
+  }
   [[nodiscard]] bool is_full_descriptor() const noexcept {
     return exl3 && experts == 1 && !output_begin && rows == exl3->n &&
            cols == exl3->k;

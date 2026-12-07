@@ -55,6 +55,9 @@ struct GdnRecipe {
   GdnOutput output;
   bool terms, row_split;
   unsigned q8_inputs;
+  [[nodiscard]] bool writes_packed_rows() const {
+    return output == GdnOutput::kQ8;
+  }
   auto operator<=>(const GdnRecipe&) const = default;
 };
 

@@ -357,4 +357,65 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
                    m.router == MoeRouter::kFused ? std::span(&router, 1)
                                                  : std::span<const Rewrite>{});
 }
+enum class SharedGateRoute { kPair, kGroup, kFused, kHalf, kTiled };
+
+inline auto BuildSharedGatePlan(SharedGateRoute r, bool terms,
+                                const core::plan::KernelTable& kernels) {
+  using R = SharedGateRoute;
+  using namespace core::plan;
+  const Buffer x{"mixed"}, a{"gate"}, b{"up"};
+  const auto format = r == R::kHalf    ? Format::kF16
+                      : r == R::kTiled ? Format::kQ8
+                                       : Format::kF32;
+  const Buffer y{"shared_activation", 0, format};
+  LaunchList list{{x}, {y}, {}};
+  const RowLaunch op{};
+  if (r == R::kFused)
+    AppendDenseMlp(list, {.gate = op("fused", {x}, {y})});
+  else
+    AppendDenseMlp(list,
+                   {.gate = op(r == R::kGroup ? "group" : "pair", {x}, {a, b}),
+                    .gate_term = op(terms ? "terms" : "", {x, a, b}, {a, b}),
+                    .activation = op(r == R::kHalf    ? "swiglu_half"
+                                     : r == R::kTiled ? "swiglu_tiled"
+                                                      : "swiglu",
+                                     {a, b}, {y})});
+  return BuildPlan(std::move(list), kernels);
+}
+
+// Wider independent decode rows retain vector projection arithmetic in slabs.
+inline core::plan::LaunchList BatchMoe(bool serial, bool pack,
+                                       bool packed_shared, bool paired_routed,
+                                       bool supplied, bool packed_router) {
+  using namespace core::plan;
+  const Buffer x{"mixed"}, q{"mixed.q8", 0, Format::kQ8}, out{"out"},
+      router{"logits"}, ids{"experts", 0, Format::kI32}, weights{"weights"},
+      gate{"shared_gate"}, shared{"shared"}, activation{"expert_gate"},
+      expert{"expert_out"};
+  LaunchList list{{x}, {out}, {}};
+
+  if (supplied)
+    list.inputs.push_back(q);
+  if (serial) {
+    list.Add("layer", list.inputs, {out});
+    return list;
+  }
+  if (pack && !supplied)
+    list.Add("pack", {x}, {q});
+  list.Add("router", {packed_router ? q : x}, {router});
+  list.Add("select", {router}, {ids, weights});
+  const RowLaunch op{};
+  AppendDenseMlp(list, {.gate = op(packed_shared ? "shared_q8" : "shared_gate",
+                                   {packed_shared ? q : x}, {gate}),
+                        .down = op("shared_down", {gate}, {shared})});
+  if (paired_routed)
+    AppendMoe(list, {},
+              {.gate = op("routed_gate", {x, ids}, {activation}),
+               .down = op("routed_down", {activation, ids}, {expert})},
+              op("sum", {router, weights, expert, shared}, {out}));
+  else
+    list.Add("expert_slabs", {x, ids, router, weights, shared}, {out});
+  return list;
+}
+
 }  // namespace gufo::families::decoder

@@ -19,10 +19,12 @@
 
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/core/weights/reencode.hpp"
+#include "src/families/decoder/execution_policy.hpp"
 #include "src/families/decoder/moe.hpp"
 #include "src/families/decoder/projection.hpp"
 #include "src/families/decoder/recurrent.hpp"
 #include "src/families/decoder/residual.hpp"
+#include "src/families/qwen/dflash/target_formats.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
@@ -1518,6 +1520,28 @@ static void CheckDenseAndCombine() {
           "consume the prior block before expert summation can overwrite it");
 }
 
+static void CheckResidentExecutionPolicy() {
+  using T = gufo::core::GgmlType;
+  using gufo::families::decoder::ResolveExecutionPolicy;
+  namespace qwen = gufo::models::qwen;
+  const auto descriptor = ResolveExecutionPolicy(std::nullopt, 8192);
+  const auto ordinary = ResolveExecutionPolicy(T::kQ8_0, 8192);
+  Require(descriptor.descriptor_workspace && descriptor.stable_projections &&
+              descriptor.fixed_width_prefill &&
+              !descriptor.fused_decode_kernels && ordinary.batch_q8_rows &&
+              ordinary.fused_decode_kernels && !ordinary.descriptor_workspace &&
+              !ordinary.stable_projections,
+          "resident head did not select its arithmetic policy");
+  Require(
+      qwen::SupportsBorrowedDraftRows(T::kQ8_0, qwen::DraftRows::kEmbedding) &&
+          qwen::SupportsBorrowedDraftRows(T::kQ6_K, qwen::DraftRows::kOutput) &&
+          !qwen::SupportsBorrowedDraftRows(T::kQ6_K,
+                                           qwen::DraftRows::kEmbedding) &&
+          !qwen::SupportsBorrowedDraftRows(std::nullopt,
+                                           qwen::DraftRows::kOutput),
+      "borrowed draft rows lost their role-specific compatibility");
+}
+
 static void CheckActivationStorage() {
   using T = gufo::core::GgmlType;
   using gufo::families::decoder::DenseActivationStorage;
@@ -1575,6 +1599,7 @@ int main() {
   try {
     CheckMoeFormatCombinations();
     CheckActivationStorage();
+    CheckResidentExecutionPolicy();
     CheckGdnPlan();
     CheckMoePlan();
     CheckDenseAndCombine();

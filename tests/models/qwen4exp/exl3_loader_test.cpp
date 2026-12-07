@@ -11,7 +11,7 @@
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 
 namespace q = gufo::models::qwen4exp;
 namespace ex = gufo::quant::exl3;

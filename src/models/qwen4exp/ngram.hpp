@@ -15,11 +15,15 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/quant/exl3/ngram_table.hpp"
+#include "src/core/weights/ngram_rows.hpp"
 #include "src/models/qwen4exp/config.hpp"
-#include "src/models/qwen4exp/exl3_ngram.hpp"
 #include "src/models/qwen4exp/weights.hpp"
 
 namespace gufo::models::qwen4exp {
+
+void ValidateNativeNgram(const quant::exl3::NgramTable& native,
+                         const Config& config);
 
 /// Newest-first tail of the previous tokens of one sequence, the complete
 /// hash state of the PLE window. Copying it snapshots the state.
@@ -91,7 +95,8 @@ public:
       std::uint64_t rows, std::uint32_t row_dim, core::GgmlType type,
       std::string* error_msg = nullptr);
 
-  /// A native EXL3 table from its part files (Exl3Ngram::PackFiles).
+  /// A native EXL3 table from its part files
+  /// (quant::exl3::NgramTable::PackFiles).
   [[nodiscard]] static std::unique_ptr<NgramTable> OpenExl3(
       std::span<const std::filesystem::path> files, const Config& config,
       std::string* error_msg = nullptr);
@@ -130,8 +135,9 @@ private:
   /// own handle of `file`, before any reader thread runs.
   [[nodiscard]] static std::unique_ptr<NgramTable> Prepare(
       platform::PlatformFile file, std::uint64_t file_offset,
-      std::uint64_t rows, std::uint32_t row_dim, core::GgmlType type,
-      std::size_t row_bytes, std::string* error_msg);
+      std::uint64_t rows, std::uint32_t row_dim,
+      core::weights::NgramRowDecoder decode, std::size_t row_bytes,
+      std::string* error_msg);
   /// Starts the resident readers (and the warmer for direct I/O).
   void Start();
 
@@ -172,13 +178,13 @@ private:
   std::uint32_t row_dim_{0};
   std::size_t row_bytes_{0};
   unsigned ring_bits_{0};
-  std::vector<Exl3Ngram::Segment> segments_;
+  std::vector<quant::exl3::NgramTable::Segment> segments_;
   /// One handle per native table part (segments_[i].file indexes it).
   std::vector<platform::PlatformFile> segment_files_;
   std::vector<std::uint64_t> head_offsets_;
   std::vector<float> head_bias_;
   std::array<float, 65536> codebook_{};
-  core::GgmlType type_{core::GgmlType::kIQ4_NL};
+  core::weights::NgramRowDecoder decode_{};
 
   // A small resident pool keeps decode-time reads from paying thread
   // creation; prefill batches fan out over the same workers.

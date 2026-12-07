@@ -21,16 +21,17 @@
 #include "src/core/speculative/verification_loop.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/families/qwen/dflash/executor.hpp"
+#include "src/families/qwen/dflash/target_formats.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
-#include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/mtp_plan.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/native_metadata.hpp"
+#include "src/models/qwen4exp/native_weights.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
@@ -601,24 +602,13 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   // target's own device tensors. Its shared kernels read these formats.
   const auto& embedding = device_->token_embd();
   const auto& head = device_->output();
-  const auto readable = [](const rocm::DeviceTensor& tensor, bool head) {
-    if (tensor.empty() || tensor.exl3 != nullptr)
-      return false;
-    switch (tensor.type) {
-      case core::GgmlType::kF32:
-      case core::GgmlType::kBF16:
-      case core::GgmlType::kQ8_0:
-        return true;
-      case core::GgmlType::kQ6_K:
-        return head;  // the native Q6_K head (no Q8_0 copy loaded)
-      default:
-        return false;
-    }
-  };
-  if (!readable(embedding, false) || !readable(head, true)) {
+  if (embedding.empty() || head.empty() ||
+      !qwen::SupportsBorrowedDraftRows(embedding.row_format(),
+                                       qwen::DraftRows::kEmbedding) ||
+      !qwen::SupportsBorrowedDraftRows(head.row_format(),
+                                       qwen::DraftRows::kOutput)) {
     AssignError(error_msg,
-                "DFlash-2 needs an F32, BF16 or Q8_0 target embedding and "
-                "head, or a Q6_K head (EXL3 and F16 are not supported)");
+                "DFlash-2 cannot read this target embedding or head");
     return false;
   }
   const Config& c = config();
