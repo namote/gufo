@@ -48,7 +48,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
       !up || !low_rank || !xn || (!mixed && !mixed_half && !mixed_q8) ||
       (inject_w && !inject))
     return false;
-  gemm::LaunchQ8Half<256, 128, 4, 2, true>(
+  gemm::LaunchQ8Half<256, 128, 8, 1, true>(
       up, low_rank, n_tokens, 4 * hidden, rank, rank,
       dense_gemm::MixEpilogue{
           {}, xn, mixed, mixed_half, mixed_q8, n_tokens, hidden},
