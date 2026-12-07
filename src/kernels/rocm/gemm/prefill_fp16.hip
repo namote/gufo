@@ -119,11 +119,17 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
       output_stride < m || !std::in_range<int>(rows) ||
       !std::in_range<int>(m) || !std::in_range<int>(k))
     return false;
-  HalfPrefillGemmKernel<128, 64, 4, 2, core::GgmlType::kF16,
-                        HalfEpilogue::kStore>
-      <<<dim3((rows + 63) / 64, (m + 127) / 128), 256, 0, stream>>>(
-          w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr, nullptr,
-          nullptr, 3, input_stride, output_stride);
+  const auto launch = [&]<bool WholeK16>() {
+    HalfPrefillGemmKernel<128, 64, 4, 2, core::GgmlType::kF16,
+                          HalfEpilogue::kStore, WholeK16>
+        <<<dim3((rows + 63) / 64, (m + 127) / 128), 256, 0, stream>>>(
+            w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr,
+            nullptr, nullptr, 3, input_stride, output_stride);
+  };
+  if (k % 16 == 0)
+    launch.template operator()<true>();
+  else
+    launch.template operator()<false>();
   return hipGetLastError() == hipSuccess;
 }
 

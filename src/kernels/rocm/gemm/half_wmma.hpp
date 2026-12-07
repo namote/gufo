@@ -8,6 +8,7 @@
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 namespace gufo::hip {
@@ -46,19 +47,12 @@ struct HalfWeights {
   uint4 low, high;
 };
 
+template<bool Whole>
 __device__ __forceinline__ HalfWeights ReadHalfK16(const short* row,
                                                    unsigned k0, unsigned k) {
-  if (k - k0 >= 16) {
-    HalfWeights packed;
-    __builtin_memcpy(&packed, row + k0, sizeof(packed));
-    return packed;
-  }
-  short tail[16]{};
-#pragma unroll
-  for (unsigned i = 0; i < 16; ++i)
-    if (i < k - k0)
-      tail[i] = row[k0 + i];
-  return __builtin_bit_cast(HalfWeights, tail);
+  short values[16];
+  gemm::ReadDotStrip<short, 16, Whole>(row, k0, k, values);
+  return __builtin_bit_cast(HalfWeights, values);
 }
 
 struct RawIqWeights {
@@ -140,11 +134,11 @@ enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
 // FP32 accumulation over FP16 operands in K16 order. EXL3 replaces the GGUF
 // producer with trellis [k/16][m/16][TileDwords], one weight subtile per entry.
 // Its epilogue applies svh * H(acc) by 128-channel segment in the dead LDS.
+// Complete covers K for plain FP16 and the full tiles for quantized weights.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
          gufo::core::GgmlType UpType = Type, int TrellisBits = 0,
          int Batching = 0, int StageK = 4>
-
 __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const void* __restrict__ w, const short* __restrict__ x,
     float* __restrict__ y, int batch, int m, int k,
@@ -152,10 +146,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const std::int32_t* __restrict__ row_exponents = nullptr,
     unsigned group_shift = 3, std::size_t input_stride = 0,
     std::size_t output_stride = 0) {
-  // EXL3 instances read svh (FP16) through `gate`, unused by their kStore and
-  // kResidual epilogues, so the GGUF instances keep their signature.
   constexpr bool Trellis = TrellisBits > 0;
   constexpr bool Plain = !Trellis && Type == core::GgmlType::kF16;
+  constexpr bool FullTile = Complete && !Plain, WholeK16 = !Plain || Complete;
   constexpr bool Paired = Epilogue == HalfEpilogue::kGateUp;
   constexpr bool Mixed = Paired && Type != UpType;
   constexpr bool UpRaw = UpType == gufo::core::GgmlType::kQ4_K ||
@@ -239,7 +232,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             t_block, r_block, tid))
       return;
   }
-  const int ksteps = Plain ? 1 + (k - 1) / 16 : k / 16;
+  const int ksteps = WholeK16 ? k / 16 : 1 + (k - 1) / 16;
 
   Fragment acc[WRS][WTS] = {};
 
@@ -260,7 +253,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       const void* source = Paired && physical_row % 32 >= 16 ? up : w;
       w_row[p] =
           static_cast<const std::uint8_t*>(source) +
-          (static_cast<std::size_t>((Complete || r < m) ? r : (m - 1)) *
+          (static_cast<std::size_t>((FullTile || r < m) ? r : (m - 1)) *
            (Mixed && physical_row % 32 >= 16 ? up_row_bytes : row_bytes));
     }
   }
@@ -285,7 +278,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const int t = t_block + (((p * kThreads) + tid) / BK);
     x_row[p] =
         x +
-        (static_cast<std::size_t>((Complete || t < batch) ? t : (batch - 1)) *
+        (static_cast<std::size_t>((FullTile || t < batch) ? t : (batch - 1)) *
          (Plain ? input_stride : k));
   }
 
@@ -350,7 +343,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 #pragma unroll
       for (int p = 0; p < PFA; ++p) {
         const int idx = p * kThreads + tid, kk = ks0 + idx % BK;
-        if (idx < BM * BK && (Complete || kk < ksteps)) {
+        if (idx < BM * BK && (FullTile || kk < ksteps)) {
           if (Mixed && (idx / BK) % 32 >= 16)
             fetch_up(p, kk);
           else if constexpr (CacheQ5Header &&
@@ -372,7 +365,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
           } else if constexpr (Plain) {
-            const auto packed = ReadHalfK16(
+            const auto packed = ReadHalfK16<WholeK16>(
                 reinterpret_cast<const short*>(w_row[p]), kk * 16, k);
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
@@ -409,16 +402,16 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // Supported EXL3 K is a multiple of 128: stages dividing eight K16
       // steps have no K tail. This does not make token rows complete.
       if (idx < BN * BK &&
-          (Complete || (Batching == 3 && 8 % BK == 0) || kk < ksteps)) {
-        if constexpr (Plain) {
-          const auto packed = ReadHalfK16(x_row[p], kk * 16, k);
-          rb[p][0] = packed.low;
-          rb[p][1] = packed.high;
-        } else {
-          const short* src = x_row[p] + static_cast<std::size_t>(kk) * 16;
-          rb[p][0] = *reinterpret_cast<const uint4*>(src);
-          rb[p][1] = *reinterpret_cast<const uint4*>(src + 8);
-        }
+          (FullTile || (Batching == 3 && 8 % BK == 0) || kk < ksteps)) {
+        const auto packed = [&]() {
+          if constexpr (Plain)
+            return ReadHalfK16<WholeK16>(x_row[p], kk * 16, k);
+          const auto* src =
+              reinterpret_cast<const uint4*>(x_row[p] + std::size_t(kk) * 16);
+          return HalfWeights{src[0], src[1]};
+        }();
+        rb[p][0] = packed.low;
+        rb[p][1] = packed.high;
       } else {
         rb[p][0] = make_uint4(0, 0, 0, 0);
         rb[p][1] = make_uint4(0, 0, 0, 0);
@@ -642,7 +635,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 #pragma unroll
         for (int j = 0; j < 4; ++j)
           v[j] = c[t * BM + seg * 128 + lane * 4 + j];
-        if (Complete || token < batch) {
+        if (FullTile || token < batch) {
           const int row = r_block + seg * 128 + lane * 4;
           exl3::RestoreOutputValues(
               v, static_cast<unsigned>(lane),
@@ -676,7 +669,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
           const int token = t0 + 2 * l + hi;
-          if (Complete || (row < m && token < batch)) {
+          if (FullTile || (row < m && token < batch)) {
             const float g = acc[i][j][l], u = acc[i + 1][j][l];
             const float sig = activation::GatedValue(1.0F, g);
             reinterpret_cast<__half*>(y)[std::size_t(token) * m + row] =
@@ -695,7 +688,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
           const int token = t0 + 2 * l + hi;
-          if (Complete || (row < m && token < batch))
+          if (FullTile || (row < m && token < batch))
             store(std::size_t(token) * (Plain ? output_stride : m) + row,
                   acc[i][j][l]);
         }

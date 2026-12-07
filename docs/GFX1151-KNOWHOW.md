@@ -6992,3 +6992,25 @@ sequential F32 dot covered both launch geometries, padded rows, K tails
 and strides, with maximum absolute error 3.4570694e-6. The projected
 serial saving is 20 ms. Confirm timing and the independent
 `qwen4exp.hc_down_f16` operator check on the GPU before adopting.
+
+### 10m Native F16 prefill K16 loads
+
+The serial c03 P16/N64 trace has 2,199 HalfPrefillGemm launches plus
+255 DenseF16GEMM launches on `1700ab736`, against 2,454 HalfPrefillGemm
+launches on the shared kernel. The three moved groups match in grid
+and count (144 at y=5, 108 at y=1, three at y=20). The combined time is
+307.266 → 338.540 ms. The existing native F16 y=3 group accounts for
+26.013 ms of that gap across 288 launches.
+
+Whole K16 input now binds the existing complete-geometry template flag
+without disabling the output-row, token, or final stage predicates.
+Partial K16 input uses the same zero-padding loader as the shared row
+projection. The aligned-depth kernel still has twelve 128-bit load
+instructions, and its 90 scalar tail loads are eliminated. Pinned
+gfx1151 code shrinks from 11,144 to 5,724 bytes for aligned depth.
+VGPRs are 218 → 217 and scratch remains zero. The K4 128×64 EXL3 bucket
+control keeps identical instructions and all 705 EXL3 resource reports
+match. The host loader check matches an independent FP32 dot exactly
+on 195 whole and partial K16 outputs, including unaligned row strides.
+Projected saving is 18 ms for the serial trace. The launch count and
+per-output K16 accumulation order stay the same.

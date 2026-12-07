@@ -18,10 +18,10 @@ __device__ __forceinline__ float DotStrip(const W* w, const X* x,
   return result;
 }
 
-template<class T, unsigned Width>
+template<class T, unsigned Width, bool Whole = false>
 __device__ __forceinline__ void ReadDotStrip(const T* row, unsigned col,
                                              unsigned k, T (&out)[Width]) {
-  if (k - col >= Width)
+  if (Whole || k - col >= Width)
     __builtin_memcpy(out, row + col, sizeof(out));
   else
     for (unsigned j = 0; j < Width; ++j)
