@@ -7585,3 +7585,13 @@ candidate traces. The WMMA expert plan now completes bucket description
 before opening the shared-expert lane. The shared expert still overlaps
 the routed products. The GPU gain is estimated at up to 6 ms before
 accounting for the later shared-expert start. The CPU plan tests pass.
+
+### 10v measured (serial pp2048 after preflight)
+
+- Causal prefill attention with 16-query tiles and separate K/V LDS
+  (7e8b23431; barriers 5 → 2 per tile, VGPR 244 → 189, LDS +1,408 B):
+  WmmaCausalAttention 87.5 → 76.0 ms (GGUF), 86.7 → 75.2 ms (EXL3). Kept.
+- Bucket describe before the side-lane fork (4541a02d5): plan order only.
+  Kept.
+- Prefill operand reuse in TiledGemm (84d092784): TiledGemm 726 → 745 ms.
+  Reverted.
