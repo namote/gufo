@@ -6779,6 +6779,9 @@ and spills. The F32 CPU reference for half-rounded operands matched exactly,
 including a 131-column F16 output and a partial second slab. Real LDS stalls,
 gate/up versus down attribution and GPU model quality remain unmeasured.
 
+Measured on gfx1151 (serial pp2048 trace after preflight): routed total
+938 → 938 ms, no gain, so the staging change was reverted (net-gain rule).
+
 ### 10j Flash-Next GGUF pp2048, QKVZ convolution epilogue
 
 The supplied serial traces total 728 → 861 ms for dense F16 projection.
