@@ -14,7 +14,7 @@
 
 #include "src/core/json.hpp"
 #include "src/families/qwen/qwen2_bpe.hpp"
-#include "src/models/qwen3_asr/bpe.hpp"
+#include "src/families/qwen/tokenizer.hpp"
 
 namespace gufo::models::qwen3_asr {
 namespace {
@@ -133,7 +133,7 @@ bool Tokenizer::Load(const std::filesystem::path& model_root, Tokenizer* output,
 
     std::string tokenizer_error;
     const std::vector<std::string> no_merges;
-    auto implementation = tokenization::BpeTokenizer::CreateFromVocabulary(
+    auto implementation = tokenization::QwenTokenizer::CreateFromVocabulary(
         tokens, no_merges, special_tokens, &tokenizer_error,
         tokenization::VocabularyLoadOptions{
             .eager_decoded_tokens = false,
@@ -169,10 +169,13 @@ void Tokenizer::EnsureEncodingTokenizer() const {
   qwen::ReadQwen2Merges(
       merge_file, [&](const std::string& line) { merges.push_back(line); });
   std::string tokenizer_error;
-  auto implementation = tokenization::BpeTokenizer::CreateFromVocabulary(
+  auto implementation = tokenization::QwenTokenizer::CreateFromVocabulary(
       tokens_, merges, added_tokens_, &tokenizer_error,
       tokenization::VocabularyLoadOptions{
           .eager_decoded_tokens = false,
+          .split = qwen::Qwen2Pieces,
+          .special_match = tokenization::SpecialMatch::kFirstListed,
+          .added_tokens_override_merge_results = true,
       });
   if (implementation == nullptr) {
     throw std::runtime_error(tokenizer_error);

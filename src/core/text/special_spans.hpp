@@ -18,13 +18,15 @@ inline std::string SpecialInitials(std::span<const SpecialSpelling> tokens) {
   return bytes;
 }
 
-// Match the leftmost literal, then the longest spelling at that byte.
-// Tokenizers keep their published vocabulary order, including ties.
+enum class SpecialMatch { kLongest, kFirstListed };
+
+// Match the leftmost literal, using the supplied priority at that byte.
 template<class Ordinary, class Special>
 void VisitSpecialSpans(std::string_view text,
                        std::span<const SpecialSpelling> tokens,
                        std::string_view initials, Ordinary ordinary,
-                       Special special) {
+                       Special special,
+                       SpecialMatch match = SpecialMatch::kLongest) {
   size_t begin = 0, scan = 0;
   while (scan < text.size() && !initials.empty()) {
     const auto at = initials.size() == 1 ? text.find(initials.front(), scan)
@@ -36,8 +38,11 @@ void VisitSpecialSpans(std::string_view text,
     for (const auto& token : tokens)
       if (!token.first.empty() &&
           (!matched || token.first.size() > matched->first.size()) &&
-          suffix.starts_with(token.first))
+          suffix.starts_with(token.first)) {
         matched = &token;
+        if (match == SpecialMatch::kFirstListed)
+          break;
+      }
     if (matched) {
       if (begin < at)
         ordinary(text.substr(begin, at - begin));

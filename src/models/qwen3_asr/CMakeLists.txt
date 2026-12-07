@@ -2,7 +2,6 @@
 
 add_library(gufo_qwen3_asr STATIC
   audio.cpp
-  bpe.cpp
   config.cpp
   hip/transcription_runtime.cpp
   loader.cpp

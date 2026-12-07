@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/text/ranked_bpe.hpp"
+#include "src/core/text/special_spans.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -34,6 +35,9 @@ struct TokenizerOptions {
 
 struct VocabularyLoadOptions {
   bool eager_decoded_tokens{true};
+  std::vector<std::string> (*split)(std::string_view){nullptr};
+  SpecialMatch special_match{SpecialMatch::kLongest};
+  bool added_tokens_override_merge_results{false};
 };
 
 /// Deterministic, zero-allocation-on-query Qwen BPE Tokenizer.
@@ -135,6 +139,8 @@ private:
   TokenId eos_token_id_{kInvalidTokenId};
   TokenId endoftext_token_id_{kInvalidTokenId};
   TokenId pad_token_id_{kInvalidTokenId};
+  decltype(VocabularyLoadOptions::split) split_{nullptr};
+  SpecialMatch special_match_{SpecialMatch::kLongest};
   PreTokenizer pre_tokenizer_{PreTokenizer::kNone};
 };
 

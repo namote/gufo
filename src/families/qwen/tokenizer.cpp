@@ -375,12 +375,16 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
         it2 != tokenizer->token_to_id_.end()) {
       // The merged token is fixed by the pair, so resolve it once here
       // instead of rebuilding the string on every merge.
-      const auto merged = tokenizer->token_to_id_.find(part1 + part2);
-      tokenizer->merge_ranks_[{it1->second, it2->second}] = {
-          .rank = rank,
-          .token = merged != tokenizer->token_to_id_.end() ? merged->second
-                                                           : kInvalidTokenId,
-      };
+      const auto spelling = part1 + part2;
+      const auto merged = tokenizer->token_to_id_.find(spelling);
+      auto id = merged != tokenizer->token_to_id_.end() ? merged->second
+                                                        : kInvalidTokenId;
+      if (load_options.added_tokens_override_merge_results) {
+        if (const auto added = special_tokens.find(spelling);
+            added != special_tokens.end())
+          id = added->second;
+      }
+      tokenizer->merge_ranks_[{it1->second, it2->second}] = {rank, id};
     }
   }
 
@@ -396,6 +400,13 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
     }
   }
 
+  tokenizer->special_match_ = load_options.special_match;
+  if (load_options.special_match == SpecialMatch::kFirstListed) {
+    // Keep the priority of the lookup table for legacy vocabulary callers.
+    tokenizer->special_token_list_.assign(
+        tokenizer->special_token_to_id_.begin(),
+        tokenizer->special_token_to_id_.end());
+  }
   tokenizer->special_initials_ =
       ::gufo::tokenization::SpecialInitials(tokenizer->special_token_list_);
   tokenizer->endoftext_token_id_ =
@@ -405,6 +416,7 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
   tokenizer->bos_token_id_ =
       tokenizer->FindSpecialToken(kImStart).value_or(kInvalidTokenId);
   tokenizer->pad_token_id_ = tokenizer->endoftext_token_id_;
+  tokenizer->split_ = load_options.split;
   tokenizer->InitializeByteTokens(load_options.eager_decoded_tokens);
   return tokenizer;
 }
@@ -482,6 +494,14 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  if (split_) {
+    std::vector<TokenId> tokens;
+    for (const auto& piece : split_(text)) {
+      const auto ids = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), ids.begin(), ids.end());
+    }
+    return tokens;
+  }
   if (pre_tokenizer_ == PreTokenizer::kNone) {
     return BpeMergeChunk(text);
   }
@@ -544,7 +564,7 @@ std::vector<TokenId> QwenTokenizer::Encode(
         const auto ids = BpeEncodeText(chunk);
         tokens.insert(tokens.end(), ids.begin(), ids.end());
       },
-      [&](TokenId id) { tokens.push_back(id); });
+      [&](TokenId id) { tokens.push_back(id); }, special_match_);
 
   if (options.add_eos && eos_token_id_ != kInvalidTokenId) {
     tokens.push_back(eos_token_id_);

@@ -398,6 +398,18 @@ void TestCorpusConformance() {
   }
 }
 
+void TestAddedTokenMergeOverride() {
+  using namespace gufo::tokenization;
+  const std::vector<std::string> vocab{"Ġ", "a", "Ġa", "Ġa"};
+  const std::vector<std::string> merges{"Ġ a"};
+  const std::unordered_map<std::string, TokenId> added{{"Ġa", 2}};
+  auto tokenizer = QwenTokenizer::CreateFromVocabulary(
+      vocab, merges, added, nullptr,
+      {.added_tokens_override_merge_results = true});
+  Expect(tokenizer && tokenizer->Encode(" a") == std::vector<TokenId>{2},
+         "added-token priority applies to the byte-level merge result");
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +421,7 @@ int main() {
   TestQwen4PreTokenizer();
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
+  TestAddedTokenMergeOverride();
   std::cout << "All QwenTokenizer tests passed successfully!\n";
   return 0;
 }
