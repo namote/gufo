@@ -165,8 +165,12 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
           ? kKeys * kWmmaKStride
           : kHeadDim * kVtStride;
   __shared__ __half kv_lds[kKvLdsHalves];
-  // Padding avoids repeated banks in softmax reads and probability fragments.
-  __shared__ float s_lds[2][kSTiles][16][17];
+  constexpr std::uint32_t kScoresPerLane = kKeys / kSoftmaxLanes;
+  static_assert(16 % kScoresPerLane == 0 && kScoresPerLane == 4);
+  using Scores = float __attribute__((ext_vector_type(kScoresPerLane)));
+  // Four contiguous scores per lane. Padding keeps each strip aligned and
+  // rotates the contribution rows across banks during the WMMA scatter.
+  alignas(16) __shared__ float s_lds[2][kSTiles][16][20];
   __shared__ __half p_lds[kRows][kKeys + 8];
   __shared__ float row_max[kRows];
   __shared__ float row_sum[kRows];
@@ -334,7 +338,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     {
       const std::uint32_t rg = tid / kSoftmaxLanes;
       const std::uint32_t seg = tid % kSoftmaxLanes;
-      constexpr std::uint32_t kPerLane = kKeys / kSoftmaxLanes;
+      constexpr auto kPerLane = kScoresPerLane;
       const std::uint32_t rb = rg / 16;
       const std::uint32_t row = rg % 16;
       const std::uint32_t local_query =
@@ -342,17 +346,24 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       const std::uint32_t absolute_query = start_pos + local_query;
       float part_max = -INFINITY;
       float vals[kPerLane];
+      const auto column = seg * kPerLane;
+      const auto tile = (column / 16) * kRowBlocks + rb;
+      Scores lo, hi;
+      __builtin_memcpy(&lo,
+                       __builtin_assume_aligned(
+                           &s_lds[0][tile][row][column % 16], sizeof(lo)),
+                       sizeof(lo));
+      __builtin_memcpy(&hi,
+                       __builtin_assume_aligned(
+                           &s_lds[1][tile][row][column % 16], sizeof(hi)),
+                       sizeof(hi));
 #pragma unroll
       for (std::uint32_t m = 0; m < kPerLane; ++m) {
-        const std::uint32_t col = (seg * kPerLane) + m;
-        const std::uint32_t key_position = key_start + col;
+        const std::uint32_t key_position = key_start + column + m;
         const bool valid = local_query < batch_size &&
                            key_position <= absolute_query &&
                            key_position < context_end;
-        const std::uint32_t tile = ((col / 16) * kRowBlocks) + rb;
-        vals[m] = valid ? (s_lds[0][tile][row][col % 16] +
-                           s_lds[1][tile][row][col % 16])
-                        : -INFINITY;
+        vals[m] = valid ? (lo[m] + hi[m]) : -INFINITY;
         part_max = fmaxf(part_max, vals[m]);
       }
 #pragma unroll
