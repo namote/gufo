@@ -868,6 +868,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
   e->format_ = FormatPolicy::For(model);
+  e->embed_tokens_ =
+      ResolveEmbedTokens(model.token_embd().type, model.token_embd().cols);
+  if (!e->embed_tokens_) {
+    AssignError(error_msg, "unregistered resident embedding format");
+    return nullptr;
+  }
   e->BindDraftHead();
   e->ngram_ = ngram;
   e->options_ = options;
@@ -2030,28 +2036,7 @@ bool Executor::SideBranchAvailable() const noexcept {
 std::size_t WeightBytes(const DeviceTensor& w) {
   if (w.exl3 != nullptr)
     return w.exl3->TrellisBytes();
-  const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
-  switch (w.type) {
-    case GgmlType::kF32:
-      return n * 4;
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-      return n * 2;
-    case GgmlType::kQ8_0:
-      return n / 32 * 34;
-    case GgmlType::kQ5_1:
-      return n / 32 * 24;
-    case GgmlType::kIQ4_NL:
-      return n / 32 * 18;
-    case GgmlType::kQ4_K:
-      return n / 256 * 144;
-    case GgmlType::kQ5_K:
-      return n / 256 * 176;
-    case GgmlType::kQ6_K:
-      return n / 256 * 210;
-    default:
-      return 0;
-  }
+  return core::weights::UploadedRowBytes(w.type, w.cols) * w.rows * w.experts;
 }
 
 void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,

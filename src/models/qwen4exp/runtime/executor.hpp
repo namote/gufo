@@ -1697,6 +1697,7 @@ private:
   };
 
   const DeviceModel* model_{nullptr};
+  hip::embedding::BroadcastLookup embed_tokens_{};
   route::RoutePolicy routes_;
   int compute_units_{};
   FormatPolicy format_;

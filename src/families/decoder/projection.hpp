@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/families/decoder/blocks.hpp"
 
 namespace gufo::families::decoder {
@@ -95,6 +98,41 @@ inline DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
           .convert = key & DenseHalf ? C::kNone : C::kHalf,
           .pieces = DensePieces::kScratch};
 }
+
+// Dense programs are selected from the resident format, after any upload
+// conversion. The native-head role never binds the ordinary dense fallback.
+using DenseRegistry =
+    core::weights::KernelRegistry<std::pair<unsigned, unsigned>,
+                                  const DenseWeight*,
+                                  std::optional<core::GgmlType>>;
+namespace detail {
+template<DenseWeight Weight>
+inline constexpr auto kDenseWeight = Weight;
+constexpr bool NonemptyProjection(std::pair<unsigned, unsigned> shape) {
+  return shape.first && shape.second;
+}
+inline constexpr DenseRegistry::Entry kDenseKernels[]{
+    {{"dense", std::nullopt, "descriptor bank"},
+     NonemptyProjection,
+     &kDenseWeight<DenseWeight::kExl3>},
+    {{"dense", core::GgmlType::kF32, "nonempty"},
+     NonemptyProjection,
+     &kDenseWeight<DenseWeight::kFloat>},
+    {{"dense", core::GgmlType::kF16, "nonempty"},
+     NonemptyProjection,
+     &kDenseWeight<DenseWeight::kHalf>},
+    {{"dense", core::GgmlType::kBF16, "nonempty"},
+     NonemptyProjection,
+     &kDenseWeight<DenseWeight::kBfloat>},
+    {{"dense", core::GgmlType::kQ8_0, "blocks"},
+     [](auto s) { return s.first && s.second && s.second % 32 == 0; },
+     &kDenseWeight<DenseWeight::kQ8>},
+    {{"native_head", core::GgmlType::kQ6_K, "blocks"},
+     [](auto s) { return s.first && s.second && s.second % 256 == 0; },
+     &kDenseWeight<DenseWeight::kQ6Head>},
+};
+}  // namespace detail
+inline constexpr DenseRegistry kDenseRegistry(detail::kDenseKernels);
 
 inline auto BuildDensePlan(DenseLayout layout,
                            const core::plan::KernelTable& kernels) {

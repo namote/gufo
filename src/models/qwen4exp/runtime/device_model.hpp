@@ -81,7 +81,7 @@ public:
   /// The output head as stored when it is Q6_K and the native Q6_K kernel
   /// reads it (route::UploadEncoding::kNativeQ6K). Every target-logit path
   /// reads this tensor. With an MTP head loaded
-  /// (route::NeedsQ8DraftHeadCopy), output() is a separate Q8_0 re-encoding
+  /// (UploadRole::kDraftHeadCopy), output() is a separate Q8_0 re-encoding
   /// for the draft tables and the Q4_K draft copy; without one, output() is
   /// this same tensor. Empty for any other head format.
   const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }

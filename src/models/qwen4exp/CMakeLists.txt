@@ -38,7 +38,6 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/activation.hip.cpp
     ${QFN_ROCM_DIR}/abliteration.hip.cpp
     ${QFN_ROCM_DIR}/small_gemm.hip.cpp
-    ${QFN_ROCM_DIR}/w8a8.hip.cpp
     ${QFN_ROCM_DIR}/dense_gemm.hip.cpp
     ${QFN_ROCM_DIR}/mtp.hip.cpp
     ${QFN_ROCM_DIR}/draft_head.hip.cpp)

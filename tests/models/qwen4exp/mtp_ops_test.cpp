@@ -19,8 +19,8 @@
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/token_ops.hpp"
+#include "src/kernels/rocm/ggml/encode_q4k.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
-#include "src/models/qwen4exp/draft_head_q4k.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
 
@@ -511,7 +511,7 @@ struct DraftRandom {
 // Decode the GPU and CPU Q4_K blocks and compare their reconstruction
 // errors against the source Q8_0 weights in F32, one 32-weight group at a time.
 void CheckQ8_0DraftCopy() {
-  namespace q4k = gufo::models::qwen4exp::q4k;
+  namespace q4k = gufo::hip::ggml::q4k;
   constexpr std::uint32_t kRows = 97, kCols = 2560;
   constexpr std::size_t kQ8Block = 34;
   constexpr std::size_t kBlocks = std::size_t{kRows} * kCols / 32;
@@ -575,7 +575,7 @@ void CheckQ8_0DraftCopy() {
 // Check the greedy projection and all retained logits against decoded CPU
 // weights.
 void CheckDraftSketch() {
-  namespace q4k = gufo::models::qwen4exp::q4k;
+  namespace q4k = gufo::hip::ggml::q4k;
   constexpr std::uint32_t kRows = 4133, kCols = 2560;  // ragged row count
   constexpr std::uint32_t kPerRow = kCols / 256;
   constexpr std::uint32_t kGroups = kRows * (kCols / 32);

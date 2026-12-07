@@ -10,6 +10,13 @@
 
 namespace gufo::hip {
 
+namespace embedding {
+using BroadcastLookup = void (*)(const void* table, const std::int32_t* ids,
+                                 float* out, std::uint32_t rows,
+                                 std::uint32_t width, std::uint32_t streams,
+                                 hipStream_t stream);
+}  // namespace embedding
+
 /// Asynchronously copies embedding row for token_id into out_hidden
 void LaunchEmbeddingLookup(const void* table, core::GgmlType type,
                            std::uint32_t token_id, float* out_hidden,

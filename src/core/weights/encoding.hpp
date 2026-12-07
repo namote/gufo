@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iterator>
+#include <optional>
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
@@ -46,6 +47,8 @@ enum class UploadRole : std::uint8_t {
   kSelectorBf16,     // Draft matrices read only as BF16.
   kSelectorMatrix,   // Draft selector projections, including Q8_0.
   kNextTokenMatrix,  // Prediction block decoded to BF16 once.
+  kMixerPackedCopy,  // Additional packed copy of a resident half matrix.
+  kDraftHeadCopy,    // Supplemental rows for a native target head.
 };
 
 enum class UploadEncoding : std::uint8_t {
@@ -104,6 +107,9 @@ enum class UploadEncoding : std::uint8_t {
       return type == GgmlType::kQ8_0;
     case UploadRole::kHcInject:
       return type == GgmlType::kF32;
+    case UploadRole::kMixerPackedCopy:
+    case UploadRole::kDraftHeadCopy:
+      return false;
     case UploadRole::kSsmGate:
       return type == GgmlType::kF32 || type == GgmlType::kF16;
   }
@@ -128,13 +134,14 @@ inline constexpr Reencoding kReencoding[] = {
     {GgmlType::kIQ4_NL, UploadEncoding::kQ8_0,
      Roles(kTokenEmbedding, kOutputHead)},
     {GgmlType::kQ6_K, UploadEncoding::kQ8_0,
-     Roles(kTokenEmbedding, kRoutedExperts, kDenseMatrix)},
+     Roles(kTokenEmbedding, kRoutedExperts, kDenseMatrix, kDraftHeadCopy)},
     {GgmlType::kQ6_K, UploadEncoding::kNativeQ6K, Roles(kOutputHead)},
     {GgmlType::kQ5_K, UploadEncoding::kQ8_0, Roles(kDenseMatrix)},
     {GgmlType::kBF16, UploadEncoding::kQ8_0, Roles(kRequantizeBf16)},
     {GgmlType::kBF16, UploadEncoding::kF32,
      Roles(kWidenBf16, kHcInject, kSsmGate)},
     {GgmlType::kF16, UploadEncoding::kF32, Roles(kHcInject)},
+    {GgmlType::kF16, UploadEncoding::kQ8_0, Roles(kMixerPackedCopy)},
     {GgmlType::kQ8_0, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
     {GgmlType::kQ5_K, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
     {GgmlType::kQ6_K, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
@@ -163,7 +170,7 @@ static_assert(UniqueReencoding());
   if (role == UploadRole::kNextTokenMatrix &&
       KernelsRead(UploadRole::kBlockDot, type))
     return UploadEncoding::kBF16;
-  if (role > UploadRole::kNextTokenMatrix)
+  if (role > UploadRole::kDraftHeadCopy)
     return UploadEncoding::kUnsupported;
   const auto requested = detail::Roles(role);
   for (const auto& rule : detail::kReencoding)
@@ -172,6 +179,79 @@ static_assert(UniqueReencoding());
   return UploadEncoding::kUnsupported;
 }
 
+[[nodiscard]] constexpr GgmlType ResidentType(UploadEncoding encoding,
+                                              GgmlType stored) noexcept {
+  switch (encoding) {
+    case UploadEncoding::kQ8_0:
+      return GgmlType::kQ8_0;
+    case UploadEncoding::kBF16:
+      return GgmlType::kBF16;
+    case UploadEncoding::kF32:
+      return GgmlType::kF32;
+    default:
+      return stored;
+  }
+}
+
+enum class ProjectionRows : std::uint8_t { kOther, kHalf, kPacked };
+struct MatrixPlacement {
+  GgmlType resident;
+  ProjectionRows rows;
+  bool narrow_in_place{};
+};
+
+[[nodiscard]] constexpr MatrixPlacement MatrixPlacementFor(
+    GgmlType type, bool narrow_matrix) noexcept {
+  switch (type) {
+    case GgmlType::kBF16:
+      return {narrow_matrix ? GgmlType::kF16 : type, ProjectionRows::kHalf,
+              narrow_matrix};
+    case GgmlType::kF16:
+      return {type, ProjectionRows::kHalf};
+    case GgmlType::kQ8_0:
+      return {type, ProjectionRows::kPacked};
+    default:
+      return {type, ProjectionRows::kOther};
+  }
+}
+
+struct StackPlacement {
+  GgmlType upload, resident;
+  bool narrow{};
+};
+
+[[nodiscard]] constexpr std::optional<StackPlacement> StackPlacementFor(
+    GgmlType stored, bool gate) noexcept {
+  constexpr auto f32 = GgmlType::kF32, f16 = GgmlType::kF16;
+  if (gate) {
+    const auto rule = UploadEncodingFor(UploadRole::kSsmGate, stored);
+    if (rule == UploadEncoding::kUnsupported)
+      return std::nullopt;
+    const auto upload = ResidentType(rule, stored);
+    return StackPlacement{upload, f16, upload == f32};
+  }
+  if (stored == f32)
+    return StackPlacement{f32, f16, true};
+  if (stored == f16 || stored == GgmlType::kQ8_0)
+    return StackPlacement{stored, stored};
+  return std::nullopt;
+}
+
+[[nodiscard]] constexpr bool StackPackedRows(GgmlType stored) noexcept {
+  return MatrixPlacementFor(stored, false).rows == ProjectionRows::kPacked;
+}
+
+[[nodiscard]] constexpr std::optional<GgmlType> MixerPackedCopyType(
+    GgmlType stored, std::uint64_t cols) noexcept {
+  const auto rule = UploadEncodingFor(UploadRole::kMixerPackedCopy, stored);
+  if (rule == UploadEncoding::kUnsupported)
+    return std::nullopt;
+  const auto resident = ResidentType(rule, stored);
+  const auto block = quant::QuantizedBlockElements(resident);
+  if (!block || cols % block != 0)
+    return std::nullopt;
+  return resident;
+}
 [[nodiscard]] constexpr bool UploadAccepts(UploadRole role,
                                            core::GgmlType type) noexcept {
   return UploadEncodingFor(role, type) != UploadEncoding::kUnsupported;

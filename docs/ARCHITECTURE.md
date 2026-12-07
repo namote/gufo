@@ -262,6 +262,13 @@ is created when its first kernel moves in:
   reasons. Identical keys in a table are errors. Resolution preserves the
   common table order and only an override replaces a matching common entry.
   The routed half projection binds the launcher when it builds its MoE plan.
+  Dense projections bind a recipe from resident storage, then bind its
+  conversion and projection launches through the decoder plan. The same
+  recipes cover the shared expert, attention and indexer projections and
+  the native output head. Embedding broadcast, fused indexer projections
+  and packed dense and shared expert launches have typed registry entries.
+  Load-time draft-prefix encoders are package extensions. The placement
+  rules record the resident encoding before a tensor is sized and uploaded.
 
 - **Our own kernels.** Libraries we link (hipBLASLt, hipBLAS) are fine.
   Kernels copied or ported from another project are not; the ones in the

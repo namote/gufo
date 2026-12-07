@@ -24,5 +24,12 @@ using moe::ExpertRows;
 bool ProjectPacked(core::GgmlType type, const void* weights, const void* gate,
                    const void* x, float* out, unsigned m, unsigned tokens,
                    unsigned k, hipStream_t stream);
+using PackedProjection = bool (*)(const void* weights, const void* gate,
+                                  const void* x, float* out, unsigned m,
+                                  unsigned tokens, unsigned k,
+                                  hipStream_t stream);
+enum class PackedOp { kProjection, kGated, kTiledHead };
+PackedProjection ResolvePackedProjection(PackedOp op, core::GgmlType type,
+                                         unsigned k);
 hipError_t PrepareRows();
 }  // namespace gufo::hip::ggml

@@ -1,8 +1,6 @@
 // The 4-bit draft head copy (upstream #1209 on an EXL3 head): the Q4_K
 // superblock quantizer the load-time kernel runs, and the dense form of an
 // EXL3 projection that BuildDraftHeadQ4K quantizes.
-#include "src/models/qwen4exp/draft_head_q4k.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -13,8 +11,9 @@
 
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/kernels/rocm/ggml/encode_q4k.hpp"
 
-namespace q4k = gufo::models::qwen4exp::q4k;
+namespace q4k = gufo::hip::ggml::q4k;
 namespace exl3 = gufo::quant::exl3;
 
 namespace {

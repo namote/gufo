@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN4EXP_DRAFT_HEAD_Q4K_HPP_
-#define GUFO_MODELS_QWEN4EXP_DRAFT_HEAD_Q4K_HPP_
+#ifndef GUFO_KERNELS_ROCM_GGML_ENCODE_Q4K_HPP_
+#define GUFO_KERNELS_ROCM_GGML_ENCODE_Q4K_HPP_
 
 // ggml's quantize_row_q4_K_ref for one 256-value superblock, shared by the
 // load-time draft-head requantization (kernels/rocm/draft_head.hip.cpp) and
@@ -11,12 +11,12 @@
 #include <cstring>
 
 #if defined(__HIPCC__)
-#define QFN_Q4K_HD __host__ __device__
+#define GUFO_Q4K_HD __host__ __device__
 #else
-#define QFN_Q4K_HD
+#define GUFO_Q4K_HD
 #endif
 
-namespace gufo::models::qwen4exp::q4k {
+namespace gufo::hip::ggml::q4k {
 
 struct Block {
   std::uint16_t d;     ///< FP16 bits
@@ -26,18 +26,18 @@ struct Block {
 };
 static_assert(sizeof(Block) == 144, "block_q4_K must be 144 bytes");
 
-QFN_Q4K_HD inline std::uint32_t FloatBits(float value) {
+GUFO_Q4K_HD inline std::uint32_t FloatBits(float value) {
   std::uint32_t bits;
   std::memcpy(&bits, &value, sizeof(bits));
   return bits;
 }
-QFN_Q4K_HD inline float BitsFloat(std::uint32_t bits) {
+GUFO_Q4K_HD inline float BitsFloat(std::uint32_t bits) {
   float value;
   std::memcpy(&value, &bits, sizeof(value));
   return value;
 }
 /// IEEE binary16 bits of `value`, round to nearest even (subnormals kept).
-QFN_Q4K_HD inline std::uint16_t HalfBits(float value) {
+GUFO_Q4K_HD inline std::uint16_t HalfBits(float value) {
   const std::uint32_t f = FloatBits(value);
   const std::uint32_t sign = (f >> 16) & 0x8000U;
   const std::uint32_t abs = f & 0x7FFFFFFFU;
@@ -65,7 +65,7 @@ QFN_Q4K_HD inline std::uint16_t HalfBits(float value) {
       kept + (rest > 0x1000U || (rest == 0x1000U && (kept & 1U)) ? 1U : 0U);
   return static_cast<std::uint16_t>(sign | rounded);
 }
-QFN_Q4K_HD inline float HalfFloat(std::uint16_t h) {
+GUFO_Q4K_HD inline float HalfFloat(std::uint16_t h) {
   const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16;
   const std::uint32_t exponent = (h >> 10) & 0x1FU;
   const std::uint32_t mantissa = h & 0x3FFU;
@@ -80,21 +80,21 @@ QFN_Q4K_HD inline float HalfFloat(std::uint16_t h) {
   return BitsFloat(sign | ((exponent + 112) << 23) | (mantissa << 13));
 }
 
-QFN_Q4K_HD inline int NearestInt(float value) {
+GUFO_Q4K_HD inline int NearestInt(float value) {
   // ggml's nearest_int: round half to even through the 1.5 * 2^23 trick.
   const float shifted = value + 12582912.0F;
   return static_cast<int>(FloatBits(shifted) & 0x007FFFFFU) - 0x00400000;
 }
 
-QFN_Q4K_HD inline int Code(float iscale, float x, float min) {
+GUFO_Q4K_HD inline int Code(float iscale, float x, float min) {
   const int l = NearestInt(iscale * (x - min));
   return l < 0 ? 0 : (l > 15 ? 15 : l);
 }
 
 /// make_qkx2_quants(32, 15, x, w, L, &the_min, Laux, -1, 0.1, 20, false):
 /// returns the scale and stores the negated minimum.
-QFN_Q4K_HD inline float Qkx2Scale(const float* x, const float* w,
-                                  float* the_min) {
+GUFO_Q4K_HD inline float Qkx2Scale(const float* x, const float* w,
+                                   float* the_min) {
   float min = x[0];
   float max = x[0];
   float sum_w = w[0];
@@ -156,8 +156,8 @@ QFN_Q4K_HD inline float Qkx2Scale(const float* x, const float* w,
 }
 
 /// quantize_row_q4_K_ref for the 256 values x[0], x[stride], ...
-QFN_Q4K_HD inline void QuantizeSuperblock(const float* x, std::size_t stride,
-                                          Block* out) {
+GUFO_Q4K_HD inline void QuantizeSuperblock(const float* x, std::size_t stride,
+                                           Block* out) {
   float values[256];
   for (int i = 0; i < 256; ++i)
     values[i] = x[static_cast<std::size_t>(i) * stride];
@@ -228,6 +228,6 @@ QFN_Q4K_HD inline void QuantizeSuperblock(const float* x, std::size_t stride,
   }
 }
 
-}  // namespace gufo::models::qwen4exp::q4k
+}  // namespace gufo::hip::ggml::q4k
 
-#endif  // GUFO_MODELS_QWEN4EXP_DRAFT_HEAD_Q4K_HPP_
+#endif  // GUFO_KERNELS_ROCM_GGML_ENCODE_Q4K_HPP_

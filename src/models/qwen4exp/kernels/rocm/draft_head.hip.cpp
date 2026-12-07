@@ -2,24 +2,29 @@
 // SetDraftVocab, upstream #1209 on an EXL3 head, #1459 on a Q8_0 head) and
 // its two-bit sketch for greedy drafts (upstream #1459). Built without
 // fast math or contraction (CMakeLists.txt): the quantizer rounds as ggml's
-// single-precision reference, like its CPU test (draft_head_q4k.hpp).
+// single-precision reference, like its CPU test (encode_q4k.hpp).
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/elementwise/transpose.hpp"
+#include "src/kernels/rocm/ggml/encode_q4k.hpp"
 #include "src/kernels/rocm/ggml/requantize.hpp"
-#include "src/models/qwen4exp/draft_head_q4k.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
+#include "src/models/qwen4exp/kernels/rocm/draft_prefix.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
+namespace q4k = hip::ggml::q4k;
 namespace {
 
 void Check(hipError_t status, const char* what) {
@@ -93,6 +98,54 @@ void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
         out + std::size_t{n0} * per_row, blocks, EncodeQ4{});
     Check(hipGetLastError(), "quantize launch");
   }
+}
+
+namespace {
+using core::weights::DeviceTensor;
+struct PrefixShape {
+  const DeviceTensor& head;
+  unsigned rows;
+};
+bool PackedPrefix(PrefixShape shape) {
+  return shape.head.cols % 256 == 0;
+}
+bool DescriptorPrefix(PrefixShape shape) {
+  const auto& head = shape.head;
+  return PackedPrefix(shape) && head.output_begin == 0 &&
+         head.exl3->k == head.cols && shape.rows % 128 == 0;
+}
+constexpr DraftPrefixEncoder kPackedPrefix{
+    core::GgmlType::kQ4_K, nullptr,
+    [](const DeviceTensor& h, unsigned rows, void* out, float*, float*) {
+      QuantizeQ8_0ToQ4K(h.data, out, rows, h.cols, nullptr);
+    }};
+constexpr DraftPrefixEncoder kDescriptorPrefix{
+    core::GgmlType::kQ4_K, DraftHeadQ4KChunkFloats,
+    [](const DeviceTensor& h, unsigned rows, void* out, float* a, float* b) {
+      BuildDraftHeadQ4K(*h.exl3, rows, out, a, b, nullptr);
+    }};
+
+using PrefixRegistry =
+    core::weights::KernelRegistry<PrefixShape, const DraftPrefixEncoder*,
+                                  std::optional<core::GgmlType>>;
+constexpr auto kPrefixExtensions = std::array{
+    PrefixRegistry::ExtendKernel(
+        {"draft_prefix", core::GgmlType::kQ8_0, "whole_blocks"}, PackedPrefix,
+        &kPackedPrefix,
+        "MTP verifies every draft from the requantized vocabulary prefix"),
+    PrefixRegistry::ExtendKernel(
+        {"draft_prefix", std::nullopt, "whole_rotations"}, DescriptorPrefix,
+        &kDescriptorPrefix,
+        "MTP restores dense prefix rows from the native head descriptor"),
+};
+constexpr PrefixRegistry kPrefixRegistry({}, kPrefixExtensions);
+}  // namespace
+
+const DraftPrefixEncoder* ResolveDraftPrefix(const DeviceTensor& head,
+                                             std::uint32_t rows) {
+  return kPrefixRegistry.Resolve(
+      "draft_prefix", head.exl3 ? std::nullopt : std::optional{head.type},
+      {head, rows});
 }
 
 // Loaded at executor creation (code_objects.hpp).

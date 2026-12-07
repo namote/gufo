@@ -374,6 +374,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/quant/exl3/prefill.hip
     src/core/quant/exl3/gemv.hip
     src/core/adapt/lora_device.cpp
+    src/kernels/rocm/w8a8/projection_ops.hip
     src/kernels/rocm/w8a8/gemm.hip
     src/kernels/rocm/w8a8/wave64.hip
     src/kernels/rocm/activation/swiglu.hip

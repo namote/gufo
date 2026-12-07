@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "src/families/decoder/projection.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/families/qwen/gguf_vocab.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
@@ -470,6 +471,91 @@ void CheckDecoderGeometry(const Metadata& fields, std::uint32_t layers,
   }
 }
 
+void CheckQuantizedProjectionPlans(const Metadata& fields) {
+  namespace decoder = gufo::families::decoder;
+  using namespace gufo::core::weights;
+  using enum gufo::core::GgmlType;
+  using Family = decoder::DenseFamily;
+  const auto config = Parse(fields);
+  Require(config.has_value(), "synthetic projection geometry rejected");
+  constexpr auto mat = decoder::DenseMatrix;
+  constexpr auto noop =
+      +[](void*, const gufo::core::plan::BoundLaunch&) { return true; };
+  // Use the production program builder, with CPU handles for its reachable
+  // launches. These handles verify plan binding without loading any kernels.
+  const gufo::core::plan::KernelTable launches{
+      {"head_q6", noop},    {"head_q6_tiled", noop}, {"half_gemm", noop},
+      {"tiled_gemm", noop}, {"vec", noop},           {"pack_rows", noop},
+      {"pack_batch", noop}, {"tile", noop},          {"half", noop}};
+
+  for (const auto family : {kQ4_K, kQ8_0}) {
+    const bool block_k = family == kQ4_K;
+    auto tensors = DescribeWeights(*config, false);
+    tensors.push_back({"output.weight",
+                       {config->hidden_size, 248320},
+                       block_k ? kQ6_K : kQ8_0});
+    for (auto& tensor : tensors) {
+      if (tensor.name.ends_with("ffn_gate_exps.weight") ||
+          tensor.name.ends_with("ffn_up_exps.weight"))
+        tensor.type = family;
+      if (tensor.name.ends_with("indexer.q_proj.weight") ||
+          tensor.name.ends_with("attn_output.weight") ||
+          tensor.name.ends_with("ffn_up_shexp.weight"))
+        tensor.type = block_k ? kQ5_K : kQ8_0;
+      if (tensor.name == "token_embd.weight")
+        tensor.type = block_k ? kQ6_K : kQ8_0;
+    }
+    const auto header = MakeHeader(fields, tensors);
+    std::string error;
+    const auto reader = gufo::core::GgufReader::OpenMemory(
+        header.data(), header.size(), &error, {.tensor_headers_only = true});
+    Require(reader != nullptr, error.c_str());
+    const bool valid = qfn::ValidateGgufWeightLayout(*reader, &error);
+    Require(valid, error.c_str());
+    const auto check = [&](const char* name, UploadRole role, Family one,
+                           Family wide) {
+      const auto* tensor = reader->FindTensor(name);
+      Require(tensor && tensor->dimensions.size() >= 2,
+              "missing projection declaration");
+      const auto rule = UploadEncodingFor(role, tensor->type);
+      const auto type = ResidentType(rule, tensor->type);
+      const auto* weight = decoder::kDenseRegistry.Resolve(
+          rule == UploadEncoding::kNativeQ6K ? "native_head" : "dense", type,
+          {static_cast<unsigned>(tensor->dimensions[1]),
+           static_cast<unsigned>(tensor->dimensions[0])});
+      Require(weight, "unregistered resident format");
+      const decoder::DensePlans plans({*weight, false, false, false}, launches);
+      const unsigned wide_key = mat | (role == UploadRole::kOutputHead
+                                           ? unsigned{decoder::DenseWideHead}
+                                           : 0U);
+      Require(plans[0].layout.family == one &&
+                  plans[wide_key].layout.family == wide &&
+                  !plans[0].launches.empty() &&
+                  !plans[wide_key].launches.empty(),
+              "projection program did not bind expected launches");
+    };
+    check("output.weight", UploadRole::kOutputHead,
+          block_k ? Family::kHead : Family::kVec,
+          block_k ? Family::kTiledHead : Family::kTiledGemm);
+    check("blk.3.indexer.q_proj.weight", UploadRole::kDenseMatrix, Family::kVec,
+          Family::kTiledGemm);
+    check("blk.3.attn_output.weight", UploadRole::kDenseMatrix, Family::kVec,
+          Family::kTiledGemm);
+
+    check("blk.0.ffn_up_shexp.weight", UploadRole::kDenseMatrix, Family::kVec,
+          Family::kTiledGemm);
+
+    tensors.back().type = kI32;
+    const auto bad_header = MakeHeader(fields, tensors);
+    const auto bad = gufo::core::GgufReader::OpenMemory(
+        bad_header.data(), bad_header.size(), &error,
+        {.tensor_headers_only = true});
+    Require(bad && !qfn::ValidateGgufWeightLayout(*bad, &error) &&
+                error.find("unsupported format") != std::string::npos,
+            "unregistered output storage bypassed weight validation");
+  }
+}
+
 void CheckDecoderSizes() {
   auto flash_fields = ValidMetadata();
   AddPle(flash_fields, 160);
@@ -487,6 +573,7 @@ void CheckDecoderSizes() {
   ratios.resize(52);
   ratios.back() = 4;
   CheckDecoderGeometry(synthetic, 52, 3072, 32, 384);
+  CheckQuantizedProjectionPlans(synthetic);
 
   const auto flash = Parse(flash_fields);
   const auto q4 = Parse(q4_fields);

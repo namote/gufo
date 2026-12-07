@@ -492,20 +492,17 @@ void Executor::PrepareAttentionPlans() {
     f.stride = f.stacked ? l.attn_qkv.rows : 2 * c.AttentionQDim();
     const DeviceTensor* const out_consumer[]{&l.attn_out};
     f.decode_slabs = Exl3Slabs(out_consumer, 1);
-    const auto small = [](const DeviceTensor& w) {
-      return !w.exl3 && (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
-                         w.type == GgmlType::kBF16);
-    };
     const auto side_view = [&](const DeviceTensor& w) {
       return SideBranchAvailable() && w.exl3 && w.cols == c.hidden_size &&
              gufo::hip::Exl3FastSupported(*w.exl3) &&
              w.exl3->n / 128 <= exl3_side_.projection.fast_counter_count;
     };
     auto& a = f.index_args;
-    a.wk = l.indexer_k.data;
-    a.wq = l.indexer_q.data;
-    a.type =
-        small(l.indexer_k) ? SmallType(l.indexer_k.type) : WeightType::kF32;
+    const bool index_pair = !l.indexer_k.exl3 && !l.indexer_q.exl3 &&
+                            l.indexer_k.type == l.indexer_q.type;
+    a.wk = index_pair ? l.indexer_k.data : nullptr;
+    a.wq = index_pair ? l.indexer_q.data : nullptr;
+    a.type = static_cast<WeightType>(l.indexer_k.type);
     a.x = s_.mixed;
     a.k = l.indexer_k.cols;
     a.q_gamma = l.indexer_q_norm.f32();
@@ -557,11 +554,10 @@ void Executor::PrepareAttentionPlans() {
             l.indexer_q.exl3 && l.indexer_q.exl3 == l.indexer_k.exl3,
         .index_slices = SharedSlices(l.indexer_k, l.indexer_q),
         .fused_index =
-            format_.fused_decode_kernels && small(l.indexer_k) &&
-            small(l.indexer_q) && l.indexer_k.type == l.indexer_q.type &&
+            format_.fused_decode_kernels && f.index[true][0] &&
             l.indexer_k.rows == c.indexer_head_dim &&
             l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
-            l.indexer_k.cols == l.indexer_q.cols && f.index[true][0],
+            l.indexer_k.cols == l.indexer_q.cols,
         .fused_tail = tail,
         .side_key = side_view(l.indexer_k),
         .side_query = side_view(l.indexer_q),

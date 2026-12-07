@@ -1,5 +1,6 @@
 #include <array>
 
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/norm/rms.hpp"
 // Sparse-attention indexer: its key-row stores, pooled key blocks and
@@ -571,36 +572,43 @@ std::size_t IndexerFusedStateBytes() {
   return sizeof(IndexerFusedState);
 }
 
-bool SupportsIndexerDecode(const IndexerFusedArgs& a) {
-  if (a.state == nullptr || !a.heads || !a.dim || a.dim > kThreads ||
-      a.dim % (kThreads / 32) || !a.ratio || !a.capacity ||
-      a.rotary_dim > a.dim || a.rotary_dim % 2 || a.n_tokens == 0 ||
-      a.n_tokens > kIndexerRowVariants ||
-      (a.capacity & (a.capacity - 1)) != 0 || a.q_gamma == nullptr ||
-      a.k_gamma == nullptr)
-    return false;
-  if (!a.project)
-    return true;
-  return a.wk && a.wq && a.x && a.k &&
-         (a.type == WeightType::kF32 || a.type == WeightType::kF16 ||
-          a.type == WeightType::kBF16);
+namespace {
+bool IndexerShape(const IndexerFusedArgs& a) {
+  return a.state && a.heads && a.dim && a.dim <= kThreads &&
+         a.dim % (kThreads / 32) == 0 && a.ratio && a.capacity &&
+         a.rotary_dim <= a.dim && a.rotary_dim % 2 == 0 && a.n_tokens &&
+         a.n_tokens <= kIndexerRowVariants &&
+         (a.capacity & (a.capacity - 1)) == 0 && a.q_gamma && a.k_gamma;
 }
 
+bool IndexerProjectionShape(const IndexerFusedArgs& a) {
+  return a.wk && a.wq && a.x && a.k && IndexerShape(a);
+}
+
+using IndexerRegistry =
+    core::weights::KernelRegistry<const IndexerFusedArgs&,
+                                  IndexerLaunch (*)(const IndexerFusedArgs&),
+                                  WeightType>;
+constexpr IndexerRegistry::Entry kIndexerProjections[]{
+    {{"project", WeightType::kF32, "decode"},
+     IndexerProjectionShape,
+     IndexerForType<WeightType::kF32>},
+    {{"project", WeightType::kF16, "decode"},
+     IndexerProjectionShape,
+     IndexerForType<WeightType::kF16>},
+    {{"project", WeightType::kBF16, "decode"},
+     IndexerProjectionShape,
+     IndexerForType<WeightType::kBF16>},
+};
+constexpr IndexerRegistry kIndexerRegistry(kIndexerProjections);
+}  // namespace
+
 IndexerLaunch ResolveIndexer(const IndexerFusedArgs& a) {
-  if (!SupportsIndexerDecode(a))
-    return nullptr;
   if (!a.project)
-    return IndexerForType<WeightType::kF32, false>(a);
-  switch (a.type) {
-    case WeightType::kBF16:
-      return IndexerForType<WeightType::kBF16>(a);
-    case WeightType::kF16:
-      return IndexerForType<WeightType::kF16>(a);
-    case WeightType::kF32:
-      return IndexerForType<WeightType::kF32>(a);
-    default:
-      return nullptr;
-  }
+    return IndexerShape(a) ? IndexerForType<WeightType::kF32, false>(a)
+                           : nullptr;
+  const auto bind = kIndexerRegistry.Resolve("project", a.type, a);
+  return bind ? bind(a) : nullptr;
 }
 bool IndexerDecodeFused(const IndexerFusedArgs& a, hipStream_t stream) {
   const auto run = ResolveIndexer(a);

@@ -22,6 +22,7 @@
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/reencode.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
+#include "src/models/qwen4exp/kernels/rocm/draft_prefix.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
@@ -84,65 +85,57 @@ struct Uploader : hip::MatrixUpload {
     return d;
   }
 
-  DeviceTensor Copy(const TensorRef& t) {
-    DeviceTensor d;
-    if (t.empty() || !ok) {
-      return d;
-    }
-    if (!t.exl3.empty())
-      return CopyExl3(t);
-    d = Place(t, t.type);
+  DeviceTensor PlaceMatrix(const TensorRef& t, core::GgmlType upload,
+                           bool as_stored) {
+    auto d = Place(t, upload);
     if (d.empty())
       return d;
-    // Matrices only: a BF16 vector (norm, bias) is read through `.f32()` and
-    // would be corrupted by an in-place conversion to half bits.
-    if (bf16_as_f16 && t.type == core::GgmlType::kBF16 && t.experts == 1 &&
-        t.rows > 1) {
-      d.type = core::GgmlType::kF16;
+    // Native matrix narrowing shares the upload allocation. Re-encoding and
+    // widening rules specify the exact output type themselves.
+    const auto plan = core::weights::MatrixPlacementFor(
+        upload, as_stored && bf16_as_f16 && t.experts == 1 && t.rows > 1);
+    if (plan.narrow_in_place) {
+      d.type = plan.resident;
       bf16_conversions.emplace_back(d.data, t.cols * t.rows);
     }
-    if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16) {
-      max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
-    }
-    if (t.type == core::GgmlType::kQ8_0 && t.experts == 1) {
-      max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
-    }
-    return d;
-  }
-
-  DeviceTensor CopyAsQ8_0(const TensorRef& t) {
-    auto d = Place(t, core::GgmlType::kQ8_0);
-    if (d.experts == 1)
-      max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
-    return d;
-  }
-
-  /// `t` placed as route::UploadEncodingFor decides for its role. A format
-  /// no kernel of the role reads is refused. kNativeQ6K uploads the bytes as
-  /// stored; Model() adds the head's Q8_0 draft copy.
-  DeviceTensor Projection(const TensorRef& t, route::UploadRole role) {
-    if (t.empty() || !ok || !t.exl3.empty())
-      return Copy(t);
-    switch (route::UploadEncodingFor(role, t.type)) {
-      case route::UploadEncoding::kAsStored:
-        return Copy(t);
-      case route::UploadEncoding::kNativeQ6K:
-        // HeadQ6K quantizes up to eight activation rows into s_.x_q8, which
-        // is sized from max_q8_cols; a Q6_K head must count like a Q8_0 one.
-        max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
-        return Copy(t);
-      case route::UploadEncoding::kQ8_0:
-        return CopyAsQ8_0(t);
-      case route::UploadEncoding::kBF16:
-        return Place(t, core::GgmlType::kBF16);
-      case route::UploadEncoding::kF32:
-        return Place(t, core::GgmlType::kF32);
-      case route::UploadEncoding::kUnsupported:
+    switch (plan.rows) {
+      case core::weights::ProjectionRows::kHalf:
+        if (as_stored)
+          max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
+        break;
+      case core::weights::ProjectionRows::kPacked:
+        if (t.experts == 1)
+          max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+        break;
+      case core::weights::ProjectionRows::kOther:
         break;
     }
-    Fail("unsupported HIP tensor format " +
-         std::string(core::ToString(t.type)) + " for " + std::string(t.name));
-    return {};
+    return d;
+  }
+
+  DeviceTensor Copy(const TensorRef& t) {
+    if (t.empty() || !ok)
+      return {};
+    return t.exl3.empty() ? PlaceMatrix(t, t.type, true) : CopyExl3(t);
+  }
+
+  /// Resolve the resident encoding before placing rows.
+  DeviceTensor Projection(const TensorRef& t, route::UploadRole role) {
+    if (t.empty() || !ok)
+      return {};
+    if (!t.exl3.empty())
+      return CopyExl3(t);
+    const auto rule = route::UploadEncodingFor(role, t.type);
+    if (rule == route::UploadEncoding::kUnsupported) {
+      Fail("unsupported HIP tensor format " +
+           std::string(core::ToString(t.type)) + " for " + std::string(t.name));
+      return {};
+    }
+    if (rule == route::UploadEncoding::kNativeQ6K)
+      max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    return PlaceMatrix(t, core::weights::ResidentType(rule, t.type),
+                       rule == route::UploadEncoding::kAsStored ||
+                           rule == route::UploadEncoding::kNativeQ6K);
   }
 
   /// A dense or HC mixer matrix (route::UploadRole::kDenseMatrix).
@@ -157,18 +150,13 @@ struct Uploader : hip::MatrixUpload {
                           DeviceTensor& hidden) {
     if (t.empty() || !ok)
       return;
-    const bool reencoded =
-        t.exl3.empty() &&
-        route::UploadEncodingFor(route::UploadRole::kDenseMatrix, t.type) ==
-            route::UploadEncoding::kQ8_0;
     const auto combined = Dense(t);
     if (!ok || (!Measuring() && !file->Finish(error))) {
       Fail("MTP projection upload failed");
       return;
     }
-    const std::size_t full_row_bytes = reencoded
-                                           ? core::weights::Q8_0Bytes(1, t.cols)
-                                           : t.SizeBytes() / t.rows;
+    const auto full_row_bytes =
+        core::weights::UploadedRowBytes(combined.type, combined.cols);
     const std::size_t row_bytes = full_row_bytes / 2;
     const std::size_t part_bytes = row_bytes * t.rows;
     for (std::uint32_t part = 0; part < 2; ++part) {
@@ -230,21 +218,16 @@ struct Uploader : hip::MatrixUpload {
   /// unquantized projections); `storage` picks the device format.
   DeviceTensor Stack(std::initializer_list<const TensorRef*> parts,
                      StackStorage storage = StackStorage::kNative) {
-    using core::GgmlType;
-    const auto type = (*parts.begin())->type;
-    const bool widen =
-        storage == StackStorage::kHalf &&
-        route::UploadEncodingFor(route::UploadRole::kSsmGate, type) ==
-            route::UploadEncoding::kF32;
-    if (!widen && type != GgmlType::kQ8_0 && type != GgmlType::kF16 &&
-        type != GgmlType::kF32) {
+    const auto plan = core::weights::StackPlacementFor(
+        (*parts.begin())->type, storage == StackStorage::kHalf);
+    if (!plan) {
       Fail("unsupported stacked weight format");
       return {};
     }
-    auto d = StackRows(parts, widen ? GgmlType::kF32 : type);
+    auto d = StackRows(parts, plan->upload);
     if (!ok)
       return {};
-    if (d.type == GgmlType::kF32) {
+    if (plan->narrow) {
       const auto count = std::size_t{d.cols} * d.rows;
       void* half = nullptr;
       if (Allocate(&half, count * sizeof(std::uint16_t) + kTailMargin) !=
@@ -261,9 +244,10 @@ struct Uploader : hip::MatrixUpload {
         }
       }
       d.data = half;
-      d.type = GgmlType::kF16;
+      d.type = plan->resident;
     }
-    auto& max_cols = d.type == GgmlType::kQ8_0 ? max_q8_cols : max_half_cols;
+    auto& max_cols =
+        core::weights::StackPackedRows(d.type) ? max_q8_cols : max_half_cols;
     max_cols = std::max<std::size_t>(max_cols, d.cols);
     return d;
   }
@@ -271,13 +255,14 @@ struct Uploader : hip::MatrixUpload {
   /// A Q8_0 copy of the uploaded F16 matrix `half`, quantized once the
   /// upload has drained; empty on failure or while measuring.
   DeviceTensor Q8Copy(const DeviceTensor& half, const TensorRef& source,
-                      bool release_source) {
+                      core::GgmlType resident, bool release_source) {
     const std::size_t count =
         static_cast<std::size_t>(source.cols) * source.rows;
-    const std::size_t size = count / 32 * 34;
+    const auto size =
+        core::weights::UploadedRowBytes(resident, half.cols) * half.rows;
     void* q8 = nullptr;
     if (Allocate(&q8, size + kTailMargin) != hipSuccess) {
-      Fail("device allocation failed for the Q8_0 copy of " +
+      Fail("device allocation failed for the packed copy of " +
            std::string(source.name));
       return {};
     }
@@ -288,7 +273,7 @@ struct Uploader : hip::MatrixUpload {
     q8_conversions.push_back({half.data, q8, count, release_source});
     DeviceTensor d;
     d.data = q8;
-    d.type = core::GgmlType::kQ8_0;
+    d.type = resident;
     d.cols = half.cols;
     d.rows = half.rows;
     max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
@@ -305,12 +290,17 @@ struct Uploader : hip::MatrixUpload {
       Fail("incomplete calibrated HC pair");
       return {};
     }
-    const auto f16 = [](const TensorRef& t) {
-      return !t.empty() && t.exl3.empty() && t.type == core::GgmlType::kF16 &&
-             t.cols % 32 == 0;
+    const auto packed =
+        [](const TensorRef& t) -> std::optional<core::GgmlType> {
+      if (t.empty() || !t.exl3.empty())
+        return std::nullopt;
+      return core::weights::MixerPackedCopyType(t.type, t.cols);
     };
-    const HcMixerPlan plan = PlanHcMixer(hc_mode, !m.down_q8.empty(),
-                                         f16(m.down), f16(m.up), exl3_model);
+    const auto down_copy = packed(m.down);
+    const auto up_copy = packed(m.up);
+    const HcMixerPlan plan =
+        PlanHcMixer(hc_mode, !m.down_q8.empty(), bool(down_copy), bool(up_copy),
+                    exl3_model);
     if (!plan.valid) {
       Fail("HC mixer weights do not match --hc-mode " +
            std::string(HcModeName(hc_mode)));
@@ -333,11 +323,11 @@ struct Uploader : hip::MatrixUpload {
     // q8: the EXL3 down projection runs W8A8 (prefill) or the Q8_0 GEMV
     // (decode/verify) on a Q8_0 copy; an unnormed prefill input still reads
     // the F16 rows.
-    d.down_q8 = Q8Copy(d.down, m.down, false);
+    d.down_q8 = Q8Copy(d.down, m.down, *down_copy, false);
     // The up projection then reads Q8_0 weights in place of the F16 rows
     // (the Q8_0 GEMV of decode, the Q8_0 x F16 GEMM of prefill).
     if (ok && plan.convert_up) {
-      const DeviceTensor up = Q8Copy(d.up, m.up, true);
+      const DeviceTensor up = Q8Copy(d.up, m.up, *up_copy, true);
       if (up.data != nullptr)
         d.up = up;
     }
@@ -353,7 +343,7 @@ struct Uploader : hip::MatrixUpload {
     // quantization allows; otherwise they stay separate.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
       for (const TensorRef* t : parts) {
-        if (t->empty() || t->type != core::GgmlType::kQ8_0 ||
+        if (t->empty() || !core::weights::StackPackedRows(t->type) ||
             t->cols != (*parts.begin())->cols) {
           return false;
         }
@@ -411,8 +401,8 @@ struct Uploader : hip::MatrixUpload {
       // Every target logit reads the Q6_K head (Executor::HeadQ6K). output()
       // is its Q8_0 copy only when a draft head will read that copy.
       u.output_q6k = Projection(w.output, route::UploadRole::kOutputHead);
-      u.output = route::NeedsQ8DraftHeadCopy(head, draft_head)
-                     ? CopyAsQ8_0(w.output)
+      u.output = draft_head
+                     ? Projection(w.output, route::UploadRole::kDraftHeadCopy)
                      : u.output_q6k;
     } else {
       u.output = Projection(w.output, route::UploadRole::kOutputHead);
@@ -456,7 +446,7 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   if (prefix_rows == 0 || prefix_rows >= config_.GenerationVocabSize())
     return fail("draft vocabulary prefix must leave rows out");
   if (output_.exl3 != nullptr && prefix_rows % 128 != 0)
-    return fail("EXL3 draft prefix must cover complete Hadamard segments");
+    return fail("draft prefix must cover complete Hadamard segments");
   for (const auto id : specials) {
     if (id < static_cast<std::int32_t>(prefix_rows) ||
         static_cast<std::uint32_t>(id) >= config_.GenerationVocabSize())
@@ -466,30 +456,18 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     return fail("draft vocabulary is already set");
   draft_output_ = output_;
   draft_output_.rows = prefix_rows;
-  const bool exl3_copy = output_.exl3 != nullptr && output_.output_begin == 0 &&
-                         output_.cols % 256 == 0 &&
-                         output_.exl3->k == output_.cols;
-  // A Q8_0 head (UD-Q4_K_XL's output.weight) also gets the copy (upstream
-  // #1459): 267 -> 142 MB read per draft over the 98,304-row prefix.
-  const bool q8_copy = output_.exl3 == nullptr &&
-                       output_.type == core::GgmlType::kQ8_0 &&
-                       output_.cols % 256 == 0;
-  if (exl3_copy || q8_copy) {
-    // Drafts read a 4-bit (GGML Q4_K) copy of the head's prefix (upstream
-    // #1209 on EXL3, #1459 on Q8_0): the head is the larger part of each
-    // draft step's weight traffic, and its proposals are verified, so this
-    // changes acceptance only. The table rows above the prefix keep the
-    // head. Optional: without it the draft reads the head prefix in place.
-    const std::size_t bytes =
-        std::size_t{prefix_rows} * (output_.cols / 256) * 144;
-    const std::size_t scratch_floats =
-        exl3_copy ? DraftHeadQ4KChunkFloats(output_.cols) : 0;
-    void* q4k = nullptr;
+  if (const auto* encoder = ResolveDraftPrefix(output_, prefix_rows)) {
+    const auto bytes =
+        core::weights::UploadedRowBytes(encoder->resident, output_.cols) *
+        prefix_rows;
+    const auto scratch_floats =
+        encoder->scratch ? encoder->scratch(output_.cols) : 0;
+    void* copy = nullptr;
     float* scratch_a = nullptr;
     float* scratch_b = nullptr;
     std::string failure;
-    if (hip::AllocateDevice(&q4k, bytes + kTailMargin) != hipSuccess ||
-        (exl3_copy &&
+    if (hip::AllocateDevice(&copy, bytes + kTailMargin) != hipSuccess ||
+        (scratch_floats &&
          (hip::AllocateDevice(&scratch_a, scratch_floats * sizeof(float)) !=
               hipSuccess ||
           hip::AllocateDevice(&scratch_b, scratch_floats * sizeof(float)) !=
@@ -497,13 +475,8 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
       failure = "device allocation failed";
     } else {
       try {
-        if (exl3_copy)
-          BuildDraftHeadQ4K(*output_.exl3, prefix_rows, q4k, scratch_a,
-                            scratch_b, nullptr);
-        else
-          QuantizeQ8_0ToQ4K(output_.data, q4k, prefix_rows,
-                            static_cast<std::uint32_t>(output_.cols), nullptr);
-        if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
+        encoder->encode(output_, prefix_rows, copy, scratch_a, scratch_b);
+        if (hipMemsetAsync(static_cast<std::uint8_t*>(copy) + bytes, 0,
                            kTailMargin, nullptr) != hipSuccess)
           failure = "tail clear failed";
       } catch (const std::exception& e) {
@@ -517,20 +490,20 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     (void)hipFree(scratch_a);
     (void)hipFree(scratch_b);
     if (failure.empty()) {
-      allocations_.push_back(q4k);
+      allocations_.push_back(copy);
       bytes_ += bytes + kTailMargin;
       draft_copy_bytes_ = bytes + kTailMargin;
-      draft_output_.data = q4k;
-      draft_output_.type = core::GgmlType::kQ4_K;
+      draft_output_.data = copy;
+      draft_output_.type = encoder->resident;
       draft_output_.exl3 = nullptr;
       draft_output_.device_exl3 = nullptr;
       BuildDraftSketch();
     } else {
-      (void)hipFree(q4k);
+      (void)hipFree(copy);
       // The "qwen38_flash_next:" prefix is the package's old name, kept so
       // the user-visible log line stays byte-identical.
       std::fprintf(stderr,
-                   "qwen38_flash_next: Q4_K draft head copy skipped (%s); "
+                   "qwen38_flash_next: packed draft head copy skipped (%s); "
                    "drafts read the head prefix in place\n",
                    failure.c_str());
     }
@@ -584,7 +557,7 @@ void DeviceModel::BuildDraftSketch() noexcept {
   // Old package name kept in the log prefix (see the copy warning above).
   std::fprintf(stderr,
                "qwen38_flash_next: draft head sketch skipped (%s); greedy "
-               "drafts read the Q4_K copy\n",
+               "drafts read the packed copy\n",
                failure.c_str());
 }
 

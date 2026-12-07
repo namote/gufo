@@ -11,6 +11,7 @@
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
+namespace ggml = gufo::hip::ggml;
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
@@ -36,21 +37,6 @@ bool AnyActive(std::span<const Item> items) {
   return active;
 }
 
-WeightType EmbeddingType(core::GgmlType type) {
-  switch (type) {
-    case core::GgmlType::kBF16:
-      return WeightType::kBF16;
-    case core::GgmlType::kF16:
-      return WeightType::kF16;
-    case core::GgmlType::kQ8_0:
-      return WeightType::kQ8_0;
-    case core::GgmlType::kF32:
-      return WeightType::kF32;
-    default:
-      throw std::logic_error("unsupported qwen4exp embedding format");
-  }
-}
-
 }  // namespace
 
 struct Executor::BatchPlans {
@@ -60,6 +46,7 @@ struct Executor::BatchPlans {
     Program inputs, finish[2];  // adapter terms; active batched recurrence
     Program moe[4];             // wide and supplied Q8 rows
     bool shared_gate{};
+    ggml::PackedProjection shared_projection{};
     unsigned query_stride{};
     families::decoder::RecurrentInputs<Scratch> inputs_layout;
   };
@@ -322,6 +309,7 @@ struct Executor::BatchCall {
   const float* x{};
   float* out{};
   bool shared_fused{};
+  ggml::PackedProjection shared_projection{};
   bool MoeLayer() {
     return e.Moe(l, x, out, rows, error, false, false, nullptr, nullptr, mixed);
   }
@@ -341,9 +329,8 @@ struct Executor::BatchCall {
   }
   bool SharedQ8() {
     const auto& up = l.shexp_up;
-    if (!::gufo::hip::ggml::ProjectPacked(
-            ::gufo::core::GgmlType::kQ8_0, up.data, l.shexp_gate.data, mixed.q8,
-            e.s_.shexp_up, up.rows, rows, up.cols, e.stream_))
+    if (!shared_projection(up.data, l.shexp_gate.data, mixed.q8, e.s_.shexp_up,
+                           up.rows, rows, up.cols, e.stream_))
       return Fail(error, "batched gated Q8 projection failed");
     return true;
   }
@@ -649,16 +636,17 @@ void Executor::PrepareBatchPlans() {
         {"routed_down", FamilyKernel<&B::ExpertDown>},
         {"sum", FamilyKernel<&B::Sum>},
         {"expert_slabs", FamilyKernel<&B::ExpertSlabs<false>>}};
-    const bool pair = l.shexp_up.type == GgmlType::kQ8_0 &&
-                      l.shexp_gate.type == GgmlType::kQ8_0 &&
-                      l.shexp_up.rows == l.shexp_gate.rows &&
-                      l.shexp_up.cols == l.shexp_gate.cols;
+    if (l.shexp_up.type == l.shexp_gate.type &&
+        l.shexp_up.rows == l.shexp_gate.rows &&
+        l.shexp_up.cols == l.shexp_gate.cols)
+      plans.shared_projection = ggml::ResolvePackedProjection(
+          ggml::PackedOp::kGated, l.shexp_up.type, l.shexp_up.cols);
     const bool q4 = l.ffn_gate_exps.type == GgmlType::kQ4_K &&
                     l.ffn_up_exps.type == GgmlType::kQ4_K;
     const bool router_q8 = !l.router.exl3 && l.router.type == GgmlType::kQ8_0;
     for (unsigned key = 0; key < std::size(plans.moe); ++key) {
       const bool serial = l.ffn_gate_exps.exl3 || !(key & 1);
-      const bool gated = pair && plans.shared_gate;
+      const bool gated = plans.shared_projection && plans.shared_gate;
       plans.moe[key] =
           BuildPlan(route::BatchMoe(serial, gated || router_q8, gated,
                                     q4 && !(terms & route::kExpertTerms),
@@ -1506,6 +1494,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   call.out = out;
   call.mixed = mixed;
   call.shared_fused = plan.shared_gate;
+  call.shared_projection = plan.shared_projection;
   return RunLayerPlan(plan.moe[key], &call, error);
 }
 
@@ -1779,9 +1768,8 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
                error)) {
       return false;
     }
-    EmbedTokens(model_->token_embd().data,
-                EmbeddingType(model_->token_embd().type), base.tokens, base.res,
-                rows, c.hidden_size, c.hc_count, stream_);
+    embed_tokens_(model_->token_embd().data, base.tokens, base.res, rows,
+                  c.hidden_size, c.hc_count, stream_);
     for (std::size_t i = 0; i < items.size(); ++i) {
       items[i].session->vision_input_.Inject(
           base.res + std::size_t{offsets[i]} * c.HcDim(),

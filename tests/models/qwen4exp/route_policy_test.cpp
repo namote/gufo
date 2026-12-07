@@ -435,10 +435,9 @@ void CheckKernelRegistry() {
   constexpr auto local_kernel = +[](unsigned n) { return n / 16; };
   const Registry::Entry shared[] = {
       {{"gate", GgmlType::kQ8_0, "aligned"}, aligned, shared_kernel}};
-  const Registry::Entry extra[] = {
-      {{"package expert down", GgmlType::kQ6_K, "aligned"},
-       aligned,
-       local_kernel}};
+  const auto extra = std::array{Registry::ExtendKernel(
+      {"package expert down", GgmlType::kQ6_K, "aligned"}, aligned,
+      local_kernel, "This package has an additional expert format")};
   const auto overrides = std::array{Registry::OverrideKernel(
       {"gate", GgmlType::kQ8_0, "aligned"}, local_kernel,
       "This package has a different gate output stride")};
@@ -462,8 +461,18 @@ void CheckKernelRegistry() {
     }
     return false;
   };
-  Require(rejects([&] { (void)Registry{duplicate}; }) &&
-              rejects([&] { (void)Registry{shared, shared}; }) && rejects([&] {
+  Require(rejects([&] { (void)Registry{duplicate}; }) && rejects([&] {
+            (void)Registry{shared,
+                           std::array{Registry::ExtendKernel(
+                               shared[0].key, aligned, local_kernel,
+                               "An existing key requires an override")}};
+          }) &&
+              rejects([&] {
+                (void)Registry{shared, std::array{Registry::ExtendKernel(
+                                           {"extra", GgmlType::kF16, "aligned"},
+                                           aligned, local_kernel, "  ")}};
+              }) &&
+              rejects([&] {
                 (void)Registry{shared,
                                {},
                                std::array{Registry::OverrideKernel(
@@ -571,12 +580,17 @@ void CheckUploadEncoding() {
        {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kQ5_K, GgmlType::kQ6_K})
     Require(enc(UploadRole::kSsmGate, type) == UploadEncoding::kF32,
             "Q8_0 / BF16 / K-quant alpha/beta decoded on the host");
-  // The Q8_0 copy of a native Q6_K head only exists for a draft head.
-  Require(route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, true) &&
-              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kNativeQ6K, false) &&
-              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kAsStored, true) &&
-              !route::NeedsQ8DraftHeadCopy(UploadEncoding::kQ8_0, true),
-          "Q8_0 head copy only for a native Q6_K head with a draft head");
+  Require(
+      enc(UploadRole::kDraftHeadCopy, GgmlType::kQ6_K) ==
+              UploadEncoding::kQ8_0 &&
+          !route::UploadAccepts(UploadRole::kDraftHeadCopy, GgmlType::kQ8_0) &&
+          !route::UploadAccepts(UploadRole::kDraftHeadCopy, GgmlType::kF32),
+      "draft head companion must be registered only for the native head");
+  using gufo::core::weights::MixerPackedCopyType;
+  Require(MixerPackedCopyType(GgmlType::kF16, 64) == GgmlType::kQ8_0 &&
+              !MixerPackedCopyType(GgmlType::kF16, 63) &&
+              !MixerPackedCopyType(GgmlType::kBF16, 64),
+          "mixer copy requires the registered source and whole output blocks");
 }
 
 // Every role x every GGML format: the formats the binder accepts

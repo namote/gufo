@@ -9,12 +9,9 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
-                 float* res, std::uint32_t n_tokens, std::uint32_t hidden,
-                 std::uint32_t streams, hipStream_t stream) {
-  hip::embedding::Lookup(table, static_cast<core::GgmlType>(type), tokens, 0,
-                         res, hidden, n_tokens, std::size_t(hidden) * streams,
-                         streams, stream);
+hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
+                                                   unsigned width) {
+  return hip::embedding::ResolveBroadcastLookup(type, width);
 }
 
 void RmsNormRows(const float* x, const float* gamma, float* out,

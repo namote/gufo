@@ -3,6 +3,8 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 
+#include "src/core/weights/kernel_registry.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/moe/nv_weight.hpp"
 
@@ -79,5 +81,30 @@ void Lookup(const void* table, core::GgmlType type, const Id* ids,
     launch.template operator()<false>();
   else
     launch.template operator()<true>();
+}
+
+template<core::GgmlType Type>
+void LookupBroadcast(const void* table, const std::int32_t* ids, float* out,
+                     std::uint32_t rows, std::uint32_t width,
+                     std::uint32_t streams, hipStream_t stream) {
+  Lookup(table, Type, ids, 0, out, width, rows, std::size_t{width} * streams,
+         streams, stream);
+}
+
+inline BroadcastLookup ResolveBroadcastLookup(core::GgmlType type,
+                                              unsigned width) {
+  using Registry = core::weights::KernelRegistry<unsigned, BroadcastLookup>;
+  using enum core::GgmlType;
+  static constexpr auto dense = [](unsigned k) { return k != 0; };
+  static constexpr Registry::Entry entries[]{
+      {{"broadcast", kF32, "nonempty"}, dense, LookupBroadcast<kF32>},
+      {{"broadcast", kF16, "nonempty"}, dense, LookupBroadcast<kF16>},
+      {{"broadcast", kBF16, "nonempty"}, dense, LookupBroadcast<kBF16>},
+      {{"broadcast", kQ8_0, "blocks"},
+       [](unsigned k) { return k && k % 32 == 0; },
+       LookupBroadcast<kQ8_0>},
+  };
+  static constexpr Registry table(entries);
+  return table.Resolve("broadcast", type, width);
 }
 }  // namespace gufo::hip::embedding

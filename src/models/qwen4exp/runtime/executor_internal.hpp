@@ -48,6 +48,7 @@ struct Executor::TargetOperands {
   const std::int32_t* tokens;
   const Session::Control* controls;
   std::string* error_msg;
+  hip::embedding::BroadcastLookup embed;
   const Config& c = weights.config();
 
   bool Embed(std::span<const LaneRequest> requests) const;

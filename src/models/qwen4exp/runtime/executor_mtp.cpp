@@ -150,9 +150,9 @@ bool Executor::DraftPrefixQ4K(const float* x, float* logits,
                               std::string* error_msg,
                               std::uint32_t rows) const {
   const auto& prefix = model_->draft_output();
-  if (!gufo::hip::ggml::ProjectRows(core::GgmlType::kQ4_K, prefix.data, x,
-                                    logits, rows, prefix.rows, prefix.cols,
-                                    prefix.cols, prefix.rows, stream_)) {
+  if (!gufo::hip::ggml::ProjectRows(prefix.type, prefix.data, x, logits, rows,
+                                    prefix.rows, prefix.cols, prefix.cols,
+                                    prefix.rows, stream_)) {
     AssignError(error_msg, "Q4_K draft head projection failed");
     return false;
   }
@@ -575,8 +575,8 @@ bool Executor::MtpForward(Session& session,
 void Executor::EmbedMtpRows(unsigned rows) {
   const auto& c = config();
   const auto& emb = model_->token_embd();
-  EmbedTokens(emb.data, SmallType(emb.type), s_.tokens, s_.mtp_embd, rows,
-              c.hidden_size, 1, stream_);
+  embed_tokens_(emb.data, s_.tokens, s_.mtp_embd, rows, c.hidden_size, 1,
+                stream_);
   RmsNormRows(s_.mtp_embd, model_->mtp().nextn_enorm.f32(), s_.mtp_embd, rows,
               c.hidden_size, 1, c.rms_eps, stream_);
 }

@@ -49,24 +49,12 @@ void MatrixUpload::Bind(core::weights::TensorRef& t, std::string_view name,
                                 .rows = t.num_elements / columns,
                                 .name = name};
   using core::weights::UploadEncoding;
-  auto resident = t.type;
-  switch (core::weights::UploadEncodingFor(role, t.type)) {
-    case UploadEncoding::kAsStored:
-    case UploadEncoding::kNativeQ6K:
-      break;
-    case UploadEncoding::kF32:
-      resident = core::GgmlType::kF32;
-      break;
-    case UploadEncoding::kBF16:
-      resident = core::GgmlType::kBF16;
-      break;
-    case UploadEncoding::kQ8_0:
-      resident = core::GgmlType::kQ8_0;
-      break;
-    case UploadEncoding::kUnsupported:
-      Fail("unsupported weight encoding for " + std::string(name));
-      return;
+  const auto rule = core::weights::UploadEncodingFor(role, t.type);
+  if (rule == UploadEncoding::kUnsupported) {
+    Fail("unsupported weight encoding for " + std::string(name));
+    return;
   }
+  const auto resident = core::weights::ResidentType(rule, t.type);
   const auto packed = Place(m, resident);
   if (ok && !measure) {
     t.data = packed.data;

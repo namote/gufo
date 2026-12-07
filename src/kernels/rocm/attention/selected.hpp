@@ -164,7 +164,6 @@ struct IndexerFusedArgs {
 inline constexpr unsigned kIndexerRowVariants = 8;
 using IndexerLaunch = bool (*)(const IndexerFusedArgs&, hipStream_t);
 IndexerLaunch ResolveIndexer(const IndexerFusedArgs& args);
-bool SupportsIndexerDecode(const IndexerFusedArgs& args);
 bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
 
 /// Per query t (position *start_pos + first_token + t): scores every

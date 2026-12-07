@@ -12,12 +12,14 @@
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/ggml/sketch.hpp"
 #include "src/kernels/rocm/kv/quantize_groups.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/residual/types.hpp"
 #include "src/kernels/rocm/sampling/scores.hpp"
+#include "src/kernels/rocm/w8a8/projection_ops.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -201,9 +203,8 @@ void HcStreamMean(const float* res, float* out, std::uint32_t rows,
                   std::size_t out_stride, hipStream_t stream);
 
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
-void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
-                 float* res, std::uint32_t n_tokens, std::uint32_t hidden,
-                 std::uint32_t streams, hipStream_t stream);
+hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
+                                                   unsigned width);
 
 /// out[t][d] = rmsnorm(x[t][d]) * gamma[d]; `groups` independent norms of
 /// `dim/groups` elements each share the gamma row. gamma may be null.
@@ -363,13 +364,9 @@ bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
                    std::uint32_t k_padded, void* x_q8, hipStream_t stream);
 /// Rows (decode/verify tokens) HcDownSiluQ8_1 takes.
 constexpr std::uint32_t kHcDecodeMaxRows = 8;
-/// Scaled SiLU of a packed Q8 projection. Output groups contain 32 channels.
-bool HcDownSiluQ8_1(const void* weights, const void* input, float* lo,
-                    float scale, std::uint32_t rows, std::uint32_t k_padded,
-                    void* lo_q8, hipStream_t stream, std::uint32_t cols,
-                    std::uint32_t channels);
-/// Resolves HcDownSiluQ8_1's kernels before serving, without launching.
-hipError_t PrepareHcDecodeKernels();
+using hip::w8a8::HcDownSiluQ8_1;
+using hip::w8a8::PrepareHcDecodeKernels;
+
 /// gate[i] = silu(gate[i]) * up[i], in place in `gate`.
 void Swiglu(float* gate, const float* up, std::size_t count,
             hipStream_t stream);
@@ -405,14 +402,9 @@ void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
 /// magnitudes in the F16 normal range; one thread per element).
 void ConvertBf16ToF16InPlace(void* data, std::size_t count, hipStream_t stream);
 
-/// W8A8 route for wide batches over Q8_0 weights: activations quantized per
-/// 32-wide block into the tiled fragment layout (`Q8TiledBytes(batch, k)`
-/// bytes, padded to the GEMM's 128-token macro tile), then an int8 WMMA
-/// GEMM. out is [batch][m]. W8A8Gemm returns false, launching nothing, when
-/// k is not a multiple of 32; QuantizeQ8Tiled throws std::invalid_argument.
-std::size_t Q8TiledBytes(std::size_t batch, std::size_t k);
-void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
-                     std::size_t k, hipStream_t stream);
+using hip::w8a8::Q8TiledBytes;
+using hip::w8a8::QuantizeQ8Tiled;
+
 /// Rows of the EXL3 head the 4-bit draft copy converts per pass.
 inline constexpr std::uint32_t kDraftHeadQ4KChunkRows = 2048;
 /// Floats each of BuildDraftHeadQ4K's two scratch buffers needs.
@@ -427,7 +419,7 @@ void BuildDraftHeadQ4K(const quant::exl3::DeviceLinear& head,
                        float* scratch_b, hipStream_t stream);
 /// GGML Q4_K bytes of `rows` Q8_0 rows (cols % 256 == 0): each superblock's
 /// dequantized values through the same quantize_row_q4_K_ref arithmetic
-/// (draft_head_q4k.hpp). The Q4_K draft head prefix of a Q8_0 head (upstream
+/// (encode_q4k.hpp). The Q4_K draft head prefix of a Q8_0 head (upstream
 /// #1459). Throws std::runtime_error on a launch failure.
 void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
                        std::uint32_t cols, hipStream_t stream);
@@ -443,21 +435,9 @@ using DraftSketchGroup = ::gufo::hip::ggml::SketchGroup;
 void SketchQ4K(const void* q4k, DraftSketchGroup* codes, std::uint8_t* scales,
                float* row_scales, std::size_t rows, std::uint32_t cols,
                hipStream_t stream);
-/// F16 values (count % 32 == 0) to ggml Q8_0 blocks: d = amax / 127 as
-/// F16, codes round(x * (1 / d)), each step IEEE-rounded like the host's.
-void QuantizeHalfQ8_0(const void* half, void* q8, std::size_t count,
-                      hipStream_t stream);
-bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
-              std::size_t m, std::size_t k, hipStream_t stream);
-/// Q8_0 HC down projection [rank, hc_dim], SiLU(x / 4), then F16 output.
-/// Matches the separate operators' rounding. Supports at least 96 tokens.
-/// `rows` x `cols` describe the weights: any rows % 64 == 0 over
-/// cols % 32 == 0 (route::HcDownF16Tiles; 320 x 10240 on Flash-Next,
-/// 256 x 8192 on Qwen4-35B-A3B); any other shape launches nothing and
-/// returns false.
-bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream,
-                   std::uint32_t rows, std::uint32_t cols);
+using hip::w8a8::HcDownF16Gemm;
+using hip::w8a8::QuantizeHalfQ8_0;
+using hip::w8a8::W8A8Gemm;
 
 /// Stacked Q8_0 QKV projection, head normalization and partial RoPE.
 /// Each tile covers one 256-dimensional head with 64 rotary coordinates.
@@ -574,7 +554,6 @@ using hip::attention::SelectBlocks;
 using hip::attention::StoreRows;
 using hip::attention::SupportsAttentionPrep;
 using hip::attention::SupportsAttentionQuery;
-using hip::attention::SupportsIndexerDecode;
 using hip::attention::UnpackQGate;
 using hip::attention::WmmaCausalAttention;
 using hip::kv::StoreKv;

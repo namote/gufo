@@ -187,8 +187,8 @@ bool Executor::TargetOperands::Embed(
              "token upload", error_msg))
     return false;
   const auto& embedding = weights.token_embd();
-  EmbedTokens(embedding.data, SmallType(embedding.type), scratch.tokens,
-              scratch.res, frame.rows, c.hidden_size, c.hc_count, stream);
+  embed(embedding.data, scratch.tokens, scratch.res, frame.rows, c.hidden_size,
+        c.hc_count, stream);
   return true;
 }
 
@@ -732,19 +732,19 @@ bool Executor::Sequence(LaneRequest request, float* logits, ForwardMode mode,
                    (std::uint64_t{logits != nullptr} << 34) |
                    (std::uint64_t{scoring} << 36) |
                    (std::uint64_t{detect} << 38) | (std::uint64_t{chain} << 39);
-  TrunkCall operands{
-      {frame, *model_, s_, stream_, tokens_host_, control_host_, error},
-      request,
-      session,
-      graph ? grid : pooled.pool,
-      pooled.sparse,
-      speculative,
-      detect,
-      detect_rows,
-      chain ? &session.control_->gdn_chain : nullptr,
-      checkpoint,
-      logits != nullptr,
-      scoring ? score_logits_ : nullptr};
+  TrunkCall operands{{frame, *model_, s_, stream_, tokens_host_, control_host_,
+                      error, embed_tokens_},
+                     request,
+                     session,
+                     graph ? grid : pooled.pool,
+                     pooled.sparse,
+                     speculative,
+                     detect,
+                     detect_rows,
+                     chain ? &session.control_->gdn_chain : nullptr,
+                     checkpoint,
+                     logits != nullptr,
+                     scoring ? score_logits_ : nullptr};
   dflash_tap_rows_ = 0;
   auto receipt = runtime_.Submit<1>(
       runtime_.programs().sequence, frame, &operands, graph,

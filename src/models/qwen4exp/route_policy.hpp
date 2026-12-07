@@ -22,8 +22,8 @@ namespace gufo::models::qwen4exp::route {
 // The HC mixer.
 
 using hip::residual::FusedHcMixer;
-/// HcDownF16Gemm (w8a8.hip.cpp): W8A8BlockedWmmaGEMMKernel's F16 SiLU
-/// epilogue over 32-row (narrow) or 64-row tiles of the actual rows and K.
+/// HcDownF16Gemm (w8a8/projection_ops.hip): W8A8BlockedWmmaGEMMKernel's F16
+/// SiLU epilogue over 32-row (narrow) or 64-row tiles of the actual rows and K.
 /// The grid takes rows / 32 and rows / 64 without a remainder; stores are
 /// bounds-checked per row and K blocks past the end contribute zero.
 [[nodiscard]] constexpr bool HcDownF16Tiles(std::uint32_t rows,
@@ -45,8 +45,8 @@ using hip::residual::FusedHcMixer;
   return streams == 4 && rank && rows == rank && cols && cols % streams == 0;
 }
 
-/// Decode HC down + SiLU + Q8_1 in one launch (w8a8.hip.cpp
-/// HcDownSiluQ8Kernel). Fallback: Dense down, then SiluScaleQ8_1.
+/// Decode HC down + SiLU + Q8_1 in one launch. Fallback: Dense down, then
+/// SiluScaleQ8_1.
 [[nodiscard]] constexpr bool HcDownSiluQ8(std::uint32_t hc_count,
                                           std::uint32_t rank,
                                           std::uint32_t down_rows,
@@ -97,16 +97,6 @@ using core::weights::UploadAccepts;
 using core::weights::UploadEncoding;
 using core::weights::UploadEncodingFor;
 using core::weights::UploadRole;
-
-/// A native Q6_K head also needs a Q8_0 re-encoding, but only for the MTP
-/// draft side: the per-session draft tables (rows copied by AppendDraftRows,
-/// projected through DraftTable), the Q4_K draft-prefix copy and its sketch
-/// (SetDraftVocab), and the in-place prefix without that copy. Every target
-/// logit reads the Q6_K head. Without a draft head nothing reads the copy.
-[[nodiscard]] constexpr bool NeedsQ8DraftHeadCopy(
-    UploadEncoding head, bool draft_head_loaded) noexcept {
-  return head == UploadEncoding::kNativeQ6K && draft_head_loaded;
-}
 
 /// The config-level decisions (see the top of this file), stored once by
 /// Executor::Create. Shape-level predicates stay calls at their launch sites
