@@ -95,22 +95,25 @@ bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
     return false;
   const Items items{weights, reinterpret_cast<const _Float16*>(input),
                     tiles.gather, channels * QuantRowBytes(T, k), tiles};
-  const auto launch =
-      [&]<int Products, unsigned Groups, unsigned TokenTiles>() {
-        const dim3 grid((channels + Groups * 32 - 1) / (Groups * 32),
-                        tiles.count);
-        IndexedHalfGemm<Groups, TokenTiles><<<grid, 256, 0, stream>>>(
-            items, Output<Products>{tiles.scatter, channels, gate, out, half},
-            channels, k, Weights<T>{weights, up});
-      };
+  const auto launch = [&]<int Products, unsigned Rows>() {
+    constexpr unsigned columns = 128 / Products;
+    const dim3 grid((channels + columns - 1) / columns, tiles.count);
+    RoutedF16Product<Rows><<<grid, 256, 0, stream>>>(
+        items, Output<Products>{tiles.scatter, channels, gate, out, half},
+        channels, k, Weights<T>{weights, up});
+  };
+  const auto launch_height = [&]<int Products>() {
+    if (tiles.height <= 16)
+      launch.template operator()<Products, 16>();
+    else if (tiles.height <= 64)
+      launch.template operator()<Products, 64>();
+    else
+      launch.template operator()<Products, 128>();
+  };
   if (up)
-    launch.template operator()<2, 2, 2>();
-  else if (tiles.height <= 16)
-    launch.template operator()<1, 8, 1>();
-  else if (tiles.height <= 64)
-    launch.template operator()<1, 4, 2>();
+    launch_height.template operator()<2>();
   else
-    launch.template operator()<1, 2, 2>();
+    launch_height.template operator()<1>();
   return hipGetLastError() == hipSuccess;
 }
 
@@ -164,7 +167,7 @@ bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
 hipError_t PrepareHalfTiles() {
   hipFuncAttributes attr{};
   const auto kernel =
-      IndexedHalfGemm<8, 1, Items, Output<1>, Weights<core::GgmlType::kQ4_K>>;
+      RoutedF16Product<16, Items, Output<1>, Weights<core::GgmlType::kQ4_K>>;
   return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel));
 }
 

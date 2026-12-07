@@ -6,6 +6,7 @@
 
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::moe {
 
@@ -28,78 +29,88 @@ struct IndexedQ8Weights {
   }
 };
 
-// Eight wave32s cover 64 output channels and up to 128 input rows per item.
-// Each wave reuses two weight fragments across two 16-token tiles. Both K16
-// halves use the same stored Q8 scale. The half conversion precedes WMMA.
-template<unsigned ColumnGroups, unsigned TokenTiles, class Items, class Output,
-         class Weights>
-__global__ __launch_bounds__(256) void IndexedHalfGemm(Items items, Output out,
-                                                       unsigned channels,
-                                                       unsigned k,
-                                                       Weights load) {
-  static_assert(8 % ColumnGroups == 0 && (TokenTiles == 1 || TokenTiles == 2));
-  constexpr unsigned tile_cols = ColumnGroups * 32, wave_rows = TokenTiles * 16;
-  const unsigned tiles = (channels + tile_cols - 1) / tile_cols,
-                 blocks = k / 32;
-  const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-  for (unsigned item = blockIdx.y * (gridDim.x / tiles) + blockIdx.x / tiles;
-       item < items.Size(); item += gridDim.y * (gridDim.x / tiles)) {
-    const auto [expert, first, count] = items(item);
+// All waves share the gathered activation panel. A paired wave places
+// gate and up in the lower and upper eight matrix columns, respectively,
+// so both projections consume the same activation fragment.
+template<unsigned Rows, class Items, class Output, class Weights>
+__global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
+                                                        unsigned channels,
+                                                        unsigned k,
+                                                        Weights load) {
+  constexpr unsigned products = Output::kProducts;
+  constexpr unsigned wave_cols = 16 / products, block_cols = 8 * wave_cols;
+  constexpr unsigned panels = Rows / 16;
+  static_assert(Rows % 16 == 0 && products >= 1 && products <= 2);
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned col =
+      blockIdx.x * block_cols + wave * wave_cols + lane % wave_cols;
+  const unsigned product = (lane % 16) / wave_cols;
+  const unsigned first_half = lane / 16;
+  __shared__ HalfFragment activation[2][Rows];
+
+  for (unsigned index = blockIdx.y, end = items.Size(); index < end;
+       index += gridDim.y) {
+    const auto item = items(index);
     const auto* weights = static_cast<const std::uint8_t*>(items.weights) +
-                          expert * items.expert_stride;
-    const unsigned col0 = (blockIdx.x % tiles) * tile_cols +
-                          (wave % ColumnGroups) * 32 + lane % 16;
-    for (unsigned row0 = (wave / ColumnGroups) * wave_rows; row0 < count;
-         row0 += (8 / ColumnGroups) * wave_rows) {
-      const unsigned row = row0 + lane % 16;
-      const _Float16* inputs[TokenTiles];
-#pragma unroll
-      for (unsigned t = 0; t < TokenTiles; ++t) {
-        const unsigned token = first + min(row + t * 16, count - 1);
-        const int src =
-            items.input_index ? items.input_index[token] : int(token);
-        inputs[t] = src >= 0 ? items.input + std::size_t(src) * k : nullptr;
+                          item.expert * items.expert_stride;
+    for (unsigned row0 = 0; row0 < item.rows; row0 += Rows) {
+      const unsigned count = min(Rows, item.rows - row0);
+      const unsigned live_panels = (count + 15) / 16;
+      const unsigned first = item.first + row0;
+      const _Float16* source = nullptr;
+      const unsigned row = tid % Rows;
+      if (tid < 2 * Rows && row < count) {
+        const int index = items.input_index ? items.input_index[first + row]
+                                            : int(first + row);
+        if (index >= 0)
+          source = items.input + std::size_t(index) * k + (tid / Rows) * 16;
       }
-      FloatFragment sums[Output::kProducts][2][TokenTiles]{};
-      for (unsigned b = 0; b < blocks; ++b) {
+      FloatFragment sums[panels]{};
+      for (unsigned block = 0; block < k / 32; ++block) {
+        if (tid < 2 * Rows && row < live_panels * 16) {
+          HalfFragment value{};
+          if (source)
+            __builtin_memcpy(&value, source + block * 32, sizeof(value));
+          activation[tid / Rows][row] = value;
+        }
+        // The two half-waves load different halves of each column, then
+        // exchange them so each K16 contribution enters the same F32 chain.
+        using Bits = unsigned __attribute__((ext_vector_type(8)));
+        const HalfFragment own = load(weights, channels, min(col, channels - 1),
+                                      k, block, first_half, product);
+        const Bits bits = __builtin_bit_cast(Bits, own);
+        Bits other;
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          HalfFragment a[TokenTiles]{};
+        for (unsigned i = 0; i < 8; ++i)
+          other[i] = XorLane(bits[i], 16);
+        const HalfFragment peer = __builtin_bit_cast(HalfFragment, other);
+        const HalfFragment lo = first_half ? peer : own;
+        const HalfFragment hi = first_half ? own : peer;
+        __syncthreads();
 #pragma unroll
-          for (unsigned t = 0; t < TokenTiles; ++t)
-            if (inputs[t])
-              __builtin_memcpy(&a[t], inputs[t] + b * 32 + h * 16,
-                               sizeof(HalfFragment));
-#pragma unroll
-          for (unsigned c = 0; c < 2; ++c) {
-            const unsigned col = min(col0 + c * 16, channels - 1);
-#pragma unroll
-            for (unsigned p = 0; p < Output::kProducts; ++p) {
-              const auto w = load(weights, channels, col, k, b, h, p);
-#pragma unroll
-              for (unsigned t = 0; t < TokenTiles; ++t)
-                sums[p][c][t] = ::gufo::hip::gemm::Accumulate<false>(
-                    a[t], w, sums[p][c][t]);
-            }
+        for (unsigned t = 0; t < panels; ++t) {
+          if (t < live_panels) {
+            const unsigned input = t * 16 + lane % 16;
+            sums[t] =
+                gemm::Accumulate<false>(activation[0][input], lo, sums[t]);
+            sums[t] =
+                gemm::Accumulate<false>(activation[1][input], hi, sums[t]);
           }
         }
+        __syncthreads();
       }
 #pragma unroll
-      for (unsigned c = 0; c < 2; ++c) {
-        const unsigned col = col0 + c * 16;
-        if (col >= channels)
-          continue;
+      for (unsigned t = 0; t < panels; ++t) {
 #pragma unroll
-        for (unsigned t = 0; t < TokenTiles; ++t) {
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const unsigned row_index = row0 + t * 16 + i * 2 + lane / 16;
-            if (row_index < count) {
-              if constexpr (Output::kProducts == 1)
-                out.Store(expert, first + row_index, col, sums[0][c][t][i]);
-              else
-                out.Store(expert, first + row_index, col, sums[0][c][t][i],
-                          sums[1][c][t][i]);
+        for (unsigned i = 0; i < 8; ++i) {
+          const unsigned row = t * 16 + i * 2 + lane / 16;
+          if (row < count) {
+            if constexpr (products == 2) {
+              const float up = XorLane(sums[t][i], 8);
+              if (product == 0 && col < channels)
+                out.Store(item.expert, first + row, col, sums[t][i], up);
+            } else if (col < channels) {
+              out.Store(item.expert, first + row, col, sums[t][i]);
             }
           }
         }
@@ -107,5 +118,4 @@ __global__ __launch_bounds__(256) void IndexedHalfGemm(Items items, Output out,
     }
   }
 }
-
 }  // namespace gufo::hip::moe
