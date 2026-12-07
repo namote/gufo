@@ -6897,3 +6897,25 @@ compound inputs keep their existing geometry. Four-wave blocks expose
 twice as many independent blocks for aligned output counts. The locked
 linear singleton remains at 26 VGPRs and 22 SGPRs with no scratch. The
 projected saving is 20 ms of the serial trace. Timing awaits a GPU run.
+
+### 10l Routed F16 weight staging by format
+
+Claude's serial GGUF pp2048 comparison against `1700ab736` reports
+Q4_K gate/up 462 → 534 ms over 141 launches, Q5_1 down 287 → 357 ms
+over 129 launches, and Q8_0 down 33 → 35 ms. The latter difference
+was treated as flat. The previous K-quant reader held a superblock
+across eight K32 steps. The shared reader now fetches one nibble group
+for two K32 steps. This lowers live code storage from 16 to 4 words per
+lane and rereads the superblock header at each nibble group. Q5_1 now
+loads its consecutive 24-byte blocks as one span, with a single-block
+load for odd K32 depth. Q8_0 uses one K32 block per weight fetch. All
+formats retain the same K16 accumulation order and one launch.
+
+The 128-token paired Q4_K instance uses 139 VGPRs against 151 in the
+previous shared compile screen. The single Q5_1 instance uses 154
+against 151, with zero scratch in both. The host test executed the
+shared contraction against independent F32 sums with half-rounded
+operands. Maximum absolute differences were zero, including Q5_1 at
+K32, K96 and K128 and a padded tail tile. The 40 ms projection assumes
+30 ms from shorter-lived Q4_K codes and 10 ms from Q5_1 coalescing.
+Both estimates require matched timing and model quality measurements.

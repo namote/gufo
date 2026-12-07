@@ -1,3 +1,4 @@
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -11,7 +12,6 @@
 namespace gufo::hip::moe {
 namespace {
 struct Items {
-  const void* weights;
   const _Float16* input;
   const int* input_index;
   std::size_t expert_stride;
@@ -38,31 +38,30 @@ struct KQuantGroup {
   static_assert(Type == core::GgmlType::kQ4_K || Type == core::GgmlType::kQ5_K);
   using Block =
       std::conditional_t<Type == core::GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
-  static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
-  unsigned scales, upper;
+  static constexpr unsigned kGroups = QuantBlockQK(Type) / 64;
+  unsigned scales, upper, first;
   float delta;
-  std::uint32_t low[kBlocks / 2][4];
+  std::uint32_t low[4];
   std::uint32_t high[Type == core::GgmlType::kQ5_K ? 4 : 1];
 
   __device__ static KQuantGroup Fetch(const void* row, unsigned group,
                                       unsigned half) {
-    const auto& b = static_cast<const Block*>(row)[group];
+    const auto& b = static_cast<const Block*>(row)[group / kGroups];
     KQuantGroup raw{};
+    raw.first = 2 * (group % kGroups);
     uint4 header;
     __builtin_memcpy(&header, &b, sizeof(header));
     raw.scales = half ? header.z : header.y;
     raw.upper = header.w >> (half * 4);
     raw.delta = __half2float(__ushort_as_half(header.x >> (half * 16)));
-#pragma unroll
-    for (unsigned i = 0; i < kBlocks / 2; ++i)
-      LoadQuantWords16(b.qs + i * 32 + half * 16, raw.low[i]);
+    LoadQuantWords16(b.qs + raw.first * 16 + half * 16, raw.low);
     if constexpr (Type == core::GgmlType::kQ5_K)
       LoadQuantWords16(b.qh + half * 16, raw.high);
     return raw;
   }
 
-  __device__ QuantSub16 Decode(unsigned block, unsigned half) const {
-    const unsigned shift = (block & 3) * 8;
+  __device__ QuantSub16 Decode(unsigned step, unsigned half) const {
+    const unsigned block = first + step, shift = (block & 3) * 8;
     const float own =
         delta * KScale((scales >> shift) & 255, upper >> shift, block);
     const float peer = __builtin_bit_cast(
@@ -70,37 +69,35 @@ struct KQuantGroup {
     QuantSub16 out;
     out.scale = half ? peer : own;
     out.offset = half ? own : peer;
-    DecodeAffineCodes<Type == core::GgmlType::kQ5_K>(block, low[block / 2],
-                                                     high, out);
+    DecodeAffineCodes<Type == core::GgmlType::kQ5_K>(block, low, high, out);
     return out;
   }
 };
 
 template<core::GgmlType Type>
 struct Weights {
-  static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
-  const void* first;
-  const void* second;
-  __device__ const std::uint8_t* Row(const void* base, unsigned col, unsigned k,
+  static constexpr unsigned kBlocks = Type == core::GgmlType::kQ8_0 ? 1 : 2;
+  const void *first, *second;
+  __device__ const std::uint8_t* Row(unsigned expert, std::size_t stride,
+                                     unsigned col, unsigned k,
                                      unsigned product) const {
-    const auto* bank = static_cast<const std::uint8_t*>(base);
-    if (product)
-      bank = static_cast<const std::uint8_t*>(second) +
-             (bank - static_cast<const std::uint8_t*>(first));
-    return bank + col * QuantRowBytes(Type, k);
+    const auto* bank =
+        static_cast<const std::uint8_t*>(product ? second : first);
+    return bank + expert * stride + col * QuantRowBytes(Type, k);
   }
-  __device__ auto Fetch(const void* row, unsigned b, unsigned h) const {
+  __device__ auto Fetch(const void* row, unsigned b, unsigned h,
+                        unsigned depth) const {
     if constexpr (Type == core::GgmlType::kQ8_0) {
       return Q8HalfStrip<16>::Fetch(static_cast<const Q8_0Block*>(row)[b],
                                     h * 16);
     } else if constexpr (Type == core::GgmlType::kQ5_1) {
-      const auto& block = static_cast<const quant::block_q5_1*>(row)[b];
-      std::uint64_t header;
-      __builtin_memcpy(&header, &block, sizeof(header));
-      asm("" : "+v"(header));
-      quant::block_q5_1 raw;
-      __builtin_memcpy(&raw, &header, sizeof(header));
-      __builtin_memcpy(raw.low, block.low, sizeof(raw.low));
+      const auto* block =
+          static_cast<const quant::block_q5_1*>(row) + b * kBlocks;
+      std::array<quant::block_q5_1, kBlocks> raw{};
+      if (depth - b * kBlocks >= kBlocks)
+        __builtin_memcpy(raw.data(), block, sizeof(raw));
+      else
+        __builtin_memcpy(raw.data(), block, sizeof(*block));
       return raw;
     } else {
       return KQuantGroup<Type>::Fetch(row, b, h);
@@ -113,7 +110,7 @@ struct Weights {
     } else {
       QuantSub16 group{};
       if constexpr (Type == core::GgmlType::kQ5_1)
-        DecodeFiveBitRow(raw, h, group);
+        DecodeFiveBitRow(raw[block], h, group);
       else
         group = raw.Decode(block, h);
       return DecodeHalfAffine(group);
@@ -188,8 +185,8 @@ bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
       !qk || k % qk || (out == nullptr) == (half == nullptr) ||
       ((up || gate) && !half) || (up && gate))
     return false;
-  const Items items{weights, reinterpret_cast<const _Float16*>(input),
-                    tiles.gather, channels * QuantRowBytes(T, k), tiles};
+  const Items items{reinterpret_cast<const _Float16*>(input), tiles.gather,
+                    channels * QuantRowBytes(T, k), tiles};
   const auto launch = [&]<int Products, unsigned Rows>() {
     constexpr unsigned columns = 128 / Products;
     const dim3 grid((channels + columns - 1) / columns, tiles.count);

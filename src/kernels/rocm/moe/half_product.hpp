@@ -30,6 +30,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   constexpr unsigned wave_cols = 16 / products, block_cols = 8 * wave_cols;
   constexpr unsigned panels = Rows / 16;
   constexpr unsigned blocks = Weights::kBlocks;
+  const unsigned depth = k / 32, groups = 1 + (depth - 1) / blocks;
   static_assert(Rows % 16 == 0 && products >= 1 && products <= 2);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned col =
@@ -49,10 +50,8 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   for (unsigned index = blockIdx.y, end = items.Size(); index < end;
        index += gridDim.y) {
     const auto item = items(index);
-    const auto* weights = static_cast<const std::uint8_t*>(items.weights) +
-                          item.expert * items.expert_stride;
-    const auto* weight_row =
-        load.Row(weights, min(col, channels - 1), k, product);
+    const auto* weight_row = load.Row(item.expert, items.expert_stride,
+                                      min(col, channels - 1), k, product);
     for (unsigned row0 = 0; row0 < item.rows; row0 += Rows) {
       const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
@@ -79,12 +78,14 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
 #pragma unroll
       for (unsigned i = 0; i < loads; ++i)
         next_a[i] = fetch_activation(source[i], 0);
-      auto next_w = load.Fetch(weight_row, 0, first_half);
+      auto next_w = load.Fetch(weight_row, 0, first_half, depth);
       FloatFragment sums[panels]{};
-      const unsigned groups = k / (32 * blocks);
       for (unsigned group = 0; group < groups; ++group) {
 #pragma unroll
         for (unsigned step = 0; step < blocks; ++step, slot ^= 1) {
+          const unsigned strip = group * blocks + step;
+          if (strip >= depth)
+            break;
 #pragma unroll
           for (unsigned i = 0; i < loads; ++i) {
             const unsigned strip = tid + i * threads, row = strip / strips;
@@ -102,12 +103,11 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             other[i] = XorLane(bits[i], 16);
           __syncthreads();
           if (step == blocks - 1 && group + 1 < groups)
-            next_w = load.Fetch(weight_row, group + 1, first_half);
-          if (step < blocks - 1 || group + 1 < groups) {
+            next_w = load.Fetch(weight_row, group + 1, first_half, depth);
+          if (strip + 1 < depth) {
 #pragma unroll
             for (unsigned i = 0; i < loads; ++i)
-              next_a[i] =
-                  fetch_activation(source[i], group * blocks + step + 1);
+              next_a[i] = fetch_activation(source[i], strip + 1);
           }
           __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
