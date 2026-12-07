@@ -349,11 +349,9 @@ void ExpectCold(const Runner& runner, std::size_t digest_index,
 
 // ---- (a) -------------------------------------------------------------------
 
-void CheckpointRestoresRingsAndRows(bool in_pass) {
+void CheckpointRestoresRingsAndRows(bool in_pass, std::size_t kStable = 2000) {
   auto engine = MakeEngine();
   const TemporaryDirectory temp("gufo-inkling2-cache-a");
-  // 2,000: off a 1,024 multiple and inside a 512-token ubatch.
-  constexpr std::size_t kStable = 2000;
   const auto prompt = Tokens(2600, 100);
   auto branch =
       Join({prompt.begin(), prompt.begin() + kStable}, Tokens(300, 50000));
@@ -1336,8 +1334,11 @@ void CommonCases(bool fp16) {
   WindowStatesPadAndAlign();
   RefusedRestoresKeepNoStagedState();
   // KVarN captures in-pass only at ubatch ends (D-I5-3).
-  if (fp16)
+  if (fp16) {
     CheckpointRestoresRingsAndRows(true);
+    CheckpointRestoresRingsAndRows(true, 1535);
+    CheckpointRestoresRingsAndRows(true, 1537);
+  }
   CheckpointRestoresRingsAndRows(false);
   LiveFrontierContinuesInPlace();
   FullPersistenceQueueSupersedes();

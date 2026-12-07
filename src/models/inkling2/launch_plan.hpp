@@ -267,19 +267,16 @@ inline core::plan::LaunchList AdaptedExpertList(bool bf16, bool gate_terms,
 enum RowOutputKey : unsigned {
   ArgmaxRows = 1,
   SampleRows = 2,
-  CommitHistory = 4,
-  InjectDraft = 8
+  InjectDraft = 4
 };
 inline core::plan::LaunchList RowOutputList(unsigned key) {
   using namespace core::plan;
-  const Buffer logits{"logits"}, history{"history"}, features{"features"};
-  LaunchList list{{logits, history, features}, {}, {}};
+  const Buffer logits{"logits"}, features{"features"};
+  LaunchList list{{logits, features}, {}, {}};
   if (key & ArgmaxRows)
     list.Unary("Argmax", logits, {"argmax"});
   if (key & SampleRows)
     list.Unary("Sample", logits, {"token"});
-  if (key & CommitHistory)
-    list.Unary("CommitHistory", history, history);
   if (key & InjectDraft)
     list.Unary("DraftInject", features, {"draft_context"});
   return list;

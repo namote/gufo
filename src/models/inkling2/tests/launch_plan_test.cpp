@@ -258,9 +258,6 @@ int main() {
                                       (draft ? ink::InjectDraft : 0U)),
                    expected);
       }
-  CheckOrder(ink::RowOutputList(ink::CommitHistory), {"CommitHistory"_op});
-  CheckOrder(ink::RowOutputList(ink::CommitHistory | ink::InjectDraft),
-             {"CommitHistory"_op, "DraftInject"_op});
   static_assert(ink::KvarnRecordRows(512) + 1 == 4 &&
                 ink::KvarnRecordRows(1024) - ink::KvarnRecordRows(512) == 4);
 

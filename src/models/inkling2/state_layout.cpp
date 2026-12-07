@@ -132,7 +132,7 @@ SessionStateAccess::Stream SessionStateAccess::RowStream(const Session& s,
 }
 
 std::size_t SessionStateAccess::Position(const Session& s) {
-  return s.pos_;
+  return s.position_;
 }
 
 bool SessionStateAccess::Global(const Session& s, std::uint32_t v) {
@@ -159,7 +159,7 @@ std::span<const std::byte> SessionStateAccess::RowsView(const Session& s,
 
 void SessionStateAccess::SetFrontier(Session& s, std::size_t position,
                                      const float* logits, std::size_t n) {
-  s.pos_ = position;
+  s.RestoreFrontier(static_cast<std::uint32_t>(position));
   // The DSpark context of a shorter prefix stays valid; a restore (RowsIn /
   // ConvVisitIn) already dropped it.
   s.draft_.valid = std::min(s.draft_.valid, position);
@@ -190,9 +190,9 @@ void SessionStateAccess::DraftIn(Session& s, const StateMeta& m) {
   // frontier, as before.
   s.draft_.first = s.draft_.valid = 0;
   s.draft_.f_pos = static_cast<std::size_t>(-1);
-  if (s.draft_.f == nullptr || m.draft_valid != s.pos_ ||
-      m.draft_first > m.draft_valid || s.pos_ == 0 ||
-      m.draft_f_pos != s.pos_ - 1)
+  if (s.draft_.f == nullptr || m.draft_valid != s.position_ ||
+      m.draft_first > m.draft_valid || s.position_ == 0 ||
+      m.draft_f_pos != s.position_ - 1)
     return;
   s.draft_.first = static_cast<std::size_t>(m.draft_first);
   s.draft_.valid = static_cast<std::size_t>(m.draft_valid);

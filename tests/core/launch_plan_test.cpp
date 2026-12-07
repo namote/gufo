@@ -227,6 +227,56 @@ void CheckStateJournal() {
     throw std::runtime_error("stale state lease executed a retain operation");
 }
 
+void CheckRaggedPrefixes() {
+  DecoderFrontier a, b, c;
+  a.RestorePosition(127);
+  b.RestorePosition(255);
+  c.RestorePosition(511);
+  LaneRows lanes[] = {{&a, a.mutation_epoch_ + 1, 127, 0, 5, 0, 5},
+                      {&b, b.mutation_epoch_ + 1, 255, 5, 3, 5, 3},
+                      {&c, c.mutation_epoch_ + 1, 511, 8, 4, 8, 4}};
+  PassFrame frame{lanes};
+  using Receipt = PassReceipt<3>;
+  if (!frame.Arm(false))
+    throw std::runtime_error("could not arm packed verification");
+  auto receipt = Receipt::Submit(frame, [] { return true; });
+  if (!receipt)
+    throw std::runtime_error("missing verification receipt");
+  const Receipt::Prefix duplicate[] = {{&a, 2}, {&a, 1}};
+  if (receipt->ResolvePrefixes(duplicate, [](auto) { return true; }))
+    throw std::runtime_error("same lane retained twice");
+
+  unsigned retained[3]{}, phase = 0;
+  StatePlanBuilder slots;
+  struct Window {
+    std::span<const Receipt::Accepted> accepted;
+    unsigned* retained;
+    unsigned& phase;
+  };
+  slots.Retain([](void* data) {
+    auto& window = *static_cast<Window*>(data);
+    for (std::size_t i = 0; i < window.accepted.size(); ++i) {
+      const auto [rows, keep] = window.accepted[i];
+      if (keep)
+        window.retained[i] = rows->first + keep - 1;
+    }
+    return window.phase++ == 0;
+  });
+  slots.Retain(
+      [](void* data) { return static_cast<Window*>(data)->phase++ == 1; });
+  const Receipt::Prefix decisions[] = {{&a, 2}, {&b, 0}, {&c, 3}};
+  if (!receipt->ResolvePrefixes(decisions,
+                                [&](auto accepted) {
+                                  Window window{accepted, retained, phase};
+                                  return slots.Keep(&window);
+                                }) ||
+      phase != 2 || retained[0] != 1 || retained[1] != 0 || retained[2] != 10 ||
+      a.position_ != 129 || b.position_ != 255 || c.position_ != 514 ||
+      !receipt->empty() ||
+      receipt->ResolvePrefixes(decisions, [](auto) { return true; }))
+    throw std::runtime_error("verification kept the wrong packed prefix");
+}
+
 void CheckTrunkProgram() {
   using namespace gufo::families::decoder;
   Definition<Residual::Add, Block::Dense> decoder{{4, 2}, {1, 3, 2}};
@@ -444,6 +494,7 @@ void CheckTermOperands() {
 int main() {
   CheckBatchRows();
   CheckSubmission();
+  CheckRaggedPrefixes();
   CheckStateJournal();
   CheckTrunkProgram();
   CheckPrefixState();

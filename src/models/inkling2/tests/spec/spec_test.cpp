@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
           vt.push_back(dt[g].back());
           vt.push_back(static_cast<std::int32_t>(1000 + (rng >> 8) % 50000));
         }
-        engine->VerifyBatch(vp, cnt, vt, &vout, nullptr);
+        auto verification = engine->VerifyBatch(vp, cnt, vt, &vout, nullptr);
         for (int g = 0; g < 4; ++g) {
           const auto r0 = vout.subspan(static_cast<std::size_t>(2 * g) * V, V);
           const auto r1 =
@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
           }
           verify_rows += second ? 2 : 1;
           engine->CommitVerify(
-              *vp[g], second ? 2 : 1,
+              verification, *vp[g], second ? 2 : 1,
               vout.subspan(static_cast<std::size_t>(2 * g) * V, 2 * V));
         }
       }
@@ -253,13 +253,14 @@ int main(int argc, char** argv) {
       const int wrong = n > 1 ? 1 + static_cast<int>((rng >> 8) % n) : n;
       if (wrong < n)
         t[wrong] = (t[wrong] + 1) % static_cast<std::int32_t>(V);
-      engine->Verify(*sp, t, &out);
+      auto verification = engine->Verify(*sp, t, &out);
       for (int j = 0; j < wrong; ++j) {
         ++rows;
         bad += std::memcmp(out.data() + static_cast<std::size_t>(j) * V,
                            lg[i + j].data(), V * 4) != 0;
       }
-      engine->CommitVerify(*sp, static_cast<std::size_t>(wrong), out);
+      engine->CommitVerify(verification, *sp, static_cast<std::size_t>(wrong),
+                           out);
       i += wrong;
     }
     engine->Decode(*sp, want[i]);
@@ -353,7 +354,7 @@ int main(int argc, char** argv) {
         }
         if (sp.empty())
           continue;
-        engine->VerifyBatch(sp, cnt, t, &out, nullptr);
+        auto verification = engine->VerifyBatch(sp, cnt, t, &out, nullptr);
         ++steps;
         std::size_t r0 = 0;
         for (std::size_t k = 0; k < sp.size(); ++k) {
@@ -369,7 +370,8 @@ int main(int argc, char** argv) {
         r0 = 0;
         for (std::size_t k = 0; k < sp.size(); ++k) {
           const auto mine = out.subspan(r0 * V, cnt[k] * V);
-          engine->CommitVerify(*sp[k], static_cast<std::size_t>(wrong[k]),
+          engine->CommitVerify(verification, *sp[k],
+                               static_cast<std::size_t>(wrong[k]),
                                k == 0 ? std::span<const float>{} : mine);
           at[who[k]] += wrong[k];
           r0 += cnt[k];
@@ -427,7 +429,7 @@ int main(int argc, char** argv) {
       }
       std::vector<std::int32_t> rows{got.back()};
       rows.insert(rows.end(), d, d + n);
-      engine->Verify(*sp, rows, &out);
+      auto verification = engine->Verify(*sp, rows, &out);
       int j = 0;
       while (j < n &&
              Argmax(out.subspan(static_cast<std::size_t>(j) * V, V)) == d[j])
@@ -435,7 +437,8 @@ int main(int argc, char** argv) {
       for (int k = 0; k < j; ++k)
         got.push_back(d[k]);
       got.push_back(Argmax(out.subspan(static_cast<std::size_t>(j) * V, V)));
-      engine->CommitVerify(*sp, static_cast<std::size_t>(j + 1), out);
+      engine->CommitVerify(verification, *sp, static_cast<std::size_t>(j + 1),
+                           out);
       drafted += n;
       accepted += j;
     }
@@ -501,8 +504,9 @@ int main(int argc, char** argv) {
       ls[j] = {.temperature = 1.0f,
                .min_p = j % 2 ? 0.05f : 0.0f,
                .u = 0.07 + 0.11 * j};
-    engine->Verify(*s, toks, &out, nullptr,
-                   std::span<const Engine::LinearSample>(ls, 8), gpu_toks);
+    auto verification =
+        engine->Verify(*s, toks, &out, nullptr,
+                       std::span<const Engine::LinearSample>(ls, 8), gpu_toks);
     int ls_bad = 0;
     for (int j = 0; j < 8; ++j) {
       const auto row = out.subspan(static_cast<std::size_t>(j) * V, V);
@@ -542,7 +546,7 @@ int main(int argc, char** argv) {
     engine->ReadVerifyRows(3, 1, &row3);
     ls_bad +=
         row3.size() != V || std::memcmp(row3.data(), want3.data(), V * 4) != 0;
-    engine->CommitVerify(*s, 1, {});
+    engine->CommitVerify(verification, *s, 1, {});
     std::printf("gpu linear sample + lazy row read: 8 rows, %d errors\n",
                 ls_bad);
     failures += ls_bad != 0;

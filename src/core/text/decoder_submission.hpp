@@ -44,7 +44,8 @@ struct LaneRows {
   } counter{};
   std::uint32_t head_first() const { return first + count - selected; }
   bool armed() const {
-    return state->position_ == start && state->mutation_epoch_ == epoch;
+    return state && state->position_ == start &&
+           state->mutation_epoch_ == epoch;
   }
 };
 
@@ -124,16 +125,19 @@ struct PassFrame {
       if (!std::ranges::all_of(lane.tokens, valid) ||
           !std::ranges::all_of(lane.targets, valid))
         return Reject(error, "token out of range");
-      if (const auto* checkpoint = lane.checkpoint;
-          checkpoint &&
-          (!limits.checkpoints || checkpoint->source != lane.session ||
-           !checkpoint->state || !checkpoint->prefix ||
-           checkpoint->prefix > lane.tokens.size() ||
-           checkpoint->state->position_ != lane.expected + checkpoint->prefix ||
-           !lane.session->SupportsTargetCheckpoint()))
-        return Reject(error, "prefill checkpoint does not match this pass");
-      if (limits.reject_cancelled && !lane.session->CheckCancellation(error))
-        return false;
+      if (const auto* checkpoint = lane.checkpoint) {
+        bool supported = false;
+        if constexpr (requires { lane.session->SupportsTargetCheckpoint(); })
+          supported = lane.session->SupportsTargetCheckpoint();
+        if (!limits.checkpoints || !supported ||
+            checkpoint->source != lane.session || !checkpoint->state ||
+            !checkpoint->prefix || checkpoint->prefix > lane.tokens.size() ||
+            checkpoint->state->position_ != lane.expected + checkpoint->prefix)
+          return Reject(error, "prefill checkpoint does not match this pass");
+      }
+      if constexpr (requires { lane.session->CheckCancellation(error); })
+        if (limits.reject_cancelled && !lane.session->CheckCancellation(error))
+          return false;
     }
     return true;
   }
@@ -198,6 +202,15 @@ inline std::size_t PassRows(std::size_t start, std::size_t remaining,
 template<std::size_t Capacity>
 class PassReceipt {
 public:
+  struct Prefix {
+    DecoderFrontier* state;
+    std::size_t keep;
+  };
+  struct Accepted {
+    const LaneRows* rows;
+    std::uint32_t keep;
+  };
+
   PassReceipt(const PassReceipt&) = delete;
   PassReceipt(PassReceipt&& other) noexcept
       : marks_(other.marks_), count_(std::exchange(other.count_, 0)) {}
@@ -213,6 +226,61 @@ public:
     return true;
   }
 
+  bool empty() const {
+    return std::ranges::none_of(std::span(marks_).first(count_),
+                                &LaneRows::state);
+  }
+
+  // A zero prefix aborts that lane. Validate the batch before retaining any
+  // slots, and use the original row offsets even if some lanes are dropped.
+  bool ResolvePrefixes(std::span<const Prefix> decisions, auto&& retain) {
+    if (decisions.empty() || decisions.size() > count_)
+      return false;
+    std::array<Accepted, Capacity> accepted;
+    std::array<LaneRows*, Capacity> consumed;
+    auto marks = std::span(marks_).first(count_);
+    for (std::size_t i = 0; i < decisions.size(); ++i) {
+      const auto [state, keep] = decisions[i];
+      const auto mark = std::ranges::find(marks, state, &LaneRows::state);
+      const auto used = std::span(consumed).first(i);
+      if (!state || mark == marks.end() || !mark->armed() ||
+          mark->counter.address || keep > mark->count ||
+          std::ranges::find(used, &*mark) != used.end())
+        return false;
+      consumed[i] = &*mark;
+      accepted[i] = {&*mark, static_cast<std::uint32_t>(keep)};
+    }
+    const auto chosen = std::span(accepted).first(decisions.size());
+    const auto consume = [&] {
+      for (auto* mark : std::span(consumed).first(decisions.size()))
+        mark->state = nullptr;
+    };
+    try {
+      if (retain(chosen)) {
+        for (const auto& [rows, keep] : chosen)
+          rows->state->position_ = rows->start + keep;
+        consume();
+        return true;
+      }
+    } catch (...) {
+      consume();
+      throw;
+    }
+    consume();
+    return false;
+  }
+
+  static std::optional<PassReceipt> Submit(const PassFrame& frame,
+                                           auto&& execute) {
+    if (frame.lanes.empty() || frame.lanes.size() > Capacity ||
+        !std::ranges::all_of(frame.lanes, &LaneRows::armed))
+      return {};
+    PassReceipt receipt(frame.lanes);
+    if (!execute())
+      return {};
+    return receipt;
+  }
+
   // Record encloses one existing synchronization/capture window. Eager
   // segments share that window and their live operands. A replayable prefix
   // must finish recording before the host waits on the input ticket.
@@ -221,31 +289,23 @@ public:
                                            bool capture, auto&& live,
                                            auto&& join, auto&& record,
                                            auto&& execute) {
-    if (frame.lanes.empty() || frame.lanes.size() > Capacity ||
-        !std::ranges::all_of(frame.lanes, &LaneRows::armed))
-      return {};
     const auto cut =
         input_visit < 0 ? visits : static_cast<unsigned>(input_visit);
     if (cut > visits)
       return {};
-    PassReceipt receipt(frame.lanes);
     const auto await = [&] { return live() && join() && live(); };
-    bool ok;
-    if (cut == visits) {
-      ok = record(false, [&] { return execute(0, visits, visits); });
-    } else if (capture) {
-      ok = (!cut || record(true, [&] { return execute(0, cut, cut); })) &&
-           await() &&
-           record(false, [&] { return execute(cut, visits, visits); });
-    } else {
-      ok = record(false, [&] {
+    return Submit(frame, [&] {
+      if (cut == visits)
+        return record(false, [&] { return execute(0, visits, visits); });
+      if (capture)
+        return (!cut || record(true, [&] { return execute(0, cut, cut); })) &&
+               await() &&
+               record(false, [&] { return execute(cut, visits, visits); });
+      return record(false, [&] {
         return (!cut || execute(0, cut, visits)) && await() &&
                execute(cut, visits, visits);
       });
-    }
-    if (!ok)
-      return {};
-    return receipt;
+    });
   }
 
 private:

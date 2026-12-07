@@ -30,6 +30,7 @@ class StatePages;
 
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/text/capacities.hpp"
+#include "src/core/text/decoder_submission.hpp"
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dense_precision.hpp"
 #include "src/models/inkling2/dspark.hpp"
@@ -100,13 +101,13 @@ struct InputRows {
 
 /// Per-sequence state: 48 visit slots of KV (8 global, 40 sliding-window rings)
 /// and 48 slots of short-convolution history. Owned device memory.
-class Session {
+class Session : private core::plan::DecoderFrontier {
 public:
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  [[nodiscard]] std::size_t position() const { return pos_; }
+  [[nodiscard]] std::size_t position() const { return position_; }
   /// Logits (vocab_text floats, soft-capped) of the last evaluated token; empty
   /// before any.
   /// (Kept on the device after a greedy step and copied here when read.)
@@ -159,10 +160,18 @@ private:
                                     // state
   Session(std::size_t visits, std::size_t draft_layers);
   SessionHooks* hooks_ = nullptr;
-  std::size_t pos_ = 0;
-  std::size_t verify_rows_ = 0;  // rows of an uncommitted verification
-  std::size_t verify_row0_ = 0;  // its first row in the verification step
-  Drafter::State draft_;         // DSpark context (Engine::AttachDrafter)
+  friend struct core::plan::PassFrame;
+  friend struct core::plan::LaneRequest<Session>;
+  std::uint64_t MutationEpoch() const { return mutation_epoch_; }
+  const void* SubmissionOwner() const;
+  std::uint32_t max_context() const { return context_; }
+  void RestoreFrontier(std::uint32_t position) {
+    RestorePosition(position);
+    failed_ = false;
+  }
+  std::uint32_t context_{};
+  bool failed_{};
+  Drafter::State draft_;  // DSpark context (Engine::AttachDrafter)
   std::size_t bytes_ = 0;
   mutable std::vector<float> logits_;
   // The logits of the last token on the device (Engine::Step and
@@ -274,8 +283,6 @@ public:
   using LogitsSink = std::function<void(std::size_t first, std::size_t count,
                                         const float* data)>;
 
-  /// Maximum in-pass checkpoints accepted in a single Forward call.
-  static constexpr std::size_t kMaxPassCheckpoints = 8;
   /// Captured private state at an in-pass checkpoint boundary `position` inside
   /// a Forward ubatch ending at `valid_end`. When `conv`/`draft_f` are null or
   /// `logits` is empty, the live session itself stands at `position`.
@@ -363,48 +370,40 @@ public:
                        std::span<const LinearSample> linear = {},
                        std::int32_t* sampled = nullptr);
 
-  /// Speculative verification. `Verify` evaluates up to VerifyRows() tokens
-  /// at the session's next positions in one step; row i's logits (`tokens`
-  /// rows x vocab_text, soft-capped) are bit for bit those a one-token decode
-  /// of tokens[0..i] would give. The session does not advance until
-  /// `CommitVerify(s, keep)` keeps the first `keep` rows (its convolution
-  /// histories then equal those of decoding exactly them; the K/V of the
-  /// other rows are past the frontier) and takes row keep - 1 of `logits`
-  /// (Verify's output) as the session's logits.
+  // A live verification owns the engine's packed rows until resolved or
+  // dropped. Unselected lanes keep their published frontier. The engine
+  // and participating sessions must outlive the lease.
+  class Verification {
+  public:
+    Verification(Verification&& other) noexcept;
+    ~Verification();
+    Verification(const Verification&) = delete;
+    Verification& operator=(const Verification&) = delete;
+
+  private:
+    friend class Engine;
+    explicit Verification(Engine& engine) : engine_(&engine) {}
+    Engine* engine_;
+  };
   [[nodiscard]] std::size_t VerifyRows(const Session& s) const;
-  /// `logits` (may be null) receives the rows (engine memory, valid until the
-  /// next Verify), `argmax` (may be null) each row's first maximum (as the
-  /// greedy sampler picks it) without copying the rows, and `sampled` (with
-  /// `linear`) GPU linear samples without copying the rows.
-  void Verify(Session& s, std::span<const std::int32_t> tokens,
-              std::span<const float>* logits, std::int32_t* argmax = nullptr,
-              std::span<const LinearSample> linear = {},
-              std::int32_t* sampled = nullptr);
-  /// Verification of several distinct sessions in one step: counts[g] rows
-  /// of sessions[g] (each within VerifyRows of its session), tokens laid out
-  /// session after session, at most kMaxVerifyRows in all; `logits` /
-  /// `argmax` / `sampled` cover every row in that order. Each session is then
-  /// committed with its own CommitVerify (logits: its rows' subspan) before the
-  /// next step. Every row's result is the one a lone Verify of its session
-  /// gives.
-  void VerifyBatch(std::span<Session* const> sessions,
-                   std::span<const std::size_t> counts,
-                   std::span<const std::int32_t> tokens,
-                   std::span<const float>* logits, std::int32_t* argmax,
-                   std::span<const LinearSample> linear = {},
-                   std::int32_t* sampled = nullptr);
-  /// Copies rows [first, first + count) of the last Verify/DecodeBatchRows
-  /// step's device logits into host memory on demand (e.g. when a constrained
-  /// greedy argmax is rejected).
+  [[nodiscard]] Verification Verify(Session& s,
+                                    std::span<const std::int32_t> tokens,
+                                    std::span<const float>* logits,
+                                    std::int32_t* argmax = nullptr,
+                                    std::span<const LinearSample> linear = {},
+                                    std::int32_t* sampled = nullptr);
+  [[nodiscard]] Verification VerifyBatch(
+      std::span<Session* const> sessions, std::span<const std::size_t> counts,
+      std::span<const std::int32_t> tokens, std::span<const float>* logits,
+      std::int32_t* argmax, std::span<const LinearSample> linear = {},
+      std::int32_t* sampled = nullptr);
   void ReadVerifyRows(std::size_t first, std::size_t count,
                       std::span<const float>* out);
-  /// Empty `logits`: row keep - 1 comes from the device.
-  void CommitVerify(Session& s, std::size_t keep,
+  void CommitVerify(Verification& pass, Session& s, std::size_t keep,
                     std::span<const float> logits);
-  /// CommitVerify of several sessions of one verification step at once.
-  void CommitVerifyBatch(std::span<Session* const> sessions,
-                         std::span<const std::size_t> keeps,
-                         std::span<const std::span<const float>> logits);
+  void Retain(Verification& pass, std::span<Session* const> sessions,
+              std::span<const std::size_t> keeps,
+              std::span<const std::span<const float>> logits = {});
 
   /// DSpark drafting. AttachDrafter loads the draft GGUF; call it before the
   /// first NewSession (sessions then also hold the draft context, which every

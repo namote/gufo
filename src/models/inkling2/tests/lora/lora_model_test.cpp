@@ -326,11 +326,11 @@ std::vector<std::vector<float>> Logits(Engine& e, Session& s,
     out.push_back(s.logits());
   }
   std::span<const float> rows;
-  e.Verify(s, std::span(t).subspan(prompt + 2, 2), &rows);
+  auto verification = e.Verify(s, std::span(t).subspan(prompt + 2, 2), &rows);
   const std::size_t V = e.config().n_vocab_text;
   out.emplace_back(rows.begin(), rows.begin() + V);
   out.emplace_back(rows.begin() + V, rows.begin() + 2 * V);
-  e.CommitVerify(s, 2, rows);
+  e.CommitVerify(verification, s, 2, rows);
   return out;
 }
 
@@ -535,7 +535,8 @@ int Run(const Options& opt) {
       const std::int32_t rows[4] = {tokens[prompt + 1], tokens[prompt + 2],
                                     tokens[prompt + 1], tokens[prompt + 2]};
       std::span<const float> logits;
-      engine->VerifyBatch(both, counts, rows, &logits, nullptr);
+      auto verification =
+          engine->VerifyBatch(both, counts, rows, &logits, nullptr);
       const std::size_t V = c.n_vocab_text;
       out.emplace_back(logits.begin(), logits.begin() + 2 * V);
       own.emplace_back(logits.begin() + 2 * V, logits.begin() + 4 * V);
@@ -580,7 +581,7 @@ int Run(const Options& opt) {
         std::vector<std::int32_t> rows{out.back()};
         rows.insert(rows.end(), drafts, drafts + n);
         std::span<const float> logits;
-        engine->Verify(*s, rows, &logits);
+        auto verification = engine->Verify(*s, rows, &logits);
         const std::size_t V = c.n_vocab_text;
         std::size_t keep = 0;
         while (keep < rows.size()) {
@@ -592,7 +593,7 @@ int Run(const Options& opt) {
         }
         *proposed += n;
         *accepted += static_cast<int>(keep) - 1;
-        engine->CommitVerify(*s, keep, logits);
+        engine->CommitVerify(verification, *s, keep, logits);
       }
       out.resize(32);
       return out;

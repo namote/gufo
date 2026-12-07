@@ -307,7 +307,7 @@ void Inkling2CacheAdapter::CaptureWindowInto(const Inkling2Slot& slot,
                                  : SessionStateAccess::Position(slot.session());
   const Rows written = bv != nullptr ? bv->cp->valid_end : pos;
   const Rows first = WindowFirstRow(pos);
-  if (written > first + layout_.ring_rows())
+  if (!core::plan::RingRetains(first, written, layout_.ring_rows()))
     throw std::logic_error("inkling2 window rows left the ring");
   const std::size_t lo = offset / kKvRowBytes,
                     hi = (offset + out.size() + kKvRowBytes - 1) / kKvRowBytes;

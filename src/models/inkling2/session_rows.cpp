@@ -15,6 +15,23 @@ namespace gufo::models::inkling2 {
 Session::Session(std::size_t visits, std::size_t draft_layers)
     : slots_(visits), stream_regions_(2 * (visits + draft_layers)) {}
 
+bool Engine::CanCaptureInPass(std::size_t start, std::size_t rows,
+                              std::size_t boundary) const {
+  if (boundary <= start || boundary - start >= rows)
+    return false;
+  const auto prefix = boundary - start;
+  if (prefix % ubatch_ == 0)
+    return true;
+  const auto written =
+      boundary + std::min(rows - prefix, ubatch_ - prefix % ubatch_);
+  const auto oldest = WindowFirstRow(boundary) / kRowsPerChunk * kRowsPerChunk;
+  return !IsKvarn(kv_) && core::plan::RingRetains(oldest, written, ring_rows());
+}
+
+const void* Session::SubmissionOwner() const {
+  return state_ ? state_->pages().get() : nullptr;
+}
+
 namespace {
 
 [[noreturn]] void Fail(const char* what, const std::string& error) {
@@ -182,7 +199,7 @@ cache::Adapter::RetainedRows SessionStateAccess::RetainRows(Session& s,
                                                             cache::Rows first,
                                                             cache::Rows end) {
   auto* region = GlobalRegion(s, visit, value);
-  if (region == nullptr || end > s.pos_)
+  if (region == nullptr || end > s.position_)
     return {};
   auto retained = region->Retain(first, end);
   return {std::move(retained.owner), retained.bytes};
@@ -266,7 +283,7 @@ cache::Adapter::RetainedRows SessionStateAccess::KvarnRetainRecords(
     Session& s, std::uint32_t visit, cache::Rows first, cache::Rows end) {
   auto* region = GlobalRegion(s, visit, false);
   if (region == nullptr || !IsKvarn(s.kv_) || first >= end ||
-      end > KvarnRecordRows(s.pos_) ||
+      end > KvarnRecordRows(s.position_) ||
       first / s.kvarn_.groups_per_page != (end - 1) / s.kvarn_.groups_per_page)
     return {};
   auto retained = region->Retain(KvarnRecordSubRow(s.kvarn_, first),

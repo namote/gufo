@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include "src/core/text/batch_rows.hpp"
 #include "src/core/text/block_program.hpp"
 #include "src/core/text/decoder_executor.hpp"
+#include "src/core/text/decoder_submission.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/workspace.hpp"
@@ -44,6 +46,7 @@
 #include "src/models/inkling2/hip/kvarn.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
 #include "src/models/inkling2/launch_plan.hpp"
+#include "src/models/inkling2/state_layout.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -136,16 +139,27 @@ struct Engine::Impl {
   // [4][2304]. Each live Forward owns its prefill rows across yields.
   std::shared_ptr<Drafter> dsp;
   float* d_feat = nullptr;
-  std::vector<std::shared_ptr<float>> prefill_features;
-  std::shared_ptr<float> AcquireFeatures() {
-    for (const auto& rows : prefill_features)
-      if (rows.use_count() == 1)
-        return rows;
+  std::vector<std::shared_ptr<DeviceStorage>> prefill_scratch;
+  std::shared_ptr<float> AcquirePrefillScratch(std::size_t floats) {
+    if (!floats)
+      return {};
+    const auto bytes = floats * sizeof(float);
+    auto idle = prefill_scratch.end();
+    for (auto it = prefill_scratch.begin(); it != prefill_scratch.end(); ++it) {
+      const auto& buffer = *it;
+      if (buffer.use_count() != 1)
+        continue;
+      if (buffer->bytes() >= bytes)
+        return {buffer, buffer->As<float>()};
+      idle = it;
+    }
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    const auto bytes =
-        static_cast<std::size_t>(U) * Drafter::kFeatureFloats * sizeof(float);
     auto buffer = std::make_shared<DeviceStorage>(bytes);
-    return prefill_features.emplace_back(buffer, buffer->As<float>());
+    if (idle == prefill_scratch.end())
+      prefill_scratch.push_back(buffer);
+    else
+      *idle = buffer;
+    return {buffer, buffer->As<float>()};
   }
   struct UbatchCheckpoint {
     std::size_t index = 0;
@@ -155,17 +169,9 @@ struct Engine::Impl {
     float* draft_f = nullptr;
     std::vector<float> logits;
   };
-  std::vector<UbatchCheckpoint>* ubatch_cps = nullptr;
-  // Interior checkpoint state for Engine::kMaxPassCheckpoints boundaries,
-  // allocated once (convolution histories at Init, drafter features at
-  // AttachDrafter). A prefill run inside another's yield finds it busy and
-  // allocates its own.
   std::size_t CheckpointConvFloats() const {
     return cfg->Decoder().Visits() * (kConvBytesPerVisit / sizeof(float));
   }
-  float* cp_conv = nullptr;
-  float* cp_draft_f = nullptr;
-  bool cp_busy = false;
 
   // ---- KVarN global visits ----
   // Rotated rows of the groups a launch quantizes (decode rows or a prompt
@@ -742,8 +748,6 @@ struct Engine::Impl {
     while (y->k < g && (y->k * y->total + g - 1) / g <= y->done)
       ++y->k;
     const int saved_T = T, saved_pos0 = pos0, saved_nblocks = nblocks;
-    auto* const saved_cps = ubatch_cps;
-    ubatch_cps = nullptr;
     if (mid)
       Spill();
     // The decode graphs run on another (non-blocking) stream and share scratch
@@ -757,14 +761,13 @@ struct Engine::Impl {
       y->spec->yield();
     } catch (...) {
       y->lock->lock();
-      ubatch_cps = saved_cps;
       throw;
     }
     y->lock->lock();
+    scratch_ready.wait(*y->lock, [&] { return !verification; });
     T = saved_T;
     pos0 = saved_pos0;
     nblocks = saved_nblocks;
-    ubatch_cps = saved_cps;
     run = y;
     if (mid) {
       Unspill();
@@ -860,7 +863,6 @@ struct Engine::Impl {
     };
     families::decoder::Workspace::AllocateRows(
         u, declare, [&](std::size_t n) { return NewRaw(n); });
-    cp_conv = NewBuf(Engine::kMaxPassCheckpoints * CheckpointConvFloats());
     logits_d =
         NewBuf(static_cast<std::size_t>(std::max(kLogitChunk, decode_rows)) *
                cfg->n_vocab_text);
@@ -1160,6 +1162,7 @@ struct Engine::Impl {
     const float* msg;
     bool keep_kv, half_output;
     const LoraSpan table;
+    std::span<const UbatchCheckpoint> checkpoints;
 
     float* history() const { return cache.conv; }
     unsigned input_index(unsigned j) const { return visit.ni == 3 ? j : 0; }
@@ -1305,11 +1308,9 @@ struct Engine::Impl {
     }
     template<bool Partial>
     void checkpoint(const core::plan::BoundLaunch& op) {
-      if (!e.ubatch_cps)
-        return;
       const auto j = op.shape.range;
       const int channel = offsets[j];
-      for (const auto& cp : *e.ubatch_cps)
+      for (const auto& cp : checkpoints)
         if (cp.conv) {
           auto dst =
               cp.conv +
@@ -2373,11 +2374,12 @@ struct Engine::Impl {
 
   int DispatchRows(Session* const* sessions, const int* tokens,
                    const int* counts, int groups) {
+    result_rows = 0;
     const bool verifying = counts != nullptr;
     int n = 0, maxpos = 0;
     Check(hipStreamSynchronize(s), "pre-step sync");
     for (int g = 0; g < groups; ++g) {
-      const int pos = static_cast<int>(sessions[g]->pos_),
+      const int pos = static_cast<int>(sessions[g]->position_),
                 count = verifying ? counts[g] : 1;
       if (verifying && BucketCtx(pos + count - 1) != BucketCtx(pos))
         throw std::runtime_error("inkling2: verification crosses a bucket");
@@ -2442,30 +2444,39 @@ struct Engine::Impl {
         rows[g] = {&sessions[g]->draft_,
                    e.d_feat + static_cast<std::size_t>(first ? first[g] : g) *
                                   Drafter::kFeatureFloats,
-                   sessions[g]->pos_, keep ? keep[g] : 1};
+                   sessions[g]->position_, keep ? keep[g] : 1};
       e.dsp->InjectRows(e.ds, rows);
     }
   };
   std::vector<Drafter::Rows> draft_rows;
-  std::array<std::vector<core::plan::BoundLaunch>, 16> row_outputs;
+  std::array<std::vector<core::plan::BoundLaunch>, 8> row_outputs;
   void BindRowOutputs() {
     using namespace core::plan;
     using F = RowOutput;
     const KernelTable kernels{{"Argmax", FamilyKernel<&F::argmax>},
                               {"Sample", FamilyKernel<&F::draw>},
-                              {"CommitHistory", FamilyKernel<&F::commit>},
                               {"DraftInject", FamilyKernel<&F::inject>}};
     for (unsigned key = 0; key < row_outputs.size(); ++key)
       row_outputs[key] = BuildPlan(RowOutputList(key), kernels);
     draft_rows.resize(decode_rows);
+    verification_slots.Retain([](void* slots) {
+      static_cast<RowOutput*>(slots)->commit();
+      return true;
+    });
+    verification_slots.Retain([](void* slots) {
+      auto& output = *static_cast<RowOutput*>(slots);
+      if (output.e.dsp)
+        output.inject();
+      return true;
+    });
   }
   void FinishRows(RowOutput frame, int* best, int* sampled, bool inject) {
     const unsigned key = (best ? ArgmaxRows : 0U) |
                          (sampled && !frame.linear.empty() ? SampleRows : 0U) |
-                         (frame.keep ? CommitHistory : 0U) |
                          (inject && dsp ? InjectDraft : 0U);
     core::plan::ExecutePlan(row_outputs[key], &frame);
     Check(hipStreamSynchronize(ds), "row sync");
+    result_rows = static_cast<std::size_t>(frame.n);
     if (best)
       std::memcpy(best, h_amax, frame.n * sizeof(int));
     if (key & SampleRows)
@@ -2502,42 +2513,22 @@ struct Engine::Impl {
     FinishRows({*this, sess, n, nullptr, nullptr, linear}, step_argmax,
                step_sampled, true);
     for (int b = 0; b < n; ++b)
-      sess[b]->pos_ += 1;
+      sess[b]->position_ += 1;
   }
 
-  /// One verification step: for each of `ng` distinct sessions, counts[g]
-  /// tokens at its next positions (rows of a session consecutive, sessions in
-  /// order; at most decode_rows rows in all), every row with the arithmetic of
-  /// a one-token decode at its position (the caller keeps each session's rows
-  /// inside one attention bucket). No session advances; CommitVerify keeps a
-  /// prefix of a session's rows.
-  void VerifyN(Session* const* sess, const int* counts, int ng,
-               const std::int32_t* tokens, std::span<const float>* out,
-               std::int32_t* argmax,
-               std::span<const Engine::LinearSample> linear = {},
-               std::int32_t* sampled = nullptr) {
-    const auto n = DispatchRows(sess, tokens, counts, ng);
-    const std::size_t V = cfg->n_vocab_text;
-    if (out != nullptr) {
-      Check(
-          hipMemcpyAsync(h_rows, logits_d, static_cast<std::size_t>(n) * V * 4,
-                         hipMemcpyDeviceToHost, ds),
-          "logits copy");
-      *out = {h_rows, static_cast<std::size_t>(n) * V};
-    }
-    FinishRows({*this, sess, n, nullptr, nullptr, linear}, argmax, sampled,
-               false);
+  using Receipt = core::plan::PassReceipt<kMaxVerifyRows>;
+  std::optional<Receipt> verification;
+  std::condition_variable scratch_ready;
+  std::size_t result_rows{};
+  core::plan::StatePlanBuilder verification_slots;
+  void RequireScratch() const {
+    if (verification)
+      throw std::logic_error("inkling2: unresolved verification rows");
   }
-
-  /// Keeps the first `keep` rows of the session's verification rows, which
-  /// start at step row `row0`.
-  /// Keeps the first keep[g] rows of session g's verification rows, which
-  /// start at step row row0[g].
-  void CommitVerify(Session* const* ss, const int* keep, const int* row0,
-                    int ng) {
-    FinishRows({*this, ss, ng, keep, row0}, nullptr, nullptr, true);
-    for (int g = 0; g < ng; ++g)
-      ss[g]->pos_ += static_cast<std::size_t>(keep[g]);
+  void ReleaseVerification() {
+    verification.reset();
+    result_rows = 0;
+    scratch_ready.notify_all();
   }
 
   void Tap(int visit, const char* what) {
@@ -2588,6 +2579,7 @@ struct Engine::Impl {
     const PrefillPrograms& programs;
     const PrefillInputs& inputs;
     int first;
+    std::span<const UbatchCheckpoint> checkpoints;
     int prelude_count{}, bank_size{};
     std::optional<PrefillLayer> frame;
     std::span<const core::plan::BoundLaunch> tail;
@@ -2653,7 +2645,8 @@ struct Engine::Impl {
                            (terms.experts ? ExpertDelta : 0U);
       const auto& f = e.lf[ip];
       frame.emplace(e, *history, idx, layer, f, programs.visits[idx], msg,
-                    terms.kv, f.oproj && !terms.output, inputs.table());
+                    terms.kv, f.oproj && !terms.output, inputs.table(),
+                    checkpoints);
       const auto& program = (*programs.layers[v])[key].launches;
       auto ops = std::span(program.ops);
       const auto cut = std::min(program.expert_start, ops.size());
@@ -2681,7 +2674,7 @@ struct Engine::Impl {
     const float* x;
     int n;
     std::size_t offset;
-    bool interior;
+    std::span<const UbatchCheckpoint> boundaries;
     void mix() {
       auto st = e.States(e.cur);
       for (int i = 0; i < st.n; ++i)
@@ -2698,10 +2691,9 @@ struct Engine::Impl {
     }
     void inject() {
       std::vector<Drafter::InjectCapture> checkpoints;
-      if (interior)
-        for (const auto& cp : *e.ubatch_cps)
-          if (cp.draft_f)
-            checkpoints.push_back({cp.local_t - 1, cp.draft_f});
+      for (const auto& cp : boundaries)
+        if (cp.draft_f)
+          checkpoints.push_back({cp.local_t - 1, cp.draft_f});
       drafter->Inject(e.s, ss.draft_, inputs.features.get(), e.pos0, e.T,
                       checkpoints);
     }
@@ -2905,28 +2897,23 @@ struct Engine::Impl {
   void Ubatch(const PrefillPrograms& programs, const PrefillInputs& inputs,
               Session& ss, std::span<const std::int32_t> tok, int first_idx,
               bool last_ubatch, const LogitsSink& sink,
-              YieldRun* yr = nullptr) {
+              std::span<UbatchCheckpoint> checkpoints, YieldRun* yr) {
     T = static_cast<int>(tok.size());
-    pos0 = static_cast<int>(ss.pos_);
+    pos0 = static_cast<int>(ss.position_);
     run = yr;
     Check(hipMemcpyAsync(tok_d, tok.data(), tok.size() * 4,
                          hipMemcpyHostToDevice, s),
           "token copy");
     nblocks = 0;
-    PrefillPass pass{*this, ss, programs, inputs, first_idx};
+    PrefillPass pass{*this, ss, programs, inputs, first_idx, checkpoints};
     runtime.RunOn(s, runtime.projection,
                   programs.trunk[T >= kMsgInvTokens].launches(), &pass, Check);
-    ss.pos_ += T;
-    const bool has_cps = ubatch_cps != nullptr && !ubatch_cps->empty();
-    bool has_interior = false, has_at_end = false;
-    if (has_cps) {
-      for (const auto& cp : *ubatch_cps) {
-        if (cp.local_t < T)
-          has_interior = true;
-        else
-          has_at_end = true;
-      }
-    }
+    RequireScratch();
+    result_rows = 0;
+    const bool has_cps = !checkpoints.empty();
+    const bool has_at_end = has_cps && checkpoints.back().local_t == T;
+    const bool has_interior =
+        checkpoints.size() > static_cast<std::size_t>(has_at_end);
     if (!last_ubatch && !sink && !programs.drafter && !has_cps)
       return;
 
@@ -2935,9 +2922,9 @@ struct Engine::Impl {
     const int out_n = need_all ? T : 1;
     const std::size_t out_off =
         need_all ? 0 : static_cast<std::size_t>(T - 1) * kEmbd;
-    PrefillHead head{*this,   ss,          programs.drafter.get(),
-                     inputs,  hn,          out_n,
-                     out_off, has_interior};
+    PrefillHead head{*this,   ss,         programs.drafter.get(),
+                     inputs,  hn,         out_n,
+                     out_off, checkpoints};
     core::plan::ExecutePlan(programs.head_input, &head);
     if (!last_ubatch && !sink && !has_cps)
       return;
@@ -2959,7 +2946,7 @@ struct Engine::Impl {
         chunk(hn + static_cast<std::size_t>(a) * kEmbd, n, &host);
         sink(static_cast<std::size_t>(first_idx + a), n, host.data());
         if (has_interior) {
-          for (auto& cp : *ubatch_cps) {
+          for (auto& cp : checkpoints) {
             const int r = cp.local_t - 1;
             if (cp.local_t < T && r >= a && r < a + n)
               cp.logits.assign(
@@ -2976,7 +2963,7 @@ struct Engine::Impl {
       // row when needed) so the LM head weights are read once.
       std::vector<UbatchCheckpoint*> interior_ptrs;
       int n_out = 0;
-      for (auto& cp : *ubatch_cps) {
+      for (auto& cp : checkpoints) {
         if (cp.local_t < T) {
           Check(hipMemcpyAsync(
                     mixf + static_cast<std::size_t>(n_out) * kEmbd,
@@ -2995,14 +2982,19 @@ struct Engine::Impl {
               "cp end hn copy");
         ++n_out;
       }
-      chunk(mixf, n_out, &host);
-      for (std::size_t i = 0; i < interior_ptrs.size(); ++i)
-        interior_ptrs[i]->logits.assign(
-            host.begin() + static_cast<std::ptrdiff_t>(i) * V,
-            host.begin() + static_cast<std::ptrdiff_t>(i + 1) * V);
-      if (need_end) {
-        ss.logits_.assign(host.end() - V, host.end());
-        ss.logits_stale_ = false;
+      for (int first = 0; first < n_out; first += kLogitChunk) {
+        const int count = std::min(kLogitChunk, n_out - first);
+        chunk(mixf + static_cast<std::size_t>(first) * kEmbd, count, &host);
+        for (int i = 0; i < count; ++i) {
+          const auto row = static_cast<std::size_t>(first + i);
+          const auto begin = host.begin() + std::ptrdiff_t{i} * V;
+          if (row < interior_ptrs.size()) {
+            interior_ptrs[row]->logits.assign(begin, begin + V);
+          } else {
+            ss.logits_.assign(begin, begin + V);
+            ss.logits_stale_ = false;
+          }
+        }
       }
     } else {
       chunk(hn + static_cast<std::size_t>(need_all ? T - 1 : 0) * kEmbd, 1,
@@ -3185,6 +3177,8 @@ std::size_t Engine::pages_per_block() const {
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
+  const std::lock_guard lock(mutex_);
+  impl_->RequireScratch();
   const auto programs = impl_->prefill.load();
   const auto& layout = programs->layout;
   std::unique_ptr<Session> s(
@@ -3198,6 +3192,7 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->bytes_ = state.allocated_bytes();
   const std::size_t ring = ring_rows();
   std::vector<fs::SlotEntry> host(layout.slots.size());
+  s->context_ = capacities_.context;
   s->kv_ = kv_;
   s->kvarn_ = kvarn_;
   for (std::size_t i = 0; i < layout.slots.size(); ++i) {
@@ -3261,7 +3256,7 @@ void Engine::Reset(Session& s) {
     for (auto& sl : s.slots_)
       Check(hipMemset(sl.conv, 0, kConvChannels * 3 * 4), "conv reset");
   }
-  s.pos_ = 0;
+  s.RestoreFrontier(0);
   s.logits_.clear();
   s.logits_stale_ = false;
   s.kvarn_tail_ = KvarnResetTail();
@@ -3275,10 +3270,10 @@ bool Engine::batch_capable() const {
 }
 
 void Session::PrepareAppend(std::size_t count, bool prefill) {
-  const auto end = pos_ + count;
+  const auto end = position_ + count;
   if (hooks_)
-    hooks_->BeforeWrite(pos_, end);
-  BackRows(pos_, end, prefill);
+    hooks_->BeforeWrite(position_, end);
+  BackRows(position_, end, prefill);
 }
 
 void Engine::CheckTokens(std::span<const std::int32_t> tokens) const {
@@ -3289,20 +3284,21 @@ void Engine::CheckTokens(std::span<const std::int32_t> tokens) const {
 }
 
 bool Engine::Owns(const Session* session) const {
-  return session && session->state_ && session->state_->pages() == pages_;
+  return session && session->SubmissionOwner() == pages_.get();
 }
 
 void Engine::PrepareDecode(std::span<Session* const> sessions,
                            std::span<const std::int32_t> tokens) {
+  impl_->RequireScratch();
   if (sessions.size() != tokens.size() || sessions.size() > capacities_.batch)
     throw std::runtime_error("inkling2: bad decode batch");
   CheckTokens(tokens);
   for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-    if (!Owns(*it))
+    if (!Owns(*it) || (*it)->failed_)
       throw std::runtime_error("inkling2: invalid session in decode batch");
     if (std::find(sessions.begin(), it, *it) != it)
       throw std::runtime_error("inkling2: duplicate session in decode batch");
-    if ((*it)->pos_ >= capacities_.context)
+    if ((*it)->position_ >= capacities_.context)
       throw std::runtime_error("inkling2: context exhausted");
   }
   for (Session* session : sessions)
@@ -3348,133 +3344,211 @@ std::size_t Engine::VerifyRows(const Session& s) const {
   if (!batch_capable())
     return 1;
   std::size_t n = 1;
-  while (n < kMaxVerifyRows && s.pos_ + n < capacities_.context &&
-         Impl::BucketCtx(s.pos_ + n) == Impl::BucketCtx(s.pos_))
+  while (n < kMaxVerifyRows && s.position_ + n < capacities_.context &&
+         core::plan::RingRetains(WindowFirstRow(s.position_),
+                                 s.position_ + n + 1, ring_rows()) &&
+         Impl::BucketCtx(s.position_ + n) == Impl::BucketCtx(s.position_))
     ++n;
   return n;
 }
 
-void Engine::Verify(Session& s, std::span<const std::int32_t> tokens,
-                    std::span<const float>* logits, std::int32_t* argmax,
-                    std::span<const LinearSample> linear,
-                    std::int32_t* sampled) {
-  Session* sp = &s;
-  const std::size_t n = tokens.size();
-  VerifyBatch(std::span<Session* const>(&sp, 1),
-              std::span<const std::size_t>(&n, 1), tokens, logits, argmax,
-              linear, sampled);
+Engine::Verification::Verification(Verification&& other) noexcept
+    : engine_(std::exchange(other.engine_, nullptr)) {}
+
+Engine::Verification::~Verification() {
+  if (engine_) {
+    const std::lock_guard lock(engine_->mutex_);
+    engine_->impl_->ReleaseVerification();
+  }
 }
 
-void Engine::VerifyBatch(std::span<Session* const> sessions,
-                         std::span<const std::size_t> counts,
-                         std::span<const std::int32_t> tokens,
-                         std::span<const float>* logits, std::int32_t* argmax,
-                         std::span<const LinearSample> linear,
-                         std::int32_t* sampled) {
+Engine::Verification Engine::Verify(Session& session,
+                                    std::span<const std::int32_t> tokens,
+                                    std::span<const float>* logits,
+                                    std::int32_t* argmax,
+                                    std::span<const LinearSample> linear,
+                                    std::int32_t* sampled) {
+  Session* lane = &session;
+  const auto count = tokens.size();
+  return VerifyBatch({&lane, 1}, {&count, 1}, tokens, logits, argmax, linear,
+                     sampled);
+}
+
+Engine::Verification Engine::VerifyBatch(std::span<Session* const> sessions,
+                                         std::span<const std::size_t> counts,
+                                         std::span<const std::int32_t> tokens,
+                                         std::span<const float>* logits,
+                                         std::int32_t* argmax,
+                                         std::span<const LinearSample> linear,
+                                         std::int32_t* sampled) {
+  using namespace core::plan;
   const std::lock_guard lock(mutex_);
-  if (sessions.empty() || sessions.size() != counts.size())
+  auto& e = *impl_;
+  e.RequireScratch();
+  const auto width =
+      sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows;
+  if (sessions.empty() || sessions.size() != counts.size() ||
+      sessions.size() > width ||
+      (!linear.empty() && linear.size() != tokens.size()))
     throw std::runtime_error("inkling2: bad verification batch");
-  const auto packed = core::BatchRows::Pack(
-      sessions.size(),
-      sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows,
-      [&](auto i) { return sessions[i]; }, [&](auto i) { return counts[i]; });
-  if (packed.error == core::BatchRows::Error::Duplicate)
-    throw std::runtime_error(
-        "inkling2: duplicate session in verification batch");
-  if (packed.error != core::BatchRows::Error::None ||
-      packed.total != tokens.size() ||
-      (!linear.empty() && linear.size() != packed.total))
-    throw std::runtime_error("inkling2: bad verification width");
-  for (std::size_t g = 0; g < sessions.size(); ++g)
-    if (!Owns(sessions[g]) ||
-        !core::BatchRows::FitsContext(sessions[g]->pos_, counts[g],
-                                      capacities_.context) ||
-        counts[g] > VerifyRows(*sessions[g]))
-      throw std::runtime_error("inkling2: bad verification width");
-  CheckTokens(tokens);
-  int cnt[kMaxVerifyRows] = {};
-  std::size_t row0 = 0;
-  for (std::size_t g = 0; g < sessions.size(); ++g) {
-    Session& s = *sessions[g];
-    s.PrepareAppend(counts[g]);
-    cnt[g] = static_cast<int>(counts[g]);
-    s.verify_rows_ = counts[g];
-    s.verify_row0_ = row0;
-    row0 += counts[g];
+  std::array<LaneRequest<Session>, kMaxVerifyRows> requests;
+  std::array<LaneRows, kMaxVerifyRows> marks;
+  std::array<int, kMaxVerifyRows> sizes;
+  std::array<::gufo::hip::KvarnTail, kMaxVerifyRows> tails;
+  std::size_t first = 0;
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    auto* session = sessions[i];
+    if (!Owns(session) || session->failed_ ||
+        counts[i] > tokens.size() - first || counts[i] > VerifyRows(*session))
+      throw std::runtime_error("inkling2: bad verification lane");
+    requests[i] = {session, tokens.subspan(first, counts[i]), {}};
+    sizes[i] = static_cast<int>(counts[i]);
+    tails[i] = session->kvarn_tail_;
+    first += counts[i];
   }
-  impl_->VerifyN(sessions.data(), cnt, static_cast<int>(sessions.size()),
-                 tokens.data(), logits, argmax, linear, sampled);
+  PassFrame frame{std::span(marks).first(sessions.size())};
+  std::string error;
+  if (first != tokens.size() ||
+      !frame.Admit(std::span<const LaneRequest<Session>>(requests).first(
+                       sessions.size()),
+                   {static_cast<std::uint32_t>(width)}, pages_.get(),
+                   config().n_vocab_text, &error))
+    throw std::runtime_error(error.empty() ? "inkling2: bad verification rows"
+                                           : error);
+  if (!frame.Arm(false))
+    throw std::runtime_error("inkling2: stale verification submission");
+  std::size_t prepared = 0;
+  bool launched = false;
+  try {
+    auto receipt = Impl::Receipt::Submit(frame, [&] {
+      for (; prepared < sessions.size(); ++prepared)
+        sessions[prepared]->PrepareAppend(counts[prepared]);
+      launched = true;
+      const auto n =
+          e.DispatchRows(sessions.data(), tokens.data(), sizes.data(),
+                         static_cast<int>(sessions.size()));
+      if (logits) {
+        const auto words = static_cast<std::size_t>(n) * config().n_vocab_text;
+        Check(hipMemcpyAsync(e.h_rows, e.logits_d, words * sizeof(float),
+                             hipMemcpyDeviceToHost, e.ds),
+              "verification logits");
+        *logits = {e.h_rows, words};
+      }
+      e.FinishRows({e, sessions.data(), n, nullptr, nullptr, linear}, argmax,
+                   sampled, false);
+      return true;
+    });
+    if (!receipt)
+      throw std::runtime_error("inkling2: verification receipt rejected");
+    e.verification.emplace(std::move(*receipt));
+  } catch (...) {
+    if (launched) {
+      (void)hipStreamSynchronize(e.ds);
+      for (auto* session : sessions)
+        session->failed_ = true;
+    } else {
+      for (std::size_t i = 0; i < prepared; ++i)
+        sessions[i]->kvarn_tail_ = tails[i];
+    }
+    throw;
+  }
+  return Verification(*this);
 }
 
 void Engine::ReadVerifyRows(std::size_t first, std::size_t count,
                             std::span<const float>* out) {
   const std::lock_guard lock(mutex_);
-  const std::size_t V = weights_.config.n_vocab_text;
-  const auto rows = static_cast<std::size_t>(impl_->decode_rows);
+  const std::size_t vocab = weights_.config.n_vocab_text;
+  const auto rows = impl_->result_rows;
   if (count == 0 || first > rows || count > rows - first)
     throw std::runtime_error("inkling2: bad verify row read");
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-  Check(hipMemcpyAsync(impl_->h_rows + first * V, impl_->logits_d + first * V,
-                       count * V * sizeof(float), hipMemcpyDeviceToHost,
-                       impl_->ds),
+  Check(hipMemcpyAsync(
+            impl_->h_rows + first * vocab, impl_->logits_d + first * vocab,
+            count * vocab * sizeof(float), hipMemcpyDeviceToHost, impl_->ds),
         "verify row read");
   Check(hipStreamSynchronize(impl_->ds), "verify row read");
-  *out = {impl_->h_rows + first * V, count * V};
+  *out = {impl_->h_rows + first * vocab, count * vocab};
 }
 
-void Engine::CommitVerify(Session& s, std::size_t keep,
-                          std::span<const float> logits) {
-  Session* sp = &s;
-  CommitVerifyBatch(std::span<Session* const>(&sp, 1),
-                    std::span<const std::size_t>(&keep, 1),
-                    std::span<const std::span<const float>>(&logits, 1));
+void Engine::CommitVerify(Verification& pass, Session& session,
+                          std::size_t keep, std::span<const float> logits) {
+  Session* lane = &session;
+  Retain(pass, {&lane, 1}, {&keep, 1}, {&logits, 1});
 }
 
-void Engine::CommitVerifyBatch(std::span<Session* const> sessions,
-                               std::span<const std::size_t> keeps,
-                               std::span<const std::span<const float>> logits) {
+void Engine::Retain(Verification& pass, std::span<Session* const> sessions,
+                    std::span<const std::size_t> keeps,
+                    std::span<const std::span<const float>> logits) {
   const std::lock_guard lock(mutex_);
-  const std::size_t V = weights_.config.n_vocab_text;
-  if (sessions.size() != keeps.size() || sessions.size() != logits.size() ||
-      sessions.size() > kMaxVerifyRows)
-    throw std::runtime_error("inkling2: bad verification commit");
-  int keep_i[kMaxVerifyRows], row0_i[kMaxVerifyRows];
-  for (std::size_t g = 0; g < sessions.size(); ++g) {
-    if (!Owns(sessions[g]))
+  auto& e = *impl_;
+  if (pass.engine_ != this || !e.verification ||
+      sessions.size() != keeps.size() || sessions.size() > kMaxVerifyRows ||
+      (!logits.empty() && logits.size() != sessions.size()))
+    throw std::runtime_error("inkling2: bad verification resolution");
+  const std::size_t vocab = config().n_vocab_text;
+  std::array<Impl::Receipt::Prefix, kMaxVerifyRows> decisions;
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    if (!Owns(sessions[i]) || sessions[i]->failed_ ||
+        (!logits.empty() && !logits[i].empty() &&
+         keeps[i] > logits[i].size() / vocab))
+      throw std::runtime_error("inkling2: bad verification prefix");
+    decisions[i] = {sessions[i], keeps[i]};
+  }
+  bool writing = false;
+  try {
+    if (!e.verification->ResolvePrefixes(
+            std::span(decisions).first(sessions.size()), [&](auto accepted) {
+              std::array<Session*, kMaxVerifyRows> live;
+              std::array<int, kMaxVerifyRows> count, first;
+              int n = 0;
+              writing = true;
+              for (std::size_t i = 0; i < accepted.size(); ++i) {
+                const auto [rows, keep] = accepted[i];
+                if (!keep)
+                  continue;
+                auto& session = *sessions[i];
+                live[n] = &session;
+                first[n] = static_cast<int>(rows->first);
+                count[n++] = static_cast<int>(keep);
+                const auto host =
+                    logits.empty() ? std::span<const float>{} : logits[i];
+                if (host.empty()) {
+                  Check(
+                      hipMemcpyAsync(
+                          session.dlogits_,
+                          e.logits_d + (rows->first + keep - 1) * vocab,
+                          vocab * sizeof(float), hipMemcpyDeviceToDevice, e.ds),
+                      "retain verification logits");
+                  session.logits_stale_ = true;
+                } else {
+                  const auto row = host.subspan((keep - 1) * vocab, vocab);
+                  session.logits_.assign(row.begin(), row.end());
+                  session.logits_stale_ = false;
+                }
+              }
+              if (!n)
+                return true;
+              Impl::RowOutput slots{e, live.data(), n, count.data(),
+                                    first.data()};
+              const bool ok = e.verification_slots.Keep(&slots);
+              Check(hipStreamSynchronize(e.ds), "retain verification state");
+              return ok;
+            }))
       throw std::runtime_error(
-          "inkling2: invalid session in verification commit");
-    Session& s = *sessions[g];
-    const std::size_t keep = keeps[g];
-    if (keep == 0 || keep > s.verify_rows_ ||
-        (!logits[g].empty() && logits[g].size() < keep * V))
-      throw std::runtime_error("inkling2: bad verification commit");
-    for (std::size_t h = 0; h < g; ++h)
-      if (sessions[h] == &s)
-        throw std::runtime_error("inkling2: bad verification commit");
-  }
-  for (std::size_t g = 0; g < sessions.size(); ++g) {
-    Session& s = *sessions[g];
-    const std::size_t keep = keeps[g];
-    const auto& lg = logits[g];
-    if (lg.empty()) {
-      Check(hipMemcpyAsync(s.dlogits_,
-                           impl_->logits_d + (s.verify_row0_ + keep - 1) * V,
-                           V * 4, hipMemcpyDeviceToDevice, impl_->ds),
-            "logits copy");
-      s.logits_stale_ = true;
-    } else {
-      s.logits_stale_ = false;
-      s.logits_.assign(lg.begin() + static_cast<std::ptrdiff_t>((keep - 1) * V),
-                       lg.begin() + static_cast<std::ptrdiff_t>(keep * V));
+          "inkling2: stale or invalid verification receipt");
+  } catch (...) {
+    if (writing) {
+      (void)hipStreamSynchronize(e.ds);
+      for (std::size_t i = 0; i < keeps.size(); ++i)
+        if (keeps[i])
+          sessions[i]->failed_ = true;
     }
-    keep_i[g] = static_cast<int>(keep);
-    row0_i[g] = static_cast<int>(s.verify_row0_);
+    throw;
   }
-  impl_->CommitVerify(sessions.data(), keep_i, row0_i,
-                      static_cast<int>(sessions.size()));
-  for (auto* s : sessions) {
-    s->verify_rows_ = 0;
-    s->verify_row0_ = 0;
+  if (e.verification->empty()) {
+    e.ReleaseVerification();
+    pass.engine_ = nullptr;
   }
 }
 
@@ -3482,6 +3556,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
                            DraftPrecision precision, std::uint32_t requested) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
+  I.RequireScratch();
   const auto& w = weights_;
   if (w.config.Decoder().Visits() != dsp::kTargetFeatureVisits.back()) {
     if (error)
@@ -3519,13 +3594,7 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   auto d = Drafter::Open(path, t, error, precision, requested);
   if (!d)
     return false;
-  {
-    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    if (I.cp_draft_f == nullptr)
-      I.cp_draft_f = I.NewBuf(kMaxPassCheckpoints * kEmbd);
-  }
-  if (I.prefill_features.empty())
-    (void)I.AcquireFeatures();
+  (void)I.AcquirePrefillScratch(std::size_t{ubatch_} * Drafter::kFeatureFloats);
   // the decode graphs gain the feature copies: capture them again
   I.DropGraphs();
   auto old_drafter = std::move(I.dsp);
@@ -3552,6 +3621,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
                          std::string* error) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
+  I.RequireScratch();
   if (specs.empty())
     return true;
   if (I.lora) {
@@ -3616,6 +3686,7 @@ void Engine::ConfigureLora(Session& s,
                            std::shared_ptr<const adapt::SessionLoras> loras) {
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
+  I.RequireScratch();
   if (!loras || loras->empty()) {
     if (s.lora_words_) {
       // Queued passes may still read the words.
@@ -3669,7 +3740,7 @@ bool Engine::has_drafter() const {
 }
 
 bool Engine::DraftReady(const Session& s) const {
-  return impl_->dsp != nullptr && Drafter::Ready(s.draft_, s.pos_);
+  return impl_->dsp != nullptr && Drafter::Ready(s.draft_, s.position_);
 }
 
 int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
@@ -3705,7 +3776,7 @@ void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
     impl_->draft_sessions[g] = q.session;
     r[g] = {.st = &q.session->draft_,
             .anchor = q.anchor,
-            .pos = q.session->pos_,
+            .pos = q.session->position_,
             .n = q.n,
             .out = q.out,
             .confidence = q.confidence,
@@ -3742,27 +3813,6 @@ void Engine::Synchronize() {
   Check(hipStreamSynchronize(impl_->s), "synchronize");
 }
 
-bool Engine::CanCaptureInPass(std::size_t offset, std::size_t consumed,
-                              std::size_t boundary) const {
-  if (consumed == 0 || boundary <= offset || boundary >= offset + consumed)
-    return false;
-  const std::size_t u_idx = (boundary - offset - 1) / ubatch_;
-  const std::size_t u_start = offset + u_idx * ubatch_;
-  const std::size_t u_end = std::min(offset + consumed, u_start + ubatch_);
-  if (boundary == u_end)
-    return true;
-  // KVarN keeps no plane of an interior boundary (I5-DESIGN.md D-I5-3).
-  if (IsKvarn(kv_))
-    return false;
-  // Every sliding-window ring holds `ring_rows()` rows; rows needed at
-  // `boundary` start at `FirstChunkRow` (256-row chunks covering 1024 window
-  // rows). They stay intact at `u_end` iff `u_end - first_chunk <= ring_rows`.
-  constexpr std::size_t kWin = 1024, kChunk = 256;
-  const std::size_t first_chunk =
-      boundary <= kWin ? 0 : ((boundary - kWin) / kChunk) * kChunk;
-  return u_end - first_chunk <= ring_rows();
-}
-
 std::size_t Engine::PrefillCheckpointScratchBytes() const {
   return impl_->CheckpointConvFloats() * sizeof(float) +
          (has_drafter() ? static_cast<std::size_t>(kEmbd) * sizeof(float) : 0);
@@ -3774,13 +3824,17 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                      std::span<const std::size_t> checkpoints,
                      const PrefillCheckpointConsumer& on_checkpoint) {
   std::unique_lock<std::mutex> lock(mutex_);
-  if (s.pos_ + tokens.size() > capacities_.context)
+  impl_->RequireScratch();
+  impl_->result_rows = 0;
+  if (!Owns(&s) || s.failed_ ||
+      !core::BatchRows::FitsContext(s.position_, tokens.size(),
+                                    capacities_.context))
     throw std::runtime_error("inkling2: context exhausted");
   CheckTokens(tokens);
   if (!checkpoints.empty()) {
-    if (!on_checkpoint || checkpoints.size() > kMaxPassCheckpoints)
+    if (!on_checkpoint)
       throw std::invalid_argument("inkling2: invalid in-pass checkpoints");
-    const std::size_t start_pos = s.pos_;
+    const std::size_t start_pos = s.position_;
     for (std::size_t i = 0; i < checkpoints.size(); ++i) {
       if ((i > 0 && checkpoints[i] <= checkpoints[i - 1]) ||
           !CanCaptureInPass(start_pos, tokens.size(), checkpoints[i]))
@@ -3804,114 +3858,98 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                       // to this call only
     Impl* i;
     std::span<const InputRows> saved;
-    std::vector<Impl::UbatchCheckpoint>* saved_cps;
-    ~RowsScope() {
-      i->input_rows = saved;
-      i->ubatch_cps = saved_cps;
-    }
-  } rows_scope{impl_.get(), impl_->input_rows, impl_->ubatch_cps};
+    ~RowsScope() { i->input_rows = saved; }
+  } rows_scope{impl_.get(), impl_->input_rows};
   impl_->input_rows = rows;
   // A yielded pass may resume after another thread attaches adapters or a
   // drafter.
   const auto programs = impl_->prefill.load();
   Impl::PrefillInputs inputs{
-      s.lora_words_, programs->drafter ? impl_->AcquireFeatures() : nullptr};
+      s.lora_words_, programs->drafter
+                         ? impl_->AcquirePrefillScratch(std::size_t{ubatch_} *
+                                                        Drafter::kFeatureFloats)
+                         : nullptr};
   inputs.layout = s.term_layout_;
   std::size_t done = 0;
   std::size_t next_cp = 0;
-  while (done < tokens.size()) {
-    const std::size_t n = std::min<std::size_t>(ubatch_, tokens.size() - done);
-    const std::size_t u_start = s.pos_;
-    const std::size_t u_end = u_start + n;
-    std::vector<Impl::UbatchCheckpoint> u_cps;
-    std::size_t n_interior = 0;
-    while (next_cp < checkpoints.size() && checkpoints[next_cp] <= u_end) {
-      const std::size_t pos = checkpoints[next_cp];
-      Impl::UbatchCheckpoint item{};
-      item.index = next_cp;
-      item.position = pos;
-      item.local_t = static_cast<int>(pos - u_start);
-      u_cps.push_back(std::move(item));
-      if (pos < u_end)
-        ++n_interior;
-      ++next_cp;
-    }
-    struct CpDevScope {  // the interior checkpoints' device state
-      Impl* impl = nullptr;
-      bool shared = false;  // impl's preallocated state, else owned below
-      float* conv = nullptr;
-      float* draft_f = nullptr;
-      ~CpDevScope() {
-        if (shared) {
-          impl->cp_busy = false;
-        } else if (conv != nullptr || draft_f != nullptr) {
-          const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-          if (conv != nullptr)
-            (void)hipFree(conv);
-          if (draft_f != nullptr)
-            (void)hipFree(draft_f);
+  bool wrote = false;
+  try {
+    while (done < tokens.size()) {
+      impl_->RequireScratch();
+      impl_->result_rows = 0;
+      const std::size_t n =
+          std::min<std::size_t>(ubatch_, tokens.size() - done);
+      const std::size_t u_start = s.position_;
+      const std::size_t u_end = u_start + n;
+      std::vector<Impl::UbatchCheckpoint> u_cps;
+      std::size_t n_interior = 0;
+      while (next_cp < checkpoints.size() && checkpoints[next_cp] <= u_end) {
+        const std::size_t pos = checkpoints[next_cp];
+        Impl::UbatchCheckpoint item{};
+        item.index = next_cp;
+        item.position = pos;
+        item.local_t = static_cast<int>(pos - u_start);
+        u_cps.push_back(std::move(item));
+        if (pos < u_end)
+          ++n_interior;
+        ++next_cp;
+      }
+      const auto conv_floats = impl_->CheckpointConvFloats();
+      const auto draft_floats = programs->drafter ? kEmbd : 0;
+      const auto stride = conv_floats + draft_floats;
+      const auto journal = impl_->AcquirePrefillScratch(n_interior * stride);
+      for (std::size_t i = 0; i < n_interior; ++i) {
+        auto& cp = u_cps[i];
+        cp.conv = journal.get() + i * stride;
+        if (draft_floats)
+          cp.draft_f = cp.conv + conv_floats;
+      }
+      s.PrepareAppend(n, true);
+      core::plan::AppendReceipt append;
+      append.Bind(s.position_, s.mutation_epoch_,
+                  static_cast<std::uint32_t>(n));
+      if (!append.BeginWrite())
+        throw std::runtime_error("inkling2: stale prefill submission");
+      wrote = true;
+      // Record drafter first position after gap-restart check for this ubatch.
+      const std::size_t draft_first =
+          programs->drafter ? s.draft_.PrefixAt(u_start) : 0;
+      impl_->Ubatch(*programs, inputs, s, tokens.subspan(done, n),
+                    static_cast<int>(done), done + n == tokens.size(), sink,
+                    u_cps, yr);
+      if (!append.Resolve(static_cast<std::uint32_t>(n),
+                          [](auto) { return true; }))
+        throw std::runtime_error("inkling2: stale prefill receipt");
+      done += n;
+      if (!u_cps.empty()) {
+        Check(hipStreamSynchronize(impl_->s), "checkpoint sync");
+        for (const auto& cp : u_cps) {
+          PrefillCheckpoint pub{};
+          pub.position = cp.position;
+          pub.valid_end = u_end;
+          pub.conv = cp.conv;
+          pub.logits = cp.logits;
+          pub.draft_f = cp.draft_f;
+          if (programs->drafter) {
+            pub.draft_first = draft_first;
+            pub.draft_valid = cp.position;
+            pub.draft_f_pos = cp.position - 1;
+          }
+          on_checkpoint(cp.index, pub);
         }
       }
-    } cp_dev{.impl = impl_.get()};
-    const auto conv_floats = impl_->CheckpointConvFloats();
-    if (n_interior > 0) {
-      float* conv = impl_->cp_conv;
-      float* draft_f = programs->drafter ? impl_->cp_draft_f : nullptr;
-      if (impl_->cp_busy) {  // a prefill inside another's yield
-        const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-        Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.conv),
-                        n_interior * conv_floats * sizeof(float)),
-              "cp conv alloc");
-        if (programs->drafter)
-          Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.draft_f),
-                          n_interior * kEmbd * sizeof(float)),
-                "cp draft_f alloc");
-        conv = cp_dev.conv;
-        draft_f = cp_dev.draft_f;
-      } else {
-        impl_->cp_busy = true;
-        cp_dev.shared = true;
-      }
-      std::size_t slot = 0;
-      for (auto& cp : u_cps) {
-        if (cp.position < u_end) {
-          cp.conv = conv + slot * conv_floats;
-          if (draft_f != nullptr)
-            cp.draft_f = draft_f + slot * kEmbd;
-          ++slot;
-        }
-      }
+      if (yr != nullptr && done < tokens.size())
+        impl_->MaybeYield(yr, false);  // between ubatches
     }
-    s.PrepareAppend(n, true);
-    // Record drafter first position after gap-restart check for this ubatch.
-    const std::size_t draft_first =
-        programs->drafter ? s.draft_.PrefixAt(u_start) : 0;
-    impl_->ubatch_cps = u_cps.empty() ? nullptr : &u_cps;
-    impl_->Ubatch(*programs, inputs, s, tokens.subspan(done, n),
-                  static_cast<int>(done), done + n == tokens.size(), sink, yr);
-    impl_->ubatch_cps = nullptr;
-    done += n;
-    if (!u_cps.empty()) {
-      Check(hipStreamSynchronize(impl_->s), "checkpoint sync");
-      for (const auto& cp : u_cps) {
-        PrefillCheckpoint pub{};
-        pub.position = cp.position;
-        pub.valid_end = u_end;
-        pub.conv = cp.conv;
-        pub.logits = cp.logits;
-        pub.draft_f = cp.draft_f;
-        if (programs->drafter) {
-          pub.draft_first = draft_first;
-          pub.draft_valid = cp.position;
-          pub.draft_f_pos = cp.position - 1;
-        }
-        on_checkpoint(cp.index, pub);
-      }
+    Check(hipStreamSynchronize(impl_->s), "forward sync");
+  } catch (...) {
+    if (wrote) {
+      (void)hipStreamSynchronize(impl_->s);
+      (void)hipStreamSynchronize(impl_->runtime.projection.stream());
+      s.failed_ = true;
     }
-    if (yr != nullptr && done < tokens.size())
-      impl_->MaybeYield(yr, false);  // between ubatches
+    throw;
   }
-  Check(hipStreamSynchronize(impl_->s), "forward sync");
 }
 
 }  // namespace gufo::models::inkling2

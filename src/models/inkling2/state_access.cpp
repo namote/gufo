@@ -109,7 +109,7 @@ void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
     }
     Settle(copied, "plane out");
   }
-  MaskKvarnPlane(s.pos_, offset, {dst, n});
+  MaskKvarnPlane(s.position_, offset, {dst, n});
 }
 
 void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,

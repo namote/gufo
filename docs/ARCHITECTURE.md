@@ -181,6 +181,14 @@ outside recording and replay. Their receipt validates the entire submission
 before advancing positions and pooled-row counters. Packed decode and wide
 verification still resolve an append receipt per lane.
 
+Inkling verification holds a packed receipt across host selection. The
+receipt preserves each lane's original row offsets and epoch, including
+cancelled lanes. Full KV and sliding-window slots retain their committed
+rows while the receipt is open. The state plan retains convolution history
+and injects draft feature rows before publishing an accepted frontier.
+Prefill leases its convolution and draft checkpoints with the pass and
+validates ring coverage against the completed ubatch.
+
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the
 recurrent and PLE bases. Its segment geometry fixes which GDN, convolution and
@@ -484,7 +492,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (host execution and checkpoint control in `engine.cpp`, DSpark cache, attention split and shortlist policies, runner scheduling and framing, cache and vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | The model kernels now use the shared library, and DSpark uses the shared proposal plan. Replacing in-pass checkpoints and per-session partial commits requires the executor and cache contracts in §§3 and 7. |
+| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark cache, attention split and shortlist policies, runner scheduling and framing, persisted cache and vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, packed verification receipt, and in-pass checkpoint leases are in use. Persisted private-state export and restore still depend on the model cache adapter. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived

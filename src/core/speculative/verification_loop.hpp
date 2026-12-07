@@ -399,6 +399,9 @@ public:
       if constexpr (std::is_invocable_v<RetainBatch, std::size_t,
                                         std::size_t>) {
         RetainEach(keeps, retain, fail);
+      } else if constexpr (std::is_invocable_v<RetainBatch,
+                                               std::span<const std::size_t>>) {
+        retain(std::span<const std::size_t>(keeps));
       } else {
         std::vector<std::size_t> lanes, lengths;
         for (std::size_t i = 0; i < keeps.size(); ++i)

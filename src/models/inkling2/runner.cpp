@@ -145,7 +145,7 @@ public:
   /// back to kNarrowRows after any rejected copy).
   bool copy_run{false};
   core::speculative::WidthPolicy::CopyWindow copy_window;
-  /// Polled between a prefill pass's visits (Engine::Forward).
+  /// Polled between prefill visits and before retaining verification rows.
   void SetCancellationCheck(const CancellationCheck& check) override {
     cancelled = check;
   }
@@ -1497,6 +1497,7 @@ public:
       }
       gpu_draws[draft.width + 1] = ahead.rng_state();
     }
+    std::optional<Engine::Verification> verification;
     if (draft.width == 0) {
       // Nothing to verify: a plain decode step (logits left on the device
       // when greedy or GPU-sampled).
@@ -1523,12 +1524,13 @@ public:
                                  nullptr);
       }
     } else {
-      engine_->Verify(ss, rows, (greedy || use_gpu_linear) ? nullptr : &out,
-                      greedy ? amax : nullptr,
-                      use_gpu_linear ? std::span<const Engine::LinearSample>(
-                                           ls.data(), rows.size())
-                                     : std::span<const Engine::LinearSample>{},
-                      use_gpu_linear ? gpu_samp : nullptr);
+      verification.emplace(engine_->Verify(
+          ss, rows, (greedy || use_gpu_linear) ? nullptr : &out,
+          greedy ? amax : nullptr,
+          use_gpu_linear
+              ? std::span<const Engine::LinearSample>(ls.data(), rows.size())
+              : std::span<const Engine::LinearSample>{},
+          use_gpu_linear ? gpu_samp : nullptr));
     }
     const auto t2 = Clock::now();
     // the drafter's proposals (copies, appended or alone, stay exact)
@@ -1536,6 +1538,8 @@ public:
         draft.copied || !draft.typical ? 0 : draft.width - draft.copied_tokens;
     return core::speculative::VerificationLoop::CommitPrefix(
         [&] {
+          if (verification && st.cancelled && st.cancelled())
+            throw PrefillCancelled{};
           return Resolve(st, working, step, budget, pos, draft.width,
                          draft.drafts, out, amax, greedy, relax, 0,
                          use_gpu_linear ? gpu_samp : nullptr,
@@ -1543,7 +1547,7 @@ public:
         },
         [&](auto keep) {
           if (draft.width)
-            engine_->CommitVerify(ss, keep, {});
+            engine_->CommitVerify(*verification, ss, keep, {});
           return true;
         },
         [&](std::size_t keep) {
@@ -1741,14 +1745,15 @@ public:
       std::int32_t amax[Engine::kMaxVerifyRows] = {};
       std::int32_t gpu_samp[Engine::kMaxVerifyRows] = {};
       bool ok = true;
+      std::optional<Engine::Verification> verification;
       try {
-        engine_->VerifyBatch(
+        verification.emplace(engine_->VerifyBatch(
             sessions, counts, rows, any_host ? &out : nullptr,
             any_greedy ? amax : nullptr,
             any_gpu_lin
                 ? std::span<const Engine::LinearSample>(ls.data(), rows.size())
                 : std::span<const Engine::LinearSample>{},
-            any_gpu_lin ? gpu_samp : nullptr);
+            any_gpu_lin ? gpu_samp : nullptr));
       } catch (...) {
         for (const auto& l : lanes)
           steps[l.i].failure = std::current_exception();
@@ -1774,6 +1779,8 @@ public:
             [&](auto visit) { ForEachLane(lanes.size(), host_rows, visit); },
             [&](std::size_t k) {
               auto& l = lanes[k];
+              if (l.st->cancelled && l.st->cancelled())
+                throw PrefillCancelled{};
               return Resolve(
                   *l.st, working[l.i], steps[l.i], l.budget, l.pos, l.width,
                   l.drafts, rows_of(k), amax + layout.First(k), l.mode.greedy,
@@ -1781,15 +1788,8 @@ public:
                   use_gpu_lin[k] ? (gpu_samp + layout.First(k)) : nullptr,
                   use_gpu_lin[k] ? lane_draws[k].data() : nullptr);
             },
-            [&](std::span<const std::size_t> indices,
-                std::span<const std::size_t> retained) {
-              std::vector<Session*> sessions;
-              sessions.reserve(indices.size());
-              for (auto k : indices)
-                sessions.push_back(lanes[k].ss);
-              engine_->CommitVerifyBatch(
-                  sessions, retained,
-                  std::vector<std::span<const float>>(indices.size()));
+            [&](std::span<const std::size_t> retained) {
+              engine_->Retain(*verification, sessions, retained);
             },
             [&](std::size_t k, std::size_t keep) {
               auto& l = lanes[k];

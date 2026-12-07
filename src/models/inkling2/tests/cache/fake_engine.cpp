@@ -222,32 +222,13 @@ void Engine::Reset(Session& s) {
   // As the real engine: convolution histories cleared, rows left in place.
   for (auto& sl : s.slots_)
     std::memset(sl.conv, 0, kConvBytesPerVisit);
-  s.pos_ = 0;
+  s.RestoreFrontier(0);
   s.logits_.clear();
   s.logits_stale_ = false;
   s.kvarn_tail_ = KvarnResetTail();
 }
 
 void Engine::Synchronize() {}
-
-bool Engine::CanCaptureInPass(std::size_t offset, std::size_t consumed,
-                              std::size_t boundary) const {
-  // engine.cpp's rule.
-  if (consumed == 0 || boundary <= offset || boundary >= offset + consumed)
-    return false;
-  const std::size_t u_idx = (boundary - offset - 1) / ubatch_;
-  const std::size_t u_start = offset + u_idx * ubatch_;
-  const std::size_t u_end = std::min(offset + consumed, u_start + ubatch_);
-  if (boundary == u_end)
-    return true;
-  // KVarN keeps no plane of an interior boundary (engine.cpp).
-  if (IsKvarn(kv_))
-    return false;
-  constexpr std::size_t kWin = 1024, kChunk = 256;
-  const std::size_t first_chunk =
-      boundary <= kWin ? 0 : ((boundary - kWin) / kChunk) * kChunk;
-  return u_end - first_chunk <= ring_rows();
-}
 
 std::size_t Engine::PrefillCheckpointScratchBytes() const {
   return kConvBytes;
@@ -260,14 +241,14 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                      std::span<const std::size_t> checkpoints,
                      const PrefillCheckpointConsumer& on_checkpoint) {
   std::unique_lock<std::mutex> lock(mutex_);
-  if (s.pos_ + tokens.size() > capacities_.context)
+  if (s.position_ + tokens.size() > capacities_.context)
     throw std::runtime_error("inkling2 fake: context exhausted");
   if (!checkpoints.empty()) {
-    if (!on_checkpoint || checkpoints.size() > kMaxPassCheckpoints)
+    if (!on_checkpoint)
       throw std::invalid_argument("inkling2 fake: bad checkpoints");
     for (std::size_t i = 0; i < checkpoints.size(); ++i)
       if ((i > 0 && checkpoints[i] <= checkpoints[i - 1]) ||
-          !CanCaptureInPass(s.pos_, tokens.size(), checkpoints[i]))
+          !CanCaptureInPass(s.position_, tokens.size(), checkpoints[i]))
         throw std::invalid_argument("inkling2 fake: unsupported boundary");
   }
   auto& b = *static_cast<Buffers*>(s.tbl_);
@@ -331,7 +312,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
       rec[i] = Mix(g, i);
   };
   const auto step = [&](std::int32_t token) {
-    const std::size_t p = s.pos_;
+    const std::size_t p = s.position_;
     std::uint64_t h = Mix(static_cast<std::uint64_t>(token) + 1, p);
     for (std::uint32_t v = 0; v < kVisits; ++v) {
       auto& sl = s.slots_[v];
@@ -369,7 +350,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         vr[i] = Mix(h, 2 * i + 1);
       }
     }
-    ++s.pos_;
+    ++s.position_;
     return h;
   };
   std::size_t done = 0, next_cp = 0;
@@ -378,7 +359,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     if (yield != nullptr && yield->cancelled && yield->cancelled())
       throw PrefillCancelled();
     const std::size_t n = std::min<std::size_t>(ubatch_, tokens.size() - done);
-    const std::size_t u_end = s.pos_ + n;
+    const std::size_t u_end = s.position_ + n;
     struct Cp {
       std::size_t index, position;
       std::vector<std::uint64_t> conv;
@@ -386,13 +367,15 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     };
     std::vector<Cp> cps;
     if (s.hooks_ != nullptr)
-      s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);
-    s.BackRows(s.pos_, s.pos_ + n, true);  // as the engine: session_rows.cpp
+      s.hooks_->BeforeWrite(s.position_, s.position_ + n);
+    s.BackRows(s.position_, s.position_ + n,
+               true);  // as the engine: session_rows.cpp
     for (std::size_t i = 0; i < n; ++i) {
       h = step(tokens[done + i]);
-      while (next_cp < checkpoints.size() && checkpoints[next_cp] == s.pos_) {
-        Cp cp{next_cp, s.pos_, {}, {}};
-        if (s.pos_ < u_end) {  // interior: the pass goes on past it
+      while (next_cp < checkpoints.size() &&
+             checkpoints[next_cp] == s.position_) {
+        Cp cp{next_cp, s.position_, {}, {}};
+        if (s.position_ < u_end) {  // interior: the pass goes on past it
           cp.conv.reserve(kVisits * kConvWords);
           for (const auto& c : b.conv)
             cp.conv.insert(cp.conv.end(), c.begin(), c.end());
@@ -485,7 +468,7 @@ void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
                 piece);
     done += piece;
   }
-  MaskKvarnPlane(s.pos_, offset, {dst, n});
+  MaskKvarnPlane(s.position_, offset, {dst, n});
 }
 
 void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,

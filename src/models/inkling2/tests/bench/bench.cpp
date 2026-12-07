@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
         const auto c1 = SC::now();
         std::vector<std::int32_t> rows{anchor};
         rows.insert(rows.end(), d, d + n);
-        engine->Verify(*sp, rows, &out);
+        auto verification = engine->Verify(*sp, rows, &out);
         const auto c2 = SC::now();
         int j = 0;
         while (j < n &&
@@ -227,7 +227,8 @@ int main(int argc, char** argv) {
           cal[b][1] += i < j;
         }
         got.push_back(amax(std::span<const float>(out.data() + j * V, V)));
-        engine->CommitVerify(*sp, static_cast<std::size_t>(j + 1), out);
+        engine->CommitVerify(verification, *sp, static_cast<std::size_t>(j + 1),
+                             out);
         const auto c3 = SC::now();
         t_prop += ms(c0, c1);
         t_ver += ms(c1, c2);
@@ -374,7 +375,7 @@ int main(int argc, char** argv) {
           if (wrong < n)
             t[wrong] = (t[wrong] + 1) % static_cast<std::int32_t>(V);
           const auto v0 = std::chrono::steady_clock::now();
-          engine->Verify(*sp, t, &out);
+          auto verification = engine->Verify(*sp, t, &out);
           vt += std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                               v0)
                     .count();
@@ -386,7 +387,8 @@ int main(int argc, char** argv) {
                             lg[i + j].data(), V * 4) != 0)
               ++bad;
           }
-          engine->CommitVerify(*sp, static_cast<std::size_t>(keep), out);
+          engine->CommitVerify(verification, *sp,
+                               static_cast<std::size_t>(keep), out);
           i += keep;
         }
         // one more plain decode after the last commit must match too
@@ -406,11 +408,11 @@ int main(int argc, char** argv) {
             std::vector<std::int32_t> t2(toks.begin() + k,
                                          toks.begin() + k + n2);
             const auto w0 = std::chrono::steady_clock::now();
-            engine->Verify(*s2, t2, nullptr, am);
+            auto verification = engine->Verify(*s2, t2, nullptr, am);
             vt2 += std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - w0)
                        .count();
-            engine->CommitVerify(*s2, 1, {});
+            engine->CommitVerify(verification, *s2, 1, {});
           }
           vt2 /= 16;
         }
