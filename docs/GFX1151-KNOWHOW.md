@@ -7014,3 +7014,21 @@ match. The host loader check matches an independent FP32 dot exactly
 on 195 whole and partial K16 outputs, including unaligned row strides.
 Projected saving is 18 ms for the serial trace. The launch count and
 per-output K16 accumulation order stay the same.
+
+### 10m Router selection without a second wave reduction
+
+The GGUF P16/N64 serial trace reports 51.208 → 77.043 ms for the
+3,456 fused-router launches against `1700ab736`. The shared TopK
+selector now gives undefined scores the bottom rank and uses an
+unordered value for padding and already chosen experts. The normal
+wave reduction handles the bottom-ranked tie by expert ID, so the
+second wave-wide search is gone. Output scores, accumulation order,
+and router launches stay the same.
+
+Pinned ROCm 10.1 resources for the standalone softmax 512-expert
+instance are 54 → 39 VGPR, 41 → 19 SGPR, and for fused F16 singleton
+54 → 52 VGPR, 42 → 28 SGPR. Scratch remains zero. The independent F32
+host check covered 144 softmax and sigmoid rows and 1,834 choices,
+including ties, bias, NaNs, infinities and ragged expert counts. Every
+ID and weight also matched the previous implementation bit for bit.
+Projected saving is 8 ms in the serial trace. GPU timing is pending.
