@@ -159,7 +159,8 @@ void QkNormRope(hipStream_t s, float* q, float* k, const float* qnorm,
                                  kHeads, kKvHeads, kHead, theta, eps, s);
   Chk("qk");
 }
-void Attn(hipStream_t s, const AttnArgs& a) {
+void Attn(hipStream_t s, AttnArgs a, unsigned position) {
+  a.nsplits = kProposalAttention.Splits(position, a.first, a.window);
   gufo::hip::attention::AppendedAttention<kHead>(a, kBlock, kHeads, kKvHeads,
                                                  s);
   Chk("attention");

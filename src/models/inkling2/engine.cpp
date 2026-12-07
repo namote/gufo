@@ -60,13 +60,13 @@ namespace kk = hip;
 namespace fs = fast;
 namespace moe = ::gufo::hip::moe;
 
-constexpr int kEmbd = 2304;
-constexpr int kQ = 3072;   // 24 heads x 128
-constexpr int kKV = 1024;  // 8 heads x 128
-constexpr int kRel = 384;  // 24 heads x 16
-constexpr int kConvChannels = 1024 + 1024 + 2304 + 2304;
-constexpr int kConvOffK = 0, kConvOffV = 1024, kConvOffAttn = 2048,
-              kConvOffFfn = 2048 + 2304;
+constexpr int kEmbd = fs::kDecodeHiddenStride;
+constexpr int kQ = 3072;                  // 24 heads x 128
+constexpr int kKV = fs::kDecodeKvStride;  // 8 heads x 128
+constexpr int kRel = 384;                 // 24 heads x 16
+constexpr int kConvChannels = fs::kDecodeConvChannels;
+constexpr int kConvOffK = 0, kConvOffV = kKV, kConvOffAttn = 2 * kKV,
+              kConvOffFfn = kConvOffAttn + kEmbd;
 constexpr int kLogitChunk = 64;
 
 }  // namespace
@@ -1063,8 +1063,8 @@ struct Engine::Impl {
       if (!f.tiny)
         continue;
       auto make = [&](const TensorRef& t, int rows) {
-        auto* d = static_cast<float*>(NewRaw(64 * 2304 * sizeof(float)));
-        fs::PadRowsToF32(s, D(t), static_cast<int>(t.type), rows, 64, 2304, d);
+        auto* d = static_cast<float*>(NewRaw(64 * kEmbd * sizeof(float)));
+        fs::PadRowsToF32(s, D(t), static_cast<int>(t.type), rows, 64, kEmbd, d);
         return d;
       };
       f.sink_f = make(L.attn_sink_proj, 24);

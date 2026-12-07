@@ -31,6 +31,7 @@
 #include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/w8a8/residual_gemv.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
+#include "src/models/inkling2/hip/fast_plan.hpp"
 
 namespace gufo::models::inkling2::fast {
 namespace {
@@ -51,7 +52,7 @@ __device__ __forceinline__ void tiny_row(const ProjSpec& P,
   }
   if (row >= P.trows[m])
     return;
-  const int k = 2304;
+  const int k = kDecodeHiddenStride;
   const float* xv = x + size_t(P.tin[m]) * k;
   auto project = [&](const auto* base) {
     float acc[NB];
@@ -136,21 +137,21 @@ struct ProjectionTiles {
 __device__ float CombinedInput(const ConvResidArgs& a, int row, int c) {
   const unsigned slots = max(a.nsum, 1);
   float sum[1];
-  moe::CombineRow<1>(a.x + size_t(row) * slots * 2304 + c, nullptr, slots, 2304,
-                     sum);
+  moe::CombineRow<1>(a.x + size_t(row) * slots * kDecodeHiddenStride + c,
+                     nullptr, slots, kDecodeHiddenStride, sum);
   return sum[0];
 }
 // post-conv + residual: out = (x + w . history) * scale; block: blk = cur, cur
 // = out; else cur += out.
 __device__ __forceinline__ void conv_resid_elem(const ConvResidArgs& a, int c,
                                                 int tok = 0) {
-  const size_t to = (size_t)tok * 2304;
+  const size_t to = (size_t)tok * kDecodeHiddenStride;
   float* st = a.slot[std::size_t(tok) * a.slot_stride].conv +
               (size_t)a.conv_off * 3 + (size_t)c * 3;
   auto input = [&](int lag) { return CombinedInput(a, tok - lag, c); };
   const int lookback = a.cap ? (a.ri ? a.ri[tok] : tok) : 0;
   if (a.cap)
-    a.cap[size_t(tok) * 6656 + a.conv_off + c] = input(0);
+    a.cap[size_t(tok) * kDecodeConvChannels + a.conv_off + c] = input(0);
   const float o = ::gufo::hip::recurrent::ResidualConv4(
       input, st, lookback, a.w + size_t(c) * 4, nullptr, a.cap ? nullptr : st,
       a.scale);
@@ -176,7 +177,7 @@ struct FastResidualInputs {
         conv_resid_elem(job.cr, c, row);
   }
   __device__ const float* Query(unsigned q) const {
-    return job.query + size_t(q) * 2304;
+    return job.query + size_t(q) * kDecodeHiddenStride;
   }
   __device__ const float* State(unsigned r, unsigned s, unsigned width) const {
     return job.st[s] + size_t(r) * width;
@@ -242,7 +243,7 @@ struct TinyBanks {
 namespace ia {
 constexpr int HD = 128, NH = 24, NKV = 8, RD = 16;
 constexpr gufo::hip::kv::ConvCacheShape CacheShape(int slot_stride = 0) {
-  return {NKV, HD, slot_stride, 6656};
+  return {NKV, HD, slot_stride, kDecodeConvChannels};
 }
 constexpr gufo::hip::attention::RelativeShape AttentionShape(
     unsigned slot_stride = 0) {
@@ -439,15 +440,16 @@ void Mix(hipStream_t s, const MixJob& j, float eps) {
     ConvResid(s, inputs.cr, inputs.ntok);
     inputs.has_cr = 0;
   }
-  ::gufo::hip::residual::AttentionMix<<<dim3(j.nq, j.ntok), 256,
-                                        sizeof(float) * (2 * j.n + 2304), s>>>(
-      FastResidualInputs{inputs}, j.n, 2304, eps);
+  ::gufo::hip::residual::
+      AttentionMix<<<dim3(j.nq, j.ntok), 256,
+                     sizeof(float) * (2 * j.n + kDecodeHiddenStride), s>>>(
+          FastResidualInputs{inputs}, j.n, kDecodeHiddenStride, eps);
   Chk("mix");
 }
 void Rms(hipStream_t s, const NormJobs& j, float eps, int nb) {
-  ::gufo::hip::norm::
-      MappedRows<<<dim3(j.n, nb), 256, 2304 * sizeof(float), s>>>(NormRows{j},
-                                                                  2304, eps);
+  ::gufo::hip::norm::MappedRows<<<dim3(j.n, nb), 256,
+                                  kDecodeHiddenStride * sizeof(float), s>>>(
+      NormRows{j}, kDecodeHiddenStride, eps);
   Chk("rms");
 }
 void CtlGate(hipStream_t s, const CtlJobs& j, float eps, int nb) {
@@ -459,10 +461,10 @@ void CtlGate(hipStream_t s, const CtlJobs& j, float eps, int nb) {
                  j.g64[i],
                  unsigned(j.xs[i]),
                  unsigned(j.ms[i]),
-                 4608,
+                 2 * kDecodeHiddenStride,
                  unsigned(j.gs[i]),
-                 2304,
-                 2304,
+                 kDecodeHiddenStride,
+                 kDecodeHiddenStride,
                  64,
                  nullptr,
                  nullptr,
@@ -494,14 +496,16 @@ void CtlApplyRms(hipStream_t s, const CtlJobs& j, const NormJobs& nj, float eps,
                  bool(j.half),
                  bool(j.half)};
   }
-  ::gufo::hip::residual::ApplyGated(jobs, j.n, nb, 2304, 64, eps, s);
+  ::gufo::hip::residual::ApplyGated(jobs, j.n, nb, kDecodeHiddenStride, 64, eps,
+                                    s);
   Chk("ctl apply rms");
 }
 void Tiny(hipStream_t s, const TinyJobs& j, int nb) {
   int rows = 0;
   for (int i = 0; i < j.n; ++i)
     rows += j.rows[i];
-  ::gufo::hip::gemm::LaunchRowMap(TinyBanks{j}, nb, rows, 2304, s);
+  ::gufo::hip::gemm::LaunchRowMap(TinyBanks{j}, nb, rows, kDecodeHiddenStride,
+                                  s);
   Chk("tiny");
 }
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb) {
@@ -530,8 +534,9 @@ void AttnDecodeRows(hipStream_t s, const AttnArgs& a, int nb) {
   Chk("attention rows");
 }
 void ConvResid(hipStream_t s, const ConvResidArgs& a, int nb) {
-  ::gufo::hip::recurrent::ResidualConvKernel<<<dim3(9, nb), 256, 0, s>>>(
-      ResidualConv{a}, 2304);
+  ::gufo::hip::recurrent::ResidualConvKernel<<<
+      dim3((kDecodeHiddenStride + 255) / 256, nb), 256, 0, s>>>(
+      ResidualConv{a}, kDecodeHiddenStride);
   Chk("conv_resid");
 }
 void RowsArgmax(hipStream_t s, const float* x, int rows, int n, float* ws,
@@ -553,8 +558,9 @@ void RowsLinearSample(hipStream_t s, const LinearSampleArgs& a) {
 }
 void CommitVerifyConv(hipStream_t s, const SlotEntry* tbl, const float* cap,
                       unsigned visits, int keep, int row0) {
-  ::gufo::hip::recurrent::CommitHistory<<<dim3(26, visits), 256, 0, s>>>(
-      tbl, cap, keep, row0, 6656, kVerifyRows);
+  ::gufo::hip::recurrent::CommitHistory<<<
+      dim3((kDecodeConvChannels + 255) / 256, visits), 256, 0, s>>>(
+      tbl, cap, keep, row0, kDecodeConvChannels, kVerifyRows);
   Chk("conv_commit");
 }
 void RouteBuild(hipStream_t s, const int* ids, int p, int e, int* off,
@@ -699,9 +705,20 @@ void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps) {
   ::gufo::hip::residual::GatedJobs<n> apply{};
   for (int i = 0; i < jobs.n; ++i) {
     const auto& j = jobs.j[i];
-    proj.j[i] = {
-        j.x,  j.msg, j.down, j.g64,  unsigned(j.ldx), unsigned(j.ldm), 4608, 64,
-        2304, 2304,  64,     j.xinv, j.minv,          bool(j.half)};
+    proj.j[i] = {j.x,
+                 j.msg,
+                 j.down,
+                 j.g64,
+                 unsigned(j.ldx),
+                 unsigned(j.ldm),
+                 2 * kDecodeHiddenStride,
+                 64,
+                 kDecodeHiddenStride,
+                 kDecodeHiddenStride,
+                 64,
+                 j.xinv,
+                 j.minv,
+                 bool(j.half)};
     const bool packed = j.nw && j.half;
     apply.j[i] = {j.x,
                   j.msg,
@@ -716,14 +733,15 @@ void CtlPrefill(hipStream_t s, const CtlPJobs& jobs, int t, float eps) {
                   unsigned(j.ldx),
                   unsigned(j.ldm),
                   64,
-                  2304,
-                  2304,
-                  2304,
+                  kDecodeHiddenStride,
+                  kDecodeHiddenStride,
+                  kDecodeHiddenStride,
                   bool(j.half),
                   packed};
   }
   ::gufo::hip::gemm::ProjectNormalized(proj, jobs.n, t, 64, eps, s);
-  ::gufo::hip::residual::ApplyGated(apply, jobs.n, t, 2304, 64, eps, s);
+  ::gufo::hip::residual::ApplyGated(apply, jobs.n, t, kDecodeHiddenStride, 64,
+                                    eps, s);
   Chk("ctl_prefill");
 }
 
@@ -740,7 +758,8 @@ void RouterPrefill(hipStream_t s, const void* w, const float* x, float* logits,
 
 void SkinnyPrefill(hipStream_t s, const float* x, int ldx, const float* w,
                    int rows, float* out, int ldo, int t) {
-  ::gufo::hip::gemm::LaunchRows(w, x, out, t, rows, 2304, ldx, ldo, s);
+  ::gufo::hip::gemm::LaunchRows(w, x, out, t, rows, kDecodeHiddenStride, ldx,
+                                ldo, s);
   Chk("skinny_prefill");
 }
 

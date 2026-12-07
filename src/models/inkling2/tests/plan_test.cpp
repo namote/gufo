@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/quant/mxfp8.hpp"
+#include "src/core/speculative/draft_vocabulary.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
@@ -610,9 +611,26 @@ void TestDraftLayout() {
   CHECK(Has(why, "LM head"));
 }
 
+void TestDraftBinding() {
+  const auto& shape = dsp::kProposalAttention;
+  CHECK(shape.Splits(0, 0, 0) == 2);
+  CHECK(shape.Splits(248, 0, 0) == 2);
+  CHECK(shape.Splits(249, 0, 0) == 3);
+  CHECK(shape.Splits(4200, 0, 0) == shape.partitions);
+  CHECK(shape.Splits(4200, 0, 256) == 3);
+  CHECK(shape.Splits(4200, 4000, 256) == 2);
+  CHECK(shape.ScratchFloats() == std::size_t{8} * 24 * 32 * 130);
+  using gufo::core::speculative::SelectDraftVocabulary;
+  const std::array energy{0.1F, 4.F, 2.F, 4.F, 8.F, 4.F};
+  CHECK((SelectDraftVocabulary(energy.size(), 3, energy) ==
+         std::vector<int>{1, 3, 4}));
+  CHECK((SelectDraftVocabulary(3, 3, {}) == std::vector<int>{0, 1, 2}));
+}
+
 }  // namespace
 
 int main() {
+  TestDraftBinding();
   static_assert(dsp::ProposalCapacity(0) == 0);
   static_assert(dsp::ProposalCapacity(3) == 3);
   static_assert(dsp::ProposalCapacity(dsp::kBlock - 1) == dsp::kBlock - 1);

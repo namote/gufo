@@ -4,7 +4,6 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -13,12 +12,12 @@
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/weight_upload.hpp"
+#include "src/core/speculative/draft_vocabulary.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/gguf_binder.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/projection.hpp"
-#include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
@@ -237,12 +236,7 @@ struct Drafter::Impl {
         a.out = ports.out;
       else
         a.out16 = I.o16 + row * 3072;
-      const int pos = static_cast<int>(req[g].pos);
-      const int begin = std::max<int>(
-          a.first, ::gufo::hip::attention::WindowBegin(pos, a.window));
-      const int keys = std::max(0, pos - begin) + B;
-      a.nsplits = std::clamp((keys + 127) / 128, 2, dsp::kAttnSplits);
-      dsp::Attn(s, a);
+      dsp::Attn(s, a, static_cast<unsigned>(req[g].pos));
     }
     template<bool Next>
     void norm(const Op& op) {
@@ -555,7 +549,7 @@ struct Drafter::Impl {
     state = Reserve<float>(lanes * kRank);
     joint = Reserve<float>(lanes * 4 * kRank);
     ws = Reserve<float>(lanes * (3 * 128 + 1));
-    wsa = Reserve<float>(size_t(kHeads) * kAttnSplits * kBlock * (kHead + 2));
+    wsa = Reserve<float>(kProposalAttention.ScratchFloats());
     qa = Reserve<int8_t>(rows * kFf);
     qs = Reserve<float>(rows * (kFf / 32));
     mix = Reserve<float>(size_t(kMaxInject) * kFeat * kE);
@@ -582,26 +576,18 @@ struct Drafter::Impl {
   size_t LoadHead(const GgufReader& file) {
     using namespace dsp;
     const int vocab = target.vocab;
-    head_rows = std::min(vocab, 65536);
-    std::vector<int> ids(vocab);
-    std::iota(ids.begin(), ids.end(), 0);
+    head_rows = std::min(vocab, kProposalVocabularyRows);
+    std::vector<float> energy;
     if (head_rows < vocab) {
       core::hip::DeviceBuffer<float> norms(vocab);
       RowNormSqBf16(nullptr, w1, vocab, norms.get());
-      std::vector<float> energy(vocab);
+      energy.resize(vocab);
       Check(hipMemcpy(energy.data(), norms.get(), norms.bytes(),
                       hipMemcpyDeviceToHost),
             "proposal dictionary energy");
-      if (!std::all_of(energy.begin(), energy.end(),
-                       [](float e) { return std::isfinite(e); }))
-        throw std::runtime_error("nonfinite proposal dictionary row");
-      std::nth_element(
-          ids.begin(), ids.begin() + head_rows, ids.end(), [&](int a, int b) {
-            return energy[a] == energy[b] ? a < b : energy[a] > energy[b];
-          });
-      ids.resize(head_rows);
-      std::sort(ids.begin(), ids.end());
     }
+    const auto ids =
+        core::speculative::SelectDraftVocabulary(vocab, head_rows, energy);
     head_ids = Copy<int>(ids);
     size_t bytes = ids.size() * sizeof(int);
     if (!head_bf16) {

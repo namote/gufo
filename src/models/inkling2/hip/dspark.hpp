@@ -9,8 +9,9 @@
 
 namespace gufo::models::inkling2::dsp {
 
-inline constexpr int kEmbd = 2304, kQ = 3072, kKV = 1024, kHead = 128,
-                     kHeads = 24, kKvHeads = 8, kFf = 9216, kRank = 256,
+inline constexpr int kEmbd = 2304, kQ = 3072, kKV = 1024,
+                     kHead = kProposalHeadWidth, kHeads = kProposalHeads,
+                     kKvHeads = 8, kFf = 9216, kRank = 256,
                      kJoint = 2 * kRank + 2 * kEmbd,  // 5120
     kFeat = 4, kLayers = kDraftLayers;
 
@@ -70,11 +71,10 @@ struct AttnArgs {
   int first;        // first injected context position
   float* ws;        // split workspace
   _Float16* out16;  // may be null
-  int nsplits = 32;
+  int nsplits{};
   float* out = nullptr;  // F32 [8][3072] (the BF16 o projection's input)
 };
-inline constexpr int kAttnSplits = 32;
-void Attn(hipStream_t s, const AttnArgs& a);
+void Attn(hipStream_t s, AttnArgs a, unsigned position);
 
 /// x += y; h = rms_norm(x) * w (F32 and F16 copies), rows [0, n).
 void AddNorm(hipStream_t s, float* x, const float* y, const float* w, float* h,

@@ -311,6 +311,11 @@ is created when its first kernel moves in:
 
 The DSpark Markov state update and low-rank score projection stay with their
 only consumer until another family needs those operations.
+The appended attention shape binds its split budget and scratch from the
+same registration. The draft vocabulary selector ranks dictionary rows
+with stable token-ID ties and returns the chosen IDs in token order.
+Inkling's batched decode admits the resident convolution layout as a whole,
+and its projection and expert rules use their operand shapes independently.
 ## 5. One add-term contract
 
 LoRA, steering and abliteration all change a row `y` through a few
@@ -499,7 +504,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, attention split and shortlist policies, runner scheduling and framing, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, packed verification receipts, in-pass checkpoint leases, and component cache codecs are in use. |
+| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, runner scheduling and framing, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, registered draft attention shape and vocabulary selection, packed verification receipts, in-pass checkpoint leases, and component cache codecs are in use. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived

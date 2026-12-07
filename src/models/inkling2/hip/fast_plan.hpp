@@ -15,8 +15,24 @@
 
 #include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/moe/formats.hpp"
+#include "src/models/inkling2/config.hpp"
 
 namespace gufo::models::inkling2::fast {
+
+// Global convolution histories pack K, V, attention and FFN channels
+// in that order. The fast kernels bind their residual row stride from it.
+inline constexpr int kDecodeKvStride = kKvRowBytes / sizeof(std::uint16_t);
+inline constexpr int kDecodeConvChannels =
+    kConvBytesPerVisit / (3 * sizeof(float));
+inline constexpr int kDecodeHiddenStride =
+    (kDecodeConvChannels - 2 * kDecodeKvStride) / 2;
+
+[[nodiscard]] constexpr bool FitsDecodeHistory(int hidden) {
+  // The two residual planes and the K/V planes must fill the resident row.
+  return hidden > 0 && (2 * std::int64_t{hidden} + 2 * kDecodeKvStride) *
+                               (3 * sizeof(float)) ==
+                           kConvBytesPerVisit;
+}
 
 /// ggml type ids the plan distinguishes (the values stored in a GGUF).
 inline constexpr int kPlanF32 = 0, kPlanF16 = 1, kPlanQ8_0 = 8, kPlanBF16 = 30,
@@ -70,11 +86,7 @@ struct DecodePlan {
   DecodePlan p{};
   p.layer.resize(layers.size());
   namespace moe = ::gufo::hip::moe;
-  // The batched attention/controller layout still uses the model's hidden
-  // stride.
-  const bool batch_hidden = n_embd == 2304;
-  bool all =
-      batch_hidden && !layers.empty() && layers.size() == physical_layers;
+  bool all = !layers.empty() && layers.size() == physical_layers;
   for (std::size_t il = 0; il < layers.size(); ++il) {
     const LayerTypes& t = layers[il];
     LayerPlan& f = p.layer[il];
@@ -89,10 +101,8 @@ struct DecodePlan {
                                  dense(t.gate), dense(t.rel)};
     f.proj = std::ranges::all_of(
         projections, &families::decoder::ResidentProjectionRows::packed);
-    f.bproj =
-        batch_hidden &&
-        std::ranges::all_of(
-            projections, &families::decoder::ResidentProjectionRows::widened);
+    f.bproj = std::ranges::all_of(
+        projections, &families::decoder::ResidentProjectionRows::widened);
     const auto writer = dense(t.out);
     f.oproj = writer.packed;
     f.boproj = writer.widened;
@@ -115,8 +125,9 @@ struct DecodePlan {
   const auto head = families::decoder::BindResidentProjection(
       static_cast<core::GgmlType>(output), 1, n_embd);
   p.head_fast = head.packed;
-  p.head_bf16 = head.widened && batch_hidden;
-  p.batch_capable = all && (p.head_fast || p.head_bf16);
+  p.head_bf16 = head.widened;
+  p.batch_capable =
+      all && (p.head_fast || p.head_bf16) && FitsDecodeHistory(n_embd);
   return p;
 }
 
