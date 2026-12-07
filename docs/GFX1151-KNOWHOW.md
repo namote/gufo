@@ -7037,7 +7037,7 @@ Projected saving is 8 ms in the serial trace. GPU timing is pending.
 
 In the matched GGUF P16/N64 trace, shared RowGemm is 1,711.5 ms
 against about 1,616 ms for the three control row kernels combined.
-The packed row product issues two iterations per singleton strip.
+The packed row product issues two strips per singleton loop iteration.
 The plain singleton ISA has eight global loads before the first wait,
 up from four. The loop still traverses K in the same order and
 handles the already-prefetched strip through the same contraction.
@@ -7051,3 +7051,16 @@ bound plus 42 prefetched and ordinary singleton comparisons. The
 singleton pairs with the same inputs also matched bit for bit.
 Projected saving is 15 ms of the serial trace. Verify the three
 outputs and the fused HC control against the immediate parent.
+
+### 10m Fused GDN singleton convolution
+
+The GGUF P16/N64 trace shows 66.223 → 89.749 ms in 2,304 fused
+GDN launches against `1700ab736`. A decode kernel already instantiated
+for a singleton alpha/beta projection supplies that known count to its
+shared convolution. This removes the token loop and snapshot branch
+from the singleton's convolution, with the same recurrence launch.
+Calls without a fused projection and wider calls retain their runtime
+loop. The locked F16-projection, F32-state kernel shrinks from 15,256
+to 14,904 bytes with unchanged 120 VGPR, 79 SGPR and zero scratch.
+An independent FP32 convolution check covered 14,562 output values
+and their history and rollback writes. Projected saving is 2 ms.

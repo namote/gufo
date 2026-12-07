@@ -545,7 +545,6 @@ __global__ void GdnEpilogueKernel(const float* raw, const float* z,
   const std::size_t num_blocks = (static_cast<std::size_t>(v_heads) * d) / 32;
 #pragma unroll
   for (std::uint32_t r = 0; r < per_lane; ++r) {
-    const std::uint32_t i = r * warpSize + lane;
     const float n = values[r];
     const std::size_t kb = ((head * d) + (r * warpSize)) / 32;
     ::gufo::hip::StoreQ8PayloadLane(out_q8, num_blocks, tok, kb, lane,
@@ -654,14 +653,15 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   }
 
   if (block < conv_blocks) {
-    const hip::recurrent::ConvRows rows{
+    const auto count = ab_tokens == 1 ? 1u : n_tokens;
+    const ConvRows rows{
         qkv,        conv_state,
         conv_out,   conv_state,
-        n_tokens,   channels,
+        count,      channels,
         qkv_stride, channels,
         false,      conv_snapshots.At(0) ? conv_snapshots.device : nullptr};
-    hip::recurrent::ConvolveChannel<false>(
-        rows, conv_w, block * kThreads + threadIdx.x, 0, n_tokens);
+    ConvolveChannel<false>(rows, conv_w, block * kThreads + threadIdx.x, 0,
+                           count);
     FusedDone(&st->done[0]);
     return;
   }
