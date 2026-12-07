@@ -144,6 +144,13 @@ __device__ __forceinline__ float XorLane(float v, int offset) {
   return __builtin_bit_cast(float, XorLane(__builtin_bit_cast(int, v), offset));
 }
 
+__device__ __forceinline__ float WaveSum(float sum) {
+#pragma unroll
+  for (int step = 16; step; step >>= 1)
+    sum += XorLane(sum, step);
+  return sum;
+}
+
 __device__ __forceinline__ Q8Sample QuantizeQ8WaveLane(float value) {
   float maximum = fabsf(value);
   for (int offset = 16; offset > 0; offset >>= 1)

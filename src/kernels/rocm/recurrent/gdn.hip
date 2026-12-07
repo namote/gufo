@@ -24,7 +24,6 @@ using attention::FusedWait;
 using attention::kThreads;
 using attention::ProjectRow;
 using attention::SigmoidF;
-using attention::WaveSum;
 using w8a8::Materialize;
 using w8a8::QuantizeQ8_1Lane;
 

@@ -40,7 +40,7 @@ __device__ __forceinline__ float SoftplusF(float x) {
 using ::gufo::hip::XorLane;
 using hip::activation::SiluF;
 
-using hip::attention::WaveSum;
+using hip::WaveSum;
 
 using hip::attention::BlockMax;
 using hip::attention::BlockSum;

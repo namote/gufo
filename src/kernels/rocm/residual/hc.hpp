@@ -10,7 +10,6 @@ namespace gufo::hip::residual {
 using activation::SigmoidF;
 using attention::BlockSum;
 using attention::kThreads;
-using attention::WaveSum;
 using exl3::Exl3InputSlabs;
 using quant::exl3::Exl3PrefillMoeRows;
 using w8a8::Materialize;

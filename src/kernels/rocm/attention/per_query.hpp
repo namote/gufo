@@ -7,13 +7,6 @@
 
 namespace gufo::hip::attention {
 
-__device__ __forceinline__ float WaveSum(float sum) {
-#pragma unroll
-  for (int step = 16; step; step >>= 1)
-    sum += gufo::hip::XorLane(sum, step);
-  return sum;
-}
-
 // One wave keeps its query and value numerator in registers. The map
 // supplies absolute key bounds, cache addressing and the score epilogue.
 template<unsigned Width, class Map>
