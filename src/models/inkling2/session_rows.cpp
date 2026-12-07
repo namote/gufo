@@ -159,22 +159,20 @@ std::size_t Session::mapped_pages() const {
   return state_ ? state_->mapped_pages() : 0;
 }
 
-// ---- SessionStateAccess: global rows ---------------------------------------
+// ---- session slot: global rows ---------------------------------------
 
-mem::Region* SessionStateAccess::GlobalRegion(const Session& s,
-                                              std::uint32_t visit, bool value) {
+mem::Region* Session::GlobalRegion(std::uint32_t visit, bool value) const {
   const std::size_t i = std::size_t{visit} * 2 + (value ? 1 : 0);
-  return i < s.stream_regions_.size() ? s.stream_regions_[i].get() : nullptr;
+  return i < stream_regions_.size() ? stream_regions_[i].get() : nullptr;
 }
 
-bool SessionStateAccess::DemandMapped(const Session& s) {
-  return !s.regions_.empty() && s.regions_.front()->demand_mapped();
+bool Session::DemandMapped() const {
+  return !regions_.empty() && regions_.front()->demand_mapped();
 }
 
-void SessionStateAccess::GlobalRowsOut(const Session& s, std::uint32_t visit,
-                                       bool value, cache::Rows first,
-                                       cache::Rows end, std::byte* dst) {
-  const auto* region = GlobalRegion(s, visit, value);
+void Session::GlobalRowsOut(std::uint32_t visit, bool value, cache::Rows first,
+                            cache::Rows end, std::byte* dst) const {
+  const auto* region = GlobalRegion(visit, value);
   if (region == nullptr)
     throw std::invalid_argument("inkling2: no global rows for the visit");
   std::string error;
@@ -182,10 +180,9 @@ void SessionStateAccess::GlobalRowsOut(const Session& s, std::uint32_t visit,
     Fail("rows out", error);
 }
 
-void SessionStateAccess::GlobalRowsIn(Session& s, std::uint32_t visit,
-                                      bool value, cache::Rows first,
-                                      cache::Rows end, const std::byte* src) {
-  auto* region = GlobalRegion(s, visit, value);
+void Session::GlobalRowsIn(std::uint32_t visit, bool value, cache::Rows first,
+                           cache::Rows end, const std::byte* src) {
+  auto* region = GlobalRegion(visit, value);
   if (region == nullptr)
     throw std::invalid_argument("inkling2: no global rows for the visit");
   std::string error;
@@ -193,40 +190,21 @@ void SessionStateAccess::GlobalRowsIn(Session& s, std::uint32_t visit,
     Fail("rows in", error);
 }
 
-cache::Adapter::RetainedRows SessionStateAccess::RetainRows(Session& s,
-                                                            std::uint32_t visit,
-                                                            bool value,
-                                                            cache::Rows first,
-                                                            cache::Rows end) {
-  auto* region = GlobalRegion(s, visit, value);
-  if (region == nullptr || end > s.position_)
+cache::Adapter::RetainedRows Session::RetainRows(std::uint32_t visit,
+                                                 bool value, cache::Rows first,
+                                                 cache::Rows end) {
+  auto* region = GlobalRegion(visit, value);
+  if (region == nullptr || end > position_)
     return {};
   auto retained = region->Retain(first, end);
   return {std::move(retained.owner), retained.bytes};
 }
 
-bool SessionStateAccess::FinishRestore(Session& s, std::string* error) {
-  return s.FinishRestore(error);
-}
-
-void SessionStateAccess::AbortRestore(Session& s) noexcept {
-  s.AbortRestore();
-}
-
-void SessionStateAccess::ReleaseRows(Session& s) noexcept {
-  s.ReleaseRows();
-}
-
-// ---- SessionStateAccess: KVarN records
+// ---- session slot: KVarN records
 // ---------------------------------------
 
-::gufo::hip::KvarnTail SessionStateAccess::KvarnTailOf(const Session& s) {
-  return s.kvarn_tail_;
-}
-
-void SessionStateAccess::SetKvarnTail(Session& s,
-                                      const ::gufo::hip::KvarnTail& tail) {
-  s.kvarn_tail_ = tail;
+void Session::SetKvarnTail(const ::gufo::hip::KvarnTail& tail) {
+  kvarn_tail_ = tail;
 }
 
 namespace {
@@ -247,47 +225,46 @@ void ForEachRecordRun(const KvarnFormat& f, cache::Rows first, cache::Rows end,
 
 }  // namespace
 
-void SessionStateAccess::KvarnRecordsOut(const Session& s, std::uint32_t visit,
-                                         cache::Rows first, cache::Rows end,
-                                         std::byte* dst) {
-  const auto* region = GlobalRegion(s, visit, false);
-  if (region == nullptr || !IsKvarn(s.kv_))
+void Session::KvarnRecordsOut(std::uint32_t visit, cache::Rows first,
+                              cache::Rows end, std::byte* dst) const {
+  const auto* region = GlobalRegion(visit, false);
+  if (region == nullptr || !IsKvarn(kv_))
     throw std::invalid_argument("inkling2: no KVarN records for the visit");
   std::string error;
   ForEachRecordRun(
-      s.kvarn_, first, end,
+      kvarn_, first, end,
       [&](std::size_t a, std::size_t b, cache::Rows r0, cache::Rows) {
-        if (!region->ReadRows(a, b, dst + (r0 - first) * s.kvarn_.group_bytes,
+        if (!region->ReadRows(a, b, dst + (r0 - first) * kvarn_.group_bytes,
                               &error))
           Fail("records out", error);
       });
 }
 
-void SessionStateAccess::KvarnRecordsIn(Session& s, std::uint32_t visit,
-                                        cache::Rows first, cache::Rows end,
-                                        const std::byte* src) {
-  auto* region = GlobalRegion(s, visit, false);
-  if (region == nullptr || !IsKvarn(s.kv_))
+void Session::KvarnRecordsIn(std::uint32_t visit, cache::Rows first,
+                             cache::Rows end, const std::byte* src) {
+  auto* region = GlobalRegion(visit, false);
+  if (region == nullptr || !IsKvarn(kv_))
     throw std::invalid_argument("inkling2: no KVarN records for the visit");
   std::string error;
   ForEachRecordRun(
-      s.kvarn_, first, end,
+      kvarn_, first, end,
       [&](std::size_t a, std::size_t b, cache::Rows r0, cache::Rows) {
-        if (!region->Load(a, b, src + (r0 - first) * s.kvarn_.group_bytes,
+        if (!region->Load(a, b, src + (r0 - first) * kvarn_.group_bytes,
                           &error))
           Fail("records in", error);
       });
 }
 
-cache::Adapter::RetainedRows SessionStateAccess::KvarnRetainRecords(
-    Session& s, std::uint32_t visit, cache::Rows first, cache::Rows end) {
-  auto* region = GlobalRegion(s, visit, false);
-  if (region == nullptr || !IsKvarn(s.kv_) || first >= end ||
-      end > KvarnRecordRows(s.position_) ||
-      first / s.kvarn_.groups_per_page != (end - 1) / s.kvarn_.groups_per_page)
+cache::Adapter::RetainedRows Session::KvarnRetainRecords(std::uint32_t visit,
+                                                         cache::Rows first,
+                                                         cache::Rows end) {
+  auto* region = GlobalRegion(visit, false);
+  if (region == nullptr || !IsKvarn(kv_) || first >= end ||
+      end > KvarnRecordRows(position_) ||
+      first / kvarn_.groups_per_page != (end - 1) / kvarn_.groups_per_page)
     return {};
-  auto retained = region->Retain(KvarnRecordSubRow(s.kvarn_, first),
-                                 KvarnSubRowsFor(s.kvarn_, end));
+  auto retained = region->Retain(KvarnRecordSubRow(kvarn_, first),
+                                 KvarnSubRowsFor(kvarn_, end));
   return {std::move(retained.owner), retained.bytes};
 }
 

@@ -114,89 +114,71 @@ void MaskKvarnPlane(std::uint64_t position, std::size_t offset,
 }
 
 // ---------------------------------------------------------------------------------------------
-// SessionStateAccess, host part: the frontier, hooks and stream geometry. The
+// session slot, host part: the frontier, hooks and stream geometry. The
 // copies are in state_access.cpp (HIP).
 
-SessionStateAccess::Stream SessionStateAccess::RowStream(const Session& s,
-                                                         std::uint32_t visit,
-                                                         bool value) {
-  if (visit >= s.slots_.size()) {
-    const std::uint32_t l = visit - s.slots_.size();
-    if (l >= kDraftLayers || s.draft_.k[l] == nullptr)
+Session::Stream Session::RowStream(std::uint32_t visit, bool value) const {
+  if (visit >= slots_.size()) {
+    const std::uint32_t l = visit - slots_.size();
+    if (l >= kDraftLayers || draft_.k[l] == nullptr)
       throw std::invalid_argument("inkling2: no drafter layer for the visit");
-    return {value ? s.draft_.v[l] : s.draft_.k[l], s.draft_.cap[l],
+    return {value ? draft_.v[l] : draft_.k[l], draft_.cap[l],
             !Drafter::WindowLayer(static_cast<int>(l))};
   }
-  const auto& sl = s.slots_.at(visit);
+  const auto& sl = slots_.at(visit);
   return {value ? sl.v : sl.k, sl.rows, sl.global};
 }
 
-std::size_t SessionStateAccess::Position(const Session& s) {
-  return s.position_;
+bool Session::Global(std::uint32_t v) const {
+  return RowStream(v, false).global;
 }
 
-bool SessionStateAccess::Global(const Session& s, std::uint32_t v) {
-  return RowStream(s, v, false).global;
-}
-
-bool SessionStateAccess::HasLogits(const Session& s) {
-  return s.logits_stale_ || !s.logits_.empty();
-}
-
-std::span<const std::byte> SessionStateAccess::RowsView(const Session& s,
-                                                        std::uint32_t visit,
-                                                        bool value,
-                                                        cache::Rows first,
-                                                        cache::Rows end) {
-  const auto sl = RowStream(s, visit, value);
+std::span<const std::byte> Session::RowsView(std::uint32_t visit, bool value,
+                                             cache::Rows first,
+                                             cache::Rows end) const {
+  const auto sl = RowStream(visit, value);
   // A demand-mapped session address can take another page under
   // copy-on-write: the cache retains pages instead (RetainRows).
-  if (!sl.global || first > end || end > sl.rows || DemandMapped(s))
+  if (!sl.global || first > end || end > sl.rows || DemandMapped())
     return {};
   const auto* base = static_cast<const std::byte*>(sl.base);
   return {base + first * kKvRowBytes, (end - first) * kKvRowBytes};
 }
 
-void SessionStateAccess::SetFrontier(Session& s, std::size_t position,
-                                     const float* logits, std::size_t n) {
-  s.RestoreFrontier(static_cast<std::uint32_t>(position));
-  // The DSpark context of a shorter prefix stays valid; a restore (RowsIn /
-  // ConvVisitIn) already dropped it.
-  s.draft_.valid = std::min(s.draft_.valid, position);
-  if (s.draft_.first > s.draft_.valid)
-    s.draft_.first = s.draft_.valid = 0;
-  if (logits != nullptr)
-    s.logits_.assign(logits, logits + n);
-  else
-    s.logits_.clear();
-  s.logits_stale_ = false;
+void Session::SetFrontier(std::size_t position, std::vector<float> logits) {
+  RestoreFrontier(static_cast<std::uint32_t>(position));
+  draft_.valid = std::min(draft_.valid, position);
+  if (draft_.first > draft_.valid)
+    draft_.first = draft_.valid = 0;
+  logits_ = std::move(logits);
+  logits_stale_ = false;
 }
 
-void SessionStateAccess::SetHooks(Session& s, SessionHooks* h) {
-  s.hooks_ = h;
+void Session::SetHooks(SessionHooks* h) {
+  hooks_ = h;
 }
 
-void SessionStateAccess::DraftOut(const Session& s, StateMeta& m) {
-  if (s.draft_.f == nullptr)
+void Session::DraftOut(StateMeta& m) const {
+  if (draft_.f == nullptr)
     return;
-  m.draft_first = s.draft_.first;
-  m.draft_valid = s.draft_.valid;
-  m.draft_f_pos = s.draft_.f_pos;
+  m.draft_first = draft_.first;
+  m.draft_valid = draft_.valid;
+  m.draft_f_pos = draft_.f_pos;
 }
 
-void SessionStateAccess::DraftIn(Session& s, const StateMeta& m) {
+void Session::DraftIn(const StateMeta& m) {
   // Only a context that reaches the frontier: rows a window still holds and
   // the Markov vector of the last token. Anything else restarts at the
   // frontier, as before.
-  s.draft_.first = s.draft_.valid = 0;
-  s.draft_.f_pos = static_cast<std::size_t>(-1);
-  if (s.draft_.f == nullptr || m.draft_valid != s.position_ ||
-      m.draft_first > m.draft_valid || s.position_ == 0 ||
-      m.draft_f_pos != s.position_ - 1)
+  draft_.first = draft_.valid = 0;
+  draft_.f_pos = static_cast<std::size_t>(-1);
+  if (draft_.f == nullptr || m.draft_valid != position_ ||
+      m.draft_first > m.draft_valid || position_ == 0 ||
+      m.draft_f_pos != position_ - 1)
     return;
-  s.draft_.first = static_cast<std::size_t>(m.draft_first);
-  s.draft_.valid = static_cast<std::size_t>(m.draft_valid);
-  s.draft_.f_pos = static_cast<std::size_t>(m.draft_f_pos);
+  draft_.first = static_cast<std::size_t>(m.draft_first);
+  draft_.valid = static_cast<std::size_t>(m.draft_valid);
+  draft_.f_pos = static_cast<std::size_t>(m.draft_f_pos);
 }
 
 }  // namespace gufo::models::inkling2

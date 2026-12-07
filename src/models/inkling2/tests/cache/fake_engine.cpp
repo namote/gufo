@@ -1,5 +1,5 @@
 // Host-memory definitions of the Engine/Session members the cache adapter
-// uses and of SessionStateAccess's copies (see fake_engine.hpp). Linked
+// uses and of session slot's copies (see fake_engine.hpp). Linked
 // instead of engine.cpp and state_access.cpp.
 #include "src/models/inkling2/tests/cache/fake_engine.hpp"
 
@@ -407,14 +407,13 @@ void Engine::Decode(Session& s, std::int32_t token) {
   Forward(s, one, {}, nullptr, {}, {}, {});
 }
 
-// ---- SessionStateAccess copies (state_access.cpp on the GPU) ----
+// ---- session slot copies (state_access.cpp on the GPU) ----
 
-void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
-                                 bool value, cache::Rows first, cache::Rows end,
-                                 std::byte* dst) {
-  const auto sl = RowStream(s, visit, value);
+void Session::RowsOut(std::uint32_t visit, bool value, cache::Rows first,
+                      cache::Rows end, std::byte* dst) const {
+  const auto sl = RowStream(visit, value);
   if (sl.global) {
-    GlobalRowsOut(s, visit, value, first, end, dst);
+    GlobalRowsOut(visit, value, first, end, dst);
     return;
   }
   const auto* base = static_cast<const std::byte*>(sl.base);
@@ -426,16 +425,15 @@ void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
       });
 }
 
-void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
-                                cache::Rows first, cache::Rows end,
-                                const std::byte* src) {
-  s.draft_.valid = 0;
-  s.draft_.first = 0;
+void Session::RowsIn(std::uint32_t visit, bool value, cache::Rows first,
+                     cache::Rows end, const std::byte* src) {
+  draft_.valid = 0;
+  draft_.first = 0;
   if (g_fail_load.exchange(false))
     throw std::runtime_error("inkling2 fake: injected load failure");
-  const auto sl = RowStream(s, visit, value);
+  const auto sl = RowStream(visit, value);
   if (sl.global) {
-    GlobalRowsIn(s, visit, value, first, end, src);
+    GlobalRowsIn(visit, value, first, end, src);
     return;
   }
   auto* base = static_cast<std::byte*>(sl.base);
@@ -447,15 +445,10 @@ void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
       });
 }
 
-void SessionStateAccess::PrepareRestore(Session& s, std::size_t rows) {
-  s.PrepareRestore(rows);
-}
-
-void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
-                                       std::size_t offset, std::size_t n,
-                                       std::byte* dst) {
-  const auto& sl = s.slots_.at(visit);
-  if (!IsKvarn(s.kv_) || !sl.global || offset > kKvarnPlaneStateBytes ||
+void Session::KvarnPlaneOut(std::uint32_t visit, std::size_t offset,
+                            std::size_t n, std::byte* dst) const {
+  const auto& sl = slots_.at(visit);
+  if (!IsKvarn(kv_) || !sl.global || offset > kKvarnPlaneStateBytes ||
       n > kKvarnPlaneStateBytes - offset)
     throw std::invalid_argument("inkling2: invalid KVarN plane capture");
   for (std::size_t done = 0; done < n;) {
@@ -468,13 +461,12 @@ void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
                 piece);
     done += piece;
   }
-  MaskKvarnPlane(s.position_, offset, {dst, n});
+  MaskKvarnPlane(position_, offset, {dst, n});
 }
 
-void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,
-                                      const std::byte* src) {
-  const auto& sl = s.slots_.at(visit);
-  if (!IsKvarn(s.kv_) || !sl.global)
+void Session::KvarnPlaneIn(std::uint32_t visit, const std::byte* src) {
+  const auto& sl = slots_.at(visit);
+  if (!IsKvarn(kv_) || !sl.global)
     throw std::invalid_argument("inkling2: invalid KVarN plane restore");
   if (g_fail_load.exchange(false))
     throw std::runtime_error("inkling2 fake: injected load failure");
@@ -482,37 +474,32 @@ void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,
   std::memcpy(sl.v, src + kKvarnPlaneBytes, kKvarnPlaneBytes);
 }
 
-void SessionStateAccess::DeviceBytesOut(const void* src, std::size_t n,
-                                        std::byte* dst) {
+void Session::DeviceBytesOut(const void* src, std::size_t n, std::byte* dst) {
   std::memcpy(dst, src, n);
 }
 
-void SessionStateAccess::ConvVisitOut(const Session& s, std::uint32_t visit,
-                                      std::size_t inner, std::size_t n,
-                                      std::byte* dst) {
-  std::memcpy(
-      dst, reinterpret_cast<const std::byte*>(s.slots_.at(visit).conv) + inner,
-      n);
+void Session::ConvVisitOut(std::uint32_t visit, std::size_t inner,
+                           std::size_t n, std::byte* dst) const {
+  std::memcpy(dst,
+              reinterpret_cast<const std::byte*>(slots_.at(visit).conv) + inner,
+              n);
 }
 
-void SessionStateAccess::ConvVisitIn(Session& s, std::uint32_t visit,
-                                     std::size_t inner, std::size_t n,
-                                     const std::byte* src) {
-  s.draft_.valid = 0;
-  s.draft_.first = 0;
+void Session::ConvVisitIn(std::uint32_t visit, std::size_t inner, std::size_t n,
+                          const std::byte* src) {
+  draft_.valid = 0;
+  draft_.first = 0;
   if (g_fail_load.exchange(false))
     throw std::runtime_error("inkling2 fake: injected load failure");
-  std::memcpy(reinterpret_cast<std::byte*>(s.slots_.at(visit).conv) + inner,
-              src, n);
+  std::memcpy(reinterpret_cast<std::byte*>(slots_.at(visit).conv) + inner, src,
+              n);
 }
 
-void SessionStateAccess::DraftFOut(const Session&, std::size_t, std::size_t,
-                                   std::byte*) {
+void Session::DraftFOut(std::size_t, std::size_t, std::byte*) const {
   throw std::invalid_argument("inkling2: no drafter state to capture");
 }
 
-void SessionStateAccess::DraftFIn(Session&, std::size_t, std::size_t,
-                                  const std::byte*) {
+void Session::DraftFIn(std::size_t, std::size_t, const std::byte*) {
   throw std::invalid_argument("inkling2: no drafter state to restore");
 }
 
@@ -527,7 +514,7 @@ std::shared_ptr<Engine> CreateFakeEngine(const FakeEngineOptions& options) {
 }
 
 std::uint64_t ContinuationDigest(const Session& s) {
-  const std::size_t pos = SessionStateAccess::Position(s);
+  const std::size_t pos = s.position();
   std::uint64_t h = Mix(0, pos);
   const auto fold = [&](const std::byte* data, std::size_t bytes) {
     for (std::size_t i = 0; i + 8 <= bytes; i += 8) {
@@ -541,24 +528,23 @@ std::uint64_t ContinuationDigest(const Session& s) {
   std::vector<std::byte> buffer;
   for (std::uint32_t v = 0; v < kVisits; ++v) {
     buffer.resize(kConvBytesPerVisit);
-    SessionStateAccess::ConvVisitOut(s, v, 0, buffer.size(), buffer.data());
+    s.ConvVisitOut(v, 0, buffer.size(), buffer.data());
     fold(buffer.data(), buffer.size());
-    const bool global = SessionStateAccess::Global(s, v);
+    const bool global = s.Global(v);
     if (global && IsKvarn(s.kv_type())) {
       const auto& f = KvarnFormatOf(s.kv_type());
       buffer.resize(KvarnRecordRows(pos) * f.group_bytes);
-      SessionStateAccess::KvarnRecordsOut(s, v, 0, KvarnRecordRows(pos),
-                                          buffer.data());
+      s.KvarnRecordsOut(v, 0, KvarnRecordRows(pos), buffer.data());
       fold(buffer.data(), buffer.size());
       buffer.resize(kKvarnPlaneStateBytes);
-      SessionStateAccess::KvarnPlaneOut(s, v, 0, buffer.size(), buffer.data());
+      s.KvarnPlaneOut(v, 0, buffer.size(), buffer.data());
       fold(buffer.data(), buffer.size());
       continue;
     }
     const cache::Rows first = global ? 0 : WindowFirstRow(pos);
     buffer.resize((pos - first) * kKvRowBytes);
     for (const bool value : {false, true}) {
-      SessionStateAccess::RowsOut(s, v, value, first, pos, buffer.data());
+      s.RowsOut(v, value, first, pos, buffer.data());
       fold(buffer.data(), buffer.size());
     }
   }

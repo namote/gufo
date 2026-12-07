@@ -28,6 +28,7 @@ class SessionState;
 class StatePages;
 }  // namespace gufo::mem
 
+#include "src/cache/adapter.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/core/text/decoder_submission.hpp"
@@ -50,7 +51,7 @@ class Engine;
 /// execution for that context bucket and width (a failed capture is not
 /// retried).
 std::shared_mutex& CaptureGate();
-class SessionStateAccess;  // state_layout.hpp (cache layer)
+struct StateMeta;
 
 // ---- session/cache layer <-> engine
 // ------------------------------------------
@@ -153,11 +154,58 @@ public:
   /// Rows backed past a frontier: one prefill key tile.
   static constexpr std::size_t kKvMarginRows = 64;
 
+  // Model slot codecs and the CPU state backend.
+  [[nodiscard]] bool Global(std::uint32_t visit) const;
+  void RowsOut(std::uint32_t visit, bool value, cache::Rows first,
+               cache::Rows end, std::byte* dst) const;
+  void RowsIn(std::uint32_t visit, bool value, cache::Rows first,
+              cache::Rows end, const std::byte* src);
+  void ConvVisitOut(std::uint32_t visit, std::size_t inner, std::size_t n,
+                    std::byte* dst) const;
+  void ConvVisitIn(std::uint32_t visit, std::size_t inner, std::size_t n,
+                   const std::byte* src);
+  void SetHooks(SessionHooks*);
+  void SetKvarnTail(const ::gufo::hip::KvarnTail& tail);
+  void KvarnRecordsOut(std::uint32_t visit, cache::Rows first, cache::Rows end,
+                       std::byte* dst) const;
+  void KvarnRecordsIn(std::uint32_t visit, cache::Rows first, cache::Rows end,
+                      const std::byte* src);
+  [[nodiscard]] cache::Adapter::RetainedRows KvarnRetainRecords(
+      std::uint32_t visit, cache::Rows first, cache::Rows end);
+  void KvarnPlaneOut(std::uint32_t visit, std::size_t offset, std::size_t n,
+                     std::byte* dst) const;
+  void KvarnPlaneIn(std::uint32_t visit, const std::byte* src);
+  void DraftOut(StateMeta& meta) const;
+  void DraftFOut(std::size_t inner, std::size_t n, std::byte* dst) const;
+  void DraftFIn(std::size_t inner, std::size_t n, const std::byte* src);
+  void DraftIn(const StateMeta& meta);
+  [[nodiscard]] std::span<const std::byte> RowsView(std::uint32_t visit,
+                                                    bool value,
+                                                    cache::Rows first,
+                                                    cache::Rows end) const;
+  [[nodiscard]] cache::Adapter::RetainedRows RetainRows(std::uint32_t visit,
+                                                        bool value,
+                                                        cache::Rows first,
+                                                        cache::Rows end);
+  static void DeviceBytesOut(const void* src, std::size_t n, std::byte* dst);
+  void SetFrontier(std::size_t position, std::vector<float> logits);
+
 private:
   void PrepareAppend(std::size_t count, bool prefill = false);
+  [[nodiscard]] mem::Region* GlobalRegion(std::uint32_t visit,
+                                          bool value) const;
+  [[nodiscard]] bool DemandMapped() const;
+  void GlobalRowsOut(std::uint32_t visit, bool value, cache::Rows first,
+                     cache::Rows end, std::byte* dst) const;
+  void GlobalRowsIn(std::uint32_t visit, bool value, cache::Rows first,
+                    cache::Rows end, const std::byte* src);
+  struct Stream {
+    void* base;
+    std::size_t rows;
+    bool global;
+  };
+  Stream RowStream(std::uint32_t visit, bool value) const;
   friend class Engine;
-  friend class SessionStateAccess;  // export/import of the per-visit
-                                    // state
   Session(std::size_t visits, std::size_t draft_layers);
   SessionHooks* hooks_ = nullptr;
   friend struct core::plan::PassFrame;

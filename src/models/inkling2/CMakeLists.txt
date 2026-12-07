@@ -36,7 +36,7 @@ if (ENGINE_ENABLE_HIP)
   add_library(gufo_inkling2_hip STATIC
     engine.cpp
     state_access.cpp
-    cache_adapter.cpp
+    session_cache.cpp
     dspark.cpp
     vision/vision_image.cpp
     hip/kernels.hip
@@ -123,7 +123,7 @@ if (BUILD_TESTING)
     tests/cache/cache_tree_test.cpp
     tests/cache/fake_engine.cpp
     tests/cache/memfd_pages.cpp
-    cache_adapter.cpp)
+    session_cache.cpp)
   target_link_libraries(inkling2_cache_tree_test PRIVATE gufo_inkling2
     gufo_cache_fake gufo_core gufo_logging)
   target_include_directories(inkling2_cache_tree_test PRIVATE

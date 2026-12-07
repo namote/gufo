@@ -40,8 +40,8 @@
 #include <vector>
 
 #include "src/ext/session_state.hpp"
-#include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/engine.hpp"
+#include "src/models/inkling2/session_cache.hpp"
 
 namespace i2 = gufo::models::inkling2;
 namespace gc = gufo::cache;
@@ -56,7 +56,7 @@ public:
 
 struct CountingGuard final : gc::MutationGuard {
   std::size_t overwrites = 0, releases = 0, resets = 0, reentrant_captures = 0;
-  i2::Inkling2CacheAdapter* adapter = nullptr;
+  i2::SessionCache* adapter = nullptr;
   gc::Slot* slot = nullptr;
   bool capture_inside = false;
   void BeforeOverwrite(gc::ComponentId id, gc::Rows first,
@@ -105,7 +105,7 @@ struct Checkpoint {
     }                                                                        \
   } while (0)
 
-Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
+Checkpoint Capture(i2::SessionCache& a, gc::Slot& slot) {
   NullStream st;
   Checkpoint cp;
   cp.positions = a.Positions(slot);
@@ -145,8 +145,7 @@ Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
   return cp;
 }
 
-void Restore(i2::Inkling2CacheAdapter& a, gc::Slot& slot,
-             const Checkpoint& cp) {
+void Restore(i2::SessionCache& a, gc::Slot& slot, const Checkpoint& cp) {
   NullStream st;
   a.BeginRestore(slot, cp.positions);
   const auto comps = a.Components();
@@ -308,7 +307,7 @@ int main(int argc, char** argv) {
   }
 
   CountingGuard guard;
-  gufo::models::inkling2::Inkling2CacheAdapter adapter(
+  gufo::models::inkling2::SessionCache adapter(
       std::shared_ptr<i2::Engine>(std::move(engine)),
       gc::Identity{'t', 'e', 's', 't'}, false, i2::Engine::kUbatch);
   auto& eng = *adapter.engine_for_test();

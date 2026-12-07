@@ -1,4 +1,4 @@
-// SessionStateAccess (state_layout.hpp): the HIP copies of a Session's state
+// session slot (state_layout.hpp): the HIP copies of a Session's state
 // for the cache adapter. The host part (frontier, hooks, stream geometry) is
 // in state_layout.cpp, so the cache CPU tests link the real adapter with a
 // host-memory fake of this file only (tests/cache/fake_engine.cpp).
@@ -17,7 +17,7 @@
 namespace gufo::models::inkling2 {
 
 // ---------------------------------------------------------------------------------------------
-// SessionStateAccess copies: with state_layout.cpp, the one place that knows
+// session slot copies: with state_layout.cpp, the one place that knows
 // the Session buffer layout.
 namespace {
 void Check(hipError_t e, const char* what) {
@@ -38,12 +38,11 @@ void Settle(hipError_t submitted, const char* what) {
 }
 }  // namespace
 
-void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
-                                 bool value, cache::Rows first, cache::Rows end,
-                                 std::byte* dst) {
-  const auto sl = RowStream(s, visit, value);
+void Session::RowsOut(std::uint32_t visit, bool value, cache::Rows first,
+                      cache::Rows end, std::byte* dst) const {
+  const auto sl = RowStream(visit, value);
   if (sl.global) {  // through the region's park addresses (session_rows.cpp)
-    GlobalRowsOut(s, visit, value, first, end, dst);
+    GlobalRowsOut(visit, value, first, end, dst);
     return;
   }
   const auto* base = static_cast<const std::byte*>(sl.base);
@@ -60,15 +59,14 @@ void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
   Settle(copied, "rows out");
 }
 
-void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
-                                cache::Rows first, cache::Rows end,
-                                const std::byte* src) {
+void Session::RowsIn(std::uint32_t visit, bool value, cache::Rows first,
+                     cache::Rows end, const std::byte* src) {
   // The drafter context is dropped until the restore validates (DraftIn).
-  s.draft_.valid = 0;
-  s.draft_.first = 0;
-  const auto sl = RowStream(s, visit, value);
+  draft_.valid = 0;
+  draft_.first = 0;
+  const auto sl = RowStream(visit, value);
   if (sl.global) {  // into the restore's staged pages (session_rows.cpp)
-    GlobalRowsIn(s, visit, value, first, end, src);
+    GlobalRowsIn(visit, value, first, end, src);
     return;
   }
   auto* base = static_cast<std::byte*>(sl.base);
@@ -85,11 +83,10 @@ void SessionStateAccess::RowsIn(Session& s, std::uint32_t visit, bool value,
   Settle(copied, "rows in");
 }
 
-void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
-                                       std::size_t offset, std::size_t n,
-                                       std::byte* dst) {
-  const auto& sl = s.slots_.at(visit);
-  if (!IsKvarn(s.kv_) || !sl.global || offset > kKvarnPlaneStateBytes ||
+void Session::KvarnPlaneOut(std::uint32_t visit, std::size_t offset,
+                            std::size_t n, std::byte* dst) const {
+  const auto& sl = slots_.at(visit);
+  if (!IsKvarn(kv_) || !sl.global || offset > kKvarnPlaneStateBytes ||
       n > kKvarnPlaneStateBytes - offset)
     throw std::invalid_argument("inkling2: invalid KVarN plane capture");
   hipError_t copied = hipSuccess;
@@ -109,13 +106,12 @@ void SessionStateAccess::KvarnPlaneOut(const Session& s, std::uint32_t visit,
     }
     Settle(copied, "plane out");
   }
-  MaskKvarnPlane(s.position_, offset, {dst, n});
+  MaskKvarnPlane(position_, offset, {dst, n});
 }
 
-void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,
-                                      const std::byte* src) {
-  const auto& sl = s.slots_.at(visit);
-  if (!IsKvarn(s.kv_) || !sl.global)
+void Session::KvarnPlaneIn(std::uint32_t visit, const std::byte* src) {
+  const auto& sl = slots_.at(visit);
+  if (!IsKvarn(kv_) || !sl.global)
     throw std::invalid_argument("inkling2: invalid KVarN plane restore");
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   hipError_t copied =
@@ -126,59 +122,50 @@ void SessionStateAccess::KvarnPlaneIn(Session& s, std::uint32_t visit,
   Settle(copied, "plane in");
 }
 
-void SessionStateAccess::PrepareRestore(Session& s, std::size_t rows) {
-  s.PrepareRestore(rows);
-}
-
-void SessionStateAccess::DeviceBytesOut(const void* src, std::size_t n,
-                                        std::byte* dst) {
+void Session::DeviceBytesOut(const void* src, std::size_t n, std::byte* dst) {
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   Settle(hip::CopySnapshotToHost(dst, src, n, nullptr), "checkpoint out");
 }
 
-void SessionStateAccess::ConvVisitOut(const Session& s, std::uint32_t visit,
-                                      std::size_t inner, std::size_t n,
-                                      std::byte* dst) {
+void Session::ConvVisitOut(std::uint32_t visit, std::size_t inner,
+                           std::size_t n, std::byte* dst) const {
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-  Settle(
-      hip::CopySnapshotToHost(
-          dst,
-          reinterpret_cast<const std::byte*>(s.slots_.at(visit).conv) + inner,
-          n, nullptr),
-      "conv out");
+  Settle(hip::CopySnapshotToHost(
+             dst,
+             reinterpret_cast<const std::byte*>(slots_.at(visit).conv) + inner,
+             n, nullptr),
+         "conv out");
 }
-void SessionStateAccess::ConvVisitIn(Session& s, std::uint32_t visit,
-                                     std::size_t inner, std::size_t n,
-                                     const std::byte* src) {
+void Session::ConvVisitIn(std::uint32_t visit, std::size_t inner, std::size_t n,
+                          const std::byte* src) {
   // The drafter context is dropped until the restore validates (DraftIn).
-  s.draft_.valid = 0;
-  s.draft_.first = 0;
+  draft_.valid = 0;
+  draft_.first = 0;
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   Settle(hip::CopySnapshotToDevice(
-             reinterpret_cast<std::byte*>(s.slots_.at(visit).conv) + inner, src,
+             reinterpret_cast<std::byte*>(slots_.at(visit).conv) + inner, src,
              n, nullptr),
          "conv in");
 }
 
-void SessionStateAccess::DraftFOut(const Session& s, std::size_t inner,
-                                   std::size_t n, std::byte* dst) {
-  if (s.draft_.f == nullptr || inner + n > kDraftFBytes)
+void Session::DraftFOut(std::size_t inner, std::size_t n,
+                        std::byte* dst) const {
+  if (draft_.f == nullptr || inner + n > kDraftFBytes)
     throw std::invalid_argument("inkling2: no drafter state to capture");
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   Settle(hip::CopySnapshotToHost(
-             dst, reinterpret_cast<const std::byte*>(s.draft_.f) + inner, n,
+             dst, reinterpret_cast<const std::byte*>(draft_.f) + inner, n,
              nullptr),
          "draft out");
 }
-void SessionStateAccess::DraftFIn(Session& s, std::size_t inner, std::size_t n,
-                                  const std::byte* src) {
-  if (s.draft_.f == nullptr || inner + n > kDraftFBytes)
+void Session::DraftFIn(std::size_t inner, std::size_t n, const std::byte* src) {
+  if (draft_.f == nullptr || inner + n > kDraftFBytes)
     throw std::invalid_argument("inkling2: no drafter state to restore");
-  s.draft_.valid = 0;
-  s.draft_.first = 0;
+  draft_.valid = 0;
+  draft_.first = 0;
   const std::shared_lock<std::shared_mutex> gate(CaptureGate());
   Settle(hip::CopySnapshotToDevice(
-             reinterpret_cast<std::byte*>(s.draft_.f) + inner, src, n, nullptr),
+             reinterpret_cast<std::byte*>(draft_.f) + inner, src, n, nullptr),
          "draft in");
 }
 

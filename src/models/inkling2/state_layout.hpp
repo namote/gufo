@@ -21,7 +21,7 @@
 // The drafter's global layer stays FP16.
 //
 // Host-side arithmetic only (no HIP): the engine access lives in
-// SessionStateAccess (host part in state_layout.cpp, HIP copies in
+// session slot (host part in state_layout.cpp, HIP copies in
 // state_access.cpp), the single place that knows how a Session lays its
 // buffers out.
 #pragma once
@@ -182,105 +182,5 @@ private:
 /// its rows.
 void MaskKvarnPlane(std::uint64_t position, std::size_t offset,
                     std::span<std::byte> bytes);
-
-/// The only code that touches a Session's buffers for the cache: row ranges in
-/// and out (with the ring arithmetic of the window visits), conv history,
-/// logits and the frontier. Synchronous (copies on the engine's default
-/// stream); the engine mutex is NOT taken, so these are safe from the guard
-/// callbacks inside Forward and from capture threads of an idle slot.
-class SessionStateAccess {
-public:
-  [[nodiscard]] static std::size_t Position(const Session&);
-  [[nodiscard]] static bool Global(const Session&, std::uint32_t visit);
-  [[nodiscard]] static bool HasLogits(const Session&);
-  static void RowsOut(const Session&, std::uint32_t visit, bool value,
-                      cache::Rows first, cache::Rows end, std::byte* dst);
-  static void RowsIn(Session&, std::uint32_t visit, bool value,
-                     cache::Rows first, cache::Rows end, const std::byte* src);
-  /// `n` bytes at byte `inner` of the conv history of one visit.
-  static void ConvVisitOut(const Session&, std::uint32_t visit,
-                           std::size_t inner, std::size_t n, std::byte* dst);
-  static void ConvVisitIn(Session&, std::uint32_t visit, std::size_t inner,
-                          std::size_t n, const std::byte* src);
-  /// Sets the frontier after a restore: position and (when `logits` is
-  /// non-null) the logits.
-  static void SetFrontier(Session&, std::size_t position, const float* logits,
-                          std::size_t n);
-  static void SetHooks(Session&, SessionHooks*);
-  /// The KVarN tail of the global visits (session_rows.cpp); the reset tail
-  /// for an fp16 session.
-  [[nodiscard]] static ::gufo::hip::KvarnTail KvarnTailOf(const Session&);
-  static void SetKvarnTail(Session&, const ::gufo::hip::KvarnTail& tail);
-  /// Record rows [first, end) of a global visit through its region (park
-  /// addresses), `end - first` groups of KvarnFormat::group_bytes.
-  static void KvarnRecordsOut(const Session&, std::uint32_t visit,
-                              cache::Rows first, cache::Rows end,
-                              std::byte* dst);
-  /// Record rows into the restore's staged pages.
-  static void KvarnRecordsIn(Session&, std::uint32_t visit, cache::Rows first,
-                             cache::Rows end, const std::byte* src);
-  /// The page holding record rows [first, end), kept for a checkpoint; empty
-  /// when it cannot be (rows past the frontier, across a page, or whole).
-  [[nodiscard]] static cache::Adapter::RetainedRows KvarnRetainRecords(
-      Session&, std::uint32_t visit, cache::Rows first, cache::Rows end);
-  /// Bytes [offset, offset + n) of a visit's plane state (K plane, then V
-  /// plane) at the session's position, invalid rows zero (state_access.cpp).
-  static void KvarnPlaneOut(const Session&, std::uint32_t visit,
-                            std::size_t offset, std::size_t n, std::byte* dst);
-  /// A whole plane state (kKvarnPlaneStateBytes) into the visit's planes.
-  static void KvarnPlaneIn(Session&, std::uint32_t visit, const std::byte* src);
-  /// The drafter's context bounds and Markov vector (kDraftFBytes).
-  static void DraftOut(const Session&, StateMeta& meta);
-  static void DraftFOut(const Session&, std::size_t inner, std::size_t n,
-                        std::byte* dst);
-  static void DraftFIn(Session&, std::size_t inner, std::size_t n,
-                       const std::byte* src);
-  /// After SetFrontier: the restored drafter context, when `meta` holds one
-  /// that ends at the frontier.
-  static void DraftIn(Session&, const StateMeta& meta);
-  /// Device bytes of rows [first, end) of a global visit, which never wrap.
-  [[nodiscard]] static std::span<const std::byte> RowsView(const Session&,
-                                                           std::uint32_t visit,
-                                                           bool value,
-                                                           cache::Rows first,
-                                                           cache::Rows end);
-  static void PrepareRestore(Session&, std::size_t rows);
-  /// After every load of a restore: the staged pages take the session
-  /// addresses (session_rows.cpp). False, with `error`, on failure.
-  [[nodiscard]] static bool FinishRestore(Session&, std::string* error);
-  static void AbortRestore(Session&) noexcept;
-  /// A reset: the session's K/V pages go (those a checkpoint keeps stay).
-  static void ReleaseRows(Session&) noexcept;
-  /// Whether the global streams are demand-mapped (pages can be retained).
-  [[nodiscard]] static bool DemandMapped(const Session&);
-  /// The global rows of a visit, through their region (park addresses).
-  static void GlobalRowsOut(const Session&, std::uint32_t visit, bool value,
-                            cache::Rows first, cache::Rows end, std::byte* dst);
-  static void GlobalRowsIn(Session&, std::uint32_t visit, bool value,
-                           cache::Rows first, cache::Rows end,
-                           const std::byte* src);
-  /// The page holding rows [first, end) of a global stream, kept for a
-  /// checkpoint; empty when it cannot be (rows past the position, across a
-  /// page, or whole allocation).
-  [[nodiscard]] static cache::Adapter::RetainedRows RetainRows(
-      Session&, std::uint32_t visit, bool value, cache::Rows first,
-      cache::Rows end);
-  /// Copies `n` bytes from an arbitrary device pointer (e.g. an in-pass
-  /// checkpoint buffer) to a cache host buffer via the snapshot copy path.
-  static void DeviceBytesOut(const void* src, std::size_t n, std::byte* dst);
-
-private:
-  [[nodiscard]] static mem::Region* GlobalRegion(const Session&,
-                                                 std::uint32_t visit,
-                                                 bool value);
-  /// One K or V row stream: a target visit's slot, or (visit >= the number of
-  /// target visits) a drafter layer.
-  struct Stream {
-    void* base;
-    std::size_t rows;
-    bool global;
-  };
-  static Stream RowStream(const Session&, std::uint32_t visit, bool value);
-};
 
 }  // namespace gufo::models::inkling2

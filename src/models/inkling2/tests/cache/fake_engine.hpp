@@ -1,9 +1,9 @@
 // A host-memory Inkling 2 Mini engine for the CPU cache tests.
 //
 // fake_engine.cpp defines the Engine and Session members the cache adapter
-// uses (engine.hpp) and the HIP copies of SessionStateAccess
+// uses (engine.hpp) and the HIP copies of session slot
 // (state_access.cpp) on host buffers, so a test links the real
-// Inkling2CacheAdapter (cache_adapter.cpp) and the real component layout
+// SessionCache (session_cache.cpp) and the real component layout
 // (state_layout.cpp) without a GPU. Session buffers have the real shapes:
 // 8 global visits of max_context rows and 40 window rings of 1024 + ubatch
 // rows (2 KiB rows), and 48 convolution histories of 6656 x 3 F32.

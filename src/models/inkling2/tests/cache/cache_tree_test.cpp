@@ -1,6 +1,6 @@
 // Inkling 2 Mini on the component cache tree, on the CPU.
 //
-// The real Inkling2CacheAdapter and component layout (80 window rings as 2 MiB
+// The real SessionCache and component layout (80 window rings as 2 MiB
 // private states, 16 global K/V append-row streams, convolution history,
 // logits, metadata) run against the host-memory engine of fake_engine.hpp,
 // whose state is a deterministic hash of everything a continuation reads.
@@ -41,8 +41,8 @@
 
 #include "src/core/text/component_text_cache.hpp"
 #include "src/core/text/runner_pool.hpp"
-#include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/descriptor.hpp"
+#include "src/models/inkling2/session_cache.hpp"
 #include "src/models/inkling2/tests/cache/fake_engine.hpp"
 #include "tests/cache/fake_adapter.hpp"
 #include "tests/support/temporary_directory.hpp"
@@ -86,10 +86,9 @@ const cache::Identity kFlashNextIdentity = [] {
 }();
 
 struct State final : TextRunnerState {
-  ink::Inkling2CacheAdapter& adapter;
+  ink::SessionCache& adapter;
   ink::Inkling2Slot& slot;
-  State(ink::Inkling2CacheAdapter& a, ink::Inkling2Slot& s)
-      : adapter(a), slot(s) {}
+  State(ink::SessionCache& a, ink::Inkling2Slot& s) : adapter(a), slot(s) {}
   [[nodiscard]] std::size_t CheckpointPosition() const override {
     return session().position();
   }
@@ -107,7 +106,7 @@ public:
       : engine_(std::move(engine)),
         identity_(std::move(identity)),
         in_pass_(in_pass) {}
-  mutable ink::Inkling2CacheAdapter* adapter{};
+  mutable ink::SessionCache* adapter{};
   /// ContinuationDigest of the state each SelectNext reads.
   mutable std::vector<std::uint64_t> digests;
   mutable std::vector<std::size_t> pass_ends;
@@ -137,9 +136,9 @@ public:
   std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
       cache::ResourceLedger&) const override {
     auto r = std::make_unique<ComponentCacheResources>();
-    r->adapter = std::make_unique<ink::Inkling2CacheAdapter>(
-        engine_, identity_, true, engine_->ubatch());
-    adapter = dynamic_cast<ink::Inkling2CacheAdapter*>(r->adapter.get());
+    r->adapter = std::make_unique<ink::SessionCache>(engine_, identity_, true,
+                                                     engine_->ubatch());
+    adapter = dynamic_cast<ink::SessionCache*>(r->adapter.get());
     r->stream = []() -> std::unique_ptr<cache::Stream> {
       return std::make_unique<FakeStream>(true);
     };
@@ -159,7 +158,7 @@ public:
   }
   std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& a, cache::Slot& slot) const override {
-    auto& inkling = dynamic_cast<ink::Inkling2CacheAdapter&>(a);
+    auto& inkling = dynamic_cast<ink::SessionCache&>(a);
     return std::make_unique<State>(inkling, inkling.AsSlot(slot));
   }
   bool HasDecodeFrontier(const TextRunnerState& state) const override {
@@ -407,7 +406,7 @@ const ink::StateComponent& FirstWindow(const ink::StateLayout& layout,
 
 /// Restores every component of `from` into `to` in uneven pieces (private
 /// states split inside rows, rows in two transfers) and validates.
-bool RestoreInPieces(ink::Inkling2CacheAdapter& adapter, cache::Slot& from,
+bool RestoreInPieces(ink::SessionCache& adapter, cache::Slot& from,
                      cache::Slot& to, FakeStream& stream) {
   const auto positions = adapter.Positions(from);
   adapter.BeginRestore(to, positions);
@@ -451,8 +450,7 @@ bool RestoreInPieces(ink::Inkling2CacheAdapter& adapter, cache::Slot& from,
 
 void WindowStatesPadAndAlign() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
-                                    engine->ubatch());
+  ink::SessionCache adapter(engine, InklingIdentity(), false, engine->ubatch());
   NoGuard guard;
   FakeStream stream(false);
   auto slot = adapter.CreateSlot(guard);
@@ -476,9 +474,8 @@ void WindowStatesPadAndAlign() {
       (void)adapter.CapturePrivate(*slot, c.descriptor.id, state, stream)
           .Wait();
       std::vector<std::byte> rows((pos - first) * ink::kKvRowBytes);
-      ink::SessionStateAccess::RowsOut(session, c.visit,
-                                       c.part == ink::Part::kValue, first, pos,
-                                       rows.data());
+      session.RowsOut(c.visit, c.part == ink::Part::kValue, first, pos,
+                      rows.data());
       CHECK(std::memcmp(state.data(), rows.data(), rows.size()) == 0);
       CHECK(std::all_of(
           state.begin() + static_cast<std::ptrdiff_t>(rows.size()), state.end(),
@@ -765,8 +762,7 @@ void DeepRewindKeepsPages() {
 /// writes of both sessions afterwards leave each other's rows alone.
 void RewindPointOfAnotherSlot() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
-                                    engine->ubatch());
+  ink::SessionCache adapter(engine, InklingIdentity(), false, engine->ubatch());
   NoGuard guard;
   auto a = adapter.CreateSlot(guard);
   auto b = adapter.CreateSlot(guard);
@@ -1029,8 +1025,7 @@ void DiskRoundTripAndIdentity() {
 
 void RefusedRestoresKeepNoStagedState() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
-                                    engine->ubatch());
+  ink::SessionCache adapter(engine, InklingIdentity(), false, engine->ubatch());
   NoGuard guard;
   FakeStream stream(false);
   auto source = adapter.CreateSlot(guard);
@@ -1273,10 +1268,10 @@ void KvTypesNeverMix() {
   // component layout version and the checkpoint metadata name the type.
   auto fp16 = MakeEngine(true, 4096, ink::KvType::kFp16);
   auto kvarn = MakeEngine(true, 4096, ink::KvType::kKvarnK4V2);
-  ink::Inkling2CacheAdapter a(fp16, InklingIdentity(ink::KvType::kFp16), false,
-                              fp16->ubatch());
-  ink::Inkling2CacheAdapter b(kvarn, InklingIdentity(ink::KvType::kFp16), false,
-                              kvarn->ubatch());
+  ink::SessionCache a(fp16, InklingIdentity(ink::KvType::kFp16), false,
+                      fp16->ubatch());
+  ink::SessionCache b(kvarn, InklingIdentity(ink::KvType::kFp16), false,
+                      kvarn->ubatch());
   CHECK(a.Components().size() == b.Components().size());
   bool versions_differ = false, rows_differ = false;
   for (std::size_t i = 0; i < b.Components().size(); ++i) {
@@ -1291,8 +1286,7 @@ void KvTypesNeverMix() {
 /// pass end, and restores at a group end: restore + tail equals one pass.
 void KvarnTailsAtGroupEnds() {
   auto engine = MakeEngine();
-  ink::Inkling2CacheAdapter adapter(engine, InklingIdentity(), false,
-                                    engine->ubatch());
+  ink::SessionCache adapter(engine, InklingIdentity(), false, engine->ubatch());
   NoGuard guard;
   FakeStream stream(false);
   // Past one record page of every type (1,280 to 2,432 positions).
@@ -1308,14 +1302,14 @@ void KvarnTailsAtGroupEnds() {
     engine->Forward(session, std::span(ids).first(split));
     for (std::size_t i = split; i < pos; ++i)
       engine->Decode(session, ids[i]);
-    const auto tail = ink::SessionStateAccess::KvarnTailOf(session);
+    const auto tail = session.kvarn_tail();
     CHECK(tail.flushed_end == std::max<std::size_t>(128, pos / 128 * 128));
     CHECK(tail.written_end == pos);
     CHECK(RestoreInPieces(adapter, *slot, *copy, stream));
     auto& restored = adapter.GetSession(*copy);
     CHECK(ink::testing::ContinuationDigest(restored) ==
           ink::testing::ContinuationDigest(session));
-    const auto restored_tail = ink::SessionStateAccess::KvarnTailOf(restored);
+    const auto restored_tail = restored.kvarn_tail();
     CHECK(restored_tail.flushed_end == tail.flushed_end);
     const std::vector<std::int32_t> more(300, 77);
     engine->Forward(restored, more);

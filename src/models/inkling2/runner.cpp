@@ -1,4 +1,4 @@
-// Gufo text runner for Inkling 2 Mini: component cache (cache_adapter.*,
+// Gufo text runner for Inkling 2 Mini: component cache (session_cache.*,
 // state_layout.*) with prefix reuse and the disk cache, --sessions N with
 // per-session memory claims, batched decode across sessions.
 //
@@ -53,13 +53,13 @@
 #include "src/core/text/tokenizer_metadata.hpp"
 #include "src/ext/session_state.hpp"
 #include "src/ext/session_state_hip.hpp"
-#include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/descriptor.hpp"
 #include "src/models/inkling2/dspark_policy.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/framing.hpp"
 #include "src/models/inkling2/image_cache.hpp"
+#include "src/models/inkling2/session_cache.hpp"
 #include "src/models/inkling2/text/gufo_adapter.hpp"
 #include "src/models/inkling2/typical.hpp"
 #include "src/models/inkling2/vision/vision_encoder.hpp"
@@ -89,8 +89,8 @@ public:
   void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
   [[nodiscard]] Session& session() const { return *session_; }
   [[nodiscard]] Inkling2Slot& slot() const { return *slot_; }
-  [[nodiscard]] Inkling2CacheAdapter& adapter() const {
-    return static_cast<Inkling2CacheAdapter&>(*adapter_);
+  [[nodiscard]] SessionCache& adapter() const {
+    return static_cast<SessionCache&>(*adapter_);
   }
   /// Where the generated text stands inside the model's block structure (see
   /// Piece()). Lives in the slot: it is part of a checkpoint's metadata.
@@ -613,9 +613,8 @@ public:
   /// around this model's adapter.
   [[nodiscard]] std::unique_ptr<g::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
-    return g::CreateHipComponentCacheResources(
-        std::make_unique<Inkling2CacheAdapter>(engine_, identity_, durable_,
-                                               engine_->ubatch()));
+    return g::CreateHipComponentCacheResources(std::make_unique<SessionCache>(
+        engine_, identity_, durable_, engine_->ubatch()));
   }
   [[nodiscard]] std::unique_ptr<g::TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {

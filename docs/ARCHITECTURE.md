@@ -377,6 +377,13 @@ built by it from named fields:
 
 A missing field is a compile or load error, never a silent default.
 
+The component cache uses `SlotAdapterBase` for restore admission and
+publication. Its codec adapter uses the same component descriptors to
+validate byte and row ranges, track coverage, and stage private state.
+Inkling binds its append rows and retained regions, window rings,
+convolution state, KVarN records and planes, and draft state to those codecs.
+The persisted component IDs, versions, and payload layouts are stable.
+
 **Replaces:** `src/cli/serve/persistence_identity.cpp` (`kQwen4 ?
 "qwen4-35b-a3b" : "qwen38-flash-next"`, `adapters=none`, whole-binary
 `device_code`), `inkling2/runner.cpp` `BuildIdentity`, the identity strings
@@ -492,7 +499,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark cache, attention split and shortlist policies, runner scheduling and framing, persisted cache and vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, packed verification receipt, and in-pass checkpoint leases are in use. Persisted private-state export and restore still depend on the model cache adapter. |
+| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, attention split and shortlist policies, runner scheduling and framing, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, packed verification receipts, in-pass checkpoint leases, and component cache codecs are in use. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived
