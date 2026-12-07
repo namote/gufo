@@ -7496,3 +7496,43 @@ The exponential exponent-adjustment sites drop from six to zero
 and `v_div_scale_f32` sites from twelve to eight. The host SiLU
 formula check over 262,145 values gives a maximum error of
 1.398e-7 scaled by max(1, |SiLU|), and the CPU EXL3 reference passes.
+
+### 10t Flash-Next raw-QKV prefill convolution
+
+Claude's serialized c03 pp2048 traces (`x2-base`, `x4-cand`) put
+108 raw prefill recurrence launches at 154.480 → 212.163 ms
+(`1700ab736` → `gufo-10s`). Both use 256 threads per value head and
+two state rows per thread. The baseline uses channel-pair owners
+that reuse three raw pairs across consecutive tokens, four-token
+windows with three windows in flight, and a staged Z tile. The
+shared kernel formerly restaged all four taps at every raw token
+and used eight-token windows.
+
+The shared recurrence now retains the three input pairs across
+windows and reads one new pair per token. The F32 chronological
+Conv4 arithmetic, state update, checkpoint position and window
+length remain the same. The raw producer writes different waves'
+V rows, so an LDS barrier protects reuse of the preceding
+epilogue slot. The raw route runs Q/K scale reduction after
+publishing the convolved tile. The pre-convolved GGUF route
+retains its input preparation and boundary processing.
+
+GDN keeps the existing launch and history handoff. Retaining the
+per-token producer would keep one launch and read four raw samples
+for each channel and token. The rolling producer reads one, plus
+three initial history samples. Estimate: 10 ms of the 212 ms raw
+recurrence, assigning less than a fifth of its 58 ms control gap
+to the overlapping raw reads. The estimate leaves time for the
+additional barrier and repeated scale reductions, and requires
+matched GPU timing and quality.
+
+The pinned raw F32 instance uses 221 → 212 VGPRs, 72 → 80 SGPRs,
+24,896 bytes of LDS and no scratch. Static vector-load sites are
+76 → 49, vector wait sites 32 → 19, and barrier sites 2 → 3.
+Simplifying the non-fused lookahead through a common load helper
+introduced 88 B scratch in the long BF16 row tile. Retaining
+its existing prefetch restored zero scratch in all 24 instances.
+The host test of the rolling convolution against an independent
+formula covers 6,684,288 values, including padded odd strides,
+shared key heads and partial windows. Maximum absolute error
+is 2.128e-7. The CPU F32 recurrence reference passes separately.
