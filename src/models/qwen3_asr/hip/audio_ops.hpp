@@ -28,8 +28,7 @@ void LaunchConvOutputLayout(const void* input_bfloat16, void* output_bfloat16,
                             std::size_t chunks, hipStream_t stream);
 
 void LaunchAddPositionAndCompact(const float* projected, float* compact_output,
-                                 std::size_t feature_frames, std::size_t chunks,
-                                 hipStream_t stream);
+                                 std::size_t rows, hipStream_t stream);
 
 void LaunchLayerNormToBfloat16(const float* input, const void* weight_bfloat16,
                                const void* bias_bfloat16, void* output_bfloat16,

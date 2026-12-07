@@ -96,9 +96,10 @@ struct RelativeAttention {
 };
 void Subsample(const float* x, const float* w, float* y, int frames, int bins,
                int channels, int outputs, int valid, hipStream_t stream) {
-  device::convolution::ConvRows(
-      x, w, nullptr, y, {frames, bins, channels, 3, 2, 1, 1, (bins + 1) / 2},
-      (frames + 1) / 2, outputs, valid, stream);
+  const auto [shape, out_height] =
+      device::convolution::Subsample3x3(frames, bins, channels);
+  device::convolution::ConvRows(x, w, nullptr, y, shape, out_height, outputs,
+                                valid, stream);
 }
 void BlasCheck(hipblasStatus_t status) {
   if (status != HIPBLAS_STATUS_SUCCESS)

@@ -21,6 +21,17 @@ struct Spatial {
     return input[Planar ? size_t(c) * height * width + p : p * channels + c];
   }
 };
+
+struct SpatialSubsample {
+  Spatial input;
+  unsigned out_height;
+};
+
+constexpr SpatialSubsample Subsample3x3(int height, int width, int channels) {
+  return {{height, width, channels, 3, 2, 1, 1, width / 2 + width % 2},
+          static_cast<unsigned>(height / 2 + height % 2)};
+}
+
 template<class T>
 __global__ void Expand(const T* x, T* y, Spatial shape, int start, int count) {
   const int k = shape.channels * shape.kernel * shape.kernel;

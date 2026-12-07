@@ -62,9 +62,8 @@ AudioFeatures ProcessAudio(std::span<const float> waveform,
                      : 0.F;
         },
         [&](std::size_t f, std::complex<double> x) {
-          const double magnitude = std::abs(x);
-          for (std::size_t m = 0; m < kAudioMelBins; ++m)
-            mel[m] += magnitude * filters[f * kAudioMelBins + m];
+          audio::AccumulateMelBin(
+              std::span(mel), filters.data() + f * kAudioMelBins, std::abs(x));
         });
     for (std::size_t m = 0; m < kAudioMelBins; ++m)
       result.values[frame * kAudioMelBins + m] =

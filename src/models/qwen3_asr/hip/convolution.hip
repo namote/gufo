@@ -17,11 +17,11 @@ void LaunchConvolution3x3(const void* input, const void* weight, void* output,
                           hipStream_t stream) {
   if ((input_channels != 1 && input_channels != 480) || !height || !width)
     throw std::invalid_argument("unsupported Qwen3-ASR convolution shape");
-  const int out_width = (width + 1) / 2;
+  const auto [shape, out_height] = ::gufo::hip::convolution::Subsample3x3(
+      static_cast<int>(height), static_cast<int>(width),
+      static_cast<int>(input_channels));
   ::gufo::hip::convolution::Convolve3<true>(
-      input, weight, nullptr, output,
-      {int(height), int(width), int(input_channels), 3, 2, 1, 1, out_width},
-      (height + 1) / 2, 480, chunks, input_channels != 1,
-      input_channels == 1 ? 0 : 128, stream);
+      input, weight, nullptr, output, shape, out_height, 480, chunks,
+      input_channels != 1, input_channels == 1 ? 0 : 128, stream);
 }
 }  // namespace gufo::models::qwen3_asr::hip

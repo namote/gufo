@@ -129,6 +129,15 @@ std::vector<Stored> MelFilters(std::size_t bins, std::size_t bands,
   return result;
 }
 
+// Add a bin to adjacent bands. A single-band projection uses the same
+// update with a fixed extent of one.
+template<class Sum, std::size_t bands, class Weight, class Value>
+void AccumulateMelBin(std::span<Sum, bands> sums, const Weight* filter,
+                      Value value) {
+  for (std::size_t band = 0; band < sums.size(); ++band)
+    sums[band] += static_cast<Sum>(filter[band]) * value;
+}
+
 // Project a single frame into one band in ascending frequency order.
 template<class Sum, class Weight, class Value>
 Sum ProjectMelBand(const Weight* filter, std::size_t filter_stride,
@@ -136,8 +145,8 @@ Sum ProjectMelBand(const Weight* filter, std::size_t filter_stride,
                    std::size_t bins) {
   Sum sum{};
   for (std::size_t bin = 0; bin < bins; ++bin)
-    sum += static_cast<Sum>(filter[bin * filter_stride]) *
-           spectrum[bin * spectrum_stride];
+    AccumulateMelBin(std::span<Sum, 1>(&sum, 1), filter + bin * filter_stride,
+                     spectrum[bin * spectrum_stride]);
   return sum;
 }
 }  // namespace gufo::audio

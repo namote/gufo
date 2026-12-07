@@ -63,12 +63,7 @@ void LaunchConvOutputLayout(const void* input_bfloat16, void* output_bfloat16,
 }
 
 void LaunchAddPositionAndCompact(const float* projected, float* compact_output,
-                                 std::size_t feature_frames, std::size_t chunks,
-                                 hipStream_t stream) {
-  if (!chunks)
-    return;
-  const size_t rows = (chunks - 1) * kConvTime +
-                      (feature_frames - (chunks - 1) * kChunkFrames + 7) / 8;
+                                 std::size_t rows, hipStream_t stream) {
   g::elementwise::Transform(rows * kHidden, stream, [=] __device__(size_t i) {
     const auto d = i % kHidden, t = i / kHidden % kConvTime;
     const float phase = t * expf((-logf(10000.F) / float(kHidden / 2 - 1)) *

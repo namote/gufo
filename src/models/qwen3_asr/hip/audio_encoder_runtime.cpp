@@ -24,6 +24,7 @@
 
 #include "src/core/hip/tensor_group.hpp"
 #include "src/core/mapped_prefetch.hpp"
+#include "src/models/qwen3_asr/audio.hpp"
 #include "src/models/qwen3_asr/hip/audio_ops.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
 #include "src/models/qwen3_asr/loader.hpp"
@@ -280,6 +281,7 @@ struct AudioEncoderHipRuntime::Impl {
       throw std::invalid_argument(
           "Qwen3-ASR log-mel tensor must have shape [128, frames]");
     }
+    const std::size_t tokens = AudioEmbeddingTokenCount(frames);
     const std::size_t requested_chunks =
         (frames + kChunkFrames - 1U) / kChunkFrames;
     EnsureCapacity(requested_chunks);
@@ -307,12 +309,8 @@ struct AudioEncoderHipRuntime::Impl {
     LaunchConvOutputLayout(conv3.get(), layout.get(), requested_chunks, stream);
     Gemm(conv_out.get(), layout.get(), projected.get(),
          requested_chunks * kConvTime, kHidden, kFlattened);
-    LaunchAddPositionAndCompact(projected.get(), compact.get(), frames,
-                                requested_chunks, stream);
-
-    const std::size_t tail_frames =
-        frames - (requested_chunks - 1U) * kChunkFrames;
-    return (requested_chunks - 1U) * kConvTime + (tail_frames + 7U) / 8U;
+    LaunchAddPositionAndCompact(projected.get(), compact.get(), tokens, stream);
+    return tokens;
   }
 
   AudioEncoderOutput EncodeFrontend(std::span<const float> log_mel,
