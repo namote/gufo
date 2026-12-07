@@ -36,12 +36,12 @@
 #include "src/core/text/decoder_executor.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/workspace.hpp"
+#include "src/families/qwen/vision/device_input.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/kv/cell.hpp"
 #include "src/kernels/rocm/sampling/sample.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
@@ -166,7 +166,7 @@ public:
   /// snapshot, Executor::Abliteration); the session holds it while ON, so
   /// the direction rows its device settings name stay allocated.
   void ConfigureAbliteration(
-      std::shared_ptr<const qwen::AbliterationSettings> settings,
+      std::shared_ptr<const adapt::AbliterationSettings> settings,
       std::shared_ptr<const AbliterationTable> table);
   [[nodiscard]] bool AbliterationEnabled() const {
     return abliteration_ != nullptr;
@@ -184,15 +184,15 @@ public:
   [[nodiscard]] bool HasBodyTerms() const noexcept { return body_terms_; }
   [[nodiscard]] bool HasHeadTerms() const noexcept { return head_terms_; }
   /// The session's effective settings while ON, else null.
-  [[nodiscard]] const qwen::AbliterationSettings* Abliteration() const {
+  [[nodiscard]] const adapt::AbliterationSettings* Abliteration() const {
     return abliteration_.get();
   }
   /// The settings that computed this session's first `tokens` tokens: null
   /// for OFF, also before a dynamic profile's switch point
-  /// (qwen::AbliterationForState).
-  [[nodiscard]] const qwen::AbliterationSettings* AbliterationFor(
+  /// (adapt::AbliterationForState).
+  [[nodiscard]] const adapt::AbliterationSettings* AbliterationFor(
       std::size_t tokens) const noexcept {
-    return qwen::AbliterationForState(abliteration_.get(), tokens);
+    return adapt::AbliterationForState(abliteration_.get(), tokens);
   }
   /// Dynamic abliteration (R2): while set and OFF, this session's trunk
   /// passes score the loaded detectors (Executor::Detects) and keep the last
@@ -361,13 +361,13 @@ private:
   qwen::vision::DeviceInput vision_input_;
   bool mtp_enabled_{false};
   bool dflash_taps_{false};
-  std::shared_ptr<const qwen::AbliterationSettings> abliteration_;
+  std::shared_ptr<const adapt::AbliterationSettings> abliteration_;
   /// The profile table abliteration_ resolved against, held while ON.
   std::shared_ptr<const AbliterationTable> abliteration_table_;
   /// Executor::detector_generation_ when this session's graphs were
   /// recorded; a different value drops them (Executor::Run).
   std::uint64_t detector_generation_{0};
-  /// qwen::AbliterationDeviceWords floats, allocated when first turned ON
+  /// adapt::AbliterationDeviceWords floats, allocated when first turned ON
   /// and kept (graph arguments point at it). Shared with checkpoint views.
   std::shared_ptr<float> abliteration_device_;
   /// Several profiles ON (Executor::CombineAbliterationBlocks): the device
@@ -595,7 +595,7 @@ public:
   /// shared by reference count (AcquireUnion/ReleaseUnion).
   static constexpr std::uint32_t kAbliterationUnionRows = 256;
   /// Several profiles ON together: the weighted device blocks of
-  /// PlanAbliteration (qwen::kAbliterationWeightedBit, one strength per
+  /// PlanAbliteration (adapt::kAbliterationWeightedBit, one strength per
   /// direction and site) for the suppression profiles, each
   /// kAbliterationWeightedWords long, with union bases uploaded into
   /// reference-counted rows the session then holds (`unions`); then one
@@ -603,7 +603,7 @@ public:
   /// suppression. Fills `words`, each site's suppression block (`sites`), the
   /// first additive block and each site's mask of additive blocks.
   void CombineAbliterationBlocks(
-      std::span<const qwen::AbliterationSettings* const> parts,
+      std::span<const adapt::AbliterationSettings* const> parts,
       const AbliterationTable& table, std::vector<float>* words,
       std::vector<std::int16_t>* sites, std::vector<std::string>* unions,
       std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites);
@@ -1247,7 +1247,7 @@ private:
       return {nullptr, 0};
     return {session.abliteration_device_.get() +
                 std::size_t{session.abliteration_add_first_} *
-                    qwen::AbliterationWeightedWords(config().num_layers),
+                    adapt::AbliterationWeightedWords(config().num_layers),
             session.abliteration_add_sites_[site]};
   }
   /// The block projecting at site `site` (AbliterationWeightIndex - 1).
@@ -1262,7 +1262,7 @@ private:
                ? nullptr
                : session.abliteration_device_.get() +
                      std::size_t(block) *
-                         qwen::AbliterationWeightedWords(config().num_layers);
+                         adapt::AbliterationWeightedWords(config().num_layers);
   }
   AbliterationSite AbliterationAt(const Session& session, std::uint32_t layer,
                                   bool mlp) const {
@@ -1279,7 +1279,7 @@ private:
   void ProjectAbliteration(float* output, std::uint32_t rows,
                            AbliterationSite site) const;
   /// The session's device settings while ON with a nonzero residual strength
-  /// (qwen::AbliterationSettings::ResidualActive), else null. Only such a
+  /// (adapt::AbliterationSettings::ResidualActive), else null. Only such a
   /// session projects the post-layer residual, and it then takes the unfused
   /// layer end: the FFN combine computes no norm of the next mixer, so nothing
   /// derived from the residual predates the projection.

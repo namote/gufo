@@ -28,7 +28,7 @@ Flash-Next. Audio implementations are model-private.
 | [`hip/kernels/`](hip/kernels/) | Model launch adapters for the [shared ROCm operators](../../kernels/rocm/), including projections, recurrence, normalization and gating. |
 | [`mtp_reference.hpp`](mtp_reference.hpp), [`mtp_reference.cpp`](mtp_reference.cpp) | Stateful CPU oracle for the single-layer MTP graph. |
 | [`hip/mtp/`](hip/mtp/), [`hip/mtp.hpp`](hip/mtp.hpp) | GPU MTP model conversion, executor, and speculative draft backend. |
-| [`dflash_weights.hpp`](dflash_weights.hpp), [`dflash_weights.cpp`](dflash_weights.cpp) | DFlash2 GGUF configuration, tensor binding and validation. The independent operator reference is in `tools/qwen27b/dflash_reference.py`. |
+| [`weights.hpp`](../../families/qwen/dflash/weights.hpp), [`weights.cpp`](../../families/qwen/dflash/weights.cpp) | DFlash2 GGUF configuration, tensor binding and validation. The independent operator reference is in `tools/qwen27b/dflash_reference.py`. |
 | [`hip/dflash/`](hip/dflash/), [`hip/dflash.hpp`](hip/dflash.hpp), [`hip/kernels/dflash_kernels.*`](hip/kernels/dflash_kernels.hip) | GPU DFlash / DFlash-2 model, non-causal block attention kernels, 2-tap dynamic convs, bilinear path selector, and speculative draft backend. |
 | [`tokenizer.*`](tokenizer.hpp), [`chat_template.*`](chat_template.hpp) | BPE vocabulary/merge handling and bounded deterministic Qwen ChatML formatting. |
 | [`oracles.*`](oracles.hpp) | Independent reference helpers used for correctness comparison. |

@@ -1,4 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/families/qwen/dflash/executor.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,16 +14,20 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/allocate_or_throw.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/quant/exl3/dense_workspace.hpp"
+#include "src/core/quant/exl3/projection.hpp"
 #include "src/core/speculative/snapshot_io.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/mtp/detail/allocation.hpp"
-#include "src/models/qwen/hip/ops.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/kv/store.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -140,7 +146,7 @@ std::size_t QwenDFlashGpuSnapshot::SerializePersistent(
 
 void QwenDFlashGpuExecutor::NormalizeAndRotateQK(
     float* query, float* key, const float* query_weight,
-    const float* key_weight, const models::qwen::ModelConfig& config,
+    const float* key_weight, const speculative::DFlashDecoderConfig& config,
     std::uint32_t query_heads, std::size_t rows, std::uint32_t position,
     hipStream_t stream) {
   // The target's fused kernel has the same reduction and RoPE arithmetic.
@@ -289,7 +295,7 @@ void QwenDFlashGpuExecutor::Allocate() {
   allocate_scratch(d_out_token_, block_size);
   if (block_size > kDFlashMaxSharedBatch)
     allocate_scratch(d_bf16_input_, block_size * intermediate_size);
-  if (IsExl3(model_->GetWeights().output)) {
+  if (model_->GetWeights().output.exl3) {
     exl3_scratch_ = std::make_unique<quant::exl3::ProjectionWorkspace>(
         HeadWorkspace(*model_));
     scratch_bytes_ += exl3_scratch_->bytes;
@@ -315,7 +321,7 @@ void QwenDFlashGpuExecutor::PrepareBlockGemms() {
   const auto kv = std::size_t(cfg.num_key_value_heads) * cfg.head_dim;
   const auto dynamic =
       2U * df_cfg.conv_kernel_size * (hidden / df_cfg.conv_group_size);
-  const auto prepare = [&](const models::QwenTensorRef& w, std::size_t m,
+  const auto prepare = [&](const core::weights::TensorRef& w, std::size_t m,
                            std::size_t k) {
     if (w.type == core::GgmlType::kBF16 && !w.exl3)
       hipblaslt_gemm_->PrepareBf16Range(df_cfg.block_size, m, k);
@@ -343,12 +349,12 @@ void QwenDFlashGpuExecutor::AddHeadDelta(const float* x, float* logits,
   head_delta_(x, logits, static_cast<std::uint32_t>(rows), stream);
 }
 
-void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
+void QwenDFlashGpuExecutor::RunBlockGemm(const core::weights::TensorRef& weight,
                                          const float* input, float* output,
                                          std::size_t batch_size,
                                          std::size_t output_size,
                                          std::size_t input_size, bool packed) {
-  if (IsExl3(weight)) {
+  if (weight.exl3) {
     LaunchExl3Projection(weight.exl3, input, batch_size, output,
                          exl3_scratch_.get(), stream_);
     return;
@@ -392,11 +398,9 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
                                    stream_);
 }
 
-void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
-                                          const float* input, float* output,
-                                          std::size_t num_tokens,
-                                          std::size_t output_size,
-                                          std::size_t input_size) {
+void QwenDFlashGpuExecutor::RunInjectGemm(
+    const core::weights::TensorRef& weight, const float* input, float* output,
+    std::size_t num_tokens, std::size_t output_size, std::size_t input_size) {
   if (weight.data == nullptr || num_tokens == 0) {
     return;
   }
@@ -509,11 +513,11 @@ std::size_t QwenDFlashGpuExecutor::StateBytes() const noexcept {
          kv_width * sizeof(float);
 }
 
-QwenGpuMemoryUsage QwenDFlashGpuExecutor::GetMemoryUsage() const noexcept {
+MemoryUsage QwenDFlashGpuExecutor::GetMemoryUsage() const noexcept {
   return {StateBytes(), scratch_bytes_ + batch_scratch_bytes_};
 }
 
-QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
+MemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
     const QwenDFlashGpuModel& model, std::uint32_t max_context,
     std::size_t max_batch_width, std::uint32_t draft_tokens) {
   if (max_context == 0 || max_context > model.GetConfig().context_length ||
@@ -538,14 +542,14 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
       block * (3U * hidden + dynamic + 2U * config.AttentionSize() +
                2U * ffn_scratch_width + config.vocab_size +
                draft.selector_rank + 2U * draft.selector_top_k + 3U);
-  QwenGpuMemoryUsage usage{
+  MemoryUsage usage{
       .request_state_bytes = 2U * draft.num_layers *
                              static_cast<std::size_t>(
                                  std::min(max_context, draft.sliding_window)) *
                              kv * sizeof(float),
       .temporary_scratch_bytes = scratch_elements * sizeof(float),
   };
-  if (IsExl3(model.GetWeights().output)) {
+  if (model.GetWeights().output.exl3) {
     usage.temporary_scratch_bytes +=
         quant::exl3::ProjectionWorkspace::Bytes(HeadWorkspace(model));
   }

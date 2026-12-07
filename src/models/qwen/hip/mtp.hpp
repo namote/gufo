@@ -182,19 +182,9 @@ public:
     return "QwenMtpGpuDraftBackend";
   }
 
-  /// The MTP head is `target`'s head: the target session's head LoRA
-  /// (QwenGpuExecutor::AddDraftHeadLora) applies to the drafts too, so
-  /// verification keeps accepting them. Nothing without loaded adapters.
-  /// `target` must outlive this backend's proposals.
-  void ShareTargetHeadLora(const QwenGpuExecutor& target) {
-    if (!target.GetModel().Loras())
-      return;
-    executor_->SetHeadDelta(
-        [&target](const float* x, float* logits, std::uint32_t rows,
-                  hipStream_t stream) {
-          target.AddDraftHeadLora(x, logits, rows, stream);
-        },
-        [&target] { return target.AdaptsHead(); });
+  void SetHeadDelta(QwenMtpGpuExecutor::HeadDelta delta,
+                    std::function<bool()> active) {
+    executor_->SetHeadDelta(std::move(delta), std::move(active));
   }
 
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {

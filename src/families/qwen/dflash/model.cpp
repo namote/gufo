@@ -11,15 +11,15 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/allocate_or_throw.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/matrix_upload.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/host_convert.hpp"
-#include "src/models/qwen/dflash_weight_map.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/mtp/detail/allocation.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
+#include "src/families/qwen/dflash/weight_map.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -27,8 +27,8 @@ namespace {
 /// Builds the draft-private Q8_0 LM head. Halves the largest read in the draft
 /// graph; cannot affect an emitted token because the verifier keeps the BF16
 /// head.
-[[nodiscard]] models::QwenTensorRef QuantizeDraftHead(
-    const models::QwenTensorRef& source, std::vector<void*>& allocations,
+[[nodiscard]] core::weights::TensorRef QuantizeDraftHead(
+    const core::weights::TensorRef& source, std::vector<void*>& allocations,
     std::size_t& packed_bytes) {
   const std::size_t block_elements =
       quant::QuantizedBlockElements(core::GgmlType::kQ8_0);
@@ -55,7 +55,7 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   MatrixUpload upload{nullptr, nullptr, allocations, packed_bytes, &error, 0};
   speculative::BindDraftWeights(
       weights, true,
-      [&](models::QwenTensorRef& tensor, const std::string& name,
+      [&](core::weights::TensorRef& tensor, const std::string& name,
           std::initializer_list<std::size_t> shape,
           core::weights::UploadRole role) {
         const auto columns = role == core::weights::UploadRole::kWidenBf16
@@ -71,11 +71,9 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
 
 QwenDFlashGpuModel::QwenDFlashGpuModel(
     std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::shared_ptr<const QwenGpuModel> target_model,
     speculative::QwenDFlashWeights weights, std::vector<void*> allocations,
     std::size_t packed_weight_bytes)
     : dflash_reader_(std::move(dflash_reader)),
-      target_model_(std::move(target_model)),
       weights_(std::move(weights)),
       allocations_(std::move(allocations)),
       packed_weight_bytes_(packed_weight_bytes) {}
@@ -90,32 +88,18 @@ QwenDFlashGpuModel::~QwenDFlashGpuModel() {
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg) {
-  if (dflash_reader == nullptr || target_model == nullptr) {
-    if (error_msg != nullptr) {
+    DFlashTargetBinding target, std::string* error_msg) {
+  if (!dflash_reader) {
+    if (error_msg)
       *error_msg = "DFlash reader and target GPU model are required";
-    }
     return nullptr;
   }
   auto raw_weights =
       speculative::QwenDFlashWeights::LoadFromGguf(*dflash_reader, error_msg);
-  if (!raw_weights.has_value()) {
+  if (!raw_weights)
     return nullptr;
-  }
-  const auto& target_config = target_model->GetConfig();
-  const auto& target_weights = target_model->GetWeights();
-  const DFlashTargetBinding binding{
-      .token_embedding = target_weights.token_embd,
-      .output = target_weights.output,
-      .output_rotation = target_weights.head_in_rotation,
-      .hidden_size = target_config.hidden_size,
-      .vocab_size = target_config.vocab_size,
-      .generation_vocab_size = target_config.generation_vocab_size,
-      .num_layers = target_config.num_layers,
-  };
-  auto reader = dflash_reader;
-  return Build(std::move(reader), std::move(target_model),
-               std::move(*raw_weights), binding, error_msg);
+  return Build(std::move(dflash_reader), std::move(*raw_weights), target,
+               error_msg);
 }
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
@@ -136,13 +120,11 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
   }
   if (!raw_weights.has_value())
     return nullptr;
-  return Build(std::move(reader), nullptr, std::move(*raw_weights), target,
-               error_msg);
+  return Build(std::move(reader), std::move(*raw_weights), target, error_msg);
 }
 
 std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Build(
     std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::shared_ptr<const QwenGpuModel> target_model,
     speculative::QwenDFlashWeights raw_weights,
     const DFlashTargetBinding& target, std::string* error_msg) {
   const auto& draft_config = raw_weights.config;
@@ -197,10 +179,11 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Build(
           QuantizeDraftHead(weights.output, allocations, packed_bytes);
     }
 
-    auto model = std::shared_ptr<QwenDFlashGpuModel>(new QwenDFlashGpuModel(
-        std::move(dflash_reader), std::move(target_model), std::move(weights),
-        std::move(allocations), packed_bytes));
+    auto model = std::shared_ptr<QwenDFlashGpuModel>(
+        new QwenDFlashGpuModel(std::move(dflash_reader), std::move(weights),
+                               std::move(allocations), packed_bytes));
     model->target_owner_ = target.owner;
+    model->tokenizer_ = target.tokenizer;
     return model;
   } catch (const std::exception& ex) {
     for (void* ptr : allocations) {

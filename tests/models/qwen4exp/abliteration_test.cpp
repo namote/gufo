@@ -27,13 +27,13 @@ void Require(bool b) {
     throw std::runtime_error("abliteration contract failed");
 }
 namespace {
-namespace qwen = gufo::models::qwen;
+namespace adapt = gufo::adapt;
 // Two one-layer profiles over hidden 3: "p" (direction x) and "r" (direction
 // (0.6, 0.8, 0), sharing x with p), with their own site strengths.
-std::shared_ptr<const qwen::AbliterationProfile> Fixture(
+std::shared_ptr<const adapt::AbliterationProfile> Fixture(
     const std::string& name, std::vector<float> direction, float attention,
     float residual, bool preserve = false) {
-  auto profile = std::make_shared<qwen::AbliterationProfile>();
+  auto profile = std::make_shared<adapt::AbliterationProfile>();
   profile->schema = 2;
   profile->hidden = 3;
   profile->layers = 1;
@@ -62,7 +62,7 @@ void TestPlan() {
       Fixture("r", {0.6F, 0.8F, 0}, 2.0F, 0)};
   const auto p = q::ResolveAbliterationSettings(*loaded[0]);
   const auto r = q::ResolveAbliterationSettings(*loaded[1]);
-  const std::vector<const qwen::AbliterationSettings*> parts{p.get(), r.get()};
+  const std::vector<const adapt::AbliterationSettings*> parts{p.get(), r.get()};
   const auto plan = q::PlanAbliteration(parts, loaded);
   // Site 0 (attention): both act, r stronger: r's row first at 2, then p's
   // remainder (the z-free part orthogonal to r) at 0.5. Site 2 (residual):
@@ -82,16 +82,16 @@ void TestPlan() {
                                         Fixture("r", {0, 1, 0}, 1, 0)};
   const auto mp = q::ResolveAbliterationSettings(*mixed[0]);
   const auto mr = q::ResolveAbliterationSettings(*mixed[1]);
-  const std::vector<const qwen::AbliterationSettings*> disagree{mp.get(),
-                                                                mr.get()};
+  const std::vector<const adapt::AbliterationSettings*> disagree{mp.get(),
+                                                                 mr.get()};
   Require(throws([&] { (void)q::PlanAbliteration(disagree, mixed); }));
   // Parallel directions: one row, the stronger profile's strength.
   const q::AbliterationProfileSet same{Fixture("p", {1, 0, 0}, 1, 0),
                                        Fixture("r", {1, 0, 0}, 0.5F, 0)};
   const auto sp = q::ResolveAbliterationSettings(*same[0]);
   const auto sr = q::ResolveAbliterationSettings(*same[1]);
-  const std::vector<const qwen::AbliterationSettings*> parallel{sp.get(),
-                                                                sr.get()};
+  const std::vector<const adapt::AbliterationSettings*> parallel{sp.get(),
+                                                                 sr.get()};
   const auto merged = q::PlanAbliteration(parallel, same);
   Require(merged.blocks.size() == 1 && merged.blocks[0].count == 1 &&
           merged.blocks[0].weights[0] == 1.0F);
@@ -131,7 +131,7 @@ void TestRuntimeSet() {
   Require(missing);
   // At most kAbliterationMaxProfiles.
   q::AbliterationProfileSet full;
-  for (std::size_t i = 0; i < qwen::kAbliterationMaxProfiles; ++i)
+  for (std::size_t i = 0; i < adapt::kAbliterationMaxProfiles; ++i)
     full = q::WithAbliterationProfile(
         full, Fixture("p" + std::to_string(i), {1, 0, 0}, 1, 0));
   Require(throws([&] {
@@ -139,20 +139,20 @@ void TestRuntimeSet() {
   }));
   Require(
       q::WithAbliterationProfile(full, Fixture("p0", {0, 1, 0}, 1, 0)).size() ==
-      qwen::kAbliterationMaxProfiles);
+      adapt::kAbliterationMaxProfiles);
 
   // Triggers: companions must be loaded and not the profile itself.
   const auto triggered = [](const std::string& name,
                             std::vector<std::string> with) {
-    auto profile = std::make_shared<qwen::AbliterationProfile>(
+    auto profile = std::make_shared<adapt::AbliterationProfile>(
         *Fixture(name, {1, 0, 0}, 1, 0));
     profile->trigger =
-        qwen::AbliterationTrigger{.layer = 0,
-                                  .direction = {1, 0, 0},
-                                  .threshold = 1.5F,
-                                  .decode_threshold = std::nullopt,
-                                  .with = std::move(with)};
-    return std::shared_ptr<const qwen::AbliterationProfile>(profile);
+        adapt::AbliterationTrigger{.layer = 0,
+                                   .direction = {1, 0, 0},
+                                   .threshold = 1.5F,
+                                   .decode_threshold = std::nullopt,
+                                   .with = std::move(with)};
+    return std::shared_ptr<const adapt::AbliterationProfile>(profile);
   };
   const q::AbliterationProfileSet dynamic{
       triggered("fnx", {"r"}), Fixture("r", {0.6F, 0.8F, 0}, 2.0F, 0)};
@@ -174,7 +174,7 @@ void TestRuntimeSet() {
   // A request's snapshot resolves against its own profiles.
   const auto before =
       q::ResolveAbliterationDefaults(dynamic, std::vector<std::string>{"r"});
-  auto new_r = std::make_shared<qwen::AbliterationProfile>(
+  auto new_r = std::make_shared<adapt::AbliterationProfile>(
       *Fixture("r", {0, 0, 1}, 2.0F, 0));
   new_r->identity = std::string(64, 'n');
   const auto after =
@@ -186,15 +186,15 @@ void TestRuntimeSet() {
   const auto key = [](const q::AbliterationProfileSet& loaded) {
     const auto p = q::ResolveAbliterationSettings(*loaded[0]);
     const auto r = q::ResolveAbliterationSettings(*loaded[1]);
-    const std::vector<const qwen::AbliterationSettings*> parts{p.get(),
-                                                               r.get()};
+    const std::vector<const adapt::AbliterationSettings*> parts{p.get(),
+                                                                r.get()};
     const auto plan = q::PlanAbliteration(parts, loaded);
     for (const auto& block : plan.blocks)
       if (!block.key.empty())
         return block.key;
     return std::string{};
   };
-  auto other_r = std::make_shared<qwen::AbliterationProfile>(
+  auto other_r = std::make_shared<adapt::AbliterationProfile>(
       *Fixture("r", {0.6F, 0.8F, 0}, 2.0F, 0));
   other_r->identity = std::string(64, 's');
   const q::AbliterationProfileSet first{Fixture("p", {1, 0, 0}, 0.5F, 1.0F),
@@ -254,10 +254,10 @@ int main() {
     }
     Require(rejected);
   }
-  Require(qwen::ValidAbliterationProfileName("pol-avg.v2_1") &&
-          !qwen::ValidAbliterationProfileName("") &&
-          !qwen::ValidAbliterationProfileName("a/b") &&
-          !qwen::ValidAbliterationProfileName(std::string(65, 'a')));
+  Require(adapt::ValidAbliterationProfileName("pol-avg.v2_1") &&
+          !adapt::ValidAbliterationProfileName("") &&
+          !adapt::ValidAbliterationProfileName("a/b") &&
+          !adapt::ValidAbliterationProfileName(std::string(65, 'a')));
   const std::vector<std::uint8_t> image{1, 2, 3};
   Require(q::AbliterationInputIdentity({}, profile.identity) !=
           q::AbliterationInputIdentity(image, profile.identity));
@@ -275,8 +275,8 @@ int main() {
   } dir_cleanup{model_dir};
   std::filesystem::create_directories(model_dir / "abliteration");
   std::filesystem::copy_file(path, model_dir / "abliteration/default.json");
-  namespace qwen = gufo::models::qwen;
-  Require(qwen::ListAbliterationProfiles("").empty());
+  namespace adapt = gufo::adapt;
+  Require(adapt::ListAbliterationProfiles("").empty());
   Require(q::LoadAbliterationProfiles({}, 3, 2, "fixture").empty());
   const std::vector<std::string> files{path.string()};
   const auto loaded = q::LoadAbliterationProfiles(files, 3, 2, "fixture");
@@ -285,18 +285,18 @@ int main() {
   // `--abliteration-profiles DIR`: its *.json files in name order, nothing
   // else; two files of one name cannot load together.
   const auto listed =
-      qwen::ListAbliterationProfiles((model_dir / "abliteration").string());
+      adapt::ListAbliterationProfiles((model_dir / "abliteration").string());
   Require(listed.size() == 1 && listed[0].ends_with("default.json"));
   std::ofstream(model_dir / "abliteration/notes.txt") << "x";
   std::filesystem::copy_file(path, model_dir / "abliteration/a.json");
   const auto two =
-      qwen::ListAbliterationProfiles((model_dir / "abliteration").string());
+      adapt::ListAbliterationProfiles((model_dir / "abliteration").string());
   Require(two.size() == 2 && two[0].ends_with("a.json") &&
           two[1].ends_with("default.json"));
   const auto pair = q::LoadAbliterationProfiles(two, 3, 2, "fixture");
   Require(pair.size() == 2 && pair[0]->name == "a" &&
           pair[1]->name == "default");
-  Require(&qwen::SelectAbliterationProfile(pair, "default") == pair[1].get());
+  Require(&adapt::SelectAbliterationProfile(pair, "default") == pair[1].get());
   const auto throws = [](const auto& f) {
     try {
       f();
@@ -305,16 +305,17 @@ int main() {
     }
     return false;
   };
-  Require(throws([&] { (void)qwen::SelectAbliterationProfile(pair, ""); }));
-  Require(throws([&] { (void)qwen::SelectAbliterationProfile(pair, "b"); }));
-  Require(&qwen::SelectAbliterationProfile(loaded, "") == loaded[0].get());
+  Require(throws([&] { (void)adapt::SelectAbliterationProfile(pair, ""); }));
+  Require(throws([&] { (void)adapt::SelectAbliterationProfile(pair, "b"); }));
+  Require(&adapt::SelectAbliterationProfile(loaded, "") == loaded[0].get());
   const std::vector<std::string> twice{path.string(), path.string()};
   Require(throws(
       [&] { (void)q::LoadAbliterationProfiles(twice, 3, 2, "fixture"); }));
   Require(throws([&] {
-    (void)qwen::ListAbliterationProfiles((model_dir / "none").string());
+    (void)adapt::ListAbliterationProfiles((model_dir / "none").string());
   }));
-  Require(throws([&] { (void)qwen::ListAbliterationProfiles(path.string()); }));
+  Require(
+      throws([&] { (void)adapt::ListAbliterationProfiles(path.string()); }));
 
   // Component-cache record: OFF keeps the pre-abliteration bytes (mode 0,
   // raw or zero image identity); ON is bound to the full profile identity.
@@ -394,7 +395,7 @@ int main() {
     Require(rejected);
   }
   std::ofstream(path) << std::string(
-      gufo::models::qwen::kAbliterationMaxProfileBytes + 1, ' ');
+      gufo::adapt::kAbliterationMaxProfileBytes + 1, ' ');
   bool rejected = false;
   try {
     (void)q::AbliterationProfile::Load(path, 3, 2, "fixture");
@@ -432,7 +433,7 @@ int main() {
   Require(residual.residual == std::vector<float>{1, 0.5F} &&
           residual_defaults->ResidualActive());
   const auto words = residual_defaults->DeviceWords();
-  Require(words.size() == gufo::models::qwen::AbliterationDeviceWords(2) &&
+  Require(words.size() == gufo::adapt::AbliterationDeviceWords(2) &&
           words.size() == 7 && words[5] == 1 && words[6] == 0.5F);
   const auto writer_only =
       q::ResolveAbliterationSettings(residual, {.residual = {0}});
@@ -461,10 +462,10 @@ int main() {
           subspace.directions[7 * 3 + 1] == 1 &&
           subspace_defaults->direction_row == 6 &&
           std::bit_cast<std::uint32_t>(subspace_defaults->DeviceWords()[0]) ==
-              (6U | 1U << qwen::kAbliterationCountShift |
-               qwen::kAbliterationPreserveNormBit));
+              (6U | 1U << adapt::kAbliterationCountShift |
+               adapt::kAbliterationPreserveNormBit));
   const auto single = q::ResolveAbliterationSettings(
-      subspace, {.direction_kind = qwen::AbliterationDirectionKind::kMeanDiff,
+      subspace, {.direction_kind = adapt::AbliterationDirectionKind::kMeanDiff,
                  .direction_count = 1,
                  .preserve_norm = false});
   Require(single->direction_row == 2 &&
@@ -475,7 +476,7 @@ int main() {
   Require(std::bit_cast<std::uint32_t>(single->DeviceWords(5)[0]) == 7 &&
           single->profile == path.stem().string());
   Require(
-      throws([&] { (void)single->DeviceWords(qwen::kAbliterationRowMask); }));
+      throws([&] { (void)single->DeviceWords(adapt::kAbliterationRowMask); }));
 
   // A dynamic profile's detector (`trigger`): layer, unit direction (base64
   // float32 [0,0,1]), threshold and the placement's collector readout.
@@ -546,52 +547,54 @@ int main() {
     auto b = residual;
     b.name = "b";
     b.identity = std::string(64, 'b');
-    const std::array<const qwen::AbliterationProfile*, 2> loaded{&a, &b};
-    const std::vector<qwen::AbliterationOverrides> ab{{.profile = "a"},
-                                                      {.profile = "b"}};
-    const std::vector<qwen::AbliterationOverrides> ba{{.profile = "b"},
-                                                      {.profile = "a"}};
-    const auto set = qwen::ResolveAbliterationSet(loaded, ab);
-    const auto reversed = qwen::ResolveAbliterationSet(loaded, ba);
+    const std::array<const adapt::AbliterationProfile*, 2> loaded{&a, &b};
+    const std::vector<adapt::AbliterationOverrides> ab{{.profile = "a"},
+                                                       {.profile = "b"}};
+    const std::vector<adapt::AbliterationOverrides> ba{{.profile = "b"},
+                                                       {.profile = "a"}};
+    const auto set = adapt::ResolveAbliterationSet(loaded, ab);
+    const auto reversed = adapt::ResolveAbliterationSet(loaded, ba);
     Require(set->identity == reversed->identity && set->parts.size() == 2 &&
             set->parts[0]->profile == "a" && set->profile == "a+b" &&
-            qwen::AbliterationParts(*set).size() == 2 && set->ResidualActive());
-    const std::vector<qwen::AbliterationOverrides> one{{.profile = "b"}};
-    const auto single_b = qwen::ResolveAbliterationSet(loaded, one);
+            adapt::AbliterationParts(*set).size() == 2 &&
+            set->ResidualActive());
+    const std::vector<adapt::AbliterationOverrides> one{{.profile = "b"}};
+    const auto single_b = adapt::ResolveAbliterationSet(loaded, one);
     Require(single_b->parts.empty() &&
             single_b->identity ==
-                qwen::ResolveAbliterationSettings(b)->identity &&
-            qwen::AbliterationParts(*single_b).front() == single_b.get());
-    const std::vector<qwen::AbliterationOverrides> stronger{
+                adapt::ResolveAbliterationSettings(b)->identity &&
+            adapt::AbliterationParts(*single_b).front() == single_b.get());
+    const std::vector<adapt::AbliterationOverrides> stronger{
         {.profile = "a"}, {.profile = "b", .residual = {0.5F}}};
-    Require(qwen::ResolveAbliterationSet(loaded, stronger)->identity !=
+    Require(adapt::ResolveAbliterationSet(loaded, stronger)->identity !=
             set->identity);
     for (const auto& bad :
-         std::vector<std::vector<qwen::AbliterationOverrides>>{
+         std::vector<std::vector<adapt::AbliterationOverrides>>{
              {{.profile = "a"}, {.profile = "a"}},
              {{.profile = "c"}},
              {{.profile = ""}},
              {}}) {
-      Require(throws([&] { (void)qwen::ResolveAbliterationSet(loaded, bad); }));
+      Require(
+          throws([&] { (void)adapt::ResolveAbliterationSet(loaded, bad); }));
     }
     // Orthonormal union: a shared direction counts once, and the span
     // does not depend on the order.
     const std::vector<float> rows{1, 0, 0, 0.6F, 0.8F, 0, 0, 1, 0};
-    const auto basis = qwen::OrthonormalizeDirections(rows, 3);
+    const auto basis = adapt::OrthonormalizeDirections(rows, 3);
     Require(basis.basis.size() == 6 && std::abs(basis.basis[0] - 1) < 1e-6F &&
             std::abs(basis.basis[4] - 1) < 1e-6F &&
             std::abs(basis.basis[2]) < 1e-6F &&
             basis.origins == std::vector<std::uint32_t>({0, 1}));
     const std::vector<float> reordered{0, 1, 0, 1, 0, 0, 0.6F, 0.8F, 0};
-    const auto other = qwen::OrthonormalizeDirections(reordered, 3);
+    const auto other = adapt::OrthonormalizeDirections(reordered, 3);
     // Same span: both bases span the xy plane.
     Require(other.basis.size() == 6 && std::abs(other.basis[2]) < 1e-6F &&
             std::abs(other.basis[5]) < 1e-6F);
     // A nearly parallel row (cos 0.99999) adds no spurious direction.
     const std::vector<float> near{1, 0, 0, 0.99999F, 0.0044721F, 0};
-    Require(qwen::OrthonormalizeDirections(near, 3).origins.size() == 1);
+    Require(adapt::OrthonormalizeDirections(near, 3).origins.size() == 1);
     // A dynamic switch keeps the parts and salts the combined identity.
-    const auto dynamic_set = qwen::DynamicAbliterationSettings(*set, 4);
+    const auto dynamic_set = adapt::DynamicAbliterationSettings(*set, 4);
     Require(dynamic_set->parts.size() == 2 &&
             dynamic_set->identity != set->identity);
   }
@@ -610,7 +613,7 @@ int main() {
     const auto settings = q::ResolveAbliterationSettings(add);
     const auto word = std::bit_cast<std::uint32_t>(settings->DeviceWords(4)[0]);
     Require(settings->additive && settings->direction_stride == 1 &&
-            word == (4U | qwen::kAbliterationAddBit) &&
+            word == (4U | adapt::kAbliterationAddBit) &&
             settings->ResidualActive());
     const auto negative =
         q::ResolveAbliterationSettings(add, {.residual = {-64.0F}});

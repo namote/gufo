@@ -43,7 +43,7 @@ using quant::exl3::Exl3MoeSegment;
 using quant::exl3::Exl3PrefillMoeSegment;
 #endif
 /// Rows [previous span's end_row, end_row) use one session's device
-/// settings (qwen::AbliterationSettings::DeviceWords); null leaves them
+/// settings (adapt::AbliterationSettings::DeviceWords); null leaves them
 /// unchanged.
 struct AbliterationSpan {
   std::uint32_t end_row;
@@ -86,9 +86,9 @@ void AbliterateResidualBatchRows(float* res, const float* directions,
                                  std::uint32_t streams, hipStream_t stream);
 
 /// Rows [previous span's end_row, end_row) add their session's additive
-/// blocks (qwen::kAbliterationAddBit): the blocks named by `mask`, at most
+/// blocks (adapt::kAbliterationAddBit): the blocks named by `mask`, at most
 /// kMaxAdditiveBlocks consecutive ones from `adds`
-/// (qwen::AbliterationWeightedWords floats apart). Null or an empty mask
+/// (adapt::AbliterationWeightedWords floats apart). Null or an empty mask
 /// leaves the rows unchanged.
 inline constexpr unsigned kMaxAdditiveBlocks = 8;
 struct AbliterationAddSpan {

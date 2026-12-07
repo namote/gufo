@@ -480,14 +480,14 @@ public:
     // The trigger's profile and its companions, each with its defaults: the
     // settings (and so the cache identity) of an explicit request naming
     // the same profiles.
-    std::vector<models::qwen::AbliterationOverrides> set;
+    std::vector<adapt::AbliterationOverrides> set;
     for (const auto& name : report->triggered)
       set.push_back({.profile = name});
     // The profiles the detecting request was admitted with.
     const auto table = ContextAbliterationTable(context.get());
     auto on = AbliterationContext(
-        context,
-        models::qwen::ResolveAbliterationSet(TableProfiles(table), set), table);
+        context, adapt::ResolveAbliterationSet(TableProfiles(table), set),
+        table);
     // std::invalid_argument: the scheduler keeps the request OFF
     // (`skipped: "union"`).
     ValidateCombination(on.get());
@@ -1079,7 +1079,7 @@ std::vector<AbliterationInfo> UpdateProfiles(
   fn::AbliterationProfileSet profiles;
   try {
     if (body) {
-      if (!models::qwen::ValidAbliterationProfileName(name))
+      if (!adapt::ValidAbliterationProfileName(name))
         throw ProfileUpdateError(400, "invalid_profile_name",
                                  "a profile name is 1-64 letters, digits, '_', "
                                  "'-' or '.'");

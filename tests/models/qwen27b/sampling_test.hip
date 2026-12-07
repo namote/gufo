@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 #include "tests/support/sampling_cases.hpp"
 
 namespace {

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -17,8 +18,8 @@
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/snapshot_io.hpp"
 #include "src/families/qwen/control_tokens.hpp"
-#include "src/models/qwen/dflash_plan.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
+#include "src/families/qwen/dflash/plan.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -185,11 +186,11 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
 }
 
 std::unique_ptr<QwenDFlashGpuDraftBackend>
-QwenDFlashGpuDraftBackend::CreateFromGguf(
-    std::string_view dflash_model_path,
-    std::shared_ptr<const QwenGpuModel> target_model,
-    QwenDFlashGpuDraftConfig config, std::string* error_msg) {
-  if (dflash_model_path.empty() || target_model == nullptr) {
+QwenDFlashGpuDraftBackend::CreateFromGguf(std::string_view dflash_model_path,
+                                          DFlashTargetBinding target,
+                                          QwenDFlashGpuDraftConfig config,
+                                          std::string* error_msg) {
+  if (!target.tokenizer || dflash_model_path.empty()) {
     if (error_msg != nullptr) {
       *error_msg = "DFlash GGUF path and target GPU model are required";
     }
@@ -201,12 +202,60 @@ QwenDFlashGpuDraftBackend::CreateFromGguf(
     return nullptr;
   }
   std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
-  auto model = QwenDFlashGpuModel::Create(std::move(reader),
-                                          std::move(target_model), error_msg);
+  auto model = QwenDFlashGpuModel::Create(std::move(reader), std::move(target),
+                                          error_msg);
   if (model == nullptr) {
     return nullptr;
   }
   return Create(std::move(model), config, error_msg);
+}
+
+DFlashContinuationMetadata QwenDFlashGpuDraftBackend::CaptureContinuation(
+    std::uint32_t position) const {
+  DFlashContinuationMetadata metadata{};
+  metadata.injected = executor_->GetInjectedContextLength();
+  metadata.pending_rows = PendingFeatureCount(position);
+  metadata.primed = primed_;
+  metadata.controller = controller_.State();
+  metadata.last_full_width = controller_.LastFullWidth();
+  metadata.lookup = lookup_.Save();
+  return metadata;
+}
+
+bool QwenDFlashGpuDraftBackend::ValidateContinuation(
+    DFlashContinuationMetadata& metadata, std::uint32_t position) const {
+  if ((metadata.version != 1 && metadata.version != 2) || metadata.primed > 1 ||
+      metadata.injected > position ||
+      metadata.pending_rows > std::size_t{config_.max_draft_tokens} + 1 ||
+      metadata.pending_rows != position - metadata.injected ||
+      (!metadata.primed && position))
+    return false;
+  if (metadata.version == 1)
+    metadata.lookup = {};
+  return speculative::PromptLookup<tokenization::TokenId>::Valid(
+      metadata.lookup, position);
+}
+
+void QwenDFlashGpuDraftBackend::RestoreContinuation(
+    const DFlashContinuationMetadata& metadata,
+    std::span<const std::byte> features) {
+  auto controller = controller_;
+  controller.Restore(metadata.controller, metadata.last_full_width);
+  const auto count =
+      std::size_t{metadata.pending_rows} * executor_->GetTargetFeaturesSize();
+  if (count > features.size() / sizeof(float))
+    throw std::invalid_argument("truncated DFlash continuation features");
+  pending_target_features_.resize(count);
+  if (count)
+    std::memcpy(pending_target_features_.data(), features.data(),
+                count * sizeof(float));
+  executor_->injected_context_len_ = metadata.injected;
+  controller_ = controller;
+  lookup_.Restore(metadata.lookup);
+  lookup_proposal_ = false;
+  primed_ = metadata.primed;
+  proposal_active_ = false;
+  proposed_tokens_.clear();
 }
 
 bool QwenDFlashGpuDraftBackend::PrimeTargetContext(

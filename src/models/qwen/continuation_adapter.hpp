@@ -4,8 +4,8 @@
 #include "src/cache/slot_adapter.hpp"
 #include "src/core/hip/kv_block_retention.hpp"
 #include "src/core/hip/transfer_pool.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
 #include "src/models/qwen/continuation_layout.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::models::qwen {

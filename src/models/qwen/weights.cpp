@@ -14,7 +14,7 @@
 
 #include "src/core/quant/host_convert.hpp"
 #include "src/core/quant/rotation.hpp"
-#include "src/models/qwen/gguf_vocab.hpp"
+#include "src/families/qwen/gguf_vocab.hpp"
 #include "src/models/qwen/weight_map.hpp"
 
 namespace gufo::models {

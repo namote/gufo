@@ -1,7 +1,7 @@
 // Qwen3.8-27B runtime abliteration: profile binding (placement, identity,
 // geometry) and the component-cache metadata guard, whose OFF bytes must stay
 // those of every pre-abliteration checkpoint.
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/adapt/abliteration.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +21,8 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen/continuation_layout.hpp"
+
+namespace adapt = gufo::adapt;
 
 namespace qwen = gufo::models::qwen;
 namespace json = gufo::json;
@@ -78,19 +80,19 @@ std::uint32_t Bits(float x) {
 }
 
 // A v1 profile: its defaults, strength overrides, and no direction choice.
-void TestV1Settings(const qwen::AbliterationProfile& profile) {
-  const auto defaults = qwen::ResolveAbliterationSettings(profile);
+void TestV1Settings(const adapt::AbliterationProfile& profile) {
+  const auto defaults = adapt::ResolveAbliterationSettings(profile);
   Require(!defaults->direction_layer && defaults->direction_row == 0 &&
               defaults->attention == profile.attention &&
               defaults->mlp == profile.mlp && defaults->identity.size() == 64,
           "v1 default settings");
   Require(Rejects([&] {
-            (void)qwen::ResolveAbliterationSettings(profile,
-                                                    {.direction_layer = 0});
+            (void)adapt::ResolveAbliterationSettings(profile,
+                                                     {.direction_layer = 0});
           }),
           "v1 profile accepted a direction layer");
   const auto scaled =
-      qwen::ResolveAbliterationSettings(profile, {.attention = {2}});
+      adapt::ResolveAbliterationSettings(profile, {.attention = {2}});
   Require(scaled->attention == std::vector<float>{2, 2} &&
               scaled->mlp == profile.mlp &&
               scaled->identity != defaults->identity,
@@ -111,8 +113,8 @@ void HashU32(gufo::crypto::Sha256Hasher& hash, std::uint32_t value) {
 // u32, the float bits of attention, mlp and residual, then the direction
 // kind (0 mean_diff, 1 projected), the direction count and norm
 // preservation (0/1) as u32.
-std::string ExpectedIdentity(const qwen::AbliterationProfile& profile,
-                             const qwen::AbliterationSettings& settings) {
+std::string ExpectedIdentity(const adapt::AbliterationProfile& profile,
+                             const adapt::AbliterationSettings& settings) {
   gufo::crypto::Sha256Hasher hash;
   const std::string prefix =
       "gufo-abliteration-settings-v3:" + profile.identity + ":";
@@ -167,41 +169,41 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
     std::ofstream(path) << value.dump();
   };
   const auto load = [&] {
-    return qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+    return adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   };
   // Backward compatibility: rank 1, mean difference, no norm preservation;
   // the rows and device word 0 are exactly the single-direction ones.
   write(v2);
   const auto legacy = load();
-  const auto legacy_defaults = qwen::ResolveAbliterationSettings(legacy);
-  Require(
-      legacy.rank == 1 && legacy.kinds == 1 && legacy.directions.size() == 6 &&
-          legacy.directions[5] == 1 &&
-          legacy.direction_kind == qwen::AbliterationDirectionKind::kMeanDiff &&
-          legacy.direction_count == 1 && !legacy.preserve_norm &&
-          legacy.subspace_method.empty() &&
-          legacy_defaults->direction_row == 1 &&
-          legacy_defaults->direction_count == 1 &&
-          !legacy_defaults->preserve_norm &&
-          Bits(legacy_defaults->DeviceWords()[0]) == 1 &&
-          legacy_defaults->identity ==
-              ExpectedIdentity(legacy, *legacy_defaults),
-      "profile without subspace members");
+  const auto legacy_defaults = adapt::ResolveAbliterationSettings(legacy);
+  Require(legacy.rank == 1 && legacy.kinds == 1 &&
+              legacy.directions.size() == 6 && legacy.directions[5] == 1 &&
+              legacy.direction_kind ==
+                  adapt::AbliterationDirectionKind::kMeanDiff &&
+              legacy.direction_count == 1 && !legacy.preserve_norm &&
+              legacy.subspace_method.empty() &&
+              legacy_defaults->direction_row == 1 &&
+              legacy_defaults->direction_count == 1 &&
+              !legacy_defaults->preserve_norm &&
+              Bits(legacy_defaults->DeviceWords()[0]) == 1 &&
+              legacy_defaults->identity ==
+                  ExpectedIdentity(legacy, *legacy_defaults),
+          "profile without subspace members");
   Require(Rejects([&] {
-            (void)qwen::ResolveAbliterationSettings(
+            (void)adapt::ResolveAbliterationSettings(
                 legacy, {.direction_kind =
-                             qwen::AbliterationDirectionKind::kProjected});
+                             adapt::AbliterationDirectionKind::kProjected});
           }) &&
               Rejects([&] {
-                (void)qwen::ResolveAbliterationSettings(legacy,
-                                                        {.direction_count = 2});
+                (void)adapt::ResolveAbliterationSettings(
+                    legacy, {.direction_count = 2});
               }),
           "legacy profile accepted a missing kind or rank");
   const auto legacy_norm =
-      qwen::ResolveAbliterationSettings(legacy, {.preserve_norm = true});
+      adapt::ResolveAbliterationSettings(legacy, {.preserve_norm = true});
   Require(legacy_norm->identity != legacy_defaults->identity &&
               Bits(legacy_norm->DeviceWords()[0]) ==
-                  (1U | qwen::kAbliterationPreserveNormBit),
+                  (1U | adapt::kAbliterationPreserveNormBit),
           "norm preservation on a rank-1 profile");
 
   // Rank 2 with both kinds. Mean difference: directions[l] then
@@ -217,7 +219,7 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
   Require(profile.rank == 2 && profile.kinds == 2 &&
               profile.direction_rows() == 8 &&
               profile.subspace_method == "som" &&
-              profile.has_kind(qwen::AbliterationDirectionKind::kProjected),
+              profile.has_kind(adapt::AbliterationDirectionKind::kProjected),
           "rank-2 profile load");
   // Rows: [kind][layer][rank]: kind 0 layer 1 starts at row 2, kind 1
   // layer 0 at row 4, kind 1 layer 1 at row 6.
@@ -233,37 +235,37 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
               row(6) == std::vector<float>{0, 1, 0} &&
               row(7) == std::vector<float>{1, 0, 0},
           "rank-2 row layout");
-  using enum qwen::AbliterationDirectionKind;
-  const auto defaults = qwen::ResolveAbliterationSettings(profile);
+  using enum adapt::AbliterationDirectionKind;
+  const auto defaults = adapt::ResolveAbliterationSettings(profile);
   Require(defaults->direction_row == 2 && defaults->direction_count == 1 &&
               defaults->direction_kind == kMeanDiff &&
               Bits(defaults->DeviceWords()[0]) == 2 &&
               defaults->identity == ExpectedIdentity(profile, *defaults),
           "rank-2 defaults");
   const auto all =
-      qwen::ResolveAbliterationSettings(profile, {.direction_layer = 0,
-                                                  .direction_kind = kProjected,
-                                                  .direction_count = 2,
-                                                  .preserve_norm = true});
+      adapt::ResolveAbliterationSettings(profile, {.direction_layer = 0,
+                                                   .direction_kind = kProjected,
+                                                   .direction_count = 2,
+                                                   .preserve_norm = true});
   Require(all->direction_row == 4 && all->direction_count == 2 &&
               all->preserve_norm &&
               Bits(all->DeviceWords()[0]) ==
-                  (4U | 1U << qwen::kAbliterationCountShift |
-                   qwen::kAbliterationPreserveNormBit) &&
+                  (4U | 1U << adapt::kAbliterationCountShift |
+                   adapt::kAbliterationPreserveNormBit) &&
               all->identity == ExpectedIdentity(profile, *all) &&
-              qwen::AbliterationSettingsFit(profile, *all),
+              adapt::AbliterationSettingsFit(profile, *all),
           "projected rank-2 settings");
   // Each option is its own identity; explicit defaults are the defaults.
-  const auto projected = qwen::ResolveAbliterationSettings(
+  const auto projected = adapt::ResolveAbliterationSettings(
       profile, {.direction_kind = kProjected});
   const auto two =
-      qwen::ResolveAbliterationSettings(profile, {.direction_count = 2});
+      adapt::ResolveAbliterationSettings(profile, {.direction_count = 2});
   const auto norm =
-      qwen::ResolveAbliterationSettings(profile, {.preserve_norm = true});
+      adapt::ResolveAbliterationSettings(profile, {.preserve_norm = true});
   const auto explicit_defaults =
-      qwen::ResolveAbliterationSettings(profile, {.direction_kind = kMeanDiff,
-                                                  .direction_count = 1,
-                                                  .preserve_norm = false});
+      adapt::ResolveAbliterationSettings(profile, {.direction_kind = kMeanDiff,
+                                                   .direction_count = 1,
+                                                   .preserve_norm = false});
   Require(projected->identity != defaults->identity &&
               two->identity != defaults->identity &&
               norm->identity != defaults->identity &&
@@ -272,17 +274,17 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
               explicit_defaults->identity == defaults->identity &&
               projected->direction_row == 6 && two->direction_row == 2,
           "option identities");
-  for (const auto& overrides : std::vector<qwen::AbliterationOverrides>{
+  for (const auto& overrides : std::vector<adapt::AbliterationOverrides>{
            {.direction_count = 0}, {.direction_count = 3}}) {
     Require(Rejects([&] {
-              (void)qwen::ResolveAbliterationSettings(profile, overrides);
+              (void)adapt::ResolveAbliterationSettings(profile, overrides);
             }),
             "direction count outside [1, rank] resolved");
   }
   auto misfit = *two;
   misfit.direction_count = 3;
-  Require(!qwen::AbliterationSettingsFit(profile, misfit) &&
-              !qwen::AbliterationSettingsFit(legacy, *two),
+  Require(!adapt::AbliterationSettingsFit(profile, misfit) &&
+              !adapt::AbliterationSettingsFit(legacy, *two),
           "settings fit");
   // The continuation guard binds the options too.
   auto metadata = Current(4);
@@ -298,15 +300,15 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
   defaulted["preserve_norm"] = true;
   write(defaulted);
   const auto with_defaults = load();
-  const auto resolved = qwen::ResolveAbliterationSettings(with_defaults);
+  const auto resolved = adapt::ResolveAbliterationSettings(with_defaults);
   Require(with_defaults.direction_kind == kProjected &&
               with_defaults.direction_count == 2 &&
               with_defaults.preserve_norm && resolved->direction_row == 6 &&
               resolved->direction_count == 2 && resolved->preserve_norm &&
-              qwen::ResolveAbliterationSettings(with_defaults,
-                                                {.direction_kind = kMeanDiff,
-                                                 .direction_count = 1,
-                                                 .preserve_norm = false})
+              adapt::ResolveAbliterationSettings(with_defaults,
+                                                 {.direction_kind = kMeanDiff,
+                                                  .direction_count = 1,
+                                                  .preserve_norm = false})
                       ->direction_row == 2,
           "profile option defaults");
 
@@ -401,14 +403,14 @@ void TestSubspace(const std::filesystem::path& path, std::string_view site,
 // overrides, identity and device words.
 void TestResidual(const std::filesystem::path& path, std::string_view site,
                   const json::Value& v2,
-                  const qwen::AbliterationSettings& writer_defaults) {
+                  const adapt::AbliterationSettings& writer_defaults) {
   const auto write = [&](const json::Value& value) {
     std::ofstream(path) << value.dump();
   };
   // Absent: all zero, so a profile written before D16 behaves as before.
   write(v2);
   const auto plain =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   Require(
       plain.residual == std::vector<float>{0, 0} &&
           !writer_defaults.ResidualActive() &&
@@ -419,9 +421,9 @@ void TestResidual(const std::filesystem::path& path, std::string_view site,
   with["residual"] = json::parse("[0,1]");
   write(with);
   const auto profile =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   Require(profile.residual == std::vector<float>{0, 1}, "v2 residual load");
-  const auto defaults = qwen::ResolveAbliterationSettings(profile);
+  const auto defaults = adapt::ResolveAbliterationSettings(profile);
   Require(defaults->residual == profile.residual &&
               defaults->ResidualActive() &&
               defaults->identity == ExpectedIdentity(profile, *defaults),
@@ -432,8 +434,8 @@ void TestResidual(const std::filesystem::path& path, std::string_view site,
     invalid["residual"] = json::parse(raw);
     write(invalid);
     Require(Rejects([&] {
-              (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture",
-                                                    site);
+              (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture",
+                                                     site);
             }),
             "invalid v2 residual loaded");
   }
@@ -445,23 +447,23 @@ void TestResidual(const std::filesystem::path& path, std::string_view site,
   v1["placement"] = std::string(site);
   write(v1);
   const auto v1_profile =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   Require(v1_profile.residual == std::vector<float>{0, 0}, "v1 residual zero");
   v1["residual"] = json::parse("[0,0]");
   write(v1);
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+            (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
           }),
           "v1 profile with residual loaded");
   // Requests: a scalar, an array, -0 folding and bounds.
   const auto scalar =
-      qwen::ResolveAbliterationSettings(profile, {.residual = {1}});
+      adapt::ResolveAbliterationSettings(profile, {.residual = {1}});
   const auto array =
-      qwen::ResolveAbliterationSettings(profile, {.residual = {1, 1}});
+      adapt::ResolveAbliterationSettings(profile, {.residual = {1, 1}});
   const auto off =
-      qwen::ResolveAbliterationSettings(profile, {.residual = {0}});
+      adapt::ResolveAbliterationSettings(profile, {.residual = {0}});
   const auto negative_zero =
-      qwen::ResolveAbliterationSettings(profile, {.residual = {-0.0F, 0}});
+      adapt::ResolveAbliterationSettings(profile, {.residual = {-0.0F, 0}});
   Require(scalar->residual == std::vector<float>{1, 1} &&
               scalar->identity == array->identity &&
               scalar->identity != defaults->identity &&
@@ -475,38 +477,38 @@ void TestResidual(const std::filesystem::path& path, std::string_view site,
           "residual zero folding");
   // Residual and writer strengths are separate settings: moving a strength
   // from one to another is another identity.
-  const auto writer_one = qwen::ResolveAbliterationSettings(
+  const auto writer_one = adapt::ResolveAbliterationSettings(
       profile, {.attention = {1}, .mlp = {0}, .residual = {0}});
-  const auto residual_one = qwen::ResolveAbliterationSettings(
+  const auto residual_one = adapt::ResolveAbliterationSettings(
       profile, {.attention = {0}, .mlp = {0}, .residual = {1}});
   Require(writer_one->identity != residual_one->identity,
           "residual and writer identities");
-  for (const auto& overrides : std::vector<qwen::AbliterationOverrides>{
+  for (const auto& overrides : std::vector<adapt::AbliterationOverrides>{
            {.residual = {-1}},
            {.residual = {4.5F}},
            {.residual = {1, 1, 1}},
            {.residual = {std::numeric_limits<float>::quiet_NaN()}}}) {
     Require(Rejects([&] {
-              (void)qwen::ResolveAbliterationSettings(profile, overrides);
+              (void)adapt::ResolveAbliterationSettings(profile, overrides);
             }),
             "invalid residual settings resolved");
   }
   // Device words: 1 + 3 x layers; the residual block follows mlp.
   const auto words = residual_one->DeviceWords();
-  using enum qwen::AbliterationPoint;
-  Require(qwen::AbliterationDeviceWords(2) == 7 && words.size() == 7 &&
-              qwen::AbliterationWeightIndex(2, 0, kAttention) == 1 &&
-              qwen::AbliterationWeightIndex(2, 1, kMlp) == 4 &&
-              qwen::AbliterationWeightIndex(2, 0, kResidual) == 5 &&
-              qwen::AbliterationWeightIndex(2, 1, kResidual) == 6 &&
-              qwen::AbliterationWeightIndex(2, 1, true) ==
-                  qwen::AbliterationWeightIndex(2, 1, kMlp) &&
-              qwen::AbliterationWeightIndex(2, 1, false) ==
-                  qwen::AbliterationWeightIndex(2, 1, kAttention) &&
+  using enum adapt::AbliterationPoint;
+  Require(adapt::AbliterationDeviceWords(2) == 7 && words.size() == 7 &&
+              adapt::AbliterationWeightIndex(2, 0, kAttention) == 1 &&
+              adapt::AbliterationWeightIndex(2, 1, kMlp) == 4 &&
+              adapt::AbliterationWeightIndex(2, 0, kResidual) == 5 &&
+              adapt::AbliterationWeightIndex(2, 1, kResidual) == 6 &&
+              adapt::AbliterationWeightIndex(2, 1, true) ==
+                  adapt::AbliterationWeightIndex(2, 1, kMlp) &&
+              adapt::AbliterationWeightIndex(2, 1, false) ==
+                  adapt::AbliterationWeightIndex(2, 1, kAttention) &&
               words[5] == 1 && words[6] == 1 && words[1] == 0 &&
               words[2] == 0 && words[3] == 0 && words[4] == 0,
           "residual device words");
-  const auto mixed = qwen::ResolveAbliterationSettings(
+  const auto mixed = adapt::ResolveAbliterationSettings(
       profile, {.attention = {2, 3}, .mlp = {0.5F, 0.25F}, .residual = {0, 4}});
   const auto mixed_words = mixed->DeviceWords();
   Require(mixed_words[1] == 2 && mixed_words[2] == 3 &&
@@ -536,7 +538,7 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
   };
   write(v2);
   const auto profile =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   Require(profile.schema == 2 && profile.direction_rows() == 2 &&
               profile.directions.size() == 6 && profile.directions[5] == 1 &&
               profile.direction_layer == 1u && profile.selectable_direction(),
@@ -546,7 +548,7 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
     invalid[key] = json::parse(raw);
     write(invalid);
     return Rejects([&] {
-      (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
     });
   };
   Require(rejects("directions", "[[0.6,0.8,0]]") &&
@@ -566,29 +568,29 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
   mixed["schema"] = "gufo-abliteration-v1";
   write(mixed);
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+            (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
           }),
           "v1 schema with v2 members loaded");
 
-  const auto defaults = qwen::ResolveAbliterationSettings(profile);
+  const auto defaults = adapt::ResolveAbliterationSettings(profile);
   Require(defaults->direction_layer == 1u && defaults->direction_row == 1 &&
               defaults->attention == profile.attention &&
               defaults->mlp == profile.mlp,
           "v2 default settings");
   // Identity covers only the effective values: explicit defaults match.
-  const auto explicit_defaults = qwen::ResolveAbliterationSettings(
+  const auto explicit_defaults = adapt::ResolveAbliterationSettings(
       profile, {.direction_layer = 1, .attention = {1, 0}, .mlp = {0, 0.5F}});
   Require(explicit_defaults->identity == defaults->identity,
           "explicit defaults changed the identity");
   const auto layer0 =
-      qwen::ResolveAbliterationSettings(profile, {.direction_layer = 0});
-  const auto scalar = qwen::ResolveAbliterationSettings(profile, {.mlp = {2}});
+      adapt::ResolveAbliterationSettings(profile, {.direction_layer = 0});
+  const auto scalar = adapt::ResolveAbliterationSettings(profile, {.mlp = {2}});
   const auto array =
-      qwen::ResolveAbliterationSettings(profile, {.mlp = {2, 2}});
+      adapt::ResolveAbliterationSettings(profile, {.mlp = {2, 2}});
   const auto nudged =
-      qwen::ResolveAbliterationSettings(profile, {.mlp = {0, 0.50001F}});
+      adapt::ResolveAbliterationSettings(profile, {.mlp = {0, 0.50001F}});
   const auto negative_zero =
-      qwen::ResolveAbliterationSettings(profile, {.attention = {1, -0.0F}});
+      adapt::ResolveAbliterationSettings(profile, {.attention = {1, -0.0F}});
   Require(layer0->direction_row == 0 && scalar->mlp == std::vector<float>{2, 2},
           "v2 overrides");
   Require(layer0->identity != defaults->identity &&
@@ -602,11 +604,11 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
   renamed["note"] = "other file bytes";
   write(renamed);
   const auto other =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", site);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", site);
   Require(
-      qwen::ResolveAbliterationSettings(other)->identity != defaults->identity,
+      adapt::ResolveAbliterationSettings(other)->identity != defaults->identity,
       "settings identity ignores the profile identity");
-  for (const auto& overrides : std::vector<qwen::AbliterationOverrides>{
+  for (const auto& overrides : std::vector<adapt::AbliterationOverrides>{
            {.direction_layer = 2},
            {.attention = {1, 1, 1}},
            {.mlp = {-1}},
@@ -614,18 +616,18 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
            {.mlp = {std::numeric_limits<float>::quiet_NaN()}},
            {.mlp = {std::numeric_limits<float>::infinity(), 0}}}) {
     Require(Rejects([&] {
-              (void)qwen::ResolveAbliterationSettings(profile, overrides);
+              (void)adapt::ResolveAbliterationSettings(profile, overrides);
             }),
             "invalid settings resolved");
   }
   // Device words: direction row bits, then attention, then mlp per layer.
   const auto words = layer0->DeviceWords();
-  Require(words.size() == qwen::AbliterationDeviceWords(2) &&
+  Require(words.size() == adapt::AbliterationDeviceWords(2) &&
               Bits(words[0]) == 0 && Bits(defaults->DeviceWords()[0]) == 1 &&
-              words[qwen::AbliterationWeightIndex(2, 0, false)] == 1 &&
-              words[qwen::AbliterationWeightIndex(2, 1, false)] == 0 &&
-              words[qwen::AbliterationWeightIndex(2, 1, true)] == 0.5F &&
-              qwen::AbliterationWeightIndex(2, 0, true) == 3,
+              words[adapt::AbliterationWeightIndex(2, 0, false)] == 1 &&
+              words[adapt::AbliterationWeightIndex(2, 1, false)] == 0 &&
+              words[adapt::AbliterationWeightIndex(2, 1, true)] == 0.5F &&
+              adapt::AbliterationWeightIndex(2, 0, true) == 3,
           "device settings layout");
   // ON metadata is bound to the settings: other strengths are a miss.
   auto metadata = Current(4);
@@ -639,7 +641,7 @@ void TestV2Profile(const std::filesystem::path& path, std::string_view site) {
   TestResidual(path, site, v2, *defaults);
   TestSubspace(path, site, v2);
   // A 27B-sized v2 profile written by prepare.py fits the size cap.
-  Require(qwen::kAbliterationMaxProfileBytes >= 64ull * 5120 * 14,
+  Require(adapt::kAbliterationMaxProfileBytes >= 64ull * 5120 * 14,
           "size cap below a 27B v2 profile");
 }
 }  // namespace
@@ -663,9 +665,9 @@ int main() {
     std::ofstream(path) << value.dump();
   };
   write(original);
-  constexpr auto kResidual = qwen::kAbliterationWriterBeforeResidual;
+  constexpr auto kResidual = adapt::kAbliterationWriterBeforeResidual;
   const auto profile =
-      qwen::AbliterationProfile::Load(path, 3, 2, "fixture", kResidual);
+      adapt::AbliterationProfile::Load(path, 3, 2, "fixture", kResidual);
   Require(profile.directions.size() == 3 && profile.schema == 1 &&
               !profile.selectable_direction() &&
               profile.identity.size() == 64 && profile.placement == kResidual &&
@@ -674,48 +676,48 @@ int main() {
   // A Flash-Next placement never loads into 27B and vice versa, before the
   // model identity check.
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(
-                path, 3, 2, "fixture", qwen::kAbliterationWriterBeforeHc);
+            (void)adapt::AbliterationProfile::Load(
+                path, 3, 2, "fixture", adapt::kAbliterationWriterBeforeHc);
           }),
           "27B profile loaded with the Flash-Next placement");
   auto flash_next = original;
   flash_next["placement"] = "writer-before-hc";
   write(flash_next);
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture",
-                                                  kResidual);
+            (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture",
+                                                   kResidual);
           }),
           "Flash-Next profile loaded into 27B");
   write(original);
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 3, 2, "other",
-                                                  kResidual);
+            (void)adapt::AbliterationProfile::Load(path, 3, 2, "other",
+                                                   kResidual);
           }),
           "profile of another artifact loaded");
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 4, 2, "fixture",
-                                                  kResidual);
+            (void)adapt::AbliterationProfile::Load(path, 4, 2, "fixture",
+                                                   kResidual);
           }) &&
               Rejects([&] {
-                (void)qwen::AbliterationProfile::Load(path, 3, 3, "fixture",
-                                                      kResidual);
+                (void)adapt::AbliterationProfile::Load(path, 3, 3, "fixture",
+                                                       kResidual);
               }),
           "profile of other geometry loaded");
   Require(Rejects([&] {
-            (void)qwen::AbliterationProfile::Load(path, 3, 2, "fixture", "");
+            (void)adapt::AbliterationProfile::Load(path, 3, 2, "fixture", "");
           }),
           "profile loaded without a placement");
   // Only the explicit option loads a profile.
   Require(
-      qwen::LoadAbliterationOption("", 3, 2, "fixture", kResidual) == nullptr,
+      adapt::LoadAbliterationOption("", 3, 2, "fixture", kResidual) == nullptr,
       "empty option loaded a profile");
   const auto loaded =
-      qwen::LoadAbliterationOption(path.string(), 3, 2, "fixture", kResidual);
+      adapt::LoadAbliterationOption(path.string(), 3, 2, "fixture", kResidual);
   Require(loaded && loaded->identity == profile.identity, "option load");
   TestV1Settings(profile);
   TestV2Profile(path, kResidual);
   // The ON settings the metadata guard binds: the v1 profile defaults.
-  const auto settings = qwen::ResolveAbliterationSettings(profile);
+  const auto settings = adapt::ResolveAbliterationSettings(profile);
 
   // Metadata layout: OFF bytes equal pre-abliteration captures exactly.
   std::array<std::uint8_t, 32> raw{};
@@ -739,7 +741,7 @@ int main() {
   Require(on_text.abliteration == 1 && on_image.abliteration == 1 &&
               on_text.image_bytes == 0 && on_image.image_bytes == 32,
           "ON mode recorded");
-  Require(std::ranges::equal(on_image.image, qwen::AbliterationInputIdentity(
+  Require(std::ranges::equal(on_image.image, adapt::AbliterationInputIdentity(
                                                  raw, settings->identity)) &&
               on_image.image != raw && on_text.image != on_image.image,
           "ON image identity salted");

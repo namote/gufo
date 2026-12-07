@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_HIP_OPS_TOKEN_HPP_
-#define GUFO_MODELS_QWEN_HIP_OPS_TOKEN_HPP_
+#ifndef GUFO_FAMILIES_QWEN_VISION_TOKEN_OPS_HPP_
+#define GUFO_FAMILIES_QWEN_VISION_TOKEN_OPS_HPP_
 
 #include <cstddef>
 #include <cstdint>
@@ -8,27 +8,15 @@
 #include <stdexcept>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/sampling/sample.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 namespace gufo::hip {
-
-/// Asynchronously copies embedding row for token_id into out_hidden
-void LaunchEmbeddingLookup(const void* table, core::GgmlType type,
-                           std::uint32_t token_id, float* out_hidden,
-                           std::size_t hidden_size,
-                           hipStream_t stream = nullptr);
-
-/// Asynchronously copies embedding row for *d_token_id into out_hidden
-void LaunchEmbeddingLookup(const void* table, core::GgmlType type,
-                           const std::uint32_t* d_token_id, float* out_hidden,
-                           std::size_t hidden_size,
-                           hipStream_t stream = nullptr);
 
 /// De-interleaves [Q0 (head_dim), Gate0 (head_dim), Q1, Gate1, ...] into
 /// separate Q and Gate buffers
@@ -51,13 +39,6 @@ void LaunchRoPE(float* q, float* k, std::uint32_t num_heads,
                 float rope_theta, hipStream_t stream = nullptr,
                 const models::qwen::vision::DeviceRope* rope = nullptr);
 
-/// Batched Embedding lookup for B tokens
-void LaunchBatchedEmbeddingLookup(const void* table, core::GgmlType type,
-                                  const std::uint32_t* token_ids,
-                                  float* out_hidden, std::size_t batch_size,
-                                  std::size_t hidden_size,
-                                  hipStream_t stream = nullptr);
-
 /// Batched Unpack Q and Gate across B tokens
 void LaunchBatchedUnpackQG(const float* qg_interleaved, float* q_out,
                            float* gate_out, std::size_t batch_size,
@@ -76,4 +57,4 @@ void LaunchBatchedRoPE(float* q, float* k, std::size_t batch_size,
 
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_OPS_TOKEN_HPP_
+#endif  // GUFO_FAMILIES_QWEN_VISION_TOKEN_OPS_HPP_

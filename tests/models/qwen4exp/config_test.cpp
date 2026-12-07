@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <variant>
 
-#include "src/models/qwen/gguf_vocab.hpp"
+#include "src/families/qwen/gguf_vocab.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 

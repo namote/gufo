@@ -36,7 +36,7 @@
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/norm/affine.hpp"
 #include "src/kernels/rocm/vision/patch.hpp"
-#include "src/models/qwen/vision/exl3_weights.hpp"
+#include "src/families/qwen/vision/exl3_weights.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {

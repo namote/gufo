@@ -24,7 +24,7 @@
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/ggml/grouped.hpp"
 #include "src/kernels/rocm/ggml/grouped_kernel.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 namespace {

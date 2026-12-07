@@ -10,7 +10,7 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/weights/gguf_matrix_binder.hpp"
-#include "src/models/qwen/gguf_vocab.hpp"
+#include "src/families/qwen/gguf_vocab.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
 

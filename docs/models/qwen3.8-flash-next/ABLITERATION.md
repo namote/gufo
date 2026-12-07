@@ -8,7 +8,7 @@ This is a reversible inference intervention, not a weight conversion.
 ## Ownership and execution
 
 - `abliteration.{hpp,cpp}` binds the shared Qwen profile
-  (`src/models/qwen/abliteration`: versioned, immutable, model-bound, with its
+  (`src/core/adapt/abliteration`: versioned, immutable, model-bound, with its
   cache identity) to this placement. It has no HIP dependency.
 - The model uploads every profile direction once at load (48 x 2560 floats
   for a rank-1 v2 profile; kinds x 48 x rank x 2560 with the subspace

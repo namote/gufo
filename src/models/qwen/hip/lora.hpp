@@ -24,7 +24,7 @@
 namespace gufo::hip {
 
 using QwenLoraDevice = adapt::LoraDevice;
-using QwenLoraWord = kernels::rocm::adapt::LoraWord;
+using QwenLoraWord = ::gufo::kernels::rocm::adapt::LoraWord;
 
 /// Tile of reusable plain scratch for the rotated output head.
 inline constexpr std::uint32_t kQwenLoraHeadRows = 64;

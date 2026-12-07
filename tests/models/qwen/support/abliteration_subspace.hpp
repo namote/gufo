@@ -56,7 +56,7 @@ inline std::vector<float> OrthonormalRows(std::uint32_t count,
 }
 
 /// Device word 0: first row in bits 0-23, count - 1 in bits 24-26, norm
-/// preservation in bit 27 (models::qwen::AbliterationSettings::DeviceWords).
+/// preservation in bit 27 (adapt::AbliterationSettings::DeviceWords).
 inline float Word0(std::uint32_t row, std::uint32_t count, bool preserve) {
   const std::uint32_t bits =
       row | (count - 1) << 24 | (preserve ? 1U << 27 : 0U);

@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "src/kernels/rocm/elementwise/rotation.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 
 namespace gufo::hip {
 void LaunchRotateRowsFp32(float* x, const std::uint32_t* signs,

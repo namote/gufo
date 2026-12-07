@@ -1,5 +1,5 @@
 #include "src/core/speculative/verification_loop.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/dflash_binding.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 
@@ -181,7 +181,7 @@ auto DraftSessions(QwenGpuExecutor& target, std::shared_ptr<const Model> model,
     auto provider = Backend::Create(model, config, &error);
     if (!provider)
       throw std::runtime_error(error);
-    provider->ShareTargetHeadLora(target);
+    ShareDraftHeadLora(*provider, target);
     return core::speculative::LoadedDraft::Session(
         target.MakeVerificationTarget(), std::move(provider));
   };
@@ -235,8 +235,8 @@ core::speculative::LoadedDraft QwenGpuExecutor::LoadDraft(
         QwenMtpGpuDraftConfig{GetMaxContext(), width,
                               use_vision ? &VisionInput() : nullptr});
   } else {
-    auto weights =
-        QwenDFlashGpuModel::Create(std::move(reader), GetSharedModel(), &error);
+    auto weights = QwenDFlashGpuModel::Create(
+        std::move(reader), BindDFlashTarget(GetSharedModel()), &error);
     if (!weights)
       throw std::runtime_error(error);
     binding.options.max_draft_tokens = weights->ProposalCapacity(width);

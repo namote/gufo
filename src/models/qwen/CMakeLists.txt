@@ -1,11 +1,9 @@
 target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/adaptation.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_layout.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/exl3_weights.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/config.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/image_cache.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/prompt.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/qwen2_bpe.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/tokenizer.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/chat_template_artifact.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/chat_template.cpp
@@ -30,10 +28,8 @@ target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/sample.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/ssm.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/unembed.cpp
-   ${PROJECT_SOURCE_DIR}/src/models/qwen/generator.cpp
-   ${PROJECT_SOURCE_DIR}/src/models/qwen/mtp_reference.cpp
-   ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_weights.cpp
-   ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_safetensors.cpp)
+  ${PROJECT_SOURCE_DIR}/src/models/qwen/generator.cpp
+  ${PROJECT_SOURCE_DIR}/src/models/qwen/mtp_reference.cpp)
 
 if (ENGINE_ENABLE_HIP)
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
@@ -41,23 +37,13 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_core PRIVATE gufo_cache_hip)
   target_sources(gufo_core PRIVATE
     ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_adapter.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/encoder.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/device_input.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/abliteration.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_gemm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_quant_gemm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/embed.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/rotation.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/unpack.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/rope.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/norm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/dflash_kernels.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/arena.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_decode.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/decode.cpp
@@ -72,11 +58,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/ssm_replay.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/model.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/executor.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/backend.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/model.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/executor.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/batch.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/backend.cpp)
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/backend.cpp)
 
 endif()
 

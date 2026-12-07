@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace q = gufo::models::qwen4exp;
-namespace qwen = gufo::models::qwen;
+namespace adapt = gufo::adapt;
 
 namespace {
 void Require(bool ok, const char* what) {
@@ -23,9 +23,9 @@ void Require(bool ok, const char* what) {
     throw std::runtime_error(std::string("dynamic abliteration: ") + what);
 }
 
-std::shared_ptr<const qwen::AbliterationSettings> Settings(
+std::shared_ptr<const adapt::AbliterationSettings> Settings(
     const std::string& profile, const std::string& identity) {
-  auto settings = std::make_shared<qwen::AbliterationSettings>();
+  auto settings = std::make_shared<adapt::AbliterationSettings>();
   settings->profile = profile;
   settings->attention = {0, 0};
   settings->mlp = {0, 0};
@@ -36,14 +36,14 @@ std::shared_ptr<const qwen::AbliterationSettings> Settings(
 
 // Load order fnx, pol, ref: the resolver combines named profiles' defaults
 // in that order, as the engine does.
-std::shared_ptr<const qwen::AbliterationSettings> Resolve(
+std::shared_ptr<const adapt::AbliterationSettings> Resolve(
     std::span<const std::string> names) {
-  std::vector<std::shared_ptr<const qwen::AbliterationSettings>> parts;
+  std::vector<std::shared_ptr<const adapt::AbliterationSettings>> parts;
   for (const auto* name : {"fnx", "pol", "ref"})
     if (std::ranges::find(names, std::string(name)) != names.end())
       parts.push_back(Settings(name, std::string(64, name[0])));
   return parts.size() == 1 ? parts.front()
-                           : qwen::CombineAbliterationSettings(parts);
+                           : adapt::CombineAbliterationSettings(parts);
 }
 
 // Two candidates: "pol" in column 1 (threshold 1), "fnx" in column 0
@@ -294,41 +294,41 @@ void ReportWithoutTrigger() {
 
 void Identities() {
   const auto base = Settings("pol", std::string(64, 'a'));
-  const auto at10 = qwen::DynamicAbliterationSettings(*base, 10);
-  const auto at11 = qwen::DynamicAbliterationSettings(*base, 11);
+  const auto at10 = adapt::DynamicAbliterationSettings(*base, 10);
+  const auto at11 = adapt::DynamicAbliterationSettings(*base, 11);
   Require(at10->identity != at11->identity &&
               at10->identity != base->identity &&
               at10->identity ==
-                  qwen::DynamicAbliterationSettings(*base, 10)->identity,
+                  adapt::DynamicAbliterationSettings(*base, 10)->identity,
           "dynamic identity binds settings and switch point");
   Require(at10->residual == base->residual &&
               at10->DeviceWords() == base->DeviceWords(),
           "the same projection");
   bool nested = false;
   try {
-    (void)qwen::DynamicAbliterationSettings(*at10, 12);
+    (void)adapt::DynamicAbliterationSettings(*at10, 12);
   } catch (const std::logic_error&) {
     nested = true;
   }
   Require(nested, "a dynamic switch is not switched again");
   // States up to the switch point are OFF states.
-  Require(qwen::AbliterationForState(at10.get(), 9) == nullptr &&
-              qwen::AbliterationForState(at10.get(), 10) == nullptr &&
-              qwen::AbliterationForState(at10.get(), 11) == at10.get() &&
-              qwen::AbliterationForState(base.get(), 0) == base.get() &&
-              qwen::AbliterationForState(nullptr, 5) == nullptr,
+  Require(adapt::AbliterationForState(at10.get(), 9) == nullptr &&
+              adapt::AbliterationForState(at10.get(), 10) == nullptr &&
+              adapt::AbliterationForState(at10.get(), 11) == at10.get() &&
+              adapt::AbliterationForState(base.get(), 0) == base.get() &&
+              adapt::AbliterationForState(nullptr, 5) == nullptr,
           "state settings by length");
   // Component-cache records: the prompt checkpoint of a switched request is
   // an OFF record; a later state matches only the same switch.
   const std::span<const std::uint8_t> none{};
-  const auto prompt = qwen::RecordAbliterationContinuation(
-      none, qwen::AbliterationForState(at10.get(), 10));
-  const auto tail = qwen::RecordAbliterationContinuation(
-      none, qwen::AbliterationForState(at10.get(), 12));
-  const auto match = [&](const qwen::AbliterationContinuationRecord& r,
-                         const qwen::AbliterationSettings* active) {
-    return qwen::AbliterationContinuationMatches(r.mode, 0, r.image, none,
-                                                 active);
+  const auto prompt = adapt::RecordAbliterationContinuation(
+      none, adapt::AbliterationForState(at10.get(), 10));
+  const auto tail = adapt::RecordAbliterationContinuation(
+      none, adapt::AbliterationForState(at10.get(), 12));
+  const auto match = [&](const adapt::AbliterationContinuationRecord& r,
+                         const adapt::AbliterationSettings* active) {
+    return adapt::AbliterationContinuationMatches(r.mode, 0, r.image, none,
+                                                  active);
   };
   Require(match(prompt, nullptr), "prompt checkpoint restores into OFF");
   Require(!match(tail, nullptr) && !match(tail, base.get()) &&

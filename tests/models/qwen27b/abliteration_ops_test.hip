@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "src/models/qwen/hip/ops/abliteration.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 #include "tests/models/qwen/support/abliteration_subspace.hpp"
 

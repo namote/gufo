@@ -20,8 +20,8 @@
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/speculative/verification_loop.hpp"
 #include "src/core/text/capacities.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
 #include "src/families/qwen/native_pack.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/draft_vocab.hpp"
@@ -358,8 +358,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         options.abliteration_profiles, c.hidden_size, c.num_layers, identity);
     if (options.abliteration_updates) {
       const std::size_t largest =
-          std::size_t{2} * c.num_layers * qwen::kAbliterationMaxDirections;
-      const std::size_t rows = 2 * qwen::kAbliterationMaxProfiles * largest;
+          std::size_t{2} * c.num_layers * adapt::kAbliterationMaxDirections;
+      const std::size_t rows = 2 * adapt::kAbliterationMaxProfiles * largest;
       if (!m->executor_->ReserveAbliteration(rows, true, true, error_msg))
         return nullptr;
       m->ReplaceAbliteration(profiles);
@@ -623,7 +623,7 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   }
   const Config& c = config();
   const auto ref = [](const rocm::DeviceTensor& tensor) {
-    return models::QwenTensorRef{
+    return core::weights::TensorRef{
         .data = tensor.data,
         .type = tensor.type,
         .num_elements = std::size_t{tensor.rows} * tensor.cols,
@@ -931,7 +931,7 @@ void Model::CheckAbliterationCombination(const AbliterationSettings& settings,
   if (!table)
     throw std::invalid_argument("abliteration profile is not loaded");
   const auto plan =
-      PlanAbliteration(qwen::AbliterationParts(settings), table->profiles);
+      PlanAbliteration(adapt::AbliterationParts(settings), table->profiles);
   if (!executor_->UnionRowsAvailable(plan))
     throw std::invalid_argument(
         "abliteration: no free direction rows for this combination now "
@@ -977,7 +977,7 @@ void Session::ConfigureAbliteration(
   if (settings && !table)
     table = model_->executor_->Abliteration();
   if (settings)
-    for (const auto* part : qwen::AbliterationParts(*settings))
+    for (const auto* part : adapt::AbliterationParts(*settings))
       if (!table || !table->Find(part->profile))
         throw std::invalid_argument("abliteration profile is not loaded");
   if (!tokens_.empty())

@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "src/kernels/rocm/attention/paged.hip"
-#include "src/models/qwen/hip/kernels/norm.hip"
-#include "src/models/qwen/hip/kernels/rope.hip"
+#include "src/kernels/rocm/norm/projection_ops.hip"
+#include "src/families/qwen/vision/rope_ops.hip"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/support/attention_reference.hpp"
 #include "tests/support/kv_reference.hpp"

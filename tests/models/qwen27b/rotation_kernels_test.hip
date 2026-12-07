@@ -20,9 +20,9 @@
 
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "tests/core/dense_reference.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/core/quant/rotation_reference.hpp"

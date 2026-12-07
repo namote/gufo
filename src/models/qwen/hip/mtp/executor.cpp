@@ -7,10 +7,11 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/allocate_or_throw.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
-#include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/hip/ops/gemv.hpp"
 
 namespace gufo::hip {
 namespace {

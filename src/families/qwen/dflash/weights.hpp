@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_DFLASH_WEIGHTS_HPP_
-#define GUFO_MODELS_QWEN_DFLASH_WEIGHTS_HPP_
+#ifndef GUFO_FAMILIES_QWEN_DFLASH_WEIGHTS_HPP_
+#define GUFO_FAMILIES_QWEN_DFLASH_WEIGHTS_HPP_
 
 #include <cstddef>
 #include <cstdint>
@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/weights/tensor_ref.hpp"
 #include "src/families/qwen/tokenizer.hpp"
-#include "src/models/qwen/state.hpp"
 
 namespace gufo::speculative {
 
@@ -45,33 +45,54 @@ struct QwenDFlashConfig {
   std::uint32_t num_layers{0};
 };
 
+struct DFlashDecoderConfig {
+  std::uint32_t hidden_size{}, intermediate_size{}, vocab_size{};
+  std::uint32_t generation_vocab_size{};
+  std::uint32_t num_attention_heads{}, num_key_value_heads{}, head_dim{},
+      rotary_dim{};
+  std::uint32_t context_length{}, num_layers{};
+  float rope_theta{};
+
+  [[nodiscard]] std::uint32_t AttentionSize() const noexcept {
+    return num_attention_heads * head_dim;
+  }
+  [[nodiscard]] std::uint32_t GenerationVocabSize() const noexcept {
+    return generation_vocab_size ? generation_vocab_size : vocab_size;
+  }
+};
+
 /// DFlash-2 transformer weights plus the layer-local dynamic convolutions.
 struct QwenDFlashLayerWeights {
-  models::QwenLayerWeights transformer;
+  struct {
+    core::weights::TensorRef attn_norm, ffn_norm;
+    core::weights::TensorRef attn_q, attn_k, attn_v, attn_output;
+    core::weights::TensorRef attn_q_norm, attn_k_norm;
+    core::weights::TensorRef ffn_gate, ffn_up, ffn_down;
+  } transformer;
 
   /// [hidden_size, conv_kernel_size, 2]
-  models::QwenTensorRef attention_conv_base;
-  models::QwenTensorRef ffn_conv_base;
+  core::weights::TensorRef attention_conv_base;
+  core::weights::TensorRef ffn_conv_base;
 
   /// [hidden_size, 2 * conv_kernel_size * (hidden_size / conv_group_size)]
-  models::QwenTensorRef attention_conv_projection;
-  models::QwenTensorRef ffn_conv_projection;
+  core::weights::TensorRef attention_conv_projection;
+  core::weights::TensorRef ffn_conv_projection;
 };
 
 /// Immutable weights for DFlash-2 models.
 struct QwenDFlashWeights {
-  models::qwen::ModelConfig config;
+  speculative::DFlashDecoderConfig config;
   QwenDFlashConfig dflash_config;
 
   // Feature fusion encoder: compresses multi-layer target hidden states
-  models::QwenTensorRef
+  core::weights::TensorRef
       fc_projection;  // [n_target_layers * hidden_size, draft_hidden_size]
-  models::QwenTensorRef fc_norm;  // [draft_hidden_size] RMSNorm
+  core::weights::TensorRef fc_norm;  // [draft_hidden_size] RMSNorm
 
   // Shared / tied target embeddings and LM head
-  models::QwenTensorRef token_embedding;
-  models::QwenTensorRef output_norm;
-  models::QwenTensorRef output;
+  core::weights::TensorRef token_embedding;
+  core::weights::TensorRef output_norm;
+  core::weights::TensorRef output;
   /// The target's head_in rotation signs when `output` is a rotated target
   /// head (device pointer once bound to a GPU target), else null. The draft
   /// rotates its normed rows before `output` and after `selector_hidden`.
@@ -81,9 +102,9 @@ struct QwenDFlashWeights {
   std::vector<QwenDFlashLayerWeights> layers;
 
   // DFlash-2 low-rank candidate path selector.
-  models::QwenTensorRef selector_predecessor;  // [selector_rank, vocab_size]
-  models::QwenTensorRef selector_successor;    // [selector_rank, vocab_size]
-  models::QwenTensorRef selector_hidden;       // [hidden_size, selector_rank]
+  core::weights::TensorRef selector_predecessor;  // [selector_rank, vocab_size]
+  core::weights::TensorRef selector_successor;    // [selector_rank, vocab_size]
+  core::weights::TensorRef selector_hidden;  // [hidden_size, selector_rank]
 
   /// Keeps the host storage the tensor references point into (a mapped
   /// safetensors file); null for GGUF weights, whose reader the owner keeps.
@@ -105,4 +126,4 @@ struct QwenDFlashWeights {
 
 }  // namespace gufo::speculative
 
-#endif  // GUFO_MODELS_QWEN_DFLASH_WEIGHTS_HPP_
+#endif  // GUFO_FAMILIES_QWEN_DFLASH_WEIGHTS_HPP_

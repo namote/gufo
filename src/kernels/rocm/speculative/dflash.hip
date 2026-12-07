@@ -15,7 +15,7 @@
 #include "src/kernels/rocm/sampling/candidates.hpp"
 #include "src/kernels/rocm/sampling/transition.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
 
 namespace gufo::hip::kernels {
 using transition::kMaxSelectorTopK;

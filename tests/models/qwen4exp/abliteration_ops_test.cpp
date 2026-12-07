@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/adapt/abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 #include "tests/models/qwen/support/abliteration_subspace.hpp"

@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "src/core/json.hpp"
-#include "src/models/qwen/qwen2_bpe.hpp"
+#include "src/families/qwen/qwen2_bpe.hpp"
 #include "src/models/qwen3_asr/bpe.hpp"
 
 namespace gufo::models::qwen3_asr {

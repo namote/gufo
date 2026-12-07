@@ -1,6 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/attention/selected.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 
 namespace gufo::hip {
 void LaunchUnpackQG(const float* qg_interleaved, float* q_out, float* gate_out,

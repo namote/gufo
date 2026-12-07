@@ -1,7 +1,5 @@
-#include "src/families/qwen/draft_artifact.hpp"
-#include "src/models/qwen/dflash_plan.hpp"
-#ifndef GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
-#define GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
+#ifndef GUFO_FAMILIES_QWEN_DFLASH_EXECUTOR_HPP_
+#define GUFO_FAMILIES_QWEN_DFLASH_EXECUTOR_HPP_
 
 #include <algorithm>
 #include <array>
@@ -15,18 +13,25 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/adapt/lora_registry.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/host_allocations.hpp"
+#include "src/core/hip/memory_usage.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/prompt_lookup.hpp"
 #include "src/core/text/launch_plan.hpp"
+#include "src/families/qwen/dflash/plan.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
 #include "src/families/qwen/draft_costs.hpp"
 #include "src/families/qwen/tokenizer.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
-#include "src/models/qwen/hip/executor.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
+
+#include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/sampling/sample.hpp"
 
 namespace gufo::hip {
 
@@ -102,8 +107,8 @@ private:
 /// target's head (device tensors the target keeps alive), and the target
 /// supplies the hidden states of its `target_layer_ids` (InjectTargetContext*).
 struct DFlashTargetBinding {
-  models::QwenTensorRef token_embedding;  ///< device [vocab][hidden]
-  models::QwenTensorRef output;           ///< device head [vocab][hidden]
+  core::weights::TensorRef token_embedding;  ///< device [vocab][hidden]
+  core::weights::TensorRef output;           ///< device head [vocab][hidden]
   /// Rotation signs a rotated head reads its input through, else null.
   const std::uint32_t* output_rotation = nullptr;
   std::uint32_t hidden_size{0};
@@ -112,6 +117,7 @@ struct DFlashTargetBinding {
   std::uint32_t num_layers{0};
   /// Keeps the target's device tensors alive while the drafter exists.
   std::shared_ptr<const void> owner;
+  const tokenization::QwenTokenizer* tokenizer{nullptr};
 };
 
 /// Immutable GPU-visible DFlash / DFlash-2 model weights and topology.
@@ -126,8 +132,7 @@ public:
 
   [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Create(
       std::shared_ptr<const core::GgufReader> dflash_reader,
-      std::shared_ptr<const QwenGpuModel> target_model,
-      std::string* error_msg = nullptr);
+      DFlashTargetBinding target, std::string* error_msg = nullptr);
 
   /// A drafter of any target: `path` is a DFlash-2 GGUF file or a Hugging
   /// Face checkpoint (IsSafetensorsDraft).
@@ -139,7 +144,8 @@ public:
       const noexcept {
     return weights_;
   }
-  [[nodiscard]] const models::qwen::ModelConfig& GetConfig() const noexcept {
+  [[nodiscard]] const speculative::DFlashDecoderConfig& GetConfig()
+      const noexcept {
     return weights_.config;
   }
   [[nodiscard]] const speculative::QwenDFlashConfig& GetDFlashConfig()
@@ -155,12 +161,11 @@ public:
           "DFlash draft count exceeds the loaded proposal block");
     return requested;
   }
-  /// The Qwen target's tokenizer; only a drafter bound to a QwenGpuModel
-  /// (the TokenDraftBackend path) has one.
+  /// The token draft backend uses the target tokenizer for lookup boundaries.
   [[nodiscard]] const tokenization::QwenTokenizer& GetTokenizer() const {
-    if (target_model_ == nullptr)
+    if (tokenizer_ == nullptr)
       throw std::logic_error("DFlash drafter has no Qwen target tokenizer");
-    return target_model_->GetTokenizer();
+    return *tokenizer_;
   }
   [[nodiscard]] std::size_t GetPackedWeightBytes() const noexcept {
     return packed_weight_bytes_;
@@ -168,22 +173,31 @@ public:
 
 private:
   QwenDFlashGpuModel(std::shared_ptr<const core::GgufReader> dflash_reader,
-                     std::shared_ptr<const QwenGpuModel> target_model,
                      speculative::QwenDFlashWeights weights,
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
   [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Build(
       std::shared_ptr<const core::GgufReader> dflash_reader,
-      std::shared_ptr<const QwenGpuModel> target_model,
       speculative::QwenDFlashWeights raw_weights,
       const DFlashTargetBinding& target, std::string* error_msg);
 
   std::shared_ptr<const core::GgufReader> dflash_reader_;
-  std::shared_ptr<const QwenGpuModel> target_model_;
   std::shared_ptr<const void> target_owner_;
+  const tokenization::QwenTokenizer* tokenizer_{nullptr};
   speculative::QwenDFlashWeights weights_;
   std::vector<void*> allocations_;
   std::size_t packed_weight_bytes_{0};
+};
+
+class QwenDFlashGpuDraftBackend;
+
+class DFlashContinuationHooks {
+public:
+  virtual void BeforeExecution() = 0;
+  virtual void WriteFailed() noexcept = 0;
+
+protected:
+  ~DFlashContinuationHooks() = default;
 };
 
 /// Session executor for GPU DFlash / DFlash-2 parallel block drafting.
@@ -245,8 +259,8 @@ public:
   void RestorePersistentSnapshot(std::span<const std::uint8_t> payload);
   [[nodiscard]] std::size_t StateBytes() const noexcept;
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
-  [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const noexcept;
-  [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const noexcept;
+  [[nodiscard]] static MemoryUsage EstimateMemoryUsage(
       const QwenDFlashGpuModel& model, std::uint32_t max_context,
       std::size_t max_batch_width = 1, std::uint32_t draft_tokens = UINT32_MAX);
 
@@ -287,12 +301,11 @@ private:
   static void TraceTensor(const DFlashTrace&, std::string_view, const float*,
                           std::size_t, hipStream_t);
   void BindProposalPlan();
-  static void NormalizeAndRotateQK(float* query, float* key,
-                                   const float* query_weight,
-                                   const float* key_weight,
-                                   const models::qwen::ModelConfig& config,
-                                   std::uint32_t query_heads, std::size_t rows,
-                                   std::uint32_t position, hipStream_t stream);
+  static void NormalizeAndRotateQK(
+      float* query, float* key, const float* query_weight,
+      const float* key_weight, const speculative::DFlashDecoderConfig& config,
+      std::uint32_t query_heads, std::size_t rows, std::uint32_t position,
+      hipStream_t stream);
   HeadDelta head_delta_;
   std::function<bool()> head_active_;
   [[nodiscard]] bool HeadDeltaActive() const {
@@ -305,12 +318,12 @@ private:
       const sampling::SamplerState* sampler, hipStream_t stream);
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,
                         std::uint32_t max_context, hipStream_t stream);
-  friend class models::qwen::ContinuationAdapter;
+  friend class QwenDFlashGpuDraftBackend;
   void CheckContinuation() const {
     if (continuation_hooks_)
       continuation_hooks_->BeforeExecution();
   }
-  models::qwen::ContinuationHooks* continuation_hooks_{};
+  DFlashContinuationHooks* continuation_hooks_{nullptr};
 
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
@@ -331,11 +344,11 @@ private:
   [[nodiscard]] static std::size_t BatchScratchBytes(
       const QwenDFlashGpuModel& model, std::size_t rows);
   void PrepareBlockGemms();
-  void RunBlockGemm(const models::QwenTensorRef& weight, const float* input,
+  void RunBlockGemm(const core::weights::TensorRef& weight, const float* input,
                     float* output, std::size_t batch_size,
                     std::size_t output_size, std::size_t input_size,
                     bool packed = false);
-  void RunInjectGemm(const models::QwenTensorRef& weight, const float* input,
+  void RunInjectGemm(const core::weights::TensorRef& weight, const float* input,
                      float* output, std::size_t num_tokens,
                      std::size_t output_size, std::size_t input_size);
 
@@ -391,8 +404,15 @@ struct QwenDFlashGpuDraftConfig {
   core::speculative::WidthMode policy{core::speculative::WidthMode::kAdaptive};
 };
 
-/// Adapts the GPU DFlash executor to the repository's TokenDraftBackend
-/// speculative interface.
+/// Serialized draft-slot metadata. Preserve field order for existing caches.
+struct DFlashContinuationMetadata {
+  std::uint32_t version{2}, injected{}, pending_rows{}, primed{};
+  float controller{};
+  std::uint32_t last_full_width{};
+  speculative::PromptLookup<tokenization::TokenId>::State lookup;
+};
+
+/// Adapts the GPU DFlash executor to the shared speculative interface.
 class QwenDFlashGpuDraftBackend final
     : public models::qwen::DFlashDraftProvider<QwenDFlashGpuDraftBackend> {
   friend class models::qwen::DFlashDraftProvider<QwenDFlashGpuDraftBackend>;
@@ -405,8 +425,7 @@ public:
       QwenDFlashGpuDraftConfig config = {}, std::string* error_msg = nullptr);
 
   [[nodiscard]] static std::unique_ptr<QwenDFlashGpuDraftBackend>
-  CreateFromGguf(std::string_view dflash_model_path,
-                 std::shared_ptr<const QwenGpuModel> target_model,
+  CreateFromGguf(std::string_view dflash_model_path, DFlashTargetBinding target,
                  QwenDFlashGpuDraftConfig config = {},
                  std::string* error_msg = nullptr);
 
@@ -414,19 +433,9 @@ public:
     return "QwenDFlashGpuDraftBackend";
   }
 
-  /// The drafter scores with `target`'s head: the target session's head
-  /// LoRA (QwenGpuExecutor::AddDraftHeadLora) applies to the proposals too,
-  /// so verification keeps accepting them. Nothing without loaded adapters.
-  /// `target` must outlive this backend's proposals.
-  void ShareTargetHeadLora(const QwenGpuExecutor& target) {
-    if (!target.GetModel().Loras())
-      return;
-    executor_->SetHeadDelta(
-        [&target](const float* x, float* logits, std::uint32_t rows,
-                  hipStream_t stream) {
-          target.AddDraftHeadLora(x, logits, rows, stream);
-        },
-        [&target] { return target.AdaptsHead(); });
+  void SetHeadDelta(QwenDFlashGpuExecutor::HeadDelta delta,
+                    std::function<bool()> active) {
+    executor_->SetHeadDelta(std::move(delta), std::move(active));
   }
 
   [[nodiscard]] bool RequiresTargetHiddenStates() const noexcept override {
@@ -479,7 +488,38 @@ public:
   /// Discard them when the target returns to its saved verification frontier.
   void DiscardPendingTargetContext(std::uint32_t position);
 
-  [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const noexcept {
+  void SetContinuationHooks(DFlashContinuationHooks* hooks) noexcept {
+    executor_->continuation_hooks_ = hooks;
+    continuation_hooks_ = hooks;
+  }
+  [[nodiscard]] hipStream_t Stream() const noexcept {
+    return executor_->stream_;
+  }
+  [[nodiscard]] bool ProposalActive() const noexcept {
+    return proposal_active_;
+  }
+  [[nodiscard]] const std::vector<float>& PendingFeatures() const noexcept {
+    return pending_target_features_;
+  }
+  [[nodiscard]] float* HistoryPlane(std::size_t layer,
+                                    bool key) const noexcept {
+    return key ? executor_->d_injected_k_[layer]
+               : executor_->d_injected_v_[layer];
+  }
+  [[nodiscard]] std::size_t ValidHistoryBytes(
+      std::size_t plane_bytes) const noexcept {
+    const auto capacity = executor_->history_capacity_;
+    return plane_bytes / capacity *
+           std::min(executor_->injected_context_len_, capacity);
+  }
+  [[nodiscard]] DFlashContinuationMetadata CaptureContinuation(
+      std::uint32_t position) const;
+  [[nodiscard]] bool ValidateContinuation(DFlashContinuationMetadata& metadata,
+                                          std::uint32_t position) const;
+  void RestoreContinuation(const DFlashContinuationMetadata& metadata,
+                           std::span<const std::byte> features);
+
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const noexcept {
     return executor_->GetMemoryUsage();
   }
   [[nodiscard]] std::uint32_t GetInjectedContextLength() const noexcept {
@@ -488,12 +528,11 @@ public:
 
 private:
   void InjectPendingFeatures(std::uint32_t position);
-  friend class models::qwen::ContinuationAdapter;
   void CheckContinuation() const {
     if (continuation_hooks_)
       continuation_hooks_->BeforeExecution();
   }
-  models::qwen::ContinuationHooks* continuation_hooks_{};
+  DFlashContinuationHooks* continuation_hooks_{nullptr};
   [[nodiscard]] std::uint32_t PendingFeatureCount(std::uint32_t position) const;
   QwenDFlashGpuDraftBackend(std::unique_ptr<QwenDFlashGpuExecutor> executor,
                             QwenDFlashGpuDraftConfig config);
@@ -521,4 +560,4 @@ private:
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_DFLASH_HPP_
+#endif  // GUFO_FAMILIES_QWEN_DFLASH_EXECUTOR_HPP_

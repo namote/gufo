@@ -1,6 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/embedding/lookup.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
 
 namespace gufo::hip {
 void LaunchEmbeddingLookup(const void* table, core::GgmlType type,

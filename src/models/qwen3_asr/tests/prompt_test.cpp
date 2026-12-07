@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/models/qwen/qwen2_bpe.hpp"
+#include "src/families/qwen/qwen2_bpe.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
 namespace qwen3_asr = gufo::models::qwen3_asr;

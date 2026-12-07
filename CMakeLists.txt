@@ -294,6 +294,10 @@ endif()
 add_subdirectory(src/core/platform)
 
 add_library(gufo_core STATIC
+  src/families/qwen/vision/exl3_weights.cpp
+  src/families/qwen/qwen2_bpe.cpp
+  src/families/qwen/dflash/weights.cpp
+  src/families/qwen/dflash/safetensors.cpp
   src/core/adapt/lora_adapter.cpp
   src/core/adapt/lora_reference.cpp
   src/core/adapt/lora_registry.cpp
@@ -365,6 +369,20 @@ target_link_libraries(gufo_verification PUBLIC gufo_core)
 if (ENGINE_ENABLE_HIP)
   set_source_files_properties(src/kernels/rocm/w8a8/wave64.hip PROPERTIES COMPILE_OPTIONS -mwavefrontsize64)
   target_sources(gufo_core PRIVATE
+    src/families/qwen/vision/encoder.hip
+    src/families/qwen/vision/device_input.hip
+    src/kernels/rocm/gemm/prefill_gemm.hip
+    src/kernels/rocm/gemm/prefill_quant_gemm.hip
+    src/kernels/rocm/embedding/lookup.hip
+    src/kernels/rocm/rotation/ops.hip
+    src/families/qwen/vision/unpack_qg.hip
+    src/families/qwen/vision/rope_ops.hip
+    src/kernels/rocm/norm/projection_ops.hip
+    src/kernels/rocm/speculative/dflash.hip
+    src/families/qwen/dflash/model.cpp
+    src/families/qwen/dflash/executor.cpp
+    src/families/qwen/dflash/batch.cpp
+    src/families/qwen/dflash/backend.cpp
     src/kernels/rocm/w8a8/direct_gemm.hip
     src/kernels/rocm/w8a8/direct_wave64.hip
     src/kernels/rocm/kv/quantize.hip

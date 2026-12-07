@@ -1,5 +1,3 @@
-#include "src/models/qwen/hip/dflash.hpp"
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -23,7 +21,8 @@
 #include "src/core/json.hpp"
 #include "src/core/speculative/verification_loop.hpp"
 #include "src/families/qwen/chat_template.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
+#include "src/models/qwen/hip/dflash_binding.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace {
@@ -1037,7 +1036,7 @@ int main(int argc, const char* const* argv) {
     Expect(target_model != nullptr, error);
 
     auto dflash_model = gufo::hip::QwenDFlashGpuModel::Create(
-        dflash_reader, target_model, &error);
+        dflash_reader, gufo::hip::BindDFlashTarget(target_model), &error);
     Expect(dflash_model != nullptr, error);
 
     if (argc == 5 && std::string_view(argv[3]) == "--trace") {

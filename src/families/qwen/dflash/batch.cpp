@@ -10,15 +10,20 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/allocate_or_throw.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/quant/exl3/projection.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
+#include "src/families/qwen/dflash/plan.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 #include "src/kernels/rocm/attention/window.hpp"
-#include "src/models/qwen/dflash_plan.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/hip/exl3_dispatch.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/mtp/detail/allocation.hpp"
-#include "src/models/qwen/hip/ops.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/kv/store.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -38,7 +43,7 @@ struct BatchCompletion {
 struct BlockWorkspace {
   BlockWorkspace() = default;
   BlockWorkspace(float* storage, std::size_t rows,
-                 const models::qwen::ModelConfig& config,
+                 const speculative::DFlashDecoderConfig& config,
                  const speculative::QwenDFlashConfig& draft) {
     const auto take = [&](std::size_t elements) {
       elements_ = (elements_ + 63U) & ~std::size_t{63U};
@@ -177,7 +182,8 @@ struct QwenDFlashGpuExecutor::ProposalPass {
   BlockWorkspace& scratch;
   std::span<kernels::DFlashSelectorSequence> sequences;
   std::size_t rows, proposal_rows;
-  const models::qwen::ModelConfig& config = coordinator.model_->GetConfig();
+  const speculative::DFlashDecoderConfig& config =
+      coordinator.model_->GetConfig();
   const speculative::QwenDFlashConfig& draft =
       coordinator.model_->GetDFlashConfig();
   const speculative::QwenDFlashWeights& weights =
@@ -200,7 +206,7 @@ struct QwenDFlashGpuExecutor::ProposalPass {
                   count * width, stream);
     }
   }
-  void project(const models::QwenTensorRef& weight, const float* input,
+  void project(const core::weights::TensorRef& weight, const float* input,
                float* output, std::size_t output_size, std::size_t input_size,
                std::size_t count) {
     coordinator.RunBlockGemm(weight, input, output, count, output_size,

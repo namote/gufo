@@ -13,9 +13,9 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/vision/device_input.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"

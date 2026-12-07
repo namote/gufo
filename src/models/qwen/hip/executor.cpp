@@ -150,7 +150,7 @@ void QwenGpuExecutor::EnsureVerificationLogits(std::size_t batch_size) {
   verification_logits_capacity_ = batch_size;
 }
 
-QwenGpuMemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
+MemoryUsage QwenGpuExecutor::EstimateMemoryUsage(
     const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv,
     std::size_t verification_rows, std::size_t capture_layers) {
@@ -173,7 +173,7 @@ std::size_t QwenGpuExecutor::SnapshotPayloadBytes(
   return arena_.SnapshotPayloadBytes(valid_context);
 }
 
-QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
+MemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
   auto usage = arena_.GetMemoryUsage();
   usage.temporary_scratch_bytes += verification_logits_capacity_ *
                                    weights_.config.vocab_size * sizeof(float);
@@ -222,7 +222,7 @@ void QwenGpuExecutor::Reset() noexcept {
 }
 
 void QwenGpuExecutor::ConfigureAbliteration(
-    std::shared_ptr<const models::qwen::AbliterationSettings> settings,
+    std::shared_ptr<const adapt::AbliterationSettings> settings,
     bool state_reset) {
   const auto* profile = model_->Abliteration();
   if (settings && profile == nullptr)
@@ -230,7 +230,7 @@ void QwenGpuExecutor::ConfigureAbliteration(
   if (settings ? abliteration_ && abliteration_->identity == settings->identity
                : !abliteration_)
     return;
-  if (settings && !models::qwen::AbliterationSettingsFit(*profile, *settings))
+  if (settings && !adapt::AbliterationSettingsFit(*profile, *settings))
     throw std::invalid_argument("abliteration settings do not fit the profile");
   // A failed reset is rethrown by the next operation (CheckReset).
   if (!state_reset)

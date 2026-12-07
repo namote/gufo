@@ -31,7 +31,7 @@
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
 
 namespace {

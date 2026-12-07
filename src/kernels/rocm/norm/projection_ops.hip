@@ -1,8 +1,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/norm/rows.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 
 namespace gufo::hip {
 void LaunchRMSNorm(const float* x, const float* weight, float* out,

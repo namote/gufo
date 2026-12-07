@@ -11,6 +11,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/text/batch_rows.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 #include "src/models/qwen/batch_plan.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
@@ -18,7 +19,6 @@
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
 #include "src/models/qwen/hip/projection_rows.hpp"
 
 namespace gufo::hip {

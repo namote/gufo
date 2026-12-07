@@ -6,7 +6,7 @@
 #include "src/models/qwen/gemm_route.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/gemv.hpp"
 #endif
 
 namespace gufo::models::qwen {

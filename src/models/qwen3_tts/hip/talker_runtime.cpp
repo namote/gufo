@@ -30,8 +30,11 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/device_region.hpp"
+#include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/gemm/blas.hpp"
-#include "src/models/qwen/hip/ops.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/sampling/argmax.hpp"
+#include "src/kernels/rocm/sampling/sample.hpp"
 #include "src/models/qwen3_tts/hip/talker_ops.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
 

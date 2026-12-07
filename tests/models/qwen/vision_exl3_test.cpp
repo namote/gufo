@@ -9,7 +9,7 @@
 #include <string>
 
 #include "src/core/json.hpp"
-#include "src/models/qwen/vision/exl3_weights.hpp"
+#include "src/families/qwen/vision/exl3_weights.hpp"
 
 namespace {
 using gufo::json::Value;

@@ -22,10 +22,11 @@ std::size_t Product(std::initializer_list<std::size_t> factors) {
 }
 }  // namespace
 
-void ContinuationMetadata::RecordImage(std::span<const std::uint8_t> identity,
-                                       const AbliterationSettings* active) {
+void ContinuationMetadata::RecordImage(
+    std::span<const std::uint8_t> identity,
+    const adapt::AbliterationSettings* active) {
   // Rejects an identity other than 32 bytes. OFF keeps the raw identity.
-  const auto record = RecordAbliterationContinuation(identity, active);
+  const auto record = adapt::RecordAbliterationContinuation(identity, active);
   image_bytes = static_cast<std::uint32_t>(identity.size());
   image = record.image;
   abliteration = record.mode;
@@ -33,9 +34,9 @@ void ContinuationMetadata::RecordImage(std::span<const std::uint8_t> identity,
 
 bool ContinuationMetadata::ImageMatches(
     std::span<const std::uint8_t> identity,
-    const AbliterationSettings* active) const {
-  return AbliterationContinuationMatches(abliteration, image_bytes, image,
-                                         identity, active);
+    const adapt::AbliterationSettings* active) const {
+  return adapt::AbliterationContinuationMatches(abliteration, image_bytes,
+                                                image, identity, active);
 }
 
 ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,

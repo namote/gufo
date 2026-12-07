@@ -9,9 +9,9 @@
 
 #include "src/cache/backing_plan.hpp"
 #include "src/cache/types.hpp"
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/families/decoder/snapshot.hpp"
-#include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/model_config.hpp"
 
@@ -52,18 +52,19 @@ struct ContinuationMetadata {
       image_bytes{};
   /// Raw image identity OFF; salted with the settings identity ON.
   std::array<std::uint8_t, 32> image{};
-  /// AbliterationContinuationRecord::mode. Appended in four bytes every
+  /// adapt::AbliterationContinuationRecord::mode. Appended in four bytes every
   /// earlier capture zero-filled, so OFF (0) entries keep their bytes.
   std::uint32_t abliteration{};
 
   /// Records `identity` (empty or 32 bytes) and the capture's mode; `active`
   /// is the slot's settings while abliteration is ON, else null.
   void RecordImage(std::span<const std::uint8_t> identity,
-                   const AbliterationSettings* active);
+                   const adapt::AbliterationSettings* active);
   /// Whether this entry restores into a slot whose image identity at its
   /// position is `identity` and whose active settings are `active`.
-  [[nodiscard]] bool ImageMatches(std::span<const std::uint8_t> identity,
-                                  const AbliterationSettings* active) const;
+  [[nodiscard]] bool ImageMatches(
+      std::span<const std::uint8_t> identity,
+      const adapt::AbliterationSettings* active) const;
 };
 static_assert(offsetof(ContinuationMetadata, abliteration) == 56 &&
               offsetof(ContinuationMetadata, abliteration) ==

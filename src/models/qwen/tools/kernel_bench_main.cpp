@@ -28,6 +28,7 @@
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/ops.hpp"
+#include "src/models/qwen/hip/ops/gemv.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 #ifndef GUFO_REVISION

@@ -12,6 +12,7 @@
 #include "src/cache/persistence_identity.hpp"
 #include "src/core/hip/snapshot_copy.hpp"
 #include "src/models/qwen/continuation_frontier.hpp"
+#include "src/models/qwen/hip/dflash_binding.hpp"
 
 namespace gufo::models::qwen {
 namespace {
@@ -59,12 +60,7 @@ void Check(hipError_t result) {
     throw std::runtime_error(hipGetErrorString(result));
 }
 using Metadata = ContinuationMetadata;
-struct DraftMetadata {
-  std::uint32_t version{2}, injected{}, pending_rows{}, primed{};
-  float controller{};
-  std::uint32_t last_full_width{};
-  speculative::PromptLookup<tokenization::TokenId>::State lookup;
-};
+using DraftMetadata = hip::DFlashContinuationMetadata;
 static_assert(sizeof(DraftMetadata) <= kContinuationMetadataBytes);
 // Leads the KVarN tail state: the slot's tail at the checkpoint, flushed to
 // its base (KvarnTailBase) and written to its position.
@@ -101,7 +97,9 @@ std::vector<KvarnRingSegment> KvarnRingSegments(void* fp16_rows,
 }  // namespace
 
 class ContinuationAdapter::State final : public gufo::hip::TransferSlot,
-                                         public ContinuationHooks {
+                                         public ContinuationHooks,
+                                         public hip::DFlashContinuationHooks,
+                                         public vision::DeviceInputHooks {
 public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
         std::shared_ptr<hip::QwenGpuExecutor> executor,
@@ -111,21 +109,17 @@ public:
         executor(std::move(executor)),
         draft(std::move(draft)) {
     this->executor->continuation_hooks_ = this;
-    this->executor->vision_input_.continuation_hooks_ = this;
-    if (this->draft) {
-      this->draft->continuation_hooks_ = this;
-      this->draft->executor_->continuation_hooks_ = this;
-    }
+    this->executor->vision_input_.SetContinuationHooks(this);
+    if (this->draft)
+      this->draft->SetContinuationHooks(this);
   }
   ~State() override {
     Drain();
     BeforeRelease();
-    if (draft) {
-      draft->continuation_hooks_ = nullptr;
-      draft->executor_->continuation_hooks_ = nullptr;
-    }
+    if (draft)
+      draft->SetContinuationHooks(nullptr);
     executor->continuation_hooks_ = nullptr;
-    executor->vision_input_.continuation_hooks_ = nullptr;
+    executor->vision_input_.SetContinuationHooks(nullptr);
   }
   bool IsValid() const noexcept override {
     return guarding || (RestoreSlot::IsValid() && !executor->reset_failure_);
@@ -136,7 +130,7 @@ public:
   }
   bool ExecutionComplete() const noexcept override {
     return hipStreamQuery(executor->arena_.stream) == hipSuccess &&
-           (!draft || hipStreamQuery(draft->executor_->stream_) == hipSuccess);
+           (!draft || hipStreamQuery(draft->Stream()) == hipSuccess);
   }
   void BeforeExecution() override {
     if (invalidating)
@@ -260,7 +254,7 @@ public:
   };
   void Stable() const {
     if (!IsValid() || verification || prefill_position ||
-        (draft && draft->proposal_active_))
+        (draft && draft->ProposalActive()))
       throw std::logic_error("Qwen capture requires a stable frontier");
   }
   ContinuationAdapter& adapter;
@@ -462,7 +456,7 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
                                                    &error);
     if (!draft)
       throw std::runtime_error("cannot create component draft: " + error);
-    draft->ShareTargetHeadLora(*executor);
+    hip::ShareDraftHeadLora(*draft, *executor);
     executor->SharePromptHiddenPages(prompt_pages_);
     executor->ReservePromptHiddenCapture(draft->TargetHiddenLayerIds().size(),
                                          ledger_);
@@ -543,7 +537,7 @@ void ContinuationAdapter::PrepareRestore(
   state.GuardAll();
   Check(hipStreamSynchronize(state.executor->arena_.stream));
   if (state.draft)
-    Check(hipStreamSynchronize(state.draft->executor_->stream_));
+    Check(hipStreamSynchronize(state.draft->Stream()));
   // Keep existing blocks. Retained chunks fill the remaining logical
   // entries by mapping their source, without a temporary full-size copy.
   auto& arena = state.executor->arena_;
@@ -680,18 +674,12 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
         std::size_t{model_->GetConfig().SsmLayerIndex(component.layer)} * total;
   } else if (component.part == ContinuationPart::kDraftMetadata) {
     const auto& draft = *state.draft;
-    DraftMetadata metadata{};
-    metadata.injected = draft.executor_->GetInjectedContextLength();
-    metadata.pending_rows = draft.PendingFeatureCount(state.position);
-    metadata.primed = draft.primed_;
-    metadata.controller = draft.controller_.State();
-    metadata.last_full_width = draft.controller_.LastFullWidth();
-    metadata.lookup = draft.lookup_.Save();
+    const auto metadata = draft.CaptureContinuation(state.position);
     std::memcpy(host.data(), &metadata, sizeof(metadata));
     source = host.data();
     is_host = true;
   } else if (component.part == ContinuationPart::kDraftFeatures) {
-    const auto& pending = state.draft->pending_target_features_;
+    const auto& pending = state.draft->PendingFeatures();
     const auto valid = pending.size() * sizeof(float);
     if (valid > total)
       throw std::logic_error(
@@ -705,14 +693,11 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     });
   } else if (component.part == ContinuationPart::kDraftKey ||
              component.part == ContinuationPart::kDraftValue) {
-    auto& draft = *state.draft->executor_;
-    Check(hipStreamSynchronize(draft.stream_));
-    source = component.part == ContinuationPart::kDraftKey
-                 ? draft.d_injected_k_[component.layer]
-                 : draft.d_injected_v_[component.layer];
-    const auto valid =
-        total / draft.history_capacity_ *
-        std::min(draft.injected_context_len_, draft.history_capacity_);
+    const auto& draft = *state.draft;
+    Check(hipStreamSynchronize(draft.Stream()));
+    source = draft.HistoryPlane(component.layer,
+                                component.part == ContinuationPart::kDraftKey);
+    const auto valid = draft.ValidHistoryBytes(total);
     return state.Transfer(false, stream, [&](hip::TransferStream& transfer) {
       // The copy overwrites valid ring bytes. Only the unused tail needs
       // canonical zeros, including when a piece straddles that boundary.
@@ -823,10 +808,8 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
       is_host = true;
     } else if (component.part == ContinuationPart::kDraftKey ||
                component.part == ContinuationPart::kDraftValue) {
-      auto& draft = *state.draft->executor_;
-      target = component.part == ContinuationPart::kDraftKey
-                   ? draft.d_injected_k_[component.layer]
-                   : draft.d_injected_v_[component.layer];
+      target = state.draft->HistoryPlane(
+          component.layer, component.part == ContinuationPart::kDraftKey);
     }
     {
       const std::lock_guard lock(state.restore_mutex);
@@ -1124,20 +1107,7 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
       std::memcpy(&draft_metadata, state.draft_metadata.data(),
                   sizeof(draft_metadata));
       auto& draft = *state.draft;
-      const auto width = draft.executor_->GetTargetFeaturesSize();
-      if ((draft_metadata.version != 1 && draft_metadata.version != 2) ||
-          draft_metadata.primed > 1 ||
-          draft_metadata.injected > metadata.position ||
-          draft_metadata.pending_rows >
-              std::size_t{draft_config_.max_draft_tokens} + 1 ||
-          draft_metadata.pending_rows !=
-              metadata.position - draft_metadata.injected ||
-          (!draft_metadata.primed && metadata.position))
-        return false;
-      if (draft_metadata.version == 1)
-        draft_metadata.lookup = {};
-      if (!speculative::PromptLookup<tokenization::TokenId>::Valid(
-              draft_metadata.lookup, metadata.position))
+      if (!draft.ValidateContinuation(draft_metadata, metadata.position))
         return false;
       for (std::size_t i = layout_.Components().size(); i < components_.size();
            ++i)
@@ -1145,22 +1115,7 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
              components_[i].part == ContinuationPart::kDraftValue) &&
             state.expected[i].valid_rows != metadata.position)
           return false;
-      auto controller = draft.controller_;
-      controller.Restore(draft_metadata.controller,
-                         draft_metadata.last_full_width);
-      draft.pending_target_features_.resize(
-          std::size_t{draft_metadata.pending_rows} * width);
-      if (!draft.pending_target_features_.empty())
-        std::memcpy(draft.pending_target_features_.data(),
-                    state.draft_features.data(),
-                    draft.pending_target_features_.size() * sizeof(float));
-      draft.executor_->injected_context_len_ = draft_metadata.injected;
-      draft.controller_ = controller;
-      draft.lookup_.Restore(draft_metadata.lookup);
-      draft.lookup_proposal_ = false;
-      draft.primed_ = draft_metadata.primed;
-      draft.proposal_active_ = false;
-      draft.proposed_tokens_.clear();
+      draft.RestoreContinuation(draft_metadata, state.draft_features);
     }
     struct Scope {
       bool& flag;

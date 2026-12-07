@@ -20,10 +20,10 @@
 #include "src/core/text/capacities.hpp"
 #include "src/families/qwen/chat_template.hpp"
 #include "src/families/qwen/native_pack.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/exl3_weights.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
 #include "src/models/qwen/weight_map.hpp"
 
@@ -177,7 +177,7 @@ QwenGpuModel::QwenGpuModel(
     ResidentWeights weight_regions,
     std::shared_ptr<models::qwen::vision::Encoder> vision,
     core::hip::DeviceBuffer<> rotation_signs,
-    std::shared_ptr<const models::qwen::AbliterationProfile> abliteration,
+    std::shared_ptr<const adapt::AbliterationProfile> abliteration,
     core::hip::DeviceBuffer<float> abliteration_directions,
     sampling::TextModelPreset sampling_preset,
     std::unique_ptr<const QwenLoraDevice> lora)
@@ -258,15 +258,15 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   if (!weights_opt.has_value()) {
     return nullptr;
   }
-  std::shared_ptr<const models::qwen::AbliterationProfile> abliteration;
+  std::shared_ptr<const adapt::AbliterationProfile> abliteration;
   try {
     // Only the explicit option loads a profile; none is discovered.
     if (!abliteration_profile.empty())
-      abliteration = models::qwen::LoadAbliterationOption(
+      abliteration = adapt::LoadAbliterationOption(
           abliteration_profile, weights_opt->config.hidden_size,
           weights_opt->config.num_layers,
           models::qwen::ArtifactIdentity(*artifact),
-          models::qwen::kAbliterationWriterBeforeResidual);
+          adapt::kAbliterationWriterBeforeResidual);
     // Detection (dynamic profiles) runs only in the Flash-Next engine.
     if (abliteration && abliteration->additive)
       throw std::invalid_argument(

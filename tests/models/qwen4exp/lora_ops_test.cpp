@@ -27,10 +27,10 @@
 #include <string>
 #include <vector>
 
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/adapt/lora_adapter.hpp"
 #include "src/core/adapt/lora_reference.hpp"
 #include "src/kernels/rocm/adapt/lora.hpp"
-#include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace {
@@ -349,12 +349,12 @@ void DraftMap(std::mt19937& rng) {
 // The masked additive launch matches one AbliterateBatchRows launch per
 // block bit for bit, writer and residual sites, mixed masks across spans.
 void MaskedAdds(std::mt19937& rng) {
-  namespace qw = gufo::models::qwen;
+  namespace adapt = gufo::adapt;
   constexpr std::uint32_t layers = 3;
   constexpr std::uint32_t hidden = 512;
   constexpr std::uint32_t streams = 4;
   constexpr std::uint32_t tokens = 6;
-  const std::size_t block = qw::AbliterationWeightedWords(layers);
+  const std::size_t block = adapt::AbliterationWeightedWords(layers);
   // Three additive blocks: direction rows 0.. stride 1, 3.. stride 2, 9..
   // stride 1 (layer L adds row first + L * stride).
   const std::array<std::uint32_t, 3> first{0, 3, 9};
@@ -363,8 +363,8 @@ void MaskedAdds(std::mt19937& rng) {
   std::uniform_real_distribution<float> strength(-2.0f, 2.0f);
   for (std::size_t a = 0; a < 3; ++a) {
     settings[a * block] = std::bit_cast<float>(
-        first[a] | (stride[a] - 1) << qw::kAbliterationCountShift |
-        qw::kAbliterationAddBit);
+        first[a] | (stride[a] - 1) << adapt::kAbliterationCountShift |
+        adapt::kAbliterationAddBit);
     for (std::size_t w = 1; w < block; ++w)
       settings[a * block + w] = (w % 5 == 0) ? 0.0f : strength(rng);
   }
@@ -376,9 +376,9 @@ void MaskedAdds(std::mt19937& rng) {
   for (const bool residual : {false, true})
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
       const std::uint32_t rows_per = residual ? streams : 1;
-      const auto point = residual     ? qw::AbliterationPoint::kResidual
-                         : layer == 1 ? qw::AbliterationPoint::kMlp
-                                      : qw::AbliterationPoint::kAttention;
+      const auto point = residual     ? adapt::AbliterationPoint::kResidual
+                         : layer == 1 ? adapt::AbliterationPoint::kMlp
+                                      : adapt::AbliterationPoint::kAttention;
       const auto y0 =
           HalfValues(std::size_t{tokens} * rows_per * hidden, rng, 1.0f);
       auto* d_masked = Upload(y0);
@@ -399,8 +399,8 @@ void MaskedAdds(std::mt19937& rng) {
                                          nullptr);
         else
           q::AbliterateBatchRows(d_each, d_directions, spans, layer,
-                                 point == qw::AbliterationPoint::kMlp, layers,
-                                 tokens, hidden, nullptr);
+                                 point == adapt::AbliterationPoint::kMlp,
+                                 layers, tokens, hidden, nullptr);
       }
       Check(hipDeviceSynchronize());
       const auto masked = Download(d_masked, y0.size());

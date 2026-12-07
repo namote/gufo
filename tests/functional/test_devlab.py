@@ -55,7 +55,7 @@ class PlanTest(unittest.TestCase):
 
     def test_shared_llm_uses_only_flash_next(self):
         for path in ('src/core/sampling.cpp', 'src/cache/cache.cpp',
-                     'src/families/qwen/tokenizer.cpp', 'src/models/qwen/vision/encoder.hip',
+                     'src/families/qwen/tokenizer.cpp', 'src/families/qwen/vision/encoder.hip',
                      'src/core/text/runner_pool.cpp'):
             with self.subTest(path=path):
                 self.assertEqual(self.models(path), {'flash-next-q4'})

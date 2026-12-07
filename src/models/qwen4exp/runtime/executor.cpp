@@ -203,18 +203,18 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   return need;
 }
 void Session::ConfigureAbliteration(
-    std::shared_ptr<const qwen::AbliterationSettings> settings,
+    std::shared_ptr<const adapt::AbliterationSettings> settings,
     std::shared_ptr<const AbliterationTable> table) {
   const auto parts = settings
-                         ? qwen::AbliterationParts(*settings)
-                         : std::vector<const qwen::AbliterationSettings*>{};
+                         ? adapt::AbliterationParts(*settings)
+                         : std::vector<const adapt::AbliterationSettings*>{};
   if (settings && !table)
     throw std::invalid_argument("abliteration profile is not loaded");
   for (const auto* part : parts) {
     const auto* profile = table->Find(part->profile);
     if (!profile)
       throw std::invalid_argument("abliteration profile is not loaded");
-    if (!qwen::AbliterationSettingsFit(*profile, *part))
+    if (!adapt::AbliterationSettingsFit(*profile, *part))
       throw std::invalid_argument(
           "abliteration settings do not fit the profile");
   }
@@ -252,7 +252,7 @@ void Session::ConfigureAbliteration(
     if (!abliteration_device_) {
       void* data = nullptr;
       if (hip::AllocateDevice(&data, kAbliterationMaxBlocks *
-                                         qwen::AbliterationWeightedWords(
+                                         adapt::AbliterationWeightedWords(
                                              owner_->config().num_layers) *
                                          sizeof(float)) != hipSuccess)
         throw std::runtime_error("abliteration settings allocation failed");
@@ -389,7 +389,7 @@ bool Executor::ReserveAbliteration(std::size_t profile_rows, bool unions,
   // Several profiles may be ON together: reserve rows for the unions of
   // their directions (CombineAbliterationBlocks).
   const std::size_t combo = unions ? kAbliterationUnionRows : 0;
-  if (profile_rows + combo > qwen::kAbliterationRowMask) {
+  if (profile_rows + combo > adapt::kAbliterationRowMask) {
     AssignError(error, "abliteration direction table is too large");
     return false;
   }
@@ -445,7 +445,7 @@ std::shared_ptr<AbliterationTable> Executor::PrepareAbliteration(
     const AbliterationProfileSet& profiles) const {
   if (!abliteration_pool_ || abliteration_directions_ == nullptr)
     throw std::invalid_argument("abliteration profiles cannot load now");
-  if (profiles.size() > qwen::kAbliterationMaxProfiles)
+  if (profiles.size() > adapt::kAbliterationMaxProfiles)
     throw std::invalid_argument("abliteration: too many profiles");
   const auto hidden = std::size_t{config().hidden_size};
   const auto current = Abliteration();
@@ -574,10 +574,10 @@ void Executor::ScoreDetectors(std::uint32_t layer, const float* res,
     return;
   // The detector index is its score column; one launch scores at most
   // kAbliterationMaxProfiles detectors.
-  for (std::size_t at = 0; at < count; at += qwen::kAbliterationMaxProfiles) {
+  for (std::size_t at = 0; at < count; at += adapt::kAbliterationMaxProfiles) {
     const auto list = std::span<const std::uint32_t>(
         ids.data() + at,
-        std::min<std::size_t>(count - at, qwen::kAbliterationMaxProfiles));
+        std::min<std::size_t>(count - at, adapt::kAbliterationMaxProfiles));
     AbliterationDetectorScores(
         res, detector_directions_, list, list,
         detector_scores_ + std::size_t{first} * kDetectorColumns,
@@ -609,20 +609,20 @@ void Executor::KeepDetectorScores(Session& session, std::uint32_t first_row,
 }
 
 void Executor::CombineAbliterationBlocks(
-    std::span<const qwen::AbliterationSettings* const> parts,
+    std::span<const adapt::AbliterationSettings* const> parts,
     const AbliterationTable& table, std::vector<float>* words,
     std::vector<std::int16_t>* sites, std::vector<std::string>* unions,
     std::uint32_t* add_first, std::vector<std::uint8_t>* add_sites) {
   // Suppression profiles project per site first (PlanAbliteration); then
   // each additive profile (R5) adds at its sites.
-  std::vector<const qwen::AbliterationSettings*> adds;
+  std::vector<const adapt::AbliterationSettings*> adds;
   for (const auto* part : parts)
     if (part->additive)
       adds.push_back(part);
   const auto layers = config().num_layers;
   const std::uint32_t site_count = 3 * layers;
   const auto plan = PlanAbliteration(parts, table.profiles);
-  const auto stride = qwen::AbliterationWeightedWords(layers);
+  const auto stride = adapt::AbliterationWeightedWords(layers);
   if (adds.size() > kMaxAdditiveProfiles)
     throw std::invalid_argument("abliteration: more than 8 additive profiles");
   if (plan.blocks.size() + adds.size() > kAbliterationMaxBlocks)
@@ -640,9 +640,9 @@ void Executor::CombineAbliterationBlocks(
     }
     float* out = words->data() + b * stride;
     out[0] = std::bit_cast<float>(
-        row | (block.count - 1) << qwen::kAbliterationCountShift |
-        (block.preserve_norm ? qwen::kAbliterationPreserveNormBit : 0U) |
-        qwen::kAbliterationWeightedBit);
+        row | (block.count - 1) << adapt::kAbliterationCountShift |
+        (block.preserve_norm ? adapt::kAbliterationPreserveNormBit : 0U) |
+        adapt::kAbliterationWeightedBit);
     std::copy(block.weights.begin(), block.weights.end(), out + 1);
   }
   *sites = plan.sites;

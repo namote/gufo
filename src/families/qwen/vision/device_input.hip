@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 #include "src/kernels/rocm/elementwise/transform.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
+#include "src/families/qwen/vision/device_input.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {

@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "src/core/gguf_config_schema.hpp"
-#include "src/models/qwen/dflash_config.hpp"
-#include "src/models/qwen/dflash_weight_map.hpp"
+#include "src/families/qwen/dflash/config.hpp"
+#include "src/families/qwen/dflash/weight_map.hpp"
 
 namespace gufo::speculative {
 namespace {

@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "src/models/qwen/adaptation.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
 
 namespace gufo::hip {
 

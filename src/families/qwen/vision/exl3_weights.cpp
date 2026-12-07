@@ -1,4 +1,4 @@
-#include "src/models/qwen/vision/exl3_weights.hpp"
+#include "src/families/qwen/vision/exl3_weights.hpp"
 
 #include <bit>
 #include <cmath>

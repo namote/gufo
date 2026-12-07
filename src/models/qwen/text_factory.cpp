@@ -18,7 +18,7 @@
 #include "src/families/qwen/score_assistant.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/dflash_binding.hpp"
 #include "src/models/qwen/text_entry.hpp"
 #include "src/models/qwen/text_runner.hpp"
 
@@ -1097,8 +1097,9 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
       }
       Logger::Info("loader", "event=load_phase phase=draft_weights " +
                                  Logger::MemoryStatus());
-      dflash_model = hip::QwenDFlashGpuModel::Create(std::move(dflash_reader),
-                                                     model, &dflash_error);
+      dflash_model = hip::QwenDFlashGpuModel::Create(
+          std::move(dflash_reader), gufo::hip::BindDFlashTarget(model),
+          &dflash_error);
       if (dflash_model == nullptr) {
         SetError(error, "Failed to create DFlash model: " + dflash_error);
         return false;

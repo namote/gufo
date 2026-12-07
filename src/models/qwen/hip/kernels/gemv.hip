@@ -12,7 +12,7 @@
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/models/qwen/gemm_route.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/models/qwen/hip/ops/gemv.hpp"
 
 namespace gufo::hip {
 

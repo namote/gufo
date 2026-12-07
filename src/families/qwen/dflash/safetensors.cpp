@@ -16,8 +16,8 @@
 #include "src/core/config_schema.hpp"
 #include "src/core/json.hpp"
 #include "src/core/weight_tensors.hpp"
-#include "src/models/qwen/dflash_config.hpp"
-#include "src/models/qwen/dflash_weight_map.hpp"
+#include "src/families/qwen/dflash/config.hpp"
+#include "src/families/qwen/dflash/weight_map.hpp"
 
 namespace gufo::speculative {
 namespace {

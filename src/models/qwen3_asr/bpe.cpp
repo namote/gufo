@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "src/core/text/byte_alphabet.hpp"
-#include "src/models/qwen/qwen2_bpe.hpp"
+#include "src/families/qwen/qwen2_bpe.hpp"
 
 namespace gufo::models::qwen3_asr::tokenization {
 

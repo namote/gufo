@@ -3,12 +3,12 @@
 
 // Compatibility umbrella. New call sites should include the narrow operation
 // family they use.
+#include "src/families/qwen/vision/token_ops.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 #include "src/models/qwen/hip/ops/swiglu.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
 
 #endif  // GUFO_MODELS_QWEN_HIP_OPS_HPP_

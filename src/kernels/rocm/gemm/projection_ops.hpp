@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_HIP_OPS_GEMM_HPP_
-#define GUFO_MODELS_QWEN_HIP_OPS_GEMM_HPP_
+#ifndef GUFO_KERNELS_ROCM_GEMM_PROJECTION_OPS_HPP_
+#define GUFO_KERNELS_ROCM_GEMM_PROJECTION_OPS_HPP_
 
 #include <cstddef>
 #include <cstdint>
@@ -8,7 +8,6 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/kernels/rocm/recurrent/epilogue.hpp"
-#include "src/models/qwen/gemm_route.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
@@ -18,13 +17,6 @@
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 
 namespace gufo::hip {
-
-/// Computes Matrix-Vector Multiplication: y = A * x
-/// Supports both F32 and BF16 weights A
-void LaunchGEMV(
-    const void* A, core::GgmlType a_type, const float* x, float* y,
-    std::size_t M, std::size_t K, hipStream_t stream = nullptr,
-    models::qwen::QwenGemmMode mode = models::qwen::QwenGemmMode::kHipDecode);
 
 /// opt-c1xx-q8k-gemv: computes y = A * x where A is stored as block_q8_K
 /// ({ float d; int8_t qs[256]; int16_t bsums[16]; }, QK_K=256). The dot runs
@@ -146,4 +138,4 @@ void LaunchFloatToBfloat16(const float* in, void* out, std::size_t num_elements,
 
 #endif  // defined(ENGINE_ENABLE_HIP)
 
-#endif  // GUFO_MODELS_QWEN_HIP_OPS_GEMM_HPP_
+#endif  // GUFO_KERNELS_ROCM_GEMM_PROJECTION_OPS_HPP_

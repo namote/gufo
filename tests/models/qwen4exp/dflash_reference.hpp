@@ -16,14 +16,14 @@
 #include <stdexcept>
 #include <vector>
 
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
 
 namespace gufo::test::dflash {
 
 using Weights = speculative::QwenDFlashWeights;
 
-/// y[r][o] = W[o] . x[r], W row-major [out][in] (any QwenTensorRef::Get type).
-inline std::vector<float> MatMul(const models::QwenTensorRef& w,
+/// y[r][o] = W[o] . x[r], W row-major [out][in] (any TensorRef::Get type).
+inline std::vector<float> MatMul(const core::weights::TensorRef& w,
                                  std::size_t out, std::size_t in,
                                  std::span<const float> x, std::size_t rows) {
   if (w.num_elements != out * in || x.size() < rows * in)
@@ -44,7 +44,7 @@ inline std::vector<float> MatMul(const models::QwenTensorRef& w,
 }
 
 /// Qwen3 RMSNorm (x * w, eps 1e-6) over rows of `width`.
-inline void RmsNorm(std::span<float> x, const models::QwenTensorRef& w,
+inline void RmsNorm(std::span<float> x, const core::weights::TensorRef& w,
                     std::size_t width) {
   for (std::size_t r = 0; r * width < x.size(); ++r) {
     float* v = x.data() + r * width;
@@ -58,7 +58,7 @@ inline void RmsNorm(std::span<float> x, const models::QwenTensorRef& w,
 }
 
 /// Per-head RMSNorm, then neox rotary over the first rotary_dim lanes.
-inline void NormRope(std::span<float> x, const models::QwenTensorRef& norm,
+inline void NormRope(std::span<float> x, const core::weights::TensorRef& norm,
                      std::size_t heads, std::size_t head_dim,
                      std::size_t rotary_dim, double theta,
                      std::uint32_t first_position, std::size_t rows) {
@@ -86,7 +86,7 @@ inline void NormRope(std::span<float> x, const models::QwenTensorRef& norm,
 /// [side][tap][group].
 inline std::vector<float> DynamicConv(std::span<const float> input,
                                       std::span<const float> dynamic,
-                                      const models::QwenTensorRef& base,
+                                      const core::weights::TensorRef& base,
                                       std::size_t tokens, std::size_t hidden,
                                       std::size_t taps, std::size_t group_size,
                                       std::size_t side) {

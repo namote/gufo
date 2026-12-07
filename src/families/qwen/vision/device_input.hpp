@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN_VISION_DEVICE_INPUT_HPP_
-#define GUFO_MODELS_QWEN_VISION_DEVICE_INPUT_HPP_
+#ifndef GUFO_FAMILIES_QWEN_VISION_DEVICE_INPUT_HPP_
+#define GUFO_FAMILIES_QWEN_VISION_DEVICE_INPUT_HPP_
 
 #include <hip/hip_runtime.h>
 
@@ -10,9 +10,16 @@
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "src/families/qwen/vision/rope.hpp"
-#include "src/models/qwen/continuation_hooks.hpp"
 
 namespace gufo::models::qwen::vision {
+
+class DeviceInputHooks {
+public:
+  virtual void BeforeVision(const Prompt*, const RopeLayout*) = 0;
+
+protected:
+  ~DeviceInputHooks() = default;
+};
 
 /// Per-session image inputs. The stable device descriptor lets captured
 /// decode graphs follow a new request without capturing its image pointers.
@@ -26,6 +33,9 @@ public:
                  std::shared_ptr<Encoder> encoder, hipStream_t stream);
   void SetCancellationCheck(Encoder::CancellationCheck check) {
     is_cancelled_ = std::move(check);
+  }
+  void SetContinuationHooks(DeviceInputHooks* hooks) noexcept {
+    continuation_hooks_ = hooks;
   }
   void RestoreLayout(const RopeLayout& layout, hipStream_t stream);
   /// Reserve the stable empty descriptor before capturing text graphs in a
@@ -52,8 +62,7 @@ public:
   }
 
 private:
-  friend class models::qwen::ContinuationAdapter;
-  models::qwen::ContinuationHooks* continuation_hooks_{nullptr};
+  DeviceInputHooks* continuation_hooks_{nullptr};
   RopeLayout layout_;
   std::shared_ptr<const Prompt> prompt_;
   std::shared_ptr<Encoder> encoder_;

@@ -1,10 +1,10 @@
 #pragma once
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/exl3_dispatch.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/models/qwen/hip/ops/gemv.hpp"
 #include "src/models/qwen/launch_plan.hpp"
 namespace gufo::hip {
 inline families::decoder::QkOperands QkPorts(

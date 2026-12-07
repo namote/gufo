@@ -15,9 +15,9 @@
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/quant/exl3/dense_workspace.hpp"
 #include "src/families/decoder/workspace.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -602,7 +602,7 @@ void QwenGpuArena::EndPassScratch() noexcept {
   shared_scratch_->leased_.store(false);
 }
 
-QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
+MemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const models::qwen::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy, bool shared_scratch, bool shared_kv) {
   const std::size_t context = std::max(max_context, 1U);
@@ -610,7 +610,7 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   const std::size_t kv =
       CheckedMultiply(config.num_key_value_heads, config.head_dim);
 
-  QwenGpuMemoryUsage usage;
+  MemoryUsage usage;
   auto& scratch = usage.temporary_scratch_bytes;
   CheckedAdd(
       QwenPassScratchSet::Bytes(
@@ -684,7 +684,7 @@ std::size_t QwenGpuArena::RecurrentStateBytes(
   return CheckedSum(bytes.convolution, bytes.delta);
 }
 
-QwenGpuMemoryUsage QwenGpuArena::GetMemoryUsage() const {
+MemoryUsage QwenGpuArena::GetMemoryUsage() const {
   auto usage = EstimateMemoryUsage(config_, max_context_, policy_,
                                    shared_scratch_ != nullptr, kv_shared_);
   if (recurrent_storage_[1].convolution.data())

@@ -9,7 +9,7 @@ what differs for the dense Qwen3.8-27B (`qwen35`, GGUF or native EXL3 pack).
 
 ## Ownership and execution
 
-- `src/models/qwen/abliteration.{hpp,cpp}` owns the versioned, immutable,
+- `src/core/adapt/abliteration.{hpp,cpp}` owns the versioned, immutable,
   model-bound profile, its cache identity and the continuation record. Flash-Next
   binds the same code to its own placement. It has no HIP dependency.
 - `QwenGpuModel` loads one profile once and keeps all its directions on the

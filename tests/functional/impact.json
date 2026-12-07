@@ -277,10 +277,9 @@
     {
       "id": "dflash2",
       "paths": [
-        "src/models/qwen/hip/dflash/**",
-        "src/models/qwen/hip/dflash.hpp",
-        "src/models/qwen/dflash_*",
-        "src/models/qwen/hip/kernels/dflash_kernels.*"
+        "src/families/qwen/dflash/**",
+        "src/models/qwen/hip/dflash_binding.hpp",
+        "src/kernels/rocm/speculative/dflash.*"
       ],
       "priority": 20,
       "profiles": [

@@ -6,7 +6,7 @@
 #include "src/models/qwen/oracles.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 #endif
 
 namespace gufo::models::qwen {

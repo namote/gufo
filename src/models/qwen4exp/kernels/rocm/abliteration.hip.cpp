@@ -1,4 +1,4 @@
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/adapt/abliteration.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +25,7 @@ struct RowSettings {
 
 void AbliterateSiteRows(float* output, const float* directions,
                         std::span<const AbliterationSpan> spans,
-                        std::uint32_t layer, qwen::AbliterationPoint point,
+                        std::uint32_t layer, adapt::AbliterationPoint point,
                         std::uint32_t layers, std::uint32_t tokens,
                         std::uint32_t hidden, std::uint32_t streams,
                         hipStream_t stream) {
@@ -46,7 +46,7 @@ void AbliterateSiteRows(float* output, const float* directions,
       (site::Project<true, RowSettings>), dim3(tokens * streams),
       dim3(::gufo::kernels::rocm::session::kAbliterationRowThreads), 0, stream,
       output, directions, settings,
-      qwen::AbliterationWeightIndex(layers, layer, point), layer, hidden,
+      adapt::AbliterationWeightIndex(layers, layer, point), layer, hidden,
       streams);
 }
 
@@ -55,10 +55,10 @@ void AbliterateBatchRows(float* output, const float* directions,
                          std::uint32_t layer, bool mlp, std::uint32_t layers,
                          std::uint32_t rows, std::uint32_t hidden,
                          hipStream_t stream) {
-  AbliterateSiteRows(
-      output, directions, spans, layer,
-      mlp ? qwen::AbliterationPoint::kMlp : qwen::AbliterationPoint::kAttention,
-      layers, rows, hidden, 1, stream);
+  AbliterateSiteRows(output, directions, spans, layer,
+                     mlp ? adapt::AbliterationPoint::kMlp
+                         : adapt::AbliterationPoint::kAttention,
+                     layers, rows, hidden, 1, stream);
 }
 void AbliterateRows(float* output, const float* directions,
                     const float* settings, std::uint32_t layer, bool mlp,
@@ -78,7 +78,7 @@ struct AddSettings {
 void AbliterationAddBatchRows(float* output, const float* directions,
                               std::span<const AbliterationAddSpan> spans,
                               std::uint32_t layer,
-                              qwen::AbliterationPoint point,
+                              adapt::AbliterationPoint point,
                               std::uint32_t layers, std::uint32_t tokens,
                               std::uint32_t hidden, std::uint32_t streams,
                               hipStream_t stream) {
@@ -100,15 +100,15 @@ void AbliterationAddBatchRows(float* output, const float* directions,
       dim3(tokens * streams),
       dim3(::gufo::kernels::rocm::session::kAbliterationRowThreads), 0, stream,
       output, directions, settings,
-      qwen::AbliterationWeightIndex(layers, layer, point), layer, hidden,
+      adapt::AbliterationWeightIndex(layers, layer, point), layer, hidden,
       streams,
-      static_cast<std::uint32_t>(qwen::AbliterationWeightedWords(layers)));
+      static_cast<std::uint32_t>(adapt::AbliterationWeightedWords(layers)));
 }
 
 namespace {
 struct DetectorList {
-  std::array<std::uint32_t, qwen::kAbliterationMaxProfiles> detector;
-  std::array<std::uint32_t, qwen::kAbliterationMaxProfiles> column;
+  std::array<std::uint32_t, adapt::kAbliterationMaxProfiles> detector;
+  std::array<std::uint32_t, adapt::kAbliterationMaxProfiles> column;
 };
 }  // namespace
 
@@ -119,7 +119,7 @@ void AbliterationDetectorScores(const float* res, const float* directions,
                                 std::uint32_t rows, std::uint32_t hidden,
                                 std::uint32_t streams, hipStream_t stream) {
   if (detectors.size() != columns.size() ||
-      detectors.size() > qwen::kAbliterationMaxProfiles || streams == 0)
+      detectors.size() > adapt::kAbliterationMaxProfiles || streams == 0)
     throw std::invalid_argument("invalid abliteration detector list");
   if (!rows || detectors.empty())
     return;
@@ -139,8 +139,8 @@ void AbliterateResidualBatchRows(float* res, const float* directions,
                                  std::uint32_t tokens, std::uint32_t hidden,
                                  std::uint32_t streams, hipStream_t stream) {
   AbliterateSiteRows(res, directions, spans, layer,
-                     qwen::AbliterationPoint::kResidual, layers, tokens, hidden,
-                     streams, stream);
+                     adapt::AbliterationPoint::kResidual, layers, tokens,
+                     hidden, streams, stream);
 }
 
 // Loaded at executor creation (code_objects.hpp).

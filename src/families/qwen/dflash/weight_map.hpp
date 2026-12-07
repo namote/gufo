@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
 
 namespace gufo::speculative {
 
@@ -17,7 +17,7 @@ void BindDraftWeights(QwenDFlashWeights& weights, bool gguf, Bind bind) {
   const std::size_t vocab = c.vocab_size, rank = d.selector_rank;
   std::string prefix;
   using Role = core::weights::UploadRole;
-  const auto field = [&](models::QwenTensorRef& ref, const char* g,
+  const auto field = [&](core::weights::TensorRef& ref, const char* g,
                          const char* hf,
                          std::initializer_list<std::size_t> shape, Role role) {
     bind(ref, prefix + (gguf ? g : hf), shape, role);
@@ -42,7 +42,6 @@ void BindDraftWeights(QwenDFlashWeights& weights, bool gguf, Bind bind) {
     prefix = (gguf ? "blk." : "layers.") + std::to_string(i) + ".";
     auto& layer = weights.layers[i];
     auto& t = layer.transformer;
-    t.is_full_attention = true;
     field(t.attn_norm, "attn_norm.weight", "input_layernorm.weight", {hidden},
           Role::kWidenBf16);
     field(t.attn_q, "attn_q.weight", "self_attn.q_proj.weight",

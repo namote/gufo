@@ -17,23 +17,22 @@ code, and one feature (LoRA, abliteration) touching 79 files. Numbers quoted
 here were rechecked in the code on that date; they describe the starting
 point and leave with their Replaces entry.
 
-Scope: the text models (Qwen3.8 27B, Flash-Next/Qwen4, Inkling 2 Mini).
-The audio, image, video and embedding models keep their layout until a stage
-names them; new code for them still follows the layer rule.
+The package boundaries apply to all models. The decoder plan and migration
+below cover the text models (Qwen3.8 27B, Flash-Next/Qwen4, Inkling 2 Mini).
 
 ## 1. Layers
 
 ```
 serving   src/cli/serve, src/cli      HTTP, scheduler, streaming transport, CLI
-models    src/models/<model>          config, weight map, layer graph
-families  src/families/<family>       graph blocks and text framing shared by a lineage
+models    src/models/<model>          config, weight map, layer graph, model executor
+families  src/families/<family>       graph blocks, operators and framing shared by a lineage
 runtime   src/core, src/cache         plan, executor, capacities, speculative, adapt, sampling, runner pool, component cache, registry
 kernels   src/kernels/rocm/<op>       device code by op family
 platform  src/core/platform           OS leaves
 ```
 
 - A layer includes only layers below it. No exceptions list.
-- Models never include another model. What two models share moves down: to
+- Models never include or call another model. What two models share moves down to
   the family when it is lineage-specific (Qwen chat template, tokenizer,
   DeltaNet block), otherwise to runtime or kernels.
 - Serving never names a model type or a model architecture string. It sees
@@ -50,11 +49,13 @@ layer and `src/cli/serve` stays serving; code moves only when its stage
 **Replaces:** model headers included from serving (`inference_backend.hpp`,
 `openai_chat.cpp`, `http_server.cpp`, `collection_jobs.cpp` include
 `src/models/qwen/...`, `qwen4exp`, `inkling2`); serving headers included from
-below (`src/ext/text.hpp`, `src/core/quant/exl3/coverage.cpp`); models
-including each other (`qwen4exp`
-and `inkling2` include `src/models/qwen/...`). `src/models/qwen` splits into
-the family (`src/families/qwen`: control tokens, chat templates, tokenizer, shared
-blocks) and the 27B model.
+below (`src/ext/text.hpp`, `src/core/quant/exl3/coverage.cpp`). The remaining
+reusable Qwen blocks belong in `src/families/qwen`.
+
+The Qwen family owns Qwen2 BPE, GGUF vocabulary handling, DFlash drafting
+and Qwen vision input. Model code binds target tensors and session hooks.
+Shared GPU launchers live with their operator implementations, and models
+use the abliteration types in `src/core/adapt` directly.
 
 Upstream gufo reorganized along a similar layer direction after the fork
 point. That is noted, not followed: nothing is ported from it, and its
@@ -63,7 +64,7 @@ adopted.
 
 ## 2. What a model is
 
-A model directory holds four things and nothing else:
+A model package contains its definition and the code that binds it:
 
 1. **Config**: architecture parameters read from the file, validated by
    shape rules (ranges, alignments), not by matching a list of known sizes.
@@ -83,25 +84,45 @@ A model directory holds four things and nothing else:
    example Inkling's MXFP8 decode) lives with the model until a second model
    needs it, then moves down.
 
-Plus one registration (section 8) and the model's tests. A model directory
-has no kernels for math another model already has, no executor, no
-speculative-decoding loop, no cache-key code, no batch scheduler.
+A model may have one executor, one registration (section 8) and its own
+tests. Shared speculative decoding, cache identity, scheduling and kernels
+belong below the model layer. A model executor can bind its graph to shared
+plans and kernels while keeping model-specific state and topology local.
+
+The four package gates are:
+
+1. **State isolation.** Each session owns its mutable execution state.
+   Concurrent sessions and loaded models cannot read or publish another
+   session's state. Shared receipts validate requests and slots before
+   frontier publication. Speculative partial commits retain only the
+   accepted prefix for their own session.
+2. **One implementation across configurations.** The same model executor
+   handles its supported sizes and quantizations. Shared kernel shape rules
+   choose the format-specific launch. Model parameters and weight formats
+   enter the plan as data.
+3. **Zero model-to-model dependencies.** Includes, calls and links go
+   through a lower layer. Shared code moves down when the boundary requires
+   it.
+4. **One directory per package.** Removing a package directory leaves the
+   remaining models buildable. A new directory and one registry entry
+   suffice to add a model.
+
+Reason: independent packages can preserve the model's own execution needs
+while reusing shared mechanisms.
 
 A size variant of an architecture is a config, not a profile enum value.
 Per-size decisions that are measured (cost tables, upload precision) are data
 keyed by shape, with a default computed from the shape.
 
 **Replaces:** `MatchProfile` exact-size matching (`qwen4exp/config.cpp`,
-`profiles.hpp`) becomes shape validation plus measured-data lookup; the
-per-model executors (`qwen4exp/runtime/executor*.{hpp,cpp}`,
-`qwen/hip/{executor,prefill,decode,batched_decode}.cpp`,
-`inkling2/engine.cpp`) shrink to graph builders. `profiles.hpp` and
+`profiles.hpp`) becomes shape validation plus measured-data lookup. `profiles.hpp` and
 `route_policy.hpp` are the good precedent (decided once, exhaustive, CPU
 tested); their content moves into the kernel shape rules (section 4).
 
 ## 3. Plan and execute
 
-One executor for every text model, in runtime. A forward pass is two steps.
+A model executor runs the shared planning and execution contract. A forward
+pass has two steps.
 
 **Plan (pure, host only).** `BuildPlan(graph, pass)` returns a flat list of
 launches. Inputs: the model's layer graph, the pass kind (prefill, decode,
@@ -276,8 +297,7 @@ word table and uses workspace reserved with its adapter bank.
 
 **Replaces:** the remaining per-model abliteration launchers
 (`qwen4exp/kernels/rocm/abliteration.hip.cpp`,
-`qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`) and the
-`qwen/abliteration.hpp` alias. Kept as the starting implementation:
+`qwen/hip/{ops/abliteration.hpp,kernels/abliteration.hip}`). Shared implementation:
 `src/core/adapt` (schema, registry, PEFT and GGUF loaders, steering as
 `kAbliterationAddBit`), `src/kernels/rocm/adapt/lora.hpp` and
 `src/kernels/rocm/session/abliteration_row.hpp`.
@@ -393,11 +413,9 @@ by hand into three executors. The add-term fast paths come last because they
 go into each consolidated kernel once instead of into about ten kernels per
 model.
 
-Two changes to the audit. The plan/execute split moves only the qwen4exp
-executor; the 27B and Inkling executors move onto the shared executor family
-by family during stage 5, not as two more multi-week rewrites. But the plan
-types live in runtime from the start, and stage 4 also builds the 27B and
-Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
+Plan types live in runtime. Stage 4 builds the Flash-Next, 27B and Inkling
+plans on the CPU so the shared vocabulary covers all three. Stage 5 moves
+common launches and route decisions into the kernel library.
 
 | Stage | Work | Effort | Check | Status |
 | --- | --- | --- | --- | --- |
@@ -406,7 +424,7 @@ Inkling plans on the CPU, so the plan vocabulary is not frozen on one model.
 | 2 | Serving split: runner interface and registry in runtime, runners to models, option declarations, one cache identity | 2-4 days | CPU tests, one cache functional pass | 일부 |
 | 3 | Numerics policy: one flag policy, net-gain acceptance in tests and tools | 1 day + one GPU pass | quality and speed, all models | HIP flags centralized; GPU qualification pending |
 | 4 | Plan/execute: plan types in runtime with CPU tests; CPU-only plans for 27B and Inkling; then move the qwen4exp executor one op family per step from flags to rules; capacities replace batch constants | 2-3 weeks | CPU plan tests per step, one combined GPU pass per batch of steps | 일부 |
-| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling onto the shared executor; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
+| 5 | Kernel consolidation by op family (W8A8, dense F16, WMMA attention, KVarN read, rest); 27B and Inkling bind shared plans; shape rules replace exact-dimension tables; add-term epilogue once; re-measure fused GDN prefill | 2-4 weeks | operator tests, GPU pass per family | 일부 |
 | 6 | Speculative module: provider, verifier, one width policy | 1 week | greedy draft equals AR, speed per model | 일부 |
 | 7 | Cache adapters on one skeleton | 1 week | cache functional suites | 일부 |
 

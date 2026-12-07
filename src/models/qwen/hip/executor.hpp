@@ -17,11 +17,11 @@
 #include <type_traits>
 #include <vector>
 
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/adapt/lora_registry.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/text_sampling_defaults.hpp"
 #include "src/families/qwen/tokenizer.hpp"
-#include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen/continuation_hooks.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
@@ -38,19 +38,20 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
+#include "src/core/hip/memory_usage.hpp"
 #include "src/core/hip/resident_weights.hpp"
 #include "src/core/text/decoder_executor.hpp"
+#include "src/families/qwen/vision/device_input.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 #include "src/kernels/rocm/attention/kvarn.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/kvarn_layout.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/model_programs.hpp"
 #include "src/models/qwen/hip/ops/abliteration.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/hip/prompt_hidden_buffer.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
 
 namespace gufo::core::speculative {
 class ISpeculativeTargetExecutor;
@@ -81,30 +82,21 @@ struct QwenGpuVerificationItem {
   bool capture_logits{false};
 };
 
-struct QwenGpuMemoryUsage {
-  std::size_t request_state_bytes{0};
-  std::size_t temporary_scratch_bytes{0};
-
-  [[nodiscard]] std::size_t TotalBytes() const noexcept {
-    return request_state_bytes + temporary_scratch_bytes;
-  }
-};
-
 /// Immutable GPU-visible Qwen model resources shared by executor sessions.
 class QwenGpuModel {
 public:
-  QwenGpuModel(std::shared_ptr<const core::GgufReader> reader,
-               models::QwenModelWeights weights,
-               std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-               ResidentWeights weight_regions,
-               std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-               core::hip::DeviceBuffer<> rotation_signs = {},
-               std::shared_ptr<const models::qwen::AbliterationProfile>
-                   abliteration = {},
-               core::hip::DeviceBuffer<float> abliteration_directions = {},
-               sampling::TextModelPreset sampling_preset =
-                   sampling::TextModelPreset::kUnspecified,
-               std::unique_ptr<const QwenLoraDevice> lora = nullptr);
+  QwenGpuModel(
+      std::shared_ptr<const core::GgufReader> reader,
+      models::QwenModelWeights weights,
+      std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
+      ResidentWeights weight_regions,
+      std::shared_ptr<models::qwen::vision::Encoder> vision = {},
+      core::hip::DeviceBuffer<> rotation_signs = {},
+      std::shared_ptr<const adapt::AbliterationProfile> abliteration = {},
+      core::hip::DeviceBuffer<float> abliteration_directions = {},
+      sampling::TextModelPreset sampling_preset =
+          sampling::TextModelPreset::kUnspecified,
+      std::unique_ptr<const QwenLoraDevice> lora = nullptr);
 
   QwenGpuModel(const QwenGpuModel&) = delete;
   QwenGpuModel& operator=(const QwenGpuModel&) = delete;
@@ -141,7 +133,7 @@ public:
   [[nodiscard]] std::shared_ptr<const adapt::SessionLoras> AllLoras() const;
 
   /// The loaded runtime projection profile, or null.
-  [[nodiscard]] const models::qwen::AbliterationProfile* Abliteration()
+  [[nodiscard]] const adapt::AbliterationProfile* Abliteration()
       const noexcept {
     return abliteration_.get();
   }
@@ -184,7 +176,7 @@ private:
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   // Device copy of the packed rotation signs the weight layers point at.
   core::hip::DeviceBuffer<> rotation_signs_;
-  std::shared_ptr<const models::qwen::AbliterationProfile> abliteration_;
+  std::shared_ptr<const adapt::AbliterationProfile> abliteration_;
   core::hip::DeviceBuffer<float> abliteration_directions_;
   QwenAbliterationPlan row_terms_;
   std::unique_ptr<const QwenLoraDevice> lora_;
@@ -563,7 +555,7 @@ public:
   /// `shared_scratch`: the session's own pass scratch only
   /// (kSessionScratchRows); the shared set is the runner's. `shared_kv`: no
   /// FP16 KV rows; a shared pool holds them.
-  [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
+  [[nodiscard]] static MemoryUsage EstimateMemoryUsage(
       const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       bool shared_scratch = false, bool shared_kv = false);
@@ -571,7 +563,7 @@ public:
       const models::qwen::ModelConfig& config, std::size_t rows);
   [[nodiscard]] static std::size_t RecurrentStateBytes(
       const models::qwen::ModelConfig& config, QwenExecutionPolicy policy);
-  [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
 
@@ -751,24 +743,24 @@ public:
   /// graph reads at run time, so no graph key carries their values; the
   /// session reset still drops the captured graph, as every Reset() does.
   void ConfigureAbliteration(
-      std::shared_ptr<const models::qwen::AbliterationSettings> settings,
+      std::shared_ptr<const adapt::AbliterationSettings> settings,
       bool state_reset = false);
   [[nodiscard]] bool AbliterationEnabled() const noexcept {
     return abliteration_ != nullptr;
   }
   /// This session's effective settings while abliteration is ON, else null.
-  [[nodiscard]] const models::qwen::AbliterationSettings* ActiveAbliteration()
+  [[nodiscard]] const adapt::AbliterationSettings* ActiveAbliteration()
       const noexcept {
     return abliteration_.get();
   }
   /// The device copy of ActiveAbliteration() the projection kernels read
-  /// (AbliterationSettings::DeviceWords); null while OFF.
+  /// (adapt::AbliterationSettings::DeviceWords); null while OFF.
   [[nodiscard]] const float* AbliterationDeviceSettings() const noexcept {
     return abliteration_ ? abliteration_device_ : nullptr;
   }
   /// The same device settings while ON with a nonzero residual strength
-  /// (AbliterationSettings::ResidualActive), else null: only such sessions
-  /// launch the post-layer residual projection.
+  /// (adapt::AbliterationSettings::ResidualActive), else null: only such
+  /// sessions launch the post-layer residual projection.
   [[nodiscard]] const float* AbliterationResidualDeviceSettings()
       const noexcept {
     return abliteration_ && abliteration_->ResidualActive()
@@ -919,13 +911,13 @@ public:
   [[nodiscard]] std::uint32_t GetMaxContext() const noexcept {
     return arena_.GetMaxContext();
   }
-  [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
+  [[nodiscard]] static MemoryUsage EstimateMemoryUsage(
       const models::qwen::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
       bool shared_scratch = false, bool shared_kv = false,
       std::size_t verification_rows = std::numeric_limits<std::size_t>::max(),
       std::size_t capture_layers = 0);
-  [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const;
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);
     vision_input_.SetCancellationCheck(cancellation_check_);
@@ -1052,9 +1044,9 @@ private:
   std::optional<tokenization::TokenId> next_token_;
   bool capture_prompt_hidden_{false};
   bool replaying_ssm_state_{false};
-  std::shared_ptr<const models::qwen::AbliterationSettings> abliteration_;
-  /// AbliterationDeviceWords floats, allocated when first turned ON and kept
-  /// until destruction (a captured graph points at it).
+  std::shared_ptr<const adapt::AbliterationSettings> abliteration_;
+  /// adapt::AbliterationDeviceWords floats, allocated when first turned ON and
+  /// kept until destruction (a captured graph points at it).
   float* abliteration_device_{nullptr};
   /// LoRA (ConfigureLora): the selection, the matrices it adapts and its
   /// device words; the delta scratch of the session's passes and of its

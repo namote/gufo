@@ -17,9 +17,9 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/sampling.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 #include "src/kernels/rocm/attention/window.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/kernels/rocm/speculative/dflash.hpp"
 #include "tests/models/qwen/hip/support/comparisons.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"

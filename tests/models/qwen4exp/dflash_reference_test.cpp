@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"
 
 namespace {
@@ -210,7 +210,7 @@ void TestLoader(const fs::path& root,
     Expect(w->storage != nullptr && w->token_embedding.empty() &&
                w->output.empty(),
            "the checkpoint keeps its storage and has no embedding or head");
-    const auto same = [&](const gufo::models::QwenTensorRef& ref,
+    const auto same = [&](const gufo::core::weights::TensorRef& ref,
                           const std::string& name) {
       const auto& t = tensors.at(name);
       bool equal = ref.num_elements == t.data.size();

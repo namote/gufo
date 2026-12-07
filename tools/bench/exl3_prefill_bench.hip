@@ -60,8 +60,8 @@
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/norm/projection_ops.hpp"
 
 #define HIP_OK(expr)                                                    \
   do {                                                                  \

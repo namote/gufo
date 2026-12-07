@@ -11,8 +11,8 @@
 #include <string>
 #include <string_view>
 
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/adapt/abliteration_table.hpp"
-#include "src/models/qwen/abliteration.hpp"
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -30,26 +30,26 @@ struct AbliterationProfile : adapt::AbliterationProfile {
 };
 
 using adapt::AbliterationBlockPlan;
+using adapt::AbliterationContinuationMatches;
+using adapt::AbliterationContinuationRecord;
+using adapt::AbliterationInputIdentity;
+using adapt::AbliterationOverrides;
 using adapt::AbliterationPlan;
 using adapt::AbliterationProfileSet;
+using adapt::AbliterationSettings;
 using adapt::AbliterationTable;
+using adapt::AbliterationTrigger;
 using adapt::kAbliterationMaxBlocks;
 using adapt::PlanAbliteration;
 using adapt::PlanAbliterationTriggers;
+using adapt::RecordAbliterationContinuation;
 using adapt::ResolveAbliterationDefaults;
+using adapt::ResolveAbliterationSettings;
+using adapt::SelectAbliterationProfile;
 using adapt::WithAbliterationProfile;
 using adapt::WithoutAbliterationProfile;
-using qwen::AbliterationContinuationMatches;
-using qwen::AbliterationContinuationRecord;
-using qwen::AbliterationInputIdentity;
-using qwen::AbliterationOverrides;
-using qwen::AbliterationSettings;
-using qwen::AbliterationTrigger;
-using qwen::RecordAbliterationContinuation;
-using qwen::ResolveAbliterationSettings;
-using qwen::SelectAbliterationProfile;
 
-/// Loads the profile files (qwen::ListAbliterationProfiles of
+/// Loads the profile files (adapt::ListAbliterationProfiles of
 /// `--abliteration-profiles`), each bound to this model and placed before
 /// the HC writer. Names must be unique.
 inline AbliterationProfileSet LoadAbliterationProfiles(

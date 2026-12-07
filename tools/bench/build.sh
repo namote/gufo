@@ -68,7 +68,7 @@ for t in "${targets[@]}"; do
     native_sources+=(src/kernels/rocm/ggml/prefill_wave64.hip src/kernels/rocm/w8a8/wave64.hip)
     wave32_sources+=(src/kernels/rocm/w8a8/gemm.hip src/kernels/rocm/w8a8/direct_gemm.hip)
     wave32_sources+=(src/kernels/rocm/ggml/prefill.hip src/kernels/rocm/ggml/projection.hip)
-    wave32_sources+=(src/models/qwen/hip/kernels/prefill_quant_gemm.hip)
+    wave32_sources+=(src/kernels/rocm/gemm/prefill_quant_gemm.hip)
     cpu_sources+=(src/core/quant/ggml_dequant.cpp src/core/quant/ggml_gemm.cpp)
   fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ]]; then

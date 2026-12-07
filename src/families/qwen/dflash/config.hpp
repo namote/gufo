@@ -1,7 +1,7 @@
 #pragma once
 
 #include "src/core/config_fields.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/families/qwen/dflash/weights.hpp"
 
 namespace gufo::speculative {
 
@@ -13,9 +13,6 @@ void ReadDraftDimensions(QwenDFlashWeights& weights, Source& decoder,
   namespace gg = config::gguf;
   auto& c = weights.config;
   auto& d = weights.dflash_config;
-  c.architecture = "dflash";
-  c.full_attention_interval = 1;
-  c.mtp_num_layers = 0;
   c.hidden_size = decoder.UInt(config::hidden_size);
   c.intermediate_size = decoder.UInt(config::intermediate_size);
   c.num_attention_heads = decoder.UInt(config::num_attention_heads);
@@ -38,7 +35,7 @@ void ReadDraftDimensions(QwenDFlashWeights& weights, Source& decoder,
     throw std::runtime_error("DFlash-2 config has an invalid topology");
 }
 
-inline void ValidateDraftRotary(const models::qwen::ModelConfig& c) {
+inline void ValidateDraftRotary(const speculative::DFlashDecoderConfig& c) {
   if (!c.rotary_dim || c.rotary_dim > c.head_dim || c.rotary_dim % 2)
     throw std::runtime_error("DFlash-2 config has an invalid rotary dimension");
 }

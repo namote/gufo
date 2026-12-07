@@ -11,7 +11,7 @@
 #include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 
 namespace gufo::hip {
 

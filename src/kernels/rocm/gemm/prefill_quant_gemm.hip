@@ -8,8 +8,8 @@
 #include "src/kernels/rocm/norm/rows.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
 #include "src/kernels/rocm/w8a8/quantize.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/hadamard.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
+#include "src/kernels/rocm/rotation/ops.hpp"
 
 namespace gufo::hip {
 

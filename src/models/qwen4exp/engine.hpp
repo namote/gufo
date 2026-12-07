@@ -99,14 +99,14 @@ struct ModelOptions {
   /// GdnStateFormat); FP16 halves every session's recurrent state.
   rocm::GdnStateFormat recurrent_state = rocm::GdnStateFormat::kFp32;
   /// Profile files (`--abliteration-profiles DIR`, listed by
-  /// qwen::ListAbliterationProfiles). Empty loads none: nothing is discovered
+  /// adapt::ListAbliterationProfiles). Empty loads none: nothing is discovered
   /// beside the model. Loading enables none; a profile with a `trigger`
   /// turns ON only in sessions whose detection selects it.
   std::vector<std::string> abliteration_profiles;
   /// Reserve device rows so profiles can be added, replaced and removed
   /// while serving (ReplaceAbliteration; `--allow-profile-updates`): rows for
-  /// twice qwen::kAbliterationMaxProfiles profiles of the largest geometry
-  /// (2 kinds x layers x qwen::kAbliterationMaxDirections rows each), so every
+  /// twice adapt::kAbliterationMaxProfiles profiles of the largest geometry
+  /// (2 kinds x layers x adapt::kAbliterationMaxDirections rows each), so every
   /// profile can be replaced while requests still use the old one, plus the
   /// union rows and every detector column (kDetectorColumns).
   bool abliteration_updates = false;

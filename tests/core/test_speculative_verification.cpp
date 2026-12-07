@@ -17,9 +17,9 @@
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_provider.hpp"
 #include "src/core/speculative/verification_loop.hpp"
+#include "src/families/qwen/dflash/plan.hpp"
 #include "src/families/qwen/draft_costs.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
-#include "src/models/qwen/dflash_plan.hpp"
 #include "src/models/qwen4exp/mtp_plan.hpp"
 
 namespace {

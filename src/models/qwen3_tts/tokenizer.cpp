@@ -15,7 +15,7 @@
 
 #include "src/core/json.hpp"
 #include "src/families/qwen/control_tokens.hpp"
-#include "src/models/qwen/qwen2_bpe.hpp"
+#include "src/families/qwen/qwen2_bpe.hpp"
 
 namespace gufo::models::qwen3_tts {
 namespace {

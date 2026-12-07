@@ -14,15 +14,17 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/text/model_artifact.hpp"
+#include "src/core/adapt/abliteration.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/device_code_identity.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/os_info.hpp"
-#include "src/models/qwen/abliteration.hpp"
+#include "src/core/text/model_artifact.hpp"
 #include "src/families/qwen/chat_template.hpp"
-#include "src/models/qwen/hip/executor.hpp"
 #include "src/families/qwen/native_pack.hpp"
+#include "src/models/qwen/hip/executor.hpp"
+
+namespace adapt = gufo::adapt;
 
 namespace fs = std::filesystem;
 namespace json = gufo::json;
@@ -107,7 +109,7 @@ int main(int argc, char** argv) {
     Require(executor != nullptr, error);
     // The profile defaults.
     executor->ConfigureAbliteration(
-        enabled ? qwen::ResolveAbliterationSettings(*model->Abliteration())
+        enabled ? adapt::ResolveAbliterationSettings(*model->Abliteration())
                 : nullptr);
     const auto& config = model->GetConfig();
     std::ifstream input(argv[2]);
@@ -137,7 +139,8 @@ int main(int argc, char** argv) {
     manifest["schema"] = "gufo-abliteration-capture-v1";
     manifest["model"] = "qwen3.8-27b";
     manifest["model_identity"] = model_identity;
-    manifest["placement"] = std::string(qwen::kAbliterationWriterBeforeResidual);
+    manifest["placement"] =
+        std::string(adapt::kAbliterationWriterBeforeResidual);
     manifest["device_code"] = gufo::core::ExecutableDeviceCodeSha256();
     const auto executable = gufo::platform::RunningExecutablePath();
     Require(executable.has_value(), "cannot identify collector executable");
@@ -168,15 +171,14 @@ int main(int argc, char** argv) {
     if (collect)
       // Each prompt chunk reports its final row; the last chunk's is the
       // final prompt token's.
-      executor->SetActivationObserver(
-          [&](std::uint32_t layer, std::span<const float> row) {
-            Require(row.size() == config.hidden_size &&
-                        layer < config.num_layers,
-                    "collector residual layout mismatch");
-            std::ranges::copy(row, activations.begin() +
-                                       std::size_t{layer} * config.hidden_size);
-            captured[layer] = true;
-          });
+      executor->SetActivationObserver([&](std::uint32_t layer,
+                                          std::span<const float> row) {
+        Require(row.size() == config.hidden_size && layer < config.num_layers,
+                "collector residual layout mismatch");
+        std::ranges::copy(
+            row, activations.begin() + std::size_t{layer} * config.hidden_size);
+        captured[layer] = true;
+      });
     const auto& tokenizer = model->GetTokenizer();
     std::size_t done = 0;
     for (const auto& record : records.items()) {
@@ -201,10 +203,10 @@ int main(int argc, char** argv) {
       chat.reasoning_effort = gufo::tokenization::QwenReasoningEffort::kMedium;
       auto tokens = gufo::tokenization::QwenChatTemplate::RenderAndTokenize(
           tokenizer, std::span(&message, 1), chat, &error);
-      Require(bool(tokens) && !tokens->empty() &&
-                  tokens->size() <= kMaxPromptTokens,
-              "prompt invalid/too long; no silent truncation: " + id + " " +
-                  error);
+      Require(
+          bool(tokens) && !tokens->empty() &&
+              tokens->size() <= kMaxPromptTokens,
+          "prompt invalid/too long; no silent truncation: " + id + " " + error);
       auto token = executor->ForwardPromptBatch(*tokens, 0, !collect);
       auto result = json::Value::object();
       result["id"] = id;

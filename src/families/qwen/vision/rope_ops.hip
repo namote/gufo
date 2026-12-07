@@ -1,6 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/attention/rotate_heads.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include "src/families/qwen/vision/token_ops.hpp"
 
 namespace gufo::hip {
 void LaunchRoPE(float* q, float* k, std::uint32_t num_heads,

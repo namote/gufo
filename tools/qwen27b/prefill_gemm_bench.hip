@@ -13,7 +13,7 @@
 
 #include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 #include "src/kernels/rocm/w8a8/q8_gemm.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 #include "tests/models/qwen/hip/support/device_buffer.hpp"
 

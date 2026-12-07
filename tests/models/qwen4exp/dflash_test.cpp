@@ -31,7 +31,7 @@
 #include "src/core/adapt/lora_reference.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
+#include "src/families/qwen/dflash/executor.hpp"
 #include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"

@@ -1,4 +1,4 @@
-#include "src/models/qwen/qwen2_bpe.hpp"
+#include "src/families/qwen/qwen2_bpe.hpp"
 
 #include <unicode/normalizer2.h>
 #include <unicode/regex.h>
