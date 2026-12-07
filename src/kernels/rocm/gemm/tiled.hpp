@@ -350,8 +350,8 @@ void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
   const auto fit = weights && activation < kGfx1151L2Budget
                        ? (kGfx1151L2Budget - activation) / weights
                        : 0;
-  const TileRaster raster{rows, tokens,
-                          unsigned(std::clamp<std::size_t>(fit, 1, rows))};
+  const unsigned reuse = fit ? unsigned(fit) : (rows < tokens ? rows : 1);
+  const TileRaster raster{rows, tokens, std::min(reuse, rows)};
   TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms>
       <<<dim3(rows * tokens, 1, batches), 32 * RowWaves * TokenWaves, 0,
          stream>>>(map, k, raster);

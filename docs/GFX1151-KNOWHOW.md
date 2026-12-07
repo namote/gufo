@@ -7523,3 +7523,31 @@ Serial pp2048 after preflight: BatchedDeltaNetRowSplit GGUF 204 → 154 ms
 GGUF 1,749 → 1,739 (base 1,916), unchanged because GDN overlaps the side
 stream in normal runs. Attention block-table lookup (A1) is not on the
 pp2048 bench path (null table), so it was not changed.
+
+### 10v Flash-Next GGUF prefill GEMM
+
+The prefill slices of parallel `cc-base` and `cc-cand`, matched by
+kernel role and main-lane grid, show GDN output at 59.593 → 72.235 ms
+(36 launches) and HC Mix at 48.494 → 56.998 ms (93 launches).
+Both use 256-channel by 128-token blocks. The production control is
+`1700ab736` and the comparison input is `gufo-10u`.
+
+For GDN, the control uses 8×1 waves, K64 and raster groups of five.
+The shared kernel uses 4×2 waves, K32 and groups of one, which walks
+16 token tiles before returning to the next weight tile. When the two
+panels together exceed the L2 budget, the shared raster now sweeps
+channels first if that is the shorter axis. For the 160-block launch the
+group is 10. The K32 loop is unchanged at two barriers, 227 VGPRs and
+24,576 LDS bytes. The control has two barriers per K64, 252 VGPRs and
+49,152 LDS bytes. The locality gain and remaining K-depth cost need
+separate measurement.
+
+HC Mix uses the existing 4×2 cooperative K32 tile instead of the
+8×1 lane-owned K64 stage. The compiler emits zero lane permutations
+in the K32 contraction instead of 16. VGPRs are 229 → 227 and LDS
+17,408 → 24,576 bytes, enough to lower the LDS-only limit from three
+to two CTAs per 64 KiB. These are compile-only results with zero
+scratch and spills. The host F32 comparison has relative L2 0.000205
+or less for the sampled plain projections and 0.000418 for ragged
+HC Mix. The projected total saving is 11–21 ms. GPU timings and
+model-level quality are pending.
