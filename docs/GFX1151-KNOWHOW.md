@@ -7327,3 +7327,20 @@ so the projected change on that trace is 0 ms. Other workloads are unmeasured.
 The IQ4_XS raw header trial retained the wait before a loop-carried
 register copy. Its 256×256 mixed Q4_K/IQ4_XS scratch went from 8 to 40 B.
 The trial was discarded.
+
+### 10r Fused HC up weights preserve raw half scales
+
+Pinned gfx1151 ISA versus `db2958e64`: the singleton up prefetch had a
+four-wait sequence at 0x359f0–0x35a14 that converted its scales to float
+before independent inject-operand reads. Carrying half scale bits and
+pinning their use at the row dot lets the up weights at 0x358b4–0x359e0
+stay in flight to the inject loads at 0x35a68 in the singleton. Float
+conversion still happens at the dot, and the cold path still has its
+required acquire and block barrier. Changing the field to raw bits alone
+let LLVM pull the conversion back into the prefetch. Binding only the
+consumer's prefetched operands preserves the normal row dot's unroll.
+All eight fused widths retain their VGPR, SGPR, LDS and zero scratch
+counts. Host packed-row tests agree exactly with the independent F32
+dot over 1–33 K32 blocks, including inactive lanes and padded strides.
+A 1% saving on the recorded 336 ms P16/N64 fused mix would be about
+3 ms. Device speed and quality are unmeasured.

@@ -26,14 +26,13 @@ struct PackedInput {
 
 struct PackedWeight {
   Words codes;
-  float scale;
+  std::uint32_t scale_bits;
 };
 
 __device__ __forceinline__ PackedWeight
 FetchPackedWeight(const Q8_0Block& block, unsigned half) {
-  PackedWeight weight;
+  PackedWeight weight{{}, __half_as_ushort(block.d)};
   __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
-  weight.scale = __half2float(block.d);
   return weight;
 }
 
@@ -52,8 +51,7 @@ __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
     unsigned active, unsigned blocks, float (&sums)[Tokens],
     const PackedWeight* prefetched = nullptr) {
-  const unsigned lane = threadIdx.x % 32;
-  const unsigned half = lane % 2;
+  const unsigned lane = threadIdx.x % 32, half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
@@ -64,7 +62,8 @@ __device__ __forceinline__ void PackedRowDot(
         break;
       const auto q = input.Codes(0, first + t, b, 0, half);
       const float dx = input.Scale(0, first + t, b, 0, 0);
-      sums[t] += (weight.scale * dx) * PackedDot16(weight.codes, q);
+      sums[t] += (__half2float(__ushort_as_half(weight.scale_bits)) * dx) *
+                 PackedDot16(weight.codes, q);
     }
   };
   unsigned b = lane / 2;

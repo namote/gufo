@@ -122,7 +122,6 @@ __launch_bounds__(kThreads) __global__
       for (unsigned r = 0; r < std::size(first); ++r)
         first[r] = q8::FetchPackedWeight(rows[r * kFusedRankBlocks + b],
                                          unsigned(lane) % 2);
-      asm volatile("" ::: "memory");
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
@@ -162,7 +161,9 @@ __launch_bounds__(kThreads) __global__
       lo_ready = true;
     }
     const q8::PackedInput low{lo_s, kFusedRankBlocks};
-    const auto mix_row = [&](unsigned r, const q8::PackedWeight* prefetched) {
+    const auto mix_row = [&](unsigned r, q8::PackedWeight* prefetched) {
+      if (prefetched)
+        asm volatile("" : "+v"(prefetched->scale_bits));
       float sums[kTokens];
       q8::PackedRowDot(rows + r * kFusedRankBlocks, low, 0, kTokens,
                        kFusedRankBlocks, sums, prefetched);
