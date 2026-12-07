@@ -7551,3 +7551,28 @@ scratch and spills. The host F32 comparison has relative L2 0.000205
 or less for the sampled plain projections and 0.000418 for ragged
 HC Mix. The projected total saving is 11–21 ms. GPU timings and
 model-level quality are pending.
+
+### 10v Flash-Next GGUF causal prefill attention
+
+The same parallel prefill slices show 33.932 → 43.854 ms across 11
+wide attention launches. The production 16-query block uses two score
+partials per head and leaves four waves free of QK. It pipelines QK
+and PV through separate K/V buffers. The 10u shared 32-query block
+halves K/V tile visits but serializes those phases through shared LDS.
+
+The canonical cache now uses 16 queries per block and stages K and V
+in separate panels. The packed cache retains 32 queries per block
+and uses the same pipeline with V in registers. The canonical inner
+loop changes from five barriers to two, 244 to 189 VGPRs and 26,368 to
+27,776 LDS bytes. The packed instance goes from four barriers to two,
+239 to 228 VGPRs and stays at 22,528 LDS bytes. Both use zero scratch.
+Static text in the packed loop grows, including the causal-tail path.
+At depth zero and 2,048 queries, the narrower tile almost doubles
+canonical K/V panel visits; total barrier visits fall by about 21%.
+The wider tile's fit at long context needs a matched control.
+
+The CPU F32 reference passes contiguous, paged and packed caches,
+a nonaligned starting key, skipped output rows, a ragged query tail
+and an empty interval. Maximum sampled absolute errors are 0.000204
+for the output and 0.000039 for LSE. Estimated prefill saving is
+5–10 ms. GPU timings and model-level quality are pending.

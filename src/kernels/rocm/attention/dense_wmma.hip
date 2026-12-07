@@ -1,60 +1,5 @@
-// Masked prefill attention on the WMMA matrix cores. One pass covers the
-// visible prefix and causal diagonal, using the canonical FP16 KV cache.
-// Validated against the CPU double-precision reference below.
-//
-// Design. Wave32 fragment layout, verified against a CPU double-precision
-// reference: A holds row L%16 and 16 contiguous k, B holds column L%16 and 16
-// contiguous k (so B is fed a transposed tile), and C element i is row
-// 2i + L/16, column L%16.
-//
-// Three things set the shape of this kernel, each found by ablation:
-//
-//   * Global request count dominates, not bytes. Every block re-reads K and V
-//     for its key range, so the cost per query row falls as the block covers
-//     more rows. 32 rows per block spends 2.43 ms of a 5.03 ms call on global
-//     memory; 64 rows halves that to 0.94 ms of 3.24 ms. 64 is the most the
-//     eight-wave split supports without spilling.
-//   * V has to reach LDS transposed, because both WMMA operands want 16
-//     contiguous values of the contracted dimension and V is stored
-//     [position][head][dim]. Writing it with each lane owning 8 contiguous dims
-//     of one key -- what the coalesced global read wants -- puts all 32 lanes
-//     of a wave on LDS rows kVtStride halves apart, which is a single bank and
-//     a 32-way conflict. Giving each lane one key instead costs a strided
-//     global read but makes the LDS writes conflict-free, and was worth 1.8x.
-//   * V's global load must not sit at its point of use, behind the barriers it
-//     needs, where its latency is fully exposed. Hoisting it to the top of the
-//     same key-tile iteration was worth 1.14x; `opt-c178-attn-prefetch` below
-//     goes further and moves it a whole tile ahead.
-//
-// LDS barriers order the tile phases while the next global loads are in flight.
-//
-// opt-c178-attn-prefetch. What the ablations above actually price is *exposed
-// latency*, not work. Per SIMD the kernel issued one WMMA every 223 cycles
-// against a ~64-cycle issue cost, so the SIMD sat idle 71% of the time: 23 KB
-// of LDS fits only two blocks per CU, giving four waves per SIMD to cover a
-// dependency chain that all eight waves of a block walk in lockstep, and whose
-// head is a global load. Loading tile i+1's K and V into a second set of
-// registers immediately after tile i's staging barrier puts that load behind
-// tile i's S, softmax and PV phases instead of in front of them, for 16 VGPRs
-// and 16 v_mov per tile. One layer call at batch 2048, interleaved with the
-// unpipelined kernel to cancel APU throttling:
-//
-//   depth      before    after   speedup
-//       0       3.250    2.500     1.30x
-//    4096      15.082   13.022     1.16x
-//    8192      27.026   23.955     1.13x
-//   16384      51.595   46.107     1.12x
-//
-// 15.9 -> 20.6 TFLOPS at depth 0 and 17.2 -> 19.4 at depth 8192. The staged
-// bytes, their order and the WMMA sequence are all unchanged, so the result is
-// unchanged. Tests compare the numerical result with causal GQA in F32.
-//
-// Two things measured alongside it and rejected, both recorded in the model
-// card: remapping V's global read so four lanes cover 32 contiguous dims of one
-// key (fewer, fully-used line requests, and it lets the transpose write 8
-// packed dwords instead of 16 halves) is 4% faster at depth 0 but 30% *slower*
-// at depth 16384; and dropping the V^T row padding to fit three blocks per CU
-// costs more in fragment-read bank conflicts than the occupancy returns.
+// Causal GQA over FP16 K/V. Score and value work use different LDS
+// panels so the next QK tile can run before the previous PV tile retires.
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -84,9 +29,8 @@ using v16h = attention::Fragment;
 using v8f = attention::Accumulator;
 constexpr std::uint32_t kWmmaHeads =
     2;  // query heads per block, must divide GQA
-// Measured tile: 32 queries x 2 heads = 64 rows per block against 16 keys. See
-// the header note on why more rows per block is the lever that matters.
-constexpr std::uint32_t kWmmaQueryRows = 32;
+constexpr std::uint32_t kWmmaQueryRows = 16;
+constexpr std::uint32_t kPackedQueryRows = 32;
 constexpr std::uint32_t kWmmaKeys = 16;
 constexpr std::uint32_t kWmmaKSteps = kHeadDim / 16;
 
@@ -99,12 +43,6 @@ constexpr std::uint32_t kWmmaKStride = kHeadDim + 8;
 // an empty name, and rocprofv3 then merges it into an unattributed "other"
 // bucket -- 7.3% of a depth-8192 profile in this kernel's case.
 //
-// kQueryRows queries x kWmmaHeads heads form (kQueryRows / 16) * kWmmaHeads
-// 16-row blocks, and kKeys keys form kKeys / 16 key blocks. Their product is
-// pinned to 4 so the eight waves split as four S tiles x two halves of the head
-// dimension, which is what keeps Q in registers at 64 VGPRs. Growing kQueryRows
-// and shrinking kKeys in step therefore trades nothing in the tiling but halves
-// the K/V bytes each block pulls per query row -- the dominant cost.
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kHeadMajor = false>
 // LLVM 24 otherwise uses 241 VGPRs for packed V, crossing the six-wave
 // allocation boundary. Keep six waves resident without changing the tiling.
@@ -121,21 +59,12 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
   const auto kKvWidth = std::size_t{kv_heads} * kHeadDim;
   const auto kGqa = gqa;
   constexpr std::uint32_t kRowBlocks = (kQueryRows / 16) * kWmmaHeads;
-  constexpr std::uint32_t kKeyBlocks = kKeys / 16;
-  constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
-  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / (8 / kSTiles);
+  // Keep the two independent QK partials per score at either query width.
+  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
   constexpr std::uint32_t kRows = kRowBlocks * 16;
-  constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
-  constexpr std::uint32_t kSoftmaxLanes = 256 / kRows;
+  constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == 4, "eight waves cover four S tiles in two halves");
-  static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
-  static_assert(kKeys % 16 == 0 && kQueryRows % 16 == 0, "16-row WMMA tiles");
-  static_assert(kKStepsPerWave * 8 / kSTiles == kWmmaKSteps, "k split");
-  static_assert(!kHeadMajor || kKeys == 16, "packed value tile width");
-  static_assert(kWmmaKStride % 8 == 0 && kVtStride % 8 == 0,
-                "fragment rows must start on a 16-byte boundary");
-  static_assert(kSoftmaxLanes * (kKeys / kSoftmaxLanes) == kKeys, "softmax");
+  static_assert(kKeys == 16 && kRowBlocks <= 4 && kQueryRows % 16 == 0);
 
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31u;
@@ -159,35 +88,27 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     return (rb / kWmmaHeads) * 16;
   };
 
-  constexpr std::uint32_t kKvLdsHalves =
-      kHeadMajor || kKeys * kWmmaKStride > kHeadDim * kVtStride
-          ? kKeys * kWmmaKStride
-          : kHeadDim * kVtStride;
-  __shared__ __half kv_lds[kKvLdsHalves];
-  constexpr std::uint32_t kScoresPerLane = kKeys / kSoftmaxLanes;
-  static_assert(16 % kScoresPerLane == 0 && kScoresPerLane == 4);
-  using Scores = float __attribute__((ext_vector_type(kScoresPerLane)));
-  // Four contiguous scores per lane. Padding keeps each strip aligned and
-  // rotates the contribution rows across banks during the WMMA scatter.
-  alignas(16) __shared__ float s_lds[2][kSTiles][16][20];
-  __shared__ __half p_lds[kRows][kKeys + 8];
+  alignas(16) __shared__ __half k_lds[kKeys][kWmmaKStride];
+  alignas(16) __shared__ __half v_lds[kHeadMajor ? 1 : kHeadDim * kVtStride];
+  using Scores = float __attribute__((ext_vector_type(4)));
+  // Score and probability padding rotates the fragment reads across banks.
+  alignas(16) __shared__ float s_lds[2][kRowBlocks][16][20];
+  alignas(16) __shared__ __half p_lds[kRows][kKeys + 8];
   __shared__ float row_max[kRows];
   __shared__ float row_sum[kRows];
   __shared__ float row_scale[kRows];
 
-  const std::uint32_t s_tile = wave % kSTiles;
-  const std::uint32_t s_kh = wave / kSTiles;
-  const std::uint32_t s_rb = s_tile % kRowBlocks;
-  const std::uint32_t s_kb = s_tile / kRowBlocks;
+  const std::uint32_t s_tile = wave % kRowBlocks;
+  const std::uint32_t s_kh = wave / kRowBlocks;
 
   v16h q_frag[kKStepsPerWave];
-  {
+  if (wave < 2 * kRowBlocks) {
     const std::uint32_t local_query =
-        query_start + row_block_offset(s_rb) + sub;
+        query_start + row_block_offset(s_tile) + sub;
     const bool live = local_query < batch_size;
     const float* q_row =
         q + (static_cast<std::size_t>(local_query) * kAttnWidth) +
-        (static_cast<std::size_t>(row_block_head(s_rb)) * kHeadDim);
+        (static_cast<std::size_t>(row_block_head(s_tile)) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
       const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
@@ -287,43 +208,21 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     }
   };
 
-  uint4 k_cur[kKRegs];
-  ValueFragment v_cur[kValueFragments];
-  uint4 k_pre[kKRegs] = {};
-  ValueFragment v_pre[kValueFragments] = {};
-  load_k(key_begin, k_cur);
-  load_v(key_begin, v_cur);
-
-  for (std::uint32_t key_start = key_begin; key_start < max_visible;
-       key_start += kKeys) {
-    // --- stage K from the registers the previous iteration prefetched
-    SyncLds();
+  const auto stage_k = [&](const uint4* data) {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
-      const std::uint32_t idx = tid + (n * 256);
+      const std::uint32_t idx = tid + n * 256;
       const std::uint32_t key_row = idx / (kHeadDim / 8);
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
-      *reinterpret_cast<uint4*>(&kv_lds[(key_row * kWmmaKStride) + d8]) =
-          k_cur[n];
+      *reinterpret_cast<uint4*>(&k_lds[key_row][d8]) = data[n];
     }
-    SyncLds();
+  };
 
-    // --- prefetch the next key tile. Everything below covers its latency.
-    const std::uint32_t next_start = key_start + kKeys;
-    if (next_start < max_visible) {
-      load_k(next_start, k_pre);
-      if constexpr (!kHeadMajor)
-        load_v(next_start, v_pre);
-    }
-
-    // --- S = Q K^T ---
-    {
+  const auto score = [&] {
+    if (wave < 2 * kRowBlocks) {
       v8f s_acc = {};
       s_acc = attention::QkTile<kKStepsPerWave>(
-          q_frag,
-          &kv_lds[((s_kb * 16 + sub) * kWmmaKStride) +
-                  s_kh * kKStepsPerWave * 16],
-          s_acc);
+          q_frag, &k_lds[sub][s_kh * kKStepsPerWave * 16], s_acc);
       // Each half writes its own slot, so the reader sums them instead of a
       // read-modify-write that would need a barrier between the halves.
 #pragma unroll
@@ -331,13 +230,12 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
       }
     }
-    SyncLds();
-
-    // --- online softmax: kSoftmaxLanes threads per query row ---
-    {
+  };
+  const auto softmax = [&](std::uint32_t key_start) {
+    if (tid < kRows * kSoftmaxLanes) {
       const std::uint32_t rg = tid / kSoftmaxLanes;
       const std::uint32_t seg = tid % kSoftmaxLanes;
-      constexpr auto kPerLane = kScoresPerLane;
+      constexpr auto kPerLane = kKeys / kSoftmaxLanes;
       const std::uint32_t rb = rg / 16;
       const std::uint32_t row = rg % 16;
       const std::uint32_t local_query =
@@ -346,16 +244,13 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       float part_max = -INFINITY;
       float vals[kPerLane];
       const auto column = seg * kPerLane;
-      const auto tile = (column / 16) * kRowBlocks + rb;
       Scores lo, hi;
-      __builtin_memcpy(&lo,
-                       __builtin_assume_aligned(
-                           &s_lds[0][tile][row][column % 16], sizeof(lo)),
-                       sizeof(lo));
-      __builtin_memcpy(&hi,
-                       __builtin_assume_aligned(
-                           &s_lds[1][tile][row][column % 16], sizeof(hi)),
-                       sizeof(hi));
+      __builtin_memcpy(
+          &lo, __builtin_assume_aligned(&s_lds[0][rb][row][column], sizeof(lo)),
+          sizeof(lo));
+      __builtin_memcpy(
+          &hi, __builtin_assume_aligned(&s_lds[1][rb][row][column], sizeof(hi)),
+          sizeof(hi));
 #pragma unroll
       for (std::uint32_t m = 0; m < kPerLane; ++m) {
         const std::uint32_t key_position = key_start + column + m;
@@ -389,8 +284,21 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       if (seg == 0)
         row_scale[rg] = prior_scale;
     }
-    SyncLds();
-
+  };
+  const auto stage_v = [&](const ValueFragment* data) {
+    if constexpr (!kHeadMajor) {
+#pragma unroll
+      for (std::uint32_t j = 0; j < kVRegs; ++j) {
+        const auto* packed = reinterpret_cast<const __half*>(&data[j]);
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) {
+          v_lds[((v_slice + (j * 8) + i) * kVtStride) + v_key] = packed[i];
+        }
+      }
+    }
+  };
+  const auto accumulate = [&](std::uint32_t key_start,
+                              const ValueFragment* values) {
     // The unpacked path shares each scale across both dimension tiles. Packed
     // V instead rescales immediately before PV, shortening register lifetimes
     // enough to retain six waves per SIMD with the causal-tail correction.
@@ -412,29 +320,6 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       }
     }
 
-    // --- stage V transposed. No barrier is needed here: the barrier after the
-    // softmax already separates every read of K in the S phase from these
-    // writes to the same buffer.
-    //
-    // Lane L owns key L % kKeys and each thread a dim slice, so consecutive
-    // lanes write consecutive *columns* of V^T: two 16-bit writes share a dword
-    // and the wave covers 16 banks. The mapping the coalesced global read would
-    // prefer -- each lane taking 8 contiguous dims of one key -- puts all 32
-    // lanes on rows kVtStride halves apart, which is one bank, and costs a
-    // 32-way conflict on every write.
-    if constexpr (!kHeadMajor) {
-#pragma unroll
-      for (std::uint32_t j = 0; j < kVRegs; ++j) {
-        const auto* packed = reinterpret_cast<const __half*>(&v_cur[j]);
-#pragma unroll
-        for (std::uint32_t i = 0; i < 8; ++i) {
-          kv_lds[((v_slice + (j * 8) + i) * kVtStride) + v_key] = packed[i];
-        }
-      }
-      SyncLds();
-    }
-
-    // --- O += P V ---
     // Packed V is in registers: visit each row block's two dimension tiles
     // together, sharing its scales. Unpacked V comes from LDS: visit dimension
     // tiles first so the compiler can share their fragments across row blocks.
@@ -455,87 +340,94 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         const std::uint32_t rb = kHeadMajor ? outer : inner;
         const std::uint32_t t = kHeadMajor ? inner : outer;
         const std::uint32_t dim_tile = wave + t * 8;
-        v16h v_frag[kKeyBlocks];
-#pragma unroll
-        for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-          if constexpr (kHeadMajor)
-            v_frag[kb] = v_cur[t];
-          else
-            v_frag[kb] = LoadFragment(
-                &kv_lds[(dim_tile * 16 + sub) * kVtStride + kb * 16]);
-        }
+        v16h v_frag;
         if constexpr (kHeadMajor) {
+          v_frag = values[t];
 #pragma unroll
           for (std::uint32_t i = 0; i < 8; ++i)
             o_acc[rb][t][i] *= scale[i];
+        } else {
+          v_frag = LoadFragment(&v_lds[(dim_tile * 16 + sub) * kVtStride]);
         }
+        const v16h p_frag = LoadFragment(p_lds[rb * 16 + sub]);
+        v8f next = Wmma(p_frag, v_frag, o_acc[rb][t]);
+        // Like Flash-Next, sum a query's final partial tile over visible
+        // keys only. WMMA can round differently when a zero probability
+        // multiplies a populated future value instead of chunk padding.
+        // Complete tiles keep the matrix-core path and its original order.
+        if (key_start + 15 > start_pos + query_start) {
+          v8f tail = o_acc[rb][t];
+          // Keep the position difference uniform across the wave; only the
+          // even/odd row owner varies between its two half-waves.
+          const int relative_key =
+              static_cast<int>(key_start) -
+              static_cast<int>(start_pos + query_start + row_block_offset(rb));
 #pragma unroll
-        for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-          const v16h p_frag = LoadFragment(&p_lds[(rb * 16) + sub][kb * 16]);
-          v8f next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
-          const auto first_key = key_start + kb * 16;
-          // Like Flash-Next, sum a query's final partial tile over visible
-          // keys only. WMMA can round differently when a zero probability
-          // multiplies a populated future value instead of chunk padding.
-          // Complete tiles keep the matrix-core path and its original order.
-          if (first_key + 15 > start_pos + query_start) {
-            v8f tail = o_acc[rb][t];
-            // Keep the position difference uniform across the wave; only the
-            // even/odd row owner varies between its two half-waves.
-            const int relative_key = static_cast<int>(first_key) -
-                                     static_cast<int>(start_pos + query_start +
-                                                      row_block_offset(rb));
+          for (std::uint32_t key = 0; key < 16; ++key) {
+            const float value = static_cast<float>(v_frag[key]);
 #pragma unroll
-            for (std::uint32_t key = 0; key < 16; ++key) {
-              const float value = static_cast<float>(v_frag[kb][key]);
-#pragma unroll
-              for (std::uint32_t i = 0; i < 8; ++i) {
-                if (static_cast<int>(half_id) <
-                        relative_key + 15 - static_cast<int>(2 * i) &&
-                    static_cast<int>(half_id) >= relative_key +
-                                                     static_cast<int>(key) -
-                                                     static_cast<int>(2 * i)) {
-                  tail[i] =
-                      fmaf(__half2float(
-                               p_lds[rb * 16 + 2 * i + half_id][kb * 16 + key]),
-                           value, tail[i]);
-                }
+            for (std::uint32_t i = 0; i < 8; ++i) {
+              if (static_cast<int>(half_id) <
+                      relative_key + 15 - static_cast<int>(2 * i) &&
+                  static_cast<int>(half_id) >= relative_key +
+                                                   static_cast<int>(key) -
+                                                   static_cast<int>(2 * i)) {
+                tail[i] =
+                    fmaf(__half2float(p_lds[rb * 16 + 2 * i + half_id][key]),
+                         value, tail[i]);
               }
             }
-#pragma unroll
-            for (std::uint32_t i = 0; i < 8; ++i)
-              if (static_cast<int>(half_id) <
-                  relative_key + 15 - static_cast<int>(2 * i))
-                next[i] = tail[i];
           }
-          o_acc[rb][t] = next;
-#if __clang_major__ >= 24
-          // Bound overlapping LDS fragments in the unpacked tail. LLVM 24
-          // otherwise spills them across the unrolled row/dimension tiles.
-          if constexpr (!kHeadMajor)
-            __builtin_amdgcn_sched_barrier(0);
-#endif
+#pragma unroll
+          for (std::uint32_t i = 0; i < 8; ++i)
+            if (static_cast<int>(half_id) <
+                relative_key + 15 - static_cast<int>(2 * i))
+              next[i] = tail[i];
         }
+        o_acc[rb][t] = next;
+#if __clang_major__ >= 24
+        // Bound overlapping LDS fragments in the unpacked tail. LLVM 24
+        // otherwise spills them across the unrolled row/dimension tiles.
+        if constexpr (!kHeadMajor)
+          __builtin_amdgcn_sched_barrier(0);
+#endif
       }
     }
+  };
 
-#pragma unroll
-    for (std::uint32_t n = 0; n < kKRegs; ++n) {
-      k_cur[n] = k_pre[n];
-    }
-    if constexpr (kHeadMajor) {
-      // Packed V is already in WMMA order. Load it after the current PV work;
-      // the next QK/softmax hides its latency without retaining a second set
-      // of fragments across the causal-tail calculation.
-      if (next_start < max_visible)
-        load_v(next_start, v_cur);
-    } else {
-#pragma unroll
-      for (std::uint32_t n = 0; n < kValueFragments; ++n)
-        v_cur[n] = v_pre[n];
-    }
+  uint4 keys[kKRegs];
+  ValueFragment values[kValueFragments];
+  if (key_begin < max_visible) {
+    load_k(key_begin, keys);
+    stage_k(keys);
   }
-  if (tid % kSoftmaxLanes == 0) {
+  SyncLds();
+  for (std::uint32_t key = key_begin;; key += kKeys) {
+    const bool live = key < max_visible;
+    const bool next = live && max_visible - key > kKeys;
+    if (live) {
+      if (next)
+        load_k(key + kKeys, keys);
+      if constexpr (!kHeadMajor)
+        load_v(key, values);
+      score();
+    }
+    if (key != key_begin)
+      accumulate(key - kKeys, values);
+    if (!live)
+      break;
+    // Readers retire K, the previous P and V before reusing those panels.
+    SyncLds();
+    softmax(key);
+    if constexpr (kHeadMajor)
+      load_v(key, values);
+    else
+      stage_v(values);
+    if (next)
+      stage_k(keys);
+    SyncLds();
+  }
+  if (tid < kRows * kSoftmaxLanes && tid % kSoftmaxLanes == 0) {
     row_max[tid / kSoftmaxLanes] = running_max;
     row_sum[tid / kSoftmaxLanes] = running_sum;
   }
@@ -625,7 +517,7 @@ bool LaunchPagedWmmaAttention(
       .has_v_cache_f16 = v_cache_f16 != nullptr,
   };
   if (!detail::IsTiledAttentionSupported(support_params) ||
-      first_query >= batch_size || first_query % kWmmaQueryRows != 0) {
+      first_query >= batch_size || first_query % kPackedQueryRows != 0) {
     return false;
   }
 
@@ -678,8 +570,10 @@ bool LaunchPagedWmmaAttention(
               PagedPrefix{layer_k + first * kHeadDim,
                           layer_v + first * kHeadDim, kv_table, num_kv_heads},
               packed_k, packed_v, length);
-      const dim3 group_grid(grid.x, heads * (kGqa / kWmmaHeads));
-      WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys, true>
+      const dim3 group_grid(
+          (batch_size - first_query + kPackedQueryRows - 1) / kPackedQueryRows,
+          heads * (kGqa / kWmmaHeads));
+      WmmaCausalAttention<kPackedQueryRows, kWmmaKeys, true>
           <<<group_grid, block_size, 0, stream>>>(
               q + query_offset, gate ? gate + query_offset : nullptr, packed_k,
               packed_v, KvBlockTable{}, out_context + query_offset, start_pos,
@@ -718,8 +612,9 @@ bool attention::LaunchDenseRows(const float* q, const float* gate,
 void attention::PrepareDenseRows() {
   hipFuncAttributes attributes{};
   HIP_CHECK(hipFuncGetAttributes(
-      &attributes, reinterpret_cast<const void*>(
-                       gufo::hip::WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>)));
+      &attributes,
+      reinterpret_cast<const void*>(
+          gufo::hip::WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>)));
 }
 
 void LaunchPackedHeadsAttention(const float* q, const float* gate,
@@ -733,9 +628,9 @@ void LaunchPackedHeadsAttention(const float* q, const float* gate,
       static_cast<std::size_t>(first_head) * kGqa * kHeadDim;
   const dim3 grid(
       static_cast<unsigned int>(
-          (batch_size - first_query + kWmmaQueryRows - 1) / kWmmaQueryRows),
+          (batch_size - first_query + kPackedQueryRows - 1) / kPackedQueryRows),
       heads * (kGqa / kWmmaHeads));
-  WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys, true>
+  WmmaCausalAttention<kPackedQueryRows, kWmmaKeys, true>
       <<<grid, 256, 0, stream>>>(
           q + query_offset, gate ? gate + query_offset : nullptr,
           static_cast<const __half*>(packed_k),
