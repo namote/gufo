@@ -39,33 +39,40 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
-  for (unsigned col = lane * Width; col < k; col += Strips * wave_strip) {
-    W w[Strips][Width];
+  const auto tile = [&]<bool Whole>(unsigned col) {
+    const auto visit = [&](auto body) {
 #pragma unroll
-    for (unsigned s = 0; s < Strips; ++s)
-      if (s == 0 || s * wave_strip < k - col)
-        ReadDotStrip(weights, col + s * wave_strip, k, w[s]);
-    for (unsigned tok = 0; tok < Tokens; ++tok) {
-      if (tok >= count)
-        break;
+      for (unsigned s = 0; s < Strips; ++s)
+        if (Whole || s * wave_strip < k - col)
+          body(s, col + s * wave_strip);
+    };
+    W w[Strips][Width];
+    visit([&](unsigned s, unsigned i) {
+      ReadDotStrip<W, Width, Whole>(weights, i, k, w[s]);
+    });
+    for (unsigned tok = 0; tok < Tokens && tok < count; ++tok) {
       const X* x = input + tok * stride;
       X values[Strips][Width];
-#pragma unroll
-      for (unsigned s = 0; s < Strips; ++s)
-        if (s == 0 || s * wave_strip < k - col)
-          ReadDotStrip(x, col + s * wave_strip, k, values[s]);
+      visit([&](unsigned s, unsigned i) {
+        ReadDotStrip<X, Width, Whole>(x, i, k, values[s]);
+      });
       if constexpr (Strips > 1)
         __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-      for (unsigned s = 0; s < Strips; ++s)
-        if (s == 0 || s * wave_strip < k - col) {
-          if constexpr (ChainAcrossStrips)
-            sums[tok] = DotStrip<Width>(w[s], values[s], sums[tok]);
-          else
-            sums[tok] += DotStrip<Width>(w[s], values[s], 0);
-        }
+      visit([&](unsigned s, unsigned) {
+        if constexpr (ChainAcrossStrips)
+          sums[tok] = DotStrip<Width>(w[s], values[s], sums[tok]);
+        else
+          sums[tok] += DotStrip<Width>(w[s], values[s], 0);
+      });
     }
-  }
+  };
+  constexpr unsigned tile_width = Strips * wave_strip;
+  unsigned base = 0;
+  if constexpr (Strips > 1 && ChainAcrossStrips)
+    for (; k - base >= tile_width; base += tile_width)
+      tile.template operator()<true>(base + lane * Width);
+  for (unsigned col = base + lane * Width; col < k; col += tile_width)
+    tile.template operator()<false>(col);
   for (unsigned t = 0; t < count; ++t)
 #pragma unroll
     for (int off = 16; off; off /= 2)

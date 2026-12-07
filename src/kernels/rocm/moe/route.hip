@@ -1,4 +1,3 @@
-#include <optional>
 #include <stdexcept>
 
 #include "src/core/weights/kernel_registry.hpp"
@@ -162,7 +161,6 @@ struct RouterFusedState {
   unsigned exited;  ///< selection blocks finished
 };
 
-// For an independent token row, the last projection block selects experts.
 template<WeightType type, unsigned tokens, unsigned MaxExperts,
          bool Sigmoid = false>
 __launch_bounds__(kThreads) __global__
@@ -174,14 +172,13 @@ __launch_bounds__(kThreads) __global__
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
   const unsigned token = Sigmoid ? blockIdx.y : 0;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
-  if (row < m)
+  if (row < m && (Sigmoid || blockIdx.x < blocks))
     ProjectRow<type, tokens, Sigmoid ? 2 : 4, Sigmoid ? 8 : 4>(
         w, x + size_t(token) * k, logits + size_t(token) * m, m, k, row,
         threadIdx.x % 32);
-  if constexpr (Sigmoid || tokens == 1) {
+  if constexpr (Sigmoid) {
     __shared__ bool last;
-    auto* counter = Sigmoid ? static_cast<unsigned*>(state) + token
-                            : &static_cast<RouterFusedState*>(state)->done;
+    auto* counter = static_cast<unsigned*>(state) + token;
     __threadfence();
     __syncthreads();
     if (!threadIdx.x)
@@ -193,8 +190,8 @@ __launch_bounds__(kThreads) __global__
     if (!last)
       return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    Select<Sigmoid, MaxExperts>(logits, m, ids, weights, experts, used, token,
-                                bias, Sigmoid ? scale : 1.f);
+    Select<true, MaxExperts>(logits, m, ids, weights, experts, used, token,
+                             bias, scale);
     __syncthreads();
     if (!threadIdx.x)
       FusedClear(counter);
@@ -210,9 +207,7 @@ __launch_bounds__(kThreads) __global__
     __syncthreads();
     if (!threadIdx.x &&
         __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
-                               __HIP_MEMORY_SCOPE_AGENT) +
-                1 ==
-            tokens) {
+                               __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
       FusedClear(&st->done);
       FusedClear(&st->exited);
     }
@@ -224,7 +219,7 @@ void LaunchRouterFused(const void* w, const float* x, float* logits,
                        float* weights, std::uint32_t n_experts,
                        std::uint32_t top_k, void* state, hipStream_t stream) {
   constexpr std::uint32_t kRows = kThreads / 32;
-  const unsigned blocks = (m + kRows - 1) / kRows + (tokens == 1 ? 0 : tokens);
+  const unsigned blocks = (m + kRows - 1) / kRows + tokens;
   hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>), dim3(blocks),
                      dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
                      weights, n_experts, top_k, state, nullptr, 1.f);
@@ -374,13 +369,10 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::uint32_t top_k, void* state, hipStream_t stream) {
   if (!RouterFusedShape(w, x, n_tokens, m, k, n_experts, top_k, state))
     return false;
-  using T = core::GgmlType;
-  const std::optional<T> stored =
-      type == WeightType::kF32    ? std::optional{T::kF32}
-      : type == WeightType::kBF16 ? std::optional{T::kBF16}
-      : type == WeightType::kF16  ? std::optional{T::kF16}
-                                  : std::nullopt;
-  const auto launch = stored ? ResolveFusedRouter(*stored) : nullptr;
+  const auto stored = static_cast<core::GgmlType>(type);
+  const auto launch = static_cast<WeightType>(stored) == type
+                          ? ResolveFusedRouter(stored)
+                          : nullptr;
   if (!launch)
     return false;
   launch(w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, state,
