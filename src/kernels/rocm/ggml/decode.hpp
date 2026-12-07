@@ -471,8 +471,8 @@ __device__ inline void ForAffineStrips(const void* row, unsigned k,
       QuantSub16 weights[Products];
 #pragma unroll
       for (unsigned p = 0; p < Products; ++p)
-        DecodeAffineSub16<false>(rows[p][strip / 8], segment + half, low[p],
-                                 high[p], weights[p]);
+        DecodeAffineSub16<true>(rows[p][strip / 8], segment + half, low[p],
+                                high[p], weights[p]);
       apply(weights, first + half * 2);
     }
   }

@@ -7184,3 +7184,24 @@ Converting routed affine bytes directly to float in the shared GGML decode
 P=16 N=64 trace) and slowed prefill: RoutedF16Product 940 → 955 ms, TiledGemm
 763 → 771 ms (serial pp2048). Reverted. Kept 10n: router singleton selection
 (RouterFused 81.6 → 74.4 ms), GDN/HC singleton binding (neutral).
+
+### 10o Indexed Q4_K gate/up scale loads
+
+In the GGUF P16/N64 trace the packed Q4_K pairs read 18.432 MB of weights
+per launch, about 180 GB/s over 3,008 launches versus 215 GB/s for the
+reference's combined Q4_K group. The reference uses two rows per CTA and
+one wave per bank. RowGemm uses eight rows per CTA and sixteen codes per
+lane per K32 half, sharing the input across gate and up. The two halves
+reuse their packed weight strip. Load the scale/min bytes without
+splitting the wave on the two header encodings. Keep the K16 order and
+the packed activation's stored sum.
+
+Against `0e7addc9f`, pinned packed Q4_K code takes 3,616 → 3,376
+bytes, 12 → 5 EXEC-empty branches and 27 → 23 static wait instructions.
+VGPRs rise from 47 to 57 with zero scratch in both builds. Unrolling
+both K16 halves raised the direct Q4_K F32 instance from 49 to 93 VGPRs.
+Unrolling only the paired instance still used 62 VGPRs and 3,724 bytes.
+Both unroll screens were dropped. An independent F32 host oracle matched
+single and paired Q4_K/Q5_K strips exactly at one to eleven superblocks.
+The estimated saving is 10 ms across the trace. GPU speed, occupancy
+impact and model quality await the matched run.
