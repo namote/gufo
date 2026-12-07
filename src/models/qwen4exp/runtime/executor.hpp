@@ -1619,7 +1619,6 @@ private:
                     const std::uint16_t* rotated, std::string* error);
   struct TargetOperands;
   struct TargetWorkspace;
-  void BindTargetIO(core::plan::BlockList& graph, bool packed) const;
   struct ScoreFrame;
   core::plan::BlockProgram BindScoreProgram();
   struct TrunkCall;

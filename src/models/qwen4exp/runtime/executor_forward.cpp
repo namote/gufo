@@ -3,6 +3,7 @@
 
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
+#include "src/models/qwen4exp/runtime/target_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
@@ -545,31 +546,6 @@ bool Executor::PrefixCommit::Ple() const {
   return true;
 }
 
-void Executor::BindTargetIO(core::plan::BlockList& graph, bool packed) const {
-  graph.input_visit = config().ple_layer;
-  const core::plan::Buffer tokens{"tokens", 0, core::plan::Format::kI32},
-      control{"control", 0, core::plan::Format::kBytes}, residual{"residual"},
-      output{packed ? "scores" : "head output"};
-  // The input launch produces the residual which a bare trunk receives.
-  std::erase(graph.graph.inputs, residual);
-  graph.graph.inputs.insert(graph.graph.inputs.end(), {tokens, control});
-  auto reads = std::vector{residual};
-  if (packed)
-    reads.push_back({"expert output"});
-  for (auto read : reads)
-    std::erase(graph.graph.outputs, read);
-  graph.graph.outputs.push_back(output);
-  graph.graph.launches.insert(graph.graph.launches.begin(),
-                              {"embed input",
-                               core::plan::Shape::PassRows(),
-                               {tokens, control},
-                               {residual}});
-  for (auto& offset : graph.boundaries)
-    if (offset != 0)
-      ++offset;
-  graph.graph.Add("output head", std::move(reads), {output});
-}
-
 void Executor::BindTrunk() {
   using core::plan::FamilyKernel;
   auto graph = families::decoder::TrunkPlan(config().Decoder());
@@ -580,7 +556,7 @@ void Executor::BindTrunk() {
   hip::DecoderExecutor::Programs programs;
   programs.packed_decode = {graph, packed};
   programs.packed_prefill = BindScoreProgram();
-  BindTargetIO(graph, false);
+  route::AddTargetIO(graph, config().ple_layer, false);
   auto bindings = TrunkBindings(
       core::plan::ResidentKernel<Executor, &TrunkCall::Mix<false>>,
       core::plan::ResidentKernel<Executor, &TrunkCall::Mix<true>>,

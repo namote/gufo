@@ -2,6 +2,7 @@
 // rows together.
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
+#include "src/models/qwen4exp/runtime/target_plan.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 struct Executor::ScoreFrame : TargetOperands {
@@ -113,7 +114,7 @@ core::plan::BlockProgram Executor::BindScoreProgram() {
   auto list =
       families::decoder::TrunkPlan<families::decoder::FeedOutput::Deferred>(
           config().Decoder());
-  BindTargetIO(list, true);
+  route::AddTargetIO(list, config().ple_layer, true);
   return {std::move(list),
           {{"embed input", ResidentKernel<Executor, &ScoreFrame::Input>},
            {"attention", ResidentKernel<Executor, &ScoreFrame::Mix<false>>},

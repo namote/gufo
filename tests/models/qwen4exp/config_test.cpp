@@ -13,7 +13,9 @@
 #include "src/families/decoder/projection.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/families/qwen/gguf_vocab.hpp"
+#include "src/models/qwen4exp/runtime/target_plan.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
+#include "tests/support/launch_plan.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 
@@ -556,6 +558,45 @@ void CheckQuantizedProjectionPlans(const Metadata& fields) {
   }
 }
 
+void CheckTargetPlans(const Metadata& fields) {
+  namespace decoder = gufo::families::decoder;
+  using namespace gufo::core::plan;
+  const auto config = Parse(fields);
+  Require(config && config->ple_layer > 0, "missing synthetic PLE layer");
+  constexpr auto names = std::to_array<std::string_view>(
+      {"embed input", "attention", "recurrent", "feed forward", "output head"});
+  const auto kernels = gufo::test::KernelTableFor(names);
+  BlockTable blocks;
+  for (const auto& [name, kernel] : kernels)
+    blocks.emplace(name, BlockBinding{kernel});
+
+  for (bool packed : {false, true}) {
+    auto trunk = packed ? decoder::TrunkPlan<decoder::FeedOutput::Deferred>(
+                              config->Decoder())
+                        : decoder::TrunkPlan(config->Decoder());
+    qfn::route::AddTargetIO(trunk, config->ple_layer, packed);
+    const BlockProgram program(std::move(trunk), blocks);
+    const auto launches = program.launches();
+    Require(program.visits() == config->num_layers &&
+                program.input_visit() == config->ple_layer &&
+                launches.size() == 2 * config->num_layers + 2 &&
+                launches.front().kernel == kernels.at("embed input") &&
+                launches.back().kernel == kernels.at("output head"),
+            "target program lost its input join or head");
+    const auto ple = static_cast<unsigned>(config->ple_layer);
+    const auto segment = program.Segment(ple, ple + 1);
+    Require(
+        segment.size() == 2 && segment.front().layer == ple &&
+            launches.back().reads.size() == 1U + packed &&
+            launches.back().reads.front().slot == "residual" &&
+            (!packed || launches.back().reads.back().slot == "expert output") &&
+            launches.back().writes.size() == 1 &&
+            launches.back().writes.front().slot ==
+                (packed ? "scores" : "head output"),
+        "target program bound the wrong segment or output");
+  }
+}
+
 void CheckDecoderSizes() {
   auto flash_fields = ValidMetadata();
   AddPle(flash_fields, 160);
@@ -574,6 +615,7 @@ void CheckDecoderSizes() {
   ratios.back() = 4;
   CheckDecoderGeometry(synthetic, 52, 3072, 32, 384);
   CheckQuantizedProjectionPlans(synthetic);
+  CheckTargetPlans(synthetic);
 
   const auto flash = Parse(flash_fields);
   const auto q4 = Parse(q4_fields);
