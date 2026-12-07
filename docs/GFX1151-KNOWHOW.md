@@ -62,6 +62,15 @@ Q4_K and Q5_K indexed kernels stay scratch-free, with VGPRs 28→32 and
 33→40. The Q6_K F32 indexed instantiations stay scratch-free, with VGPRs
 48→48 and 50→53. Candidate expert and 27B decode times are unmeasured.
 
+The trace shows 585→790 ms across 12,032 fused HC launches. The old
+mixer scheduled weight reads for its up projection before waiting for the
+down result. The shared refactor moved those reads past the wait and
+also removed the down dot's load staging. The fused kernel now supplies
+the first strips of four up rows to the shared packed dot from before the
+wait. The one-token kernel has 136 VGPRs and no scratch in both builds.
+This is a partial restoration of the earlier overlap. The remaining
+up rows read after the down phase, and decode time is unmeasured.
+
 
 ## Shared EXL3 projections (2026-12-07)
 

@@ -49,14 +49,14 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
 template<unsigned Tokens>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
-    unsigned active, unsigned blocks, float (&sums)[Tokens]) {
+    unsigned active, unsigned blocks, float (&sums)[Tokens],
+    const PackedWeight* prefetched = nullptr) {
   const unsigned lane = threadIdx.x % 32;
   const unsigned half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
-  for (unsigned b = lane / 2; b < blocks; b += 16) {
-    const auto weight = FetchPackedWeight(weights[b], half);
+  const auto accumulate = [&](unsigned b, const PackedWeight& weight) {
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) {
       if (t >= active)
@@ -65,7 +65,15 @@ __device__ __forceinline__ void PackedRowDot(
       const float dx = input.Scale(0, first + t, b, 0, 0);
       sums[t] += (weight.scale * dx) * PackedDot16(weight.codes, q);
     }
+  };
+  unsigned b = lane / 2;
+  if (prefetched) {
+    if (b < blocks)
+      accumulate(b, *prefetched);
+    b += 16;
   }
+  for (; b < blocks; b += 16)
+    accumulate(b, FetchPackedWeight(weights[b], half));
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t) {
     if (t >= active)

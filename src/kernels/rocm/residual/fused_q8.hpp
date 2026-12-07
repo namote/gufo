@@ -117,6 +117,21 @@ __launch_bounds__(kThreads) __global__
         up +
         (std::size_t{s} * kFusedHidden + unit * 32 + e0) * kFusedRankBlocks;
     FusedWait(&st->done[0], kRows);
+    // Start the up reads while the down phase produces their activations.
+    const unsigned b = unsigned(lane) / 2;
+    q8::PackedWeight first[4]{};
+    if (b < kFusedRankBlocks) {
+#pragma unroll
+      for (unsigned r = 0; r < std::size(first); ++r)
+        first[r] = q8::FetchPackedWeight(rows[r * kFusedRankBlocks + b],
+                                         unsigned(lane) % 2);
+      asm volatile(""
+                   :
+                   : "v"(first[0].codes), "v"(first[0].scale),
+                     "v"(first[1].codes), "v"(first[1].scale),
+                     "v"(first[2].codes), "v"(first[2].scale),
+                     "v"(first[3].codes), "v"(first[3].scale));
+    }
     // The epilogue's operands: wave t's norm and inject weights.
     const std::uint32_t hidden = kFusedHidden;
     const std::uint32_t i = unit * 32 + lane;
@@ -156,14 +171,19 @@ __launch_bounds__(kThreads) __global__
       lo_ready = true;
     }
     const q8::PackedInput low{lo_s, kFusedRankBlocks};
-    for (unsigned r = 0; r < 16; ++r) {
+    const auto mix_row = [&](unsigned r, const q8::PackedWeight* prefetched) {
       float sums[kTokens];
       q8::PackedRowDot(rows + r * kFusedRankBlocks, low, 0, kTokens,
-                       kFusedRankBlocks, sums);
+                       kFusedRankBlocks, sums, prefetched);
       if (!lane)
         for (int t = 0; t < kTokens; ++t)
           gate_s[t][s][e0 + r] = sums[t];
-    }
+    };
+#pragma unroll
+    for (unsigned r = 0; r < std::size(first); ++r)
+      mix_row(r, &first[r]);
+    for (unsigned r = std::size(first); r < 16; ++r)
+      mix_row(r, nullptr);
     __syncthreads();
     if (wave < kTokens) {
       const std::uint32_t t = wave;
