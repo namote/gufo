@@ -7,23 +7,6 @@
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip::w8a8 {
-struct PackedStrip {
-  Words codes;
-  float scale;
-};
-
-template<class Block>
-__device__ __forceinline__ PackedStrip FetchPackedStrip(const Block& block,
-                                                        unsigned half) {
-  PackedStrip strip;
-  __builtin_memcpy(&strip.codes, block.qs + half * 16, sizeof(Words));
-  if constexpr (requires { block.ds; })
-    strip.scale = __low2float(block.ds);
-  else
-    strip.scale = __half2float(block.d);
-  return strip;
-}
-
 struct PackedInput {
   const Q8_1Block* rows;
   std::size_t stride;
@@ -31,12 +14,28 @@ struct PackedInput {
   __device__ int planes() const { return 1; }
   __device__ Words Codes(int, unsigned t, unsigned b, int,
                          unsigned half) const {
-    return FetchPackedStrip(rows[std::size_t{t} * stride + b], half).codes;
+    Words words;
+    __builtin_memcpy(&words, rows[std::size_t{t} * stride + b].qs + half * 16,
+                     sizeof(words));
+    return words;
   }
   __device__ float Scale(int, unsigned t, unsigned b, int, unsigned) const {
-    return __low2float(rows[std::size_t{t} * stride + b].ds);
+    return __half2float(__low2half(rows[std::size_t{t} * stride + b].ds));
   }
 };
+
+struct PackedWeight {
+  Words codes;
+  float scale;
+};
+
+__device__ __forceinline__ PackedWeight
+FetchPackedWeight(const Q8_0Block& block, unsigned half) {
+  PackedWeight weight;
+  __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
+  weight.scale = __half2float(block.d);
+  return weight;
+}
 
 __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   int dot = 0;
@@ -52,34 +51,28 @@ template<unsigned Tokens>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
     unsigned active, unsigned blocks, float (&sums)[Tokens],
-    const PackedStrip* prefetched = nullptr,
-    const PackedStrip* cached_input = nullptr) {
+    const PackedWeight* prefetched = nullptr) {
   const unsigned lane = threadIdx.x % 32;
   const unsigned half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
-  const auto accumulate = [&](unsigned b, const PackedStrip& weight,
-                              const PackedStrip* cached) {
+  const auto accumulate = [&](unsigned b, const PackedWeight& weight) {
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) {
       if (t >= active)
         break;
-      const auto x =
-          cached ? cached[t]
-                 : FetchPackedStrip(
-                       input.rows[std::size_t{first + t} * input.stride + b],
-                       half);
-      sums[t] += (weight.scale * x.scale) * PackedDot16(weight.codes, x.codes);
+      const auto q = input.Codes(0, first + t, b, 0, half);
+      const float dx = input.Scale(0, first + t, b, 0, 0);
+      sums[t] += (weight.scale * dx) * PackedDot16(weight.codes, q);
     }
   };
   unsigned b = lane / 2;
-  if ((prefetched || cached_input) && b < blocks)
-    accumulate(b, prefetched ? *prefetched : FetchPackedStrip(weights[b], half),
-               cached_input);
+  if (prefetched && b < blocks)
+    accumulate(b, *prefetched);
 #pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
-  for (b += prefetched || cached_input ? 16 : 0; b < blocks; b += 16)
-    accumulate(b, FetchPackedStrip(weights[b], half), nullptr);
+  for (b += prefetched ? 16 : 0; b < blocks; b += 16)
+    accumulate(b, FetchPackedWeight(weights[b], half));
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t) {
     if (t >= active)
