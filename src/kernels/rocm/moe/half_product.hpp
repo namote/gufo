@@ -36,7 +36,12 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       blockIdx.x * block_cols + wave * wave_cols + lane % wave_cols;
   const unsigned product = (lane % 16) / wave_cols;
   const unsigned first_half = lane / 16;
-  __shared__ HalfFragment activation[2][2][Rows];
+  constexpr unsigned strips = 4, threads = 256;
+  constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
+  // Each strip starts two 16-byte bank groups after the previous one.
+  // Eight writer lanes cover two rows by four strips. Readers of one strip
+  // cover consecutive rows, with the same addresses in both half-waves.
+  __shared__ uint4 activation[2][strips][Rows + 2];
   // Carry the write slot across row tiles and items, including odd K32
   // counts. Each barrier publishes this slot and retires reads of the other.
   unsigned slot = 0;
@@ -52,29 +57,40 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
       const unsigned first = item.first + row0;
-      const _Float16* source = nullptr;
-      const unsigned row = tid % Rows;
-      if (tid < 2 * Rows && row < count) {
-        const int index = items.input_index ? items.input_index[first + row]
-                                            : int(first + row);
-        if (index >= 0)
-          source = items.input + std::size_t(index) * k + (tid / Rows) * 16;
+      const _Float16* source[loads]{};
+      uint4 next_a[loads];
+#pragma unroll
+      for (unsigned i = 0; i < loads; ++i) {
+        const unsigned strip = tid + i * threads, row = strip / strips;
+        if (row < count) {
+          const int index = items.input_index ? items.input_index[first + row]
+                                              : int(first + row);
+          if (index >= 0)
+            source[i] =
+                items.input + std::size_t(index) * k + strip % strips * 8;
+        }
       }
-      const auto fetch_activation = [&](unsigned block) {
-        HalfFragment value{};
-        if (source)
-          __builtin_memcpy(&value, source + block * 32, sizeof(value));
+      const auto fetch_activation = [&](const _Float16* src, unsigned block) {
+        uint4 value{};
+        if (src)
+          __builtin_memcpy(&value, src + block * 32, sizeof(value));
         return value;
       };
+#pragma unroll
+      for (unsigned i = 0; i < loads; ++i)
+        next_a[i] = fetch_activation(source[i], 0);
       auto next_w = load.Fetch(weight_row, 0, first_half);
-      auto next_a = fetch_activation(0);
       FloatFragment sums[panels]{};
       const unsigned groups = k / (32 * blocks);
       for (unsigned group = 0; group < groups; ++group) {
 #pragma unroll
         for (unsigned step = 0; step < blocks; ++step, slot ^= 1) {
-          if (tid < 2 * Rows && row < live_panels * 16)
-            activation[slot][tid / Rows][row] = next_a;
+#pragma unroll
+          for (unsigned i = 0; i < loads; ++i) {
+            const unsigned strip = tid + i * threads, row = strip / strips;
+            if (row < live_panels * 16)
+              activation[slot][strip % strips][row] = next_a[i];
+          }
           // The two half-waves load different halves of each column, then
           // exchange them so each K16 contribution enters the same F32 chain.
           using Bits = unsigned __attribute__((ext_vector_type(8)));
@@ -84,25 +100,30 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
 #pragma unroll
           for (unsigned i = 0; i < 8; ++i)
             other[i] = XorLane(bits[i], 16);
-          const HalfFragment peer = __builtin_bit_cast(HalfFragment, other);
-          const HalfFragment lo = first_half ? peer : own;
-          const HalfFragment hi = first_half ? own : peer;
           __syncthreads();
           if (step == blocks - 1 && group + 1 < groups)
             next_w = load.Fetch(weight_row, group + 1, first_half);
           if (step < blocks - 1 || group + 1 < groups) {
-            next_a = fetch_activation(group * blocks + step + 1);
+#pragma unroll
+            for (unsigned i = 0; i < loads; ++i)
+              next_a[i] =
+                  fetch_activation(source[i], group * blocks + step + 1);
           }
           __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-          for (unsigned t = 0; t < panels; ++t) {
-            if (t < live_panels) {
-              const unsigned input = t * 16 + lane % 16;
-              sums[t] = gemm::Accumulate<false>(activation[slot][0][input], lo,
-                                                sums[t]);
-              sums[t] = gemm::Accumulate<false>(activation[slot][1][input], hi,
-                                                sums[t]);
-            }
+          for (unsigned h = 0; h < 2; ++h) {
+            const auto w = __builtin_bit_cast(HalfFragment,
+                                              first_half == h ? bits : other);
+#pragma unroll
+            for (unsigned t = 0; t < panels; ++t)
+              if (t < live_panels) {
+                const unsigned input = t * 16 + lane % 16;
+                const uint4 x[2]{activation[slot][2 * h][input],
+                                 activation[slot][2 * h + 1][input]};
+                sums[t] = gemm::Accumulate<false>(
+                    __builtin_bit_cast(HalfFragment, x), w, sums[t]);
+              }
+            __builtin_amdgcn_sched_barrier(0);
           }
         }
       }
@@ -111,7 +132,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         constexpr unsigned width = sizeof(uint4) / sizeof(Value);
         constexpr unsigned chunks = block_cols / width;
         constexpr unsigned slab_rows =
-            sizeof(activation) / (block_cols * sizeof(Staged));
+            2 * strips * Rows * sizeof(uint4) / (block_cols * sizeof(Staged));
         static_assert(slab_rows % 2 == 0 && Rows % slab_rows == 0);
         auto* stage = reinterpret_cast<unsigned char*>(&activation);
         const unsigned col0 = blockIdx.x * block_cols;

@@ -6676,3 +6676,17 @@ exchanges weights within each wave and halves contraction barriers per K64
 from four to two. The four-by-two tile shares its decoded weights across
 token waves through LDS. Both shapes have zero scratch or spills. GPU
 timing is needed to choose between these costs.
+
+Routed activation staging now assigns four adjacent lanes one 64-byte
+token strip. Two 16-byte slots of padding in each strip-major LDS plane
+make the eight-lane write and read bank groups distinct in the address
+check. The compiler emits 128-bit LDS accesses. The bank model uses
+[AMD's RDNA3 LDS organization](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna3-shader-instruction-set-architecture-feb-2023_0.pdf#page=128)
+and the documented
+[128-bit lane phases](https://rocm.docs.amd.com/projects/composable_kernel/en/latest/conceptual/ck_tile/hardware/lds_bank_conflicts.html). An intermediate
+128-row build put the pending strips in 48 bytes of scratch per lane.
+Passing each loaded strip by value removed that allocation. The final
+activation and affine decode changes together use 0 bytes of routed
+scratch and add 256 bytes of LDS per block. At 128 rows, paired Q4_K
+and single Q5_K change from 165/176 to 151/162 VGPRs. The launch and
+K16 accumulation order are unchanged.
