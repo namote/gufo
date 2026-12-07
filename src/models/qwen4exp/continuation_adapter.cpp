@@ -141,7 +141,7 @@ public:
     auto& native = *session->session_;
     auto write_first = first;
     if (!draft && native.kvarn_)
-      write_first = std::min(write_first, native.kvarn_tail_.flushed_end);
+      write_first = std::min(write_first, native.kvarn_state_.tail.flushed_end);
     native.UnshareKvRows(write_first, end);
     if (first_block < end_block)
       native.UnshareKvRows(
@@ -633,9 +633,8 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   if (!state.checkpoint && (component.part == ContinuationPart::kConvolution ||
                             component.part == ContinuationPart::kRecurrent)) {
     std::string error;
-    if (!model_->executor_->MaterializeGdn(
-            *state.session->session_, &error,
-            rocm::Executor::MaterializeOn::kIdle))
+    const auto& native = *state.session->session_;
+    if (!native.chain_.Export(native, &error))
       throw std::runtime_error("qwen4exp recurrent chain failed: " + error);
   }
   std::array<std::byte, kContinuationMetadataBytes> host_metadata{};

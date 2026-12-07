@@ -6,6 +6,7 @@
 #include <bit>
 #include <iterator>
 
+#include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
@@ -73,8 +74,7 @@ void Session::RestoreFrontier(std::uint32_t position, std::uint32_t blocks,
                               std::uint32_t draft, std::uint32_t draft_blocks,
                               bool residual, const NgramHistory& ngram) {
   if (kvarn_) {
-    kvarn_tail_ = KvarnTailAt(position);
-    kvarn_pass_ = {};
+    kvarn_state_ = {KvarnTailAt(position), {}};
   }
   RestorePosition(position);
   blocks_ = blocks;
@@ -136,11 +136,11 @@ bool Session::CheckCancellation(std::string* error) const {
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
-  return allocated_bytes_ + rollback_bytes_ + vision_input_.Bytes();
+  return allocated_bytes_ + rollback_.bytes + vision_input_.Bytes();
 }
 
 void Session::TrimRollback(std::uint32_t depth) noexcept {
-  if (depth >= rollback_depth_)
+  if (depth >= rollback_.allocations.size())
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
   // discarded pointers; ordinary decode and MTP graphs do not.
@@ -148,8 +148,8 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
     return (key & (std::uint64_t{1} << 32)) != 0 &&
            (key & (std::uint64_t{1} << 40)) == 0 && (key & 0xffffU) > depth + 1;
   });
-  for (auto row = depth; row < rollback_depth_; ++row) {
-    (void)hipFree(rollback_allocations_[row]);
+  for (auto row = depth; row < rollback_.allocations.size(); ++row) {
+    (void)hipFree(rollback_.allocations[row]);
     for (auto& layer : linear_) {
       if (!layer.state)
         continue;
@@ -159,9 +159,8 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
     if (ple_snapshots_.rows)
       ple_snapshots_.rows[row] = nullptr;
   }
-  rollback_allocations_.resize(depth);
-  rollback_depth_ = depth;
-  rollback_bytes_ =
+  rollback_.allocations.resize(depth);
+  rollback_.bytes =
       owner_->SessionBytes(core::SessionMode::kAutoregressive, max_context_,
                            depth) -
       owner_->SessionBytes(core::SessionMode::kAutoregressive, max_context_, 0);
@@ -181,7 +180,7 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
     throw std::logic_error("cannot reserve an incomplete qwen4exp restore");
   auto first = mtp_enabled_ ? std::min(position_, mtp_.position) : position_;
   if (kvarn_)
-    first = std::min(first, kvarn_tail_.flushed_end);
+    first = std::min(first, kvarn_state_.tail.flushed_end);
   if (rows > owner_->config().indexer_top_k) {
     first = std::min(first, blocks_ * kKvPooledRatio);
     if (mtp_enabled_)
@@ -788,8 +787,7 @@ void Session::Reset(bool reuse_mtp) {
     TrimRollback(0);
   frontier_.lineage.reset();
   RestorePosition(0);
-  kvarn_tail_ = {};
-  kvarn_pass_ = {};
+  kvarn_state_ = {};
   ngram_.Reset();
   mtp_.position = 0;
   mtp_.residual_valid = false;
@@ -1516,7 +1514,7 @@ struct Executor::TrunkState {
       at.kvarn_v = s.kvarn_fp16_ + (attention_layers + kv_slot) * fp16_layer;
       at.kvarn_records =
           s.kvarn_records_ + std::size_t{kv_slot} * s.kvarn_records_pitch_;
-      at.kvarn_pass = &s.kvarn_pass_;
+      at.kvarn_pass = &s.kvarn_state_.pass;
     }
     at.block_k = reinterpret_cast<__half*>(Plane(layout.pooled, kv_slot));
     at.kv_blocks = kernel_table;
@@ -1749,99 +1747,73 @@ void Executor::FlushKvarnGroups(const Session& session, std::uint32_t first,
       first, groups, stream_, kKvarnRingRows, options_.kvarn_bits, c.head_dim);
 }
 
-bool Executor::PlanKvarn(Session& session, std::uint32_t start, std::uint32_t n,
-                         std::string* error_msg) const {
-  KvarnPass pass{.start = start, .rows = n};
-  // Every prompt pass is a prompt chunk, however short (a cache boundary's
-  // tail, a budget's remainder): its rows then run the fused prefill kernel
-  // with the same record ranges whatever the split (KvarnSource).
-  if (n <= hip::kKvarnMaxPassRows && !prefill_phase) {
-    const auto plan =
-        hip::PlanKvarnPass(session.kvarn_tail_, start, n, kKvarnRingTokens);
-    if (!plan.error.empty()) {
-      AssignError(error_msg, std::string(plan.error));
-      return false;
-    }
-    FlushKvarnGroups(session, plan.first_group, plan.groups);
-    pass.flushed_end = plan.flushed_end;
-  } else {
-    const auto plan =
-        hip::PlanKvarnPrefill(session.kvarn_tail_, start, n, kKvarnRingTokens);
-    if (!plan.error.empty()) {
-      AssignError(error_msg, std::string(plan.error));
-      return false;
-    }
-    // The chunk's lead (its cell's rows before it) must still be in the ring.
-    if (start < session.kvarn_tail_.written_end &&
-        KvarnHeldStart(start) + kKvarnRingTokens <
-            session.kvarn_tail_.written_end) {
-      AssignError(error_msg,
-                  "KVarN cannot rewind into a cell whose FP16 rows the tail "
-                  "ring no longer holds");
-      return false;
-    }
-    FlushKvarnGroups(session, plan.first_group, plan.groups);
-    pass.prefill = true;
-    // Staging starts at the chunk's cell: the rows before the chunk in that
-    // cell lead (from the sink and the ring), since its first rows read them
-    // in FP16 (KvarnSource). A chunk in the first cell stages from position
-    // 0 and stores its sink rows afterwards.
-    pass.staging_first = KvarnCellStart(start);
-    // The groups before plan.target are records already (flushed above).
-    pass.quant_first = plan.target;
-    pass.flushed_end = plan.flushed_end;
-    if (start + n - pass.staging_first >
-        std::size_t{scratch_rows_} + kKvarnCellTokens) {
-      AssignError(error_msg, "KVarN prompt chunk exceeds its staging rows");
-      return false;
-    }
+bool Session::KvarnSlot::BeginWrite(const Session& session, std::uint32_t rows,
+                                    bool prompt, std::string* error) {
+  const auto& e = *session.owner_;
+  const auto write = hip::attention::PlanKvarnCellWrite(
+      tail, session.position_, rows, e.scratch_rows_, prompt);
+  if (!write.error.empty()) {
+    AssignError(error, std::string(write.error));
+    return false;
   }
-  session.kvarn_pass_ = pass;
+  e.FlushKvarnGroups(session, write.first_group, write.groups);
+  pass = write.pass;
   return true;
 }
 
-bool Executor::FinishKvarn(Session& session, std::string* error_msg) const {
-  const auto& pass = session.kvarn_pass_;
-  const std::uint32_t end = pass.start + pass.rows;
-  session.kvarn_tail_.flushed_end = pass.flushed_end;
-  session.kvarn_tail_.written_end =
-      std::max(session.kvarn_tail_.written_end, end);
-  // A pass ending exactly at a group end quantizes that group now, so the
-  // records of every committed state reach its group floor (snapshots).
+bool Session::KvarnSlot::Commit(const Session& session, std::string* error) {
+  const auto& e = *session.owner_;
+  const auto end = pass.start + pass.rows;
+  tail.flushed_end = pass.flushed_end;
+  tail.written_end = std::max(tail.written_end, end);
+  // A snapshot at this frontier can immediately read the completed group.
   if (!pass.prefill && KvarnEndsGroup(end) && pass.flushed_end < end) {
-    FlushKvarnGroups(session, (end >> hip::kKvarnGroupShift) - 1, 1);
-    session.kvarn_tail_.flushed_end = end;
-    // The forward already synchronized; a snapshot capture right after it
-    // copies these records on its own stream, so they must be complete.
-    return Check(hipStreamSynchronize(stream_), "KVarN flush", error_msg);
+    e.FlushKvarnGroups(session, (end >> hip::kKvarnGroupShift) - 1, 1);
+    tail.flushed_end = end;
+    return Check(hipStreamSynchronize(e.stream_), "KVarN flush", error);
   }
-  return Check(hipGetLastError(), "KVarN flush", error_msg);
+  return Check(hipGetLastError(), "KVarN flush", error);
 }
 
-bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
-                              std::string* error_msg) const {
-  if (depth <= session.rollback_depth_)
-    return true;
-  if (depth >= options_.max_speculative || session.spec_tokens_ != 0) {
-    AssignError(error_msg, "invalid rollback allocation depth");
+void Session::KvarnSlot::Abort(std::uint32_t start) {
+  // Reopen a group that may contain both committed and abandoned rows.
+  if (!pass.prefill && pass.start == start)
+    tail.flushed_end = hip::KvarnTailBase(start, tail.flushed_end);
+}
+
+bool Session::RollbackSlot::BeginWrite(Session& session, std::uint32_t rows,
+                                       std::uint32_t segment_rows,
+                                       std::string* error) {
+  if (!rows || !segment_rows) {
+    AssignError(error, "invalid rollback allocation depth");
     return false;
   }
-  const auto& c = config();
+  const auto depth = std::min(rows, segment_rows) - 1;
+  if (depth > allocations.size() &&
+      (depth >= session.owner_->max_speculative() || session.spec_tokens_)) {
+    AssignError(error, "invalid rollback allocation depth");
+    return false;
+  }
+  if (session.ngram_snapshots_.size() < rows - 1)
+    session.ngram_snapshots_.resize(rows - 1);
+  if (depth <= allocations.size())
+    return true;
+
+  const auto& c = session.owner_->config();
   const std::size_t conv = c.ConvHistoryElements();
   const std::size_t linear = c.LinearLayerCount();
   const std::size_t ple = c.PleHistoryElements();
-  session.rollback_allocations_.reserve(depth);
-  session.ngram_snapshots_.resize(depth);
-  for (auto row = session.rollback_depth_; row < depth; ++row) {
+  allocations.reserve(depth);
+  for (std::size_t row = allocations.size(); row < depth; ++row) {
     const auto state = GdnRollbackRowFloats(row, c.ssm_num_k_heads,
                                             c.ssm_num_v_heads, c.ssm_head_dim);
-    const auto bytes = (linear * (conv + state) + ple) * sizeof(float);
+    const auto extent = (linear * (conv + state) + ple) * sizeof(float);
     float* allocation = nullptr;
-    if (!Check(hip::AllocateDevice(&allocation, bytes), "rollback allocation",
-               error_msg))
+    if (!Check(hip::AllocateDevice(&allocation, extent), "rollback allocation",
+               error))
       return false;
-    session.rollback_allocations_.push_back(allocation);
-    session.rollback_bytes_ += bytes;
+    allocations.push_back(allocation);
+    bytes += extent;
     auto slots = families::decoder::Workspace::Packed(1, allocation);
     for (auto il : c.Decoder().StateLayers(true)) {
       slots.Elements(session.linear_[il].conv_snapshots.rows[row], conv);
@@ -1849,7 +1821,6 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     }
     if (ple)
       slots.Elements(session.ple_snapshots_.rows[row], ple);
-    session.rollback_depth_ = row + 1;
   }
   return true;
 }

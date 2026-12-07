@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "src/core/text/launch_plan.hpp"
 #include "src/core/text/state_plan.hpp"
 
@@ -158,6 +160,24 @@ struct DecoderFrontier {
     position_ = spec_base_ = position;
     spec_tokens_ = 0;
     segmented_speculation_ = false;
+  }
+
+  // Keep a pending pass before lending its records to a new writer. The
+  // codec performs the retain on the submitting queue, with no host wait.
+  bool ResolvePending(const BlockProgram& program, auto& slots) {
+    if (!slots.Prepare())
+      return false;
+    if (!std::exchange(spec_tokens_, 0U))
+      return true;
+    try {
+      if (program.state_plan().Keep(&slots))
+        return true;
+    } catch (...) {
+      slots.Invalidate();
+      throw;
+    }
+    slots.Invalidate();
+    return false;
   }
 
   // Prepare may trim a chained update before protecting borrowed rows.

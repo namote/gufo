@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 #include "tests/support/kv_record.hpp"
 
 namespace {
@@ -230,9 +231,28 @@ void TestWriteFirst() {
   Expect(KvarnWriteFirst(70, kKvarnSinkTokens) == 0, "sink rows");
 }
 
+void TestCellWrite() {
+  using attention::PlanKvarnCellWrite;
+  const auto decode = PlanKvarnCellWrite({}, 255, 1, 1, false);
+  const auto prompt = PlanKvarnCellWrite({}, 255, 1, 1, true);
+  Expect(decode.error.empty() && !decode.pass.prefill &&
+             decode.pass.flushed_end == 128 && prompt.error.empty() &&
+             prompt.pass.prefill && prompt.pass.flushed_end == 256 &&
+             prompt.pass.staging_first == 0 && prompt.pass.quant_first == 128,
+         "one-row prompt retains cell arithmetic at a group boundary");
+  Expect(!PlanKvarnCellWrite({}, 2047, 3, 1, true).error.empty(),
+         "cell staging extent includes the preceding rows");
+  const KvarnTail tail{.flushed_end = 2048, .written_end = 2433};
+  Expect(
+      PlanKvarnPass(tail, 257, 1, attention::kKvarnRingTokens).error.empty() &&
+          !PlanKvarnCellWrite(tail, 257, 1, 1, true).error.empty(),
+      "prompt needs earlier FP16 rows than decode when rewinding");
+}
+
 }  // namespace
 
 int main() {
+  TestCellWrite();
   TestRingReach();
   TestWriteFirst();
   static_assert(

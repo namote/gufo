@@ -136,11 +136,10 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
   }
   std::array<core::plan::LaneRows, kScorePackSessions> lanes;
   core::plan::PassFrame frame{std::span(lanes).first(items.size())};
-  if (!frame.Admit(items, options_.max_batch, this, config().vocab_size,
+  if (!frame.Admit(items, {options_.max_batch}, this, config().vocab_size,
                    error_msg))
     return false;
   const auto& c = config();
-  const auto rows = frame.rows;
   // Pinned per-session controls and the shared MoE output, allocated on first
   // use, beside the scoring buffers (EnsureScoreBuffers).
   const auto allocate = [&] {
@@ -174,7 +173,8 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
     const auto& request = items[i];
     auto& session = *request.session;
     auto& row = lanes[i];
-    if (session.kvarn_ || session.VisionLayout().PrefixLength() ||
+    if (request.provisional || session.kvarn_ ||
+        session.VisionLayout().PrefixLength() ||
         request.targets.size() != row.selected) {
       AssignError(error_msg, "invalid session or rows in a scoring pack");
       return false;
@@ -190,43 +190,22 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
     return false;
   FinishPrefetch();
   TargetWorkspace work{*this, &operands.base};
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    auto& session = *items[i].session;
-    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-    // A scoring pass reads the recurrent states as they are: store a chain
-    // first (GdnChainWords; ordered on the stream before the pass).
-    if (!CommitPendingSpeculation(session, error_msg) ||
-        !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
+  if (!frame.ResolvePending(items, runtime_.programs().sequence,
+                            PrefixCommit::Pending{*this, error_msg}))
+    return false;
+  for (const auto& item : items) {
+    auto& session = *item.session;
+    if (!session.chain_.BeginWrite(session, 0, nullptr, error_msg))
       return false;
-    session.BeforeAppend(false, n);
+    session.BeforeAppend(false, static_cast<std::uint32_t>(item.tokens.size()));
   }
   if (!frame.Stage(items, score_controls_, tokens_host_, score_targets_host_,
                    false, error_msg))
     return false;
-  if (c.ple_layer >= 0) {
-    if (ngram_ == nullptr) {
-      AssignError(error_msg, "n-gram table is not open");
-      return false;
-    }
-    ngram_owners_.clear();
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      auto& session = *items[i].session;
-      const auto n = items[i].tokens.size();
-      ngram_owners_.push_back({n * c.ple_heads, &session.ngram_counters_});
-      HashNgramRows(
-          c, session.ngram_, items[i].tokens,
-          std::span(host_rows_)
-              .subspan(frame.lanes[i].first * c.ple_heads, n * c.ple_heads));
-    }
-    if (!ngram_->StartRead(
-            std::span(host_rows_).first(std::size_t{rows} * c.ple_heads),
-            std::span(host_emb_, std::size_t{rows} * c.PleEmbeddingDim()),
-            ngram_owners_)) {
-      AssignError(error_msg, "n-gram table read could not start");
-      return false;
-    }
-    ple_pending_ = true;
-  }
+  std::array<NgramHistory, kScorePackSessions> next_ngram;
+  PleInput ple{*this, next_ngram};
+  if (!ple.Prepare(items, frame, error_msg))
+    return false;
 
   const LoraPassScope lora(*this,
                            std::span(operands.body_lora).first(items.size()),
@@ -245,6 +224,9 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
       });
   if (!receipt || !std::move(*receipt).Resolve())
     return false;
+  if (c.ple_layer >= 0)
+    for (std::size_t i = 0; i < items.size(); ++i)
+      ple.Publish(*items[i].session, i);
   work.drain = false;
 
   *results = {score_results_host_, frame.outputs};

@@ -104,7 +104,7 @@ void WideVerification() {
         std::vector<float> wide_rows(std::size_t{n} * vocab);
         std::vector<float> wide_hidden(std::size_t{n} * c.HcDim());
         // From the longer prompt a fully kept chain is committed by the
-        // next forward (CommitPendingSpeculation) instead of Rollback.
+        // next submission instead of an explicit Rollback.
         const bool commit_by_forward = keep == n && prompt == 200;
         Require(exec.ForwardWide(*wide, chain, &error) &&
                     exec.SelectBatchLogits(0, n, wide_rows.data(), &error) &&
@@ -402,7 +402,7 @@ void WideVerificationCancel(bool kvarn) {
 /// ReserveDecodeScratch moves the decode batch and wide verification storage
 /// for max_copy_rows() out of DeferredScratchBytes, and later wide passes of
 /// every segment count (9..64 rows) allocate none of it. The session's own
-/// rollback rows are allocated before the pass (EnsureRollback), as an
+/// rollback rows are allocated by the slot before the pass, as an
 /// earlier ordinary verification would.
 void WideDecodeAllocations() {
   BeginCase("executor EXL3 wide verification allocates no device memory");
@@ -431,11 +431,11 @@ void WideDecodeAllocations() {
       prompt[t] =
           static_cast<std::int32_t>(1 + (t * 2246822519U + 29U) % (vocab - 2));
     std::vector<float> logits(vocab);
-    Require(
-        exec.Forward(*session, prompt, 1, logits.data(),
-                     gpu::Executor::ForwardMode::kPrefill, &error) &&
-            exec.EnsureRollback(*session, exec.max_speculative() - 1, &error),
-        error);
+    Require(exec.Forward(*session, prompt, 1, logits.data(),
+                         gpu::Executor::ForwardMode::kPrefill, &error) &&
+                Access::ReserveRollbackRows(*session, exec.max_speculative(),
+                                            &error),
+            error);
     const auto session_bytes = session->AllocatedBytes();
     std::vector<std::int32_t> chain(n);
     for (std::uint32_t t = 0; t < n; ++t)

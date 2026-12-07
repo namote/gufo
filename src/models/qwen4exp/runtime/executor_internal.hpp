@@ -53,6 +53,45 @@ struct Executor::TargetOperands {
   bool Embed(std::span<const LaneRequest> requests) const;
 };
 
+// The input ticket owns the next n-gram history until the lane publishes.
+struct Executor::PleInput {
+  Executor& e;
+  std::span<NgramHistory> next;
+
+  bool Prepare(std::span<const LaneRequest> requests,
+               const core::plan::PassFrame& frame, std::string* error,
+               bool allow_prefetch = false);
+  void Publish(Session& session, std::size_t lane) const {
+    session.ngram_ = next[lane];
+  }
+};
+
+struct Executor::PrefixCommit {
+  Executor& e;
+  Session& session;
+  unsigned keep, rows;
+  bool chained{};
+  std::string* error;
+  float* logits{};
+
+  bool InvalidPrefix() const;
+  bool Prepare();
+  void Protect(std::uint32_t end) const;
+  bool Finish() const;
+  void Invalidate() const;
+  bool Recurrent() const;
+  bool Ple() const;
+
+  struct Pending {
+    Executor& e;
+    std::string* error;
+    PrefixCommit operator()(Session& session) const {
+      const auto rows = session.spec_tokens_;
+      return {e, session, rows, rows, false, error};
+    }
+  };
+};
+
 // Failed submissions may still have readers on the main queue or the input
 // worker.
 struct Executor::TargetWorkspace {

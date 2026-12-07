@@ -573,7 +573,7 @@ void CheckRotateHeadRows() {
 }
 
 /// One layer's KVarN state driven the way the executor drives it
-/// (Executor::PlanKvarn, Attention and FinishKvarn), each
+/// (the KVarN slot and attention), each
 /// attention checked against the contiguous cache its view rule names.
 class ReadPathCheck {
 public:

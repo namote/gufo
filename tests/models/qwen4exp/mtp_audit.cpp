@@ -859,9 +859,13 @@ void AuditMtpCosts(q::rocm::Executor& exec,
                                  &error),
                     error);
           } else {
-            std::vector<q::rocm::Executor::BatchItem> items;
+            std::vector<q::rocm::Executor::LaneRequest> items;
             for (unsigned i = 0; i < concurrency; ++i)
-              items.push_back({sessions[i].get(), chains[i], width > 1});
+              items.push_back({.session = sessions[i].get(),
+                               .tokens = chains[i],
+                               .targets = {},
+                               .selected = width,
+                               .provisional = width > 1});
             Require(exec.ForwardBatch(items, &error), error);
           }
           for (unsigned i = 0; i < concurrency; ++i) {

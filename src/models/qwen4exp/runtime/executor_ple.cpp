@@ -4,79 +4,96 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
-                        bool speculative, std::string* error_msg) {
-  if (ple_pending_ && !WaitPle(error_msg)) {
+bool Executor::PleInput::Prepare(std::span<const LaneRequest> requests,
+                                 const core::plan::PassFrame& frame,
+                                 std::string* error, bool allow_prefetch) {
+  const auto& c = e.config();
+  if (c.ple_layer < 0)
+    return true;
+  if (!e.ngram_) {
+    AssignError(error, "n-gram table is not open");
     return false;
   }
-  const Config& c = config();
-  const auto n = static_cast<std::uint32_t>(tokens.size());
-  if ((prefetch_.pending || prefetch_.ready) && !speculative &&
-      session.ngram_ == prefetch_.before) {
-    // A cache checkpoint or another step budget can end this chunk before
-    // or after the hinted one. Rows are per token, so a common prefix still
-    // serves every token both cover.
+  if (e.ple_pending_ && !e.WaitPle(error))
+    return false;
+
+  auto& prefetch = e.prefetch_;
+  const auto& first = requests.front();
+  const auto tokens = first.tokens;
+  if (allow_prefetch && requests.size() == 1 && !first.provisional &&
+      (prefetch.pending || prefetch.ready) &&
+      first.session->ngram_ == prefetch.before) {
+    // A checkpoint may cut this chunk before or after the hinted one.
     const auto shared = static_cast<std::size_t>(
-        std::ranges::mismatch(tokens, prefetch_.tokens).in1 - tokens.begin());
-    if (shared == tokens.size() || shared == prefetch_.tokens.size()) {
-      prefetch_.claimed = shared;
-      ple_pending_ = true;
-      if (shared == prefetch_.tokens.size()) {
-        session.ngram_ = prefetch_.after;
-      } else {
-        HashNgramRows(
-            c, session.ngram_, tokens,
-            std::span<std::uint32_t>(host_rows_.data(), n * c.ple_heads));
-      }
+        std::ranges::mismatch(tokens, prefetch.tokens).in1 - tokens.begin());
+    if (shared == tokens.size() || shared == prefetch.tokens.size()) {
+      prefetch.claimed = shared;
+      e.ple_pending_ = true;
+      next[0] =
+          shared == prefetch.tokens.size() ? prefetch.after : prefetch.before;
+      const auto row_ids = std::span(e.host_rows_);
+      if (shared < prefetch.tokens.size())
+        HashNgramRows(c, next[0], tokens,
+                      row_ids.first(tokens.size() * c.ple_heads));
       if (shared == tokens.size())
         return true;
-      // Only one table read runs at a time: finish the prefetch, which had a
-      // whole chunk to complete, then read the rows past it.
-      FinishPrefetch();
+      // The same worker must finish the prefetched prefix before the tail.
+      e.FinishPrefetch();
       const auto rest = tokens.subspan(shared);
-      const auto rows = rest.size() * c.ple_heads;
-      HashNgramRows(c, session.ngram_, rest,
-                    std::span<std::uint32_t>(host_rows_.data(), rows));
-      const NgramGatherOwner owner{rows, &session.ngram_counters_};
-      prefetch_.tail = ngram_->StartRead(
-          std::span<const std::uint32_t>(host_rows_.data(), rows),
-          std::span<float>(host_emb_ + shared * c.PleEmbeddingDim(),
-                           rest.size() * c.PleEmbeddingDim()),
-          std::span(&owner, 1));
-      if (!prefetch_.tail) {
-        prefetch_.claimed = 0;
-        prefetch_.ready = false;
-        ple_pending_ = false;
-        AssignError(error_msg, "n-gram table read could not start");
+      const auto rows = row_ids.first(rest.size() * c.ple_heads);
+      HashNgramRows(c, next[0], rest, rows);
+      const NgramGatherOwner owner{rows.size(),
+                                   &first.session->ngram_counters_};
+      prefetch.tail =
+          e.ngram_->StartRead(rows,
+                              {e.host_emb_ + shared * c.PleEmbeddingDim(),
+                               rest.size() * c.PleEmbeddingDim()},
+                              std::span(&owner, 1));
+      if (!prefetch.tail) {
+        prefetch.claimed = 0;
+        prefetch.ready = e.ple_pending_ = false;
+        AssignError(error, "n-gram table read could not start");
       }
-      return prefetch_.tail;
+      return prefetch.tail;
     }
   }
-  FinishPrefetch();
-  // Only proper prefixes need snapshots; the full batch keeps its live state.
-  if (speculative) {
-    for (std::uint32_t i = 0; i < n; ++i) {
-      HashNgramRows(c, session.ngram_, tokens.subspan(i, 1),
-                    std::span<std::uint32_t>(
-                        host_rows_.data() + i * c.ple_heads, c.ple_heads));
-      if (i + 1 < n) {
-        session.ngram_snapshots_[i] = session.ngram_;
+  e.FinishPrefetch();
+
+  NgramGatherOwner one;
+  auto& owners = e.ngram_owners_;
+  owners.clear();
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto& request = requests[i];
+    auto& session = *request.session;
+    const auto rows =
+        std::span(e.host_rows_)
+            .subspan(std::size_t{frame.lanes[i].first} * c.ple_heads,
+                     request.tokens.size() * c.ple_heads);
+    next[i] = session.ngram_;
+    if (request.provisional) {
+      for (std::size_t row = 0; row < request.tokens.size(); ++row) {
+        HashNgramRows(c, next[i], request.tokens.subspan(row, 1),
+                      rows.subspan(row * c.ple_heads, c.ple_heads));
+        if (row + 1 < request.tokens.size())
+          session.ngram_snapshots_[row] = next[i];
       }
+    } else {
+      HashNgramRows(c, next[i], request.tokens, rows);
     }
-  } else {
-    HashNgramRows(c, session.ngram_, tokens,
-                  std::span<std::uint32_t>(host_rows_.data(), n * c.ple_heads));
+    const NgramGatherOwner owner{rows.size(), &session.ngram_counters_};
+    if (requests.size() == 1)
+      one = owner;
+    else
+      owners.push_back(owner);
   }
-  const NgramGatherOwner owner{n * c.ple_heads, &session.ngram_counters_};
-  ple_pending_ = ngram_->StartRead(
-      std::span<const std::uint32_t>(host_rows_.data(), n * c.ple_heads),
-      std::span<float>(host_emb_,
-                       static_cast<std::size_t>(n) * c.PleEmbeddingDim()),
-      std::span(&owner, 1));
-  if (!ple_pending_) {
-    AssignError(error_msg, "n-gram table read could not start");
-  }
-  return ple_pending_;
+  e.ple_pending_ = e.ngram_->StartRead(
+      std::span(e.host_rows_).first(std::size_t{frame.rows} * c.ple_heads),
+      {e.host_emb_, std::size_t{frame.rows} * c.PleEmbeddingDim()},
+      requests.size() == 1 ? std::span<const NgramGatherOwner>(&one, 1)
+                           : std::span<const NgramGatherOwner>(owners));
+  if (!e.ple_pending_)
+    AssignError(error, "n-gram table read could not start");
+  return e.ple_pending_;
 }
 
 bool Executor::WaitPle(std::string* error_msg) {
@@ -103,18 +120,15 @@ bool Executor::WaitPle(std::string* error_msg) {
   return ok;
 }
 
-void Executor::PrefetchPle(Session& session,
+void Executor::PrefetchPle(Session& session, const NgramHistory& history,
                            std::span<const std::int32_t> next) {
   const Config& c = config();
   if (ple_pending_ || prefetch_.pending || next.empty() ||
       next.size() > max_pass_rows_) {
     return;
   }
-  // Hashed from the history after this batch, which PleFetch already
-  // advanced; the session keeps it until the next batch claims the rows.
   prefetch_.ready = false;
-  prefetch_.before = session.ngram_;
-  prefetch_.after = session.ngram_;
+  prefetch_.before = prefetch_.after = history;
   const std::span<std::uint32_t> rows(host_rows_.data(),
                                       next.size() * c.ple_heads);
   HashNgramRows(c, prefetch_.after, next, rows);

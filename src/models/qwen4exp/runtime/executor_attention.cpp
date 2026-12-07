@@ -63,7 +63,7 @@ struct Executor::AttentionCall {
   const bool stage = program.layout.staged, stacked = layer.stacked,
              packed_gate = program.layout.packed_gate,
              split = !MatrixRows(pass.rows);
-  const KvarnPass* kvarn = s.kvarn_pass;
+  const hip::attention::KvarnCellPass* kvarn = s.kvarn_pass;
   const std::uint32_t n_tokens = pass.rows, start_pos = pass.start,
                       end = start_pos + n_tokens, q_dim = c.AttentionQDim(),
                       kv_row = c.AttentionKvDim(),

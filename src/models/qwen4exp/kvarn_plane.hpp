@@ -31,13 +31,9 @@ using hip::attention::kKvarnCellTokens;
 using hip::attention::kKvarnPlaneTokens;
 using hip::attention::kKvarnRingTokens;
 using hip::attention::KvarnCellStart;
+using hip::attention::KvarnHeldStart;
 using hip::attention::KvarnPlaneRow;
 
-/// First position whose FP16 ring row a frontier at `position` needs
-/// (KvarnSource): its cell start, past the sink.
-[[nodiscard]] constexpr std::uint32_t KvarnHeldStart(std::uint32_t position) {
-  return std::max(hip::kKvarnSinkTokens, KvarnCellStart(position));
-}
 /// The tail of a session resumed at `position` from a saved frontier: its
 /// records reach the group floor and its ring holds FP16 rows from the
 /// position's cell on, so a rewind before that is refused: written_end is
@@ -54,7 +50,7 @@ using hip::attention::KvarnPlaneRow;
                                                   hip::kKvarnGroupTokens + 1)};
 }
 /// Whether a pass ending at `end` closes a group after the sink, which it
-/// quantizes at once: group (end >> kKvarnGroupShift) - 1 (FinishKvarn).
+/// quantizes at once: group (end >> kKvarnGroupShift) - 1.
 [[nodiscard]] constexpr bool KvarnEndsGroup(std::uint32_t end) {
   return end % hip::kKvarnGroupTokens == 0 && end > hip::kKvarnSinkTokens;
 }

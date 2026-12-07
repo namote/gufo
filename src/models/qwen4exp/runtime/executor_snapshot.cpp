@@ -385,7 +385,7 @@ struct Executor::SnapshotSlots {
         std::uint64_t{h.position} * h.kv_row * sizeof(__half);
     if (const int bits = SnapshotKvarnBits(h.magic)) {
       // The sink, the records of every group before the position's group
-      // floor (FinishKvarn keeps them quantized) and the FP16 tail rows
+      // floor (the KV slot commits them quantized) and the FP16 tail rows
       // after it, all copied when captured: a rewind can requantize a
       // group and the ring is rewritten. Records lie in group order in
       // the session's private span (identity block table).
@@ -515,7 +515,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
   // The payload copies the recurrent states on other streams, possibly while
   // a peer records a graph on the executor stream: store a chain on the
   // chain stream and wait for it.
-  if (!MaterializeGdn(session, error_msg, MaterializeOn::kIdle))
+  if (!session.chain_.Export(session, error_msg))
     return false;
   if (hidden_rows > session.position_ ||
       hidden_rows > options_.max_speculative) {

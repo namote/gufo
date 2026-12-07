@@ -3152,12 +3152,15 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       residents, batch_drafts, requests};
   const auto verify = [&](std::span<PendingDecode> pending,
                           const auto& layout) {
-    std::vector<rocm::Executor::BatchItem> items;
+    std::vector<rocm::Executor::LaneRequest> items;
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
       if (layout.Count(i) != 0) {
-        items.push_back({r.session->session_.get(), pending[i].chain,
-                         pending[i].speculative});
+        items.push_back({.session = r.session->session_.get(),
+                         .tokens = pending[i].chain,
+                         .targets = {},
+                         .selected = pending[i].chain.size(),
+                         .provisional = pending[i].speculative});
       }
     }
     if (!items.empty() && !exec.ForwardBatch(items, error_msg))
@@ -3244,9 +3247,12 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     r.session->ApplyDynamicAbliteration();
   if (!DraftCatchUpBatch(requests, error_msg))
     return false;
-  std::vector<rocm::Executor::BatchItem> items;
+  std::vector<rocm::Executor::LaneRequest> items;
   for (const auto& r : requests) {
-    items.push_back({r.session->session_.get(), {&r.token, 1}, false});
+    items.push_back({.session = r.session->session_.get(),
+                     .tokens = {&r.token, 1},
+                     .targets = {},
+                     .selected = 1});
   }
   if (!exec.ForwardBatch(items, error_msg)) {
     return false;

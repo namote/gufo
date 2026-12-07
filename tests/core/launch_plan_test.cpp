@@ -35,6 +35,10 @@ void CheckSubmission() {
   struct Session : DecoderFrontier {
     unsigned position() const { return position_; }
     auto MutationEpoch() const { return mutation_epoch_; }
+    const void* SubmissionOwner() const { return nullptr; }
+    unsigned max_context() const { return 32; }
+    bool SupportsTargetCheckpoint() const { return true; }
+    bool CheckCancellation(std::string*) const { return true; }
   } sessions[3];
   using Request = LaneRequest<Session>;
   const std::array<std::int32_t, 5> values{};
@@ -55,9 +59,29 @@ void CheckSubmission() {
       throw std::runtime_error("selected head rows crossed a lane");
   }
   PassFrame frame{lanes};
-  if (frame.Bind(std::span<const Request>(requests), 10, state) !=
-      BatchRows::Error::None)
+  if (frame.Admit(std::span<const Request>(requests), {10, 2}, nullptr, 1,
+                  nullptr) ||
+      !frame.Admit(std::span<const Request>(requests), {10, 3}, nullptr, 1,
+                   nullptr))
     throw std::runtime_error("valid scoring lanes rejected");
+  DecoderFrontier checkpoint;
+  checkpoint.RestorePosition(2);
+  Request::Checkpoint boundary{&sessions[0], &checkpoint, 2};
+  auto capture = requests[0];
+  capture.checkpoint = &boundary;
+  const auto visit = std::span<const Request>(&capture, 1);
+  PassFrame prefill{std::span(lanes).first(1)};
+  const SubmissionLimits checkpoint_limits{.rows = 10, .checkpoints = true};
+  if (!prefill.Admit(visit, checkpoint_limits, nullptr, 1, nullptr) ||
+      prefill.Admit(visit, {10}, nullptr, 1, nullptr))
+    throw std::runtime_error("checkpoint admitted in the wrong pass");
+  boundary.source = &sessions[1];
+  if (prefill.Admit(visit, checkpoint_limits, nullptr, 1, nullptr))
+    throw std::runtime_error("checkpoint accepted a different session");
+  boundary.source = &sessions[0];
+  boundary.prefix = 1;
+  if (prefill.Admit(visit, checkpoint_limits, nullptr, 1, nullptr))
+    throw std::runtime_error("checkpoint accepted a different frontier");
   unsigned pooled = 0;
   lanes[0].counter = {&pooled, 7};
   if (!frame.Arm(false) || frame.Arm(false))
@@ -305,6 +329,21 @@ void CheckPrefixState() {
             (fail ? std::vector<unsigned>{10} : std::vector<unsigned>{10, 11}))
       throw std::runtime_error(
           "invalid partial commit or publication after a failed slot");
+
+    frame = {};
+    frame.fail = fail;
+    cursor.RestorePosition(4);
+    if (!cursor.ResolvePending(program, frame) || !frame.visited.empty())
+      throw std::runtime_error("empty frontier ran retain operations");
+    cursor.BeginTarget(3);
+    cursor.position_ += 3;
+    const auto epoch = cursor.mutation_epoch_;
+    if (cursor.ResolvePending(program, frame) == fail ||
+        frame.invalid != fail || cursor.spec_tokens_ || cursor.position_ != 7 ||
+        cursor.mutation_epoch_ != epoch || frame.boundary ||
+        frame.visited !=
+            (fail ? std::vector<unsigned>{10} : std::vector<unsigned>{10, 11}))
+      throw std::runtime_error("pending keep changed the submitted frontier");
   }
   // A cancelled packed row can have pending slot state without a published
   // position. Accepting the full prefix must not publish that cancelled row.

@@ -211,17 +211,20 @@ struct ExecutorTestAccess {
             static_cast<const float*>(state.state),
             std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim)};
   }
+  static bool ReserveRollbackRows(Session& session, std::uint32_t rows,
+                                  std::string* error) {
+    return session.rollback_.BeginWrite(session, rows, rows, error);
+  }
+
   /// The recurrent state every reader sees: a decode chain (GdnChainWords)
   /// is stored first. RawGdnState reads the buffers as they are.
   static auto GdnState(const Session& session, const Config& c) {
     std::string error;
-    // A verification nobody rolled back is kept whole, as the next pass
-    // would keep it.
-    if (!session.owner_->CommitPendingSpeculation(const_cast<Session&>(session),
-                                                  &error))
+    if (session.spec_tokens_ &&
+        !session.owner_->Rollback(const_cast<Session&>(session),
+                                  session.spec_tokens_, &error))
       throw std::runtime_error("pending verification: " + error);
-    if (!session.owner_->MaterializeGdn(session, &error,
-                                        Executor::MaterializeOn::kIdle))
+    if (!session.chain_.Export(session, &error))
       throw std::runtime_error("recurrent chain: " + error);
     return RawGdnState(session, c);
   }

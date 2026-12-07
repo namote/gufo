@@ -129,20 +129,27 @@ conflicting slot accesses across an open fork. The executor holds no flags
 describing what an earlier launch left behind. Graph capture and replay key
 on the plan, not on buffer addresses.
 
-Sequential target and packed scoring programs share the lane submission in
-`src/core/text/decoder_submission.hpp`. Each admitted lane binds its expected
-frontier, epoch, input extent and selected tail. The executor cuts visits at
-the first input consumer. Eager execution keeps live operands across the
-wait, and captured segments wait outside recording and replay. A receipt
-owns each lane's publication marks. Resolve validates the entire submission
-before advancing its positions and pooled-row counters.
+Sequential target, packed decode, and packed scoring share admission in
+`src/core/text/decoder_submission.hpp`. Each lane binds its expected
+frontier, epoch, input extent and selected tail. Admission validates output
+capacity and requested checkpoints. The lane frame resolves pending
+prefixes before a pass reuses their records. For sequential target and
+packed scoring the executor cuts visits at the first input consumer. Eager
+execution keeps live operands across the wait, and captured segments wait
+outside recording and replay. Their receipt validates the entire submission
+before advancing positions and pooled-row counters. Packed decode and wide
+verification still resolve an append receipt per lane.
 
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the
 recurrent and PLE bases. Its segment geometry fixes which GDN, convolution and
 PLE records a retained prefix reads and keeps attention's packed row offsets
-stable across visits. A failed pass can reopen a KVarN group from its FP16
-tail. Batched draft writes acquire a lane epoch at their first cache write
+stable across visits. The recurrent slot prepares chain words or drains
+deferred updates, and rollback backing sizes the first device segment and
+the full host n-gram record independently. The KVarN slot uses the cell
+write plan to prepare its FP16 tail and can reopen a group on a wide abort.
+The input join stages new PLE n-gram history until the lane publishes.
+Batched draft writes acquire a lane epoch at their first cache write
 and publish through an append receipt after queue completion.
 
 **CPU-testable.** Plans are data. Tests build the plan for every model

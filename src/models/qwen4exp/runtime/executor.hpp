@@ -39,7 +39,7 @@
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
-#include "src/kernels/rocm/kv/kvarn_layout.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 #include "src/kernels/rocm/sampling/sample.hpp"
 #include "src/models/qwen/vision/device_input.hpp"
 #include "src/models/qwen4exp/abliteration.hpp"
@@ -126,22 +126,6 @@ class SnapshotState : public hip::DeferredSnapshot {
 public:
   using DeferredSnapshot::DeferredSnapshot;
   std::shared_ptr<const hip::SnapshotLineage<SnapshotRows>> lineage;
-};
-
-/// The KVarN plan of one forward over rows [start, start + rows): decode and
-/// verification passes of at most 128 rows quantize a group that ends inside
-/// the pass in each layer (hip::PlanKvarnPass); prompt chunks of any width
-/// write a staging buffer and quantize their completed groups before
-/// attention (hip::PlanKvarnPrefill).
-struct KvarnPass {
-  bool prefill{false};
-  std::uint32_t start{0};
-  std::uint32_t rows{0};
-  /// Prefill: staging row 0's position (the chunk's cell start), and the
-  /// first group start the chunk quantizes (its group floor).
-  std::uint32_t staging_first{0};
-  std::uint32_t quant_first{hip::kKvarnSinkTokens};
-  std::uint32_t flushed_end{hip::kKvarnSinkTokens};
 };
 
 /// Per-sequence state on the device: recurrent SSM state, KV and indexer
@@ -251,7 +235,7 @@ public:
   }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
   [[nodiscard]] std::size_t RollbackBytes() const noexcept {
-    return rollback_bytes_;
+    return rollback_.bytes;
   }
   [[nodiscard]] std::size_t VisionBytes() const noexcept {
     return vision_input_.Bytes();
@@ -282,6 +266,7 @@ private:
   friend struct core::plan::PassFrame;
 
   const void* SubmissionOwner() const { return owner_; }
+  bool SupportsTargetCheckpoint() const { return !kvarn_ && !kv_pool_; }
   void ProtectTarget(std::uint32_t start) {
     PreserveSnapshots(start, mtp_.position);
   }
@@ -318,7 +303,7 @@ private:
     __half* kvarn_k{nullptr};
     __half* kvarn_v{nullptr};
     std::uint8_t* kvarn_records{nullptr};
-    const KvarnPass* kvarn_pass{nullptr};
+    const hip::attention::KvarnCellPass* kvarn_pass{nullptr};
   };
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
@@ -443,8 +428,15 @@ private:
   bool kvarn_{false};
   int kvarn_bits_{4};
   GdnStateFormat state_format_{GdnStateFormat::kFp32};
-  hip::KvarnTail kvarn_tail_{};
-  KvarnPass kvarn_pass_{};
+  struct KvarnSlot {
+    hip::KvarnTail tail;
+    hip::attention::KvarnCellPass pass;
+
+    bool BeginWrite(const Session& session, std::uint32_t rows, bool prompt,
+                    std::string* error);
+    bool Commit(const Session& session, std::string* error);
+    void Abort(std::uint32_t start);
+  } kvarn_state_;
   __half* kvarn_fp16_{nullptr};
   std::uint8_t* kvarn_records_{nullptr};  ///< record plane, attention layer 0
   std::size_t kvarn_records_pitch_{0};    ///< bytes per layer of that plane
@@ -459,7 +451,7 @@ private:
   /// slot chain_.start that the states in memory still lack, the FP16 rounding
   /// mask by slot, whether the pending speculative batch chained its rows, and
   /// whether a failed chained pass left the layers inconsistent
-  /// (Executor::MaterializeGdn and chained passes refuse until DropGdnChain).
+  /// (refuses appends and reads until DropGdnChain).
   /// Mutable: const readers (snapshots, captures) apply the chain, possibly
   /// from another thread, under chain_.mutex.
   struct RecurrentChain {
@@ -469,6 +461,15 @@ private:
     std::uint32_t round{0};
     bool speculative{false};
     bool broken{false};
+
+    bool BeginWrite(const Session& session, unsigned count,
+                    GdnChainWords* words, std::string* error);
+    void Commit(unsigned count, bool provisional, const GdnChainWords& words);
+    bool Export(const Session& session, std::string* error);
+
+  private:
+    bool Prepare(const Session& session, hipStream_t stream, bool wait,
+                 unsigned count, GdnChainWords* words, std::string* error);
   };
   mutable RecurrentChain chain_;
   /// Forgets the chain, for writers that overwrite every state (reset,
@@ -482,10 +483,16 @@ private:
   ::gufo::hip::SessionGraphs graphs_;
   std::vector<void*> allocations_;
   std::size_t allocated_bytes_{0};
-  std::size_t rollback_bytes_{0};
   std::function<bool()> is_cancelled_;
-  std::vector<float*> rollback_allocations_;
-  std::uint32_t rollback_depth_{0};
+  // Device records cover one recurrent segment. PLE's host history keeps
+  // each proper prefix even when verification spans several segments.
+  struct RollbackSlot {
+    std::vector<float*> allocations;
+    std::size_t bytes{};
+
+    bool BeginWrite(Session& session, std::uint32_t rows,
+                    std::uint32_t segment_rows, std::string* error);
+  } rollback_;
   void TrimRollback(std::uint32_t depth) noexcept;
   mutable hip::SnapshotFrontier<SnapshotRows> frontier_;
   void PreserveSnapshots(std::uint32_t position,
@@ -641,20 +648,10 @@ public:
       std::shared_ptr<hip::KvBlockPool> pool = {});
   [[nodiscard]] hip::KvBlockGeometry KvGeometry(core::SessionMode mode,
                                                 std::uint32_t context) const;
-  /// KVarN sessions: plans a forward over rows [start, start + n) and
-  /// quantizes the groups it needs before running (KvarnPass), then records
-  /// the tail after it, quantizing a group that ends exactly at the new
-  /// position so a snapshot's records always end at the group floor.
-  [[nodiscard]] bool PlanKvarn(Session& session, std::uint32_t start,
-                               std::uint32_t n, std::string* error_msg) const;
-  [[nodiscard]] bool FinishKvarn(Session& session,
-                                 std::string* error_msg) const;
   /// Quantizes groups [first, first + groups) of every attention layer from
   /// the session's FP16 tail ring.
   void FlushKvarnGroups(const Session& session, std::uint32_t first,
                         std::uint32_t groups) const;
-  [[nodiscard]] bool EnsureRollback(Session& session, std::uint32_t depth,
-                                    std::string* error_msg) const;
   [[nodiscard]] std::size_t SessionBytes(
       core::SessionMode mode, std::uint32_t max_context,
       std::uint32_t rollback_depth) const noexcept;
@@ -738,15 +735,10 @@ public:
                                       std::span<float> logits,
                                       std::string* error_msg);
 
-  struct BatchItem {
-    Session* session;
-    std::span<const std::int32_t> tokens;
-    bool speculative;
-  };
   /// Packs independent decode chains for shared projections. Every chain
   /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
   /// Logit rows remain in batch order until SelectBatchLogits is called.
-  [[nodiscard]] bool ForwardBatch(std::span<const BatchItem> items,
+  [[nodiscard]] bool ForwardBatch(std::span<const LaneRequest> items,
                                   std::string* error_msg);
   [[nodiscard]] bool SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
                                        float* logits, std::string* error_msg);
@@ -800,21 +792,6 @@ public:
   /// into it using the same synchronization as rollback.
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
                               std::string* error_msg, float* logits = nullptr);
-  /// Where MaterializeGdn applies a chain: on the executor stream, ordered
-  /// before the caller's next pass on it (no wait), or, for an idle session
-  /// read on other streams (snapshots, continuation captures, possibly from
-  /// another thread while a peer records a graph on the executor stream), on
-  /// a stream of its own, waited for.
-  enum class MaterializeOn : std::uint8_t { kStream, kIdle };
-  /// Stores the chained recurrent state (Session::chain_.rows) of every
-  /// linear layer. Every reader of the states or convolution histories other
-  /// than a chained decode Forward calls this first. False with an error
-  /// while the pending speculative batch is chained or after a failed
-  /// chained pass.
-  [[nodiscard]] bool MaterializeGdn(const Session& session,
-                                    std::string* error_msg,
-                                    MaterializeOn on) const;
-
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
   /// `hidden_row + i` of the last Forward batch, or, with hidden_row < 0
@@ -1338,7 +1315,7 @@ private:
   void ProjectResidual(float* res, const Session& session, std::uint32_t layer,
                        std::uint32_t rows) const;
   std::array<bool, kBatchSessions> BatchRowTerms(
-      std::span<const BatchItem> items, std::span<const unsigned> offsets,
+      std::span<const LaneRequest> items, std::span<const unsigned> offsets,
       float* output, unsigned layer, adapt::AbliterationPoint point,
       unsigned rows) const;
   friend struct ExecutorTestAccess;
@@ -1507,12 +1484,10 @@ private:
   bool FusedMixer(const DeviceMixer& mixer, std::uint32_t rows) const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.
-  bool PleFetch(Session& s, std::span<const std::int32_t> tokens,
-                bool speculative, std::string* error_msg);
+  struct PleInput;
   bool WaitPle(std::string* error_msg);
-  /// Starts reading `next`'s rows into the prefetch buffer. Best effort: a
-  /// prefetch that cannot start is skipped.
-  void PrefetchPle(Session& s, std::span<const std::int32_t> next);
+  void PrefetchPle(Session& s, const NgramHistory& history,
+                   std::span<const std::int32_t> next);
   /// Waits for a prefetch in flight before another read; its rows stay
   /// claimable.
   void FinishPrefetch();
@@ -1624,7 +1599,7 @@ private:
                const float* res, bool token, bool candidates,
                const Session* draft, std::string* error_msg,
                bool sketch = false);
-  bool Sequence(const LaneRequest& request, float* logits, ForwardMode mode,
+  bool Sequence(LaneRequest request, float* logits, ForwardMode mode,
                 std::string* error, PrefillCheckpoint* checkpoint,
                 std::span<const std::int32_t> next, bool scoring);
   /// Enqueues one trunk batch (control and token upload through logits).
@@ -1736,8 +1711,7 @@ private:
   ::gufo::hip::DecoderExecutor runtime_;
   // Kernel call frames take the native handle by reference.
   hipStream_t& stream_ = runtime_.stream;
-  /// MaterializeGdn(kIdle)'s stream (never the executor stream, which a
-  /// peer may be recording a graph on).
+  /// Snapshot chain reads use their own stream during peer graph capture.
   hipStream_t chain_stream_{nullptr};
   /// Decode passes chain their recurrent state (GdnChainWords). Always on;
   /// GPU tests turn it off for reference runs (ExecutorTestAccess).
@@ -2108,8 +2082,8 @@ private:
     std::size_t bytes{};
   };
   HistoryPlanes PlaceHistory(unsigned copies, void* base = nullptr) const;
-  bool SubmitPackedTarget(std::span<const BatchItem> items, WideSlotFrame* wide,
-                          std::string* error);
+  bool SubmitPackedTarget(std::span<const LaneRequest> items,
+                          WideSlotFrame* wide, std::string* error);
   struct SegmentedRecurrent {
     Executor& executor;
     Session& session;
@@ -2208,9 +2182,6 @@ private:
   /// each layer's convolution history in the same launch.
   bool CommitGdnStates(Session& session, std::uint32_t keep, std::uint32_t n,
                        std::string* error_msg);
-  /// Keeps all of a speculative batch that was never rolled back (before a
-  /// new forward overwrites its records).
-  bool CommitPendingSpeculation(Session& session, std::string* error_msg);
   /// Whether the GDN epilogue rotates ssm_out's prefill input itself.
   /// Always on; ExecutorTestAccess turns it off to compare the separate
   /// rotation bit for bit.

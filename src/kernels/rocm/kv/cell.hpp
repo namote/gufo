@@ -44,4 +44,50 @@ inline constexpr std::uint32_t kKvarnPlaneTokens =
 [[nodiscard]] constexpr std::uint32_t KvarnCellStart(std::uint32_t position) {
   return position / kKvarnCellTokens * kKvarnCellTokens;
 }
+/// First FP16 ring row the frontier needs, excluding the sink.
+[[nodiscard]] constexpr std::uint32_t KvarnHeldStart(std::uint32_t position) {
+  return std::max(kKvarnSinkTokens, KvarnCellStart(position));
+}
+
+struct KvarnCellPass {
+  bool prefill{};
+  std::uint32_t start{}, rows{}, staging_first{};
+  std::uint32_t quant_first{kKvarnSinkTokens};
+  std::uint32_t flushed_end{kKvarnSinkTokens};
+};
+
+struct KvarnCellWrite {
+  KvarnCellPass pass;
+  std::uint32_t first_group, groups;
+  std::string_view error;
+};
+
+// Prompt arithmetic depends on the cell boundary even for a one-row chunk.
+// Validate the entire staging range before quantizing any earlier group.
+[[nodiscard]] constexpr KvarnCellWrite PlanKvarnCellWrite(
+    const KvarnTail& tail, std::uint32_t start, std::uint32_t rows,
+    std::size_t scratch_rows, bool prompt) {
+  KvarnCellPass pass{.start = start, .rows = rows};
+  if (!prompt && rows <= kKvarnMaxPassRows) {
+    const auto plan = PlanKvarnPass(tail, start, rows, kKvarnRingTokens);
+    pass.flushed_end = plan.flushed_end;
+    return {pass, plan.first_group, plan.groups, plan.error};
+  }
+  const auto plan = PlanKvarnPrefill(tail, start, rows, kKvarnRingTokens);
+  auto error = plan.error;
+  pass.prefill = true;
+  pass.staging_first = KvarnCellStart(start);
+  pass.quant_first = plan.target;
+  pass.flushed_end = plan.flushed_end;
+  const auto held = KvarnHeldStart(start);
+  if (error.empty() && start < tail.written_end && held < tail.written_end &&
+      tail.written_end - held > kKvarnRingTokens)
+    error =
+        "KVarN cannot rewind into a cell whose FP16 rows the tail "
+        "ring no longer holds";
+  if (error.empty() && std::size_t{start - pass.staging_first} + rows >
+                           scratch_rows + kKvarnCellTokens)
+    error = "KVarN prompt chunk exceeds its staging rows";
+  return {pass, plan.first_group, plan.groups, error};
+}
 }  // namespace gufo::hip::attention

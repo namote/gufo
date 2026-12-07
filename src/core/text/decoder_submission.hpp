@@ -14,11 +14,24 @@ namespace gufo::core::plan {
 // compact across lanes, even when an intervening lane has no output.
 template<class Session>
 struct LaneRequest {
-  Session* session;
+  Session* session{};
   std::span<const std::int32_t> tokens, targets;
   std::uint32_t expected = session ? session->position() : 0;
   std::size_t selected = targets.size();
   std::uint64_t epoch = session ? session->MutationEpoch() : 0;
+  bool provisional{};
+  struct Checkpoint {
+    const Session* source;
+    const DecoderFrontier* state;
+    std::uint32_t prefix;
+  };
+  const Checkpoint* checkpoint{};
+};
+
+struct SubmissionLimits {
+  std::uint32_t rows, output = UINT32_MAX;
+  bool reject_cancelled = true;
+  bool checkpoints{};
 };
 
 struct LaneRows {
@@ -86,11 +99,11 @@ struct PassFrame {
 
   template<class Session>
   bool Admit(std::span<const LaneRequest<Session>> requests,
-             std::uint32_t capacity, const void* owner, std::uint32_t vocab,
+             SubmissionLimits limits, const void* owner, std::uint32_t vocab,
              std::string* error) {
     using Error = BatchRows::Error;
     const auto status =
-        Bind(requests, capacity,
+        Bind(requests, limits.rows,
              [](Session& session) -> DecoderFrontier& { return session; });
     if (status != Error::None)
       return Reject(error, status == Error::Duplicate
@@ -98,6 +111,8 @@ struct PassFrame {
                            : status == Error::Capacity
                                ? "token batch exceeds the batch limit"
                                : "invalid session or rows in submission");
+    if (outputs > limits.output)
+      return Reject(error, "requested rows exceed the pass limit");
     const auto valid = [vocab](auto t) {
       return t >= 0 && static_cast<std::uint32_t>(t) < vocab;
     };
@@ -109,7 +124,15 @@ struct PassFrame {
       if (!std::ranges::all_of(lane.tokens, valid) ||
           !std::ranges::all_of(lane.targets, valid))
         return Reject(error, "token out of range");
-      if (!lane.session->CheckCancellation(error))
+      if (const auto* checkpoint = lane.checkpoint;
+          checkpoint &&
+          (!limits.checkpoints || checkpoint->source != lane.session ||
+           !checkpoint->state || !checkpoint->prefix ||
+           checkpoint->prefix > lane.tokens.size() ||
+           checkpoint->state->position_ != lane.expected + checkpoint->prefix ||
+           !lane.session->SupportsTargetCheckpoint()))
+        return Reject(error, "prefill checkpoint does not match this pass");
+      if (limits.reject_cancelled && !lane.session->CheckCancellation(error))
         return false;
     }
     return true;
@@ -130,6 +153,18 @@ struct PassFrame {
                                   controls[i]);
       if (!request.targets.empty())
         std::ranges::copy(request.targets, targets + row.output);
+    }
+    return true;
+  }
+
+  template<class Session>
+  bool ResolvePending(std::span<const LaneRequest<Session>> requests,
+                      const BlockProgram& program, auto&& bind) const {
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      auto& state = *lanes[i].state;
+      auto slots = bind(*requests[i].session);
+      if (!state.ResolvePending(program, slots))
+        return false;
     }
     return true;
   }

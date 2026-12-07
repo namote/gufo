@@ -1,6 +1,5 @@
 // Gated DeltaNet (linear attention) layers and their state commit.
 
-#include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/recurrent.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -321,39 +320,66 @@ bool Executor::LinearAttention(
   return RunLayerPlan(launches, &run, error_msg);
 }
 
-bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
-                              MaterializeOn on) const {
-  const std::lock_guard lock(session.chain_.mutex);
-  if (session.chain_.broken) {
-    AssignError(error_msg,
+bool Session::RecurrentChain::BeginWrite(const Session& session, unsigned count,
+                                         GdnChainWords* words,
+                                         std::string* error) {
+  return Prepare(session, session.owner_->stream_, false, count, words, error);
+}
+
+void Session::RecurrentChain::Commit(unsigned count, bool provisional,
+                                     const GdnChainWords& words) {
+  const std::lock_guard lock(mutex);
+  const auto first = (words.start + words.rows) % kGdnChainSlots;
+  if (words.flush) {
+    start = first;
+    rows = 0;
+  }
+  rows += count;
+  for (unsigned t = 0; t < count; ++t)
+    round &= ~(1U << ((first + t) % kGdnChainSlots));
+  round |= 1U << ((first + count - 1) % kGdnChainSlots);
+  speculative = provisional;
+}
+
+bool Session::RecurrentChain::Export(const Session& session,
+                                     std::string* error) {
+  return Prepare(session, session.owner_->chain_stream_, true, 0, nullptr,
+                 error);
+}
+
+bool Session::RecurrentChain::Prepare(const Session& session,
+                                      hipStream_t stream, bool wait,
+                                      unsigned count, GdnChainWords* words,
+                                      std::string* error) {
+  const std::lock_guard lock(mutex);
+  if (broken) {
+    AssignError(error,
                 "a failed decode pass left the recurrent state inconsistent");
     return false;
   }
-  if (session.chain_.rows == 0)
+  if (words) {
+    *words = {start, rows, rows + count > kGdnChainRows ? 1U : 0U, round};
     return true;
-  if (session.chain_.speculative) {
-    AssignError(error_msg,
+  }
+  if (!rows)
+    return true;
+  if (speculative) {
+    AssignError(error,
                 "recurrent state read before its verification rolled back");
     return false;
   }
-  const Config& c = config();
-  const hipStream_t stream =
-      on == MaterializeOn::kIdle ? chain_stream_ : stream_;
-  if (!ApplyGdnChains(session.chain_layers_, session.state_format_,
-                      session.chain_.start, session.chain_.rows,
-                      session.chain_.round, c.ssm_num_k_heads,
-                      c.ssm_num_v_heads, stream) ||
-      !Check(hipGetLastError(), "recurrent chain", error_msg) ||
-      (on == MaterializeOn::kIdle &&
-       !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))) {
-    // Unknown how much ran: the next reader must not trust the states.
-    session.chain_.broken = true;
+  const auto& c = session.owner_->config();
+  if (!ApplyGdnChains(session.chain_layers_, session.state_format_, start, rows,
+                      round, c.ssm_num_k_heads, c.ssm_num_v_heads, stream) ||
+      !Check(hipGetLastError(), "recurrent chain", error) ||
+      (wait &&
+       !Check(hipStreamSynchronize(stream), "recurrent chain", error))) {
+    broken = true;
     return false;
   }
-  session.chain_.start =
-      (session.chain_.start + session.chain_.rows) % kGdnChainSlots;
-  session.chain_.rows = 0;
-  session.chain_.round = 0;
+  start = (start + rows) % kGdnChainSlots;
+  rows = 0;
+  round = 0;
   return true;
 }
 
@@ -453,12 +479,8 @@ bool Executor::SegmentedRecurrent::Retain(std::uint32_t keep) {
 }
 
 bool Executor::WideSlotFrame::RestoreAppend() {
-  // A rewound group may have been quantized in place with rejected rows.
-  // Reopen it from the committed FP16 tail.
-  if (journal.written && session.kvarn_ && !session.kvarn_pass_.prefill &&
-      session.kvarn_pass_.start == session.spec_base_)
-    session.kvarn_tail_.flushed_end =
-        hip::KvarnTailBase(session.spec_base_, session.kvarn_tail_.flushed_end);
+  if (journal.written && session.kvarn_)
+    session.kvarn_state_.Abort(session.spec_base_);
   return true;
 }
 

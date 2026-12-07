@@ -5,18 +5,6 @@
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
-namespace {
-
-/// Ring slots [first, first + count) (GdnChainWords::round bits).
-std::uint32_t ChainSlots(std::uint32_t first, std::uint32_t count) {
-  std::uint32_t mask = 0;
-  for (std::uint32_t t = 0; t < count; ++t)
-    mask |= 1U << ((first + t) % kGdnChainSlots);
-  return mask;
-}
-
-}  // namespace
-
 bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
                                std::string* error_msg) const {
   if (!session.mtp_enabled_ || session.owner_ != this ||
@@ -455,120 +443,106 @@ struct Executor::TrunkCall : TargetOperands {
   }
 };
 
-struct Executor::PrefixCommit {
-  Executor& e;
-  Session& session;
-  unsigned keep, rows;
-  bool chained;
-  std::string* error;
-
-  float* logits{};
-
-  bool InvalidPrefix() const {
-    AssignError(error, "rollback outside the pending speculative batch");
-    return false;
-  }
-  bool Prepare() {
-    // A chained batch's rows are the chain's last n: drop the rejected ones
-    // (no state write) before the hook below, whose captures may read the
-    // states, and mark the kept prefix's end for the FP16 rounding.
-    {
-      const std::lock_guard lock(session.chain_.mutex);
-      // A failed or cancelled wide pass left mixed per-layer states
-      // (ForwardWide): nothing can be committed from them.
-      if (session.chain_.broken) {
-        AssignError(
-            error,
-            "a failed decode pass left the recurrent state inconsistent");
-        return false;
-      }
-      chained = std::exchange(session.chain_.speculative, false);
-      if (chained) {
-        if (session.chain_.rows < rows) {
-          session.chain_.broken = true;
-          AssignError(error, "chained rollback outside its pass");
-          return false;
-        }
-        const std::uint32_t first =
-            (session.chain_.start + session.chain_.rows - rows) %
-            kGdnChainSlots;
-        session.chain_.rows -= rows - keep;
-        session.chain_.round |= 1U << ((first + keep - 1) % kGdnChainSlots);
-        // No record of this batch exists to commit later, whatever happens
-        // below.
-        session.spec_tokens_ = 0;
-      }
-    }
-    return true;
-  }
-  void Protect(std::uint32_t end) const {
-    if (session.continuation_hooks_)
-      session.continuation_hooks_->BeforeWrite(
-          false, end, session.position_,
-          std::min(session.blocks_, end / e.config().compress_ratio),
-          session.blocks_);
-  }
-  bool Finish() const {
-    const auto& c = e.config();
-    const auto* selected = session.segmented_speculation_
-                               ? e.batch_logits_
-                               : e.VerificationLogits();
-    if (logits &&
-        !Check(hipMemcpyAsync(e.logits_host_,
-                              selected + std::size_t{keep - 1} * c.vocab_size,
-                              c.vocab_size * sizeof(float),
-                              hipMemcpyDeviceToHost, e.stream_),
-               "frontier download", error))
-      return false;
-    if (keep == rows && !logits)
-      return rows <= 1 || chained ||
-             Check(hipStreamSynchronize(e.stream_), "rollback commit", error);
-    if (!Check(hipStreamSynchronize(e.stream_), "rollback", error))
-      return false;
-    if (logits)
-      std::copy_n(e.logits_host_, c.vocab_size, logits);
-    if (keep < rows)
-      session.blocks_ = std::min(
-          session.blocks_, (session.spec_base_ + keep) / c.compress_ratio);
-    return true;
-  }
-  void Invalidate() const {
+bool Executor::PrefixCommit::InvalidPrefix() const {
+  AssignError(error, "rollback outside the pending speculative batch");
+  return false;
+}
+bool Executor::PrefixCommit::Prepare() {
+  // A chained batch's rows are the chain's last n: drop the rejected ones
+  // (no state write) before the hook below, whose captures may read the
+  // states, and mark the kept prefix's end for the FP16 rounding.
+  {
     const std::lock_guard lock(session.chain_.mutex);
-    session.chain_.broken = true;
-  }
-
-  bool Recurrent() const {
-    if (!chained)
-      return e.CommitGdnStates(session, keep, rows, error);
-    if (keep == rows)
-      return true;
-    const auto histories = session.GatherGdnLayers(
-        e.stream_, error, [&](auto& entry, std::size_t, const auto& l) {
-          entry.conv = l.conv_state;
-          entry.conv_src = l.conv_snapshots.rows[keep - 1];
-        });
-    if (!histories)
+    // A failed or cancelled wide pass left mixed per-layer states
+    // (ForwardWide): nothing can be committed from them.
+    if (session.chain_.broken) {
+      AssignError(error,
+                  "a failed decode pass left the recurrent state inconsistent");
       return false;
-    CopyGdnHistories(*histories, e.config().ConvHistoryElements(), e.stream_);
-    return Check(hipGetLastError(), "history rollback", error);
-  }
-
-  bool Ple() const {
-    if (keep < rows && session.ple_history_) {
-      const auto& c = e.config();
-      if (!session.segmented_speculation_ &&
-          !Check(
-              hipMemcpyAsync(
-                  session.ple_history_, session.ple_snapshots_.rows[keep - 1],
-                  std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
-                  hipMemcpyDeviceToDevice, e.stream_),
-              "PLE rollback", error))
-        return false;
-      session.ngram_ = session.ngram_snapshots_[keep - 1];
     }
-    return true;
+    chained = std::exchange(session.chain_.speculative, false);
+    if (chained) {
+      if (session.chain_.rows < rows) {
+        session.chain_.broken = true;
+        AssignError(error, "chained rollback outside its pass");
+        return false;
+      }
+      const std::uint32_t first =
+          (session.chain_.start + session.chain_.rows - rows) % kGdnChainSlots;
+      session.chain_.rows -= rows - keep;
+      session.chain_.round |= 1U << ((first + keep - 1) % kGdnChainSlots);
+      // No record of this batch exists to commit later, whatever happens
+      // below.
+      session.spec_tokens_ = 0;
+    }
   }
-};
+  return true;
+}
+void Executor::PrefixCommit::Protect(std::uint32_t end) const {
+  if (session.continuation_hooks_)
+    session.continuation_hooks_->BeforeWrite(
+        false, end, session.position_,
+        std::min(session.blocks_, end / e.config().compress_ratio),
+        session.blocks_);
+}
+bool Executor::PrefixCommit::Finish() const {
+  const auto& c = e.config();
+  const auto* selected =
+      session.segmented_speculation_ ? e.batch_logits_ : e.VerificationLogits();
+  if (logits &&
+      !Check(hipMemcpyAsync(e.logits_host_,
+                            selected + std::size_t{keep - 1} * c.vocab_size,
+                            c.vocab_size * sizeof(float), hipMemcpyDeviceToHost,
+                            e.stream_),
+             "frontier download", error))
+    return false;
+  if (keep == rows && !logits)
+    return rows <= 1 || chained ||
+           Check(hipStreamSynchronize(e.stream_), "rollback commit", error);
+  if (!Check(hipStreamSynchronize(e.stream_), "rollback", error))
+    return false;
+  if (logits)
+    std::copy_n(e.logits_host_, c.vocab_size, logits);
+  if (keep < rows)
+    session.blocks_ = std::min(session.blocks_,
+                               (session.spec_base_ + keep) / c.compress_ratio);
+  return true;
+}
+void Executor::PrefixCommit::Invalidate() const {
+  const std::lock_guard lock(session.chain_.mutex);
+  session.chain_.broken = true;
+}
+
+bool Executor::PrefixCommit::Recurrent() const {
+  if (!chained)
+    return e.CommitGdnStates(session, keep, rows, error);
+  if (keep == rows)
+    return true;
+  const auto histories = session.GatherGdnLayers(
+      e.stream_, error, [&](auto& entry, std::size_t, const auto& l) {
+        entry.conv = l.conv_state;
+        entry.conv_src = l.conv_snapshots.rows[keep - 1];
+      });
+  if (!histories)
+    return false;
+  CopyGdnHistories(*histories, e.config().ConvHistoryElements(), e.stream_);
+  return Check(hipGetLastError(), "history rollback", error);
+}
+
+bool Executor::PrefixCommit::Ple() const {
+  if (keep < rows && session.ple_history_) {
+    const auto& c = e.config();
+    if (!session.segmented_speculation_ &&
+        !Check(hipMemcpyAsync(
+                   session.ple_history_, session.ple_snapshots_.rows[keep - 1],
+                   std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
+                   hipMemcpyDeviceToDevice, e.stream_),
+               "PLE rollback", error))
+      return false;
+    session.ngram_ = session.ngram_snapshots_[keep - 1];
+  }
+  return true;
+}
 
 void Executor::BindTargetIO(core::plan::BlockList& graph, bool packed) const {
   graph.input_visit = config().ple_layer;
@@ -665,103 +639,84 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        unsigned n_logits, float* logits, ForwardMode mode,
                        std::string* error, PrefillCheckpoint* checkpoint,
                        std::span<const std::int32_t> next) {
-  return Sequence({&session, tokens, {}, session.position_, n_logits}, logits,
-                  mode, error, checkpoint, next, false);
+  return Sequence({.session = &session,
+                   .tokens = tokens,
+                   .targets = {},
+                   .selected = n_logits,
+                   .provisional = mode == ForwardMode::kVerify},
+                  logits, mode, error, checkpoint, next, false);
 }
 
-bool Executor::Sequence(const LaneRequest& request, float* logits,
-                        ForwardMode mode, std::string* error,
-                        PrefillCheckpoint* checkpoint,
+bool Executor::Sequence(LaneRequest request, float* logits, ForwardMode mode,
+                        std::string* error, PrefillCheckpoint* checkpoint,
                         std::span<const std::int32_t> next, bool scoring) {
+  const bool speculative = mode == ForwardMode::kVerify;
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   core::plan::LaneRows row;
   core::plan::PassFrame frame{std::span(&row, 1)};
-  if (!frame.Admit(std::span(&request, 1), pass_rows(), this,
-                   config().vocab_size, error))
+  const auto row_limit =
+      speculative ? std::min(options_.max_batch, options_.max_speculative)
+      : prefill_phase && !scoring ? pass_rows()
+                                  : options_.max_batch;
+  const auto output_limit =
+      scoring ? max_score_rows() : options_.max_logit_rows;
+  LaneRequest::Checkpoint boundary;
+  if (checkpoint) {
+    boundary = {checkpoint->source, checkpoint->state.get(),
+                checkpoint->tokens};
+    request.checkpoint = &boundary;
+  }
+  const auto requests = std::span<const LaneRequest>(&request, 1);
+  if (!frame.Admit(requests, {row_limit, output_limit, true, prefill_phase},
+                   this, config().vocab_size, error))
     return false;
   auto& session = *request.session;
   const auto n = frame.rows;
   const auto& c = config();
-  const bool speculative = mode == ForwardMode::kVerify;
   const bool wide = n > options_.max_batch;
   const bool detect = !scoring && Detects(session);
   const unsigned detect_rows = prefill_phase ? 1U : n;
-  if ((wide && (!prefill_phase || scoring)) ||
-      (speculative && n > options_.max_speculative) ||
-      frame.outputs > (scoring ? max_score_rows() : options_.max_logit_rows)) {
-    AssignError(error, "requested rows exceed the pass limit");
-    return false;
-  }
   if (detect)
     session.detect_scores_.reserve(std::size_t{detect_rows} * kDetectorColumns);
   if (scoring && !EnsureScoreBuffers(error))
     return false;
-  if (checkpoint &&
-      (!prefill_phase || checkpoint->source != &session ||
-       checkpoint->tokens > n ||
-       checkpoint->state->position_ != row.start + checkpoint->tokens ||
-       session.kvarn_ || session.kv_pool_)) {
-    AssignError(error, "prefill checkpoint does not match this pass");
-    return false;
-  }
   if (session.mtp_enabled_ && prefill_phase &&
       session.mtp_.position != row.start) {
     AssignError(error,
                 "MTP must consume the preceding frontier before prefill");
     return false;
   }
-  if (!CommitPendingSpeculation(session, error) ||
-      (speculative && !EnsureRollback(session, n - 1, error)))
-    return false;
-
   TargetWorkspace work{*this, nullptr, wide};
+  if (!frame.ResolvePending(requests, runtime_.programs().sequence,
+                            PrefixCommit::Pending{*this, error}) ||
+      (speculative && !session.rollback_.BeginWrite(session, n, n, error)))
+    return false;
   if (wide)
     UseRows(wide_s_, wide_extras_, wide_pass_rows_);
   const bool chain = gdn_chain_enabled_ && !prefill_phase && !checkpoint &&
                      n <= kRecurrentTileRows && !scoring;
-  if (!chain && !MaterializeGdn(session, error, MaterializeOn::kStream))
+  if (!chain && !session.chain_.BeginWrite(session, n, nullptr, error))
     return false;
-  if (chain) {
-    const std::lock_guard lock(session.chain_.mutex);
-    if (session.chain_.broken) {
-      AssignError(error,
-                  "a failed decode pass left the recurrent state inconsistent");
-      return false;
-    }
-  }
   session.BeforeAppend(false, n);
-  if (session.kvarn_ && !PlanKvarn(session, row.start, n, error))
+  if (session.kvarn_ &&
+      !session.kvarn_state_.BeginWrite(session, n, prefill_phase, error))
     return false;
-  const auto previous = session.ngram_;
-  if (c.ple_layer >= 0 &&
-      (!ngram_ || !PleFetch(session, request.tokens, speculative, error))) {
-    if (!ngram_)
-      AssignError(error, "n-gram table is not open");
-    session.ngram_ = previous;
+  NgramHistory next_ngram;
+  PleInput ple{*this, std::span(&next_ngram, 1)};
+  const bool has_ple = c.ple_layer >= 0;
+  if ((has_ple && !ple.Prepare(requests, frame, error, true)) ||
+      !frame.Stage(requests, control_host_, tokens_host_, score_targets_host_,
+                   speculative, error))
     return false;
-  }
-  try {
-    if (!frame.Stage(std::span(&request, 1), control_host_, tokens_host_,
-                     score_targets_host_, speculative, error)) {
-      session.ngram_ = previous;
-      return false;
-    }
-  } catch (...) {
-    session.ngram_ = previous;
-    throw;
-  }
-  unsigned first_slot = 0;
-  bool flush = false;
+  GdnChainWords words;
   if (chain) {
-    const std::lock_guard lock(session.chain_.mutex);
-    const auto& state = session.chain_;
-    flush = state.rows + n > kGdnChainRows;
-    first_slot = (state.start + state.rows) % kGdnChainSlots;
-    control_host_->gdn_chain = {state.start, state.rows, flush ? 1U : 0U,
-                                state.round};
+    // Snapshot protection above may have drained the chain.
+    if (!session.chain_.BeginWrite(session, n, &words, error))
+      return false;
+    control_host_->gdn_chain = words;
     work.dirty_chain = &session;
   }
 
@@ -798,7 +753,7 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
         if (!WaitPle(error))
           return false;
         if (prefill_phase && !next.empty())
-          PrefetchPle(session, next);
+          PrefetchPle(session, next_ngram, next);
         return true;
       },
       [&](bool prefix, auto&& body) {
@@ -811,7 +766,8 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
         return Run(session, key | (std::uint64_t{prefix} << 35), graph,
                    std::cref(playback), error, !prefix);
       });
-  if (!receipt || (session.kvarn_ && !FinishKvarn(session, error)))
+  if (!receipt ||
+      (session.kvarn_ && !session.kvarn_state_.Commit(session, error)))
     return false;
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
     // Catch up on this pass's hidden rows before publishing either frontier.
@@ -824,17 +780,10 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
     AssignError(error, "target submission is stale");
     return false;
   }
+  if (has_ple)
+    ple.Publish(session, 0);
   if (chain) {
-    const std::lock_guard lock(session.chain_.mutex);
-    auto& state = session.chain_;
-    if (flush) {
-      state.start = first_slot;
-      state.rows = 0;
-    }
-    state.rows += n;
-    state.round = (state.round & ~ChainSlots(first_slot, n)) |
-                  1U << ((first_slot + n - 1) % kGdnChainSlots);
-    state.speculative = speculative;
+    session.chain_.Commit(n, speculative, words);
     work.dirty_chain = nullptr;
   }
   if (session.dflash_taps_ && dflash_taps_) {
@@ -854,33 +803,6 @@ bool Executor::Sequence(const LaneRequest& request, float* logits,
 
   work.drain = false;
   return true;
-}
-
-bool Executor::CommitPendingSpeculation(Session& session,
-                                        std::string* error_msg) {
-  // A pending batch nobody rolled back keeps every token, as the in-place
-  // recurrence did before deferral.
-  const auto n = std::exchange(session.spec_tokens_, 0U);
-  {
-    // A chained batch's rows are already in the chain.
-    const std::lock_guard lock(session.chain_.mutex);
-    if (std::exchange(session.chain_.speculative, false))
-      return true;
-    // A failed chained verification left no records to commit.
-    if (session.chain_.broken) {
-      AssignError(error_msg,
-                  "a failed decode pass left the recurrent state inconsistent");
-      return false;
-    }
-  }
-  if (!n)
-    return true;
-  PrefixCommit commit{*this, session, n, n, false, error_msg};
-  if (runtime_.programs().sequence.state_plan().Keep(&commit))
-    return true;
-  const std::lock_guard lock(session.chain_.mutex);
-  session.chain_.broken = true;
-  return false;
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
