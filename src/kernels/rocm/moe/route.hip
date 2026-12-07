@@ -44,28 +44,26 @@ __device__ void Select(const float* logits, unsigned stride, int* ids,
   if (threadIdx.x >= 32)
     return;
   const unsigned lane = threadIdx.x;
-  // NaN marks lanes that cannot win. An unused expert with an undefined
-  // score can still win a bottom-ranked tie by its ID, at weight zero.
-  constexpr float excluded = __builtin_nanf("");
   float rank[Capacity / 32];
 #pragma unroll
   for (unsigned j = 0; j < Capacity / 32; ++j) {
-    const unsigned e = lane + 32 * j;
-    rank[j] = e < experts ? fmaxf(scores[e] + (Sigmoid && bias ? bias[e] : 0.f),
-                                  -INFINITY)
-                          : excluded;
+    unsigned e = lane + 32 * j;
+    rank[j] =
+        e < experts ? scores[e] + (Sigmoid && bias ? bias[e] : 0.f) : -INFINITY;
   }
   const auto base = std::size_t(token) * used;
   float sum = 0.f;
+  unsigned selected = 0;
   for (unsigned s = 0; s < used; ++s) {
     float best = -INFINITY;
     unsigned id = ~0u;
 #pragma unroll
     for (unsigned j = 0; j < Capacity / 32; ++j) {
-      const float r = rank[j];
-      if (r > best || (r == best && id == ~0u)) {
+      unsigned e = lane + 32 * j;
+      float r = rank[j];
+      if (e < experts && r > best) {
         best = r;
-        id = lane + 32 * j;
+        id = e;
       }
     }
 #pragma unroll
@@ -77,15 +75,29 @@ __device__ void Select(const float* logits, unsigned stride, int* ids,
         id = i;
       }
     }
-    const float weight = best == -INFINITY ? 0.f : scores[id];
+    float weight = 0;
+    if (id == ~0u) {
+      // An undefined score cannot select an out-of-range ID. Marked slots
+      // are excluded even when all probabilities are nonfinite.
+#pragma unroll
+      for (unsigned j = 0; j < Capacity / 32; ++j) {
+        unsigned e = lane + 32 * j;
+        if (e < experts && !(selected & (1u << j)))
+          id = min(id, e);
+      }
+#pragma unroll
+      for (int d = 16; d; d >>= 1)
+        id = min(id, XorLane(id, d));
+    } else
+      weight = scores[id];
     if (!lane)
       ids[base + s] = int(id);
     if (lane == s % 32)
       weights[base + s] = weight;
-#pragma unroll
-    for (unsigned j = 0; j < Capacity / 32; ++j)
-      if (lane + 32 * j == id)
-        rank[j] = excluded;
+    if (lane == id % 32) {
+      rank[id / 32] = -INFINITY;
+      selected |= 1u << (id / 32);
+    }
     sum += weight;
   }
   const float denom = Sigmoid ? sum + 1e-20f : fmaxf(sum, 6.103515625e-5f);
