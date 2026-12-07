@@ -6568,3 +6568,26 @@ pre-existing 256 × 128 plain-weight variants. One shared K16 contraction
 loop and the weight-first LDS layout restored 228/229/228 VGPR and zero
 scratch on those variants. In the final code objects, attention, HC mix,
 and recurrent projection use 229/196/196 VGPR with zero scratch and spills.
+
+### 2026-12-07 — Grouped GGML decode GEMV
+
+Reported serialized 27B UD-Q4_K_XL trace (`bench -p 16 -n 128`):
+1700ab736 at 12.1 tok/s, 67780be2c at 10.3 tok/s. The three earlier
+SwiGLU, recurrent-input and QKV kernels total 16,512 launches (8,256,
+6,192 and 2,064), matching the shared RowGemm count. These projections
+already had one launch per group. Keep the decoder plan and address the
+shared kernel body.
+
+Compared with the 67780be2c code objects, binding each group's matrix
+before the dot and selecting the format outside the K loop reduced
+gfx1151 VGPRs from 97 to 70 for SwiGLU and from 97 to 84 for one-token
+QKV and recurrent input. The four-token grouped form uses 88. Pairing
+the two nibbles of Q4_K and Q5_K consumes each 16-byte low strip once
+per output row. The memory controller may already coalesce duplicate
+requests, so this is an instruction-side reduction. Unrolling both
+halves increased mapped F32 Q4_K/Q5_K VGPRs from 51/55 to 88/79.
+The sequential half loop uses 50/56 with no scratch or spills.
+Host execution of 770 wave row dots across all 11 formats, plus mixed
+grouped projections and SwiGLU, passed the existing F32 oracle bound.
+GPU timing, achieved bandwidth and Flash-Next non-regression remain
+to be measured.

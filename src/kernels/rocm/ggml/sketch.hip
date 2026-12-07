@@ -115,8 +115,7 @@ __global__ void Rescore(const void* weights, const float* x, float* scores,
       __uint_as_float(ordered ^ (ordered >> 31 ? 0x80000000U : ~0U));
   float score = -INFINITY;
   if (ordered && scores[row] >= best - margin)
-    score = QuantWarpBlockDot(core::GgmlType::kQ4_K, weights, row, x, k, lane,
-                              0, 1);
+    score = QuantWarpBlockDot<core::GgmlType::kQ4_K>(weights, row, x, k, lane);
   if (lane == 0)
     scores[row] = score;
 }

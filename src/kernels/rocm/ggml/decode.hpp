@@ -387,6 +387,36 @@ __device__ inline void DecodeFiveBitRow(const Block& block, unsigned half,
   }
 }
 
+template<bool SharedScales, class Block>
+__device__ inline void DecodeAffineSub16(const Block& block, unsigned sb32,
+                                         const std::uint32_t (&low)[4],
+                                         const std::uint32_t (&high)[4],
+                                         QuantSub16& out) {
+  const unsigned shift = (sb32 & 1U) * 4;
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    out.w[i] = (low[i] >> shift) & 0x0F0F0F0FU;
+    if constexpr (std::is_same_v<Block, Q5KBlock>)
+      out.w[i] |= ((high[i] >> sb32) & 0x01010101U) << 4;
+  }
+  std::uint8_t scale, minimum;
+  GetQKScaleMin<SharedScales>(sb32, block.scales, scale, minimum);
+  out.scale = __half2float(block.d) * static_cast<float>(scale);
+  out.offset = __half2float(block.dmin) * static_cast<float>(minimum);
+}
+
+template<bool SharedScales, class Block>
+__device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
+                                         QuantSub16& out) {
+  const auto& block = static_cast<const Block*>(row)[sub16 / 16];
+  const unsigned sb32 = (sub16 / 2) % 8, lane = (sub16 % 2) * 16;
+  std::uint32_t low[4], high[4];
+  LoadQuantWords16(block.qs + (sb32 / 2) * 32 + lane, low);
+  if constexpr (std::is_same_v<Block, Q5KBlock>)
+    LoadQuantWords16(block.qh + lane, high);
+  DecodeAffineSub16<SharedScales>(block, sb32, low, high, out);
+}
+
 template<bool SharedScales = false, class Format>
 __device__ inline void DecodeQuantSub16(Format type,
                                         const void* __restrict__ row,
@@ -418,48 +448,12 @@ __device__ inline void DecodeQuantSub16(Format type,
       out.scale = __half2float(blk.d);
       return;
     }
-    case core::GgmlType::kQ4_K: {
-      const auto& blk = static_cast<const Q4KBlock*>(row)[sub16 / 16];
-      const std::size_t sb32 = (sub16 / 2) % 8;
-      const std::size_t base = ((sb32 / 2) * 32) + ((sub16 % 2) * 16);
-      const unsigned shift = 4U * static_cast<unsigned>(sb32 & 1U);
-      std::uint32_t packed[4];
-      LoadQuantWords16(blk.qs + base, packed);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        out.w[i] = (packed[i] >> shift) & 0x0F0F0F0FU;
-      }
-      std::uint8_t sc = 0;
-      std::uint8_t m = 0;
-      GetQKScaleMin<SharedScales>(sb32, blk.scales, sc, m);
-      out.scale = __half2float(blk.d) * static_cast<float>(sc);
-      out.offset = __half2float(blk.dmin) * static_cast<float>(m);
+    case core::GgmlType::kQ4_K:
+      DecodeAffineSub16<SharedScales, Q4KBlock>(row, sub16, out);
       return;
-    }
-    case core::GgmlType::kQ5_K: {
-      const auto& blk = static_cast<const Q5KBlock*>(row)[sub16 / 16];
-      const std::size_t sb32 = (sub16 / 2) % 8;
-      const std::size_t lane0 = (sub16 % 2) * 16;
-      const std::size_t base = ((sb32 / 2) * 32) + lane0;
-      const unsigned shift = ((sb32 % 2) == 0) ? 0U : 4U;
-      std::uint32_t packed[4];
-      std::uint32_t high[4];
-      LoadQuantWords16(blk.qs + base, packed);
-      LoadQuantWords16(blk.qh + lane0, high);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const std::uint32_t low = (packed[i] >> shift) & 0x0F0F0F0FU;
-        const std::uint32_t bit =
-            (high[i] >> static_cast<unsigned>(sb32)) & 0x01010101U;
-        out.w[i] = low | (bit << 4U);
-      }
-      std::uint8_t sc = 0;
-      std::uint8_t m = 0;
-      GetQKScaleMin<SharedScales>(sb32, blk.scales, sc, m);
-      out.scale = __half2float(blk.d) * static_cast<float>(sc);
-      out.offset = __half2float(blk.dmin) * static_cast<float>(m);
+    case core::GgmlType::kQ5_K:
+      DecodeAffineSub16<SharedScales, Q5KBlock>(row, sub16, out);
       return;
-    }
     case core::GgmlType::kQ6_K: {
       const auto& blk = static_cast<const Q6KBlock*>(row)[sub16 / 16];
       const std::size_t sb32 = (sub16 / 2) % 8;
@@ -597,74 +591,74 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
   return (sub.scale * static_cast<float>(sub.q[index % 16])) - sub.offset;
 }
 
-/// True when `type` is decoded through DecodeQuantSub16 rather than one of the
-/// hand-rolled per-type branches in QuantWarpBlockDot.
-__device__ inline bool IsSub16DecodedQuant(core::GgmlType t) noexcept {
-  return t == core::GgmlType::kQ5_0 || t == core::GgmlType::kQ5_1 ||
-         t == core::GgmlType::kQ4_K || t == core::GgmlType::kQ5_K ||
-         t == core::GgmlType::kQ6_K || t == core::GgmlType::kQ3_K ||
-         t == core::GgmlType::kIQ4_NL || t == core::GgmlType::kIQ4_XS ||
-         t == core::GgmlType::kIQ3_S;
+template<bool Affine, class X>
+__device__ inline float Sub16Dot(const QuantSub16& weight, const X* x) {
+  float dot = 0, sum = 0;
+#pragma unroll
+  for (unsigned j = 0; j < 16; ++j) {
+    const float v = static_cast<float>(x[j]);
+    dot += static_cast<float>(weight.q[j]) * v;
+    if constexpr (Affine)
+      sum += v;
+  }
+  if constexpr (Affine)
+    return weight.scale * dot - weight.offset * sum;
+  return weight.scale * dot;
 }
 
-// Warp i sums its assigned blocks. Lane 0 receives the partial row dot.
-template<typename TX, class Format>
-__device__ inline float QuantWarpBlockDot(
-    Format type, const void* __restrict__ base, std::size_t row_idx,
-    const TX* __restrict__ x, std::size_t K, std::size_t lane_id,
-    std::size_t warp_id, std::size_t num_warps) {
-  const std::size_t qk = QuantBlockQK(type);
-  const std::size_t block_bytes = QuantBlockBytes(type);
-  const char* row =
-      static_cast<const char*>(base) + (row_idx * (K / qk * block_bytes));
-  const std::size_t num_blocks = K / qk;
-  const std::size_t chunk = (num_blocks + num_warps - 1) / num_warps;
-  const std::size_t b0 = warp_id * chunk;
-  const std::size_t b1 = (b0 + chunk < num_blocks) ? (b0 + chunk) : num_blocks;
-  float sumf = 0.0F;
-  switch (type) {
-    case core::GgmlType::kQ8_0:
-      sumf = Q8BlockLaneDot(base, row_idx, x, K, lane_id, warp_id, num_warps);
-      break;
-    case core::GgmlType::kQ8_K: {
-      const auto* row_blocks = reinterpret_cast<const Q8KBlock*>(row);
-      for (std::size_t b = b0; b < b1; ++b) {
-        sumf += Q8KBlockPartial(row_blocks[b], x + b * kQ8KBlockSize, lane_id);
-      }
-      for (int off = 16; off > 0; off >>= 1)
-        sumf += __shfl_xor(sumf, off, 32);
-      break;
-    }
-    default: {
-      // Each lane consumes packed adjacent codes with one scale per K16.
-      if (!IsSub16DecodedQuant(type)) {
-        break;
-      }
-      const std::size_t s0 = b0 * (qk / 16);
-      const std::size_t s1 = b1 * (qk / 16);
-      QuantSub16 sub;
-      for (std::size_t sb = s0 + lane_id; sb < s1; sb += 32) {
-        DecodeQuantSub16(type, row, sb, sub);
-        const TX* xb = x + (sb * 16);
-        float dot = 0.0F;
-        float xsum = 0.0F;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          const float xv = static_cast<float>(xb[j]);
-          dot += static_cast<float>(sub.q[j]) * xv;
-          xsum += xv;
+// One wave owns the entire row. Keep the format out of the K loop, including
+// for mixed-format groups, so its scales and byte extraction are constants.
+template<core::GgmlType Type, class X>
+__device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
+                                          const X* x, unsigned k,
+                                          unsigned lane) {
+  using core::GgmlType;
+  if constexpr (Type == GgmlType::kQ8_0) {
+    return Q8BlockLaneDot(base, row_idx, x, k, lane);
+  } else {
+    const auto* row =
+        static_cast<const char*>(base) + row_idx * QuantRowBytes(Type, k);
+    float sum = 0;
+    if constexpr (Type == GgmlType::kQ8_K) {
+      const auto* blocks = reinterpret_cast<const Q8KBlock*>(row);
+      for (unsigned b = 0; b < k / kQ8KBlockSize; ++b)
+        sum += Q8KBlockPartial(blocks[b], x + b * kQ8KBlockSize, lane);
+    } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
+      using Block =
+          std::conditional_t<Type == GgmlType::kQ4_K, Q4KBlock, Q5KBlock>;
+      const auto* blocks = reinterpret_cast<const Block*>(row);
+      // Each lane consumes both nibbles of one 16-byte strip. Its two
+      // logical segments are 32 elements apart and have independent scales.
+      const unsigned strips = (k / kQ4KBlockSize) * (kQ4KBlockSize / 32);
+      for (unsigned strip = lane; strip < strips; strip += 32) {
+        const auto& block = blocks[strip / 8];
+        const unsigned sub = strip % 8, sb32 = (sub / 2) * 2;
+        std::uint32_t low[4], high[4];
+        LoadQuantWords16(block.qs + sub * 16, low);
+        if constexpr (Type == GgmlType::kQ5_K)
+          LoadQuantWords16(block.qh + (sub % 2) * 16, high);
+        const X* input = x + (strip * 2 - sub % 2) * 16;
+        QuantSub16 weight;
+#pragma unroll 1
+        for (unsigned half = 0; half < 2; ++half) {
+          DecodeAffineSub16<false>(block, sb32 + half, low, high, weight);
+          sum += Sub16Dot<true>(weight, input + half * 32);
         }
-        sumf += (sub.scale * dot) - (sub.offset * xsum);
       }
-      for (int off = 16; off > 0; off >>= 1) {
-        sumf += __shfl_xor(sumf, off);
+    } else {
+      constexpr unsigned block = QuantBlockQK(Type);
+      const unsigned subs = (k / block) * (block / 16);
+      for (unsigned sub = lane; sub < subs; sub += 32) {
+        QuantSub16 weight;
+        DecodeQuantSub16(Type, row, sub, weight);
+        sum += Sub16Dot<Type == GgmlType::kQ5_1>(weight, x + sub * 16);
       }
-      break;
     }
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+      sum += __shfl_xor(sum, off, 32);
+    return sum;
   }
-  if (lane_id != 0)
-    return 0.0F;
-  return sumf;
 }
 
 }  // namespace gufo::hip

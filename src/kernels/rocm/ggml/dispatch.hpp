@@ -4,7 +4,7 @@
 
 namespace gufo::hip::ggml {
 template<class Function>
-bool VisitFormat(core::GgmlType type, Function&& run) {
+__host__ __device__ bool VisitFormat(core::GgmlType type, Function&& run) {
   using Type = core::GgmlType;
   switch (type) {
     case Type::kQ8_0:

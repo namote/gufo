@@ -71,10 +71,10 @@ template<class X>
 struct DirectRows {
   const X* x;
   template<class Format>
-  __device__ float Dot(Format type, const void* w, std::size_t row, unsigned k,
+  __device__ float Dot(Format, const void* w, std::size_t row, unsigned k,
                        unsigned token, std::size_t ldx) const {
-    return QuantWarpBlockDot(type, w, row, x + std::size_t(token) * ldx, k,
-                             threadIdx.x % 32, 0, 1);
+    return QuantWarpBlockDot<Format{}>(w, row, x + std::size_t(token) * ldx, k,
+                                       threadIdx.x % 32);
   }
 };
 

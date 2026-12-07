@@ -2,6 +2,7 @@
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
+#include "src/kernels/rocm/ggml/dispatch.hpp"
 namespace gufo::hip::gemm {
 struct RowMatrix {
   const void* weight;
@@ -26,10 +27,13 @@ struct RowMatrix {
                 sums);
         break;
       default:
-        for (unsigned t = 0; t < count; ++t)
-          sums[t] =
-              QuantWarpBlockDot(type, weight, row, input + std::size_t(t) * k,
-                                k, threadIdx.x % 32, 0, 1);
+        if (!ggml::VisitFormat(type, [&]<core::GgmlType Format>() {
+              for (unsigned t = 0; t < count; ++t)
+                sums[t] = QuantWarpBlockDot<Format>(weight, row,
+                                                    input + std::size_t(t) * k,
+                                                    k, threadIdx.x % 32);
+            }))
+          __builtin_trap();
     }
   }
 };
@@ -40,18 +44,22 @@ struct RowGroup {
   template<unsigned Tokens>
   __device__ void Project(unsigned row, unsigned first, unsigned count,
                           unsigned k) const {
+    RowMatrix selected{};
     for (const auto& matrix : matrices) {
       if (row < matrix.rows) {
-        float sums[Tokens];
-        matrix.Dots(input + std::size_t(first) * k, row, count, k, sums);
-        if (threadIdx.x % 32 == 0)
-          for (unsigned t = 0; t < count; ++t)
-            matrix.output[(std::size_t(first) + t) * matrix.rows + row] =
-                sums[t];
-        return;
+        selected = matrix;
+        break;
       }
       row -= matrix.rows;
     }
+    if (!selected.rows)
+      return;
+    float sums[Tokens];
+    selected.Dots(input + std::size_t(first) * k, row, count, k, sums);
+    if (threadIdx.x % 32 == 0)
+      for (unsigned t = 0; t < count; ++t)
+        selected.output[(std::size_t(first) + t) * selected.rows + row] =
+            sums[t];
   }
 };
 struct SwiGluRows {
