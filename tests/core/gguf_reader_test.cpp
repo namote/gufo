@@ -17,6 +17,7 @@
 
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/weights/gguf_binder.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 namespace {
@@ -756,6 +757,16 @@ void TestNativeTensorStorage() {
              location->available_bytes == 32 &&
              *static_cast<const std::uint8_t*>(scale->data) == 2,
          "native region owns the payload");
+
+  const auto f32 = [](GgmlType type) { return type == GgmlType::kF32; };
+  weights::GgufBinder binder(moved, &error);
+  Expect(binder.FindElements("optional_bias", 1, f32, false) == nullptr &&
+             binder.ok(),
+         "an absent optional vector keeps the binding valid");
+  Expect(binder.FindElements("scale", 1, f32, false) == scale && binder.ok(),
+         "a present optional vector binds its payload");
+  Expect(binder.FindElements("scale", 2, f32, false) == nullptr && !binder.ok(),
+         "a present optional vector still requires its declared extent");
 }
 
 }  // namespace

@@ -60,8 +60,8 @@ public:
   // flat array, but still requires the exact number of elements.
   template<class Accepts>
   const GgufTensorInfo* FindElements(std::string_view name, std::uint64_t count,
-                                     Accepts accepts) {
-    const auto* tensor = Lookup(name, true, accepts);
+                                     Accepts accepts, bool required = true) {
+    const auto* tensor = Lookup(name, required, accepts);
     if (tensor && tensor->ElementCount() != count) {
       Fail("tensor " + std::string(name) + " has the wrong element count");
       return nullptr;

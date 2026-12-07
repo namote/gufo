@@ -16,6 +16,7 @@
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/gguf_binder.hpp"
+#include "src/families/decoder/definition.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/projection.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
@@ -41,11 +42,10 @@ using core::GgufTensorInfo;
 
 constexpr int kE = dsp::kEmbd;
 
-const GgufTensorInfo& RequireDraftTensor(const GgufReader& file,
+const GgufTensorInfo& RequireDraftTensor(core::weights::GgufBinder& binder,
+                                         const std::string& error,
                                          std::string_view name, GgmlType type,
                                          uint64_t count, uint64_t columns = 0) {
-  std::string error;
-  core::weights::GgufBinder binder(file, &error);
   const auto accepts = [type](GgmlType stored) { return type == stored; };
   const std::array dims{columns, columns ? count / columns : 0};
   const auto* tensor = columns ? binder.Find(name, dims, accepts)
@@ -573,7 +573,8 @@ struct Drafter::Impl {
 
   // Keep the published vocabulary subset sorted by token ID for the coupled
   // categorical draw. At equal dictionary norm the smaller token ID wins.
-  size_t LoadHead(const GgufReader& file) {
+  size_t LoadHead(const GgufTensorInfo& dictionary,
+                  const GgufTensorInfo& bias) {
     using namespace dsp;
     const int vocab = target.vocab;
     head_rows = std::min(vocab, kProposalVocabularyRows);
@@ -596,11 +597,6 @@ struct Drafter::Impl {
       GatherQ8Rows(nullptr, target.output, head_ids, head_rows, head);
       bytes += weight_bytes;
     }
-    const auto& dictionary =
-        RequireDraftTensor(file, "markov_w2.weight", GgmlType::kBF16,
-                           size_t(vocab) * kRank, kRank);
-    const auto& bias =
-        RequireDraftTensor(file, "markov_w2.bias", GgmlType::kF32, vocab);
     const auto* weight = static_cast<const uint16_t*>(dictionary.data);
     const auto* offset = static_cast<const float*>(bias.data);
     std::vector<uint16_t> selected(ids.size() * kRank);
@@ -675,18 +671,23 @@ struct Drafter::Impl {
       total.Add(bytes);
       return dest;
     };
+    core::weights::GgufBinder binder(file, &error);
     const auto f32 = [&](std::string_view name, size_t elements) {
-      const auto& t = RequireDraftTensor(file, name, GgmlType::kF32, elements);
+      const auto& t =
+          RequireDraftTensor(binder, error, name, GgmlType::kF32, elements);
       return static_cast<const float*>(place(t, t.type, 1, elements));
     };
     const auto bf = [&](std::string_view name, size_t rows, size_t columns) {
-      const auto& t = RequireDraftTensor(file, name, GgmlType::kBF16,
+      const auto& t = RequireDraftTensor(binder, error, name, GgmlType::kBF16,
                                          rows * columns, columns);
       return static_cast<const uint16_t*>(place(t, t.type, rows, columns));
     };
-    for (size_t l = 0; l < layer.size(); ++l) {
-      const auto prefix = "blk." + std::to_string(l) + ".";
-      auto& dest = layer[l];
+    constexpr families::decoder::Definition<families::decoder::Residual::Add,
+                                            families::decoder::Block::Dense>
+        graph{{kDraftLayers, 1}};
+    for (const auto [physical, slot] : graph.Slots()) {
+      const auto prefix = "blk." + std::to_string(physical) + ".";
+      auto& dest = layer[slot];
       dest.attn_norm = f32(prefix + "attn_norm.weight", kE);
       dest.ffn_norm = f32(prefix + "ffn_norm.weight", kE);
       dest.ctx_norm = f32(prefix + "ctx_norm.weight", kE);
@@ -695,15 +696,16 @@ struct Drafter::Impl {
       dest.k_ctx_norm = f32(prefix + "attn_k_ctx_norm.weight", kHead);
       for (const auto& spec : kDraftMatrices) {
         const auto& t =
-            RequireDraftTensor(file, prefix + std::string(spec.suffix), stored,
-                               spec.elements, spec.input_columns);
+            RequireDraftTensor(binder, error, prefix + std::string(spec.suffix),
+                               stored, spec.elements, spec.input_columns);
         dest.*spec.member =
             place(t, resident, spec.output_rows, spec.input_columns);
       }
     }
     // The checkpoint has one mask vector; the container repeats it per slot.
-    const auto& masks = RequireDraftTensor(
-        file, "mask_embd.weight", GgmlType::kF32, size_t(kBlock - 1) * kE, kE);
+    const auto& masks =
+        RequireDraftTensor(binder, error, "mask_embd.weight", GgmlType::kF32,
+                           size_t(kBlock - 1) * kE, kE);
     const auto* mask_rows = static_cast<const uint32_t*>(masks.data);
     if (!std::equal(mask_rows + kE, mask_rows + masks.ElementCount(),
                     mask_rows))
@@ -719,12 +721,17 @@ struct Drafter::Impl {
                             ? "blk." + std::to_string(j) + ".ctx_mix.weight"
                             : "markov_ctx_mix.weight";
       const auto& mix_weight =
-          RequireDraftTensor(file, name, GgmlType::kF32, kFeat);
+          RequireDraftTensor(binder, error, name, GgmlType::kF32, kFeat);
       std::copy_n(static_cast<const float*>(mix_weight.data), kFeat, alpha[j]);
     }
     if (!upload->Finish(&error))
       throw std::runtime_error(error);
-    total.Add(LoadHead(file));
+    const auto& dictionary =
+        RequireDraftTensor(binder, error, "markov_w2.weight", GgmlType::kBF16,
+                           std::size_t(target.vocab) * kRank, kRank);
+    const auto& bias = RequireDraftTensor(binder, error, "markov_w2.bias",
+                                          GgmlType::kF32, target.vocab);
+    total.Add(LoadHead(dictionary, bias));
     return total.bytes;
   }
 };

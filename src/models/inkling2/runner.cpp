@@ -197,6 +197,7 @@ public:
         durable_(durable),
         vision_(std::move(vision)),
         vision_identity_(std::move(vision_identity)),
+        vision_width_(engine_->config().n_embd),
         capacities_(engine_->capacities()),
         width_mode_(width_mode),
         batch_backoff_(capacities_.batch + 1),
@@ -661,7 +662,7 @@ public:
           continue;
         EnsureRows(*e);
         rows.push_back({join.destination, join.count,
-                        e->rows->device + join.source * kVisionDim});
+                        e->rows->device + join.source * vision_width_});
       }
     }
     const auto* cancel = yield.cancelled ? &yield : nullptr;
@@ -1868,7 +1869,6 @@ public:
 
 private:
   static constexpr std::size_t kMaxStepTokens = 4096;
-  static constexpr std::size_t kVisionDim = 2304;
   static constexpr int kLowDetailMaxSide = 512;
   static constexpr std::size_t kVisionScratchBytes = std::size_t{1} << 30;
 
@@ -1897,18 +1897,18 @@ private:
                          &r, &why))
       throw std::runtime_error("inkling2: image encoding failed: " + why);
     if (static_cast<std::size_t>(r.n_tokens) != e.count ||
-        r.dim != static_cast<int>(kVisionDim))
+        r.dim != static_cast<int>(vision_width_))
       throw std::logic_error(
           "inkling2: image encoder row count does not match the prompt");
     auto rows = std::make_shared<ImageRows>();
-    if (hipMalloc(&rows->device, e.count * kVisionDim * sizeof(float)) !=
+    if (hipMalloc(&rows->device, e.count * vision_width_ * sizeof(float)) !=
         hipSuccess) {
       rows->device = nullptr;
       throw std::runtime_error("inkling2: out of device memory for image rows");
     }
     rows->count = e.count;
     if (hipMemcpyAsync(rows->device, r.embd,
-                       e.count * kVisionDim * sizeof(float),
+                       e.count * vision_width_ * sizeof(float),
                        hipMemcpyDeviceToDevice, vision_stream_) != hipSuccess ||
         hipStreamSynchronize(vision_stream_) != hipSuccess)
       throw std::runtime_error("inkling2: image rows copy failed");
@@ -1924,6 +1924,7 @@ private:
   bool durable_;
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::string vision_identity_;
+  const std::uint32_t vision_width_;
   const core::Capacities capacities_;
   const core::speculative::WidthMode width_mode_;
   mutable std::mutex vision_mutex_;
@@ -2180,7 +2181,7 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
     std::string vision_identity;
     if (!options.vision_model_path.empty()) {
       vision = std::make_unique<vision::VisionEncoder>();
-      if (!vision->Load(options.vision_model_path, &why)) {
+      if (!vision->Load(options.vision_model_path, &why, false, cfg.n_embd)) {
         if (error)
           *error = "inkling2: mmproj " + options.vision_model_path + ": " + why;
         return nullptr;
