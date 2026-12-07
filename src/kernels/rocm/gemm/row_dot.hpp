@@ -31,11 +31,16 @@ __device__ __forceinline__ void ReadDotStrip(const T* row, unsigned col,
 // Grouped inputs reuse the loaded weight strips across their token rows.
 // Fused producers use short strips to issue more reads at the same time.
 template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
-         bool ChainAcrossStrips = Width == 4, class W, class X>
+         bool ChainAcrossStrips = Width == 4, bool Whole = false, class W,
+         class X>
 __device__ __forceinline__ void RowDots(const W* weights, const X* input,
                                         unsigned k, size_t stride,
                                         unsigned count, float (&sums)[Tokens]) {
   constexpr unsigned wave_strip = 32 * Width;
+  if constexpr (!Whole && Tokens == 1 && Strips > 1 && ChainAcrossStrips)
+    if (k % (Strips * wave_strip) == 0)
+      return RowDots<Tokens, Strips, Width, ChainAcrossStrips, true>(
+          weights, input, k, stride, count, sums);
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
@@ -43,8 +48,8 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
     W w[Strips][Width];
 #pragma unroll
     for (unsigned s = 0; s < Strips; ++s)
-      if (s == 0 || s * wave_strip < k - col)
-        ReadDotStrip(weights, col + s * wave_strip, k, w[s]);
+      if (Whole || s == 0 || s * wave_strip < k - col)
+        ReadDotStrip<W, Width, Whole>(weights, col + s * wave_strip, k, w[s]);
     for (unsigned tok = 0; tok < Tokens; ++tok) {
       if (tok >= count)
         break;
@@ -52,13 +57,13 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
       X values[Strips][Width];
 #pragma unroll
       for (unsigned s = 0; s < Strips; ++s)
-        if (s == 0 || s * wave_strip < k - col)
-          ReadDotStrip(x, col + s * wave_strip, k, values[s]);
+        if (Whole || s == 0 || s * wave_strip < k - col)
+          ReadDotStrip<X, Width, Whole>(x, col + s * wave_strip, k, values[s]);
       if constexpr (Strips > 1)
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (unsigned s = 0; s < Strips; ++s)
-        if (s == 0 || s * wave_strip < k - col) {
+        if (Whole || s == 0 || s * wave_strip < k - col) {
           if constexpr (ChainAcrossStrips)
             sums[tok] = DotStrip<Width>(w[s], values[s], sums[tok]);
           else

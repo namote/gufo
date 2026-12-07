@@ -7613,3 +7613,17 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   Reverted; the router select-CTA half stays. Normal tg128 after 10w:
   GGUF 30.02 → 30.60 (base 31.78), EXL3 29.39 → 29.20 (base 29.76) before
   this revert.
+
+### 10x Decode follow-up (host and gfx1151 ISA only)
+
+- **Router.** Singleton chained multi-strip dots with K divisible by the
+  tile span compile a complete tile from the shared RowDots body. Elsewhere
+  the body checks its strip bounds. Against the post-revert 10w binary, the
+  F16 router goes 8,568 → 9,272 B and 54 → 55 VGPRs. Its aligned loop issues
+  four b64 weight loads and four b128 input loads before vmcnt(3), matching
+  the winning loop from the 10w full-strip build. The old edit changed even
+  the single-strip F16 LinearRows compilation: 1,384 → 1,444 B for the
+  unsplit identity, and an aligned b128 weight read split into b16 plus
+  b64/b32/b16. All four singleton F16 LinearRows symbols in the Flash-Next
+  object match the post-revert control byte for byte with the new rule.
+  Estimated router saving 0.20 ms/token. Matched device timing is pending.

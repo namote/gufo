@@ -213,29 +213,23 @@ __launch_bounds__(kThreads) __global__
     }
   }
 }
-template<WeightType type, unsigned tokens>
-void LaunchRouterFused(const void* w, const float* x, float* logits,
-                       std::uint32_t m, std::uint32_t k, std::int32_t* ids,
-                       float* weights, std::uint32_t n_experts,
-                       std::uint32_t top_k, void* state, hipStream_t stream) {
-  constexpr std::uint32_t kRows = kThreads / 32;
-  const unsigned blocks = (m + kRows - 1) / kRows + tokens;
-  hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>), dim3(blocks),
-                     dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
-                     weights, n_experts, top_k, state, nullptr, 1.f);
-}
-
 template<WeightType type>
 void RouterFusedForType(const void* w, const float* x, float* logits,
                         std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                         std::int32_t* ids, float* weights,
                         std::uint32_t n_experts, std::uint32_t top_k,
                         void* state, hipStream_t stream) {
+  constexpr unsigned rows = kThreads / 32;
+  const dim3 grid((m + rows - 1) / rows + tokens);
+  const auto launch = [&]<unsigned N>() {
+    hipLaunchKernelGGL((RouterFusedKernel<type, N, 512>), grid, dim3(kThreads),
+                       0, stream, w, x, logits, m, k, ids, weights, n_experts,
+                       top_k, state, nullptr, 1.f);
+  };
   switch (tokens) {
-#define GUFO_ROUTER_FUSED(n)                                            \
-  case n:                                                               \
-    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
-                                      n_experts, top_k, state, stream)
+#define GUFO_ROUTER_FUSED(n) \
+  case n:                    \
+    return launch.template operator()<n>()
     GUFO_ROUTER_FUSED(1);
     GUFO_ROUTER_FUSED(2);
     GUFO_ROUTER_FUSED(3);
