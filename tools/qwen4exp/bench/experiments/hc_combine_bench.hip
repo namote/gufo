@@ -57,8 +57,7 @@ int main(int argc, char** argv) {
       [&] {
         hipLaunchKernelGGL(hc::HcCombineKernel<float>, dim3(tokens, streams),
                            dim3(hc::kThreads), 0, nullptr, res, out, inject,
-                           parts, gamma, xn, nullptr, hidden, streams, 1e-6F,
-                           nullptr);
+                           parts, gamma, xn, nullptr, hidden, streams, 1e-6F);
       },
       20);
   const float vec4 = TimeIt(

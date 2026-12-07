@@ -183,8 +183,7 @@ bool HcCombine(float* res, const float* block_out, const float* inject,
         "prefill kernel");
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
                      dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     nullptr);
+                     inject_parts, gamma, xn, nullptr, hidden, streams, eps);
   return false;
 }
 
@@ -195,10 +194,10 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
   if (gamma == nullptr || hidden % 32 != 0) {
     return false;
   }
-  hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
-                     dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     xn_q8);
+  hipLaunchKernelGGL((HcCombineKernel<float, HcNormPack::kRow>),
+                     dim3(n_tokens, streams), dim3(kThreads), 0, stream, res,
+                     block_out, inject, inject_parts, gamma, xn, xn_q8, hidden,
+                     streams, eps);
   return true;
 }
 
@@ -294,10 +293,10 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                        DeferredResidual{});
     return defer_w != nullptr;
   }
-  hipLaunchKernelGGL(HcCombineKernel<__half>, dim3(n_tokens, streams),
-                     dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, xn_q8, hidden, streams, eps,
-                     nullptr);
+  hipLaunchKernelGGL((HcCombineKernel<__half, HcNormPack::kTile>),
+                     dim3(n_tokens, streams), dim3(kThreads), 0, stream, res,
+                     block_out, inject, inject_parts, gamma, xn, xn_q8, hidden,
+                     streams, eps);
   return false;
 }
 

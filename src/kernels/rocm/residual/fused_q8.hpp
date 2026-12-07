@@ -85,9 +85,10 @@ __launch_bounds__(kThreads) __global__
     if (a.moe_out != nullptr) {
       FusedWait(&st->done[2], kTokens * kMoeChunks);
     }
-    CombineStream(a.res, a.block_out, a.inject, a.inject_parts, a.gamma, a.xn,
-                  nullptr, a.hidden, kFusedStreams, a.eps, a.xn_q8,
-                  u / kFusedStreams, u % kFusedStreams, shared);
+    CombineStream<HcNormPack::kRow>(
+        a.res, a.block_out, a.inject, a.inject_parts, a.gamma, a.xn, a.xn_q8,
+        a.hidden, kFusedStreams, a.eps, u / kFusedStreams, u % kFusedStreams,
+        shared);
     FusedDone(&st->done[0]);
   }
 

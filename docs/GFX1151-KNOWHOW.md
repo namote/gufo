@@ -6950,3 +6950,22 @@ accumulation order, one launch per projection, and the same tile classes.
 Measured on gfx1151 (serial Flash-Next GGUF pp2048 trace after preflight):
 RoutedF16Product 938 → 1,035 ms with K64 affine-weight staging, normal
 pp2048 1,693 → 1,612 tok/s. Reverted by the net-gain rule.
+
+### 10m HC combine output layout
+
+Claude's serial decode trace (P16/N64) puts c03 HcCombine at 49 → 91 ms
+over 6,144 launches and GGUF's fused mixer at 293 → 348 ms over 6,016
+launches (control `1700ab736`). The shared stream combine binds plain,
+row-Q8, or tiled-Q8 output at compile time. It also uses the block width
+passed by every launcher. All layouts retain their existing launch count,
+inject sum order, FP32 residual and norm arithmetic, and quantizer.
+
+The two-pointer kernel used 146 VGPRs for either float output layout. The
+locked ROCm 10.1 build uses 43 for plain float and 133 for float with row
+Q8. The fused singleton mixer uses 146 → 133. All four reports have zero
+scratch. A CPU check against the model's residual and grouped RMS formulas
+covered 2,760 streams, including ragged and wide rows and absent gamma.
+It checked the packing inputs and destination offsets with host stores.
+Projected c03 saving is 12 ms (about 2 µs across 6,144 launches).
+Compare the sum of the plain and row-Q8 kernels with the old float
+kernel. Device timing and model quality are pending.

@@ -353,17 +353,17 @@ struct InjectParts {
   }
 };
 
-/// grid (tokens, streams): one block owns one residual stream, so the
-/// grouped norm of the next mixer reduces over exactly its own elements.
-/// `XnT` is float for the reference route and __half for the F16 mixer
-/// input route; a non-null `xn_q8` also receives the norm quantized into
-/// the tiled Q8 layout (hidden % 32 == 0) for the W8A8 down projection.
-template<typename XnT>
-__device__ inline void CombineStream(
-    float* res, const float* block_out, const float* inject,
-    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
-    std::uint32_t hidden, std::uint32_t streams, float eps, void* xn_q8_1,
-    unsigned t, unsigned s, float* shared) {
+enum class HcNormPack { kNone, kRow, kTile };
+
+// One block owns one residual stream and its norm.
+template<HcNormPack Pack, typename XnT>
+__device__ inline void CombineStream(float* res, const float* block_out,
+                                     const float* inject,
+                                     std::uint32_t inject_parts,
+                                     const float* gamma, XnT* xn, void* xn_q8,
+                                     std::uint32_t hidden,
+                                     std::uint32_t streams, float eps,
+                                     unsigned t, unsigned s, float* shared) {
   const float* parts =
       inject + (static_cast<std::size_t>(t) * streams + s) * inject_parts;
   const std::size_t base = (static_cast<std::size_t>(t) * streams + s) * hidden;
@@ -373,29 +373,26 @@ __device__ inline void CombineStream(
       gamma ? gamma + static_cast<std::size_t>(s) * hidden : nullptr;
   const auto store = [&](unsigned i, float value) {
     xn[base + i] = static_cast<XnT>(value);
-    if (xn_q8_1)
-      QuantizeQ8_1Lane(value, xn_q8_1, base + i);
-    if (xn_q8)
-      StoreQ8PayloadLane(xn_q8, std::size_t(streams) * hidden / 32, t,
-                         (std::size_t(s) * hidden + i) / 32, i % 32,
-                         QuantizeQ8WaveLane(value));
+    if constexpr (Pack == HcNormPack::kRow) {
+      if (xn_q8)
+        QuantizeQ8_1Lane(value, xn_q8, base + i);
+    } else if constexpr (Pack == HcNormPack::kTile) {
+      if (xn_q8)
+        StoreQ8PayloadLane(xn_q8, std::size_t(streams) * hidden / 32, t,
+                           (std::size_t(s) * hidden + i) / 32, i % 32,
+                           QuantizeQ8WaveLane(value));
+    }
   };
-  // A row of up to kHeld elements per thread stays in registers between the
-  // two passes, every read issued up front (a strided loop of loads behind
-  // stores to `res` would wait out each one): the inject partials first, as
-  // the update needs their sum before any row element, then the row at
-  // clamped indices (a load under `i < hidden` is a branch of its own, and
-  // the compiler waits for it there). Lanes past `hidden` never use theirs.
-  // Same arithmetic, same order.
+  // Issue inject and clamped channel reads before updating the residual.
   constexpr std::uint32_t kHeld = kRegisterChunks;
-  if (hidden != 0 && hidden <= kHeld * blockDim.x) {
+  if (hidden != 0 && hidden <= kHeld * kThreads) {
     const InjectParts inject_sum(parts, inject_parts);
     float r[kHeld];
     float b[kHeld];
     float gv[kHeld];
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
-      const std::uint32_t i = threadIdx.x + c * blockDim.x;
+      const std::uint32_t i = threadIdx.x + c * kThreads;
       const std::uint32_t k = i < hidden ? i : hidden - 1;
       r[c] = dst[k];
       b[c] = src[k];
@@ -406,7 +403,7 @@ __device__ inline void CombineStream(
     float ss = 0.0f;
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
-      const std::uint32_t i = threadIdx.x + c * blockDim.x;
+      const std::uint32_t i = threadIdx.x + c * kThreads;
       if (i < hidden) {
         r[c] = r[c] + b[c] * w;
         dst[i] = r[c];
@@ -419,7 +416,7 @@ __device__ inline void CombineStream(
     const float scale = norm::InverseRms(ss, hidden, eps, shared);
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
-      const std::uint32_t i = threadIdx.x + c * blockDim.x;
+      const std::uint32_t i = threadIdx.x + c * kThreads;
       if (i < hidden)
         store(i, r[c] * scale * gv[c]);
     }
@@ -428,7 +425,7 @@ __device__ inline void CombineStream(
   const float w = 2.0f * SigmoidF(InjectParts(parts, inject_parts).Sum() /
                                   static_cast<float>(streams));
   float ss = 0.0f;
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads) {
     const float v = dst[i] + src[i] * w;
     dst[i] = v;
     ss += v * v;
@@ -437,21 +434,18 @@ __device__ inline void CombineStream(
     return;
   }
   const float scale = norm::InverseRms(ss, hidden, eps, shared);
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads)
     store(i, dst[i] * scale * g[i]);
 }
 
-template<typename XnT>
-__global__ void HcCombineKernel(float* res, const float* block_out,
-                                const float* inject, std::uint32_t inject_parts,
-                                const float* gamma, XnT* xn, void* xn_q8,
-                                std::uint32_t hidden, std::uint32_t streams,
-                                float eps, void* xn_q8_1) {
+template<typename XnT, HcNormPack Pack = HcNormPack::kNone>
+__global__ __launch_bounds__(kThreads) void HcCombineKernel(
+    float* res, const float* block_out, const float* inject,
+    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
+    std::uint32_t hidden, std::uint32_t streams, float eps) {
   __shared__ float shared[32];
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t s = blockIdx.y;
-  CombineStream(res, block_out, inject, inject_parts, gamma, xn, xn_q8, hidden,
-                streams, eps, xn_q8_1, t, s, shared);
+  CombineStream<Pack>(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+                      hidden, streams, eps, blockIdx.x, blockIdx.y, shared);
 }
 // Reads the weighted expert output directly into a lane's four channels.
 struct HalfExpertRows {
