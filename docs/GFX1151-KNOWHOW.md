@@ -6462,8 +6462,29 @@ For the shared 128-row routed half product, the pinned gfx1151 compiler emits
 56 → 21 loop global loads per K256 for paired Q4_K and 64 → 22 for single
 Q5_K, inclusive of 16 activation loads in each case. The weight loads fall
 from 40 → 5 and 48 → 6 respectively. Q5_1 and Q8_0 stay at four loads per
-K32 including activations. Against 01df2e583, the paired Q4_K and single
-Q5_K use 198 → 216 and 202 → 220 VGPRs at this step, with zero scratch and
-16 KiB LDS. The host check of all four quant formats agrees with independent
-F32 dequantization and dot products. GPU time and model quality were outside
-this compile-only experiment.
+K32 including activations. The host check of all four quant formats agrees
+with independent F32 dequantization and dot products. GPU time and model
+quality were outside this compile-only experiment.
+
+The final epilogue reuses the 16 KiB activation tile at 128 rows. On full
+tiles the ISA issues the following per-wave memory operations. The LDS
+column counts only reads and writes, and the gated path includes its F32
+gate loads. The K loop retains the grouped load counts above.
+
+| Output | Global before → after | LDS before → after |
+| --- | ---: | ---: |
+| Paired F16 | 128 → 8 | 0 → 68 |
+| Single F16 | 128 → 16 | 0 → 72 |
+| Single F32 | 128 → 32 | 0 → 48 |
+| Separate gate, F16 output | 192 → 32 | 0 → 48 |
+
+The full output chunks use 128-bit stores. The epilogues add 3, 5, 9 and 9
+barriers respectively for a full tile. The paired Q4_K uses 198 → 225 → 165
+VGPRs and single Q5_K uses 202 → 229 → 176 across 01df2e583, grouped weights
+and the final epilogue. All three builds use zero routed scratch. Host staging
+and scatter checks against F32 products cover all four output paths, row slabs,
+negative destinations, partial chunks and unaligned rows.
+
+An earlier revision changed the common decoder header and moved the existing
+mixed dense Q4_K/IQ4_XS spill from 8 to 12 bytes. Keeping the packed load with
+the routed consumer and reusing the common decoder restores the 8-byte result.

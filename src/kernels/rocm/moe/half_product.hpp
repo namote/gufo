@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
@@ -105,22 +106,65 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
           }
         }
       }
+      // Reuse both activation slots. Wider output tiles fit in row slabs.
+      const auto store = [&]<class Value, class Staged>() {
+        constexpr unsigned width = sizeof(uint4) / sizeof(Value);
+        constexpr unsigned chunks = block_cols / width;
+        constexpr unsigned slab_rows =
+            sizeof(activation) / (block_cols * sizeof(Staged));
+        static_assert(slab_rows % 2 == 0 && Rows % slab_rows == 0);
+        auto* stage = reinterpret_cast<unsigned char*>(&activation);
+        const unsigned col0 = blockIdx.x * block_cols;
+        const unsigned chunk_col = (tid % chunks) * width;
+        const unsigned dst_col = col0 + chunk_col;
 #pragma unroll
-      for (unsigned t = 0; t < panels; ++t) {
+        for (unsigned base = 0; base < Rows; base += slab_rows) {
+          if (base >= count)
+            break;
+          __syncthreads();
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
-          const unsigned row = t * 16 + i * 2 + lane / 16;
-          if (row < count) {
-            if constexpr (products == 2) {
-              const float up = XorLane(sums[t][i], 8);
-              if (product == 0 && col < channels)
-                out.Store(item.expert, first + row, col, sums[t][i], up);
-            } else if (col < channels) {
-              out.Store(item.expert, first + row, col, sums[t][i]);
+          for (unsigned r = 0; r < slab_rows; r += 2) {
+            const unsigned tile_row = base + r;
+            float value = sums[tile_row / 16][tile_row % 16 / 2];
+            float up = 0;
+            if constexpr (products == 2)
+              up = XorLane(value, 8);
+            if (product == 0) {
+              if constexpr (products == 2)
+                value = activation::GatedValue<true>(value, value) * up;
+              const Staged result = Staged(value);
+              const unsigned i =
+                  ((r + first_half) * block_cols + col - col0) * sizeof(Staged);
+              __builtin_memcpy(stage + i, &result, sizeof(result));
+            }
+          }
+          __syncthreads();
+          if (dst_col < channels) {
+            const unsigned valid = min(width, channels - dst_col);
+            const unsigned rows = min(slab_rows, count - base);
+            for (unsigned r = tid / chunks; r < rows; r += 256 / chunks) {
+              int dest = -1;
+              if (chunk_col == 0)
+                dest = out.dest[first + base + r];
+              dest = __shfl(dest, 0, chunks);
+              if (dest >= 0)
+                out.template StoreChunk<Value, Staged>(
+                    dest, dst_col,
+                    stage + (r * block_cols + chunk_col) * sizeof(Staged),
+                    valid);
             }
           }
         }
-      }
+        __syncthreads();
+      };
+      if constexpr (products == 2)
+        store.template operator()<_Float16, _Float16>();
+      else if (out.out)
+        store.template operator()<float, float>();
+      else if (out.gate)
+        store.template operator()<_Float16, float>();
+      else
+        store.template operator()<_Float16, _Float16>();
     }
   }
 }

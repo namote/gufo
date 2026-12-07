@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
@@ -89,13 +90,21 @@ struct Weights {
     return bank + col * QuantRowBytes(Type, k);
   }
   __device__ auto Fetch(const void* row, unsigned b, unsigned h) const {
-    if constexpr (Type == core::GgmlType::kQ8_0)
+    if constexpr (Type == core::GgmlType::kQ8_0) {
       return Q8HalfStrip<16>::Fetch(static_cast<const Q8_0Block*>(row)[b],
                                     h * 16);
-    else if constexpr (Type == core::GgmlType::kQ5_1)
-      return static_cast<const quant::block_q5_1*>(row)[b];
-    else
+    } else if constexpr (Type == core::GgmlType::kQ5_1) {
+      const auto& block = static_cast<const quant::block_q5_1*>(row)[b];
+      std::uint64_t header;
+      __builtin_memcpy(&header, &block, sizeof(header));
+      asm("" : "+v"(header));
+      quant::block_q5_1 raw;
+      __builtin_memcpy(&raw, &header, sizeof(header));
+      __builtin_memcpy(raw.low, block.low, sizeof(raw.low));
+      return raw;
+    } else {
       return KQuantGroup<Type>::Fetch(row, b, h);
+    }
   }
   __device__ HalfFragment Decode(const auto& raw, unsigned block,
                                  unsigned h) const {
@@ -124,21 +133,51 @@ struct Output {
   const float* gate;
   float* out;
   __half* half;
-  __device__ void Store(int, unsigned pos, unsigned col, float first,
-                        float up = 0) const {
-    if (dest[pos] < 0)
-      return;
-    const auto i = std::size_t(dest[pos]) * stride + col;
-    if (out) {
-      out[i] = first;
-      return;
+  template<class Value, class Staged>
+  __device__ void StoreChunk(int row, unsigned col, const unsigned char* src,
+                             unsigned valid) const {
+    constexpr unsigned width = sizeof(uint4) / sizeof(Value);
+    const auto i = std::size_t(row) * stride + col;
+    Value values[width];
+    src = static_cast<const unsigned char*>(__builtin_assume_aligned(src, 16));
+    if constexpr (std::is_same_v<Value, Staged>) {
+      __builtin_memcpy(values, src, sizeof(values));
+    } else {
+      Staged sums[width], gates[width]{};
+      __builtin_memcpy(sums, src, sizeof(sums));
+      if (valid == width) {
+        using GatePack = Staged __attribute__((ext_vector_type(width)));
+        GatePack packed;
+        __builtin_memcpy(&packed, gate + i, sizeof(packed));
+        // Keep the full vector load separate from scalar tail loads.
+        asm("" : "+v"(packed));
+        __builtin_memcpy(gates, &packed, sizeof(gates));
+      } else {
+#pragma unroll
+        for (unsigned j = 0; j < width - 1; ++j)
+          if (j < valid)
+            gates[j] = gate[i + j];
+      }
+#pragma unroll
+      for (unsigned j = 0; j < width; ++j)
+        values[j] =
+            Value(sums[j] * activation::GatedValue<true>(gates[j], gates[j]));
     }
-    float value = first;
-    if constexpr (Products == 2)
-      value = activation::GatedValue<true>(first, first) * up;
-    else if (gate)
-      value *= activation::GatedValue<true>(gate[i], gate[i]);
-    half[i] = __float2half(value);
+    auto* dst = reinterpret_cast<unsigned char*>(
+        std::is_same_v<Value, float> ? static_cast<void*>(out + i)
+                                     : static_cast<void*>(half + i));
+    if (valid == width) {
+      using Words = std::uint32_t __attribute__((ext_vector_type(4)));
+      auto packed = __builtin_bit_cast(Words, values);
+      if constexpr (!std::is_same_v<Value, Staged>)
+        asm("" : "+v"(packed));
+      __builtin_memcpy(dst, &packed, sizeof(packed));
+    } else {
+#pragma unroll
+      for (unsigned j = 0; j < width - 1; ++j)
+        if (j < valid)
+          __builtin_memcpy(dst + j * sizeof(Value), values + j, sizeof(Value));
+    }
   }
 };
 template<core::GgmlType T>
