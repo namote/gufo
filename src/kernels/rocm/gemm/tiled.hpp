@@ -258,8 +258,7 @@ __global__ __launch_bounds__(32 * RowWaves *
           if (at >= k)
             break;
           own = __builtin_bit_cast(RowHalves, next_lane_w.Decode());
-          if (at + 32 < k)
-            next_lane_w = fetch_lane_weight(at + 32);
+          next_lane_w = fetch_lane_weight(min(at + 32, k - 32));
           __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll

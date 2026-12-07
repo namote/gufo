@@ -23,8 +23,7 @@ struct Q8HalfTile : Output {
   }
   template<int Width>
   __device__ Q8HalfStrip<Width> FetchWeight(unsigned r, unsigned c) const {
-    return Q8HalfStrip<Width>::Fetch(Block(min(r, rows - 1), c), c % 32,
-                                     r < rows);
+    return Q8HalfStrip<Width>::Fetch(Block(min(r, rows - 1), c), c % 32);
   }
   __device__ uint4 Activation8(unsigned, unsigned t, unsigned c) const {
     uint4 strip;

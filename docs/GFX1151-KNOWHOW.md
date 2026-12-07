@@ -7283,3 +7283,26 @@ GGUF pp2048: RoutedF16Product 935 → 898 ms (Q4_K pair 519 → 486, Q5_1 down
 Making the routed activation prefetch a global load (offset from the kernel
 argument instead of a nullable pointer, so no flat_load) left the kernel at
 898 → 899 ms. Not kept.
+
+### 10r Q8 half tiles issue the next weight strip raw
+
+Pinned gfx1151 ISA versus `db2958e64`: the attention tile's inner K32
+step loaded the next scale at 0x8848, waited at 0x8860 for the inactive-row
+mask, and waited again at 0x8ab4 and 0x8ac0 for the loop-carried register
+copies before the first WMMA at 0x8c54. The next loads at 0x8828–0x8838
+now precede the first WMMA at 0x8b90 without a vector memory wait. Mix,
+convolution and the cooperative 256×128 Q8 weight-publish path show the
+same removal. The attention tile uses 231 → 230 VGPRs. All 11 Q8 half
+instances have unchanged LDS usage and zero scratch.
+
+Current output paths discard dummy channels or consume only complete live
+groups, so the address clamp supplies a raw in-bounds strip without masking
+its scale. The lane-owned loop rereads the final bounded strip once to keep
+the loaded registers at the loop edge. This adds one strip per wave-owned
+row, equivalent to 32/K of that tile's prior weight load requests. The
+alternative of keeping the guarded fetch with the raw scale kept the two
+waits for register copies. Both schedules use one launch. The CPU F32
+projection checks cover K32/64/96 and ragged tiles, with maximum relative
+L2 0.000241029. The existing `pq-cand` Flash-Next GGUF pp2048 trace
+attributes 756.46 ms to these Q8 tiles. A 1% saving would be about 8 ms;
+the estimate and production speed and quality still need device measurements.
