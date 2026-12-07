@@ -6591,3 +6591,14 @@ Host execution of 770 wave row dots across all 11 formats, plus mixed
 grouped projections and SwiGLU, passed the existing F32 oracle bound.
 GPU timing, achieved bandwidth and Flash-Next non-regression remain
 to be measured.
+
+The same trace reports RMSNorm 55 ms / 16,645 launches versus Normalize
+363 ms / 17,157. Plain F32 rows now skip the rotation, residual and
+conversion decisions and a redundant barrier on freshly allocated LDS.
+On the 32-item kernel the plain instance uses 71 VGPR and 51 SGPR versus
+72 and 62. The 64-item instance used 216 bytes of scratch and 184 VGPR.
+The streaming body now covers those wider rows and the resource check no
+longer flags that instance. Eight host RMSNorm cases passed at 1e-5.
+Fusing the next projection would repeat a 20 KiB RMS input read per CTA
+on this workload unless the whole grid shared a new synchronization
+mechanism. The launch count is unchanged. Timing was not remeasured.

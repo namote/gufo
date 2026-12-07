@@ -22,7 +22,7 @@ struct Rows {
 
 // Keep short rows in registers. With staged supplied the streaming variant
 // retains each input in LDS instead; very wide unrotated rows reread it.
-template<unsigned Cached = 0, class Read, class Store>
+template<unsigned Cached = 0, bool Reused = true, class Read, class Store>
 __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
                                 float* waves, Read read, Store store,
                                 float l2_floor = -1.F) {
@@ -45,7 +45,7 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
       energy = __fmaf_rn(v, v, energy);
     }
   }
-  const float total = attention::BlockSum(energy, waves);
+  const float total = attention::BlockSum<Reused>(energy, waves);
   float inv;
   if (l2_floor >= 0.F) {
     const float magnitude = fmaxf(sqrtf(total), l2_floor);
@@ -68,41 +68,44 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
   }
 }
 
-template<unsigned Cached, bool Q8 = false, bool StoreSum = false>
+template<unsigned Cached, bool Q8 = false, bool StoreSum = false,
+         bool Plain = false>
 __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
   const auto row = blockIdx.x;
   const auto base = row * rows.input_stride;
   const auto width = rows.width;
-  const auto* weight =
-      rows.weight ? rows.weight + (row % rows.weight_rows) * width : nullptr;
+  const auto* weight = !Plain && rows.weight
+                           ? rows.weight + (row % rows.weight_rows) * width
+                           : rows.weight;
   extern __shared__ float scratch[];
   __shared__ float waves[8];
   const auto read = [&](std::size_t c) {
-    return rows.residual
-               ? __fadd_rn(rows.input[base + c], rows.residual[base + c])
-               : rows.input[base + c];
+    const float input = rows.input[base + c];
+    if (!Plain && rows.residual)
+      return __fadd_rn(input, rows.residual[base + c]);
+    return input;
   };
   const auto store = [&](std::size_t c, float v) {
-    if (rows.output)
+    if (Plain || rows.output)
       rows.output[row * rows.output_stride + c] = v;
-    if (rows.half)
+    if (!Plain && rows.half)
       rows.half[row * width + c] = static_cast<_Float16>(v);
-    if (rows.bf16)
+    if (!Plain && rows.bf16)
       rows.bf16[row * width + c] = hip_bfloat16(v);
   };
-  float* staged = (Q8 || signs) ? scratch : nullptr;
-  NormalizeValues<Cached>(width, rows.epsilon, staged, waves, read,
-                          [&](std::size_t c, float raw, float unit) {
-                            if (rows.sum)
-                              rows.sum[base + c] = raw;
-                            const float v =
-                                weight ? __fmul_rn(unit, weight[c]) : unit;
-                            if (staged)
-                              staged[c] = v;
-                            else
-                              store(c, v);
-                          });
-  if (signs) {
+  float* staged = (!Plain && (Q8 || signs)) ? scratch : nullptr;
+  NormalizeValues<Cached, false>(
+      width, rows.epsilon, staged, waves, read,
+      [&](std::size_t c, float raw, float unit) {
+        if (!Plain && rows.sum)
+          rows.sum[base + c] = raw;
+        const float v = weight ? __fmul_rn(unit, weight[c]) : unit;
+        if (staged)
+          staged[c] = v;
+        else
+          store(c, v);
+      });
+  if (!Plain && signs) {
     __syncthreads();
     hadamard::RotateRowSegments<32>(scratch, width, signs, threadIdx.x,
                                     blockDim.x);
@@ -115,7 +118,7 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
       StoreQ8ActLane<StoreSum>(packed, gridDim.x, width / 32, row, c / 32,
                                c % 32, sample.scale, sample.code);
     }
-  } else if (signs) {
+  } else if (!Plain && signs) {
     for (std::size_t c = threadIdx.x; c < width; c += blockDim.x)
       store(c, scratch[c]);
   }
@@ -136,7 +139,11 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
   // Small batches can keep each thread's complete slice across the reduction.
   // Larger batches and widths use the streaming loop.
   const auto launch = [&]<unsigned Cached>() {
-    Normalize<Cached><<<rows, 256, lds, stream>>>(args, signs, nullptr);
+    if (out && !half && !bf16 && !signs && !residual && !sum && groups == 1)
+      Normalize<Cached, false, false, true>
+          <<<rows, 256, 0, stream>>>(args, nullptr, nullptr);
+    else
+      Normalize<Cached><<<rows, 256, lds, stream>>>(args, signs, nullptr);
   };
   const auto items = (dim + 255) / 256;
   if (items == 1)
@@ -145,8 +152,6 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
     launch.template operator()<16>();
   else if (rows <= 64 && items <= 32)
     launch.template operator()<32>();
-  else if (rows <= 64 && items <= 64)
-    launch.template operator()<64>();
   else
     launch.template operator()<0>();
 }
