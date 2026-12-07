@@ -293,14 +293,6 @@ Matrix VaeMid(Runtime& rt, const Matrix& x, int height, int width,
   return VaeResidual(rt, h, height, width, p + ".resnets.1", weights);
 }
 
-std::array<float, 64> VaeConstants(const Weights& weights, const char* key) {
-  std::array<float, 64> values;
-  const auto& items = weights.VaeConfig().find(key)->items();
-  for (int i = 0; i < 64; ++i)
-    values[i] = static_cast<float>(items[i].as_double());
-  return values;
-}
-
 Matrix EncodeVae(Runtime& rt, const Weights& weights, const Image& image,
                  const CancellationCheck& cancelled, const Observer& observer) {
   std::vector<float> input(image.rgba.size());
@@ -335,8 +327,7 @@ Matrix EncodeVae(Runtime& rt, const Weights& weights, const Image& image,
               height, width, "vae.encoder.conv_out");
   x = rt.Conv(x, height, width, "vae.quant_conv", 1, 0);
   x = rt.Columns(x, 0, 64);
-  x = rt.LatentScale(x, VaeConstants(weights, "latents_mean"),
-                     VaeConstants(weights, "latents_std"), true);
+  x = rt.LatentScale(x, weights.LatentMean(), weights.LatentDeviation(), true);
   rt.Observe(observer, "vae.encoded", x);
   return x;
 }
@@ -344,8 +335,8 @@ Matrix EncodeVae(Runtime& rt, const Weights& weights, const Image& image,
 Image DecodeVae(Runtime& rt, const Weights& weights, const Matrix& latent,
                 int height, int width, const CancellationCheck& cancelled,
                 const Observer& observer) {
-  auto x = rt.LatentScale(latent, VaeConstants(weights, "latents_mean"),
-                          VaeConstants(weights, "latents_std"), false);
+  auto x = rt.LatentScale(latent, weights.LatentMean(),
+                          weights.LatentDeviation(), false);
   x = rt.Conv(x, height, width, "vae.post_quant_conv", 1, 0);
   x = rt.Conv(x, height, width, "vae.decoder.conv_in");
   x = VaeMid(rt, x, height, width, "vae.decoder.mid_block", weights);

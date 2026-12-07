@@ -2,14 +2,12 @@
 
 #include <bit>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
-#include "src/core/json.hpp"
+#include "src/core/config_schema.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/safetensors_reader.hpp"
 
@@ -27,17 +25,7 @@ namespace {
 }
 
 json::Value ReadJson(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    Fail("cannot read " + path.string());
-  }
-  std::ostringstream text;
-  text << in.rdbuf();
-  try {
-    return json::parse(text.str());
-  } catch (const std::exception& error) {
-    Fail(path.string() + ": " + error.what());
-  }
+  return json::parse_file(path, SIZE_MAX, json::ParseMode::kUtf8);
 }
 
 DType ParseDType(const std::string& name) {
@@ -87,27 +75,79 @@ std::int64_t Integer(const json::Value& value, const std::string& what) {
 
 QuantizationConfig ParseConfig(const json::Value& config,
                                const std::filesystem::path& path) {
-  const json::Value* q = config.find("quantization_config");
-  if (q == nullptr) {
-    if (const json::Value* text = config.find("text_config")) {
-      q = text->find("quantization_config");
-    }
-  }
+  constexpr char key[] = "quantization_config";
+  const auto* text = config.find("text_config");
+  const auto* nested = text ? text->find(key) : nullptr;
+  const auto* q = config.find(key);
+  if (q && nested)
+    Fail("duplicate quantization_config");
+  if (!q)
+    q = nested;
   if (q == nullptr || !q->is_object()) {
     Fail(path.string() + " has no quantization_config");
   }
+  using namespace gufo::config;
+  Object schema(*q);
   QuantizationConfig out;
-  out.quant_method = q->member_str("quant_method");
-  if (out.quant_method != "exl3") {
-    Fail(path.string() + ": quant_method is \"" + out.quant_method +
-         "\", not \"exl3\"");
+  out.quant_method = schema.Member("quant_method").require_string();
+  if (out.quant_method != "exl3")
+    Fail(path.string() + ": unsupported quantization method " +
+         out.quant_method);
+  const auto string = [&](const char* key) {
+    const auto* v = schema.find(key);
+    return v ? v->require_string() : std::string{};
+  };
+  out.version = string("version");
+  out.codebook = string("codebook");
+  out.out_scales = string("out_scales");
+  if (q->find("out_scales") && out.out_scales != "always" &&
+      out.out_scales != "never" && out.out_scales != "auto")
+    Fail("unknown output scale policy " + out.out_scales);
+  if (q->find("codebook") && out.codebook != "mul1" && out.codebook != "mcg" &&
+      out.codebook != "3inst")
+    Fail("unknown codebook " + out.codebook);
+  out.bits = schema.Optional(Field::Real("bits", 0));
+  out.head_bits =
+      static_cast<int>(schema.Optional(Field::Uint("head_bits", 0, INT32_MAX)));
+  out.mtp_bits =
+      static_cast<int>(schema.Optional(Field::Uint("mtp_bits", 0, INT32_MAX)));
+  schema.Optional(Field::Uint("vision_bits"));
+  for (auto key : {"vision_storage", "mtp_bits_mode"})
+    string(key);
+  if (schema.find("mtp_bits_legacy_default_only"))
+    schema.Boolean("mtp_bits_legacy_default_only");
+  if (const auto* v = schema.find("calibration")) {
+    Object calibration(*v);
+    for (auto key : {"rows", "cols", "max_columns", "total_tokens"})
+      if (const auto* count = calibration.find(key))
+        count->require_uint64();
+    for (auto key : {"format", "sha256", "tokenizer_sha256", "template_sha256"})
+      if (const auto* label = calibration.find(key))
+        label->require_string();
+    if (calibration.find("variable_length"))
+      calibration.Boolean("variable_length");
+    for (auto key : {"source_tokens", "length_counts"})
+      if (const auto* counts = calibration.find(key))
+        for (const auto& [name, count] : counts->require_object())
+          count.require_uint64();
+    calibration.CheckKeys();
   }
-  out.version = q->member_str("version");
-  out.bits = q->member_double("bits");
-  out.head_bits = static_cast<int>(q->member_double("head_bits"));
-  out.mtp_bits = static_cast<int>(q->member_double("mtp_bits"));
-  out.codebook = q->member_str("codebook");
-  out.out_scales = q->member_str("out_scales");
+  if (const auto* v = schema.find("mtp_calibration")) {
+    Object mtp(*v);
+    for (auto key :
+         {"rows", "source_tokens", "valid_pairs", "fc_hidden_H_count"})
+      if (const auto* count = mtp.find(key))
+        count->require_uint64();
+    for (auto key : {"semantics", "calibration_sha256",
+                     "completion_receipt_sha256", "quality_status"})
+      if (const auto* label = mtp.find(key))
+        label->require_string();
+    mtp.CheckKeys();
+  }
+  if (const auto* recipe = schema.find("mtp_bits_by_projection"))
+    for (const auto& [name, rate] : recipe->require_object())
+      CheckedNumber(rate, Field::Real("mtp_bits_by_projection", 0));
+  schema.CheckKeys();
   return out;
 }
 
@@ -148,13 +188,11 @@ Checkpoint& Checkpoint::operator=(Checkpoint&&) noexcept = default;
 Checkpoint::~Checkpoint() = default;
 
 bool Checkpoint::IsExl3(const std::filesystem::path& directory) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(directory / "config.json", ec)) {
-    return false;
-  }
+  const auto path = directory / "config.json";
   try {
-    const auto config = ReadJson(directory / "config.json");
-    ParseConfig(config, directory / "config.json");
+    if (!std::filesystem::is_regular_file(path))
+      return false;
+    ParseConfig(ReadJson(path), path);
     return true;
   } catch (const std::exception&) {
     return false;

@@ -18,8 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/config_schema.hpp"
 #include "src/core/hip/device_buffer.hpp"
-#include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/os_info.hpp"
@@ -373,25 +373,28 @@ bool ReadLatentNormalization(const ModelInventory& inventory,
     const json::Value config =
         json::parse_file(inventory.model_root() / "FL2VA/video_vae/config.json",
                          1U << 20U, json::ParseMode::kByteStrings64Bit);
-    const json::Value* mean_value = config.find("latents_mean");
-    const json::Value* std_value = config.find("latents_std");
-    if (mean_value == nullptr || std_value == nullptr ||
-        !mean_value->is_array() || !std_value->is_array() ||
-        mean_value->require_array().size() != mean->size() ||
-        std_value->require_array().size() != std->size()) {
-      throw std::runtime_error("latent normalization shape differs");
-    }
-    for (std::size_t index = 0; index < mean->size(); ++index) {
-      (*mean)[index] = static_cast<float>(
-          mean_value->require_array()[index].require_number());
-      (*std)[index] = static_cast<float>(
-          std_value->require_array()[index].require_number());
-      if (!std::isfinite((*mean)[index]) || !std::isfinite((*std)[index]) ||
-          (*std)[index] <= 0.0F) {
-        throw std::runtime_error(
-            "latent normalization contains invalid values");
-      }
-    }
+    config::Read(config, {},
+                 {{"_class_name", "MiniMaxH3VideoVAE"},
+                  "_diffusers_version",
+                  {"mode", "standalone"},
+                  "auto_map",
+                  "source_path",
+                  "source_class_name",
+                  {"vae_clip_length", kH3VideoVaeFrameStride},
+                  {"vae_token_drop", 3},
+                  {"vae_encoder_tiling", 1},
+                  {"vae_decoder_tiling", 1},
+                  {"vae_parallel_tiling", 1},
+                  {"vae_tile_size", kH3VideoVaeTilePixels},
+                  {"vae_tile_overlap_min", kH3VideoVaeTileOverlapMinimum},
+                  {"vae_encoder_parallel", 0},
+                  {"vae_decoder_parallel", 0},
+                  {"vae_chunk_dim", -1},
+                  "source_safetensors_path",
+                  {"latent_channels", static_cast<int>(mean->size())},
+                  "latents_mean",
+                  "latents_std"});
+    config::ReadLatents(config, *mean, *std);
     return true;
   } catch (const std::exception& exception) {
     SetError(error, "MiniMax H3 VisualVAE config failed: " +

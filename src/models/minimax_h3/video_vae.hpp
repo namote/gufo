@@ -15,6 +15,8 @@
 
 namespace gufo::minimax_h3 {
 
+inline constexpr int kH3VideoVaeTilePixels = 256;
+inline constexpr int kH3VideoVaeTileOverlapMinimum = 64;
 inline constexpr int kH3VideoVaeLatentChannels = 24;
 inline constexpr int kH3VideoVaeSpatialRatio = 16;
 inline constexpr int kH3VideoVaeChunkLatents = 7;

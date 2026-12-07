@@ -167,6 +167,14 @@ Metadata ValidMetadata() {
 void CheckMalformedMetadata() {
   const auto valid = ValidMetadata();
   assert(Parse(valid));
+  auto unknown = valid;
+  unknown["qwen4exp.attention.head_counts"] = 24U;
+  Require(!Parse(unknown), "misspelled architecture key accepted");
+  unknown.erase("qwen4exp.attention.head_counts");
+  unknown["general.name"] = std::string{"metadata only"};
+  Require(Parse(unknown).has_value(), "container metadata rejected");
+  unknown["qwen4exp.nextn_predict_layers"] = std::string{"0"};
+  Require(!Parse(unknown), "malformed optional count defaulted");
   auto grouped = valid;
   grouped["qwen4exp.ssm.group_count"] = 8U;
   assert(Parse(grouped));

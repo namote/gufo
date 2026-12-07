@@ -6,8 +6,6 @@
 namespace gufo::minimax_h3 {
 namespace {
 
-constexpr int kMinimumTilePixels = 256;
-constexpr int kTileOverlapMinimum = 64;
 constexpr int kSuffixRows = 5;
 
 void SetError(std::string* error, std::string message) {
@@ -21,7 +19,8 @@ int TileCountForExtent(int extent, int tile_pixels) {
     return 1;
   }
   int count = (extent + tile_pixels - 1) / tile_pixels;
-  while (tile_pixels * count - kTileOverlapMinimum * (count - 1) < extent) {
+  while (tile_pixels * count - kH3VideoVaeTileOverlapMinimum * (count - 1) <
+         extent) {
     ++count;
   }
   return count;
@@ -43,9 +42,9 @@ bool BuildTileAxis(int extent, int tile_pixels, VideoVaeTileAxis* axis,
   axis->length = tile_pixels;
   axis->starts.assign(static_cast<std::size_t>(count), 0);
   axis->overlaps.assign(static_cast<std::size_t>(count - 1),
-                        kTileOverlapMinimum);
-  const int remaining =
-      tile_pixels * count - kTileOverlapMinimum * (count - 1) - extent;
+                        kH3VideoVaeTileOverlapMinimum);
+  const int remaining = tile_pixels * count -
+                        kH3VideoVaeTileOverlapMinimum * (count - 1) - extent;
   for (int unit = 0; unit < remaining / kH3VideoVaeSpatialRatio; ++unit) {
     axis->overlaps[static_cast<std::size_t>(unit % (count - 1))] +=
         kH3VideoVaeSpatialRatio;
@@ -89,7 +88,7 @@ std::optional<VideoVaePlan> ResolveVideoVaePlan(
   // fixed 256-pixel tile. Tile geometry changes the decoder's attention
   // context and therefore its pixels, so it is part of the quality contract
   // rather than an allocator heuristic.
-  plan.tile_pixels = kMinimumTilePixels;
+  plan.tile_pixels = kH3VideoVaeTilePixels;
   if (!BuildTileAxis(geometry.height, plan.tile_pixels, &plan.y_axis, error) ||
       !BuildTileAxis(geometry.width, plan.tile_pixels, &plan.x_axis, error)) {
     return std::nullopt;

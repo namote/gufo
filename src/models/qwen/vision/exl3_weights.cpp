@@ -3,12 +3,11 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 
+#include "src/core/config_schema.hpp"
 #include "src/core/crypto/sha256.hpp"
-#include "src/core/json.hpp"
+#include "src/families/qwen/vision/config.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {
@@ -19,27 +18,7 @@ namespace exl3 = quant::exl3;
 }
 
 json::Value ReadJson(const std::filesystem::path& path) {
-  std::ifstream file(path);
-  if (!file)
-    Fail("cannot read " + path.string());
-  std::ostringstream text;
-  text << file.rdbuf();
-  return json::parse(text.str());
-}
-
-void Number(const json::Value& object, const char* key, double expected,
-            bool optional = false) {
-  const auto* value = object.find(key);
-  if (!value && optional)
-    return;
-  if (!value || !value->is_number() || value->as_double() != expected)
-    Fail(std::string("incompatible metadata: ") + key);
-}
-
-void Boolean(const json::Value& object, const char* key, bool expected) {
-  const auto* value = object.find(key);
-  if (value && (!value->is_bool() || value->as_bool() != expected))
-    Fail(std::string("incompatible preprocessing: ") + key);
+  return json::parse_file(path, SIZE_MAX, json::ParseMode::kUtf8);
 }
 
 void ValidateMetadata(const std::filesystem::path& path, unsigned width) {
@@ -47,51 +26,8 @@ void ValidateMetadata(const std::filesystem::path& path, unsigned width) {
   const auto* vision = config.find("vision_config");
   if (!vision || !vision->is_object() || (width != 2560 && width != 5120))
     Fail("missing or incompatible vision_config/output width");
-  for (const auto& [name, value] :
-       std::initializer_list<std::pair<const char*, double>>{
-           {"depth", 27},
-           {"hidden_size", 1152},
-           {"intermediate_size", 4304},
-           {"num_heads", 16},
-           {"num_position_embeddings", 2304},
-           {"out_hidden_size", width},
-           {"patch_size", 16},
-           {"spatial_merge_size", 2},
-           {"temporal_patch_size", 2}})
-    Number(*vision, name, value);
-  Number(*vision, "in_channels", 3, true);
-  Number(*vision, "num_channels", 3, true);
-  Number(*vision, "layer_norm_eps", 1e-6, true);
-  Number(*vision, "layernorm_eps", 1e-6, true);
-  Number(*vision, "rope_theta", 10000, true);
-  const auto* deepstack = vision->find("deepstack_visual_indexes");
-  if (!deepstack || !deepstack->is_array() || deepstack->size() != 0)
-    Fail("only the final-layer vision merger is supported");
-  if (vision->member_str("hidden_act") != "gelu_pytorch_tanh")
-    Fail("unsupported vision activation");
-
-  const auto processor = ReadJson(path / "preprocessor_config.json");
-  Number(processor, "patch_size", 16);
-  Number(processor, "temporal_patch_size", 2);
-  Number(processor, "merge_size", 2);
-  Number(processor, "rescale_factor", 1.0 / 255.0, true);
-  Number(processor, "resample", 3, true);
-  for (const auto* key : {"do_resize", "do_rescale", "do_normalize"})
-    Boolean(processor, key, true);
-  for (const auto* key : {"image_mean", "image_std"}) {
-    const auto* array = processor.find(key);
-    if (!array || !array->is_array() || array->size() != 3)
-      Fail(std::string("invalid normalization: ") + key);
-    for (const auto& value : array->items()) {
-      if (!value.is_number() || value.as_double() != 0.5)
-        Fail(std::string("unsupported normalization: ") + key);
-    }
-  }
-  const auto* size = processor.find("size");
-  if (!size || !size->is_object())
-    Fail("missing image size limits");
-  Number(*size, "shortest_edge", 65536);
-  Number(*size, "longest_edge", 16777216);
+  ValidateVisionConfig(*vision, width);
+  ValidateProcessorConfig(ReadJson(path / "preprocessor_config.json"));
 }
 }  // namespace
 

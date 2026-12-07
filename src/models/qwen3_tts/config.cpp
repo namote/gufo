@@ -1,203 +1,229 @@
 #include "src/models/qwen3_tts/config.hpp"
 
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <string_view>
-
-#include "src/core/json.hpp"
+#include "src/core/config_schema.hpp"
 
 namespace gufo::models::qwen3_tts {
 namespace {
+namespace cfg = gufo::config;
+using cfg::Field;
 
-namespace json = gufo::json;
+constexpr auto groups = Field::Uint("num_code_groups", 1);
+constexpr auto codebook_dim = Field::Uint("codebook_dim", 1);
+constexpr auto codebook_size = Field::Uint("codebook_size", 1);
+constexpr auto quantizers = Field::Uint("num_quantizers", 1);
+constexpr auto semantic_quantizers = Field::Uint("num_semantic_quantizers", 1);
+constexpr auto layer_scale = Field::Real("layer_scale_initial_scale", 0);
 
-const json::Value* FindPath(const json::Value& root,
-                            std::initializer_list<std::string_view> path) {
-  const json::Value* current = &root;
-  for (const std::string_view key : path) {
-    if (current == nullptr || !current->is_object()) {
-      return nullptr;
+void ReadRates(const json::Value& object, const char* name,
+               std::vector<std::uint32_t>& target) {
+  if (const auto* array = object.find(name)) {
+    target = cfg::UIntArray(*array, Field::Uint(name, 1));
+    if (target.empty())
+      throw std::runtime_error(std::string("empty rates array ") + name);
+  }
+}
+
+void ReadTalker(const json::Value& object, TalkerConfig& out) {
+  cfg::ReadDecoder(object, out,
+                   {{Field::Uint("text_vocab_size", 1), out.text_vocab_size},
+                    {Field::Uint("text_hidden_size", 1), out.text_hidden_size},
+                    {Field::Uint("codec_eos_token_id"), out.codec_eos_token_id},
+                    {Field::Uint("codec_bos_id"), out.codec_bos_id},
+                    {Field::Uint("codec_pad_id"), out.codec_pad_id},
+                    {Field::Uint("codec_think_id"), out.codec_think_id},
+                    {Field::Uint("codec_nothink_id"), out.codec_nothink_id},
+                    {Field::Uint("codec_think_bos_id"), out.codec_think_bos_id},
+                    {Field::Uint("codec_think_eos_id"), out.codec_think_eos_id},
+                    {groups, out.num_code_groups}},
+                   {{"attention_bias", false},
+                    {"attention_dropout", 0},
+                    "codec_language_id",
+                    "code_predictor_config",
+                    {"hidden_act", "silu"},
+                    {"position_id_per_seconds", 13},
+                    "rope_scaling",
+                    {cfg::sliding_window.name, nullptr},
+                    "spk_id",
+                    "spk_is_dialect",
+                    {"use_sliding_window", false}});
+  for (const auto& [name, dest] :
+       {std::pair{"spk_id", &out.spk_id},
+        {"codec_language_id", &out.codec_language_id}})
+    if (const auto* values = object.find(name))
+      for (const auto& [key, value] : values->require_object())
+        dest->emplace(key,
+                      static_cast<std::uint32_t>(cfg::CheckedNumber(
+                          value, Field::Uint(name, 0, out.vocab_size - 1))));
+  if (const auto* dialects = object.find("spk_is_dialect"))
+    for (const auto& [key, value] : dialects->require_object()) {
+      if (value.is_bool() && !value.as_bool())
+        out.spk_dialect.emplace(key, std::nullopt);
+      else
+        out.spk_dialect.emplace(key, value.require_string());
     }
-    current = current->find(std::string(key));
-  }
-  return current;
+  cfg::ReadRopeScaling(object, out.mrope_section, out.mrope_interleaved,
+                       out.head_dim);
 }
 
-void ParseU32(const json::Value& object, std::string_view key,
-              std::uint32_t& out) {
-  if (!object.is_object()) {
-    return;
-  }
-  const json::Value* value = object.find(std::string(key));
-  if (value != nullptr && value->is_number()) {
-    out = static_cast<std::uint32_t>(value->as_size(out));
-  }
-}
-
-std::vector<std::uint32_t> ParseU32Array(const json::Value& value) {
-  std::vector<std::uint32_t> out;
-  if (!value.is_array()) {
-    return out;
-  }
-  for (const auto& item : value.items()) {
-    if (item.is_number()) {
-      out.push_back(static_cast<std::uint32_t>(item.as_size()));
-    }
-  }
-  return out;
-}
-
-std::map<std::string, std::uint32_t> ParseStringU32Map(
-    const json::Value& value) {
-  std::map<std::string, std::uint32_t> out;
-  if (!value.is_object()) {
-    return out;
-  }
-  for (const auto& [key, member] : value.members()) {
-    if (member.is_number()) {
-      out[key] = static_cast<std::uint32_t>(member.as_size());
-    }
-  }
-  return out;
-}
-
-std::map<std::string, std::optional<std::string>> ParseSpeakerDialects(
-    const json::Value& value) {
-  std::map<std::string, std::optional<std::string>> out;
-  if (!value.is_object()) {
-    return out;
-  }
-  for (const auto& [key, member] : value.members()) {
-    if (member.is_bool()) {
-      if (!member.as_bool()) {
-        out.emplace(key, std::nullopt);
-      }
-    } else if (member.is_string()) {
-      out.emplace(key, member.str());
-    }
-  }
-  return out;
-}
-
-void ParseTalker(TalkerConfig& out, const json::Value& talker) {
-  ParseU32(talker, "vocab_size", out.vocab_size);
-  ParseU32(talker, "text_vocab_size", out.text_vocab_size);
-  ParseU32(talker, "hidden_size", out.hidden_size);
-  ParseU32(talker, "intermediate_size", out.intermediate_size);
-  ParseU32(talker, "num_hidden_layers", out.num_hidden_layers);
-  ParseU32(talker, "num_attention_heads", out.num_attention_heads);
-  ParseU32(talker, "num_key_value_heads", out.num_key_value_heads);
-  ParseU32(talker, "head_dim", out.head_dim);
-  ParseU32(talker, "num_code_groups", out.num_code_groups);
-  ParseU32(talker, "text_hidden_size", out.text_hidden_size);
-  ParseU32(talker, "max_position_embeddings", out.max_position_embeddings);
-  ParseU32(talker, "codec_eos_token_id", out.codec_eos_token_id);
-  ParseU32(talker, "codec_bos_id", out.codec_bos_id);
-  ParseU32(talker, "codec_pad_id", out.codec_pad_id);
-  ParseU32(talker, "codec_think_id", out.codec_think_id);
-  ParseU32(talker, "codec_nothink_id", out.codec_nothink_id);
-  ParseU32(talker, "codec_think_bos_id", out.codec_think_bos_id);
-  ParseU32(talker, "codec_think_eos_id", out.codec_think_eos_id);
-  if (const json::Value* eps = talker.find("rms_norm_eps");
-      eps != nullptr && eps->is_number()) {
-    out.rms_norm_eps = static_cast<float>(eps->as_double(out.rms_norm_eps));
-  }
-  if (const json::Value* theta = talker.find("rope_theta");
-      theta != nullptr && theta->is_number()) {
-    out.rope_theta = static_cast<float>(theta->as_double(out.rope_theta));
-  }
-  if (const auto* speaker = talker.find("spk_id")) {
-    out.spk_id = ParseStringU32Map(*speaker);
-  }
-  if (const auto* lang = talker.find("codec_language_id")) {
-    out.codec_language_id = ParseStringU32Map(*lang);
-  }
-  if (const auto* dialect = talker.find("spk_is_dialect")) {
-    out.spk_dialect = ParseSpeakerDialects(*dialect);
-  }
-  if (const json::Value* rope = talker.find("rope_scaling");
-      rope != nullptr && rope->is_object()) {
-    if (const json::Value* section = rope->find("mrope_section")) {
-      auto parsed = ParseU32Array(*section);
-      if (!parsed.empty()) {
-        out.mrope_section = std::move(parsed);
+ModelConfig Decode(const json::Value& root) {
+  ModelConfig out;
+  cfg::Read(root,
+            {{Field::Uint("im_start_token_id"), out.im_start_token_id},
+             {Field::Uint("im_end_token_id"), out.im_end_token_id},
+             {Field::Uint("tts_pad_token_id"), out.tts_pad_token_id},
+             {Field::Uint("tts_bos_token_id"), out.tts_bos_token_id},
+             {Field::Uint("tts_eos_token_id"), out.tts_eos_token_id}},
+            {{"assistant_token_id", 77091},
+             "tokenizer_type",
+             "tts_model_size",
+             "tts_model_type",
+             "talker_config",
+             "speaker_encoder_config"},
+            true);
+  out.model_type = cfg::Member(root, "model_type").require_string();
+  out.tokenizer_type = cfg::Member(root, "tokenizer_type").require_string();
+  out.tts_model_size = cfg::Member(root, "tts_model_size").require_string();
+  out.tts_model_type = cfg::Member(root, "tts_model_type").require_string();
+  out.variant = ParseModelVariant(out.tts_model_type);
+  if (const auto* talker = root.find("talker_config")) {
+    ReadTalker(*talker, out.talker);
+    if (const auto* predictor = talker->find("code_predictor_config")) {
+      cfg::ReadDecoder(*predictor, out.code_predictor,
+                       {{groups, out.code_predictor.num_code_groups}},
+                       {{"attention_bias", false},
+                        {"attention_dropout", 0},
+                        {"hidden_act", "silu"},
+                        "layer_types",
+                        {"max_window_layers", 28},
+                        {"rope_scaling", nullptr},
+                        {cfg::sliding_window.name, nullptr},
+                        {"use_sliding_window", false}});
+      if (const auto* types = predictor->find("layer_types")) {
+        if (types->require_array().size() !=
+                out.code_predictor.num_hidden_layers ||
+            !std::ranges::all_of(types->items(), [](const auto& v) {
+              return v.require_string() == "full_attention";
+            }))
+          throw std::runtime_error("unsupported code predictor layer types");
       }
     }
-    if (const json::Value* interleaved = rope->find("interleaved");
-        interleaved != nullptr && interleaved->is_bool()) {
-      out.mrope_interleaved = interleaved->as_bool();
-    }
   }
+  if (const auto* speaker = root.find("speaker_encoder_config")) {
+    auto& parsed = out.speaker_encoder.emplace();
+    cfg::Read(*speaker, {{Field::Uint("enc_dim", 1), parsed.embedding_dim},
+                         {Field::Uint("sample_rate", 1), parsed.sample_rate}});
+  }
+  if (out.talker.num_code_groups != out.code_predictor.num_code_groups ||
+      out.talker.num_code_groups < 2 ||
+      std::max({out.talker.codec_eos_token_id, out.talker.codec_bos_id,
+                out.talker.codec_pad_id, out.talker.codec_think_id,
+                out.talker.codec_nothink_id, out.talker.codec_think_bos_id,
+                out.talker.codec_think_eos_id}) >= out.talker.vocab_size ||
+      std::max({out.im_start_token_id, out.im_end_token_id,
+                out.tts_pad_token_id, out.tts_bos_token_id,
+                out.tts_eos_token_id}) >= out.talker.text_vocab_size)
+    throw std::runtime_error(
+        "inconsistent codec group or vocabulary dimensions");
+  return out;
 }
 
-void ParseCodePredictor(CodePredictorConfig& out, const json::Value& config) {
-  ParseU32(config, "vocab_size", out.vocab_size);
-  ParseU32(config, "hidden_size", out.hidden_size);
-  ParseU32(config, "intermediate_size", out.intermediate_size);
-  ParseU32(config, "num_hidden_layers", out.num_hidden_layers);
-  ParseU32(config, "num_attention_heads", out.num_attention_heads);
-  ParseU32(config, "num_key_value_heads", out.num_key_value_heads);
-  ParseU32(config, "head_dim", out.head_dim);
-  ParseU32(config, "num_code_groups", out.num_code_groups);
-  ParseU32(config, "max_position_embeddings", out.max_position_embeddings);
-  if (const json::Value* eps = config.find("rms_norm_eps");
-      eps != nullptr && eps->is_number()) {
-    out.rms_norm_eps = static_cast<float>(eps->as_double(out.rms_norm_eps));
+void ReadSpeechTokenizer(const json::Value& root, SpeechTokenizerConfig& out) {
+  cfg::Read(
+      root,
+      {{Field::Uint("input_sample_rate", 1), out.input_sample_rate},
+       {Field::Uint("output_sample_rate", 1), out.output_sample_rate},
+       {Field::Uint("decode_upsample_rate", 1), out.decode_upsample_rate},
+       {Field::Uint("encode_downsample_rate", 1), out.encode_downsample_rate},
+       {Field::Uint("encoder_valid_num_quantizers", 1),
+        out.encoder_valid_num_quantizers}},
+      {"decoder_config", "encoder_config"}, true);
+  out.model_type = cfg::Member(root, "model_type").require_string();
+  if (const auto* decoder = root.find("decoder_config")) {
+    cfg::Read(*decoder,
+              {{Field::Uint("latent_dim", 1), out.latent_dim},
+               {codebook_dim, out.codebook_dim},
+               {codebook_size, out.codebook_size},
+               {Field::Uint("decoder_dim", 1), out.decoder_dim},
+               {cfg::hidden_size, out.hidden_size},
+               {cfg::intermediate_size, out.intermediate_size},
+               {cfg::head_dim, out.head_dim},
+               {cfg::num_attention_heads, out.num_attention_heads},
+               {cfg::num_hidden_layers, out.num_hidden_layers},
+               {cfg::num_key_value_heads, out.num_key_value_heads},
+               {quantizers, out.num_quantizers},
+               {semantic_quantizers, out.num_semantic_quantizers},
+               {cfg::sliding_window, out.sliding_window},
+               {layer_scale, out.layer_scale_initial_scale},
+               {cfg::rms_norm_eps, out.rms_norm_eps},
+               {cfg::rope_theta, out.rope_theta}},
+              {{"attention_bias", false},
+               {"attention_dropout", 0},
+               {"hidden_act", "silu"},
+               {cfg::max_position_embeddings, 8000},
+               {"semantic_codebook_size", 4096},
+               "upsample_rates",
+               "upsampling_ratios",
+               {"vector_quantization_hidden_dimension", 512}},
+              true);
+    ReadRates(*decoder, "upsample_rates", out.upsample_rates);
+    ReadRates(*decoder, "upsampling_ratios", out.upsampling_ratios);
   }
-  if (const json::Value* theta = config.find("rope_theta");
-      theta != nullptr && theta->is_number()) {
-    out.rope_theta = static_cast<float>(theta->as_double(out.rope_theta));
+  if (const auto* encoder = root.find("encoder_config")) {
+    cfg::Read(
+        *encoder,
+        {{Field::Uint("audio_channels", 1), out.encoder_audio_channels},
+         {codebook_dim, out.encoder_codebook_dim},
+         {codebook_size, out.encoder_codebook_size},
+         {cfg::hidden_size, out.encoder_hidden_size},
+         {cfg::intermediate_size, out.encoder_intermediate_size},
+         {cfg::head_dim, out.encoder_head_dim},
+         {cfg::num_attention_heads, out.encoder_num_attention_heads},
+         {cfg::num_hidden_layers, out.encoder_num_hidden_layers},
+         {cfg::num_key_value_heads, out.encoder_num_key_value_heads},
+         {quantizers, out.encoder_num_quantizers},
+         {semantic_quantizers, out.encoder_num_semantic_quantizers},
+         {Field::Uint("num_filters", 1), out.encoder_num_filters},
+         {Field::Uint("num_residual_layers", 1),
+          out.encoder_num_residual_layers},
+         {Field::Uint("kernel_size", 1), out.encoder_kernel_size},
+         {Field::Uint("last_kernel_size", 1), out.encoder_last_kernel_size},
+         {Field::Uint("residual_kernel_size", 1),
+          out.encoder_residual_kernel_size},
+         {Field::Uint("compress", 1), out.encoder_compress},
+         {Field::Uint("dilation_growth_rate", 1),
+          out.encoder_dilation_growth_rate},
+         {cfg::sliding_window, out.encoder_sliding_window},
+         {layer_scale, out.encoder_layer_scale_initial_scale},
+         {Field::Real("norm_eps", std::numeric_limits<float>::denorm_min()),
+          out.encoder_norm_eps},
+         {cfg::rope_theta, out.encoder_rope_theta}},
+        {{"_frame_rate", 12.5},
+         {"attention_bias", false},
+         {"attention_dropout", 0},
+         {"hidden_act", "gelu"},
+         {cfg::max_position_embeddings, 8000},
+         {"normalize", false},
+         {"pad_mode", "constant"},
+         {"sampling_rate", 24000},
+         {"trim_right_ratio", 1},
+         {"upsample_groups", 512},
+         "upsampling_ratios",
+         {"use_causal_conv", true},
+         {"use_conv_shortcut", false},
+         {"use_streaming", false},
+         {"vector_quantization_hidden_dimension", 256}},
+        true);
+    ReadRates(*encoder, "upsampling_ratios", out.encoder_upsampling_ratios);
   }
+  cfg::CheckAttention(out.num_attention_heads, out.num_key_value_heads,
+                      out.head_dim);
+  cfg::CheckAttention(out.encoder_num_attention_heads,
+                      out.encoder_num_key_value_heads, out.encoder_head_dim);
+  if (out.num_semantic_quantizers > out.num_quantizers ||
+      out.encoder_num_semantic_quantizers > out.encoder_valid_num_quantizers ||
+      out.encoder_valid_num_quantizers > out.encoder_num_quantizers)
+    throw std::runtime_error("inconsistent speech tokenizer quantizer counts");
 }
-
-void ParseSpeechEncoder(SpeechTokenizerConfig& out,
-                        const json::Value& encoder) {
-  ParseU32(encoder, "audio_channels", out.encoder_audio_channels);
-  ParseU32(encoder, "codebook_dim", out.encoder_codebook_dim);
-  ParseU32(encoder, "codebook_size", out.encoder_codebook_size);
-  ParseU32(encoder, "hidden_size", out.encoder_hidden_size);
-  ParseU32(encoder, "intermediate_size", out.encoder_intermediate_size);
-  ParseU32(encoder, "head_dim", out.encoder_head_dim);
-  ParseU32(encoder, "num_attention_heads", out.encoder_num_attention_heads);
-  ParseU32(encoder, "num_hidden_layers", out.encoder_num_hidden_layers);
-  ParseU32(encoder, "num_key_value_heads", out.encoder_num_key_value_heads);
-  ParseU32(encoder, "num_quantizers", out.encoder_num_quantizers);
-  ParseU32(encoder, "num_semantic_quantizers",
-           out.encoder_num_semantic_quantizers);
-  ParseU32(encoder, "num_filters", out.encoder_num_filters);
-  ParseU32(encoder, "num_residual_layers", out.encoder_num_residual_layers);
-  ParseU32(encoder, "kernel_size", out.encoder_kernel_size);
-  ParseU32(encoder, "last_kernel_size", out.encoder_last_kernel_size);
-  ParseU32(encoder, "residual_kernel_size", out.encoder_residual_kernel_size);
-  ParseU32(encoder, "compress", out.encoder_compress);
-  ParseU32(encoder, "dilation_growth_rate", out.encoder_dilation_growth_rate);
-  ParseU32(encoder, "sliding_window", out.encoder_sliding_window);
-  if (const json::Value* scale = encoder.find("layer_scale_initial_scale");
-      scale != nullptr && scale->is_number()) {
-    out.encoder_layer_scale_initial_scale = static_cast<float>(
-        scale->as_double(out.encoder_layer_scale_initial_scale));
-  }
-  if (const json::Value* eps = encoder.find("norm_eps");
-      eps != nullptr && eps->is_number()) {
-    out.encoder_norm_eps =
-        static_cast<float>(eps->as_double(out.encoder_norm_eps));
-  }
-  if (const json::Value* theta = encoder.find("rope_theta");
-      theta != nullptr && theta->is_number()) {
-    out.encoder_rope_theta =
-        static_cast<float>(theta->as_double(out.encoder_rope_theta));
-  }
-  if (const json::Value* ratios = encoder.find("upsampling_ratios")) {
-    auto parsed = ParseU32Array(*ratios);
-    if (!parsed.empty()) {
-      out.encoder_upsampling_ratios = std::move(parsed);
-    }
-  }
-}
-
 }  // namespace
 
 ModelVariant ParseModelVariant(std::string_view model_type) {
@@ -225,140 +251,37 @@ bool IsSupportedModelConfig(const ModelConfig& config) {
 }
 
 std::optional<ModelConfig> ParseModelConfig(const std::string& json_contents) {
-  json::Value root;
-  try {
-    root = json::parse(json_contents);
-  } catch (const std::exception&) {
-    return std::nullopt;
-  }
-  if (!root.is_object()) {
-    return std::nullopt;
-  }
-
-  ModelConfig config;
-  config.model_type = root.member_str("model_type");
-  config.tokenizer_type = root.member_str("tokenizer_type");
-  config.tts_model_size = root.member_str("tts_model_size");
-  config.tts_model_type = root.member_str("tts_model_type");
-  config.variant = ParseModelVariant(config.tts_model_type);
-  ParseU32(root, "im_start_token_id", config.im_start_token_id);
-  ParseU32(root, "im_end_token_id", config.im_end_token_id);
-  ParseU32(root, "tts_pad_token_id", config.tts_pad_token_id);
-  ParseU32(root, "tts_bos_token_id", config.tts_bos_token_id);
-  ParseU32(root, "tts_eos_token_id", config.tts_eos_token_id);
-
-  if (const auto* talker = FindPath(root, {"talker_config"})) {
-    ParseTalker(config.talker, *talker);
-    if (const auto* predictor =
-            FindPath(root, {"talker_config", "code_predictor_config"})) {
-      ParseCodePredictor(config.code_predictor, *predictor);
-    }
-  }
-  if (const auto* speaker = FindPath(root, {"speaker_encoder_config"});
-      speaker != nullptr && speaker->is_object()) {
-    SpeakerEncoderConfig parsed;
-    ParseU32(*speaker, "enc_dim", parsed.embedding_dim);
-    ParseU32(*speaker, "sample_rate", parsed.sample_rate);
-    config.speaker_encoder = parsed;
-  }
-  return config;
+  return cfg::ParseDocument(json_contents, Decode);
 }
 
 std::optional<ModelConfig> LoadModelConfigFromPath(
     const std::string& model_dir) {
-  const std::filesystem::path path =
-      std::filesystem::path(model_dir) / "config.json";
-  const std::ifstream stream(path);
-  if (!stream) {
+  const std::filesystem::path dir = model_dir;
+  auto result = cfg::LoadDocument(dir / "config.json", Decode);
+  const auto speech = dir / "speech_tokenizer/config.json";
+  std::error_code ec;
+  if (result && std::filesystem::exists(speech, ec) &&
+      !LoadSpeechTokenizerConfigFromPath(model_dir, &result->speech_tokenizer))
     return std::nullopt;
-  }
-  std::ostringstream buffer;
-  buffer << stream.rdbuf();
-  auto config = ParseModelConfig(buffer.str());
-  if (config.has_value()) {
-    (void)LoadSpeechTokenizerConfigFromPath(model_dir,
-                                            &config->speech_tokenizer);
-  }
-  return config;
+  if (result &&
+      result->speech_tokenizer.num_quantizers != result->talker.num_code_groups)
+    return std::nullopt;
+  return ec ? std::nullopt : result;
 }
 
 bool LoadSpeechTokenizerConfigFromPath(const std::string& model_dir,
                                        SpeechTokenizerConfig* config) {
-  if (config == nullptr) {
+  if (!config)
     return false;
-  }
-  const std::filesystem::path path =
-      std::filesystem::path(model_dir) / "speech_tokenizer" / "config.json";
-  const std::ifstream stream(path);
-  if (!stream) {
-    return false;
-  }
-  std::ostringstream buffer;
-  buffer << stream.rdbuf();
-  try {
-    const json::Value root = json::parse(buffer.str());
-    if (!root.is_object()) {
-      return false;
-    }
-    config->model_type = root.member_str("model_type");
-    ParseU32(root, "input_sample_rate", config->input_sample_rate);
-    ParseU32(root, "output_sample_rate", config->output_sample_rate);
-    ParseU32(root, "decode_upsample_rate", config->decode_upsample_rate);
-    ParseU32(root, "encode_downsample_rate", config->encode_downsample_rate);
-    ParseU32(root, "encoder_valid_num_quantizers",
-             config->encoder_valid_num_quantizers);
-    if (const json::Value* decoder = root.find("decoder_config");
-        decoder != nullptr && decoder->is_object()) {
-      ParseU32(*decoder, "latent_dim", config->latent_dim);
-      ParseU32(*decoder, "codebook_dim", config->codebook_dim);
-      ParseU32(*decoder, "codebook_size", config->codebook_size);
-      ParseU32(*decoder, "decoder_dim", config->decoder_dim);
-      ParseU32(*decoder, "hidden_size", config->hidden_size);
-      ParseU32(*decoder, "intermediate_size", config->intermediate_size);
-      ParseU32(*decoder, "head_dim", config->head_dim);
-      ParseU32(*decoder, "num_attention_heads", config->num_attention_heads);
-      ParseU32(*decoder, "num_hidden_layers", config->num_hidden_layers);
-      ParseU32(*decoder, "num_key_value_heads", config->num_key_value_heads);
-      ParseU32(*decoder, "num_quantizers", config->num_quantizers);
-      ParseU32(*decoder, "num_semantic_quantizers",
-               config->num_semantic_quantizers);
-      ParseU32(*decoder, "sliding_window", config->sliding_window);
-      if (const json::Value* scale = decoder->find("layer_scale_initial_scale");
-          scale != nullptr && scale->is_number()) {
-        config->layer_scale_initial_scale = static_cast<float>(
-            scale->as_double(config->layer_scale_initial_scale));
-      }
-      if (const json::Value* eps = decoder->find("rms_norm_eps");
-          eps != nullptr && eps->is_number()) {
-        config->rms_norm_eps =
-            static_cast<float>(eps->as_double(config->rms_norm_eps));
-      }
-      if (const json::Value* theta = decoder->find("rope_theta");
-          theta != nullptr && theta->is_number()) {
-        config->rope_theta =
-            static_cast<float>(theta->as_double(config->rope_theta));
-      }
-      if (const json::Value* rates = decoder->find("upsample_rates")) {
-        auto parsed = ParseU32Array(*rates);
-        if (!parsed.empty()) {
-          config->upsample_rates = std::move(parsed);
-        }
-      }
-      if (const json::Value* ratios = decoder->find("upsampling_ratios")) {
-        auto parsed = ParseU32Array(*ratios);
-        if (!parsed.empty()) {
-          config->upsampling_ratios = std::move(parsed);
-        }
-      }
-    }
-    if (const json::Value* encoder = root.find("encoder_config");
-        encoder != nullptr && encoder->is_object()) {
-      ParseSpeechEncoder(*config, *encoder);
-    }
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
+  const auto path =
+      std::filesystem::path(model_dir) / "speech_tokenizer/config.json";
+  auto parsed = cfg::LoadDocument(path, [&](const json::Value& root) {
+    auto candidate = *config;
+    ReadSpeechTokenizer(root, candidate);
+    return candidate;
+  });
+  if (parsed)
+    *config = std::move(*parsed);
+  return parsed.has_value();
 }
-
 }  // namespace gufo::models::qwen3_tts

@@ -1,10 +1,8 @@
 #include "src/core/text/model_artifact.hpp"
 
-#include <fstream>
-#include <sstream>
 #include <system_error>
 
-#include "src/core/json.hpp"
+#include "src/core/config_schema.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/text/model_registry.hpp"
 
@@ -26,15 +24,11 @@ std::unique_ptr<core::GgufReader> OpenModelArtifact(
   }
   std::string model_type;
   try {
-    std::ifstream in(path / "config.json", std::ios::binary);
-    if (!in)
-      throw std::runtime_error("cannot read " +
-                               (path / "config.json").string());
-    std::ostringstream text;
-    text << in.rdbuf();
-    const auto config = json::parse(text.str());
-    if (const auto* text_config = config.find("text_config"))
-      model_type = text_config->member_str("model_type");
+    const auto config = json::parse_file(path / "config.json", SIZE_MAX,
+                                         json::ParseMode::kUtf8);
+    model_type = gufo::config::Member(
+                     gufo::config::Member(config, "text_config"), "model_type")
+                     .require_string();
   } catch (const std::exception& e) {
     if (error)
       *error = e.what();

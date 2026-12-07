@@ -14,6 +14,10 @@ inline constexpr std::size_t kAudioSampleRate = 16000;
 inline constexpr std::size_t kMaxAudioSamples = 480000;
 inline constexpr std::size_t kAudioMelBins = 128;
 
+inline constexpr std::size_t kAudioFft = 512;
+inline constexpr std::size_t kAudioFrame = 320;
+inline constexpr std::size_t kAudioHop = 160;
+
 struct AudioFeatures {
   // Time-major [frames, 128]. Invalid frames are zero, including partial
   // frames.

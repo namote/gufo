@@ -3,50 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <vector>
 
-#include "src/core/json.hpp"
 #include "src/core/media/image_resize.hpp"
 
 namespace gufo::models::embedding_gemma2 {
-namespace {}  // namespace
-
-bool ValidateImageProcessor(const std::string& model_dir, std::string* error) {
-  std::ifstream file(std::filesystem::path(model_dir) /
-                     "processor_config.json");
-  std::ostringstream contents;
-  contents << file.rdbuf();
-  try {
-    const auto root = json::parse(contents.str());
-    const auto* config = root.find("image_processor");
-    const auto enabled = [&](const char* key, bool expected) {
-      const auto* value = config ? config->find(key) : nullptr;
-      return value && value->is_bool() && value->as_bool() == expected;
-    };
-    if (config && config->is_object() &&
-        config->member_str("image_processor_type") == "Gemma4ImageProcessor" &&
-        enabled("do_convert_rgb", true) && enabled("do_resize", true) &&
-        enabled("do_rescale", true) && enabled("do_normalize", false) &&
-        config->member_size("patch_size") == 16 &&
-        config->member_size("pooling_kernel_size") == 3 &&
-        config->member_size("max_soft_tokens") == 280 &&
-        config->member_size("resample") == 3 &&
-        std::abs(config->member_double("rescale_factor") - 1.0 / 255.0) <
-            1e-15) {
-      return true;
-    }
-  } catch (const std::exception&) {
-  }
-  if (error)
-    *error =
-        "embedding_gemma2: unsupported or missing image processor "
-        "configuration";
-  return false;
-}
 
 ImagePatches ProcessImage(const core::Image& image) {
   if (image.width == 0 || image.height == 0 || image.width > kMaxImageSide ||

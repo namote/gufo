@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <string>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/gguf_config_schema.hpp"
 
 namespace gufo::models::qwen {
 
@@ -23,115 +23,82 @@ bool HasVisionTensors(const core::GgufReader& reader) noexcept {
 }
 
 std::optional<ModelConfig> ExtractModelConfig(const core::GgufReader& reader,
-                                              std::string* error_msg) {
+                                              std::string* error_msg) try {
   ModelConfig config;
 
-  // 1. Check architecture prefix (e.g. "qwen2", "qwen3", "qwen35", "llama")
-  auto arch_str =
-      reader.GetMetadataString("general.architecture").value_or("qwen");
-  config.architecture = std::string(arch_str);
-  const std::string prefix = config.architecture + ".";
-
-  // 2. Read standard architectural hyperparameters
-  const auto total_layers = reader.GetMetadataUint32(prefix + "block_count")
-                                .value_or(config.num_layers);
-  if (auto val = reader.GetMetadataUint32(prefix + "embedding_length")) {
-    config.hidden_size = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "feed_forward_length")) {
-    config.intermediate_size = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "attention.head_count")) {
-    config.num_attention_heads = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "attention.head_count_kv")) {
-    config.num_key_value_heads = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "attention.key_length")) {
-    config.head_dim = *val;
-  } else if (config.num_attention_heads > 0) {
-    config.head_dim = config.hidden_size / config.num_attention_heads;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "context_length")) {
-    config.context_length = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "full_attention_interval")) {
-    config.full_attention_interval = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "ssm.conv_kernel")) {
-    config.ssm_conv_kernel = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "ssm.state_size")) {
-    config.ssm_state_size = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "ssm.group_count")) {
-    config.ssm_group_count = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "ssm.time_step_rank")) {
-    config.ssm_time_step_rank = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "ssm.inner_size")) {
-    config.ssm_inner_size = *val;
-  }
-  if (auto val = reader.GetMetadataFloat32(prefix + "rope.freq_base")) {
-    config.rope_theta = *val;
-  }
-  if (auto val = reader.GetMetadataUint32(prefix + "rope.dimension_count")) {
-    config.rotary_dim = *val;
-  } else {
-    config.rotary_dim = config.head_dim;
+  namespace cfg = gufo::config;
+  namespace gg = cfg::gguf;
+  gg::Reader general(reader, "general");
+  config.architecture =
+      general.Has("architecture") ? general.String("architecture") : "qwen";
+  if (general.Has("name"))
+    config.model_name = general.String("name");
+  gg::Reader r(reader, config.architecture);
+  r.Decoder(
+      {config.hidden_size, config.context_length, config.num_attention_heads,
+       config.num_key_value_heads, config.full_attention_interval,
+       config.ssm_conv_kernel, config.ssm_state_size, config.ssm_group_count,
+       config.ssm_time_step_rank, config.ssm_inner_size},
+      false);
+  r.Read({{cfg::intermediate_size, &config.intermediate_size},
+          {cfg::rope_theta, &config.rope_theta}},
+         false);
+  config.head_dim = r.Optional(cfg::head_dim,
+                               config.hidden_size / config.num_attention_heads);
+  cfg::CheckAttention(config.num_attention_heads, config.num_key_value_heads,
+                      config.head_dim);
+  if (!r.Has(cfg::head_dim) && config.hidden_size % config.num_attention_heads)
+    throw std::runtime_error("cannot infer integral attention head dimension");
+  config.rotary_dim = r.Optional(gg::rotary_dim, config.head_dim);
+  if (r.Optional(gg::value_dim, config.head_dim) != config.head_dim)
+    throw std::runtime_error("attention key/value dimensions differ");
+  if (r.Has(cfg::rms_norm_eps) && r.Float(cfg::rms_norm_eps) != 1e-6F)
+    throw std::runtime_error("unsupported layer norm epsilon");
+  if (r.Has(gg::rope_sections)) {
+    const auto sections = r.Array(gg::rope_sections);
+    if (sections.size() != 4 || sections[3] != 0 ||
+        std::ranges::any_of(
+            sections, [&](auto n) { return n > config.rotary_dim / 2; }) ||
+        sections[0] + sections[1] + sections[2] != config.rotary_dim / 2)
+      throw std::runtime_error("invalid rope dimension sections");
   }
 
-  // 3. MTP speculative layers are included in qwen35.block_count but are not
-  // part of the main autoregressive transformer stack.
-  const auto embedded_mtp_layers =
-      reader.GetMetadataUint32(prefix + "nextn_predict_layers");
+  const auto total_layers =
+      r.Optional(cfg::num_hidden_layers, config.num_layers);
+  const auto layers_in_block_count = r.Optional(gg::mtp, 0U);
   config.mtp_num_layers =
-      embedded_mtp_layers.value_or(HasMtpTensors(reader) ? 1U : 0U);
-  const std::uint32_t layers_in_block_count = embedded_mtp_layers.value_or(0U);
-  if (layers_in_block_count > total_layers) {
-    if (error_msg != nullptr) {
-      *error_msg = "MTP layer count exceeds qwen block count";
-    }
-    return std::nullopt;
-  }
+      r.Has(gg::mtp) ? layers_in_block_count : HasMtpTensors(reader);
+  if (layers_in_block_count > total_layers)
+    throw std::runtime_error("MTP layer count exceeds qwen block count");
   config.num_layers = total_layers - layers_in_block_count;
 
-  // 4. Assert text-only contract
-  if (HasVisionTensors(reader)) {
-    config.is_text_only = false;
-    if (error_msg != nullptr) {
-      *error_msg =
-          "Model contains vision encoder tensors; text-only contract violation";
-    }
-    return std::nullopt;
-  }
-  config.is_text_only = true;
+  r.RecurrentLayers(total_layers, config.num_layers,
+                    config.full_attention_interval);
+  r.CheckKeys();
 
-  // 5. Model name
-  if (auto name = reader.GetMetadataString("general.name")) {
-    config.model_name = std::string(*name);
-  }
+  if (HasVisionTensors(reader))
+    throw std::runtime_error(
+        "Model contains vision encoder tensors; text-only contract violation");
   if (const auto* token_embd = reader.FindTensor("token_embd.weight");
-      token_embd != nullptr && config.hidden_size > 0) {
+      token_embd != nullptr) {
     const auto elements = token_embd->ElementCount();
-    if ((elements % config.hidden_size) == 0) {
-      config.vocab_size =
-          static_cast<std::uint32_t>(elements / config.hidden_size);
-    }
+    if (elements % config.hidden_size ||
+        elements / config.hidden_size > UINT32_MAX)
+      throw std::runtime_error("invalid token embedding vocabulary dimension");
+    config.vocab_size =
+        static_cast<std::uint32_t>(elements / config.hidden_size);
   }
 
-  // 6. Validate configuration against Qwen3.5/3.8 structural rules
-  if (!config.IsValidQwen()) {
-    if (error_msg != nullptr) {
-      *error_msg = "Model config failed Qwen structural validation (head_dim=" +
-                   std::to_string(config.head_dim) +
-                   ", layers=" + std::to_string(config.num_layers) + ")";
-    }
-    return std::nullopt;
-  }
-
+  if (!config.IsValidQwen())
+    throw std::runtime_error(
+        "Model config failed Qwen structural validation (head_dim=" +
+        std::to_string(config.head_dim) +
+        ", layers=" + std::to_string(config.num_layers) + ")");
   return config;
+} catch (const std::runtime_error& e) {
+  if (error_msg)
+    *error_msg = e.what();
+  return std::nullopt;
 }
 
 }  // namespace gufo::models::qwen

@@ -22,8 +22,7 @@ int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
   const auto required_context = spec.max_context;
   const bool speculative =
       spec.speculative_config.backend != TextSpeculativeBackend::kDisabled;
-  const auto qwen4exp_native_context =
-      reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
+  const auto qwen4exp_native_context = model->config().context_length;
   std::string error;
   // `--lora`: every adapter stacks on every benchmark session.
   std::shared_ptr<const adapt::SessionLoras> loras;

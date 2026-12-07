@@ -67,6 +67,10 @@ A model directory holds four things and nothing else:
 
 1. **Config**: architecture parameters read from the file, validated by
    shape rules (ranges, alignments), not by matching a list of known sizes.
+   Shared field names, wire aliases and numeric domains live in
+   `src/core/config_fields.hpp`. JSON and GGUF readers bind those fields to
+   model defaults, check required values and reject unknown architecture keys.
+   The model declares its extensions and layer topology constraints.
 2. **Weight map**: tensor name to role, stored format to upload format.
 3. **Layer graph**: a pure function from config to the op list of one pass
    (section 3), built from family and runtime blocks.

@@ -81,6 +81,22 @@ int main() {
   Check(!qwen3_asr::ParseModelConfig("{").has_value(),
         "malformed JSON must fail");
 
+  const auto rejects = [](std::string_view original, std::string_view changed) {
+    std::string input(kConfig);
+    input.replace(input.find(original), original.size(), changed);
+    return !qwen3_asr::ParseModelConfig(input);
+  };
+  Check(rejects(R"("head_dim": 128)", R"("had_dim": 128)"),
+        "unknown decoder dimension is an error");
+  Check(rejects(R"("max_position_embeddings": 65536)",
+                R"("max_position_embeddings": "65536")"),
+        "wrong type on defaulted fields must fail");
+  Check(rejects(R"("num_key_value_heads": 8)", R"("num_key_value_heads": 7)"),
+        "query heads must be divisible by key/value heads");
+  Check(rejects(R"("mrope_interleaved": true)",
+                R"("interleaved": false, "mrope_interleaved": true)"),
+        "conflicting rotary interleave flags must fail");
+
   std::cout << "PASS qwen3_asr_config_test\n";
   return 0;
 }

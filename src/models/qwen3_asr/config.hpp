@@ -21,6 +21,7 @@ struct AudioEncoderConfig {
   std::uint32_t downsample_hidden_size{480};
   std::uint32_t output_dim{2048};
   float attention_dropout{0.0F};
+  bool operator==(const AudioEncoderConfig&) const = default;
 };
 
 struct TextConfig {
@@ -36,6 +37,7 @@ struct TextConfig {
   float rope_theta{1000000.0F};
   std::vector<std::uint32_t> mrope_section{24, 20, 20};
   bool mrope_interleaved{true};
+  bool operator==(const TextConfig&) const = default;
 };
 
 struct ModelConfig {

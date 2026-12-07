@@ -1,14 +1,12 @@
 #include "src/models/qwen4exp/config.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 
+#include "src/core/gguf_config_schema.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 
@@ -16,65 +14,6 @@ namespace gufo::models::qwen4exp {
 namespace {
 
 constexpr std::string_view kArchitecture = "qwen4exp";
-
-struct Reader {
-  const core::GgufReader& gguf;
-  std::string* error;
-  bool ok{true};
-
-  void Fail(std::string message) {
-    if (ok && error != nullptr) {
-      *error = std::move(message);
-    }
-    ok = false;
-  }
-
-  std::uint32_t U32(std::string_view key, bool required = true,
-                    std::uint32_t fallback = 0) {
-    const auto value = gguf.GetMetadataUint32(key);
-    if (value.has_value()) {
-      return *value;
-    }
-    if (required || gguf.FindMetadata(key) != nullptr) {
-      Fail("missing or invalid GGUF integer " + std::string(key));
-    }
-    return fallback;
-  }
-
-  float F32(std::string_view key, float fallback) {
-    const auto value = gguf.GetMetadataFloat32(key);
-    if (!value || !std::isfinite(*value))
-      Fail("missing or invalid GGUF float " + std::string(key));
-    return value.value_or(fallback);
-  }
-
-  /// Integer arrays of any width; GGUF writers pick the narrowest type.
-  std::vector<std::uint64_t> U64Array(std::string_view key,
-                                      bool required = true) {
-    const auto* meta = gguf.FindMetadata(key);
-    std::vector<std::uint64_t> out;
-    if (meta == nullptr) {
-      if (required)
-        Fail("missing GGUF array " + std::string(key));
-      return out;
-    }
-    if (const auto* u = std::get_if<std::vector<std::uint64_t>>(&meta->value)) {
-      out = *u;
-    } else if (const auto* s =
-                   std::get_if<std::vector<std::int64_t>>(&meta->value)) {
-      for (auto v : *s) {
-        if (v < 0) {
-          Fail("negative GGUF array value " + std::string(key));
-          return {};
-        }
-        out.push_back(static_cast<std::uint64_t>(v));
-      }
-    } else {
-      Fail("GGUF array must contain integers: " + std::string(key));
-    }
-    return out;
-  }
-};
 
 /// The profile whose dimensions (ProfileTraits::dims) equal `c`'s.
 std::optional<Profile> MatchProfile(const Config& c) {
@@ -96,173 +35,107 @@ std::optional<Profile> MatchProfile(const Config& c) {
 
 std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
                                        bool require_trunk,
-                                       std::string* error_msg) {
-  Reader r{gguf, error_msg};
+                                       std::string* error_msg) try {
+  namespace cfg = gufo::config;
+  namespace gg = cfg::gguf;
+  gg::Reader r(gguf, kArchitecture);
   if (gguf.GetMetadataString("general.architecture") != kArchitecture) {
-    r.Fail("GGUF architecture is not qwen4exp");
-    return std::nullopt;
+    throw std::runtime_error("GGUF architecture is not qwen4exp");
   }
 
   Config c;
-  const std::string_view p = "qwen4exp.";
-  auto key = [&](std::string_view suffix) {
-    return std::string(p) + std::string(suffix);
-  };
-
-  c.num_layers_all = r.U32(key("block_count"));
-  c.nextn_layers = r.U32(key("nextn_predict_layers"), false, 0);
-  if (c.nextn_layers >= c.num_layers_all) {
-    r.Fail("nextn_predict_layers must be below block_count");
-    return std::nullopt;
-  }
+  c.num_layers_all = r.UInt(cfg::num_hidden_layers);
+  c.nextn_layers = r.Optional(gg::mtp, 0U);
+  if (c.nextn_layers >= c.num_layers_all)
+    throw std::runtime_error("nextn_predict_layers must be below block_count");
   c.num_layers = c.num_layers_all - c.nextn_layers;
-  c.hidden_size = r.U32(key("embedding_length"));
-  c.context_length = r.U32(key("context_length"));
-  c.rms_eps = r.F32(key("attention.layer_norm_rms_epsilon"), 1e-6F);
+  r.Decoder({c.hidden_size, c.context_length, c.num_heads, c.num_kv_heads,
+             c.full_attention_interval, c.ssm_conv_kernel, c.ssm_head_dim,
+             c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_inner_size},
+            true);
+  r.Read({{cfg::rms_norm_eps, &c.rms_eps},
+          {cfg::rope_theta, &c.rope_theta},
+          {cfg::head_dim, &c.head_dim},
+          {gg::rotary_dim, &c.rotary_dim},
+          {"hyper_connection.count", &c.hc_count},
+          {"hyper_connection.low_rank", &c.hc_low_rank},
+          {"attention.indexer.head_count", &c.indexer_heads},
+          {"attention.indexer.key_length", &c.indexer_head_dim},
+          {"attention.indexer.top_k", &c.indexer_top_k},
+          {cfg::num_experts, &c.num_experts},
+          {cfg::num_experts_per_tok, &c.num_experts_used},
+          {cfg::moe_intermediate_size, &c.expert_ff},
+          {cfg::shared_expert_intermediate_size, &c.shared_expert_ff}});
+  if (r.Optional(gg::value_dim, c.head_dim) != c.head_dim)
+    throw std::runtime_error(
+        "attention value length must match the supported key length");
+  r.RecurrentLayers(c.num_layers_all, c.num_layers, c.full_attention_interval);
+  constexpr std::array<std::uint32_t, 4> sections{11, 11, 10, 0};
+  if (!std::ranges::equal(r.Array(gg::rope_sections), sections))
+    throw std::runtime_error("unsupported mRoPE sections");
+  c.rope_sections = sections;
 
-  c.hc_count = r.U32(key("hyper_connection.count"));
-  c.hc_low_rank = r.U32(key("hyper_connection.low_rank"));
+  // All sparse layers use the same four-row index group. Older sidecars
+  // mark the dedicated next-token predictor with a zero ratio.
+  c.compress_ratio = 4;
+  const auto ratios = r.Array("attention.compress_ratios");
+  if (ratios.size() != c.num_layers_all)
+    throw std::runtime_error(
+        "attention.compress_ratios must describe every layer");
+  for (std::size_t i = 0; i < ratios.size(); ++i) {
+    if (i >= c.num_layers && ratios[i] == 0)
+      continue;
+    if (ratios[i] != (c.IsLinearLayer(i) ? 0U : c.compress_ratio))
+      throw std::runtime_error(
+          "unsupported attention compression ratio at layer " +
+          std::to_string(i));
+  }
 
-  c.full_attention_interval = r.U32(key("full_attention_interval"));
-  c.num_heads = r.U32(key("attention.head_count"));
-  c.num_kv_heads = r.U32(key("attention.head_count_kv"));
-  c.head_dim = r.U32(key("attention.key_length"));
-  if (r.U32(key("attention.value_length"), false, c.head_dim) != c.head_dim)
-    r.Fail("attention value length must match the supported key length");
-  c.rotary_dim = r.U32(key("rope.dimension_count"));
-  c.rope_theta = r.F32(key("rope.freq_base"), 10000000.0F);
-  {
-    const auto sections = r.U64Array(key("rope.dimension_sections"));
-    if (sections.size() != 4 || sections[3] != 0) {
-      r.Fail("rope.dimension_sections must contain three axes and a zero pad");
-    } else {
-      std::uint64_t sum = 0;
-      for (std::size_t i = 0; i < 3; ++i) {
-        if (sections[i] == 0 || sections[i] > c.rotary_dim / 2) {
-          r.Fail("invalid mRoPE axis dimension");
-          break;
-        }
-        sum += sections[i];
-        c.rope_sections[i] = static_cast<std::uint32_t>(sections[i]);
-      }
-      if (sum != c.rotary_dim / 2)
-        r.Fail("mRoPE sections must sum to half the rotary dimension");
+  const auto ple = r.Array("ple.layers", false);
+  if (!ple.empty()) {
+    if (ple.size() != 1 || ple.front() >= c.num_layers ||
+        ple.front() > INT32_MAX)
+      throw std::runtime_error("expected one PLE layer inside the trunk");
+    c.ple_layer = static_cast<std::int32_t>(ple.front());
+    r.Read({{{"ple.ngram_size", 3, 3}, &c.ple_ngram_size},
+            {{"ple.heads_per_ngram", 8, 8}, &c.ple_heads_per_ngram},
+            {{"ple.conv_kernel", 4, 4}, &c.ple_conv_kernel},
+            {{"ple.eos_token_id", 0}, &c.ple_eos_token},
+            {"embedding_length_per_layer_input", &c.ple_head_dim}});
+    c.ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
+    const auto multipliers = r.Array("ple.layer_multipliers");
+    const auto offsets = r.Array("ple.head_offsets");
+    const auto vocab = r.Array("ple.head_vocab_sizes");
+    if (multipliers.size() != c.ple_ngram_size ||
+        offsets.size() != c.ple_heads || vocab.size() != c.ple_heads)
+      throw std::runtime_error("PLE hash tables must match the head count");
+    std::ranges::copy(multipliers, c.ple_multipliers.begin());
+    for (std::uint32_t h = 0; h < c.ple_heads; ++h) {
+      if (vocab[h] == 0 || vocab[h] > UINT32_MAX ||
+          offsets[h] > UINT32_MAX - vocab[h])
+        throw std::runtime_error(
+            "PLE head range does not fit a 32-bit row index");
+      c.ple_head_offsets[h] = static_cast<std::uint32_t>(offsets[h]);
+      c.ple_head_vocab[h] = static_cast<std::uint32_t>(vocab[h]);
+      c.ple_rows = std::max(c.ple_rows, offsets[h] + vocab[h]);
     }
   }
-
-  c.indexer_heads = r.U32(key("attention.indexer.head_count"));
-  c.indexer_head_dim = r.U32(key("attention.indexer.key_length"));
-  c.indexer_top_k = r.U32(key("attention.indexer.top_k"));
-  {
-    // One ratio per layer; zero on linear layers. Every attention layer of
-    // this model shares one value, which is all the runtime implements.
-    const auto ratios = r.U64Array(key("attention.compress_ratios"));
-    if (ratios.size() != c.num_layers_all || c.full_attention_interval == 0) {
-      r.Fail("attention.compress_ratios must describe every layer");
-    } else {
-      for (std::size_t i = 0; i < ratios.size(); ++i) {
-        if (i >= c.num_layers) {
-          // Older GGUF converters append zero for nextn layers even though
-          // their exported attention includes QSA indexer weights. The pinned
-          // Flash-Next architecture uses the same ratio-four indexer in MTP.
-          if (ratios[i] != 0 && ratios[i] != 4)
-            r.Fail("unsupported MTP attention compression ratio");
-          continue;
-        }
-        const bool sparse = !c.IsLinearLayer(i);
-        if (!sparse) {
-          if (ratios[i] != 0)
-            r.Fail("linear layers cannot use attention compression");
-        } else if (ratios[i] == 0 || ratios[i] > 4096) {
-          r.Fail("attention compression must fit the 4096-row index ring");
-        } else if (c.compress_ratio == 0) {
-          c.compress_ratio = static_cast<std::uint32_t>(ratios[i]);
-        } else if (c.compress_ratio != ratios[i]) {
-          r.Fail("attention.compress_ratios differ between attention layers");
-        }
-      }
-    }
-  }
-
-  c.ssm_conv_kernel = r.U32(key("ssm.conv_kernel"));
-  c.ssm_head_dim = r.U32(key("ssm.state_size"));
-  c.ssm_num_k_heads = r.U32(key("ssm.group_count"));
-  c.ssm_num_v_heads = r.U32(key("ssm.time_step_rank"));
-  c.ssm_inner_size = r.U32(key("ssm.inner_size"));
-
-  c.num_experts = r.U32(key("expert_count"));
-  c.num_experts_used = r.U32(key("expert_used_count"));
-  c.expert_ff = r.U32(key("expert_feed_forward_length"));
-  c.shared_expert_ff = r.U32(key("expert_shared_feed_forward_length"));
-
-  {
-    const auto layers = r.U64Array(key("ple.layers"), false);
-    if (layers.size() > 1) {
-      r.Fail("only one PLE layer is supported");
-    } else if (layers.size() == 1) {
-      if (layers[0] >= c.num_layers) {
-        r.Fail("PLE layer lies outside the trunk");
-        return std::nullopt;
-      }
-      c.ple_layer = static_cast<std::int32_t>(layers[0]);
-      c.ple_ngram_size = r.U32(key("ple.ngram_size"));
-      c.ple_heads_per_ngram = r.U32(key("ple.heads_per_ngram"));
-      c.ple_conv_kernel = r.U32(key("ple.conv_kernel"));
-      c.ple_eos_token = r.U32(key("ple.eos_token_id"));
-      c.ple_head_dim = r.U32(key("embedding_length_per_layer_input"));
-      if (c.ple_ngram_size < 2 || c.ple_ngram_size > kMaxPleNgram ||
-          c.ple_heads_per_ngram == 0 ||
-          c.ple_heads_per_ngram > kMaxPleHeads / (c.ple_ngram_size - 1) ||
-          c.ple_head_dim == 0 || c.ple_conv_kernel == 0) {
-        r.Fail("unsupported PLE n-gram geometry");
-      } else {
-        c.ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
-        const auto multipliers = r.U64Array(key("ple.layer_multipliers"));
-        const auto offsets = r.U64Array(key("ple.head_offsets"));
-        const auto vocab = r.U64Array(key("ple.head_vocab_sizes"));
-        if (multipliers.size() != c.ple_ngram_size ||
-            offsets.size() != c.ple_heads || vocab.size() != c.ple_heads) {
-          r.Fail("PLE hash tables must match the head count");
-        } else {
-          std::copy_n(multipliers.begin(), c.ple_ngram_size,
-                      c.ple_multipliers.begin());
-          for (std::uint32_t h = 0; h < c.ple_heads; ++h) {
-            if (vocab[h] == 0 || vocab[h] > UINT32_MAX ||
-                offsets[h] > UINT32_MAX - vocab[h]) {
-              r.Fail("PLE head range does not fit a 32-bit row index");
-              break;
-            }
-            c.ple_head_offsets[h] = static_cast<std::uint32_t>(offsets[h]);
-            c.ple_head_vocab[h] = static_cast<std::uint32_t>(vocab[h]);
-            c.ple_rows = std::max(c.ple_rows, offsets[h] + vocab[h]);
-          }
-        }
-      }
-    }
-  }
-
-  if (!r.ok) {
-    return std::nullopt;
-  }
+  if (r.Has("ple.image_token_id"))
+    r.UInt({"ple.image_token_id", 0});
+  if (r.Has("nextn_shared_target_tensors") &&
+      r.Boolean("nextn_shared_target_tensors") && !c.nextn_layers)
+    throw std::runtime_error("shared next-token tensors require an MTP layer");
+  r.CheckKeys();
 
   // Structural limits of this runtime, not of the format.
-  if (c.context_length == 0 || c.context_length > INT32_MAX ||
-      !std::isfinite(c.rms_eps) || c.rms_eps <= 0 ||
-      !std::isfinite(c.rope_theta) || c.rope_theta <= 0 || c.hidden_size == 0 ||
-      c.hc_count < 2 || c.hc_low_rank == 0 || c.full_attention_interval == 0 ||
-      c.num_heads == 0 || c.num_kv_heads == 0 ||
-      c.num_heads % c.num_kv_heads != 0 || c.head_dim == 0 ||
-      c.rotary_dim == 0 || c.rotary_dim % 2 != 0 || c.rotary_dim > c.head_dim ||
-      c.indexer_heads == 0 || c.indexer_head_dim == 0 ||
-      c.rotary_dim > c.indexer_head_dim || c.compress_ratio == 0 ||
-      c.indexer_top_k == 0 || c.indexer_top_k % c.compress_ratio != 0 ||
-      c.ssm_conv_kernel == 0 || c.ssm_head_dim == 0 || c.ssm_num_k_heads == 0 ||
-      c.ssm_num_v_heads == 0 || c.ssm_num_v_heads % c.ssm_num_k_heads != 0 ||
-      c.ssm_inner_size != c.SsmValueDim() || c.num_experts == 0 ||
-      c.num_experts_used == 0 || c.num_experts_used > c.num_experts ||
-      c.expert_ff == 0 || c.shared_expert_ff == 0) {
-    r.Fail("qwen4exp metadata describes an unsupported shape");
-    return std::nullopt;
+  if (c.context_length > INT32_MAX || c.hc_count < 2 ||
+      c.num_heads % c.num_kv_heads || c.rotary_dim == 0 || c.rotary_dim % 2 ||
+      c.rotary_dim > c.head_dim || c.rotary_dim > c.indexer_head_dim ||
+      c.ssm_num_v_heads % c.ssm_num_k_heads ||
+      c.ssm_inner_size != std::uint64_t{c.ssm_head_dim} * c.ssm_num_v_heads ||
+      c.num_experts_used > c.num_experts) {
+    throw std::runtime_error(
+        "qwen4exp metadata describes an unsupported shape");
   }
   // Satisfying divisibility alone does not make a shape executable. First
   // the structure every size profile shares, then the profile itself; whether
@@ -270,46 +143,43 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   // (ProfileTraits::kernels_qualified).
   if (c.nextn_layers > 1 || c.hc_count != 4 || c.full_attention_interval != 4 ||
       c.num_kv_heads != 2 || !hip::KvarnSupportsHeadDim(c.head_dim) ||
-      c.rotary_dim != 64 ||
-      c.rope_sections != std::array<std::uint32_t, 4>{11, 11, 10, 0} ||
-      c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
-      c.indexer_top_k != 2048 || c.compress_ratio != 4 ||
+      c.rotary_dim != 64 || c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
+      c.indexer_top_k != 2048 ||
       c.ssm_conv_kernel != hip::recurrent::kSsmConvTaps ||
-      !hip::recurrent::ResidentDeltaShape(c.ssm_head_dim, c.ssm_head_dim) ||
-      (c.ple_layer >= 0 &&
-       (c.ple_ngram_size != 3 || c.ple_heads_per_ngram != 8 ||
-        c.ple_conv_kernel != 4))) {
-    r.Fail("unsupported qwen4exp structure (shared geometry mismatch)");
-    return std::nullopt;
+      !hip::recurrent::ResidentDeltaShape(c.ssm_head_dim, c.ssm_head_dim)) {
+    throw std::runtime_error(
+        "unsupported qwen4exp structure (shared geometry mismatch)");
   }
   const auto profile = MatchProfile(c);
   if (!profile) {
-    r.Fail("unsupported qwen4exp size profile: layers=" +
-           std::to_string(c.num_layers) +
-           " hidden=" + std::to_string(c.hidden_size) +
-           " hc_low_rank=" + std::to_string(c.hc_low_rank) +
-           " heads=" + std::to_string(c.num_heads) +
-           " ssm_v_heads=" + std::to_string(c.ssm_num_v_heads) +
-           " experts=" + std::to_string(c.num_experts) + "/" +
-           std::to_string(c.num_experts_used) +
-           " expert_ff=" + std::to_string(c.expert_ff) + "/" +
-           std::to_string(c.shared_expert_ff) +
-           " ple_head_dim=" + std::to_string(c.ple_head_dim));
-    return std::nullopt;
+    throw std::runtime_error(
+        "unsupported qwen4exp size profile: layers=" +
+        std::to_string(c.num_layers) +
+        " hidden=" + std::to_string(c.hidden_size) +
+        " hc_low_rank=" + std::to_string(c.hc_low_rank) +
+        " heads=" + std::to_string(c.num_heads) +
+        " ssm_v_heads=" + std::to_string(c.ssm_num_v_heads) +
+        " experts=" + std::to_string(c.num_experts) + "/" +
+        std::to_string(c.num_experts_used) + " expert_ff=" +
+        std::to_string(c.expert_ff) + "/" + std::to_string(c.shared_expert_ff) +
+        " ple_head_dim=" + std::to_string(c.ple_head_dim));
   }
   c.profile = *profile;
   if (require_trunk) {
     if (c.num_layers == 0 || c.num_layers % c.full_attention_interval != 0) {
-      r.Fail("qwen4exp trunk layer count is not a multiple of the interval");
-      return std::nullopt;
+      throw std::runtime_error(
+          "qwen4exp trunk layer count is not a multiple of the interval");
     }
     if (c.ple_layer >= 0 &&
         !c.IsLinearLayer(static_cast<std::uint32_t>(c.ple_layer))) {
-      r.Fail("PLE layer must be a linear attention layer");
-      return std::nullopt;
+      throw std::runtime_error("PLE layer must be a linear attention layer");
     }
   }
   return c;
+} catch (const std::runtime_error& e) {
+  if (error_msg)
+    *error_msg = e.what();
+  return std::nullopt;
 }
 
 }  // namespace gufo::models::qwen4exp

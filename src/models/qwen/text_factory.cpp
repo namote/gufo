@@ -1318,9 +1318,6 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   auto spec = requested;
   if (spec.benchmark)
     spec.max_context = spec.benchmark->Context(false);
-  if (!spec.max_context)
-    spec.max_context = static_cast<std::uint32_t>(
-        reader->GetMetadataUint64("qwen35.context_length").value_or(0));
   std::string load_error;
   const auto profile_files =
       adapt::ListAbliterationProfiles(spec.abliteration_profiles);
@@ -1348,7 +1345,12 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   }
   std::shared_ptr<models::qwen::vision::Encoder> vision;
   try {
-    if (reader->GetMetadataUint64("qwen35.embedding_length") == 5120) {
+    const auto config = models::qwen::ExtractModelConfig(*reader, error);
+    if (!config)
+      return false;
+    if (!spec.max_context)
+      spec.max_context = config->context_length;
+    if (config->hidden_size == 5120) {
       vision = models::qwen::vision::Encoder::Open(
           spec.path, spec.vision_model_path, 5120);
     } else if (!spec.vision_model_path.empty()) {

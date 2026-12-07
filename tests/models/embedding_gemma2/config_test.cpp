@@ -162,6 +162,11 @@ int main() {
           "unsupported vision refuses images while retaining text support");
   }
 
+  for (const auto value : {R"("258880")", "262144"})
+    Check(!embedding_gemma2::ParseModelConfig(
+              Replace(vision_config, R"("image_token_id": 258880)",
+                      std::string(R"("image_token_id": )") + value)),
+          "malformed or out-of-vocabulary image IDs fail at load");
   const embedding_gemma2::TextConfig& text = config->text;
   Check(text.layers.size() == 24, "24 layers");
   Check(text.sliding_window == 512, "sliding window radius is 512");

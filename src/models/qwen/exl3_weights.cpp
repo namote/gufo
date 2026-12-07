@@ -12,6 +12,7 @@
 #include <thread>
 #include <variant>
 
+#include "src/core/gguf_config_schema.hpp"
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/host_convert.hpp"
@@ -256,32 +257,30 @@ float Bf16ToFloat(std::uint16_t value) noexcept {
 }
 
 std::optional<Geometry> GeometryFromGguf(const core::GgufReader& reader,
-                                         std::string* error) {
-  const auto get = [&](const char* key) -> std::optional<std::uint32_t> {
-    auto v = reader.GetMetadataUint32(key);
-    if (!v && error != nullptr)
-      *error = std::string("missing ") + key;
-    return v;
-  };
-  const auto blocks = get("qwen35.block_count");
-  const auto nextn = reader.GetMetadataUint32("qwen35.nextn_predict_layers");
-  const auto groups = get("qwen35.ssm.group_count");
-  const auto rank = get("qwen35.ssm.time_step_rank");
-  const auto state = get("qwen35.ssm.state_size");
-  const auto inner = get("qwen35.ssm.inner_size");
-  if (!blocks || !groups || !rank || !state || !inner || *rank == 0 ||
-      *groups == 0 || *rank % *groups != 0) {
-    if (error != nullptr && error->empty())
-      *error = "invalid ssm geometry";
-    return std::nullopt;
-  }
+                                         std::string* error) try {
+  namespace gg = gufo::config::gguf;
+  gg::Reader r(reader, "qwen35");
+  const auto blocks = r.UInt(gufo::config::num_hidden_layers),
+             nextn = r.Optional(gg::mtp, 0U);
+  const auto groups = r.UInt(gufo::config::linear_num_key_heads),
+             rank = r.UInt(gufo::config::linear_num_value_heads);
+  const auto state = r.UInt(gufo::config::linear_key_head_dim),
+             inner = r.UInt(gg::inner);
+  if (nextn >= blocks || rank % groups || inner % rank ||
+      std::max({blocks, groups, rank, state, inner}) >
+          std::numeric_limits<int>::max())
+    throw std::runtime_error("invalid ssm geometry");
   Geometry g;
-  g.num_layers = static_cast<int>(*blocks - nextn.value_or(0));
-  g.num_k_heads = static_cast<int>(*groups);
-  g.num_v_heads = static_cast<int>(*rank);
-  g.head_k_dim = static_cast<int>(*state);
-  g.head_v_dim = static_cast<int>(*inner / *rank);
+  g.num_layers = static_cast<int>(blocks - nextn);
+  g.num_k_heads = static_cast<int>(groups);
+  g.num_v_heads = static_cast<int>(rank);
+  g.head_k_dim = static_cast<int>(state);
+  g.head_v_dim = static_cast<int>(inner / rank);
   return g;
+} catch (const std::runtime_error& e) {
+  if (error)
+    *error = e.what();
+  return std::nullopt;
 }
 
 std::optional<TensorPlan> Source::Plan(std::string_view gguf_name,
@@ -769,12 +768,8 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
     auto weights = QwenModelWeights::LoadFromGguf(*reader, &why, &refs);
     if (!weights)
       return fail(why);
-    const auto generation =
-        metadata.GetMetadataUint32(qwen::kGenerationVocabKey);
-    if (!generation || *generation == 0 ||
-        *generation > weights->config.vocab_size)
-      return fail("invalid native generation vocabulary size");
-    weights->config.generation_vocab_size = *generation;
+    weights->config.generation_vocab_size = qwen::NativeGenerationVocabSize(
+        metadata, weights->config.vocab_size, true);
     weights->exl3_storage = storage;
     qwen::ValidateNativeSources(metadata);
     loaded.image_bytes = image->size();

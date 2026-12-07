@@ -1404,9 +1404,12 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   auto spec = requested;
   if (spec.benchmark)
     spec.max_context = spec.benchmark->Context(true);
+  const auto profile_config =
+      models::qwen4exp::Config::FromGguf(*reader, true, error);
+  if (!profile_config)
+    return false;
   if (!spec.max_context)
-    spec.max_context =
-        reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
+    spec.max_context = profile_config->context_length;
   std::string load_error;
   const auto profile_files =
       adapt::ListAbliterationProfiles(spec.abliteration_profiles);
@@ -1414,8 +1417,7 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   const auto hc_mode = hc == spec.model_options.end()
                            ? std::nullopt
                            : models::qwen4exp::ParseHcMode(hc->second);
-  const auto qwen4exp_native_context =
-      reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
+  const auto qwen4exp_native_context = profile_config->context_length;
   const auto max_context = spec.max_context;
   // Static YaRN changes every request, so a context above Flash-Next's
   // native one needs --enable-yarn. Checked before any weights load.
@@ -1462,12 +1464,9 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
     // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
     // the chat template selects must be the one the profile runs with
     // (ProfileTraits::chat_family). Checked before the heavy model creation;
-    // Model::Load reports a file whose metadata does not parse.
-    if (const auto profile_config =
-            models::qwen4exp::Config::FromGguf(*reader, true);
-        profile_config &&
-        models::qwen4exp::Traits(profile_config->profile).chat_family !=
-            tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
+    // the same validated configuration supplies the native context above.
+    if (models::qwen4exp::Traits(profile_config->profile).chat_family !=
+        tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
       SetError(error,
                "qwen4exp chat template does not match the model geometry (" +
                    std::string(

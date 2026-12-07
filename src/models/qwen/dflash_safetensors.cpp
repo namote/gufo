@@ -6,20 +6,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "src/core/config_schema.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/safetensors_reader.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
+#include "src/models/qwen/dflash_config.hpp"
 
 namespace gufo::speculative {
 namespace {
@@ -145,23 +144,9 @@ struct SafetensorsFile {
   return true;
 }
 
-/// A required nonnegative integer member of `object` within uint32.
-[[nodiscard]] std::optional<std::uint32_t> ConfigUint32(
-    const json::Value& object, const std::string& key, std::string* error_msg) {
-  const json::Value* value = object.find(key);
-  constexpr auto kInvalid = std::numeric_limits<std::size_t>::max();
-  const std::size_t number =
-      value != nullptr ? value->as_size(kInvalid) : kInvalid;
-  if (number > std::numeric_limits<std::uint32_t>::max()) {
-    SetError(error_msg, "DFlash-2 config.json lacks a valid '" + key + "'");
-    return std::nullopt;
-  }
-  return static_cast<std::uint32_t>(number);
-}
-
 /// A member that is absent, null, false or numerically `neutral`: a feature
 /// the shared drafter does not implement stays switched off.
-[[nodiscard]] bool NeutralOrAbsent(const json::Value& object,
+[[nodiscard]] bool NeutralOrAbsent(config::Object& object,
                                    const std::string& key, double neutral) {
   const json::Value* value = object.find(key);
   if (value == nullptr || value->is_null())
@@ -171,98 +156,52 @@ struct SafetensorsFile {
   return value->is_number() && value->as_double() == neutral;
 }
 
-[[nodiscard]] std::optional<json::Value> ReadJsonFile(
-    const std::filesystem::path& path, std::string* error_msg) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    SetError(error_msg, "DFlash-2 checkpoint lacks " + path.string());
-    return std::nullopt;
-  }
-  std::ostringstream text;
-  text << in.rdbuf();
-  try {
-    return json::parse(text.str());
-  } catch (const std::exception& e) {
-    SetError(error_msg, path.string() + ": " + e.what());
-    return std::nullopt;
-  }
-}
-
 }  // namespace
 
 std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromSafetensors(
-    const std::filesystem::path& path, std::string* error_msg) {
+    const std::filesystem::path& path, std::string* error_msg) try {
   std::error_code ec;
   const bool directory = std::filesystem::is_directory(path, ec);
   const auto root = directory ? path : path.parent_path();
   const auto tensors_path = directory ? path / "model.safetensors" : path;
-  const auto parsed = ReadJsonFile(root / "config.json", error_msg);
-  if (!parsed)
-    return std::nullopt;
-  const json::Value& cfg = *parsed;
-  const json::Value* dflash = cfg.find("dflash_config");
-  if (!cfg.is_object() || dflash == nullptr || !dflash->is_object()) {
-    SetError(error_msg, "DFlash-2 config.json lacks dflash_config");
-    return std::nullopt;
-  }
-
-  const auto hidden_size = ConfigUint32(cfg, "hidden_size", error_msg);
-  const auto intermediate_size =
-      ConfigUint32(cfg, "intermediate_size", error_msg);
-  const auto num_attention_heads =
-      ConfigUint32(cfg, "num_attention_heads", error_msg);
-  const auto num_key_value_heads =
-      ConfigUint32(cfg, "num_key_value_heads", error_msg);
-  const auto head_dim = ConfigUint32(cfg, "head_dim", error_msg);
-  const auto num_layers = ConfigUint32(cfg, "num_hidden_layers", error_msg);
-  const auto context_length =
-      ConfigUint32(cfg, "max_position_embeddings", error_msg);
-  const auto vocab_size = ConfigUint32(cfg, "vocab_size", error_msg);
-  const auto sliding_window = ConfigUint32(cfg, "sliding_window", error_msg);
-  const auto block_size = ConfigUint32(*dflash, "block_size", error_msg);
-  const auto mask_token_id = ConfigUint32(*dflash, "mask_token_id", error_msg);
-  const auto conv_kernel_size =
-      ConfigUint32(*dflash, "conv_kernel_size", error_msg);
-  const auto conv_group_size =
-      ConfigUint32(*dflash, "conv_group_size", error_msg);
-  const auto selector_rank = ConfigUint32(*dflash, "selector_rank", error_msg);
-  const auto selector_top_k =
-      ConfigUint32(*dflash, "selector_top_k", error_msg);
-  if (!hidden_size || !intermediate_size || !num_attention_heads ||
-      !num_key_value_heads || !head_dim || !num_layers || !context_length ||
-      !vocab_size || !sliding_window || !block_size || !mask_token_id ||
-      !conv_kernel_size || !conv_group_size || !selector_rank ||
-      !selector_top_k) {
-    return std::nullopt;
-  }
-  const double rope_theta = cfg.member_double("rope_theta", 0.0);
-  // Top-level, else nested in rope_parameters / rope_scaling.
-  double rotary_factor = 1.0;
-  if (cfg.find("partial_rotary_factor") != nullptr) {
-    rotary_factor = cfg.member_double("partial_rotary_factor", 1.0);
-  } else {
-    for (const char* key : {"rope_parameters", "rope_scaling"}) {
-      const json::Value* rope = cfg.find(key);
-      if (rope != nullptr && rope->is_object() &&
-          rope->find("partial_rotary_factor") != nullptr) {
-        rotary_factor = rope->member_double("partial_rotary_factor", 1.0);
-        break;
-      }
+  const auto document =
+      json::parse_file(root / "config.json", SIZE_MAX, json::ParseMode::kUtf8);
+  using namespace gufo::config;
+  Object cfg(document);
+  Object draft(cfg.Member("dflash_config"));
+  QwenDFlashWeights weights;
+  auto& config = weights.config;
+  auto& df_cfg = weights.dflash_config;
+  ReadDraftDimensions(weights, cfg, draft);
+  config.vocab_size = cfg.UInt(vocab_size);
+  df_cfg.mask_token_id =
+      draft.UInt(Field::Uint("mask_token_id", 0, config.vocab_size - 1));
+  df_cfg.causal = cfg.find("is_causal") && cfg.Boolean("is_causal");
+  std::optional<double> base, factor;
+  const auto rotary_value = [](Object& object, Field field,
+                               std::optional<double>& result) {
+    if (object.find(field.name)) {
+      const auto next = object.Number(field);
+      if (result && *result != next)
+        throw std::runtime_error(std::string("inconsistent DFlash-2 ") +
+                                 field.name);
+      result = next;
     }
-  }
-  const double eps = cfg.member_double("rms_norm_eps", 0.0);
+  };
+  rotary_value(cfg, rope_theta, base);
+  rotary_value(cfg, partial_rotary_factor, factor);
+  const double eps = cfg.Number(rms_norm_eps);
   const json::Value* layer_types = cfg.find("layer_types");
   bool every_layer_sliding = layer_types == nullptr || layer_types->is_null();
   if (layer_types != nullptr && layer_types->is_array()) {
-    every_layer_sliding = layer_types->size() == *num_layers;
+    every_layer_sliding = layer_types->size() == config.num_layers;
     for (const auto& type : layer_types->items())
       every_layer_sliding =
           every_layer_sliding && type.str() == "sliding_attention";
   }
-  const json::Value* use_window = cfg.find("use_sliding_window");
   const json::Value* draft_vocab = cfg.find("draft_vocab_size");
   // Neox rotary unless a key says otherwise; plain (not FoPE) rope.
-  const auto true_or_absent = [&](const json::Value& object, const char* key) {
+  const auto true_or_absent = [&](Object& object, const char* key) {
     const json::Value* value = object.find(key);
     return value == nullptr || value->is_null() ||
            (value->is_bool() && value->as_bool());
@@ -272,107 +211,92 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromSafetensors(
     const json::Value* rope = cfg.find(key);
     if (rope == nullptr || rope->is_null())
       continue;
-    plain_rope = plain_rope && rope->is_object() &&
-                 rope->member_str("rope_type", "default") == "default" &&
-                 NeutralOrAbsent(*rope, "use_fope", 0.0);
+    Object settings(*rope);
+    rotary_value(settings, rope_theta, base);
+    rotary_value(settings, partial_rotary_factor, factor);
+    plain_rope = (!settings.find("rope_type") ||
+                  settings.Member("rope_type").require_string() == "default") &&
+                 NeutralOrAbsent(settings, "use_fope", 0.0) && plain_rope;
+    settings.CheckKeys();
   }
   // The shared GPU drafter implements this topology only: RMSNorm eps 1e-6
   // (DFlash executor) scaling by w (not Gemma's 1 + w), a window on every
   // layer, plain neox rotary, unbiased projections, SiLU, the target's
   // embedding and head, and no multiplier, softcap, sink bias, value scale,
   // projector or reduced draft vocabulary.
-  if (!(rope_theta > 0.0) || !(rotary_factor > 0.0 && rotary_factor <= 1.0) ||
-      std::abs(eps - 1e-6) > 1e-9 || !every_layer_sliding ||
-      use_window == nullptr || !use_window->as_bool() || !plain_rope ||
-      !true_or_absent(cfg, "rope_is_neox_style") ||
+  if (!base)
+    throw std::runtime_error("missing DFlash-2 rotary base");
+  config.rope_theta = static_cast<float>(*base);
+  const auto rotary_factor = factor.value_or(1.0);
+  if (rotary_factor <= 0 || std::abs(eps - 1e-6) > 1e-9 ||
+      !every_layer_sliding || !cfg.Boolean("use_sliding_window") ||
+      !plain_rope || !true_or_absent(cfg, "rope_is_neox_style") ||
       !true_or_absent(cfg, "is_neox_style") ||
       !NeutralOrAbsent(cfg, "use_gemma_norm", 0.0) ||
       !NeutralOrAbsent(cfg, "attention_bias", 0.0) ||
       !NeutralOrAbsent(cfg, "has_embed_tokens", 0.0) ||
       !NeutralOrAbsent(cfg, "attention_sink_bias", 0.0) ||
-      !NeutralOrAbsent(*dflash, "attention_sink_bias", 0.0) ||
-      !NeutralOrAbsent(*dflash, "output_multiplier", 1.0) ||
-      !NeutralOrAbsent(*dflash, "final_logit_softcapping", 0.0) ||
-      !NeutralOrAbsent(*dflash, "attention_value_scale", 1.0) ||
-      !NeutralOrAbsent(*dflash, "projector_type", 0.0) ||
-      cfg.member_str("hidden_act", "silu") != "silu" ||
+      !NeutralOrAbsent(draft, "attention_sink_bias", 0.0) ||
+      !NeutralOrAbsent(draft, "output_multiplier", 1.0) ||
+      !NeutralOrAbsent(draft, "final_logit_softcapping", 0.0) ||
+      !NeutralOrAbsent(draft, "attention_value_scale", 1.0) ||
+      !NeutralOrAbsent(draft, "projector_type", 0.0) ||
+      (cfg.find("hidden_act") &&
+       cfg.Member("hidden_act").require_string() != "silu") ||
       (draft_vocab != nullptr && !draft_vocab->is_null() &&
-       draft_vocab->as_size(0) != *vocab_size)) {
+       cfg.UInt(Field::Uint("draft_vocab_size", 1)) != config.vocab_size)) {
     SetError(error_msg,
              "DFlash-2 config.json selects features the drafter lacks");
     return std::nullopt;
   }
 
-  models::qwen::ModelConfig config;
-  config.architecture = "dflash";
-  config.hidden_size = *hidden_size;
-  config.intermediate_size = *intermediate_size;
-  config.num_attention_heads = *num_attention_heads;
-  config.num_key_value_heads = *num_key_value_heads;
-  config.head_dim = *head_dim;
+  if (cfg.find("block_size") && cfg.UInt(gguf::block_size) != df_cfg.block_size)
+    throw std::runtime_error("DFlash-2 block sizes disagree");
+  if (const auto* mode = draft.find("attention_mode");
+      mode && mode->require_string() != "gqa")
+    throw std::runtime_error("unsupported DFlash-2 attention mode");
+  // Some exports repeat the target depth. Null leaves it unspecified.
+  std::optional<std::uint32_t> target_depth;
+  for (auto* source : {&cfg, &draft}) {
+    if (const auto* v = source->find("num_target_layers"); v && !v->is_null()) {
+      const auto depth = source->UInt(Field::Uint("num_target_layers", 1));
+      if (target_depth && *target_depth != depth)
+        throw std::runtime_error("DFlash-2 target depths disagree");
+      target_depth = depth;
+    }
+  }
   config.rotary_dim = static_cast<std::uint32_t>(
-      std::lround(rotary_factor * static_cast<double>(*head_dim)));
-  config.rope_theta = static_cast<float>(rope_theta);
-  config.context_length = *context_length;
-  config.num_layers = *num_layers;
-  config.vocab_size = *vocab_size;
-  config.full_attention_interval = 1;
-  config.mtp_num_layers = 0;
-  if (config.hidden_size == 0 || config.intermediate_size == 0 ||
-      config.num_attention_heads == 0 || config.num_key_value_heads == 0 ||
-      config.head_dim == 0 || config.num_layers == 0 ||
-      config.vocab_size == 0 ||
-      config.num_attention_heads % config.num_key_value_heads != 0 ||
-      config.rotary_dim == 0 || config.rotary_dim > config.head_dim ||
-      (config.rotary_dim % 2U) != 0) {
-    SetError(error_msg, "DFlash-2 config.json has an invalid topology");
-    return std::nullopt;
-  }
-
-  QwenDFlashWeights weights;
-  weights.config = config;
-  auto& df_cfg = weights.dflash_config;
-  df_cfg.block_size = *block_size;
-  df_cfg.mask_token_id = static_cast<tokenization::TokenId>(*mask_token_id);
-  df_cfg.conv_kernel_size = *conv_kernel_size;
-  df_cfg.conv_group_size = *conv_group_size;
-  df_cfg.selector_rank = *selector_rank;
-  df_cfg.selector_top_k = *selector_top_k;
-  df_cfg.sliding_window = *sliding_window;
-  df_cfg.num_layers = config.num_layers;
-  const json::Value* causal = cfg.find("is_causal");
-  df_cfg.causal = causal != nullptr && causal->as_bool();
-  if (df_cfg.block_size < 2 || df_cfg.conv_kernel_size == 0 ||
-      df_cfg.conv_group_size == 0 ||
-      config.hidden_size % df_cfg.conv_group_size != 0 ||
-      df_cfg.selector_rank == 0 || df_cfg.selector_top_k == 0 ||
-      df_cfg.selector_top_k > 16U ||
-      df_cfg.sliding_window < df_cfg.block_size ||
-      *mask_token_id >= config.vocab_size) {
-    SetError(error_msg,
-             "DFlash-2 config.json has an invalid diffusion topology");
-    return std::nullopt;
-  }
+      std::lround(rotary_factor * static_cast<double>(config.head_dim)));
+  ValidateDraftRotary(config);
   // config.json target_layer_ids already name zero-based layer outputs; only
   // the GGUF converter shifts them to layer-input numbering.
-  const json::Value* layers = dflash->find("target_layer_ids");
-  if (layers == nullptr || !layers->is_array() || layers->empty()) {
-    SetError(error_msg, "DFlash-2 config.json lacks target_layer_ids");
-    return std::nullopt;
-  }
-  for (const auto& layer : layers->items()) {
-    const std::size_t id =
-        layer.as_size(std::numeric_limits<std::size_t>::max());
-    if (id > std::numeric_limits<std::uint32_t>::max() ||
-        (!df_cfg.target_layer_ids.empty() &&
-         id <= df_cfg.target_layer_ids.back())) {
-      SetError(error_msg,
-               "DFlash-2 target layer ids must be strictly increasing");
-      return std::nullopt;
-    }
-    df_cfg.target_layer_ids.push_back(static_cast<std::uint32_t>(id));
-  }
+  df_cfg.target_layer_ids = UIntArray(draft.Member("target_layer_ids"),
+                                      Field::Uint("target_layer_ids"));
+  if (df_cfg.target_layer_ids.empty() ||
+      std::ranges::adjacent_find(df_cfg.target_layer_ids,
+                                 std::greater_equal<>{}) !=
+          df_cfg.target_layer_ids.end())
+    throw std::runtime_error(
+        "DFlash-2 target layer ids must be nonempty and strictly increasing");
 
+  if (target_depth && df_cfg.target_layer_ids.back() >= *target_depth)
+    throw std::runtime_error("DFlash-2 target layer exceeds the target depth");
+  cfg.Optional(Field::Real("attention_dropout", 0, 1));
+  cfg.Optional(Field::Uint("max_window_layers"));
+  if (const auto* provenance = cfg.find("specforge_artifact")) {
+    CheckKeys(*provenance,
+              {"format", "version", "converter_version", "sglang_commit"});
+    for (auto key : {"format", "sglang_commit"})
+      if (auto* v = provenance->find(key))
+        v->require_string();
+    for (auto key : {"version", "converter_version"})
+      if (provenance->find(key))
+        UInt(*provenance, Field::Uint(key));
+  }
+  if (const auto* token = draft.find("mask_token"))
+    token->require_string();
+  cfg.CheckKeys({}, true);
+  draft.CheckKeys();
   auto file = std::make_shared<SafetensorsFile>();
   if (!ReadSafetensors(tensors_path, *file, error_msg))
     return std::nullopt;
@@ -443,6 +367,9 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromSafetensors(
   }
   weights.storage = std::move(file);
   return weights;
+} catch (const std::exception& e) {
+  SetError(error_msg, e.what());
+  return std::nullopt;
 }
 
 }  // namespace gufo::speculative

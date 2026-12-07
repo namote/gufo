@@ -8,15 +8,19 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "src/core/config_schema.hpp"
+#include "src/core/gguf_config_schema.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/families/qwen/vision/config.hpp"
 
 namespace gufo::models::qwen {
 namespace {
 
+constexpr char kGenerationVocab[] = "generation_vocab_size";
 constexpr std::string_view kSourceFilesKey = "gufo.exl3.source_files";
 constexpr std::string_view kSourceStampsKey = "gufo.exl3.source_stamps";
 
@@ -35,10 +39,10 @@ void TokenizerContract(const json::Value& tokenizer) {
     throw std::runtime_error(
         "unsupported native tokenizer contract (requires Qwen35 NFC/byte BPE)");
   };
-  if (NativeMember(tokenizer, "normalizer").member_str("type") != "NFC")
+  if (config::Member(tokenizer, "normalizer").member_str("type") != "NFC")
     fail();
-  const auto& pre = NativeMember(tokenizer, "pre_tokenizer");
-  const auto& parts = NativeMember(pre, "pretokenizers");
+  const auto& pre = config::Member(tokenizer, "pre_tokenizer");
+  const auto& parts = config::Member(pre, "pretokenizers");
   if (pre.member_str("type") != "Sequence" || !parts.is_array() ||
       parts.size() != 2)
     fail();
@@ -46,33 +50,34 @@ void TokenizerContract(const json::Value& tokenizer) {
   constexpr auto regex =
       R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
   if (split.member_str("type") != "Split" ||
-      NativeMember(split, "pattern").member_str("Regex") != regex ||
+      config::Member(split, "pattern").member_str("Regex") != regex ||
       split.member_str("behavior") != "Isolated" ||
-      NativeBoolean(split, "invert"))
+      config::Boolean(split, "invert"))
     fail();
   for (const auto* v :
-       {&parts.items()[1], &NativeMember(tokenizer, "post_processor"),
-        &NativeMember(tokenizer, "decoder")})
+       {&parts.items()[1], &config::Member(tokenizer, "post_processor"),
+        &config::Member(tokenizer, "decoder")})
     if (v->member_str("type") != "ByteLevel" ||
-        NativeBoolean(*v, "add_prefix_space") ||
-        NativeBoolean(*v, "trim_offsets") || NativeBoolean(*v, "use_regex"))
+        config::Boolean(*v, "add_prefix_space") ||
+        config::Boolean(*v, "trim_offsets") || config::Boolean(*v, "use_regex"))
       fail();
-  const auto& model = NativeMember(tokenizer, "model");
+  const auto& model = config::Member(tokenizer, "model");
   if (model.member_str("type") != "BPE" ||
-      !NativeMember(model, "dropout").is_null() ||
-      !NativeMember(model, "unk_token").is_null() ||
-      !NativeMember(model, "continuing_subword_prefix").str().empty() ||
-      !NativeMember(model, "end_of_word_suffix").str().empty() ||
-      NativeBoolean(model, "fuse_unk") ||
-      NativeBoolean(model, "byte_fallback") ||
-      NativeBoolean(model, "ignore_merges"))
+      !config::Member(model, "dropout").is_null() ||
+      !config::Member(model, "unk_token").is_null() ||
+      !config::Member(model, "continuing_subword_prefix").str().empty() ||
+      !config::Member(model, "end_of_word_suffix").str().empty() ||
+      config::Boolean(model, "fuse_unk") ||
+      config::Boolean(model, "byte_fallback") ||
+      config::Boolean(model, "ignore_merges"))
     fail();
-  if (!NativeMember(tokenizer, "added_tokens").is_array())
+  if (!config::Member(tokenizer, "added_tokens").is_array())
     fail();
-  for (const auto& token : NativeMember(tokenizer, "added_tokens").items())
-    if (!NativeMember(token, "special").is_bool() ||
-        NativeBoolean(token, "single_word") || NativeBoolean(token, "lstrip") ||
-        NativeBoolean(token, "rstrip") || NativeBoolean(token, "normalized"))
+  for (const auto& token : config::Member(tokenizer, "added_tokens").items())
+    if (!config::Member(token, "special").is_bool() ||
+        config::Boolean(token, "single_word") ||
+        config::Boolean(token, "lstrip") || config::Boolean(token, "rstrip") ||
+        config::Boolean(token, "normalized"))
       fail();
 }
 
@@ -93,27 +98,20 @@ std::string Stamp(const std::filesystem::path& p,
 
 }  // namespace
 
-const json::Value& NativeMember(const json::Value& value, const char* key) {
-  const auto* result = value.find(key);
-  if (!result)
-    throw std::runtime_error(std::string("missing native configuration ") +
-                             key);
-  return *result;
-}
-
-bool NativeBoolean(const json::Value& value, const char* key) {
-  const auto& member = NativeMember(value, key);
-  if (!member.is_bool())
-    throw std::runtime_error(std::string("invalid native boolean ") + key);
-  return member.as_bool();
-}
-
 std::uint64_t NativeUInt(const json::Value& value) {
-  const double d = value.as_double(-1);
-  if (!value.is_number() || !std::isfinite(d) || d < 0 || d > UINT32_MAX ||
-      std::floor(d) != d)
-    throw std::runtime_error("invalid native integer");
-  return static_cast<std::uint64_t>(d);
+  return static_cast<std::uint32_t>(
+      config::CheckedNumber(value, config::Field::Uint("native integer")));
+}
+
+std::uint32_t NativeGenerationVocabSize(const core::GgufReader& metadata,
+                                        std::size_t rows, bool required) {
+  if (!rows || !std::in_range<std::uint32_t>(rows))
+    throw std::runtime_error("invalid native vocabulary size");
+  config::gguf::Reader source(metadata, "gufo.exl3");
+  const auto count =
+      config::Field::Uint(kGenerationVocab, 1, static_cast<double>(rows));
+  return required ? source.UInt(count)
+                  : source.Optional(count, static_cast<std::uint32_t>(rows));
 }
 
 NativePackMetadata::NativePackMetadata(
@@ -131,7 +129,7 @@ NativePackMetadata::NativePackMetadata(
   const auto index_path = directory / "model.safetensors.index.json";
   const auto index_stamp = Stamp(index_path);
   const auto index = json::parse(Read(index_path));
-  const auto& weight_map = NativeMember(index, "weight_map");
+  const auto& weight_map = config::Member(index, "weight_map");
   if (!weight_map.is_object() || weight_map.size() == 0)
     throw std::runtime_error("empty native weight index");
   for (const auto& [key, value] : weight_map.members()) {
@@ -168,11 +166,75 @@ NativePackMetadata::NativePackMetadata(
 }
 
 const json::Value& NativePackMetadata::text_config() const {
-  return NativeMember(config_, "text_config");
+  return config::Member(config_, "text_config");
 }
 
-std::uint64_t NativePackMetadata::Number(const char* key) const {
-  return NativeUInt(NativeMember(text_config(), key));
+std::vector<std::uint64_t> NativePackMetadata::Decoder(std::string prefix,
+                                                       config::Object& text) {
+  namespace gg = gufo::config::gguf;
+  using namespace gufo::config;
+  Object root(config_);
+  const auto vocab = text.UInt(vocab_size);
+  for (const char* name : {"image_token_id", "video_token_id",
+                           "vision_start_token_id", "vision_end_token_id"})
+    root.Optional(Field::Uint(name, 0, vocab - 1));
+  if (root.find("language_model_only"))
+    root.Boolean("language_model_only");
+  root.CheckKeys({"text_config", "vision_config", "quantization_config"}, true);
+  text.Optional(Field::Real("attention_dropout", 0, 1));
+  if (text.find("mamba_ssm_dtype"))
+    text.Member("mamba_ssm_dtype").require_string();
+  if (text.find("quantization_config"))
+    text.Member("quantization_config").require_object();
+  if (const auto* vision_config = config_.find("vision_config"))
+    vision::ValidateVisionConfig(*vision_config, text.UInt(hidden_size));
+  if (text.Member("hidden_act").require_string() != "silu" ||
+      text.Boolean("attention_bias") || text.Boolean("tie_word_embeddings"))
+    throw std::runtime_error("unsupported native layer contract");
+  for (Field field : {max_position_embeddings, hidden_size, num_attention_heads,
+                      num_key_value_heads, head_dim, linear_conv_kernel_dim,
+                      linear_key_head_dim, linear_num_key_heads,
+                      linear_num_value_heads, full_attention_interval})
+    U32(prefix + field.wire, text.UInt(field));
+  U32(prefix + gg::value_dim.wire, text.UInt(head_dim));
+  U32(prefix + gg::inner.wire, std::uint64_t{text.UInt(linear_value_head_dim)} *
+                                   text.UInt(linear_num_value_heads));
+  F32(prefix + rms_norm_eps.wire, text.Number(rms_norm_eps));
+  const auto& rope = text.Member("rope_parameters");
+  CheckKeys(rope, {"mrope_interleaved", "mrope_section",
+                   partial_rotary_factor.name, rope_theta.name, "rope_type"});
+  if (!Boolean(rope, "mrope_interleaved") ||
+      rope.member_str("rope_type") != "default")
+    throw std::runtime_error("unsupported native rope type");
+  F32(prefix + rope_theta.wire, gufo::config::Number(rope, rope_theta));
+  const auto factor = gufo::config::Number(rope, partial_rotary_factor);
+  if (factor <= 0 || (text.find(partial_rotary_factor.name) &&
+                      text.Number(partial_rotary_factor) != factor))
+    throw std::runtime_error("inconsistent native partial rotary factor");
+  const auto rotary = NativeUInt(json::Value(factor * text.UInt(head_dim)));
+  U32(prefix + gg::rotary_dim.wire, rotary);
+  const auto axes =
+      UIntArray(Member(rope, "mrope_section"), Field::Uint("mrope_section", 1));
+  if (axes.size() != 3 || rotary % 2 ||
+      std::uint64_t{axes[0]} + axes[1] + axes[2] != rotary / 2)
+    throw std::runtime_error("invalid native rotary dimensions");
+  std::vector<std::uint64_t> sections{axes[0], axes[1], axes[2], 0};
+  Array(prefix + gg::rope_sections.wire, std::move(sections));
+  const auto& types = text.Member("layer_types").require_array();
+  const auto layers = text.UInt(num_hidden_layers);
+  if (types.size() != layers)
+    throw std::runtime_error("invalid native layer types");
+  const auto interval = text.UInt(full_attention_interval);
+  std::vector<std::uint64_t> full;
+  for (const auto& type : types) {
+    const bool attention = type.require_string() == "full_attention";
+    if ((!attention && type.str() != "linear_attention") ||
+        attention != ((full.size() + 1) % interval == 0))
+      throw std::runtime_error(
+          "native layer types disagree with full_attention_interval");
+    full.push_back(attention);
+  }
+  return full;
 }
 
 std::string_view NativePackMetadata::Own(std::string value) {
@@ -187,6 +249,8 @@ void NativePackMetadata::Text(std::string key, std::string value) {
 }
 
 void NativePackMetadata::U32(std::string key, std::uint64_t value) {
+  if (value > UINT32_MAX)
+    throw std::runtime_error("native integer exceeds uint32: " + key);
   metadata_.emplace_back(
       std::move(key),
       core::GgufMetadataValue{core::GgufValueType::kUint32, value});
@@ -217,9 +281,9 @@ std::unique_ptr<core::GgufReader> NativePackMetadata::Finish(
     std::optional<std::uint64_t> bos_token_id) {
   using V = core::GgufMetadataValue;
   using T = core::GgufValueType;
-  const auto& model = NativeMember(tokenizer_, "model");
-  const auto& added = NativeMember(tokenizer_, "added_tokens");
-  const auto vocab_size = Number("vocab_size");
+  const auto& model = config::Member(tokenizer_, "model");
+  const auto& added = config::Member(tokenizer_, "added_tokens");
+  const auto vocab_size = config::UInt(text_config(), config::vocab_size);
   if (vocab_size == 0 || vocab_size > 1000000)
     throw std::runtime_error("unsupported vocabulary size");
   std::vector<std::string> tokens(vocab_size);
@@ -231,23 +295,23 @@ std::unique_ptr<core::GgufReader> NativePackMetadata::Finish(
     seen[id] = true;
     tokens[id] = value;
   };
-  for (const auto& [value, id] : NativeMember(model, "vocab").members())
+  for (const auto& [value, id] : config::Member(model, "vocab").members())
     add(value, NativeUInt(id));
   for (const auto& v : added.items()) {
-    const auto id = NativeUInt(NativeMember(v, "id"));
+    const auto id = NativeUInt(config::Member(v, "id"));
     const auto content = v.member_str("content");
     add(content, id);
     // convert_hf_to_gguf.py: special or <|...|>-looking tokens are CONTROL
     // (3), other added tokens USER_DEFINED (4).
     const bool looks_special =
         content.starts_with("<|") && content.ends_with("|>");
-    token_types[id] = NativeBoolean(v, "special") || looks_special ? 3 : 4;
+    token_types[id] = config::Boolean(v, "special") || looks_special ? 3 : 4;
   }
   const auto padding = std::find(seen.begin(), seen.end(), false);
   if (padding == seen.begin() ||
       std::find(padding, seen.end(), true) != seen.end())
     throw std::runtime_error("native vocabulary has holes");
-  U32(kGenerationVocabKey, padding - seen.begin());
+  U32(std::string("gufo.exl3.") + kGenerationVocab, padding - seen.begin());
   for (auto i = static_cast<std::size_t>(padding - seen.begin());
        i < tokens.size(); ++i) {
     tokens[i] = "[PAD" + std::to_string(i) + "]";
@@ -256,7 +320,7 @@ std::unique_ptr<core::GgufReader> NativePackMetadata::Finish(
   std::vector<std::string_view> token_views, merges;
   for (auto& value : tokens)
     token_views.push_back(Own(std::move(value)));
-  for (const auto& v : NativeMember(model, "merges").items()) {
+  for (const auto& v : config::Member(model, "merges").items()) {
     if (v.is_string())
       merges.push_back(Own(v.str()));
     else if (v.is_array() && v.size() == 2)
@@ -272,13 +336,13 @@ std::unique_ptr<core::GgufReader> NativePackMetadata::Finish(
   Text("tokenizer.ggml.model", "gpt2");
   Text("tokenizer.ggml.pre", "qwen35");
   const auto special_id = [&](const char* field) {
-    const auto& value = NativeMember(tokenizer_config_, field);
+    const auto& value = config::Member(tokenizer_config_, field);
     const auto name =
         value.is_string() ? value.str() : value.member_str("content");
     for (const auto& v : added.items())
       if (v.member_str("content") == name &&
-          NativeMember(v, "special").as_bool())
-        return NativeUInt(NativeMember(v, "id"));
+          config::Member(v, "special").as_bool())
+        return NativeUInt(config::Member(v, "id"));
     throw std::runtime_error(std::string("missing special token ") + field);
   };
   U32("tokenizer.ggml.eos_token_id", special_id("eos_token"));

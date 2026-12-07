@@ -24,6 +24,7 @@
 namespace {
 
 namespace fs = std::filesystem;
+using gufo::speculative::IsSafetensorsDraft;
 using gufo::speculative::QwenDFlashWeights;
 
 int failures = 0;

@@ -234,13 +234,11 @@ std::shared_ptr<Exl3Storage> Open(const std::filesystem::path& path,
                                   bool mtp) {
   if (!metadata.GetMetadataBool(quant::exl3::kNativeKey).value_or(false))
     Fail("EXL3 metadata sidecars are not supported; pass the pack directory");
-  c.vocab_size = static_cast<std::uint32_t>(
-      metadata.GetMetadataStringArray("tokenizer.ggml.tokens").size());
+  const auto rows =
+      metadata.GetMetadataStringArray("tokenizer.ggml.tokens").size();
   c.generation_vocab_size =
-      metadata.GetMetadataUint32(qwen::kGenerationVocabKey)
-          .value_or(c.vocab_size);
-  if (!c.generation_vocab_size || c.generation_vocab_size > c.vocab_size)
-    Fail("invalid native generation vocabulary");
+      qwen::NativeGenerationVocabSize(metadata, rows, false);
+  c.vocab_size = static_cast<std::uint32_t>(rows);
   auto storage = std::make_shared<Exl3Storage>();
   storage->checkpoint =
       std::make_shared<ex::Checkpoint>(ex::Checkpoint::Open(path));

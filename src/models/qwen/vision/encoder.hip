@@ -23,6 +23,7 @@
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/families/qwen/vision/config.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
@@ -297,51 +298,7 @@ struct Encoder::Impl {
     reader = core::GgufReader::OpenFile(path, &error);
     if (!reader)
       throw std::invalid_argument(error);
-    const auto expect = [&](std::string_view key, std::uint64_t value) {
-      if (reader->GetMetadataUint64(key) != value) {
-        throw std::invalid_argument("incompatible Qwen vision metadata: " +
-                                    std::string(key));
-      }
-    };
-    expect("clip.vision.projection_dim", width);
-    expect("clip.vision.patch_size", 16);
-    expect("clip.vision.embedding_length", kHidden);
-    expect("clip.vision.feed_forward_length", kFfn);
-    expect("clip.vision.block_count", 27);
-    expect("clip.vision.attention.head_count", kHeads);
-    expect("clip.vision.spatial_merge_size", 2);
-    expect("clip.vision.image_size", 768);
-    if ((width != 5120 && width != 2560 && width != 2048) ||
-        reader->GetMetadataString("general.architecture") != "clip" ||
-        reader->GetMetadataString("general.type") != "mmproj" ||
-        reader->GetMetadataBool("clip.has_vision_encoder") != true ||
-        reader->GetMetadataBool("clip.use_gelu") != true ||
-        reader->GetMetadataFloat32(
-            "clip.vision.attention.layer_norm_epsilon") != 1e-6F) {
-      throw std::invalid_argument(
-          "vision sidecar does not match the Qwen3.8 model");
-    }
-    for (const auto key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
-      const auto values = reader->GetMetadataFloatArray(key);
-      if (values.size() != 3 || !std::all_of(values.begin(), values.end(), [](double v) { return v == 0.5; })) {
-        throw std::invalid_argument("unsupported Qwen image normalization");
-      }
-    }
-    const auto* deepstack_value =
-        reader->FindMetadata("clip.vision.is_deepstack_layers");
-    const auto* deepstack =
-        deepstack_value
-            ? std::get_if<std::vector<std::uint64_t>>(&deepstack_value->value)
-            : nullptr;
-    if (!deepstack || deepstack->size() != 27 ||
-        std::any_of(deepstack->begin(), deepstack->end(),
-                    [](auto enabled) { return enabled != 0; })) {
-      throw std::invalid_argument(
-          "Qwen3.8 vision requires a final-layer-only merger");
-    }
-    if (reader->GetMetadataString("clip.projector_type") != "qwen3vl_merger") {
-      throw std::invalid_argument("unsupported Qwen vision projector");
-    }
+    ValidateVisionConfig(*reader, width);
     const auto require = [&](const std::string& name,
                              std::initializer_list<std::uint64_t> shape,
                              core::GgmlType type) {

@@ -2212,22 +2212,14 @@ std::string TokenizerFingerprint(const core::GgufReader& reader,
   return hasher.FinishHex();
 }
 
-/// The context the model was trained for (1,048,576 for Inkling 2 Mini): the
-/// default when the command line names none.
-std::uint32_t NativeContext(const core::GgufReader& reader) {
-  const auto arch =
-      reader.GetMetadataString("general.architecture").value_or("inkling2");
-  return reader.GetMetadataUint32(std::string(arch) + ".context_length")
-      .value_or(1048576);
-}
-
 }  // namespace
 
 DefaultContext PlanDefaultContext(const core::GgufReader& reader,
                                   std::size_t sessions, bool dspark,
                                   KvType kv) {
   DefaultContextInputs in;
-  in.native_context = NativeContext(reader);
+  Inkling2Config config;
+  in.native_context = config.n_ctx_train;
   int device = 0;
   std::string why;
   in.demand = hipGetDevice(&device) == hipSuccess &&
@@ -2240,8 +2232,8 @@ DefaultContext PlanDefaultContext(const core::GgufReader& reader,
   for (const auto& region : reader.GetMappedRegions())
     in.weight_bytes += region.size;
   in.sessions = std::max<std::size_t>(1, sessions);
-  Inkling2Config config;
   if (ParseConfig(reader, &config, &why)) {
+    in.native_context = config.n_ctx_train;
     const StateLayout layout(config, 1024 + Engine::kUbatch, dspark, kv);
     in.fixed_session_bytes = layout.SessionBytes(0) + layout.logits_bytes();
     in.bytes_per_token = layout.GrowingBytesPerToken();
@@ -2273,8 +2265,9 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
       reader = std::move(opened);
     }
     const bool dspark = !options.dspark_model_path.empty();
-    const std::uint32_t max_context =
-        options.max_context ? options.max_context : NativeContext(*reader);
+    const std::uint32_t max_context = options.max_context
+                                          ? options.max_context
+                                          : Inkling2Config{}.n_ctx_train;
     std::string why;
     auto tok = ::inkling2::text::Tokenizer::CreateFromGguf(*reader, &why);
     if (!tok) {

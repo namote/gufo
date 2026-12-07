@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/config_schema.hpp"
 #include "src/core/hip/device_buffer.hpp"
-#include "src/core/json_file.hpp"
 #include "src/core/platform/fs.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/os_info.hpp"
@@ -563,26 +563,19 @@ struct AudioVaeDecoder::Impl {
       const json::Value config = json::parse_file(
           inventory->model_root() / "FL2VA/audio_vae/config.json", 1U << 20U,
           json::ParseMode::kByteStrings64Bit);
-      const json::Value* mean_value = config.find("latents_mean");
-      const json::Value* std_value = config.find("latents_std");
-      if (mean_value == nullptr || std_value == nullptr ||
-          !mean_value->is_array() || !std_value->is_array() ||
-          mean_value->require_array().size() != mean->size() ||
-          std_value->require_array().size() != deviation->size()) {
-        throw std::runtime_error("latent normalization shape differs");
-      }
-      for (std::size_t index = 0; index < mean->size(); ++index) {
-        (*mean)[index] = static_cast<float>(
-            mean_value->require_array()[index].require_number());
-        (*deviation)[index] = static_cast<float>(
-            std_value->require_array()[index].require_number());
-        if (!std::isfinite((*mean)[index]) ||
-            !std::isfinite((*deviation)[index]) ||
-            (*deviation)[index] <= 0.0F) {
-          throw std::runtime_error(
-              "latent normalization contains invalid values");
-        }
-      }
+      config::Read(config, {},
+                   {{"_class_name", "MiniMaxH3AudioVAE"},
+                    "_diffusers_version",
+                    "auto_map",
+                    {"output_channel", 2},
+                    {"sample_rate", 32000},
+                    "source_config_path",
+                    "source_safetensors_path",
+                    "source_metadata_path",
+                    {"latent_channels", static_cast<int>(mean->size())},
+                    "latents_mean",
+                    "latents_std"});
+      config::ReadLatents(config, *mean, *deviation);
       return true;
     } catch (const std::exception& exception) {
       SetError(error, "MiniMax H3 AudioVAE config failed: " +

@@ -4,6 +4,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/config_schema.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/exl3_ngram.hpp"
@@ -33,122 +34,81 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     constexpr std::string_view kOptional[] = {
         "mtp_hyper_connection_mixer_patch.safetensors", "hc_q8.json"};
     qwen::NativePackMetadata pack(path, "qwen4_exp_text", required, kOptional);
-    const auto& c = pack.text_config();
+    config::Object c(pack.text_config());
     auto ngram = Exl3Ngram::Open(ngram_files);
     pack.Text("general.architecture", "qwen4exp");
-    const auto number = [&](const char* key) { return pack.Number(key); };
+    using namespace gufo::config;
+    auto ratios = pack.Decoder("qwen4exp.", c);
     // The display name follows the size profile of the pack's dimensions;
     // an unmatched pack fails Config::FromGguf below, naming its dimensions.
-    const auto dim = [&](const char* key) {
-      return static_cast<std::uint32_t>(number(key));
-    };
     const auto profile = MatchProfile(
-        ProfileDims{.layers = dim("num_hidden_layers"),
-                    .hidden = dim("hidden_size"),
-                    .hc_low_rank = dim("hc_lowrank"),
-                    .heads = dim("num_attention_heads"),
-                    .ssm_v_heads = dim("linear_num_value_heads"),
-                    .experts = dim("num_experts"),
-                    .experts_used = dim("num_experts_per_tok"),
-                    .expert_ff = dim("moe_intermediate_size"),
-                    .shared_expert_ff = dim("shared_expert_intermediate_size"),
+        ProfileDims{.layers = c.UInt(num_hidden_layers),
+                    .hidden = c.UInt(hidden_size),
+                    .hc_low_rank = c.UInt(Field::Uint("hc_lowrank")),
+                    .heads = c.UInt(num_attention_heads),
+                    .ssm_v_heads = c.UInt(linear_num_value_heads),
+                    .experts = c.UInt(num_experts),
+                    .experts_used = c.UInt(num_experts_per_tok),
+                    .expert_ff = c.UInt(moe_intermediate_size),
+                    .shared_expert_ff = c.UInt(shared_expert_intermediate_size),
                     .ple_head_dim = ngram.dim},
-        !qwen::NativeMember(c, "ple_layer_ids").items().empty());
+        !c.Member("ple_layer_ids").require_array().empty());
     pack.Text("general.name",
               std::string(profile ? Traits(*profile).model_name : "qwen4exp"));
-    if (c.member_str("hidden_act") != "silu" ||
-        c.member_str("output_gate_type") != "sigmoid" ||
-        qwen::NativeBoolean(c, "attention_bias") ||
-        qwen::NativeBoolean(c, "tie_word_embeddings") ||
-        qwen::NativeBoolean(c, "mtp_use_dedicated_embeddings") ||
-        number("indexer_kv_heads") != 1)
+    if (c.Member("output_gate_type").require_string() != "sigmoid" ||
+        c.Boolean("mtp_use_dedicated_embeddings") ||
+        c.UInt(Field::Uint("indexer_kv_heads")) != 1)
       throw std::runtime_error("unsupported native layer contract");
-    const auto layers = number("num_hidden_layers");
-    const auto mtp = number("mtp_num_hidden_layers");
-    pack.U32("qwen4exp.block_count", layers + mtp);
+    const auto layers = c.UInt(num_hidden_layers);
+    const auto mtp = c.UInt(Field::Uint("mtp_num_hidden_layers"));
+    pack.U32("qwen4exp.block_count", std::uint64_t{layers} + mtp);
     pack.U32("qwen4exp.nextn_predict_layers", mtp);
-    const std::pair<const char*, const char*> keys[] = {
-        {"embedding_length", "hidden_size"},
-        {"context_length", "max_position_embeddings"},
-        {"hyper_connection.count", "hc_count"},
-        {"hyper_connection.low_rank", "hc_lowrank"},
-        {"full_attention_interval", "full_attention_interval"},
-        {"attention.head_count", "num_attention_heads"},
-        {"attention.head_count_kv", "num_key_value_heads"},
-        {"attention.key_length", "head_dim"},
-        {"attention.value_length", "head_dim"},
-        {"attention.indexer.head_count", "indexer_n_heads"},
-        {"attention.indexer.key_length", "indexer_head_dim"},
-        {"attention.indexer.top_k", "indexer_budget"},
-        {"ssm.conv_kernel", "linear_conv_kernel_dim"},
-        {"ssm.state_size", "linear_key_head_dim"},
-        {"ssm.group_count", "linear_num_key_heads"},
-        {"ssm.time_step_rank", "linear_num_value_heads"},
-        {"expert_count", "num_experts"},
-        {"expert_used_count", "num_experts_per_tok"},
-        {"expert_feed_forward_length", "moe_intermediate_size"},
-        {"expert_shared_feed_forward_length",
-         "shared_expert_intermediate_size"},
-        {"ple.ngram_size", "ngram_size"},
-        {"ple.heads_per_ngram", "heads_per_ngram"},
-        {"ple.conv_kernel", "ple_conv_kernel_size"},
-        {"ple.eos_token_id", "eos_token_id"}};
-    for (const auto& [dst, src] : keys)
-      pack.U32(std::string("qwen4exp.") + dst, number(src));
-    if (number("linear_key_head_dim") != number("linear_value_head_dim"))
+    const Field keys[] = {
+        Field::Uint("hc_count", 2).Wire("hyper_connection.count"),
+        Field::Uint("hc_lowrank", 1).Wire("hyper_connection.low_rank"),
+        Field::Uint("indexer_n_heads", 1).Wire("attention.indexer.head_count"),
+        Field::Uint("indexer_head_dim", 1).Wire("attention.indexer.key_length"),
+        Field::Uint("indexer_budget", 1).Wire("attention.indexer.top_k"),
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        Field::Uint("ngram_size").Wire("ple.ngram_size"),
+        Field::Uint("heads_per_ngram").Wire("ple.heads_per_ngram"),
+        Field::Uint("ple_conv_kernel_size").Wire("ple.conv_kernel"),
+        eos_token_id.Wire("ple.eos_token_id")};
+    for (auto field : keys)
+      pack.U32(std::string("qwen4exp.") + field.wire, c.UInt(field));
+    if (c.UInt(linear_key_head_dim) != c.UInt(linear_value_head_dim))
       throw std::runtime_error("unsupported SSM value dimension");
-    pack.U32("qwen4exp.ssm.inner_size", number("linear_value_head_dim") *
-                                            number("linear_num_value_heads"));
     pack.U32("qwen4exp.embedding_length_per_layer_input", ngram.dim);
-    if (number("ple_embed_dim") != ngram.dim * ngram.offsets.size())
+    if (ngram.dim == 0 || ngram.offsets.size() > UINT32_MAX / ngram.dim ||
+        c.UInt(Field::Uint("ple_embed_dim")) !=
+            ngram.dim * ngram.offsets.size())
       throw std::runtime_error("PLE embedding width mismatch");
-    pack.F32("qwen4exp.attention.layer_norm_rms_epsilon",
-             qwen::NativeMember(c, "rms_norm_eps").as_double());
-    const auto& rope = qwen::NativeMember(c, "rope_parameters");
-    if (!qwen::NativeBoolean(rope, "mrope_interleaved") ||
-        rope.member_str("rope_type") != "default")
-      throw std::runtime_error("unsupported native rope type");
-    pack.F32("qwen4exp.rope.freq_base",
-             qwen::NativeMember(rope, "rope_theta").as_double());
-    const auto rotary =
-        qwen::NativeMember(rope, "partial_rotary_factor").as_double() *
-        number("head_dim");
-    pack.U32("qwen4exp.rope.dimension_count",
-             qwen::NativeUInt(json::Value(rotary)));
-    std::vector<std::uint64_t> sections;
-    for (const auto& v : qwen::NativeMember(rope, "mrope_section").items())
-      sections.push_back(qwen::NativeUInt(v));
-    sections.push_back(0);
-    pack.Array("qwen4exp.rope.dimension_sections", std::move(sections));
-    std::vector<std::uint64_t> ratios;
-    const auto& types = qwen::NativeMember(c, "layer_types");
-    if (types.size() != layers || layers > 1024 || mtp > 1)
-      throw std::runtime_error("invalid native layer types");
-    for (const auto& type : types.items()) {
-      if (type.str() != "linear_attention" && type.str() != "full_attention")
-        throw std::runtime_error("unknown native layer type");
-      ratios.push_back(type.str() == "full_attention"
-                           ? number("indexer_compress_ratio")
-                           : 0);
-    }
+    const auto ratio = c.UInt(Field::Uint("indexer_compress_ratio", 1));
+    for (auto& layer : ratios)
+      layer *= ratio;
+    if (mtp > 1)
+      throw std::runtime_error("invalid native MTP layer count");
     if (mtp) {
-      const auto& next = qwen::NativeMember(c, "mtp");
-      if (!qwen::NativeBoolean(next, "hybrid") ||
-          qwen::NativeUInt(qwen::NativeMember(next, "num_hidden_layers")) !=
-              mtp ||
-          qwen::NativeMember(next, "layer_types").size() != 1 ||
-          qwen::NativeMember(next, "layer_types").items()[0].str() !=
+      const auto& next = c.Member("mtp");
+      CheckKeys(next, {"hybrid", num_hidden_layers.name, "layer_types",
+                       "mtp_use_hidden_state_from_layer", rope_theta.name});
+      if (!config::Boolean(next, "hybrid") ||
+          UInt(next, num_hidden_layers) != mtp ||
+          config::Member(next, "layer_types").size() != 1 ||
+          config::Member(next, "layer_types").require_array()[0].str() !=
               "full_attention" ||
-          !qwen::NativeMember(next, "mtp_use_hidden_state_from_layer")
-               .is_null() ||
-          qwen::NativeMember(next, "rope_theta").as_double() !=
-              qwen::NativeMember(rope, "rope_theta").as_double())
+          !config::Member(next, "mtp_use_hidden_state_from_layer").is_null() ||
+          Number(next, rope_theta) !=
+              Number(c.Member("rope_parameters"), rope_theta))
         throw std::runtime_error("unsupported native MTP contract");
     }
-    ratios.insert(ratios.end(), mtp, number("indexer_compress_ratio"));
+    ratios.insert(ratios.end(), mtp, ratio);
     pack.Array("qwen4exp.attention.compress_ratios", std::move(ratios));
     std::vector<std::uint64_t> ple;
-    for (const auto& v : qwen::NativeMember(c, "ple_layer_ids").items()) {
+    for (const auto& v : c.Member("ple_layer_ids").require_array()) {
       const auto id = qwen::NativeUInt(v);
       if (id == 0)
         throw std::runtime_error("PLE layer IDs are one-based");
@@ -159,6 +119,14 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     pack.Array("qwen4exp.ple.head_vocab_sizes", ngram.vocab);
     pack.Array("qwen4exp.ple.layer_multipliers", ngram.multipliers);
 
+    for (Field field :
+         {Field{"make_ngram_vocab_size_divisible_by"},
+          Field{"ngram_vocab_size_base"}, Field{"split_ngram_parts"},
+          Field::Real("router_aux_loss_coef", 0)})
+      c.Optional(field);
+    if (c.find("output_router_logits"))
+      c.Boolean("output_router_logits");
+    c.CheckKeys({}, true);
     auto result = pack.Finish();
     auto parsed = Config::FromGguf(*result, true, error);
     if (!parsed)

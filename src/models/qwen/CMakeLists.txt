@@ -2,6 +2,7 @@ target_sources(gufo_core PRIVATE
   ${PROJECT_SOURCE_DIR}/src/models/qwen/adaptation.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_layout.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/vision/exl3_weights.cpp
+  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/config.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/image_cache.cpp
   ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/prompt.cpp
   ${PROJECT_SOURCE_DIR}/src/models/qwen/qwen2_bpe.cpp

@@ -10,10 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
 
+#include "src/core/gguf_config_schema.hpp"
 #include "src/core/media/image_resize.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
@@ -586,40 +588,47 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
       *err = s;
     return false;
   };
-  if (g->GetMetadataString("clip.vision.projector_type") != "inkling2v")
-    return fail("projector_type is not inkling2v");
-  auto need = [&](const char* key, uint32_t want) {
-    return g->GetMetadataUint32(key) == want;
-  };
-  if (!need("clip.vision.block_count", kLayers) ||
-      !need("clip.vision.embedding_length", kEmbd) ||
-      !need("clip.vision.attention.head_count", kHeads) ||
-      !need("clip.vision.feed_forward_length", kFfn) ||
-      !need("clip.vision.patch_size", kPatch) ||
-      !need("clip.vision.spatial_merge_size", kMerge))
-    return fail(
-        "unexpected clip.vision hyper-parameters (want 23 layers, 1024, 16 "
-        "heads, 4096, patch 20, merge 2)");
-  const auto projection = g->GetMetadataUint32("clip.vision.projection_dim");
-  if (!projection)
-    return fail("missing projection_dim");
-  m.proj_dim = int(*projection);
-  if (!exact_reference && (m.proj_dim <= 0 || m.proj_dim % 128))
-    return fail("projection_dim must be a positive multiple of 128");
-  m.eps = g->GetMetadataFloat32("clip.vision.attention.layer_norm_epsilon")
-              .value_or(1e-5f);
-  auto rgb = [&](const char* key, std::array<float, 3>& out) {
-    const auto values = g->GetMetadataFloatArray(key);
-    if (values.size() != out.size())
-      return false;
-    std::transform(values.begin(), values.end(), out.begin(),
-                   [](double v) { return static_cast<float>(v) * 255.f; });
-    return true;
-  };
+  namespace gg = gufo::config::gguf;
   std::array<float, 3> mean, stdv;
-  if (!rgb("clip.vision.image_mean", mean) ||
-      !rgb("clip.vision.image_std", stdv))
-    return fail("missing image_mean/image_std");
+  try {
+    gg::Reader clip(*g, "clip");
+    if (clip.Has("has_vision_encoder") && !clip.Boolean("has_vision_encoder"))
+      return fail("sidecar has no vision encoder");
+    clip.CheckKeys({}, {"vision"});
+    gg::Reader vision(*g, "clip.vision");
+    if (vision.String("projector_type") != "inkling2v")
+      return fail("projector_type is not inkling2v");
+    vision.Expect<unsigned>({{gufo::config::num_hidden_layers, kLayers},
+                             {gufo::config::hidden_size, kEmbd},
+                             {gufo::config::num_attention_heads, kHeads},
+                             {gufo::config::intermediate_size, kFfn},
+                             {gg::patch_size, kPatch},
+                             {gg::spatial_merge_size, kMerge}});
+    if (vision.Optional(gg::image_size, unsigned{kPosGrid * kPatch}) !=
+        kPosGrid * kPatch)
+      return fail("image_size does not match position embeddings");
+    const auto width = vision.UInt(gg::projection_dim);
+    if (width > std::numeric_limits<int>::max() ||
+        (!exact_reference && width % 128))
+      return fail("unsupported projection width");
+    m.proj_dim = static_cast<int>(width);
+    m.eps = vision.Optional(gg::norm_eps, 1e-5F);
+    for (const auto& [field, destination] :
+         {std::pair{gg::mean, &mean}, {gg::stddev, &stdv}}) {
+      const auto values = vision.Reals(field);
+      if (values.size() != destination->size())
+        return fail("invalid image normalization length");
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto scaled = static_cast<float>(values[i]) * 255.0F;
+        if (!std::isfinite(scaled) || (destination == &stdv && scaled <= 0))
+          return fail("invalid image normalization value");
+        (*destination)[i] = scaled;
+      }
+    }
+    vision.CheckKeys();
+  } catch (const std::runtime_error& e) {
+    return fail(e.what());
+  }
   if (!m.Upload(mean.data(), 12, reinterpret_cast<const void**>(&m.d_mean255),
                 err))
     return false;

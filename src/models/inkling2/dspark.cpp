@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/gguf_config_schema.hpp"
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/weight_upload.hpp"
@@ -50,30 +50,49 @@ const GgufTensorInfo& RequireDraftTensor(const GgufReader& file,
                              std::string(name));
   return *tensor;
 }
-void ValidateDraftShape(const GgufReader& file) {
+void ReadDraftShape(const GgufReader& file, float target_softcap, float& theta,
+                    float& eps) {
+  namespace gg = gufo::config::gguf;
   using namespace dsp;
   if (file.GetMetadataString("general.architecture") != "dflash")
     throw std::runtime_error("invalid draft architecture");
-  for (const auto& [key, value] :
-       std::initializer_list<std::pair<const char*, unsigned>>{
-           {"block_count", kLayers},
-           {"embedding_length", kEmbd},
-           {"feed_forward_length", kFf},
-           {"attention.head_count", kHeads},
-           {"attention.head_count_kv", kKvHeads},
-           {"block_size", kBlock},
-           {"attention.sliding_window", Drafter::kWindow + 1}}) {
-    if (file.GetMetadataUint32(std::string("dflash.") + key) != value)
-      throw std::runtime_error(std::string("unsupported drafter ") + key);
-  }
-  const auto* entry = file.FindMetadata("dflash.target_layers");
-  constexpr std::array<unsigned, 4> visits{5, 23, 41, 48};
-  const auto matches = [&](const auto* ids) {
-    return ids && std::ranges::equal(*ids, visits);
-  };
-  if (!entry || !(matches(std::get_if<std::vector<int64_t>>(&entry->value)) ||
-                  matches(std::get_if<std::vector<uint64_t>>(&entry->value))))
+  gg::Reader draft(file, "dflash");
+  draft.Expect<unsigned>(
+      {{gufo::config::num_hidden_layers, kLayers},
+       {gufo::config::hidden_size, kEmbd},
+       {gufo::config::intermediate_size, kFf},
+       {gufo::config::num_attention_heads, kHeads},
+       {gufo::config::num_key_value_heads, kKvHeads},
+       {gg::block_size, kBlock},
+       {gufo::config::sliding_window, Drafter::kWindow + 1}});
+  for (auto field : {gufo::config::head_dim, gg::value_dim, gg::rotary_dim})
+    if (draft.Optional(field, unsigned{kHead}) != kHead)
+      throw std::runtime_error("unsupported drafter " + draft.Key(field));
+  if (draft.Has(gufo::config::max_position_embeddings))
+    draft.UInt(gufo::config::max_position_embeddings);
+  constexpr std::array<unsigned, kFeat> visits{5, 23, 41, 48};
+  if (!std::ranges::equal(draft.Array(gg::target_layers), visits))
     throw std::runtime_error("unsupported drafter feature visits");
+  if (draft.Has(gg::sliding_pattern)) {
+    const auto flags = draft.Array(gg::sliding_pattern);
+    if (flags.size() != kLayers)
+      throw std::runtime_error("invalid drafter sliding window pattern");
+    for (int l = 0; l < kLayers; ++l)
+      if (flags[l] != Drafter::WindowLayer(l))
+        throw std::runtime_error("unsupported drafter sliding window pattern");
+  }
+  for (const auto [field, expected] :
+       {std::pair<gg::Field, bool>{"sample_from_anchor", false},
+        {"has_confidence_head", false},
+        {"has_markov_context", true}})
+    if (draft.Has(field) && draft.Boolean(field) != expected)
+      throw std::runtime_error("unsupported drafter " + draft.Key(field));
+  constexpr gg::Field softcap{"final_logit_softcapping", 0};
+  if (draft.Has(softcap))
+    draft.Expect<float>({{softcap, target_softcap}});
+  theta = draft.Optional(gufo::config::rope_theta, 1e6F);
+  eps = draft.Optional(gufo::config::rms_norm_eps, 1e-6F);
+  draft.CheckKeys();
 }
 }  // namespace
 
@@ -625,7 +644,7 @@ struct Drafter::Impl {
   size_t Load(const GgufReader& file, DraftPrecision precision) {
     using namespace dsp;
     std::string error;
-    ValidateDraftShape(file);
+    ReadDraftShape(file, target.softcap, theta, eps);
     if (target.vocab <= 0 || !target.token_embd || !target.output ||
         !target.token_embd_norm)
       throw std::invalid_argument("empty drafter target");
@@ -640,9 +659,6 @@ struct Drafter::Impl {
                           precision == DraftPrecision::kQ8_0);
     bf16 = *format == DraftMatrixType::kBF16 && !convert;
     head_bf16 = static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
-    theta = file.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e6F);
-    eps = file.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
-              .value_or(1e-6F);
     auto upload =
         ::gufo::hip::WeightUpload::Create(file.GetMappedRegions(), &error);
     if (!upload)

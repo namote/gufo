@@ -3,6 +3,7 @@
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/core/text/request_memory_budget.hpp"
+#include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/probe.hpp"
 #include "src/models/inkling2/runner.hpp"
 
@@ -76,8 +77,7 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   // allocated whole). An explicit --context is honoured up to the native
   // context.
   const std::uint32_t native_context =
-      reader->GetMetadataUint32("inkling2_loop.context_length")
-          .value_or(1048576);
+      models::inkling2::Inkling2Config{}.n_ctx_train;
   if (max_context > native_context) {
     SetError(error, "--context " + std::to_string(max_context) +
                         " exceeds Inkling 2 Mini's native context " +

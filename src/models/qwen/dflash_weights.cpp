@@ -1,5 +1,3 @@
-#include "src/models/qwen/dflash_weights.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -7,6 +5,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "src/core/gguf_config_schema.hpp"
+#include "src/models/qwen/dflash_config.hpp"
 
 namespace gufo::speculative {
 namespace {
@@ -88,189 +89,63 @@ void SetError(std::string* error_msg, std::string message) {
   return true;
 }
 
-[[nodiscard]] std::optional<std::uint32_t> RequiredUint32(
-    const core::GgufReader& reader, std::string_view key,
-    std::string* error_msg) {
-  auto value = reader.GetMetadataUint32(key);
-  if (!value.has_value()) {
-    SetError(error_msg, "DFlash-2 GGUF is missing required metadata '" +
-                            std::string(key) + "'");
-  }
-  return value;
-}
-
-[[nodiscard]] std::optional<std::vector<std::uint64_t>>
-GetNonnegativeIntegerArray(const core::GgufReader& reader,
-                           std::string_view key) {
-  const auto* metadata = reader.FindMetadata(key);
-  if (metadata == nullptr) {
-    return std::nullopt;
-  }
-  if (const auto* values =
-          std::get_if<std::vector<std::uint64_t>>(&metadata->value)) {
-    return *values;
-  }
-  if (const auto* values =
-          std::get_if<std::vector<std::int64_t>>(&metadata->value)) {
-    std::vector<std::uint64_t> converted;
-    converted.reserve(values->size());
-    for (const std::int64_t value : *values) {
-      if (value < 0) {
-        return std::nullopt;
-      }
-      converted.push_back(static_cast<std::uint64_t>(value));
-    }
-    return converted;
-  }
-  return std::nullopt;
-}
-
 }  // namespace
 
 std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
-    const core::GgufReader& reader, std::string* error_msg) {
+    const core::GgufReader& reader, std::string* error_msg) try {
   const auto architecture = reader.GetMetadataString("general.architecture");
   if (!architecture.has_value() || *architecture != "dflash") {
     SetError(error_msg, "DFlash-2 GGUF requires general.architecture='dflash'");
     return std::nullopt;
   }
 
-  models::qwen::ModelConfig config;
-  config.architecture = "dflash";
-  const std::string prefix = "dflash.";
-
-  const auto hidden_size =
-      RequiredUint32(reader, prefix + "embedding_length", error_msg);
-  const auto intermediate_size =
-      RequiredUint32(reader, prefix + "feed_forward_length", error_msg);
-  const auto num_attention_heads =
-      RequiredUint32(reader, prefix + "attention.head_count", error_msg);
-  const auto num_key_value_heads =
-      RequiredUint32(reader, prefix + "attention.head_count_kv", error_msg);
-  const auto head_dim =
-      RequiredUint32(reader, prefix + "attention.key_length", error_msg);
-  auto rotary_dim = reader.GetMetadataUint32(prefix + "rope.dimension_count");
-  if (!rotary_dim.has_value()) {
-    const auto sections =
-        GetNonnegativeIntegerArray(reader, prefix + "rope.dimension_sections");
-    if (sections.has_value()) {
-      const auto& values = *sections;
-      if (values.size() == 4 && values[0] > 0 && values[1] == 0 &&
-          values[2] == 0 && values[3] == 0 &&
-          values[0] <= std::numeric_limits<std::uint32_t>::max() / 2U) {
-        rotary_dim = static_cast<std::uint32_t>(values[0] * 2U);
-      }
-    }
-  }
-  const auto context_length =
-      RequiredUint32(reader, prefix + "context_length", error_msg);
-  const auto num_layers =
-      RequiredUint32(reader, prefix + "block_count", error_msg);
-  const auto rope_theta = reader.GetMetadataFloat32(prefix + "rope.freq_base");
-  if (!hidden_size || !intermediate_size || !num_attention_heads ||
-      !num_key_value_heads || !head_dim || !rotary_dim || !context_length ||
-      !num_layers || !rope_theta) {
-    if (!rotary_dim) {
-      SetError(error_msg,
-               "DFlash-2 GGUF requires a valid rotary dimension or "
-               "degenerate four-section M-RoPE layout");
-    }
-    if (!rope_theta) {
-      SetError(
-          error_msg,
-          "DFlash-2 GGUF is missing required metadata 'dflash.rope.freq_base'");
-    }
-    return std::nullopt;
-  }
-
-  config.hidden_size = *hidden_size;
-  config.intermediate_size = *intermediate_size;
-  config.num_attention_heads = *num_attention_heads;
-  config.num_key_value_heads = *num_key_value_heads;
-  config.head_dim = *head_dim;
-  config.rotary_dim = *rotary_dim;
-  config.rope_theta = *rope_theta;
-  config.context_length = *context_length;
-  config.num_layers = *num_layers;
-  config.full_attention_interval = 1;
-  config.mtp_num_layers = 0;
-
-  if (config.hidden_size == 0 || config.intermediate_size == 0 ||
-      config.num_attention_heads == 0 || config.num_key_value_heads == 0 ||
-      config.head_dim == 0 || config.num_layers == 0 ||
-      config.num_attention_heads % config.num_key_value_heads != 0 ||
-      config.rotary_dim == 0 || config.rotary_dim > config.head_dim ||
-      (config.rotary_dim % 2U) != 0) {
-    SetError(error_msg, "DFlash-2 GGUF has an invalid transformer topology");
-    return std::nullopt;
-  }
-
+  namespace gg = config::gguf;
+  gg::Reader schema(reader, *architecture);
   QwenDFlashWeights weights;
-  weights.config = config;
+  auto& config = weights.config;
   auto& df_cfg = weights.dflash_config;
-
-  const auto block_size =
-      RequiredUint32(reader, prefix + "block_size", error_msg);
-  const auto conv_kernel_size =
-      RequiredUint32(reader, prefix + "conv_kernel_size", error_msg);
-  const auto conv_group_size =
-      RequiredUint32(reader, prefix + "conv_group_size", error_msg);
-  const auto selector_rank =
-      RequiredUint32(reader, prefix + "selector_rank", error_msg);
-  const auto selector_top_k =
-      RequiredUint32(reader, prefix + "selector_top_k", error_msg);
-  const auto sliding_window =
-      RequiredUint32(reader, prefix + "attention.sliding_window", error_msg);
-  const auto mask_token_id =
-      RequiredUint32(reader, "tokenizer.ggml.mask_token_id", error_msg);
-  const auto is_causal = reader.GetMetadataBool(prefix + "attention.causal");
-  if (!block_size || !conv_kernel_size || !conv_group_size || !selector_rank ||
-      !selector_top_k || !sliding_window || !mask_token_id ||
-      !is_causal.has_value()) {
-    if (!is_causal.has_value()) {
-      SetError(error_msg,
-               "DFlash-2 GGUF is missing required metadata "
-               "'dflash.attention.causal'");
-    }
-    return std::nullopt;
+  ReadDraftDimensions(weights, schema, schema);
+  config.rope_theta = schema.Float(gufo::config::rope_theta);
+  const auto has_sections = schema.Has(gg::rope_sections);
+  std::uint32_t section_dim = 0;
+  if (has_sections) {
+    const auto sections = schema.Array(gg::rope_sections);
+    if (sections.size() != 4 || !sections[0] || sections[0] > UINT32_MAX / 2 ||
+        sections[1] || sections[2] || sections[3])
+      throw std::runtime_error(
+          "DFlash-2 GGUF requires degenerate four-section M-RoPE");
+    section_dim = static_cast<std::uint32_t>(sections[0] * 2);
   }
-
-  df_cfg.block_size = *block_size;
-  df_cfg.conv_kernel_size = *conv_kernel_size;
-  df_cfg.conv_group_size = *conv_group_size;
-  df_cfg.selector_rank = *selector_rank;
-  df_cfg.selector_top_k = *selector_top_k;
-  df_cfg.sliding_window = *sliding_window;
-  df_cfg.mask_token_id = *mask_token_id;
-  df_cfg.num_layers = config.num_layers;
-  df_cfg.causal = *is_causal;
-
-  if (df_cfg.block_size < 2 || df_cfg.conv_kernel_size == 0 ||
-      df_cfg.conv_group_size == 0 ||
-      config.hidden_size % df_cfg.conv_group_size != 0 ||
-      df_cfg.selector_rank == 0 || df_cfg.selector_top_k == 0 ||
-      df_cfg.selector_top_k > 16U ||
-      df_cfg.sliding_window < df_cfg.block_size) {
-    SetError(error_msg, "DFlash-2 GGUF has an invalid diffusion topology");
-    return std::nullopt;
+  config.rotary_dim = schema.Optional(gg::rotary_dim, section_dim);
+  if (has_sections && config.rotary_dim != section_dim)
+    throw std::runtime_error(
+        "DFlash-2 GGUF rotary dimension disagrees with M-RoPE sections");
+  ValidateDraftRotary(config);
+  df_cfg.mask_token_id =
+      gg::Reader(reader, "tokenizer.ggml").UInt({"mask_token_id", 0});
+  df_cfg.causal = schema.Boolean("attention.causal");
+  if (schema.Optional(gg::value_dim, config.head_dim) != config.head_dim ||
+      std::abs(schema.Optional(gufo::config::rms_norm_eps, 1e-6F) - 1e-6F) >
+          1e-9F ||
+      schema.Optional({"logit_scale", 0}, 1.F) != 1.F)
+    throw std::runtime_error(
+        "unsupported DFlash-2 attention geometry or scaling");
+  if (schema.Has(gg::sliding_pattern)) {
+    const auto pattern = schema.Array(gg::sliding_pattern);
+    if (pattern.size() != config.num_layers ||
+        std::ranges::any_of(pattern, [](auto v) { return v != 1; }))
+      throw std::runtime_error(
+          "DFlash-2 requires sliding attention on every layer");
   }
-
-  // GGUF target_layers are layer-input indices (the convention used by the
-  // converter). Gufo taps layer outputs, so normalize N to zero-based N - 1.
-  const auto encoded_target_layers =
-      GetNonnegativeIntegerArray(reader, prefix + "target_layers");
-  if (!encoded_target_layers.has_value()) {
-    SetError(error_msg,
-             "DFlash-2 GGUF is missing required integer array "
-             "'dflash.target_layers'");
-    return std::nullopt;
-  }
-  if (encoded_target_layers->empty()) {
+  // GGUF numbers layer inputs; the drafter taps the previous layer's output.
+  const auto encoded_target_layers = schema.Array(gg::target_layers);
+  schema.CheckKeys();
+  if (encoded_target_layers.empty()) {
     SetError(error_msg, "DFlash-2 target layer list must not be empty");
     return std::nullopt;
   }
-  df_cfg.target_layer_ids.reserve(encoded_target_layers->size());
-  for (const std::uint64_t encoded_layer : *encoded_target_layers) {
+  df_cfg.target_layer_ids.reserve(encoded_target_layers.size());
+  for (const std::uint64_t encoded_layer : encoded_target_layers) {
     if (encoded_layer == 0 ||
         !std::in_range<std::uint32_t>(encoded_layer - 1U)) {
       SetError(error_msg,
@@ -328,7 +203,8 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     return std::nullopt;
   }
   config.vocab_size = static_cast<std::uint32_t>(inferred_vocab);
-  weights.config.vocab_size = config.vocab_size;
+  if (df_cfg.mask_token_id >= config.vocab_size)
+    throw std::runtime_error("DFlash-2 mask token exceeds the vocabulary");
 
   if (!BindRequiredTensor(reader, "selector_successor.weight",
                           inferred_vocab * df_cfg.selector_rank, true,
@@ -410,6 +286,9 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   }
 
   return weights;
+} catch (const std::exception& e) {
+  SetError(error_msg, e.what());
+  return std::nullopt;
 }
 
 }  // namespace gufo::speculative

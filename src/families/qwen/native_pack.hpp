@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
@@ -22,18 +23,20 @@
 #include "src/core/json.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 
+namespace gufo::config {
+class Object;
+}
+
 namespace gufo::models::qwen {
 
 /// Total bytes of the distinct source files stamped for this pack.
 using quant::exl3::kSourceBytesKey;
 
-inline constexpr char kGenerationVocabKey[] = "gufo.exl3.generation_vocab_size";
+/// Number of usable tokenizer rows in a native pack. A missing optional count
+/// uses all physical rows. A present count must be an integer in [1, rows].
+[[nodiscard]] std::uint32_t NativeGenerationVocabSize(
+    const core::GgufReader& metadata, std::size_t rows, bool required);
 
-/// Member `key` of `value`; throws when it is missing.
-[[nodiscard]] const json::Value& NativeMember(const json::Value& value,
-                                              const char* key);
-/// Boolean member `key` of `value`; throws when missing or not a boolean.
-[[nodiscard]] bool NativeBoolean(const json::Value& value, const char* key);
 /// A non-negative integer no larger than UINT32_MAX; throws otherwise.
 [[nodiscard]] std::uint64_t NativeUInt(const json::Value& value);
 
@@ -60,8 +63,9 @@ public:
   [[nodiscard]] const json::Value& tokenizer_config() const noexcept {
     return tokenizer_config_;
   }
-  /// text_config member `key` as NativeUInt.
-  [[nodiscard]] std::uint64_t Number(const char* key) const;
+  /// Write the shared hybrid decoder geometry and return the full-attention
+  /// mask.
+  std::vector<std::uint64_t> Decoder(std::string prefix, config::Object& text);
 
   void Text(std::string key, std::string value);
   void U32(std::string key, std::uint64_t value);

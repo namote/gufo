@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN_IMAGE_21_WEIGHTS_HPP_
 #define GUFO_MODELS_QWEN_IMAGE_21_WEIGHTS_HPP_
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <map>
@@ -30,14 +31,15 @@ public:
   const Weight& Get(std::string_view name) const;
   bool Contains(std::string_view name) const;
   void Prefetch(std::string_view prefix) const;
-  const json::Value& VaeConfig() const { return vae_config_; }
+  std::span<const float> LatentMean() const { return latent_mean_; }
+  std::span<const float> LatentDeviation() const { return latent_deviation_; }
 
 private:
   void Load(const std::filesystem::path& file, const std::string& prefix);
   std::vector<std::shared_ptr<void>> mappings_;
   std::vector<std::span<const std::byte>> regions_;
   std::map<std::string, Weight, std::less<>> weights_;
-  json::Value vae_config_;
+  std::array<float, 64> latent_mean_, latent_deviation_;
 };
 
 }  // namespace gufo::models::qwen_image_21
