@@ -119,18 +119,14 @@ __launch_bounds__(kThreads) __global__
     FusedWait(&st->done[0], kRows);
     // Start the up reads while the down phase produces their activations.
     const unsigned b = unsigned(lane) / 2;
-    q8::PackedWeight first[4]{};
+    q8::PackedWeight first[kTokens <= 4 ? 8 : 4]{};
     if (b < kFusedRankBlocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
         first[r] = q8::FetchPackedWeight(rows[r * kFusedRankBlocks + b],
                                          unsigned(lane) % 2);
-      asm volatile(""
-                   :
-                   : "v"(first[0].codes), "v"(first[0].scale),
-                     "v"(first[1].codes), "v"(first[1].scale),
-                     "v"(first[2].codes), "v"(first[2].scale),
-                     "v"(first[3].codes), "v"(first[3].scale));
+      asm volatile("" ::: "memory");
+      __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
     const std::uint32_t hidden = kFusedHidden;
