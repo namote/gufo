@@ -7225,3 +7225,26 @@ including zero weights encoded with nonzero scale and minimum. The
 shared Q4_K/Q5_K direct dots use the same helper and passed the host
 reference. Packed and prefill affine math is unaffected. Estimated
 saving is 10 ms. Device quality and timing are pending.
+
+### 10o Fused HC up activation reuse
+
+The P16/N64 control took 293 ms and the shared mixer took 336 ms across
+6,016 launches. The control retains the low-rank activation while it
+projects a mix unit's up rows. The shared dot was reading that activation
+again for each output row. Reuse the first K32 panel in the existing
+packed row dot, with the normal loop for deeper panels. Finish the
+independent F32 inject dot before the up products, so the inject weight
+array need not stay live across them. The same fence and last-unit
+counter still publish the partials.
+
+The singleton code is 16,008 → 15,576 bytes, 133 VGPRs in both builds,
+84 → 78 SGPRs, and zero scratch. LDS load sites decrease from 23 to 16
+single-address and 81 to 67 dual-address, while static waits rise from
+146 to 157. Eight tokens use 151 → 166 VGPRs, versus 182 with only
+activation caching. Doubling the up prefetch increased the singleton
+code to 21,016 bytes and the eight-token VGPR count to 189, so the
+existing ahead depth stays. An independent F32 host dot matched the
+cached and uncached results exactly for 1–33 rank blocks, including
+the later panels, inactive lanes and padded input stride. Estimated
+saving is 10 ms from removing repeated LDS dependencies in the up
+loop. The matched run must check that estimate and wide-token occupancy.

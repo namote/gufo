@@ -215,7 +215,7 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
       (mix.inject_w != nullptr && mix.inject_out == nullptr) ||
       (mix.next_bytes % 16 != 0) ||
       (mix.moe_out != nullptr &&
-       (mix.moe_k == 0 || mix.moe_k > kFusedMoeSlots ||
+       (mix.moe_k == 0 || mix.moe_k > kHcMixFusedMoeSlots ||
         mix.moe_block_out != mix.block_out))) {
     return false;
   }
