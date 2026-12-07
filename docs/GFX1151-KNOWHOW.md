@@ -7306,3 +7306,24 @@ projection checks cover K32/64/96 and ragged tiles, with maximum relative
 L2 0.000241029. The existing `pq-cand` Flash-Next GGUF pp2048 trace
 attributes 756.46 ms to these Q8 tiles. A 1% saving would be about 8 ms;
 the estimate and production speed and quality still need device measurements.
+
+### 10r Cached Q5_K prefill headers decoded at LDS commit
+
+The shared half projection uses the same raw Q5_K header fetch for the
+primary and paired weights. Pinned gfx1151 ISA against `db2958e64` shows
+the complete 256×256 single-product refresh change from
+`global_load_b128; s_waitcnt vmcnt(0); v_lshrrev_b32; s_branch` to
+`global_load_b128; s_branch`. No vector memory wait executes between the
+refresh and the first WMMA on that path. The mixed Q4_K/Q5_K tile still has
+a `vmcnt(2)` before register copies. The complete single-product store
+uses 142 → 161 VGPRs and zero scratch, with the same 64 KiB of LDS.
+Across 786 half prefill instances scratch and LDS sizes are unchanged.
+The F32 decode reference matched after the existing half rounding for
+262,144 weights each for Q4_K and Q5_K, including cached and uncached
+loads of every sub-block. The dispatch and number of launches are the same.
+The fixture's Flash-Next GGUF pp2048 trace has no Q5_K half prefill launches,
+so the projected change on that trace is 0 ms. Other workloads are unmeasured.
+
+The IQ4_XS raw header trial retained the wait before a loop-carried
+register copy. Its 256×256 mixed Q4_K/IQ4_XS scratch went from 8 to 40 B.
+The trial was discarded.

@@ -325,8 +325,9 @@ struct RawWeights {
   std::uint32_t low[4],
       high[Type == core::GgmlType::kQ5_K || Type == core::GgmlType::kQ6_K ? 4
                                                                           : 1];
-  __half d, dmin;
-  unsigned sc0, sc1, sc2, sub;
+  uint4 header;
+  __half d;
+  unsigned sub;
   int signed_scale;
 };
 template<core::GgmlType Type>
@@ -344,19 +345,13 @@ __device__ __forceinline__ RawWeights<Type> LoadRaw(
     using Block =
         std::conditional_t<Type == GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
     const auto& b = static_cast<const Block*>(row)[sub / 16];
-    if (header) {
-      r.d = __ushort_as_half(header->x & 65535);
-      r.dmin = __ushort_as_half(header->x >> 16);
-      const unsigned shift = (sb & 3) * 8;
-      r.sc0 = (header->y >> shift) & 255;
-      r.sc1 = (header->z >> shift) & 255;
-      r.sc2 = (header->w >> shift) & 255;
-    } else {
-      r.d = b.d;
-      r.dmin = b.dmin;
-      r.sc0 = b.scales[sb & 3];
-      r.sc1 = b.scales[(sb & 3) + 4];
-      r.sc2 = b.scales[(sb & 3) + 8];
+    if (header)
+      r.header = *header;
+    else {
+      __builtin_memcpy(&r.header.x, &b, sizeof(r.header.x));
+      r.header.y = b.scales[sb & 3];
+      r.header.z = b.scales[(sb & 3) + 4];
+      r.header.w = b.scales[(sb & 3) + 8];
     }
     LoadQuantWords16(b.qs + (sb / 2) * 32 + lane, r.low);
     if constexpr (Type == GgmlType::kQ5_K)
@@ -371,7 +366,7 @@ __device__ __forceinline__ RawWeights<Type> LoadRaw(
   }
   return r;
 }
-template<core::GgmlType Type>
+template<core::GgmlType Type, bool Cached = false>
 __device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
   using core::GgmlType;
   QuantSub16 q;
@@ -381,8 +376,12 @@ __device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
     __builtin_memcpy(q.w, r.low, 16);
     q.scale = __half2float(r.d);
   } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-    q.scale = __half2float(r.d) * KScale(r.sc0, r.sc2, sb);
-    q.offset = __half2float(r.dmin) * KScale(r.sc1, r.sc2 >> 4, sb);
+    const unsigned shift = Cached ? (sb & 3) * 8 : 0;
+    const unsigned high = r.header.w >> shift;
+    q.scale = __half2float(__ushort_as_half(r.header.x)) *
+              KScale((r.header.y >> shift) & 255, high, sb);
+    q.offset = __half2float(__ushort_as_half(r.header.x >> 16)) *
+               KScale((r.header.z >> shift) & 255, high >> 4, sb);
     DecodeAffineCodes<Type == GgmlType::kQ5_K>(sb, r.low, r.high, q);
   } else if constexpr (Type == GgmlType::kQ6_K) {
     q.scale = __half2float(r.d) * static_cast<float>(r.signed_scale);

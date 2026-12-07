@@ -296,24 +296,23 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     raw_iq[p] = LoadIqRaw<gufo::core::GgmlType::kIQ4_XS>(w_row[p], unsigned(kk),
                                                          &iq_headers[p]);
   };
+  const auto fetch_raw = [&]<core::GgmlType Format>(int p, int kk) {
+    if constexpr (CacheQ5Header && Format == core::GgmlType::kQ5_K) {
+      if ((kk & (16 - BK)) == 0)
+        __builtin_memcpy(
+            &headers[p],
+            reinterpret_cast<const Q5KBlock*>(w_row[p]) + unsigned(kk) / 16,
+            sizeof(headers[p]));
+      return LoadRaw<Format>(w_row[p], kk, &headers[p]);
+    } else
+      return LoadRaw<Format>(w_row[p], kk);
+  };
   const auto fetch_up = [&](int p, int kk) {
     if constexpr (Mixed) {
-      if constexpr (UpRaw) {
-        if constexpr (CacheQ5Header && UpType == gufo::core::GgmlType::kQ5_K) {
-          if ((kk & 12) == 0)
-            __builtin_memcpy(
-                &headers[p],
-                reinterpret_cast<const Q5KBlock*>(w_row[p]) + unsigned(kk) / 16,
-                16);
-          raw_up[p] = LoadRaw<UpType>(w_row[p], kk, &headers[p]);
-        } else {
-          raw_up[p] = LoadRaw<UpType>(w_row[p], kk);
-        }
-      } else if constexpr (CacheIqHeader &&
-                           UpType == gufo::core::GgmlType::kIQ4_XS) {
-        fetch_iq(p, kk);
-      } else if constexpr (UpType == gufo::core::GgmlType::kIQ4_XS ||
-                           UpType == gufo::core::GgmlType::kIQ4_NL) {
+      if constexpr (UpRaw)
+        raw_up[p] = fetch_raw.template operator()<UpType>(p, kk);
+      else if constexpr (UpType == gufo::core::GgmlType::kIQ4_XS ||
+                         UpType == gufo::core::GgmlType::kIQ4_NL) {
         const auto packed = LoadIqHalf<UpType>(w_row[p], unsigned(kk));
         ra[p][0] = packed.low;
         ra[p][1] = packed.high;
@@ -346,16 +345,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         if (idx < BM * BK && (FullTile || kk < ksteps)) {
           if (Mixed && (idx / BK) % 32 >= 16)
             fetch_up(p, kk);
-          else if constexpr (CacheQ5Header &&
-                             Type == gufo::core::GgmlType::kQ5_K) {
-            if ((ks0 & 15) == 0)
-              __builtin_memcpy(&headers[p],
-                               reinterpret_cast<const Q5KBlock*>(w_row[p]) +
-                                   unsigned(kk) / 16,
-                               16);
-            raw[p] = LoadRaw<Type>(w_row[p], kk, &headers[p]);
-          } else if constexpr (DecodeStage == 2)
-            raw[p] = LoadRaw<Type>(w_row[p], kk);
+          else if constexpr (DecodeStage == 2)
+            raw[p] = fetch_raw.template operator()<Type>(p, kk);
           else if constexpr (CacheIqHeader &&
                              Type == gufo::core::GgmlType::kIQ4_XS) {
             fetch_iq(p, kk);
@@ -421,13 +412,11 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   const auto commit_up = [&](int p, short* dst, int row) {
     if constexpr (Mixed) {
       if constexpr (UpRaw) {
-        gufo::hip::QuantSub16 q = DecodeRaw<UpType>(raw_up[p]);
+        const auto q =
+            DecodeRaw<UpType, (CacheQ5Header &&
+                               UpType == core::GgmlType::kQ5_K)>(raw_up[p]);
         const auto packed =
             __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
-        StoreSwizzled(dst, packed.low, packed.high, row);
-      } else if constexpr (CacheIqHeader &&
-                           UpType == gufo::core::GgmlType::kIQ4_XS) {
-        const auto packed = DecodeIqRaw(raw_iq[p]);
         StoreSwizzled(dst, packed.low, packed.high, row);
       } else {
         StoreSwizzled(dst, ra[p][0], ra[p][1], row);
@@ -462,7 +451,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           if (Mixed && row % 32 >= 16) {
             commit_up(p, dst, row);
           } else if constexpr (DecodeStage != 0) {
-            gufo::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
+            const auto q =
+                DecodeRaw<Type, (CacheQ5Header &&
+                                 Type == core::GgmlType::kQ5_K)>(raw[p]);
             const auto packed =
                 __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
             StoreSwizzled(dst, packed.low, packed.high, row);
