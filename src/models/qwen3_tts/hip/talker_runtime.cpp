@@ -30,6 +30,7 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/device_region.hpp"
+#include "src/families/decoder/rounded_dense.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/kernels/rocm/gemm/projection_ops.hpp"
@@ -82,33 +83,7 @@ DeviceNorm UploadNorm(const TensorStore& store, std::string_view name,
   return result;
 }
 
-struct LayerWeights {
-  const void* q{nullptr};
-  const void* k{nullptr};
-  const void* v{nullptr};
-  const void* o{nullptr};
-  const void* gate{nullptr};
-  const void* up{nullptr};
-  const void* down{nullptr};
-  DeviceNorm input_norm;
-  DeviceNorm q_norm;
-  DeviceNorm k_norm;
-  DeviceNorm post_norm;
-};
-
-struct PredictorLayerWeights {
-  const void* q{nullptr};
-  const void* k{nullptr};
-  const void* v{nullptr};
-  const void* o{nullptr};
-  const void* gate{nullptr};
-  const void* up{nullptr};
-  const void* down{nullptr};
-  DeviceNorm input_norm;
-  DeviceNorm q_norm;
-  DeviceNorm k_norm;
-  DeviceNorm post_norm;
-};
+using LayerWeights = families::decoder::RoundedDenseWeights<DeviceNorm>;
 
 std::string LayerName(std::size_t layer, std::string_view suffix) {
   return "talker.model.layers." + std::to_string(layer) + "." +
@@ -322,7 +297,7 @@ struct TalkerHipRuntime::Impl {
     const auto& predictor = model.config.code_predictor;
     predictor_layers.reserve(predictor.num_hidden_layers);
     for (std::size_t layer = 0; layer < predictor.num_hidden_layers; ++layer) {
-      PredictorLayerWeights weights;
+      LayerWeights weights;
       weights.q =
           ResolveMatrix(store, main_weights,
                         PredictorLayerName(layer, "self_attn.q_proj.weight"),
@@ -572,6 +547,70 @@ struct TalkerHipRuntime::Impl {
                        rows, predictor.hidden_size, stream);
   }
 
+  void RunDecoderLayers(const auto& config,
+                        std::span<const LayerWeights> decoder_layers,
+                        const float* final_weight, float* keys, float* values,
+                        std::size_t context, std::size_t tokens,
+                        std::size_t start_position,
+                        std::vector<float>* layer0_trace = nullptr) {
+    RmsNormToBfloat16(hidden.get(),
+                      decoder_layers.front().input_norm.values.get(), tokens,
+                      config.hidden_size, config.rms_norm_eps);
+    const families::decoder::RoundedDenseRows block_rows{
+        bfloat16_scratch.get(),
+        q.get(),
+        k.get(),
+        v.get(),
+        attention_output.get(),
+        gate.get(),
+        up.get(),
+        feed_forward_output.get()};
+    for (std::size_t layer = 0; layer < decoder_layers.size(); ++layer) {
+      const LayerWeights& weights = decoder_layers[layer];
+      const float* next_norm =
+          layer + 1 < decoder_layers.size()
+              ? decoder_layers[layer + 1].input_norm.values.get()
+              : final_weight;
+      families::decoder::RunRoundedDenseBlock<Bfloat16GemvGroup>(
+          config, weights, block_rows, tokens, next_norm,
+          [&](std::span<const Bfloat16GemvGroup> group, const void* x,
+              std::size_t rows,
+              std::size_t cols) { GemmGrouped(group, x, rows, cols); },
+          [&](const void* weight, const void* x, float* out, std::size_t rows,
+              std::size_t cols,
+              std::size_t inner) { Gemm(weight, x, out, rows, cols, inner); },
+          [&] {
+            const bool cached = NormalizeRotateQkv(
+                q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                weights.k_norm.values.get(), tokens, config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim,
+                static_cast<std::uint32_t>(start_position), config.rope_theta,
+                config.rms_norm_eps, keys, values, layer, context);
+            LaunchBfloat16Attention(
+                q.get(), k.get(), v.get(), keys, values, bfloat16_scratch.get(),
+                layer, start_position, tokens, context,
+                config.num_attention_heads, config.num_key_value_heads,
+                config.head_dim, stream, cached);
+          },
+          [&](const float* update, const float* weight) {
+            ResidualAddNormToBfloat16(update, weight, tokens,
+                                      config.hidden_size, config.rms_norm_eps);
+          },
+          [&](const float* gate, const float* up, void* out,
+              std::size_t count) {
+            LaunchBfloat16SwiGlu(gate, up, nullptr, out, count, stream);
+          });
+
+      if (layer == 0 && layer0_trace != nullptr) {
+        layer0_trace->resize(tokens * config.hidden_size);
+        RequireHip(hipMemcpyAsync(layer0_trace->data(), hidden.get(),
+                                  layer0_trace->size() * sizeof(float),
+                                  hipMemcpyDeviceToHost, stream),
+                   "hipMemcpyAsync layer0 output");
+      }
+    }
+  }
+
   std::uint32_t RunPredictor(std::size_t tokens, std::uint32_t start_position,
                              std::size_t head_index,
                              std::vector<float>* trace_logits) {
@@ -581,64 +620,15 @@ struct TalkerHipRuntime::Impl {
         head_index >= predictor_heads.size()) {
       throw std::length_error("Qwen3-TTS predictor step is out of range");
     }
-    const std::size_t ffn_elements = tokens * config.intermediate_size;
+    RunDecoderLayers(config, predictor_layers, predictor_norm.values.get(),
+                     predictor_key_cache.get(), predictor_value_cache.get(),
+                     context, tokens, start_position);
 
-    const auto launch_predictor = [&] {
-      RmsNormToBfloat16(hidden.get(),
-                        predictor_layers.front().input_norm.values.get(),
-                        tokens, config.hidden_size, config.rms_norm_eps);
-      for (std::size_t layer = 0; layer < predictor_layers.size(); ++layer) {
-        const PredictorLayerWeights& weights = predictor_layers[layer];
-        const std::array<Bfloat16GemvGroup, 3> qkv{{
-            {weights.q, q.get(), config.num_attention_heads * config.head_dim},
-            {weights.k, k.get(), config.num_key_value_heads * config.head_dim},
-            {weights.v, v.get(), config.num_key_value_heads * config.head_dim},
-        }};
-        GemmGrouped(qkv, bfloat16_scratch.get(), tokens, config.hidden_size);
-        const bool cached = NormalizeRotateQkv(
-            q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-            weights.k_norm.values.get(), tokens, config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, start_position,
-            config.rope_theta, config.rms_norm_eps, predictor_key_cache.get(),
-            predictor_value_cache.get(), layer, context);
-        LaunchBfloat16Attention(
-            q.get(), k.get(), v.get(), predictor_key_cache.get(),
-            predictor_value_cache.get(), bfloat16_scratch.get(), layer,
-            start_position, tokens, context, config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, stream, cached);
-        Gemm(weights.o, bfloat16_scratch.get(), attention_output.get(), tokens,
-             config.hidden_size, config.num_attention_heads * config.head_dim);
-        ResidualAddNormToBfloat16(attention_output.get(),
-                                  weights.post_norm.values.get(), tokens,
-                                  config.hidden_size, config.rms_norm_eps);
-        const std::array<Bfloat16GemvGroup, 2> gate_up{{
-            {weights.gate, gate.get(), config.intermediate_size},
-            {weights.up, up.get(), config.intermediate_size},
-        }};
-        GemmGrouped(gate_up, bfloat16_scratch.get(), tokens,
-                    config.hidden_size);
-        LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                             bfloat16_scratch.get(), ffn_elements, stream);
-        Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-             tokens, config.hidden_size, config.intermediate_size);
-        // The next layer opens with an RMSNorm, so the trailing residual folds
-        // into it; the last layer folds into the predictor's final norm.
-        ResidualAddNormToBfloat16(
-            feed_forward_output.get(),
-            layer + 1 < predictor_layers.size()
-                ? predictor_layers[layer + 1].input_norm.values.get()
-                : predictor_norm.values.get(),
-            tokens, config.hidden_size, config.rms_norm_eps);
-      }
-
-      const auto* last_hidden_bfloat16 =
-          bfloat16_scratch.get() + ((tokens - 1) * config.hidden_size);
-      Gemm(predictor_heads[head_index], last_hidden_bfloat16, logits.get(), 1,
-           config.vocab_size, config.hidden_size);
-      LaunchRoundBfloat16InPlace(logits.get(), config.vocab_size, stream);
-    };
-
-    launch_predictor();
+    const auto* last_hidden_bfloat16 =
+        bfloat16_scratch.get() + ((tokens - 1) * config.hidden_size);
+    Gemm(predictor_heads[head_index], last_hidden_bfloat16, logits.get(), 1,
+         config.vocab_size, config.hidden_size);
+    LaunchRoundBfloat16InPlace(logits.get(), config.vocab_size, stream);
     std::vector<float>* host_logits = trace_logits;
     if (sampling_rng != nullptr && host_logits == nullptr) {
       host_logits = &predictor_logit_scratch;
@@ -679,52 +669,9 @@ struct TalkerHipRuntime::Impl {
       throw std::length_error("Qwen3-TTS talker cache position is invalid");
     }
     constexpr std::size_t tokens = 1;
-    const std::size_t ffn_elements = config.intermediate_size;
-
-    RmsNormToBfloat16(hidden.get(), layers.front().input_norm.values.get(),
-                      tokens, config.hidden_size, config.rms_norm_eps);
-    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
-      const LayerWeights& weights = layers[layer];
-      const std::array<Bfloat16GemvGroup, 3> qkv{{
-          {weights.q, q.get(), config.num_attention_heads * config.head_dim},
-          {weights.k, k.get(), config.num_key_value_heads * config.head_dim},
-          {weights.v, v.get(), config.num_key_value_heads * config.head_dim},
-      }};
-      GemmGrouped(qkv, bfloat16_scratch.get(), tokens, config.hidden_size);
-      const bool cached = NormalizeRotateQkv(
-          q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-          weights.k_norm.values.get(), tokens, config.num_attention_heads,
-          config.num_key_value_heads, config.head_dim,
-          static_cast<std::uint32_t>(talker_cache_tokens), config.rope_theta,
-          config.rms_norm_eps, key_cache.get(), value_cache.get(), layer,
-          maximum_tokens);
-      LaunchBfloat16Attention(
-          q.get(), k.get(), v.get(), key_cache.get(), value_cache.get(),
-          bfloat16_scratch.get(), layer, talker_cache_tokens, tokens,
-          maximum_tokens, config.num_attention_heads,
-          config.num_key_value_heads, config.head_dim, stream, cached);
-      Gemm(weights.o, bfloat16_scratch.get(), attention_output.get(), tokens,
-           config.hidden_size, config.num_attention_heads * config.head_dim);
-      ResidualAddNormToBfloat16(attention_output.get(),
-                                weights.post_norm.values.get(), tokens,
-                                config.hidden_size, config.rms_norm_eps);
-      const std::array<Bfloat16GemvGroup, 2> gate_up{{
-          {weights.gate, gate.get(), config.intermediate_size},
-          {weights.up, up.get(), config.intermediate_size},
-      }};
-      GemmGrouped(gate_up, bfloat16_scratch.get(), tokens, config.hidden_size);
-      LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
-                           bfloat16_scratch.get(), ffn_elements, stream);
-      Gemm(weights.down, bfloat16_scratch.get(), feed_forward_output.get(),
-           tokens, config.hidden_size, config.intermediate_size);
-      // The next layer opens with an RMSNorm, so the trailing residual folds
-      // into it; the last layer folds into the talker's final norm.
-      ResidualAddNormToBfloat16(
-          feed_forward_output.get(),
-          layer + 1 < layers.size() ? layers[layer + 1].input_norm.values.get()
-                                    : final_norm.values.get(),
-          tokens, config.hidden_size, config.rms_norm_eps);
-    }
+    RunDecoderLayers(config, layers, final_norm.values.get(), key_cache.get(),
+                     value_cache.get(), maximum_tokens, tokens,
+                     talker_cache_tokens);
 
     Gemm(codec_head, bfloat16_scratch.get(), logits.get(), 1, config.vocab_size,
          config.hidden_size);
@@ -803,7 +750,7 @@ struct TalkerHipRuntime::Impl {
   std::size_t talker_cache_tokens{0};
   DeviceRegion main_weights;
   std::vector<LayerWeights> layers;
-  std::vector<PredictorLayerWeights> predictor_layers;
+  std::vector<LayerWeights> predictor_layers;
   DeviceNorm final_norm;
   DeviceNorm predictor_norm;
   const void* codec_head{nullptr};
@@ -894,7 +841,6 @@ bool TalkerHipRuntime::Prefill(std::span<const float> input_embeddings,
   try {
     impl_->talker_cache_tokens = 0;
     const std::size_t hidden_elements = tokens * config.hidden_size;
-    const std::size_t ffn_elements = tokens * config.intermediate_size;
     RequireHip(hipMemcpyAsync(impl_->hidden.get(), input_embeddings.data(),
                               hidden_elements * sizeof(float),
                               hipMemcpyHostToDevice, impl_->stream),
@@ -902,70 +848,10 @@ bool TalkerHipRuntime::Prefill(std::span<const float> input_embeddings,
     // Each layer overwrites the entire visible prefix before causal attention.
     // Unused cache capacity is never read, including after a cancelled request.
 
-    impl_->RmsNormToBfloat16(impl_->hidden.get(),
-                             impl_->layers.front().input_norm.values.get(),
-                             tokens, config.hidden_size, config.rms_norm_eps);
-    for (std::size_t layer = 0; layer < impl_->layers.size(); ++layer) {
-      const LayerWeights& weights = impl_->layers[layer];
-      const std::array<Bfloat16GemvGroup, 3> qkv{{
-          {weights.q, impl_->q.get(),
-           config.num_attention_heads * config.head_dim},
-          {weights.k, impl_->k.get(),
-           config.num_key_value_heads * config.head_dim},
-          {weights.v, impl_->v.get(),
-           config.num_key_value_heads * config.head_dim},
-      }};
-      impl_->GemmGrouped(qkv, impl_->bfloat16_scratch.get(), tokens,
-                         config.hidden_size);
-      const bool cached = impl_->NormalizeRotateQkv(
-          impl_->q.get(), impl_->k.get(), impl_->v.get(),
-          weights.q_norm.values.get(), weights.k_norm.values.get(), tokens,
-          config.num_attention_heads, config.num_key_value_heads,
-          config.head_dim, 0, config.rope_theta, config.rms_norm_eps,
-          impl_->key_cache.get(), impl_->value_cache.get(), layer,
-          impl_->maximum_tokens);
-      LaunchBfloat16Attention(impl_->q.get(), impl_->k.get(), impl_->v.get(),
-                              impl_->key_cache.get(), impl_->value_cache.get(),
-                              impl_->bfloat16_scratch.get(), layer, 0, tokens,
-                              impl_->maximum_tokens, config.num_attention_heads,
-                              config.num_key_value_heads, config.head_dim,
-                              impl_->stream, cached);
-      impl_->Gemm(weights.o, impl_->bfloat16_scratch.get(),
-                  impl_->attention_output.get(), tokens, config.hidden_size,
-                  config.num_attention_heads * config.head_dim);
-      impl_->ResidualAddNormToBfloat16(impl_->attention_output.get(),
-                                       weights.post_norm.values.get(), tokens,
-                                       config.hidden_size, config.rms_norm_eps);
-      const std::array<Bfloat16GemvGroup, 2> gate_up{{
-          {weights.gate, impl_->gate.get(), config.intermediate_size},
-          {weights.up, impl_->up.get(), config.intermediate_size},
-      }};
-      impl_->GemmGrouped(gate_up, impl_->bfloat16_scratch.get(), tokens,
-                         config.hidden_size);
-      LaunchBfloat16SwiGlu(impl_->gate.get(), impl_->up.get(), nullptr,
-                           impl_->bfloat16_scratch.get(), ffn_elements,
-                           impl_->stream);
-      impl_->Gemm(weights.down, impl_->bfloat16_scratch.get(),
-                  impl_->feed_forward_output.get(), tokens, config.hidden_size,
-                  config.intermediate_size);
-      // The next layer opens with an RMSNorm, so the trailing residual folds
-      // into it; the last layer folds into the talker's final norm.
-      impl_->ResidualAddNormToBfloat16(
-          impl_->feed_forward_output.get(),
-          layer + 1 < impl_->layers.size()
-              ? impl_->layers[layer + 1].input_norm.values.get()
-              : impl_->final_norm.values.get(),
-          tokens, config.hidden_size, config.rms_norm_eps);
-
-      if (layer == 0) {
-        output->layer0_output.resize(hidden_elements);
-        RequireHip(
-            hipMemcpyAsync(output->layer0_output.data(), impl_->hidden.get(),
-                           hidden_elements * sizeof(float),
-                           hipMemcpyDeviceToHost, impl_->stream),
-            "hipMemcpyAsync layer0 output");
-      }
-    }
+    impl_->RunDecoderLayers(
+        config, impl_->layers, impl_->final_norm.values.get(),
+        impl_->key_cache.get(), impl_->value_cache.get(), impl_->maximum_tokens,
+        tokens, 0, &output->layer0_output);
 
     const auto* last_hidden_bfloat16 =
         impl_->bfloat16_scratch.get() + ((tokens - 1) * config.hidden_size);

@@ -6,6 +6,7 @@
 #include "src/core/text/batch_rows.hpp"
 #include "src/core/text/decoder_submission.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/rounded_dense.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/families/vision/block.hpp"
 #include "src/families/vision/image_grid.hpp"
@@ -16,6 +17,56 @@ using namespace gufo::core;
 using namespace gufo::core::plan;
 
 namespace {
+void CheckRoundedDenseBlock() {
+  using namespace gufo::families::decoder;
+  struct Projection {
+    const void* weight;
+    float* output;
+    std::size_t rows;
+  };
+  struct Norm {
+    struct {
+      const float* weight;
+      const float* get() const { return weight; }
+    } values;
+  };
+  const struct {
+    unsigned num_attention_heads = 4, num_key_value_heads = 2, head_dim = 8,
+             hidden_size = 24, intermediate_size = 48;
+  } config;
+  float first = 0, next = 0;
+  const RoundedDenseWeights<Norm> weights{
+      .input_norm = {}, .q_norm = {}, .k_norm = {}, .post_norm = {{&first}}};
+  std::string trace;
+  RunRoundedDenseBlock<Projection>(
+      config, weights, {}, 3, &next,
+      [&](const auto& group, const void*, auto batch, auto width) {
+        if (batch != 3 || width != 24 ||
+            (group.size() == 3 && (group[0].rows != 32 || group[1].rows != 16 ||
+                                   group[2].rows != 16)) ||
+            (group.size() == 2 && (group[0].rows != 48 || group[1].rows != 48)))
+          throw std::runtime_error("invalid rounded grouped projection");
+        trace += group.size() == 3 ? 'Q' : 'G';
+      },
+      [&](const void*, const void*, float*, auto batch, auto width,
+          auto inner) {
+        if (batch != 3 || width != 24 || (inner != 32 && inner != 48))
+          throw std::runtime_error("invalid rounded dense projection");
+        trace += inner == 32 ? 'O' : 'D';
+      },
+      [&] { trace += 'A'; },
+      [&](const float*, const float* norm) {
+        trace += norm == &first ? 'P' : 'N';
+      },
+      [&](const float*, const float*, void*, auto elements) {
+        if (elements != 3 * 48)
+          throw std::runtime_error("invalid rounded SwiGLU extent");
+        trace += 'S';
+      });
+  if (trace != "QAOPGSDN")
+    throw std::runtime_error("invalid rounded dense block launch order");
+}
+
 void CheckVisionBlock() {
   using namespace gufo::families::vision;
   std::string trace;
@@ -519,6 +570,7 @@ void CheckTermOperands() {
 }  // namespace
 
 int main() {
+  CheckRoundedDenseBlock();
   CheckVisionBlock();
   CheckBatchRows();
   CheckSubmission();

@@ -26,6 +26,7 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/device_region.hpp"
+#include "src/families/decoder/rounded_dense.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
 #include "src/models/qwen3_asr/hip/text_ops.hpp"
 #include "src/models/qwen3_asr/loader.hpp"
@@ -95,19 +96,7 @@ std::string LayerName(std::size_t layer, std::string_view suffix) {
          std::string(suffix);
 }
 
-struct LayerWeights {
-  const void* q{nullptr};
-  const void* k{nullptr};
-  const void* v{nullptr};
-  const void* o{nullptr};
-  const void* gate{nullptr};
-  const void* up{nullptr};
-  const void* down{nullptr};
-  DeviceNorm input_norm;
-  DeviceNorm q_norm;
-  DeviceNorm k_norm;
-  DeviceNorm post_norm;
-};
+using LayerWeights = families::decoder::RoundedDenseWeights<DeviceNorm>;
 
 bool IsStopToken(std::uint32_t token) {
   return token == kEndOfTextToken || token == kImEndToken;
@@ -379,82 +368,69 @@ struct TextDecoderHipRuntime::Impl {
       throw std::length_error("Qwen3-ASR text step exceeds KV capacity");
     }
     const std::size_t hidden_elements = tokens * config.hidden_size;
-    const std::size_t ffn_elements = tokens * config.intermediate_size;
     LaunchTextRMSNorm(hidden.get(), layers.front().input_norm.values.get(),
                       bfloat16_scratch.get(), tokens, config.hidden_size,
                       config.rms_norm_eps, stream);
 
+    const families::decoder::RoundedDenseRows block_rows{
+        bfloat16_scratch.get(), q.get(),    k.get(),  v.get(),
+        projection.get(),       gate.get(), up.get(), feed_forward.get()};
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
       if (cancellation && cancellation()) {
         throw std::runtime_error("Qwen3-ASR generation cancelled");
       }
       const LayerWeights& weights = layers[layer];
-      // q/k/v read the same normalized activations, so decode issues them as
-      // one dispatch over 4096 concatenated rows instead of three grids of
-      // 2048/1024/1024 that each leave the machine under half occupied.
-      const std::array<GemmProjection, 3> qkv{
-          GemmProjection{.weights = weights.q,
-                         .output = q.get(),
-                         .rows = config.num_attention_heads * config.head_dim},
-          GemmProjection{.weights = weights.k,
-                         .output = k.get(),
-                         .rows = config.num_key_value_heads * config.head_dim},
-          GemmProjection{.weights = weights.v,
-                         .output = v.get(),
-                         .rows = config.num_key_value_heads * config.head_dim}};
-      GemmFused(qkv.data(), 3U, bfloat16_scratch.get(), tokens,
-                config.hidden_size);
-      if (!LaunchTextQkNormRoPE(
-              q.get(), k.get(), v.get(), weights.q_norm.values.get(),
-              weights.k_norm.values.get(), tokens, config.num_attention_heads,
-              config.num_key_value_heads, config.head_dim, start_position,
-              config.rope_theta, config.rms_norm_eps, key_cache.get(),
-              value_cache.get(), static_cast<std::uint32_t>(layer),
-              static_cast<std::uint32_t>(maximum_tokens), stream)) {
-        throw std::runtime_error(
-            "Qwen3-ASR text q/k normalization shape is unsupported");
-      }
-      if (tokens != 1U ||
-          !LaunchTextDecodeAttention(
-              q.get(), key_cache.get(), value_cache.get(), attention.get(),
-              bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
-              start_position, static_cast<std::uint32_t>(maximum_tokens),
-              config.num_attention_heads, config.num_key_value_heads,
-              config.head_dim, stream)) {
-        LaunchTextBatchedAttention(
-            q.get(), key_cache.get(), value_cache.get(), attention.get(),
-            bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
-            start_position, tokens, static_cast<std::uint32_t>(maximum_tokens),
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, stream);
-      }
-      Gemm(weights.o, bfloat16_scratch.get(), projection.get(), tokens,
-           config.hidden_size, config.num_attention_heads * config.head_dim);
-      LaunchTextResidualAddRMSNorm(
-          hidden.get(), projection.get(), weights.post_norm.values.get(),
-          bfloat16_scratch.get(), tokens, config.hidden_size,
-          config.rms_norm_eps, stream);
-      // gate and up likewise share their input.
-      const std::array<GemmProjection, 2> gate_up{
-          GemmProjection{.weights = weights.gate,
-                         .output = gate.get(),
-                         .rows = config.intermediate_size},
-          GemmProjection{.weights = weights.up,
-                         .output = up.get(),
-                         .rows = config.intermediate_size}};
-      GemmFused(gate_up.data(), 2U, bfloat16_scratch.get(), tokens,
-                config.hidden_size);
-      LaunchTextSwiGLU(gate.get(), up.get(), bfloat16_scratch.get(),
-                       ffn_elements, stream);
-      Gemm(weights.down, bfloat16_scratch.get(), feed_forward.get(), tokens,
-           config.hidden_size, config.intermediate_size);
-      LaunchTextResidualAddRMSNorm(
-          hidden.get(), feed_forward.get(),
-          layer + 1U < layers.size()
-              ? layers[layer + 1U].input_norm.values.get()
-              : final_norm.values.get(),
-          bfloat16_scratch.get(), tokens, config.hidden_size,
-          config.rms_norm_eps, stream);
+      const float* next_norm = layer + 1U < layers.size()
+                                   ? layers[layer + 1U].input_norm.values.get()
+                                   : final_norm.values.get();
+      families::decoder::RunRoundedDenseBlock<GemmProjection>(
+          config, weights, block_rows, tokens, next_norm,
+          [&](const auto& group, const void* x, std::size_t rows,
+              std::size_t cols) {
+            GemmFused(group.data(), static_cast<std::uint32_t>(group.size()), x,
+                      rows, cols);
+          },
+          [&](const void* weight, const void* x, float* out, std::size_t rows,
+              std::size_t cols,
+              std::size_t inner) { Gemm(weight, x, out, rows, cols, inner); },
+          [&] {
+            if (!LaunchTextQkNormRoPE(
+                    q.get(), k.get(), v.get(), weights.q_norm.values.get(),
+                    weights.k_norm.values.get(), tokens,
+                    config.num_attention_heads, config.num_key_value_heads,
+                    config.head_dim, start_position, config.rope_theta,
+                    config.rms_norm_eps, key_cache.get(), value_cache.get(),
+                    static_cast<std::uint32_t>(layer),
+                    static_cast<std::uint32_t>(maximum_tokens), stream)) {
+              throw std::runtime_error(
+                  "Qwen3-ASR text q/k normalization shape is unsupported");
+            }
+            if (tokens != 1U ||
+                !LaunchTextDecodeAttention(
+                    q.get(), key_cache.get(), value_cache.get(),
+                    attention.get(), bfloat16_scratch.get(),
+                    static_cast<std::uint32_t>(layer), start_position,
+                    static_cast<std::uint32_t>(maximum_tokens),
+                    config.num_attention_heads, config.num_key_value_heads,
+                    config.head_dim, stream)) {
+              LaunchTextBatchedAttention(
+                  q.get(), key_cache.get(), value_cache.get(), attention.get(),
+                  bfloat16_scratch.get(), static_cast<std::uint32_t>(layer),
+                  start_position, tokens,
+                  static_cast<std::uint32_t>(maximum_tokens),
+                  config.num_attention_heads, config.num_key_value_heads,
+                  config.head_dim, stream);
+            }
+          },
+          [&](const float* update, const float* weight) {
+            LaunchTextResidualAddRMSNorm(
+                hidden.get(), update, weight, bfloat16_scratch.get(), tokens,
+                config.hidden_size, config.rms_norm_eps, stream);
+          },
+          [&](const float* gate, const float* up, void* out,
+              std::size_t count) {
+            LaunchTextSwiGLU(gate, up, out, count, stream);
+          });
 
       if (layer == 0U && layer0_trace != nullptr) {
         layer0_trace->resize(hidden_elements);

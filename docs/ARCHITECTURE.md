@@ -57,6 +57,11 @@ drafting and vision input. Model code binds target tensors and session hooks.
 Shared GPU launchers live with their operator implementations, and models
 use the abliteration types in `src/core/adapt` directly.
 
+The decoder family lowers rounded BF16 dense layers with grouped QKV and
+gate/up projections. A fused residual also prepares the norm of its consumer.
+Packages bind the existing projection and attention routes, KV state and
+observers.
+
 The audio family owns windowed spectra and mel projection. Models set the
 window and filter geometry, spectral transform, accumulation precision and
 log scaling. Runtime media code decodes RIFF/WAV with input-specific PCM and
