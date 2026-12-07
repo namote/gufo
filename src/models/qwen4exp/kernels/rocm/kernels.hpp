@@ -494,14 +494,13 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
 
 /// Stacked Q8_0 [qkv|z] projection and four-tap causal convolution.
 /// qkvz retains z and the QKV boundaries needed for continuation and the
-/// checkpoint. convolved holds every filtered QKV row [tokens][channels].
+/// checkpoint. The recurrence fills the first three filtered rows of each
+/// subsequent projection group from the raw boundaries.
 bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      const float* history, float* qkvz, float* convolved,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
-                     hipStream_t stream, std::uint32_t checkpoint_tokens = 0,
-                     hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipStream_t stream, std::uint32_t checkpoint_tokens = 0);
 
 using hip::moe::RoutedCompact;
 using hip::moe::RoutedCompactRows;

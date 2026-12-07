@@ -52,13 +52,8 @@ struct Executor::GdnRun {
   std::uint16_t* prefill_slab;
   ConvertedRows mixed;
   Q8Input xq{};
-  hipEvent_t z_ready{};
   Exl3InputSlabs out_slabs{};
 
-  ~GdnRun() {
-    if (z_ready)
-      (void)hipStreamWaitEvent(e.stream_, z_ready, 0);
-  }
   const auto& c() const { return e.config(); }
   ProjectionLaunch main() const { return {e.stream_, e.exl3_, nullptr, mixed}; }
 
@@ -78,18 +73,10 @@ struct Executor::GdnRun {
                         state.conv_state, e.s_.qkvz, e.s_.conv_scratch,
                         n_tokens, l.ssm_in.rows, l.ssm_in.cols,
                         c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
-                        checkpoint.tokens, e.runtime_.projection.stream(),
-                        e.runtime_.projection.start())) {
+                        checkpoint.tokens)) {
       AssignError(error_msg, "fused SSM convolution launch failed");
       return false;
     }
-    if (!Check(hipEventRecord(e.runtime_.projection.done(),
-                              e.runtime_.projection.stream()),
-               "side stream join", error_msg)) {
-      (void)hipStreamSynchronize(e.runtime_.projection.stream());
-      return false;
-    }
-    z_ready = e.runtime_.projection.done();
     return true;
   }
   bool packed_projection() {
@@ -159,8 +146,8 @@ struct Executor::GdnRun {
             recipe.input == GdnInput::kConvolved, c().rms_eps, e.stream_,
             half ? reinterpret_cast<__half*>(sc.gdn_out) : nullptr, checkpoint,
             half_stride(), recipe.writes_packed_rows() ? sc.gdn_q8_1 : nullptr,
-            z_ready, e.format_.stable_conv,
-            out_slabs.count ? &out_slabs : nullptr, e.options_.recurrent_state,
+            e.format_.stable_conv, out_slabs.count ? &out_slabs : nullptr,
+            e.options_.recurrent_state,
             e.stream_ != e.runtime_.projection.stream() ? e.gdn_fused_state_
                                                         : nullptr,
             fused_alpha ? GdnAlphaBeta{ab.data, layer.alpha_type, x, ab.cols,
@@ -170,7 +157,6 @@ struct Executor::GdnRun {
       AssignError(error_msg, "DeltaNet launch failed");
       return false;
     }
-    z_ready = nullptr;
     return true;
   }
   bool recurrence() { return recur(false); }

@@ -230,9 +230,35 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     if (unsigned(wave) >= batch_size - token)
       return;
     const auto offset = wave * qkv_size + lane * 4;
-    const auto q4 = *reinterpret_cast<const float4*>(q + offset);
-    const auto k4 = *reinterpret_cast<const float4*>(k + offset);
-    const auto v4 = *reinterpret_cast<const float4*>(v + offset);
+    const unsigned pos = token + wave;
+    const bool boundary =
+        output.boundary_taps && pos >= recurrent::kSsmProjectionTileTokens &&
+        pos % recurrent::kSsmProjectionTileTokens < recurrent::kSsmConvTaps - 1;
+    const auto load = [&](const float* input, unsigned head, bool owner) {
+      if (!boundary)
+        return *reinterpret_cast<const float4*>(input + offset);
+      const unsigned c = head * kRowSplitDim + lane * 4;
+      const auto stride = std::ptrdiff_t(output.history_stride);
+      const auto* row = output.history_input + std::size_t(pos) * stride + c;
+      float value[4];
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        const auto w =
+            reinterpret_cast<const float4*>(output.boundary_taps)[c + j];
+        value[j] =
+            recurrent::Conv4Value(w, row[j - 3 * stride], row[j - 2 * stride],
+                                  row[j - stride], row[j]);
+      }
+      const auto result = __builtin_bit_cast(float4, value);
+      if (owner)
+        *reinterpret_cast<float4*>(output.boundary_out +
+                                   std::size_t(pos) * qkv_size + c) = result;
+      return result;
+    };
+    const bool owns_key = unsigned(h) < num_key_heads;
+    const auto q4 = load(q, kh, owns_key);
+    const auto k4 = load(k, num_key_heads + kh, owns_key);
+    const auto v4 = load(v, 2 * num_key_heads + h, true);
     const unsigned key = (lane % kVec) * kLanesPerRow + lane / kVec;
     staged_q[slot][wave][key] = q4;
     staged_k[slot][wave][key] = k4;

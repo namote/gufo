@@ -128,15 +128,15 @@ bool stable_route = true;
 
 void Run(const Inputs& in, State& s, std::uint32_t first, std::uint32_t n,
          q::GdnCheckpoint checkpoint = {}) {
-  if (!q::GatedDeltaNet(
-          in.qkv.data + std::size_t{first} * kChannels, kChannels,
-          in.z.data + std::size_t{first} * kZ, kZ,
-          in.ab.data + std::size_t{first} * 2 * kVHeads, in.conv_w.data,
-          in.a.data, in.dt.data, in.norm_w.data, s.conv.data, s.scratch.data,
-          s.qn.data, s.kn.data, s.raw.data, s.state.data,
-          s.out.data + std::size_t{first} * kZ, nullptr, {}, {}, n, kKHeads,
-          kVHeads, kDim, kKernel, true, false, kEps, nullptr, nullptr,
-          checkpoint, 0, nullptr, nullptr, stable_route))
+  if (!q::GatedDeltaNet(in.qkv.data + std::size_t{first} * kChannels, kChannels,
+                        in.z.data + std::size_t{first} * kZ, kZ,
+                        in.ab.data + std::size_t{first} * 2 * kVHeads,
+                        in.conv_w.data, in.a.data, in.dt.data, in.norm_w.data,
+                        s.conv.data, s.scratch.data, s.qn.data, s.kn.data,
+                        s.raw.data, s.state.data,
+                        s.out.data + std::size_t{first} * kZ, nullptr, {}, {},
+                        n, kKHeads, kVHeads, kDim, kKernel, true, false, kEps,
+                        nullptr, nullptr, checkpoint, 0, nullptr, stable_route))
     throw std::runtime_error("GatedDeltaNet launch failed");
 }
 

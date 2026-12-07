@@ -182,20 +182,20 @@ std::size_t GdnFusedStateBytes();
 /// Scratch: `conv_scratch` (n_tokens * channels), `qn`/`kn`
 /// (n_tokens * k_heads * d), `raw` (n_tokens * v_heads * d). The tiled prefill
 /// route uses the beginning of `qn` for three normalization factors per
-/// token/key head. Both routes write the raw recurrent rows, then consume `z`
-/// after its ready event. `state` and `checkpoint.state` are stored as
+/// token/key head. Both routes use `z` to gate the recurrent output.
+/// `state` and `checkpoint.state` are stored as
 /// `state_format`. `qkv` rows are `qkv_stride` floats apart and `z` rows
 /// `z_stride`, so a stacked [qkv|z] projection feeds both without unpacking. A
 /// non-null `out_q8` receives the rows quantized into the W8A8 tiled layout (K
 /// = v_heads * d) instead of `out`. With null `out_q8`, a non-null `out_half`
 /// receives F16 rows instead of `out`. With both null, a non-null `out_q8_1`
 /// also receives the rows' unpadded Q8_1 rows (as
-/// ::gufo::hip::ggml::PackRows writes them; d == 128). The epilogue, the reader
-/// of `z`, waits for `z_ready` when it is set. Returns false when that wait
-/// cannot be queued. `convolved`
-/// consumes convolution rows already in conv_scratch; it requires null
-/// speculative snapshots. A non-null `out_slabs` with one consumer (F32
-/// `out` rows, d == 128, k == v_heads * d) also receives the rows rotated
+/// ::gufo::hip::ggml::PackRows writes them; d == 128). `convolved`
+/// consumes projection-tiled convolution rows in conv_scratch and
+/// fills their remaining boundaries from qkv. It requires null speculative
+/// snapshots and the fused row-split route for multiple projection groups.
+/// A non-null `out_slabs` with one consumer (F32 `out` rows, d == 128,
+/// k == v_heads * d) also receives the rows rotated
 /// for the EXL3 output projection; its count is zeroed when it does not.
 /// A non-null `fused_state` (GdnFusedStateBytes of zeroed device memory,
 /// zero again after) runs a decode pass of one to eight rows with F32 rows
@@ -225,7 +225,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    bool convolved, float eps, hipStream_t stream,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
-                   hipEvent_t z_ready = nullptr, bool stable_conv = false,
+                   bool stable_conv = false,
                    Exl3InputSlabs* out_slabs = nullptr,
                    GdnStateFormat state_format = GdnStateFormat::kFp32,
                    void* fused_state = nullptr, GdnAlphaBeta projection = {},

@@ -9,7 +9,6 @@ namespace gufo::models::qwen4exp::rocm {
 
 using dense_gemm::AttentionProjectionOutput;
 namespace gemm = ::gufo::hip::gemm;
-using dense_gemm::kSsmProjectionTileTokens;
 
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
@@ -141,40 +140,20 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      const float* history, float* qkvz, float* convolved,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
-                     hipStream_t stream, std::uint32_t checkpoint_tokens,
-                     hipStream_t z_stream, hipEvent_t z_start) {
+                     hipStream_t stream, std::uint32_t checkpoint_tokens) {
   if (!n_tokens || !route::SsmFusedConvSupported(m, k, channels) ||
       kernel != kSsmConvTaps)
     return false;
-  const dense_gemm::ConvEpilogue epilogue{
-      {}, conv_w, qkvz, convolved, n_tokens, m, channels, checkpoint_tokens};
-  const auto project = [&](unsigned first, unsigned count, hipStream_t target) {
-    gemm::LaunchQ8Half<128, 128, 4, 2>(w, x, n_tokens, m, k, k, epilogue,
-                                       target, first, count);
-  };
-  project(0, z_stream ? channels : m, stream);
-  if (hipGetLastError() != hipSuccess)
-    return false;
-  if (z_stream) {
-    if (hipEventRecord(z_start, stream) != hipSuccess ||
-        hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
-      return false;
-    project(channels, m - channels, z_stream);
-    if (hipGetLastError() != hipSuccess)
-      return false;
-  }
-  // Projection tiles produce all but their first three convolved rows in LDS.
-  const hip::recurrent::ConvRows rows{qkvz,    history,  convolved,
-                                      nullptr, n_tokens, channels,
-                                      m,       channels, false};
-  hip::recurrent::Conv4Kernel<<<
-      dim3(Blocks(channels), (n_tokens - 1) / kSsmProjectionTileTokens + 1),
-      kThreads, 0, stream>>>(rows, conv_w, kSsmProjectionTileTokens, 3);
+  const dense_gemm::ConvEpilogue epilogue{{},   conv_w,    history,
+                                          qkvz, convolved, n_tokens,
+                                          m,    channels,  checkpoint_tokens};
+  gemm::LaunchQ8Half<128, 128, 4, 2>(w, x, n_tokens, m, k, k, epilogue, stream);
   return hipGetLastError() == hipSuccess;
 }
 
 // Loaded at executor creation (code_objects.hpp).
 const CodeObjectAnchor kCodeObject{
-    hip::recurrent::Conv4Kernel<false, hip::recurrent::ConvRows>};
+    gemm::TiledGemm<false, 128, 128, 4, 2, 1,
+                    gemm::Q8HalfTile<dense_gemm::ConvEpilogue>>};
 
 }  // namespace gufo::models::qwen4exp::rocm

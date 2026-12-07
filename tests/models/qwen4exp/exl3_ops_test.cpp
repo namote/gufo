@@ -773,7 +773,7 @@ void ProducerRotation() {
                                    raw, state, gdn[run], nullptr, {}, {}, rows,
                                    k_heads, v_heads, head, taps, false, false,
                                    1e-6F, nullptr, nullptr, {}, 0, nullptr,
-                                   nullptr, true, run == 1 ? &s : nullptr),
+                                   true, run == 1 ? &s : nullptr),
                 "GDN launch");
         Require(run == 0 || s.count == 1, "GDN epilogue rotates for ssm_out");
         states[run] = download(state, std::size_t{v_heads} * head * head);

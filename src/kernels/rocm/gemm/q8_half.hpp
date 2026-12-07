@@ -37,13 +37,11 @@ struct Q8HalfTile : Output {
 template<int Rows, int Tokens, int RowWaves, int TokenWaves,
          bool Interleave = false, class Output>
 void LaunchQ8Half(const void* w, const __half* x, unsigned tokens, unsigned m,
-                  unsigned k, std::size_t ldx, Output out, hipStream_t stream,
-                  unsigned first = 0, unsigned count = 0) {
-  const unsigned width = count ? count : m;
+                  unsigned k, std::size_t ldx, Output out, hipStream_t stream) {
   const Q8HalfTile<Output, Interleave> tile{
-      out, static_cast<const Q8_0Block*>(w), x, m, tokens, k / 32, first, ldx};
+      out, static_cast<const Q8_0Block*>(w), x, m, tokens, k / 32, 0, ldx};
   TiledGemm<false, Rows, Tokens, RowWaves, TokenWaves>
-      <<<dim3((width + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
+      <<<dim3((m + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
          32 * RowWaves * TokenWaves, 0, stream>>>(tile, k);
 }
 

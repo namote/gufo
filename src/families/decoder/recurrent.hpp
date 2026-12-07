@@ -65,9 +65,6 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
   const bool prefill = key & kGdnPrefill, wide = key & kGdnWide;
   const bool matrix = wide || prefill, verify = key & kGdnVerify;
   auto input = key & kGdnReady ? GdnInput::kReady : g.input;
-  if (input == GdnInput::kPacked && g.conv && prefill && wide && !verify &&
-      (key & kGdnFits) && !(key & kGdnAdaptInput))
-    input = GdnInput::kConvolved;
   const auto alpha =
       input == GdnInput::kReady ? GdnAlpha::kReady
       : input == GdnInput::kGroup && g.plain_alpha && !matrix && g.side
@@ -89,6 +86,10 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
     else if (prefill && g.prefill_rotate && (key & kGdnRotationSpace))
       output = GdnOutput::kPrefillRotated;
   }
+  if (input == GdnInput::kPacked && g.conv && prefill && wide && !verify &&
+      output != GdnOutput::kPrefillRotated && (key & kGdnFits) &&
+      !(key & kGdnAdaptInput))
+    input = GdnInput::kConvolved;
   return {input,
           alpha,
           output,

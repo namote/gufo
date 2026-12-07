@@ -116,8 +116,8 @@ int main() {
     if (q::GatedDeltaNet(f, 768, f, 256, f, f, f, f, f, f, f, f, f, f, f, f,
                          nullptr, q::RollbackRows{}, q::RollbackRows{}, 1, 2, 4,
                          64, 4, false, false, 1e-6F, nullptr, nullptr, {}, 0,
-                         nullptr, nullptr, false, nullptr,
-                         q::GdnStateFormat::kFp32, nullptr, {}, &fused) ||
+                         nullptr, false, nullptr, q::GdnStateFormat::kFp32,
+                         nullptr, {}, &fused) ||
         fused)
       throw std::runtime_error("GatedDeltaNet accepted d = 64");
     CheckNoLaunch("GatedDeltaNet");

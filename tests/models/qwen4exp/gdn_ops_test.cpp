@@ -332,7 +332,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
               d_raw.get(), device_state, d_out.get(), nullptr, {}, {}, count,
               kKHeads, kVHeads, kDim, kKernel, route == 1, false, kEps, nullptr,
-              nullptr, checkpoint, 0, nullptr, nullptr, false, nullptr, format);
+              nullptr, checkpoint, 0, nullptr, false, nullptr, format);
           CheckHip(hipDeviceSynchronize(), "GDN FP16 state synchronization");
           return Download(&d_out, kOut);
         };
@@ -1182,7 +1182,7 @@ void CheckSplitPasses(std::uint32_t tokens, SplitOutput mode,
             kVHeads, kDim, kKernel, true, false, kEps, nullptr,
             mode == SplitOutput::kHalf ? static_cast<__half*>(out) : nullptr,
             checkpoint, mode == SplitOutput::kHalf ? kSplitHalfStride : 0,
-            nullptr, nullptr, stable, nullptr, format))
+            nullptr, stable, nullptr, format))
       throw std::runtime_error("GDN split pass launch failed");
     std::vector<std::uint8_t> bytes(out_bytes);
     CheckHip(
@@ -1369,7 +1369,7 @@ int RunStableCase(std::uint32_t kTokens, bool compare_routes = false) {
         d_raw.get(), d_state.get(),
         d_out.get() + static_cast<std::size_t>(first) * kZ, nullptr, {},
         conv_rows, count, kKHeads, kVHeads, kDim, kKernel, true, false, kEps,
-        nullptr, nullptr, {}, 0, nullptr, nullptr, true);
+        nullptr, nullptr, {}, 0, nullptr, true);
   };
   const auto run = [&](const std::vector<std::uint32_t>& chunks,
                        q::RollbackRows conv_rows) {
@@ -1419,7 +1419,7 @@ int RunStableCase(std::uint32_t kTokens, bool compare_routes = false) {
         d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
         d_raw.get(), d_state.get(), d_out.get(), nullptr, {}, {}, kTokens,
         kKHeads, kVHeads, kDim, kKernel, true, false, kEps, nullptr, nullptr,
-        {cp_state.get(), cp_history.get(), prefix}, 0, nullptr, nullptr, true);
+        {cp_state.get(), cp_history.get(), prefix}, 0, nullptr, true);
     CheckHip(hipDeviceSynchronize(), "stable GDN checkpoint");
     const auto captured_state = Download(&cp_state, kStateCount);
     const auto captured_history = Download(&cp_history, kConvState);
@@ -1530,7 +1530,7 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
             d_dt.get(), d_norm_w.get(), d_conv_state.get(), d_scratch.get(),
             d_qn.get(), d_kn.get(), d_raw.get(), d_state.get(), out_at, nullptr,
             {}, {}, count, kKHeads, kVHeads, kDim, kKernel, false, false, kEps,
-            nullptr, nullptr, {}, 0, nullptr, nullptr, true);
+            nullptr, nullptr, {}, 0, nullptr, true);
       }
       first += count;
     }
@@ -1570,14 +1570,13 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
     const std::uint32_t prefix = (kTokens + 1) / 2;
     Upload(&d_conv_state, conv_state);
     Upload(&d_state, state);
-    q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha_beta.get(),
-                     d_conv_w.get(), d_a.get(), d_dt.get(), d_norm_w.get(),
-                     d_conv_state.get(), d_scratch.get(), d_qn.get(),
-                     d_kn.get(), d_raw.get(), d_state.get(), d_out.get(),
-                     nullptr, states, convs, kTokens, kKHeads, kVHeads, kDim,
-                     kKernel, false, false, kEps, nullptr, nullptr,
-                     {cp_state.get(), cp_history.get(), prefix}, 0, nullptr,
-                     nullptr, true);
+    q::GatedDeltaNet(
+        d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha_beta.get(),
+        d_conv_w.get(), d_a.get(), d_dt.get(), d_norm_w.get(),
+        d_conv_state.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
+        d_raw.get(), d_state.get(), d_out.get(), nullptr, states, convs,
+        kTokens, kKHeads, kVHeads, kDim, kKernel, false, false, kEps, nullptr,
+        nullptr, {cp_state.get(), cp_history.get(), prefix}, 0, nullptr, true);
     CheckHip(hipDeviceSynchronize(), "stable decode GDN verify");
     // Deferred verification keeps the starting state until commit.
     if (kTokens > 1) {
@@ -1718,7 +1717,7 @@ void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
               d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(),
               d_state.get(), d_out.get(), nullptr, records, history, n, kKHeads,
               kVHeads, kDim, kKernel, false, false, kEps, nullptr, nullptr, {},
-              0, q8_1 ? d_q8.get() : nullptr, nullptr, false, nullptr, format,
+              0, q8_1 ? d_q8.get() : nullptr, false, nullptr, format,
               fused ? fused_state.get() : nullptr, projection, &route))
         throw std::runtime_error("fused decode GDN launch failed");
       // The comparison means nothing unless the fused launch ran.
@@ -2011,7 +2010,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
               speculative ? static_cast<q::RollbackRows>(side.history)
                           : q::RollbackRows{},
               n, kKHeads, kVHeads, kDim, kKernel, false, false, kEps, nullptr,
-              nullptr, {}, 0, d_q8.get(), nullptr, stable, nullptr, format,
+              nullptr, {}, 0, d_q8.get(), stable, nullptr, format,
               fused ? fused_state.get() : nullptr, projection, &took_fused,
               chain))
         throw std::runtime_error("GDN launch failed:" + label(p));
@@ -2206,9 +2205,9 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
             r.records ? static_cast<q::RollbackRows>(chained.history)
                       : q::RollbackRows{},
             {}, r.n, kKHeads, kVHeads, kDim, kKernel, r.row_split, r.convolved,
-            kEps, nullptr, nullptr, checkpoint, 0, nullptr, nullptr, stable,
-            nullptr, format, fused ? fused_state.get() : nullptr,
-            refused_projection, nullptr, {d_words.get(), d_ring.get()}))
+            kEps, nullptr, nullptr, checkpoint, 0, nullptr, stable, nullptr,
+            format, fused ? fused_state.get() : nullptr, refused_projection,
+            nullptr, {d_words.get(), d_ring.get()}))
       throw std::runtime_error(std::string("a chain with ") + r.what +
                                " was accepted:" + label(passes.size()));
     CheckHip(hipDeviceSynchronize(), "refused chain");

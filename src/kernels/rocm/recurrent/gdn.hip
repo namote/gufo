@@ -880,19 +880,21 @@ std::size_t GdnFusedStateBytes() {
   return sizeof(GdnFusedState);
 }
 
-bool GatedDeltaNet(
-    const float* qkv, std::uint32_t qkv_stride, const float* z,
-    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
-    const float* a, const float* dt, const float* norm_w, float* conv_state,
-    float* conv_scratch, float* qn, float* kn, float* raw, void* state,
-    float* out, void* out_q8, RollbackRows state_snapshots,
-    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
-    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
-    bool row_split, bool convolved, float eps, hipStream_t stream,
-    __half* out_half, GdnCheckpoint checkpoint, std::uint32_t out_half_stride,
-    void* out_q8_1, hipEvent_t z_ready, bool stable_conv,
-    Exl3InputSlabs* out_slabs, GdnStateFormat state_format, void* fused_state,
-    GdnAlphaBeta projection, bool* fused_route, GdnChain chain) {
+bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
+                   std::uint32_t z_stride, const float* alpha_beta,
+                   const float* conv_w, const float* a, const float* dt,
+                   const float* norm_w, float* conv_state, float* conv_scratch,
+                   float* qn, float* kn, float* raw, void* state, float* out,
+                   void* out_q8, RollbackRows state_snapshots,
+                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
+                   std::uint32_t k_heads, std::uint32_t v_heads,
+                   std::uint32_t d, std::uint32_t kernel, bool row_split,
+                   bool convolved, float eps, hipStream_t stream,
+                   __half* out_half, GdnCheckpoint checkpoint,
+                   std::uint32_t out_half_stride, void* out_q8_1,
+                   bool stable_conv, Exl3InputSlabs* out_slabs,
+                   GdnStateFormat state_format, void* fused_state,
+                   GdnAlphaBeta projection, bool* fused_route, GdnChain chain) {
   if (fused_route != nullptr)
     *fused_route = false;
   // Every kernel below is written for 128-wide heads.
@@ -919,9 +921,6 @@ bool GatedDeltaNet(
   const bool half_state = state_format == GdnStateFormat::kFp16;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
-  if (checkpoint.history != nullptr)
-    HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
-                  checkpoint.tokens, channels, kernel - 1, stream);
   void* const out_q8_1_rows =
       out_q8 == nullptr && out_half == nullptr ? out_q8_1 : nullptr;
   const bool prefill_route =
@@ -941,6 +940,13 @@ bool GatedDeltaNet(
   const bool prefill_history = fused_prefill && convolved &&
                                kernel == kSsmConvTaps && k_heads <= v_heads &&
                                conv_snapshots.At(0) == nullptr;
+  const bool tiled_boundary = convolved && n_tokens > kSsmProjectionTileTokens;
+  if (tiled_boundary &&
+      (!fused_prefill || !prefill_history || !conv_w || !qkv || !conv_state))
+    return false;
+  if (checkpoint.history != nullptr)
+    HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
+                  checkpoint.tokens, channels, kernel - 1, stream);
   // One token tile: each channel's single owner shifts its history (and
   // writes the rollback rows) in place, replacing the HistoryShift, Copy and
   // RollingSnapshot launches with the same copied values. EXL3's stable
@@ -995,19 +1001,12 @@ bool GatedDeltaNet(
                          conv_scratch, n_tokens, channels, kernel, 1);
     }
   }
-  // The output gate waits for its projection before first reading z.
-  const auto wait_z = [&] {
-    return z_ready == nullptr ||
-           hipStreamWaitEvent(stream, z_ready, 0) == hipSuccess;
-  };
   const unsigned waves = kThreads / 32;
   if (!saved_history && !prefill_history)
     HistoryShiftKernel<<<Blocks(channels), kThreads, 0, stream>>>(
         qkv, qkv_stride, conv_state, conv_state, n_tokens, channels, kernel - 1,
         conv_snapshots);
   if (fused_decode) {
-    if (!wait_z())
-      return false;
     const std::uint32_t blocks = channels / kThreads +
                                  (n_tokens * k_heads + waves - 1) / waves +
                                  v_heads * (kGdnDim * kGdnLanes / kThreads) +
@@ -1066,8 +1065,6 @@ bool GatedDeltaNet(
     return true;
   }
   if (prefill_route) {
-    if (fused_prefill && !wait_z())
-      return false;
     const auto format = out_half ? HeadOutput::kHalf
                         : out_q8 ? HeadOutput::kTiledQ8
                                  : HeadOutput::kFloat;
@@ -1088,7 +1085,10 @@ bool GatedDeltaNet(
                               .format = format,
                               .history_input = qkv,
                               .history = prefill_history ? conv_state : nullptr,
-                              .history_stride = qkv_stride}
+                              .history_stride = qkv_stride,
+                              .boundary_taps =
+                                  tiled_boundary ? conv_w : nullptr,
+                              .boundary_out = conv_scratch}
             : DeltaRowsOutput{});
     if (fused_prefill)
       return true;
@@ -1109,8 +1109,6 @@ bool GatedDeltaNet(
     else
       launch.template operator()<float>();
   }
-  if (!wait_z())
-    return false;
   if (!out_q8 && !out_q8_1_rows && !rotate) {
     StoreGatedHeads(
         raw, norm_w, z, out_half ? static_cast<void*>(out_half) : out, n_tokens,

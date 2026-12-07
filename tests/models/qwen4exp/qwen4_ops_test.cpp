@@ -402,11 +402,8 @@ void CheckSsmProjection(std::uint32_t batch) {
   de::Check<float>(cpu.convolved, Download(scratch, conv_count),
                    "standalone causal conv");
   check_consumer();
-  hipStream_t z_stream = nullptr;
-  hipEvent_t z_start = nullptr;
-  CheckHip(hipStreamCreateWithFlags(&z_stream, hipStreamNonBlocking),
-           "Z stream");
-  CheckHip(hipEventCreateWithFlags(&z_start, hipEventDisableTiming), "event");
+  hipStream_t stream = nullptr;
+  CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
   const std::string what = "SSM projection at " + std::to_string(batch);
   for (int replay = 0; replay < 2; ++replay) {
     reset();
@@ -415,12 +412,10 @@ void CheckSsmProjection(std::uint32_t batch) {
              "poison");
     CheckHip(hipDeviceSynchronize(), "inputs");
     if (!q::DenseF16SsmGemm(w, x, conv_w, conv_state, fused, scratch, batch,
-                            kSsmRows, kHidden, kSsmChannels, 4, nullptr, 0,
-                            replay == 1 ? z_stream : nullptr, z_start))
+                            kSsmRows, kHidden, kSsmChannels, 4,
+                            replay == 1 ? stream : nullptr))
       throw std::runtime_error("DenseF16SsmGemm rejected the Qwen4 shape");
     CheckHip(hipDeviceSynchronize(), "fused SSM");
-    de::Check<float>(cpu.convolved, Download(scratch, conv_count),
-                     what + " convolution");
     // Z rows and the raw rows the history update reads (the last three
     // tokens' QKV) are stored as projected.
     const auto f = Download(fused, std::size_t(batch) * kSsmRows);
@@ -432,10 +427,11 @@ void CheckSsmProjection(std::uint32_t batch) {
           "raw SSM rows");
     }
     consume(fused, true);
+    de::Check<float>(cpu.convolved, Download(scratch, conv_count),
+                     what + " convolution");
     check_consumer();
   }
-  CheckHip(hipEventDestroy(z_start), "event");
-  CheckHip(hipStreamDestroy(z_stream), "Z stream");
+  CheckHip(hipStreamDestroy(stream), "stream");
 }
 
 /// WmmaCausalAttention against the per-query kernel with the output gate.

@@ -3,11 +3,12 @@
 #include "src/kernels/rocm/gemm/q8_half.hpp"
 #include "src/kernels/rocm/norm/rms.hpp"
 #include "src/kernels/rocm/recurrent/conv.hpp"
+#include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm::dense_gemm {
 namespace gemm = ::gufo::hip::gemm;
-constexpr unsigned kSsmProjectionTileTokens = 32;
+using hip::recurrent::kSsmProjectionTileTokens;
 
 // Optional output layout for the stacked QKV projection. The projection's
 // 256-row tile covers one query, gate, key or value head.
@@ -31,24 +32,19 @@ struct AttentionProjectionOutput {
 template<unsigned Tokens, unsigned Rows>
 struct ProjectedTile {
   static constexpr unsigned kStoreTokens = Tokens;
-  __device__ static float* Values() {
-    __shared__ float values[Tokens][Rows];
-    return &values[0][0];
-  }
-  __device__ void Write(gemm::Fragment acc, unsigned t, unsigned r, unsigned,
-                        unsigned) const {
-    const unsigned col = (r + threadIdx.x % 16) % Rows;
+  __device__ void Write(gemm::Fragment acc, unsigned t, unsigned r,
+                        float* values) const {
+    const unsigned col = r + threadIdx.x % 16;
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j)
-      Values()[((t + 2 * j + threadIdx.x % 32 / 16) % Tokens) * Rows + col] =
-          acc[j];
+      values[(t + 2 * j + threadIdx.x % 32 / 16) * Rows + col] = acc[j];
   }
 };
 
 struct AttentionEpilogue : ProjectedTile<16, 256> {
   AttentionProjectionOutput out;
   unsigned tokens, heads, kv_heads;
-  __device__ void Finish(unsigned t0, unsigned r0) const {
+  __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
     const auto lane = threadIdx.x % 32;
     const unsigned tile = r0 / 256;
     const bool q = tile < 2 * heads && !(tile % 2),
@@ -62,7 +58,7 @@ struct AttentionEpilogue : ProjectedTile<16, 256> {
       float v[8], squares = 0;
 #pragma unroll
       for (unsigned j = 0; j < 8; ++j) {
-        v[j] = Values()[lt * 256 + j * 32 + lane];
+        v[j] = values[lt * 256 + j * 32 + lane];
         if (q || key)
           squares += WaveSum(v[j] * v[j]);
       }
@@ -103,7 +99,7 @@ struct MixEpilogue : ProjectedTile<16, 256> {
   __half* half;
   void* tiled;
   unsigned tokens, hidden;
-  __device__ void Finish(unsigned t0, unsigned r0) const {
+  __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
     for (unsigned i = threadIdx.x; i < 16 * 64; i += blockDim.x) {
       const unsigned local = i / 64, t = t0 + local, h = r0 / 4 + i % 64;
       if (t >= tokens || h >= hidden)
@@ -112,7 +108,7 @@ struct MixEpilogue : ProjectedTile<16, 256> {
 #pragma unroll
       for (unsigned s = 0; s < 4; ++s)
         v = __fmaf_rn(__half2float(norm[(std::size_t(t) * 4 + s) * hidden + h]),
-                      SigmoidF(Values()[local * 256 + (i % 64) * 4 + s]), v);
+                      SigmoidF(values[local * 256 + (i % 64) * 4 + s]), v);
       v *= .25F;
       const auto at = std::size_t(t) * hidden + h;
       if (out)
@@ -126,24 +122,31 @@ struct MixEpilogue : ProjectedTile<16, 256> {
   }
 };
 
-struct ConvEpilogue : ProjectedTile<32, 128> {
-  const float* taps;
+struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 128> {
+  const float *taps, *history;
   float *raw, *filtered;
   unsigned tokens, rows, channels, checkpoint;
-  __device__ void Finish(unsigned t0, unsigned r0) const {
-    for (unsigned i = threadIdx.x; i < 32 * 128; i += blockDim.x) {
+  __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
+    constexpr unsigned history_rows = hip::recurrent::kSsmConvTaps - 1;
+    for (unsigned i = threadIdx.x; i < kStoreTokens * 128; i += blockDim.x) {
       const unsigned local = i / 128, t = t0 + local, r = r0 + i % 128;
       if (t >= tokens || r >= rows)
         continue;
-      const float current = Values()[i];
-      if (r >= channels || local < 3 || local >= 29 || t + 3 >= tokens ||
-          (t < checkpoint && t + 3 >= checkpoint))
+      const float current = values[i];
+      if (r >= channels || local < history_rows ||
+          local >= kStoreTokens - history_rows || t + history_rows >= tokens ||
+          (t < checkpoint && t + history_rows >= checkpoint))
         raw[std::size_t(t) * rows + r] = current;
-      if (r < channels && local >= 3) {
+      if (r < channels && (!t0 || local >= history_rows)) {
         const float4 w = *reinterpret_cast<const float4*>(taps + size_t(r) * 4);
+        const auto preceding = [&](unsigned age) {
+          return local >= age
+                     ? values[i - age * 128]
+                     : history[size_t(history_rows + local - age) * channels +
+                               r];
+        };
         filtered[size_t(t) * channels + r] = hip::recurrent::Conv4Value(
-            w, Values()[i - 3 * 128], Values()[i - 2 * 128], Values()[i - 128],
-            current);
+            w, preceding(3), preceding(2), preceding(1), current);
       }
     }
   }

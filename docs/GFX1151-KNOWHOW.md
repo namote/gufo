@@ -6501,3 +6501,15 @@ bytes per block and still fits two blocks in 64 KiB. Convolved prefill also
 publishes its final raw QKV history from the recurrent launch, one owner per
 channel, after any prefix checkpoint is recorded. This saves one launch per
 layer visit for that shape. GPU time and model quality remain unmeasured.
+
+The tiled Q8_0 projections reuse the input LDS panels for their epilogues.
+Attention and HC mix decrease from 40,960 to 24,576 LDS bytes. The
+convolution projection goes from 32,768 to 16,384 bytes. Its stacked QKV
+and Z weights run in one grid. The first convolution group uses the incoming
+history inside the GEMM epilogue. Later groups leave their three boundary
+rows to the recurrent input staging, keeping the original WMMA grid.
+The recurrent F32 variant uses 197 VGPRs with the boundary reader and has
+zero scratch and spills. Q/K boundary work is repeated for each value head
+sharing that key head. The old boundary kernel computed each channel once.
+At 16 key heads and 48 value heads, the boundary convolution work is 1.8×
+the global boundary pass, and this change saves the separate launch.

@@ -8,6 +8,8 @@ constexpr bool ResidentDeltaShape(unsigned keys, unsigned values) {
   return keys == kDeltaHeadTile && values == kDeltaHeadTile;
 }
 inline constexpr unsigned kSsmConvTaps = 4;
+// The projection convolve epilogue publishes rows in these LDS groups.
+inline constexpr unsigned kSsmProjectionTileTokens = 32;
 // Amortize one history load over two four-tap windows. This unroll factor
 // chooses work per tile; the number of tiles follows the pass length.
 inline constexpr unsigned kRecurrentTileRows = 2 * kSsmConvTaps;

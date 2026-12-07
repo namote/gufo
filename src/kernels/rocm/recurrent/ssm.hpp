@@ -157,6 +157,8 @@ struct DeltaRowsOutput {
   const float* history_input{};
   float* history{};
   unsigned history_stride{};
+  const float* boundary_taps{};
+  float* boundary_out{};
 };
 }  // namespace recurrent
 

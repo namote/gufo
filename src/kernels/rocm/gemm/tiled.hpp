@@ -98,8 +98,19 @@ __global__ __launch_bounds__(32 * RowWaves *
                      }(),
                  r0 = tile.first_row;
   constexpr unsigned pitch = 32;
-  __shared__ __attribute__((aligned(16))) std::uint16_t w[Rows][pitch],
-      a[Tokens][pitch];
+  constexpr unsigned stage = [] {
+    if constexpr (requires { Tile::kStoreTokens; })
+      return unsigned(Tile::kStoreTokens);
+    else
+      return 0u;
+  }();
+  struct Panels {
+    std::uint16_t w[Rows][pitch], a[Tokens][pitch];
+  };
+  constexpr std::size_t result_bytes = sizeof(float) * stage * Rows;
+  alignas(16) __shared__ unsigned char
+      storage[result_bytes > sizeof(Panels) ? result_bytes : sizeof(Panels)];
+  auto& [w, a] = *reinterpret_cast<Panels*>(storage);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
@@ -209,34 +220,33 @@ __global__ __launch_bounds__(32 * RowWaves *
           }
       }
   }
-  // A fused epilogue can consume the panel in smaller token groups so its
-  // LDS staging fits alongside the input panels of a wide GEMM.
-  constexpr unsigned group = [] {
-    if constexpr (requires { Tile::kStoreTokens; })
-      return unsigned(Tile::kStoreTokens);
-    else
-      return unsigned(Tokens);
-  }();
-  static_assert(group > 0 && group % 16 == 0 && Tokens % group == 0);
+  if constexpr (stage) {
+    static_assert(stage % 16 == 0 && Tokens % stage == 0);
+    // The contraction's last barrier retires the input panels. Reuse those
+    // LDS bytes for groups of full projected rows.
+    auto* result = reinterpret_cast<float*>(storage);
 #pragma unroll
-  for (unsigned base = 0; base < Tokens; base += group) {
+    for (unsigned base = 0; base < Tokens; base += stage) {
 #pragma unroll
-    for (int t = 0; t < nt; ++t) {
-      const unsigned local = wt + t * 16;
-      if constexpr (group < Tokens)
-        if (local < base || local >= base + group)
+      for (int t = 0; t < nt; ++t) {
+        const unsigned local = wt + t * 16;
+        if (local < base || local >= base + stage)
           continue;
 #pragma unroll
-      for (int r = 0; r < nr; ++r)
-        tile.Store(sums[t][r], t0 + local, r0 + wr + r * 16);
-    }
-    if constexpr (requires { tile.Finish(t0, r0); }) {
+        for (int r = 0; r < nr; ++r)
+          tile.Write(sums[t][r], local - base, wr + r * 16, result);
+      }
       __syncthreads();
-      tile.Finish(t0 + base, r0);
-      if constexpr (group < Tokens)
-        if (base + group < Tokens)
-          __syncthreads();
+      tile.Finish(t0 + base, r0, result);
+      if (base + stage < Tokens)
+        __syncthreads();
     }
+  } else {
+#pragma unroll
+    for (int t = 0; t < nt; ++t)
+#pragma unroll
+      for (int r = 0; r < nr; ++r)
+        tile.Store(sums[t][r], t0 + wt + t * 16, r0 + wr + r * 16);
   }
 }
 
