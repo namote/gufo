@@ -65,11 +65,11 @@ template<bool BF16, bool IsWeight, class Tile>
 __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
                                             unsigned row, unsigned k0,
                                             unsigned k) {
-  if constexpr (requires { tile.FetchWeight8(row, k0); }) {
-    // Packed tiles cover whole K32 blocks. Clamp the fetch for ragged rows
-    // so the load results can stay live in registers until LDS commit.
+  if constexpr (requires { tile.template FetchWeight<8>(row, k0); }) {
+    // Packed tiles cover whole K32 blocks. Clamp ragged fetches so the
+    // loads can stay live in registers until LDS commit.
     if constexpr (IsWeight)
-      return tile.FetchWeight8(min(row, tile.rows - 1), k0);
+      return tile.template FetchWeight<8>(row, k0);
     else
       return tile.Activation8(term, min(row, tile.tokens - 1), k0);
   } else {
@@ -119,9 +119,9 @@ __global__ __launch_bounds__(32 * RowWaves *
     else
       return 0u;
   }();
-  constexpr bool lane_weights = !BF16 && Terms == 1 && nr == 2 &&
-                                TokenWaves == 1 &&
-                                requires { tile.FetchWeight32(0, 0); };
+  constexpr bool lane_weights =
+      !BF16 && Terms == 1 && nr == 2 && TokenWaves == 1 &&
+      requires { tile.template FetchWeight<32>(0, 0); };
   // Reuse the former weight panel's budget for a second activation panel.
   constexpr unsigned panels = lane_weights && Rows >= Tokens ? 2 : 1;
   struct NoWeightPanel {};
@@ -138,7 +138,7 @@ __global__ __launch_bounds__(32 * RowWaves *
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
-  constexpr bool raw_weights = requires { tile.FetchWeight8(0, 0); };
+  constexpr bool raw_weights = requires { tile.template FetchWeight<8>(0, 0); };
   constexpr bool prefetch =
       !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
   constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
@@ -175,8 +175,8 @@ __global__ __launch_bounds__(32 * RowWaves *
           bits = __builtin_bit_cast(uint4, data[i].Decode());
         else
           bits = data[i];
-        if constexpr (raw_weights)
-          if (row + (Weight ? r0 : t0) >= (Weight ? tile.rows : tile.tokens))
+        if constexpr (raw_weights && !Weight)
+          if (row + t0 >= tile.tokens)
             bits = {};
         __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &bits,
                          sizeof(bits));
@@ -211,7 +211,6 @@ __global__ __launch_bounds__(32 * RowWaves *
   };
   if constexpr (lane_weights) {
     const unsigned row = r0 + wr + lane;
-    const unsigned live_row = min(row, tile.rows - 1);
     using Words = unsigned __attribute__((ext_vector_type(8)));
     struct RowHalves {
       Words parts[2];
@@ -231,10 +230,8 @@ __global__ __launch_bounds__(32 * RowWaves *
         const unsigned at = k0 + 32 * p;
         if (at >= k)
           break;
-        const auto decoded = tile.FetchWeight32(live_row, at).Decode();
-        const auto own = row < tile.rows
-                             ? __builtin_bit_cast(RowHalves, decoded)
-                             : RowHalves{};
+        const auto decoded = tile.template FetchWeight<32>(row, at).Decode();
+        const auto own = __builtin_bit_cast(RowHalves, decoded);
         multiply(a[p], [&](unsigned half) {
           Words peer;
 #pragma unroll

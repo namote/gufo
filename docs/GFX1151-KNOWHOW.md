@@ -6547,3 +6547,11 @@ These variants have zero scratch and VGPR spills. Loading both K32 weight
 panels before the activation barrier incurred 40 VGPR spills and 68 bytes
 of scratch in attention. Adding a scheduling barrier alone reproduced that
 result. Loading each register panel at its use resolved the spills.
+
+Packed Q8_0 decode turns four signed bytes into 1024-plus-code F16 pairs,
+adds −1152, and multiplies by the block scale once per pair. Dense padded
+rows fetch with a zero scale. The host reference matched the rounded F32
+product for all 16,252,928 finite F16 scale/code pairs. Compared with the
+register staging change alone, VGPR counts are 222 → 221 for attention,
+175 → 180 for HC mix, and 176 → 181 for recurrent projection, with zero
+scratch and spills on these three instances.

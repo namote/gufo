@@ -21,11 +21,10 @@ struct Q8HalfTile : Output {
       row = (row % 4) * (rows / 4) + row / 4;
     return w[std::size_t{row} * blocks + c / 32];
   }
-  __device__ Q8HalfStrip<8> FetchWeight8(unsigned r, unsigned c) const {
-    return Q8HalfStrip<8>::Fetch(Block(r, c), c % 32);
-  }
-  __device__ Q8HalfStrip<32> FetchWeight32(unsigned r, unsigned c) const {
-    return Q8HalfStrip<32>::Fetch(Block(r, c), 0);
+  template<int Width>
+  __device__ Q8HalfStrip<Width> FetchWeight(unsigned r, unsigned c) const {
+    return Q8HalfStrip<Width>::Fetch(Block(min(r, rows - 1), c), c % 32,
+                                     r < rows);
   }
   __device__ uint4 Activation8(unsigned, unsigned t, unsigned c) const {
     uint4 strip;

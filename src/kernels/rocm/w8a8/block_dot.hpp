@@ -14,24 +14,38 @@ struct Q8_0Block {
 };
 static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
-// Eight values stage one dense-panel strip. Sixteen fill a routed WMMA operand.
+// A dense panel strip, a routed WMMA operand, or a lane-owned block.
 template<int Width>
 struct Q8HalfStrip {
-  using Codes = std::int8_t __attribute__((ext_vector_type(Width)));
   using Halves = _Float16 __attribute__((ext_vector_type(Width)));
   std::uint32_t codes[Width / 4];
   // A whole VGPR per scale avoids merging half-registers after the load.
   std::uint32_t scale_bits;
 
-  __device__ static Q8HalfStrip Fetch(const Q8_0Block& block, unsigned offset) {
+  __device__ static Q8HalfStrip Fetch(const Q8_0Block& block, unsigned offset,
+                                      bool valid = true) {
     Q8HalfStrip raw;
     __builtin_memcpy(&raw.codes, block.qs + offset, sizeof(codes));
-    raw.scale_bits = __builtin_bit_cast(std::uint16_t, block.d);
+    raw.scale_bits = __builtin_bit_cast(std::uint16_t, block.d) & (0U - valid);
     return raw;
   }
   __device__ Halves Decode() const {
-    return __builtin_convertvector(__builtin_bit_cast(Codes, codes), Halves) *
-           static_cast<_Float16>(__half2float(__ushort_as_half(scale_bits)));
+    const auto scale = __half2half2(__ushort_as_half(scale_bits));
+    constexpr unsigned high_bytes = 0x64646464U;
+    const auto bias = __builtin_bit_cast(__half2, 0xe480e480U);  // -1152
+    __half2 result[Width / 2];
+#pragma unroll
+    for (unsigned i = 0; i < Width / 4; ++i) {
+      // XOR shifts the signed code to [0, 255]. At 1024 the F16 ULP is 1.
+      const unsigned u = codes[i] ^ 0x80808080U;
+      const auto lo = __builtin_amdgcn_perm(u, high_bytes, 0x01050004U);
+      const auto hi = __builtin_amdgcn_perm(u, high_bytes, 0x03070206U);
+      result[2 * i] =
+          __hmul2(__hadd2(__builtin_bit_cast(__half2, lo), bias), scale);
+      result[2 * i + 1] =
+          __hmul2(__hadd2(__builtin_bit_cast(__half2, hi), bias), scale);
+    }
+    return __builtin_bit_cast(Halves, result);
   }
 };
 
