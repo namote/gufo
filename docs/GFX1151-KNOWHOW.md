@@ -7648,3 +7648,16 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   matching 47 gate/up slots per graph, gives 4.0546 ms/token at base,
   4.6538 before 43537f5bd, 4.6114 after it and 4.6141 after the 10w
   reverts. Estimated saving 0.04 ms/token. Matched device timing is pending.
+
+### 10x decode, measured (serial P=16 N=128 after preflight)
+
+- Aligned singleton router tiles (33796f3da): GGUF RouterFused 141 → 102 ms
+  with EXL3 F16 RowGemm unchanged (1,168 → 1,170 ms). Kept.
+- Fused HC runtime geometry simplified (231e7e17d): EXL3 HcCombine
+  158 → 110 ms; GGUF HcMix unchanged (675 ms). Kept.
+- Expert map operands in registers (88ccfcd3e): GGUF RowGemm 3,247 → 3,241.
+  Kept.
+Normal bench vs 1700ab736 (alternating, -r 2): EXL3 pp2048 1,399 vs 1,439,
+tg128 29.77 vs 29.75 (parity); GGUF pp2048 1,797 vs 1,889, tg128 30.54 vs
+31.76. GGUF decode still trails in HcMix (~+0.68 ms/token) and expert
+gate/up (~+0.56 ms/token).
