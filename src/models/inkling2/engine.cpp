@@ -22,7 +22,6 @@
 #include <string>
 
 #include "src/core/adapt/projection_terms.hpp"
-#include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/resident_weights.hpp"
@@ -116,36 +115,24 @@ struct Engine::Impl {
   const Inkling2Config* cfg = nullptr;
   const Inkling2Weights* w = nullptr;
   hipStream_t s = nullptr;
-  // Prefill side stream for projections that run beside larger ones.
   ::gufo::hip::DecoderExecutor runtime;
   // Cancellable passes: the last two visits' ends (see MaybeYield).
   hipEvent_t ev_visit[2] = {};
-  // Decode steps: dense weights are read on a side stream while the
-  // latency-bound mixes, controllers, router and attention run (the DRAM is
-  // mostly idle then), so their GEMVs find them in the last-level cache: the
-  // next visit's q projection (and its loop controllers) beside the expert
-  // input and router, the gate projection beside the attention inputs, the
-  // output projection and the router beside the attention. The expert GEMVs
-  // between a prefetch and its use stream with DLC loads, which do not
-  // allocate in that cache. Eight blocks (four loads in flight per thread)
-  // reach the DRAM rate; more take CUs and bandwidth from the main chain.
-  // Only where Engine::Create measured it to pay: on Windows/TheRock 10.0 the
-  // side stream's cross-queue waits in the replayed graph cost more than the
-  // prefetch saves (decode 39.4 tok/s with it, 46.0 without at C = 1).
+  // Prefetch is qualified on the loaded device by CalibrateDecodePrefetch.
   static constexpr int kPrefetchBlocks = 8;
   bool decode_prefetch = false;
-  // DSpark drafter (Engine::AttachDrafter) and the target features it reads:
-  // the inputs of visit slots 5, 29 and 47 and the final normed output, [row]
-  // [4][2304]. Each live Forward owns its prefill rows across yields.
   std::shared_ptr<Drafter> dsp;
   float* d_feat = nullptr;
-  std::vector<std::shared_ptr<DeviceStorage>> prefill_scratch;
-  std::shared_ptr<float> AcquirePrefillScratch(std::size_t floats) {
+  using ScratchPool = std::vector<std::shared_ptr<DeviceStorage>>;
+  ScratchPool prefill_scratch, yield_scratch;
+  static std::shared_ptr<float> AcquireScratch(ScratchPool& pool,
+                                               std::size_t floats) {
     if (!floats)
       return {};
-    const auto bytes = floats * sizeof(float);
-    auto idle = prefill_scratch.end();
-    for (auto it = prefill_scratch.begin(); it != prefill_scratch.end(); ++it) {
+    const auto bytes =
+        families::decoder::CheckedMultiply(floats, sizeof(float));
+    auto idle = pool.end();
+    for (auto it = pool.begin(); it != pool.end(); ++it) {
       const auto& buffer = *it;
       if (buffer.use_count() != 1)
         continue;
@@ -155,8 +142,8 @@ struct Engine::Impl {
     }
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
     auto buffer = std::make_shared<DeviceStorage>(bytes);
-    if (idle == prefill_scratch.end())
-      prefill_scratch.push_back(buffer);
+    if (idle == pool.end())
+      pool.push_back(buffer);
     else
       *idle = buffer;
     return {buffer, buffer->As<float>()};
@@ -207,7 +194,6 @@ struct Engine::Impl {
                            hipMemcpyDeviceToDevice, st),
           "feature copy");
   }
-  const float* msg_inv = nullptr;  // [4][T] inverse RMS of the visit's msgs
   DeviceWeights dw;
   std::vector<DeviceStorage> scratch_allocs;
   std::vector<float*> msgq;
@@ -339,7 +325,7 @@ struct Engine::Impl {
   }
   // Keep the base kernel arithmetic of contiguous plain rows in a mixed pass.
   template<class UsesSplit, class Visit>
-  void VisitRows(UsesSplit split, Visit visit) {
+  void VisitRows(int rows, UsesSplit split, Visit visit) {
     int begin = 0, end = 0;
     bool active = false;
     for (std::size_t i = 0; i < decode_sessions.size(); ++i) {
@@ -352,8 +338,8 @@ struct Engine::Impl {
       }
       end = static_cast<int>(dpass[i].end_row);
     }
-    if (nb > begin)
-      visit(begin, nb - begin, active);
+    if (rows > begin)
+      visit(begin, rows - begin, active);
   }
   std::array<const Session*, dsp::kHeadSessions> draft_sessions{};
   static LoraSpan SessionSpan(unsigned end, const Session* session) {
@@ -553,38 +539,65 @@ struct Engine::Impl {
   /// (prefill apply + norm).
   std::map<const void*, void*> k4_of;
   const void* HW4(const TensorRef& t) const { return k4_of.at(t.data); }
-  void MakeK4(const TensorRef& t) {
-    if (t.size_bytes == 0 || k4_of.count(t.data))
+  void BindControllers() {
+    std::map<const void*, const TensorRef*> sources, interleaved;
+    const auto add = [](auto& list, const TensorRef& t) {
+      if (t)
+        list.try_emplace(t.data, &t);
+    };
+    for (const auto& layer : w->layers) {
+      add(sources, layer.ffn_gate_inp);
+      for (const auto& ctl : layer.loop) {
+        for (auto* tensor : {&ctl.down, &ctl.gain, &ctl.forget})
+          add(sources, *tensor);
+        add(interleaved, ctl.gain);
+        add(interleaved, ctl.forget);
+      }
+    }
+
+    ctl_half = false;
+    if (!std::ranges::all_of(sources, [](const auto& entry) {
+          return entry.second->type == core::GgmlType::kF32;
+        }))
       return;
-    void* d = NewRaw(t.size_bytes / 2);
-    fs::CtlWeightsK4(s, DF(t), d, static_cast<int>(t.ne[1]));
-    k4_of[t.data] = d;
-  }
-  /// BF16 copy of a BF16-exact F32 tensor on the device: the same values in
-  /// half the bytes, without reading back from the host mapping.
-  void MakeHalf(const TensorRef& t) {
-    if (t.size_bytes == 0 || half_of.count(t.data))
+    auto* flag = reinterpret_cast<unsigned*>(NewInts(1));
+    Check(hipMemsetAsync(flag, 0, sizeof(*flag), s), "controller precision");
+    for (const auto& [_, tensor] : sources)
+      fs::CheckBf16Exact(s, DF(*tensor), tensor->size_bytes / sizeof(float),
+                         flag);
+    unsigned non_exact;
+    Check(hipMemcpyAsync(&non_exact, flag, sizeof(non_exact),
+                         hipMemcpyDeviceToHost, s),
+          "controller precision");
+    Check(hipStreamSynchronize(s), "controller precision");
+    if (non_exact)
       return;
-    const std::size_t n = t.size_bytes / 4;
-    void* d = NewRaw(n * 2);
-    fs::F32ToBf16(s, DF(t), d, n);
-    half_of[t.data] = d;
+
+    const auto bind = [&](const auto& tensors, auto& copies, auto convert) {
+      for (const auto& [key, tensor] : tensors) {
+        auto* dst = NewRaw(tensor->size_bytes / 2);
+        convert(*tensor, dst);
+        copies.emplace(key, dst);
+      }
+    };
+    bind(sources, half_of, [&](const TensorRef& tensor, void* dst) {
+      fs::F32ToBf16(s, DF(tensor), dst, tensor.size_bytes / sizeof(float));
+    });
+    bind(interleaved, k4_of, [&](const TensorRef& tensor, void* dst) {
+      fs::CtlWeightsK4(s, DF(tensor), dst, static_cast<int>(tensor.ne[1]));
+    });
+    ctl_half = true;
   }
-  struct GraphKey {
+  struct DecodeStep {
     int context, rows;
     bool verify, multiple, prefetch;
-    auto operator<=>(const GraphKey&) const = default;
-    ::gufo::hip::detail::HipGraphCaptureKey Identity() const {
-      const auto modes = (unsigned(verify) << 2) | (unsigned(multiple) << 1) |
-                         unsigned(prefetch);
-      return {unsigned(context), (uint64_t(rows) << 3) | modes};
+
+    ::gufo::hip::detail::HipGraphCaptureKey Key() const {
+      const unsigned mode =
+          unsigned(verify) * 4 + unsigned(multiple) * 2 + unsigned(prefetch);
+      return {unsigned(context), std::uint64_t(rows) * 8 + mode};
     }
   };
-  std::map<GraphKey, ::gufo::hip::detail::GraphSlot> graphs;
-  bool verify_mode = false;
-  // all rows of the verification are one session's (else several sessions'
-  // rows, each run through the per-row attention kernel)
-  bool verify_one_session = true;
   float* d_vcap = nullptr;  // [48][kVerifyRows][6656] conv inputs of a step
   // device argmax and GPU linear sampler workspaces
   float* d_amax_ws = nullptr;
@@ -605,17 +618,6 @@ struct Engine::Impl {
   float* h_ls_minp = nullptr;  // pinned
   double* h_ls_u = nullptr;    // pinned
   int* h_ls_out = nullptr;     // pinned
-  /// The verification capture of slot `slot_idx` (null outside verification).
-  float* VCap(int slot_idx) const {
-    return verify_mode ? d_vcap + static_cast<std::size_t>(slot_idx) *
-                                      kConvChannels * fs::kVerifyRows
-                       : nullptr;
-  }
-  /// Each verification row's index within its session's rows (d_step's third
-  /// plane; null outside verification).
-  const int* VRows() const {
-    return verify_mode ? d_step + 2 * decode_rows : nullptr;
-  }
   float *d_cur, *d_prelude, *d_bankout, *d_msgs, *d_mixed, *d_ctl, *d_in,
       *d_g64, *d_proj, *d_sink, *d_dyn, *d_ob, *d_ao, *d_h, *d_mixf, *d_hn,
       *d_moe, *d_rlog, *d_wts8, *d_act8, *d_ws_o, *d_ws_m, *d_ws_l;
@@ -637,9 +639,7 @@ struct Engine::Impl {
   static constexpr int kSCtl = 4 * kEmbd;  // d_ctl, d_msgs
   static constexpr int kSProj = 8576;      // d_proj
   static constexpr std::size_t kMaxSplit = 256;
-  int nb = 1;  // tokens of the decode step being built
   std::vector<float*> d_blk;
-  int nblk_alloc = 0;
   int* d_ids8;
   fs::MoeGroups d_groups{};  // wide steps: pairs grouped by expert
   void* d_qa = nullptr;      // wide steps: quantized GEMV inputs
@@ -647,8 +647,6 @@ struct Engine::Impl {
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
   fs::SlotEntry* d_tbl;
-  const float* d_states[gufo::hip::residual::kAttentionMixStateSlots];
-  int d_ns = 0;
   // ---- layered prefill (spill/restore of the transient activations
   // around a yield) ----
   struct YieldRun {
@@ -659,10 +657,8 @@ struct Engine::Impl {
     std::size_t done = 0;
     std::size_t k = 1;       // next group boundary index
     std::size_t checks = 0;  // cancellation points passed
+    std::shared_ptr<float> spill;
   };
-  // The cancellable pass that is running (Ubatch), for the cancellation point
-  // inside a visit.
-  YieldRun* run = nullptr;
   /// A cancellation point. Kernels run far behind their launches (a pass is
   /// queued in a few milliseconds): the launches stay one point ahead of the
   /// device, so a cancellation stops the pass within about two points. The
@@ -687,47 +683,29 @@ struct Engine::Impl {
       throw PrefillCancelled();
     }
   }
-  // Spill the live residual blocks and message bank if another session gets
-  // the prefill workspace while this pass yields.
-  std::vector<float*> spill_buf;
-  template<class Use>
-  void ForEachLiveBuffer(Use use) {
-    std::size_t index = 0;
-    for (auto* b : {cur, prelude, bankout})
-      use(index++, b);
-    for (auto* b : blocks)
-      use(index++, b);
-    for (auto* b : bank)
-      use(index++, b);
+  std::shared_ptr<float> AcquireYieldSpill() {
+    const auto buffers = 3 + blocks.size() + std::size(bank);
+    return AcquireScratch(yield_scratch,
+                          families::decoder::CheckedMultiply(
+                              std::size_t(U) * cfg->n_embd, buffers));
   }
-  void EnsureSpill() {
-    if (!spill_buf.empty())
-      return;
-    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    std::vector<float*> next(3 + blocks.size() + std::size(bank));
-    for (auto& b : next)
-      b = NewBuf(static_cast<std::size_t>(U) * kEmbd);
-    spill_buf = std::move(next);
+
+  void CopyLiveRows(float* spill, bool restore) {
+    const auto stride = std::size_t(T) * cfg->n_embd;
+    const auto copy = [&](float* live) {
+      Check(hipMemcpyAsync(restore ? live : spill, restore ? spill : live,
+                           stride * sizeof(float), hipMemcpyDeviceToDevice, s),
+            restore ? "restore live rows" : "spill live rows");
+      spill += stride;
+    };
+    for (auto* activation : {cur, prelude, bankout})
+      copy(activation);
+    for (auto* activation : blocks)
+      copy(activation);
+    for (auto* activation : bank)
+      copy(activation);
   }
-  void Spill() {
-    EnsureSpill();
-    const auto bytes =
-        std::size_t{static_cast<unsigned>(T)} * kEmbd * sizeof(float);
-    ForEachLiveBuffer([&](std::size_t i, float* buffer) {
-      Check(hipMemcpyAsync(spill_buf[i], buffer, bytes, hipMemcpyDeviceToDevice,
-                           s),
-            "spill");
-    });
-  }
-  void Unspill() {
-    const auto bytes =
-        std::size_t{static_cast<unsigned>(T)} * kEmbd * sizeof(float);
-    ForEachLiveBuffer([&](std::size_t i, float* buffer) {
-      Check(hipMemcpyAsync(buffer, spill_buf[i], bytes, hipMemcpyDeviceToDevice,
-                           s),
-            "unspill");
-    });
-  }
+
   /// Called after every visit unit; yields at the group boundaries. `mid`:
   /// transient activations are live (inside a ubatch), so they are spilled
   /// around the yield.
@@ -746,8 +724,11 @@ struct Engine::Impl {
     while (y->k < g && (y->k * y->total + g - 1) / g <= y->done)
       ++y->k;
     const int saved_T = T, saved_pos0 = pos0, saved_nblocks = nblocks;
-    if (mid)
-      Spill();
+    if (mid) {
+      if (!y->spill)
+        y->spill = AcquireYieldSpill();
+      CopyLiveRows(y->spill.get(), false);
+    }
     // The decode graphs run on another (non-blocking) stream and share scratch
     // (expert routing, logits) with this stream: drain it before the lock is
     // released.
@@ -766,9 +747,8 @@ struct Engine::Impl {
     T = saved_T;
     pos0 = saved_pos0;
     nblocks = saved_nblocks;
-    run = y;
     if (mid) {
-      Unspill();
+      CopyLiveRows(y->spill.get(), true);
       // The dense-GEMM work items are per ubatch and shared: another session's
       // Forward replaced them.
       UploadDenseItems();
@@ -787,12 +767,7 @@ struct Engine::Impl {
     return static_cast<int*>(NewRaw(count * sizeof(int)));
   }
 
-  /// Destroys every captured decode and verification graph; later steps
-  /// capture them again.
-  void DropGraphs() { graphs.clear(); }
-
   ~Impl() {
-    DropGraphs();
     // drain copies into the pinned buffers (a step that threw before its
     // sync) before host_pinned releases them below
     runtime.Drain();
@@ -919,54 +894,7 @@ struct Engine::Impl {
   }
 
   void InitDecode() {
-    // Decode reads the router and loop-controller weights as BF16 when that
-    // loses nothing (checkpoints store them in BF16; the GGUF widens them to
-    // F32), otherwise as F32. Checked on the device so the host mapping is not
-    // faulted back in.
-    {
-      unsigned* d_non_exact = reinterpret_cast<unsigned*>(NewInts(1));
-      Check(hipMemsetAsync(d_non_exact, 0, sizeof(unsigned), s), "bf16 flag");
-      auto check_t = [&](const TensorRef& t) {
-        if (t.size_bytes == 0)
-          return;
-        if (static_cast<int>(t.type) != kk::kTF32) {
-          ctl_half = false;
-          return;
-        }
-        fs::CheckBf16Exact(s, DF(t), t.size_bytes / 4, d_non_exact);
-      };
-      for (std::uint32_t il = 0; il < cfg->n_phys && ctl_half; ++il) {
-        const LayerWeights& L = w->layers[il];
-        check_t(L.ffn_gate_inp);
-        for (const auto& c : L.loop) {
-          check_t(c.down);
-          check_t(c.gain);
-          check_t(c.forget);
-        }
-      }
-      if (ctl_half) {
-        unsigned non_exact = 0;
-        Check(hipMemcpyAsync(&non_exact, d_non_exact, sizeof(unsigned),
-                             hipMemcpyDeviceToHost, s),
-              "bf16 flag");
-        Check(hipStreamSynchronize(s), "bf16 flag");
-        if (non_exact != 0)
-          ctl_half = false;
-      }
-    }
-    if (ctl_half) {
-      for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
-        const LayerWeights& L = w->layers[il];
-        MakeHalf(L.ffn_gate_inp);
-        for (const auto& c : L.loop) {
-          MakeHalf(c.down);
-          MakeHalf(c.gain);
-          MakeHalf(c.forget);
-          MakeK4(c.gain);
-          MakeK4(c.forget);
-        }
-      }
-    }
+    BindControllers();
     Check(runtime.Open(hipStreamNonBlocking, true), "execution streams");
     for (hipEvent_t* e : {&ev_visit[0], &ev_visit[1]})
       Check(hipEventCreateWithFlags(e, hipEventDisableTiming), "event");
@@ -1020,7 +948,6 @@ struct Engine::Impl {
     Check(host_pinned.Allocate(&h_ls_u, B * sizeof(double)), "pinned");
     Check(host_pinned.Allocate(&h_ls_out, B * sizeof(int)), "pinned");
     Check(hipMemset(d_counter, 0, B * 4), "counter");
-    const int ff = static_cast<int>(cfg->n_ff_expert);
     const fs::DecodePlan plan = PlanOf(*w);
     lf.resize(cfg->n_phys);
     for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
@@ -1074,35 +1001,32 @@ struct Engine::Impl {
     }
     Check(hipStreamSynchronize(s), "init decode weights");
     head_matrix.Bind(w->output, D(w->output));
-    if (std::ranges::any_of(lf, [](const LayerFast& f) {
-          return f.bproj || f.boproj || f.bmoe;
-        })) {
-      const auto nt = static_cast<std::size_t>(pf_terms);
-      const auto u = static_cast<std::size_t>(U);
-      p_bpl = NewRaw(nt * u * kQ * 2);
-      if (std::ranges::any_of(lf, [](const LayerFast& f) { return f.bproj; })) {
-        p_bpl_k = NewRaw(nt * u * kEmbd * 2);
-        p_bpl_v = NewRaw(nt * u * kEmbd * 2);
-      }
-      if (std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; }))
-        p_apl = NewRaw(nt * u * cfg->n_expert_used * cfg->n_ff_expert * 2);
-    }
     batch_ok = plan.batch_capable;
-    // The generic expert kernels stage F32 gate/up and activation rows: a whole
-    // ubatch of pairs when a layer's prefill takes them, else only a decode
-    // step's (the BF16 / MXFP8 decode experts take up to decode_rows
-    // rows, their prefill runs through the WMMA planes).
-    const bool generic_moe = std::ranges::any_of(
-        lf, [](const LayerFast& f) { return f.moe < 0 && !f.bmoe; });
-    const bool bf16_moe =
-        std::ranges::any_of(lf, [](const LayerFast& f) { return f.bmoe; });
-    const auto rows = generic_moe ? std::size_t(U)
-                      : bf16_moe  ? std::size_t(decode_rows)
-                                  : 1;
-    const std::size_t pairs = rows * cfg->n_expert_used;
-    gu = NewBuf(pairs * 2 * static_cast<std::size_t>(ff));
-    act = NewBuf(pairs * static_cast<std::size_t>(ff));
-    moe = NewBuf((generic_moe ? static_cast<std::size_t>(U) : 1) * kEmbd);
+    const auto has = [&](auto predicate) {
+      return std::ranges::any_of(lf, predicate);
+    };
+    const bool half_experts = has(&LayerFast::bmoe);
+    const bool half_inputs = has(&LayerFast::bproj);
+    const bool generic =
+        has([](const LayerFast& f) { return f.moe < 0 && !f.bmoe; });
+    const auto pass_rows = std::size_t(U);
+    const auto declare_tail = [&](families::decoder::Workspace& slots) {
+      const auto half_planes = std::size_t(pf_terms) * sizeof(__half);
+      if (half_experts || half_inputs || has(&LayerFast::boproj))
+        slots(p_bpl, half_planes * kQ);
+      if (half_inputs)
+        slots.Rows(half_planes * cfg->n_embd, p_bpl_k, p_bpl_v);
+      if (half_experts)
+        slots(p_apl, half_planes * cfg->n_expert_used * cfg->n_ff_expert);
+
+      const auto rows = generic ? pass_rows : half_experts ? B : 1;
+      const auto intermediate = rows * cfg->n_expert_used * cfg->n_ff_expert;
+      slots.Elements(gu, 2 * intermediate);
+      slots.Elements(act, intermediate);
+      slots.Elements(moe, (generic ? pass_rows : 1) * cfg->n_embd);
+    };
+    families::decoder::Workspace::AllocateRows(
+        pass_rows, declare_tail, [&](std::size_t n) { return NewRaw(n); });
   }
 
   // ---- helpers ----
@@ -1158,9 +1082,11 @@ struct Engine::Impl {
     const LayerFast& F;
     const VisitOperands& visit;
     const float* msg;
+    const float* msg_inv;
     bool keep_kv, half_output;
     const LoraSpan table;
     std::span<const UbatchCheckpoint> checkpoints;
+    YieldRun* yield;
 
     float* history() const { return cache.conv; }
     unsigned input_index(unsigned j) const { return visit.ni == 3 ? j : 0; }
@@ -1203,9 +1129,8 @@ struct Engine::Impl {
         if (!job.x)
           job.x = e.cur;
         job.msg = e.MessageRows().Stream(msg, stream);
-        job.minv = e.msg_inv
-                       ? e.msg_inv + static_cast<std::size_t>(stream) * e.T
-                       : nullptr;
+        job.minv = msg_inv ? msg_inv + static_cast<std::size_t>(stream) * e.T
+                           : nullptr;
         job.xinv = e.xinv + static_cast<std::size_t>(source) * e.T;
         if constexpr (Fuse) {
           job.nw = Ffn ? visit.norms[1].w[0] : visit.norm[j];
@@ -1359,7 +1284,7 @@ struct Engine::Impl {
     }
     void cancel() {
       if (e.T > kMidVisitCancelTokens)
-        e.CancelPoint(e.run);
+        e.CancelPoint(yield);
     }
     void ffn_mix() {
       auto m = mix_job(L.ffn_res_query);
@@ -1497,9 +1422,9 @@ struct Engine::Impl {
   // Per-visit operands over stable decode scratch. The step supplies only
   // row extents, session tables, KV context and verification destinations.
   struct DecodeProgram {
-    std::vector<core::plan::BoundLaunch> launches;
-    std::vector<std::vector<core::plan::BoundLaunch>> experts, adapted_experts;
-    std::vector<core::plan::BoundLaunch> head, adapted_head;
+    core::plan::BlockProgram trunk;
+    std::vector<core::plan::BlockProgram> experts, adapted_experts;
+    core::plan::BlockProgram head, adapted_head;
   };
   std::map<DecodeShape, DecodeProgram> decode_plans;
   unsigned decode_mask{};
@@ -1699,8 +1624,19 @@ struct Engine::Impl {
     Impl& e;
     const DecodeProgram& p;
     std::span<const VisitOperands> visits;
-    int ctx, begin, n;
-    int prelude_n{};
+    const DecodeStep& step;
+    int n, begin{};
+    int prelude_n{}, state_count{}, blocks_used{};
+    const float* states[gufo::hip::residual::kAttentionMixStateSlots]{};
+
+    float* ConvCapture(unsigned slot) const {
+      return step.verify ? e.d_vcap + std::size_t(slot) * kConvChannels *
+                                          fs::kVerifyRows
+                         : nullptr;
+    }
+    const int* VerifyRows() const {
+      return step.verify ? e.d_step + 2 * e.decode_rows : nullptr;
+    }
     bool partials{};
     fs::ConvResidArgs deferred{};
     bool pending{};
@@ -1714,57 +1650,55 @@ struct Engine::Impl {
     int vocab() const { return static_cast<int>(e.cfg->n_vocab_text); }
     void Embed() {
       kk::EmbedRows(stream(), static_cast<int>(e.w->token_embd.type),
-                    e.D(e.w->token_embd), kEmbd, e.d_step, e.nb, e.d_cur,
+                    e.D(e.w->token_embd), kEmbd, e.d_step, step.rows, e.d_cur,
                     kEmbd);
     }
     void EmbedNorm() {
       kk::RmsNorm(stream(), e.d_cur, kEmbd, e.DF(e.w->token_embd_norm), e.d_cur,
-                  kEmbd, kEmbd, e.nb, e.cfg->rms_eps);
+                  kEmbd, kEmbd, step.rows, e.cfg->rms_eps);
     }
     void Flush() {
-      fs::ConvResid(stream(), deferred, e.nb);
+      fs::ConvResid(stream(), deferred, step.rows);
       pending = false;
     }
     void copy(float* dst, const float* src) {
-      Check(hipMemcpyAsync(dst, src, std::size_t(e.nb) * kEmbd * sizeof(float),
+      Check(hipMemcpyAsync(dst, src,
+                           std::size_t(step.rows) * kEmbd * sizeof(float),
                            hipMemcpyDeviceToDevice, stream()),
             "decode bank");
     }
     void SavePrelude() {
       copy(e.d_prelude, e.d_cur);
-      prelude_n = e.d_ns;
+      prelude_n = state_count;
     }
     void SaveBank() { copy(e.d_bankout, e.d_cur); }
     void RestorePrelude() { copy(e.d_cur, e.d_prelude); }
     void Messages() {
       fs::MixJob m{};
-      for (int j = prelude_n + 1; j < e.d_ns; ++j)
-        m.st[m.n++] = e.d_states[j];
+      for (int j = prelude_n + 1; j < state_count; ++j)
+        m.st[m.n++] = states[j];
       m.st[m.n++] = e.d_bankout;
       m.query = e.msgq_all;
       m.out = e.d_msgs;
-      m.ntok = e.nb;
+      m.ntok = step.rows;
       m.nq = 4 * e.cfg->CoreLen();
       fs::Mix(stream(), m, e.cfg->rms_eps);
-      e.d_ns = prelude_n;
+      state_count = prelude_n;
     }
-    bool issued_touch{};
     void Touch(const Op& op) {
-      if (std::exchange(issued_touch, true))
-        Check(e.runtime.prefetch.Fork(e.ds), "lane fork");
       fs::TouchN(e.runtime.prefetch.stream(), V(op).prefetch[op.shape.cols],
                  kPrefetchBlocks);
     }
     void mix(const float* query, float* out, int nq, const float* const* norm,
              int stride) {
       fs::MixJob m{};
-      for (int j = 0; j < e.d_ns; ++j)
-        m.st[m.n++] = e.d_states[j];
+      for (int j = 0; j < state_count; ++j)
+        m.st[m.n++] = states[j];
       m.st[m.n++] = e.d_cur;
       m.query = query;
       m.out = out;
       m.nq = nq;
-      m.ntok = e.nb;
+      m.ntok = step.rows;
       m.ostride = stride;
       if (norm)
         for (int j = 0; j < nq; ++j)
@@ -1782,34 +1716,35 @@ struct Engine::Impl {
           v.global ? 3 : 1, v.loop ? nullptr : v.norm, kSIn);
     }
     void CaptureVisit(const Op& op) {
-      e.CaptureFeature(stream(), e.d_cur, e.nb, DraftTap(V(op).slot), e.d_feat);
+      e.CaptureFeature(stream(), e.d_cur, step.rows, DraftTap(V(op).slot),
+                       e.d_feat);
     }
     template<int Side>
     void control(const Op& op) {
-      fs::CtlGate(stream(), V(op).controller[Side], e.cfg->rms_eps, e.nb);
+      fs::CtlGate(stream(), V(op).controller[Side], e.cfg->rms_eps, step.rows);
     }
     template<int Side>
     void control_norm(const Op& op) {
       const auto& v = V(op);
       fs::CtlApplyRms(stream(), v.controller[Side], v.norms[Side],
-                      e.cfg->rms_eps, e.nb);
+                      e.cfg->rms_eps, step.rows);
     }
     void AttentionNorm(const Op& op) {
-      fs::Rms(stream(), V(op).norms[0], e.cfg->rms_eps, e.nb);
+      fs::Rms(stream(), V(op).norms[0], e.cfg->rms_eps, step.rows);
     }
     void QuantInputs(const Op& op) {
-      fs::QuantRows(stream(), kEmbd, e.d_in, V(op).ni, kSIn, e.nb, e.d_qa,
+      fs::QuantRows(stream(), kEmbd, e.d_in, V(op).ni, kSIn, step.rows, e.d_qa,
                     e.d_qs);
     }
     void ProjectMma(const Op& op) {
       const auto& v = V(op);
-      fs::ProjMma(stream(), v.q8, kEmbd, e.d_qa, e.d_qs, v.ni, e.d_proj, e.nb,
-                  kSIn, kSProj, e.d_in);
+      fs::ProjMma(stream(), v.q8, kEmbd, e.d_qa, e.d_qs, v.ni, e.d_proj,
+                  step.rows, kSIn, kSProj, e.d_in);
     }
 
     void ProjectQ8(const Op& op) {
       const auto& v = V(op);
-      DecodeTiles(e.nb, [&](auto off, int count) {
+      DecodeTiles(step.rows, [&](auto off, int count) {
         auto pc = v.q8;
         for (int j = 0; j < pc.tn; ++j)
           pc.ty[j] += off * pc.tys[j];
@@ -1819,7 +1754,7 @@ struct Engine::Impl {
     }
     void ProjectBf16(const Op& op) {
       auto g = V(op).bf16;
-      g.nb = e.nb;
+      g.nb = step.rows;
       fs::GemvBf16(stream(), g);
     }
     void ProjectMatrix(const Op& op) {
@@ -1831,13 +1766,13 @@ struct Engine::Impl {
     }
     void InputTerms(const Op& op) {
       const auto& v = V(op);
-      e.Project(e.lf[op.layer].inputs, stream(), e.DPass(), kSIn, e.nb,
+      e.Project(e.lf[op.layer].inputs, stream(), e.DPass(), kSIn, step.rows,
                 {{v.x[0], v.y[0], kSProj},
                  {v.x[1], v.y[1], kSProj},
                  {v.x[3], v.y[3], kSProj},
                  {v.x[4], v.y[4], kSProj}});
     }
-    void Tiny(const Op& op) { fs::Tiny(stream(), V(op).tiny, e.nb); }
+    void Tiny(const Op& op) { fs::Tiny(stream(), V(op).tiny, step.rows); }
     void TinyMatrix(const Op& op) {
       const auto j = op.shape.cols;
       const auto& t = V(op).tiny;
@@ -1846,32 +1781,32 @@ struct Engine::Impl {
     }
     fs::KvPrepArgs kv(const VisitOperands& v) const {
       auto a = v.kv;
-      a.cap = e.VCap(v.slot);
-      a.ri = e.VRows();
+      a.cap = ConvCapture(v.slot);
+      a.ri = VerifyRows();
       return a;
     }
     fs::AttnArgs attention(const VisitOperands& v) const {
       auto a = v.attn;
-      a.chunk = v.global ? std::max(std::clamp(ctx / 32, 128, 2048),
-                                    (ctx / 256 + 63) / 64 * 64)
+      a.chunk = v.global ? std::max(std::clamp(step.context / 32, 128, 2048),
+                                    (step.context / 256 + 63) / 64 * 64)
                          : 128;
-      a.nsplit = v.global ? (ctx + a.chunk - 1) / a.chunk : 8;
+      a.nsplit = v.global ? (step.context + a.chunk - 1) / a.chunk : 8;
       return a;
     }
-    void PrepareKv(const Op& op) { fs::KvPrep(stream(), kv(V(op)), e.nb); }
+    void PrepareKv(const Op& op) { fs::KvPrep(stream(), kv(V(op)), step.rows); }
     void FlushKv(const Op& op) {
       const auto& k = V(op).kv;
-      fs::KvarnFlushRows(stream(), k.slot, k.pos, e.nb, k.slot_stride,
+      fs::KvarnFlushRows(stream(), k.slot, k.pos, step.rows, k.slot_stride,
                          e.eng->kvarn_, e.kvarn_staging);
     }
     void KvAttention(const Op& op) {
       const auto& v = V(op);
-      fs::KvAttnDecode(stream(), kv(v), attention(v), e.nb);
+      fs::KvAttnDecode(stream(), kv(v), attention(v), step.rows);
     }
     template<bool Kvarn, TileRange Range>
     void attend(const Op& op) {
       const auto aa = attention(V(op));
-      DecodeTiles<Range>(e.nb, [&](auto off, int count) {
+      DecodeTiles<Range>(step.rows, [&](auto off, int count) {
         auto a = aa;
         a.slot += off * e.cfg->Decoder().Visits();
         a.pos += off;
@@ -1889,23 +1824,24 @@ struct Engine::Impl {
       });
     }
     void QuantOutput() {
-      fs::QuantRows(stream(), kQ, e.d_ob, 1, kQ, e.nb, e.d_qa, e.d_qs);
+      fs::QuantRows(stream(), kQ, e.d_ob, 1, kQ, step.rows, e.d_qa, e.d_qs);
     }
     void OutputMma(const Op& op) {
       fs::GemvMma(stream(), kQ, e.D(L(op).attn_output), e.d_qa, e.d_qs, e.d_ao,
-                  kEmbd, 0.f, e.nb);
+                  kEmbd, 0.f, step.rows);
     }
     void OutputQ8(const Op& op) {
-      DecodeTiles(e.nb, [&](auto off, int count) {
+      DecodeTiles(step.rows, [&](auto off, int count) {
         fs::GemvQ8(stream(), kQ, e.D(L(op).attn_output), e.d_ob + off * kQ,
                    e.d_ao + off * kEmbd, kEmbd, 0.f, count);
       });
     }
     void OutputMatrix(const Op& op) {
-      e.lf[op.layer].dense[8].Run(stream(), e.d_ob, kQ, e.d_ao, kEmbd, e.nb);
+      e.lf[op.layer].dense[8].Run(stream(), e.d_ob, kQ, e.d_ao, kEmbd,
+                                  step.rows);
     }
     void OutputTerms(const Op& op) {
-      e.Project(e.lf[op.layer].output, stream(), e.DPass(), kQ, e.nb,
+      e.Project(e.lf[op.layer].output, stream(), e.DPass(), kQ, step.rows,
                 {{e.d_ob, e.d_ao, kEmbd}});
     }
     void residual(const Op& op, bool ffn) {
@@ -1920,13 +1856,13 @@ struct Engine::Impl {
       deferred.conv_off = ffn ? kConvOffFfn : kConvOffAttn;
       deferred.scale = 1.f / std::sqrt(5.f);
       deferred.cur = e.d_cur;
-      deferred.cap = e.VCap(v.slot);
-      deferred.ri = e.VRows();
+      deferred.cap = ConvCapture(v.slot);
+      deferred.ri = VerifyRows();
       if (!ffn && v.starts_group) {
-        if (e.nblk_alloc >= int(std::size(e.d_blk)))
+        if (blocks_used >= int(std::size(e.d_blk)))
           throw std::runtime_error("inkling2: too many blocks");
-        deferred.blk = e.d_blk[e.nblk_alloc++];
-        e.d_states[e.d_ns++] = deferred.blk;
+        deferred.blk = e.d_blk[blocks_used++];
+        states[state_count++] = deferred.blk;
       }
       pending = true;
     }
@@ -1942,8 +1878,8 @@ struct Engine::Impl {
       partials = e.lf[op.layer].moe >= 0;
       fs::Router(stream(), e.HW(l.ffn_gate_inp), e.DF(l.exp_probs_b), e.d_h,
                  e.d_rlog, e.d_counter, e.d_ids8, e.d_wts8,
-                 e.cfg->expert_weights_scale, e.nb, experts(), e.cfg->n_embd,
-                 e.cfg->n_expert_used, e.ctl_half);
+                 e.cfg->expert_weights_scale, step.rows, experts(),
+                 e.cfg->n_embd, e.cfg->n_expert_used, e.ctl_half);
     }
     void SaveResidual(const Op& op) { residual(op, true); }
     families::decoder::ExpertOperands expert_rows() const {
@@ -2017,13 +1953,13 @@ struct Engine::Impl {
           (e.decode_sessions.empty() ||
            std::ranges::any_of(e.decode_sessions,
                                [&](const Session* ss) { return !split(*ss); }));
-      e.VisitRows(split, [&](int start, int count, bool adapted) {
+      e.VisitRows(step.rows, split, [&](int start, int count, bool adapted) {
         begin = start;
         n = count;
         run(adapted ? p.adapted_experts[op.layer] : p.experts[op.layer]);
       });
       begin = 0;
-      n = e.nb;
+      n = step.rows;
     }
     void AdaptedExperts(const Op& op) {
       e.ExpertProjections(stream(), L(op), e.lf[op.layer], expert_rows().input,
@@ -2053,10 +1989,10 @@ struct Engine::Impl {
     }
     void OutputNorm() {
       kk::RmsNorm(stream(), e.d_mixf, kEmbd, e.DF(e.w->output_norm), e.d_hn,
-                  kEmbd, kEmbd, e.nb, e.cfg->rms_eps);
+                  kEmbd, kEmbd, step.rows, e.cfg->rms_eps);
     }
     void CaptureOutput() {
-      e.CaptureFeature(stream(), e.d_hn, e.nb, 3, e.d_feat);
+      e.CaptureFeature(stream(), e.d_hn, step.rows, 3, e.d_feat);
     }
     const float* hx() const { return e.d_hn + std::size_t(begin) * kEmbd; }
     float* hy() const { return e.logits_d + std::size_t(begin) * vocab(); }
@@ -2099,15 +2035,16 @@ struct Engine::Impl {
                 {{hx(), hy(), vocab(), vocab()}}, {}, begin);
     }
     void HeadRuns() {
-      e.VisitRows([](const Session& ss) { return ss.head_term_; },
-                  [&](int start, int count, bool split) {
-                    begin = start;
-                    n = count;
-                    run(split ? p.adapted_head : p.head);
-                  });
+      e.VisitRows(
+          step.rows, [](const Session& ss) { return ss.head_term_; },
+          [&](int start, int count, bool split) {
+            begin = start;
+            n = count;
+            run(split ? p.adapted_head : p.head);
+          });
     }
-    void run(std::span<const core::plan::BoundLaunch> list) {
-      if (!core::plan::ExecutePlan(list, this))
+    void run(const core::plan::BlockProgram& program) {
+      if (!core::plan::ExecutePlan(program.launches(), this))
         throw std::runtime_error(
             "inkling2: decode family rejected its prepared geometry");
     }
@@ -2115,7 +2052,7 @@ struct Engine::Impl {
   void PrepareDecodePlans() {
     using namespace core::plan;
     using F = DecodeFrame;
-    const KernelTable kernels{
+    const BlockTable kernels{
         {"AdaptedExperts", FamilyKernel<&F::AdaptedExperts>},
         {"AttentionNorm", FamilyKernel<&F::AttentionNorm>},
         {"Bf16ExpertDown",
@@ -2210,16 +2147,17 @@ struct Engine::Impl {
           if (!added)
             continue;
           auto& program = it->second;
-          program.launches = BuildPlan(
-              DecodeLaunchList(*cfg, format, sites, key, IsKvarn(eng->kv_),
-                               bool(dsp), !head_terms.empty()),
+          program.trunk = BlockProgram(
+              {DecodeLaunchList(*cfg, format, sites, key, IsKvarn(eng->kv_),
+                                bool(dsp), !head_terms.empty()),
+               {}},
               kernels);
           program.experts.resize(sites.size());
           program.adapted_experts.resize(sites.size());
           for (unsigned i = 0; i < sites.size(); ++i)
             if (sites[i].experts) {
-              program.experts[i] =
-                  BuildPlan(DecodeExperts(format.layer[i], key, i, 0), kernels);
+              program.experts[i] = BlockProgram(
+                  {DecodeExperts(format.layer[i], key, i, 0), {}}, kernels);
               const Buffer x{"expert_input"},
                   ids{"expert_ids", 0, Format::kI32}, out{"expert_output"},
                   partials{"partials"};
@@ -2231,28 +2169,27 @@ struct Engine::Impl {
                 adapted.outputs.push_back(partials);
               }
               program.adapted_experts[i] =
-                  BuildPlan(std::move(adapted), kernels);
+                  BlockProgram({std::move(adapted), {}}, kernels);
             }
           if (!head_terms.empty()) {
-            program.head =
-                BuildPlan(DecodeHead(format, key, cfg->n_phys, false), kernels);
-            program.adapted_head =
-                BuildPlan(DecodeHead(format, key, cfg->n_phys, true), kernels);
+            program.head = BlockProgram(
+                {DecodeHead(format, key, cfg->n_phys, false), {}}, kernels);
+            program.adapted_head = BlockProgram(
+                {DecodeHead(format, key, cfg->n_phys, true), {}}, kernels);
           }
         }
     decode_plans.swap(plans);
     decode_mask = mask;
   }
-  // Graph capture and eager decode enqueue exactly the same bound launches.
-  void RunDecodePlan(int bucket_ctx) {
-    const auto& p = decode_plans.at(
-        DecodeShape::Of(nb, verify_mode, verify_one_session, decode_prefetch,
-                        bucket_ctx, decode_mask));
+  void RunDecodePlan(const DecodeStep& step) {
+    const auto shape =
+        DecodeShape::Of(step.rows, step.verify, !step.multiple, step.prefetch,
+                        step.context, decode_mask);
+    const auto& program = decode_plans.at(shape);
     const auto programs = prefill.load();
-    DecodeFrame frame{*this, p, programs->visits, bucket_ctx, 0, nb};
-    nblk_alloc = 0;
-    d_ns = 0;
-    if (!runtime.RunOn(ds, runtime.prefetch, p.launches, &frame, Check))
+    DecodeFrame frame{*this, program, programs->visits, step, step.rows};
+    if (!runtime.RunOn(ds, runtime.prefetch, program.trunk.launches(), &frame,
+                       Check))
       throw std::runtime_error(
           "inkling2: decode family rejected its prepared geometry");
   }
@@ -2265,39 +2202,30 @@ struct Engine::Impl {
     return c;
   }
 
-  /// Captures the decode step of the current `nb` and `ctx` into a graph.
-  void RunDecodeGraph(GraphKey key) {
-    if (decode_sessions.empty()) {
-      auto [it, inserted] = graphs.try_emplace(key);
-      auto& graph = it->second;
-      if (inserted) {
-        // Checkpoint and vision copies must wait during capture. The cached
-        // empty entry makes failed captures use the eager plan thereafter.
-        const std::unique_lock gate(CaptureGate());
-        try {
-          (void)runtime.TryCapture(graph, key.Identity(),
-                                   [&] { RunDecodePlan(key.context); });
-        } catch (const std::exception&) {
-          // A capture can reject a launch which is legal on the eager stream.
-        }
-        (void)hipGetLastError();
-        if (!graph.IsCaptured())
-          std::fprintf(stderr,
-                       "inkling2: decode graph capture failed for context "
-                       "bucket %d, width %d; those steps run without a graph\n",
-                       key.context, key.rows);
-      }
-      if (graph.IsCaptured()) {
-        if (!runtime.Replay(graph, key.Identity()))
-          throw std::runtime_error("inkling2: graph launch failed");
-        return;
-      }
+  void RunDecode(const DecodeStep& step) {
+    const auto run = [&] { RunDecodePlan(step); };
+    if (!decode_sessions.empty()) {
+      run();
+      return;
     }
-    RunDecodePlan(key.context);
+    const auto key = step.Key();
+    const auto capture = [&](auto& slot) {
+      const std::unique_lock gate(CaptureGate());
+      try {
+        (void)runtime.TryCapture(slot, key, run);
+      } catch (const std::exception&) {
+        // A launch on the eager queue can still succeed after capture fails.
+      }
+      (void)hipGetLastError();
+      if (!slot.IsCaptured())
+        std::fprintf(stderr,
+                     "inkling2: using eager decode for context %d, width %d\n",
+                     step.context, step.rows);
+    };
+    if (!runtime.RunCachedGraph(key, capture, run))
+      throw std::runtime_error("inkling2: graph launch failed");
   }
 
-  /// All 48 visits can run through the batched fast kernels (needed for nb >
-  /// 1).
   [[nodiscard]] bool BatchCapable() const { return batch_ok; }
 
   void Decode(Session& ss, std::int32_t token, std::vector<float>* out) {
@@ -2394,25 +2322,13 @@ struct Engine::Impl {
               "slot table");
       }
     }
-    nb = n;
     Check(hipMemcpyAsync(d_step, step_rows.data(),
                          ((1 + int(verifying)) * decode_rows + n) * sizeof(int),
                          hipMemcpyHostToDevice, ds),
           "step");
-    verify_mode = verifying;
-    verify_one_session = groups == 1;
-    struct Reset {
-      Impl& e;
-      ~Reset() {
-        e.verify_mode = false;
-        e.verify_one_session = true;
-      }
-    } reset{*this};
-    const LoraStep rows(*this, sessions, counts, groups);
-    const auto ctx = BucketCtx(maxpos);
-    const GraphKey key{ctx, n, verifying, verifying && groups > 1,
-                       decode_prefetch};
-    RunDecodeGraph(key);
+    const LoraStep terms(*this, sessions, counts, groups);
+    RunDecode({BucketCtx(maxpos), n, verifying, verifying && groups > 1,
+               decode_prefetch});
     return n;
   }
   struct RowOutput {
@@ -2479,7 +2395,6 @@ struct Engine::Impl {
       std::memcpy(best, h_amax, frame.n * sizeof(int));
     if (key & SampleRows)
       std::memcpy(sampled, h_ls_out, frame.n * sizeof(int));
-    nb = 1;
   }
 
   void DecodeN(Session* const* sess, const std::int32_t* tokens,
@@ -2540,11 +2455,8 @@ struct Engine::Impl {
   }
 
   using BoundList = std::vector<core::plan::BoundLaunch>;
-  struct VisitProgram {
-    BoundList ops;
-    std::size_t expert_start;
-  };
-  using PrefillCache = core::plan::PlanCache<unsigned, VisitProgram>;
+  using PrefillCache =
+      core::plan::PlanCache<unsigned, core::plan::BlockProgram>;
   struct PrefillPrograms {
     std::vector<std::unique_ptr<PrefillCache>> layers;
     std::array<core::plan::BlockProgram, 2> trunk;
@@ -2579,6 +2491,7 @@ struct Engine::Impl {
     const PrefillInputs& inputs;
     int first;
     std::span<const UbatchCheckpoint> checkpoints;
+    YieldRun* yield;
     int prelude_count{}, bank_size{};
     std::optional<PrefillLayer> frame;
     std::span<const core::plan::BoundLaunch> tail;
@@ -2631,9 +2544,10 @@ struct Engine::Impl {
       const auto [layer, history] =
           position.Bind(e.w->layers, ss.slots_.data());
       const float* msg = nullptr;
+      const float* msg_inv = nullptr;
       if (position.repeated()) {
         const auto b = (ip - e.cfg->core_start) & 1;
-        e.msg_inv = e.T >= kMsgInvTokens ? e.minv[b] : nullptr;
+        msg_inv = e.T >= kMsgInvTokens ? e.minv[b] : nullptr;
         msg = b ? e.msgs_next : e.msgs;
       }
       const auto terms =
@@ -2644,21 +2558,20 @@ struct Engine::Impl {
                            (terms.experts ? ExpertDelta : 0U);
       const auto& f = e.lf[ip];
       frame.emplace(e, *history, idx, layer, f, programs.visits[idx], msg,
-                    terms.kv, f.oproj && !terms.output, inputs.table(),
-                    checkpoints);
+                    msg_inv, terms.kv, f.oproj && !terms.output, inputs.table(),
+                    checkpoints, yield);
       const auto& program = (*programs.layers[v])[key].launches;
-      auto ops = std::span(program.ops);
-      const auto cut = std::min(program.expert_start, ops.size());
-      tail = ops.subspan(cut);
-      e.runtime.RunOn(e.s, e.runtime.projection, ops.first(cut), &frame.value(),
-                      Check);
+      tail = program.Segment(1, 2);
+      if (!e.runtime.RunOn(e.s, e.runtime.projection, program.Segment(0, 1),
+                           &frame.value(), Check))
+        throw std::runtime_error("inkling2: prefill block submission failed");
     }
     void experts() { core::plan::ExecutePlan(tail, &frame.value()); }
     void end(const core::plan::BoundLaunch& op) {
       e.Tap(op.layer, "l_out");
       const auto block = e.cfg->Decoder().At(op.layer);
       if (op.layer + 1 < e.cfg->Decoder().Visits() &&
-          e.MaybeYield(e.run, true) && block.next_message) {
+          e.MaybeYield(yield, true) && block.next_message) {
         Check(e.runtime.projection.Fork(e.s), "lane fork");
         e.PrefillMessage(block.position.layer + 1, bank_size,
                          e.T >= kMsgInvTokens);
@@ -2770,7 +2683,7 @@ struct Engine::Impl {
     using L = PrefillLayer;
     using P = PrefillPass;
     using H = PrefillHead;
-    static const KernelTable visit_kernels{
+    static const BlockTable visit_kernels{
         {"Mix", FamilyKernel<&L::mix>},
         {"MixStates", FamilyKernel<&L::mix_states<false>>},
         {"CtlNorm", FamilyKernel<&L::controller<false, true>>},
@@ -2879,7 +2792,9 @@ struct Engine::Impl {
             auto list =
                 PrefillVisitList(*w, v, f, IsKvarn(eng->kv_), !f.inputs.empty(),
                                  !f.output.empty(), key, &cut);
-            return VisitProgram{BuildPlan(std::move(list), visit_kernels), cut};
+            const auto boundary = std::min(cut, list.launches.size());
+            return BlockProgram({std::move(list), {0, boundary}},
+                                visit_kernels);
           }));
     }
     auto layout = DeclareState(pass.front());
@@ -2899,25 +2814,24 @@ struct Engine::Impl {
               std::span<UbatchCheckpoint> checkpoints, YieldRun* yr) {
     T = static_cast<int>(tok.size());
     pos0 = static_cast<int>(ss.position_);
-    run = yr;
     Check(hipMemcpyAsync(tok_d, tok.data(), tok.size() * 4,
                          hipMemcpyHostToDevice, s),
           "token copy");
     nblocks = 0;
-    PrefillPass pass{*this, ss, programs, inputs, first_idx, checkpoints};
-    runtime.RunOn(s, runtime.projection,
-                  programs.trunk[T >= kMsgInvTokens].launches(), &pass, Check);
+    PrefillPass pass{*this, ss, programs, inputs, first_idx, checkpoints, yr};
+    if (!runtime.RunOn(s, runtime.projection,
+                       programs.trunk[T >= kMsgInvTokens].launches(), &pass,
+                       Check))
+      throw std::runtime_error("inkling2: prefill trunk submission failed");
     RequireScratch();
     result_rows = 0;
-    const bool has_cps = !checkpoints.empty();
-    const bool has_at_end = has_cps && checkpoints.back().local_t == T;
-    const bool has_interior =
-        checkpoints.size() > static_cast<std::size_t>(has_at_end);
-    if (!last_ubatch && !sink && !programs.drafter && !has_cps)
+    const bool at_end = !checkpoints.empty() && checkpoints.back().local_t == T;
+    const auto interior = checkpoints.first(checkpoints.size() - at_end);
+    const bool keep_last = last_ubatch || at_end;
+    if (!keep_last && !sink && !programs.drafter && interior.empty())
       return;
 
-    // output: attention-residual mix, norm, lm head, soft cap, crop
-    const bool need_all = programs.drafter || sink || has_interior;
+    const bool need_all = programs.drafter || sink || !interior.empty();
     const int out_n = need_all ? T : 1;
     const std::size_t out_off =
         need_all ? 0 : static_cast<std::size_t>(T - 1) * kEmbd;
@@ -2925,81 +2839,66 @@ struct Engine::Impl {
                      inputs,  hn,         out_n,
                      out_off, checkpoints};
     core::plan::ExecutePlan(programs.head_input, &head);
-    if (!last_ubatch && !sink && !has_cps)
+    if (!keep_last && !sink && interior.empty())
       return;
-    const int V = static_cast<int>(cfg->n_vocab_text);
-    auto chunk = [&](const float* src_hn, int n, std::vector<float>* host) {
-      head.x = src_hn;
-      head.n = n;
-      core::plan::ExecutePlan(programs.head_output, &head);
-      host->resize(static_cast<std::size_t>(n) * V);
-      Check(hipMemcpyAsync(host->data(), logits_d, host->size() * 4,
-                           hipMemcpyDeviceToHost, s),
-            "logits copy");
-      Check(hipStreamSynchronize(s), "logits sync");
-    };
+
+    const auto width = std::size_t(cfg->n_embd);
+    const auto vocab = std::size_t(cfg->n_vocab_text);
+    const float* selected = hn;
+    int selected_count = T;
+    if (!sink) {
+      selected_count = static_cast<int>(interior.size()) + keep_last;
+      if (interior.empty()) {
+        selected = hn + (need_all ? std::size_t(T - 1) * width : 0);
+      } else {
+        // Pack the requested prefixes before reading the head's weights.
+        for (int i = 0; i < selected_count; ++i) {
+          const auto row = std::size_t(i) < interior.size()
+                               ? interior[i].local_t - 1
+                               : T - 1;
+          Check(
+              hipMemcpyAsync(mixf + i * width, hn + row * width,
+                             width * sizeof(float), hipMemcpyDeviceToDevice, s),
+              "pack checkpoint readout");
+        }
+        selected = mixf;
+      }
+    }
+
     std::vector<float> host;
-    if (sink) {
-      for (int a = 0; a < T; a += kLogitChunk) {
-        const int n = std::min(kLogitChunk, T - a);
-        chunk(hn + static_cast<std::size_t>(a) * kEmbd, n, &host);
-        sink(static_cast<std::size_t>(first_idx + a), n, host.data());
-        if (has_interior) {
-          for (auto& cp : checkpoints) {
-            const int r = cp.local_t - 1;
-            if (cp.local_t < T && r >= a && r < a + n)
-              cp.logits.assign(
-                  host.begin() + static_cast<std::ptrdiff_t>(r - a) * V,
-                  host.begin() + static_cast<std::ptrdiff_t>(r - a + 1) * V);
-          }
-        }
-        if ((last_ubatch || has_at_end) && a + n == T)
-          ss.logits_.assign(host.end() - V, host.end());
+    std::size_t next_checkpoint = 0;
+    for (int first = 0; first < selected_count; first += kLogitChunk) {
+      head.n = std::min(kLogitChunk, selected_count - first);
+      head.x = selected + first * width;
+      core::plan::ExecutePlan(programs.head_output, &head);
+      host.resize(head.n * vocab);
+      Check(hipMemcpyAsync(host.data(), logits_d, host.size() * sizeof(float),
+                           hipMemcpyDeviceToHost, s),
+            "read prefill logits");
+      Check(hipStreamSynchronize(s), "prefill readout");
+      if (sink)
+        sink(first_idx + first, head.n, host.data());
+
+      const int end = first + head.n;
+      while (next_checkpoint < interior.size()) {
+        auto& cp = interior[next_checkpoint];
+        const int row =
+            sink ? cp.local_t - 1 : static_cast<int>(next_checkpoint);
+        if (row >= end)
+          break;
+        const auto readback =
+            std::span<const float>(host).subspan((row - first) * vocab, vocab);
+        cp.logits.assign(readback.begin(), readback.end());
+        ++next_checkpoint;
+      }
+      if (keep_last && end == selected_count) {
+        if (head.n == 1 && !sink && interior.empty())
+          ss.logits_ = std::move(host);
+        else
+          ss.logits_.assign(host.end() - vocab, host.end());
+      }
+      if (sink || (keep_last && end == selected_count))
         ss.logits_stale_ = false;
-      }
-    } else if (has_interior) {
-      // Pack every interior checkpoint's final hidden row (and the ubatch end
-      // row when needed) so the LM head weights are read once.
-      std::vector<UbatchCheckpoint*> interior_ptrs;
-      int n_out = 0;
-      for (auto& cp : checkpoints) {
-        if (cp.local_t < T) {
-          Check(hipMemcpyAsync(
-                    mixf + static_cast<std::size_t>(n_out) * kEmbd,
-                    hn + static_cast<std::size_t>(cp.local_t - 1) * kEmbd,
-                    kEmbd * sizeof(float), hipMemcpyDeviceToDevice, s),
-                "cp hn copy");
-          interior_ptrs.push_back(&cp);
-          ++n_out;
-        }
-      }
-      const bool need_end = last_ubatch || has_at_end;
-      if (need_end) {
-        Check(hipMemcpyAsync(mixf + static_cast<std::size_t>(n_out) * kEmbd,
-                             hn + static_cast<std::size_t>(T - 1) * kEmbd,
-                             kEmbd * sizeof(float), hipMemcpyDeviceToDevice, s),
-              "cp end hn copy");
-        ++n_out;
-      }
-      for (int first = 0; first < n_out; first += kLogitChunk) {
-        const int count = std::min(kLogitChunk, n_out - first);
-        chunk(mixf + static_cast<std::size_t>(first) * kEmbd, count, &host);
-        for (int i = 0; i < count; ++i) {
-          const auto row = static_cast<std::size_t>(first + i);
-          const auto begin = host.begin() + std::ptrdiff_t{i} * V;
-          if (row < interior_ptrs.size()) {
-            interior_ptrs[row]->logits.assign(begin, begin + V);
-          } else {
-            ss.logits_.assign(begin, begin + V);
-            ss.logits_stale_ = false;
-          }
-        }
-      }
-    } else {
-      chunk(hn + static_cast<std::size_t>(need_all ? T - 1 : 0) * kEmbd, 1,
-            &host);
-      ss.logits_ = std::move(host);
-      ss.logits_stale_ = false;
     }
   }
 };
@@ -3126,8 +3025,8 @@ void Engine::CalibrateDecodePrefetch() {
   // A tie keeps the plain layout. Drop only the losing layout's graph so the
   // winning short-context graph stays ready.
   I.decode_prefetch = best[1] < best[0];
-  const Impl::GraphKey lose_key{2048, 1, false, false, !I.decode_prefetch};
-  I.graphs.erase(lose_key);
+  const Impl::DecodeStep loser{2048, 1, false, false, !I.decode_prefetch};
+  I.runtime.DropCachedGraph(loser.Key());
   std::fprintf(stderr,
                "inkling2: decode weight prefetch %s (step %.2f ms with it, "
                "%.2f ms without)\n",
@@ -3593,9 +3492,10 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   auto d = Drafter::Open(path, t, error, precision, requested);
   if (!d)
     return false;
-  (void)I.AcquirePrefillScratch(std::size_t{ubatch_} * Drafter::kFeatureFloats);
+  (void)I.AcquireScratch(I.prefill_scratch,
+                         std::size_t{ubatch_} * Drafter::kFeatureFloats);
   // the decode graphs gain the feature copies: capture them again
-  I.DropGraphs();
+  I.runtime.DropCachedGraphs();
   auto old_drafter = std::move(I.dsp);
   I.dsp = std::move(d);
   try {
@@ -3668,7 +3568,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
     }
     I.lora->DescribeCapacity(capacities_);
     capacities_.weights.Add(I.lora->WeightBytes());
-    I.DropGraphs();
+    I.runtime.DropCachedGraphs();
     return true;
   } catch (const std::exception& e) {
     if (error)
@@ -3804,7 +3704,7 @@ void Engine::Decode(Session& s, std::int32_t token) {
 
 void Engine::ReserveYieldSpill() {
   const std::lock_guard<std::mutex> lock(mutex_);
-  impl_->EnsureSpill();
+  (void)impl_->AcquireYieldSpill();
 }
 
 void Engine::Synchronize() {
@@ -3859,8 +3759,9 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   const auto programs = impl_->prefill.load();
   Impl::PrefillInputs inputs{
       s.lora_words_, programs->drafter
-                         ? impl_->AcquirePrefillScratch(std::size_t{ubatch_} *
-                                                        Drafter::kFeatureFloats)
+                         ? impl_->AcquireScratch(
+                               impl_->prefill_scratch,
+                               std::size_t{ubatch_} * Drafter::kFeatureFloats)
                          : nullptr};
   inputs.layout = s.term_layout_;
   inputs.rows = rows;
@@ -3891,7 +3792,8 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
       const auto conv_floats = impl_->CheckpointConvFloats();
       const auto draft_floats = programs->drafter ? kEmbd : 0;
       const auto stride = conv_floats + draft_floats;
-      const auto journal = impl_->AcquirePrefillScratch(n_interior * stride);
+      const auto journal =
+          impl_->AcquireScratch(impl_->prefill_scratch, n_interior * stride);
       for (std::size_t i = 0; i < n_interior; ++i) {
         auto& cp = u_cps[i];
         cp.conv = journal.get() + i * stride;

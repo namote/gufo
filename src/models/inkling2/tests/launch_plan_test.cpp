@@ -1,5 +1,6 @@
 #include "src/models/inkling2/launch_plan.hpp"
 
+#include "src/core/text/block_program.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
@@ -10,13 +11,17 @@ namespace ink = gufo::models::inkling2;
 using namespace gufo::core::plan;
 using gufo::test::operator""_op;
 using Names = std::vector<gufo::test::TestKernel>;
-void CheckOrder(LaunchList list, const Names& expected, unsigned windows = 0) {
-  const auto program =
-      BuildPlan(std::move(list), KernelTable(expected.begin(), expected.end()));
+void CheckOrder(LaunchList list, const Names& expected, unsigned windows = 0,
+                std::size_t split = std::dynamic_extent) {
+  BlockTable kernels;
+  for (const auto& [name, kernel] : expected)
+    kernels.try_emplace(name, kernel);
+  const auto cut = std::min(split, list.launches.size());
+  const BlockProgram program({std::move(list), {0, cut}}, kernels);
   gufo::test::KernelTrace trace;
   unsigned forks = 0, joins = 0;
   if (!ExecutePlan(
-          program, &trace,
+          program.Segment(0, 1), &trace,
           [&] {
             ++forks;
             return true;
@@ -25,7 +30,8 @@ void CheckOrder(LaunchList list, const Names& expected, unsigned windows = 0) {
             ++joins;
             return true;
           }) ||
-      forks != windows || joins != windows ||
+      !ExecutePlan(program.Segment(1, 2), &trace) || forks != windows ||
+      joins != windows ||
       !std::ranges::equal(trace, expected, {}, std::identity{},
                           &gufo::test::TestKernel::first))
     throw std::logic_error("unexpected Inkling launch sequence");
@@ -209,7 +215,7 @@ void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
     const Buffer kv{"kv", slot, Format::kF16};
     if (std::ranges::find(list.outputs, kv) == list.outputs.end())
       throw std::logic_error("wrong KV history slot");
-    CheckOrder(std::move(list), expected, q8);
+    CheckOrder(std::move(list), expected, q8, split_at);
   }
   auto outer = ink::PrefillPassList(c, true, rows >= 1024);
   for (const auto& op : outer.launches) {

@@ -53,12 +53,14 @@ inline void CheckDecodeLaunches() {
                                           attached, false);
         gufo::test::KernelTrace expected;
         unsigned layer = 0, slot = 0;
+        int expected_forks = 0;
         auto expect = [&](std::initializer_list<gufo::test::TestKernel> ops) {
           for (auto family : ops) {
             const auto& op = list.launches.at(expected.size());
             if (op.layer != layer || op.shape.range != slot)
               throw std::runtime_error("decode visit bindings");
             if (family.first.starts_with("Touch")) {
+              ++expected_forks;
               const auto weight = family.first == "TouchProjection" ? 0U
                                   : family.first == "TouchOutput"   ? 1U
                                                                     : 2U;
@@ -158,7 +160,8 @@ inline void CheckDecodeLaunches() {
               ++joins;
               return true;
             });
-        if (trace != expected || forks != int(attached) || forks != joins)
+        if (trace != expected || forks != expected_forks ||
+            joins != int(attached))
           throw std::runtime_error(
               "decode launch order or prefetch synchronization");
         std::vector<unsigned> captures(c.Decoder().Visits());

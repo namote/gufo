@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/side_lane.hpp"
@@ -88,6 +90,7 @@ public:
   }
   // Open, Close and Swap require exclusive use of the execution domain.
   hipError_t Close() noexcept {
+    DropCachedGraphs();
     programs_.reset();
     snapshot_memory_.reset();
     transfers_.reset();
@@ -102,6 +105,7 @@ public:
         (void)hipStreamSynchronize(lane);
   }
   void Swap(DecoderExecutor& other) noexcept {
+    graphs_.swap(other.graphs_);
     programs_.swap(other.programs_);
     std::swap(stream, other.stream);
     projection.Swap(other.projection);
@@ -257,6 +261,23 @@ public:
     return err == hipSuccess;
   }
 
+  // For passes whose device tables are rebound before replay. A failed
+  // capture is remembered for this layout so subsequent submissions go eager.
+  bool RunCachedGraph(detail::HipGraphCaptureKey key, auto&& capture,
+                      auto&& eager) {
+    auto [it, inserted] = graphs_.try_emplace(key);
+    auto& slot = it->second;
+    if (inserted)
+      capture(slot);
+    if (slot.IsCaptured())
+      return Replay(slot, key);
+    eager();
+    return true;
+  }
+
+  void DropCachedGraphs() { graphs_.clear(); }
+  void DropCachedGraph(detail::HipGraphCaptureKey key) { graphs_.erase(key); }
+
   // A warmed shape can record while a previously enqueued execution runs.
   // Exactly one execution reaches the stream. Drop incomplete captures and
   // recover per-pass counters only when executing/recording the body failed.
@@ -300,6 +321,7 @@ public:
   }
 
 private:
+  std::map<detail::HipGraphCaptureKey, detail::GraphSlot> graphs_;
   std::unique_ptr<const Programs> programs_;
   std::shared_ptr<SnapshotStreams> SnapshotStreamsLocked() const {
     if (!transfers_)

@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 
@@ -18,7 +19,7 @@ struct HipGraphCaptureKey {
   std::uint64_t execution_identity{0};
   std::uint64_t workload_identity{0};
 
-  [[nodiscard]] friend constexpr bool operator==(
+  [[nodiscard]] friend constexpr auto operator<=>(
       const HipGraphCaptureKey&, const HipGraphCaptureKey&) noexcept = default;
 };
 

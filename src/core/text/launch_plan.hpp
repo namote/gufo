@@ -50,6 +50,7 @@ struct LaunchOp {
   std::uint32_t layer{};
   Lane lane{Lane::kMain};
   bool join_before{};  // Main waits for the open side window before this op.
+  bool fork_before{};  // Side also waits for the main work since its last fork.
 };
 
 using Launch = LaunchOp<std::string_view>;
@@ -184,6 +185,8 @@ inline void ValidateLanes(std::span<const Launch> launches) {
   bool open = false;
   for (const Launch& op : launches) {
     const bool on_side = op.lane == Lane::kSide;
+    if (op.fork_before && !on_side)
+      throw std::invalid_argument("only a side launch can fork");
     if (op.join_before) {
       if (!open || on_side)
         throw std::invalid_argument(
@@ -255,7 +258,7 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
                                   std::string(op.kernel));
     result.push_back(
         {{it->second, op.shape, std::move(op.reads), std::move(op.writes),
-          op.layer, op.lane, op.join_before}});
+          op.layer, op.lane, op.join_before, op.fork_before}});
   };
   auto remaining = std::span(graph.launches);
   while (!remaining.empty()) {
@@ -268,7 +271,7 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
         continue;
       const auto lane = prefix.front().lane;
       if (std::ranges::any_of(prefix.subspan(1), [lane](const Launch& op) {
-            return op.join_before || op.lane != lane;
+            return op.join_before || op.fork_before || op.lane != lane;
           }))
         continue;
       auto fused = rule.fuse(prefix);
@@ -279,6 +282,7 @@ inline std::vector<BoundLaunch> BuildPlan(LaunchList graph,
       validate(*fused);
       fused->lane = lane;
       fused->join_before = prefix.front().join_before;
+      fused->fork_before = prefix.front().fork_before;
       bind(*fused);
       matched = prefix.size();
       break;
@@ -345,9 +349,12 @@ bool ExecutePlan(std::span<const BoundLaunch> plan, void* context, Fork fork,
         if (!join())
           return false;
       }
-      if (op.lane == Lane::kSide && !side_open) {
-        if (!fork())
+      if (op.lane == Lane::kSide && (!side_open || op.fork_before)) {
+        if (!fork()) {
+          if (std::exchange(side_open, false))
+            join();
           return false;
+        }
         side_open = true;
       }
       if (!op.kernel(context, op)) {

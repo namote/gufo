@@ -152,7 +152,9 @@ inline core::plan::LaunchList DecodeLaunchList(
   bool side = false;
   auto touch = [&](std::string_view name, PrefetchWeight offset) {
     side = true;
-    add(name, {weights}, {}, offset).lane = Lane::kSide;
+    auto& op = add(name, {weights}, {}, offset);
+    op.lane = Lane::kSide;
+    op.fork_before = true;
   };
   auto history = [&](Launch& op, unsigned index, std::string_view live,
                      std::string_view saved) {

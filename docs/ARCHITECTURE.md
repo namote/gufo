@@ -244,6 +244,10 @@ plans for prompt, decode and verification. The 27B model shares programs
 between sessions with the same execution policy and device capabilities.
 Inkling binds the weight prefetch lane and the DSpark feature, injection
 and proposal launches when their weights become available.
+Its decode plans request a fence for each prefetch and use the executor's
+graph cache after binding session rows. The prefill visit program divides
+the mixer and expert work at the message overlap. A suspended prefill owns
+its spilled residual rows until its request finishes.
 
 **Replaces:** remaining route negotiation in `qwen4exp/runtime/executor.hpp`,
 including the `!ablation.on()` checks. The unmerged `lora-fused` branch

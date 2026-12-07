@@ -746,4 +746,21 @@ int main() {
           steps, &frame, [] { return true; }, [] { return true; }) ||
       frame.value != 12)
     throw std::runtime_error("bound step lost its tile or buffer");
+
+  auto repeated_fork = sequence;
+  auto extra_side = repeated_fork.launches[0];
+  extra_side.fork_before = true;
+  repeated_fork.launches.insert(repeated_fork.launches.begin() + 2, extra_side);
+  const auto refork = BuildPlan(repeated_fork, cap, pass, families);
+  unsigned forks = 0;
+  joins = 0;
+  frame.value = 0;
+  if (ExecutePlan(
+          refork, &frame, [&] { return ++forks == 1; },
+          [&] {
+            ++joins;
+            return true;
+          }) ||
+      forks != 2 || joins != 1 || frame.value != 3)
+    throw std::runtime_error("refork did not drain the open side lane");
 }
