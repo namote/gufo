@@ -76,12 +76,24 @@ struct ScannedToolCall {
   bool complete{false};
 };
 
-/// The model-supplied framing and parser of streamed JSON call blocks.
+/// Framing for named blocks with compact JSON arguments. The stream carries
+/// the call opener and JSON, while the full turn also carries a role and name.
 struct BlockToolDialect {
   std::string_view call_open, call_close, thought_open, thought_close,
       reasoning_header;
-  void (*scan)(std::string_view, std::vector<ScannedToolCall>*,
-               std::vector<std::pair<std::size_t, std::size_t>>*, bool);
+  std::string_view message_header;
+  std::size_t max_argument_nesting;
 };
+
+using ToolCallSpans = std::vector<std::pair<std::size_t, std::size_t>>;
+
+void ScanNamedToolBlocks(std::string_view text, const BlockToolDialect& syntax,
+                         bool partial, std::vector<ScannedToolCall>* calls,
+                         ToolCallSpans* spans);
+
+void ScanStreamedToolBlocks(std::string_view text,
+                            const BlockToolDialect& syntax, bool partial,
+                            std::vector<ScannedToolCall>* calls,
+                            ToolCallSpans* spans);
 
 }  // namespace gufo::tokenization

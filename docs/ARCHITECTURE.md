@@ -52,10 +52,21 @@ layer and `src/cli/serve` stays serving; code moves only when its stage
 below (`src/ext/text.hpp`, `src/core/quant/exl3/coverage.cpp`). The remaining
 reusable Qwen blocks belong in `src/families/qwen`.
 
-The Qwen family owns Qwen2 BPE, GGUF vocabulary handling, DFlash drafting
-and Qwen vision input. Model code binds target tensors and session hooks.
+The Qwen family owns its pre-tokenizers, GGUF vocabulary binding, DFlash
+drafting and vision input. Model code binds target tensors and session hooks.
 Shared GPU launchers live with their operator implementations, and models
 use the abliteration types in `src/core/adapt` directly.
+
+The runtime text layer owns ranked BPE and the byte alphabet. Vocabulary
+binding supplies the initial symbols, merge rules and special-token policy.
+ByteLevel vocabularies can resolve IDs after merging when intermediate
+symbols have no published ID. SentencePiece-style BPE supplies Unicode symbols
+with byte fallback to the same merge engine.
+
+The runtime chat layer owns tagged and compact JSON block scanning and shared
+tool schema serialization. Packages declare their block delimiters. Qwen
+template hashes select a format, with the prompt size allowances and JSON
+formatting differences expressed as data.
 
 Upstream gufo reorganized along a similar layer direction after the fork
 point. That is noted, not followed: nothing is ported from it, and its
@@ -525,7 +536,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` and associated paths, 10,950 lines across 103 tracked source files. Engine 915, runner 1,102, draft 80, vision encoder 290, other vision sources 147, weights 130, HIP sources 983, text sources 1,502, tests 3,893, other package sources and headers 1,304, other `src/` paths 604. | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | §§2–7. |
+| `src/models/inkling2/` and associated paths, 10,628 lines across 103 tracked source files. Engine 915, runner 1,102, draft 80, vision encoder 290, other vision sources 147, weights 130, HIP sources 983, text sources 1,180, tests 3,893, other package sources and headers 1,304, other `src/` paths 604. | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | §§2–7. |
 
 The counts track attribution to the integration commit using
 `git blame -w -M -C -C` over tracked C and C++ headers and C++ and HIP

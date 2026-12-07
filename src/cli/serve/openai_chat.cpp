@@ -1991,7 +1991,8 @@ void ParseBlockCalls(
   if (!dialect)
     return;
   std::vector<tokenization::ScannedToolCall> scanned;
-  dialect->scan(text, &scanned, spans, partial);
+  tokenization::ScanStreamedToolBlocks(text, *dialect, partial, &scanned,
+                                       spans);
   for (auto& invocation : scanned) {
     const auto accepted = ScannedAcceptedArgumentCount(tools, invocation.name,
                                                        invocation.arguments);

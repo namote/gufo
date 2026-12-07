@@ -39,11 +39,17 @@ inline constexpr std::string_view kReasoningOpen =
 inline constexpr std::string_view kReasoningClose =
     "<|end_message|><|message_model|><|content_text|>";
 
-inline constexpr std::string_view kMarkers[] = {kHeader};
-inline constexpr std::string_view kClosers[] = {kEndMessage};
-
-using Argument = gufo::tokenization::ChatMessage::ToolArgument;
 using Call = gufo::tokenization::ScannedToolCall;
+
+inline constexpr gufo::tokenization::BlockToolDialect kBlockDialect{
+    .call_open = kInvokeJson,
+    .call_close = kEndMessage,
+    .thought_open = kReasoningOpen,
+    .thought_close = kEndMessage,
+    .reasoning_header = R"json(<|content_invoke_tool_json|>{"name":")json",
+    .message_header = kHeader,
+    .max_argument_nesting = 128,
+};
 
 /// `text` starts at the first marker. Appends every call found and, to `spans`,
 /// the [begin, end) range of each complete call block (header through
