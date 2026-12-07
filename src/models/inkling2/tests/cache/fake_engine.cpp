@@ -142,7 +142,7 @@ bool Engine::has_drafter() const {
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
-  auto s = std::unique_ptr<Session>(new Session());
+  auto s = std::unique_ptr<Session>(new Session(kVisits, kDraftLayers));
   auto* b = new Buffers;
   s->tbl_ = b;
   b->k.resize(kVisits);

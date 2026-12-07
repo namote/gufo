@@ -98,8 +98,8 @@ struct LayerShape {
 };
 using Terms = TextTerms;
 
-inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
-                      bool kvarn, Terms t, Layout shape,
+inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
+                      const ModelConfig& c, bool kvarn, Terms t, Layout shape,
                       const KernelTable& kernels) {
   LaunchList list{{RowSlot(Hidden)}, {RowSlot(Hidden)}, {}};
   using namespace families::decoder;
@@ -132,99 +132,125 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
   const auto h = c.hidden_size, a = c.AttentionSize(),
              kv = c.num_key_value_heads * c.head_dim, ff = c.intermediate_size,
              z = c.ssm_inner_size, rank = c.ssm_time_step_rank;
-  add(l.rotation.attn_in ? "AttnNormRotated" : "AttnNorm", {Hidden}, {Norm});
-  if (l.is_full_attention) {
-    if (l.attn_q.exl3)
-      add("Exl3Qkv", {Norm}, {Qkv, K, V});
-    else {
-      proj(Wq, 2 * a, h);
-      proj(Wk, kv, h);
-      proj(Wv, kv, h);
-    }
-    if (t.inputs)
-      add("QkvTerms", {Norm, Qkv, K, V}, {Qkv, K, V}, true);
-    add("BatchedUnpackQG", {Qkv}, {Q, Gate});
-    if (shape.fused_qk)
-      add("BatchedFusedQKNormRoPEKvWrite", {Q, K, V}, {Q, K});
-    else {
-      families::decoder::AppendNormRope(
-          add, Q, K, l.attn_q_norm.empty() ? "" : "QNorm",
-          l.attn_k_norm.empty() ? "" : "KNorm", "RoPE");
-    }
-    if (kvarn && !shape.verify)
-      add("KvarnWriteRows", {K, V}, {});
-    AppendAttention(
-        {"Attention",
-         shape.verify ? "KvarnPassAttention" : "KvarnDecodeAttention",
-         "CausalDecodeAttention"},
-        {kvarn, shape.fused_qk}, [&](auto name, bool, unsigned) {
-          add(name, {Q, K, V, Gate}, {Context});
-        });
-    if (l.rotation.attn_out_in)
-      add("RotateAttention", {Context}, {Context}, false, a);
-    proj(Wo, h, a);
-  } else {
-    if (l.attn_qkv.exl3)
-      add("Exl3QkvGate", {Norm}, {Qkv, Gate});
-    else {
-      proj(Wqkv, c.SsmQkvSize(), h);
-      proj(Wgate, z, h);
-    }
-    if (shape.packed_control) {
-      proj(Wa, 2 * rank, h, true);
-      add("PackedControls", {Packed}, {Alpha, Beta});
-    } else {
-      proj(Wa, rank, h);
-      proj(Wb, rank, h);
-    }
-    if (t.inputs)
-      add("SsmTerms", {Norm, Qkv, Gate, Alpha, Beta}, {Qkv, Gate, Alpha, Beta},
-          true);
-    add("SSMConvRecurrenceBatch", {Qkv, Gate, Alpha, Beta}, {Context});
-    if (l.rotation.ssm_out_in)
-      add("RotateSsm", {Context}, {Context}, false, z);
-    proj(Ws, h, z);
-  }
-  if (t.writer)
-    add("WriterTerms", {Context, Writer}, {Writer}, true,
-        l.is_full_attention ? a : z);
   const auto direction = [&](auto name, Row r) {
     return op(t.directions ? name : "", {r}, {r});
   };
-  AppendResidual(list, op("ResidualAdd", {Hidden, Writer}, {Hidden}),
-                 direction("AttentionDirection", Writer));
-  add(l.rotation.ffn_in ? "FfnNormRotated" : "FfnNorm", {Hidden}, {Norm});
-  Mlp mlp{};
-  if (l.ffn_gate.exl3 && !shape.split_exl3)
-    mlp.gate = op("Exl3SwiGLUMlp", {Norm}, {FfnOut});
-  else {
-    if (shape.fused_gate)
-      mlp.gate = op("PackedQuantSwiGLU", {Norm}, {Activation});
-    else if (shape.packed_gate) {
-      mlp.gate = matrix(Wg, 2 * ff, h, true);
-      mlp.activation = op("PackedSwiGLU", {Packed}, {Activation});
-    } else {
-      if (l.ffn_gate.exl3)
-        mlp.gate = op("Exl3GateUp", {Norm}, {FfnGate, Up});
-      else {
-        mlp.gate = matrix(Wg, ff, h);
-        mlp.up = matrix(Wu, ff, h);
-      }
-      mlp.gate_term =
-          op(t.gate ? "GateTerms" : "", {Norm, FfnGate, Up}, {FfnGate, Up});
-      mlp.activation = op("BatchedSwiGLU", {FfnGate, Up}, {Activation});
-    }
-    if (!l.ffn_gate.exl3 && l.rotation.ffn_down_in)
-      mlp.down_input = op("RotateDown", {Activation}, {Activation}, ff);
-    mlp.down = matrix(Wd, h, ff);
-    mlp.down_term =
-        op(t.down ? "DownTerms" : "", {Activation, FfnOut}, {FfnOut});
-  }
-  AppendDenseMlp(list, std::move(mlp));
-  AppendResidual(list, op("ResidualAdd", {Hidden, FfnOut}, {Hidden}),
-                 direction("FfnDirection", FfnOut),
-                 direction("ResidualDirection", Hidden));
-  add(shape.verify ? "CaptureVerify" : "CaptureDecode", {Hidden}, {});
+  const auto block = c.Decoder().At(index);
+  const auto mix = [&](Mixer mixer) {
+    Normalized(
+        [&] {
+          add(l.rotation.attn_in ? "AttnNormRotated" : "AttnNorm", {Hidden},
+              {Norm});
+        },
+        [&] {
+          mixer.Select(
+              [&] {
+                if (l.attn_q.exl3)
+                  add("Exl3Qkv", {Norm}, {Qkv, K, V});
+                else {
+                  proj(Wq, 2 * a, h);
+                  proj(Wk, kv, h);
+                  proj(Wv, kv, h);
+                }
+                if (t.inputs)
+                  add("QkvTerms", {Norm, Qkv, K, V}, {Qkv, K, V}, true);
+                add("BatchedUnpackQG", {Qkv}, {Q, Gate});
+                if (shape.fused_qk)
+                  add("BatchedFusedQKNormRoPEKvWrite", {Q, K, V}, {Q, K});
+                else {
+                  families::decoder::AppendNormRope(
+                      add, Q, K, l.attn_q_norm.empty() ? "" : "QNorm",
+                      l.attn_k_norm.empty() ? "" : "KNorm", "RoPE");
+                }
+                if (kvarn && !shape.verify)
+                  add("KvarnWriteRows", {K, V}, {});
+                AppendAttention({"Attention",
+                                 shape.verify ? "KvarnPassAttention"
+                                              : "KvarnDecodeAttention",
+                                 "CausalDecodeAttention"},
+                                {kvarn, shape.fused_qk},
+                                [&](auto name, bool, unsigned) {
+                                  add(name, {Q, K, V, Gate}, {Context});
+                                });
+                if (l.rotation.attn_out_in)
+                  add("RotateAttention", {Context}, {Context}, false, a);
+                proj(Wo, h, a);
+              },
+              [&] {
+                if (l.attn_qkv.exl3)
+                  add("Exl3QkvGate", {Norm}, {Qkv, Gate});
+                else {
+                  proj(Wqkv, c.SsmQkvSize(), h);
+                  proj(Wgate, z, h);
+                }
+                if (shape.packed_control) {
+                  proj(Wa, 2 * rank, h, true);
+                  add("PackedControls", {Packed}, {Alpha, Beta});
+                } else {
+                  proj(Wa, rank, h);
+                  proj(Wb, rank, h);
+                }
+                if (t.inputs)
+                  add("SsmTerms", {Norm, Qkv, Gate, Alpha, Beta},
+                      {Qkv, Gate, Alpha, Beta}, true);
+                add("SSMConvRecurrenceBatch", {Qkv, Gate, Alpha, Beta},
+                    {Context});
+                if (l.rotation.ssm_out_in)
+                  add("RotateSsm", {Context}, {Context}, false, z);
+                proj(Ws, h, z);
+              });
+          if (t.writer)
+            add("WriterTerms", {Context, Writer}, {Writer}, true,
+                mixer.recurrent ? z : a);
+        },
+        [&] {
+          AppendResidual(list, op("ResidualAdd", {Hidden, Writer}, {Hidden}),
+                         direction("AttentionDirection", Writer));
+        });
+  };
+  const auto feed = [&](DenseResidual) {
+    Normalized(
+        [&] {
+          add(l.rotation.ffn_in ? "FfnNormRotated" : "FfnNorm", {Hidden},
+              {Norm});
+        },
+        [&] {
+          Mlp mlp{};
+          if (l.ffn_gate.exl3 && !shape.split_exl3)
+            mlp.gate = op("Exl3SwiGLUMlp", {Norm}, {FfnOut});
+          else {
+            if (shape.fused_gate)
+              mlp.gate = op("PackedQuantSwiGLU", {Norm}, {Activation});
+            else if (shape.packed_gate) {
+              mlp.gate = matrix(Wg, 2 * ff, h, true);
+              mlp.activation = op("PackedSwiGLU", {Packed}, {Activation});
+            } else {
+              if (l.ffn_gate.exl3)
+                mlp.gate = op("Exl3GateUp", {Norm}, {FfnGate, Up});
+              else {
+                mlp.gate = matrix(Wg, ff, h);
+                mlp.up = matrix(Wu, ff, h);
+              }
+              mlp.gate_term = op(t.gate ? "GateTerms" : "", {Norm, FfnGate, Up},
+                                 {FfnGate, Up});
+              mlp.activation = op("BatchedSwiGLU", {FfnGate, Up}, {Activation});
+            }
+            if (!l.ffn_gate.exl3 && l.rotation.ffn_down_in)
+              mlp.down_input = op("RotateDown", {Activation}, {Activation}, ff);
+            mlp.down = matrix(Wd, h, ff);
+            mlp.down_term =
+                op(t.down ? "DownTerms" : "", {Activation, FfnOut}, {FfnOut});
+          }
+          AppendDenseMlp(list, std::move(mlp));
+        },
+        [&] {
+          AppendResidual(list, op("ResidualAdd", {Hidden, FfnOut}, {Hidden}),
+                         direction("FfnDirection", FfnOut),
+                         direction("ResidualDirection", Hidden));
+          add(shape.verify ? "CaptureVerify" : "CaptureDecode", {Hidden}, {});
+        });
+  };
+  block.Lower(mix, feed);
   return BuildPlan(std::move(list), kernels);
 }
 inline auto PassPlan(const QwenModelWeights& w, bool verify, bool kvarn,
@@ -241,8 +267,8 @@ inline auto PassPlan(const QwenModelWeights& w, bool verify, bool kvarn,
   list.Add("BatchedEmbeddingLookup", {tokens}, {h});
   list.Add("VisionInject", {h}, {h});
   list.Add("Positions", {}, {});
-  for (unsigned l = 0; l < w.layers.size(); ++l)
-    list.Add("Layer", {h}, {h}, l);
+  for (const auto block : w.config.Decoder().Layers())
+    list.Add("Layer", {h}, {h}, block.position.layer);
   if (verify)
     list.Add("SaveVerifyHidden", {h}, {});
   list.Add(w.head_in_rotation ? "HeadNormRotated" : "HeadNorm", {h}, {n});

@@ -264,11 +264,16 @@ struct ExecutorTestAccess {
     const auto segments =
         (exec.max_copy_rows() + Executor::kWideSegmentRows - 1) /
         Executor::kWideSegmentRows;
+    const auto& c = exec.config();
+    const auto history =
+        c.LinearLayerCount() * (2 * exec.GdnStateBytes() +
+                                c.ConvHistoryElements() * sizeof(float)) +
+        c.PleHistoryElements() * sizeof(float);
     return std::size_t{8} * std::min(8U, exec.options_.max_logit_rows) *
                exec.config().vocab_size * sizeof(float) +
            (segments > 1
                 ? (segments - 1) * exec.WideSegmentFloats() * sizeof(float) +
-                      exec.WideStateBytes()
+                      history
                 : 0);
   }
   static void PoisonSelection(const Executor& exec) {

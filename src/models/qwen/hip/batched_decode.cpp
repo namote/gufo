@@ -83,7 +83,8 @@ struct QwenGpuExecutor::BatchFrame {
       unsigned(std::size_t{rows} * 2 * stride * sizeof(float) <=
                s.decode.weight_bf16.size_bytes()) *
           ControlRows;
-  families::decoder::binding::RowBuffers buffers = BindRows(s, logits);
+  families::decoder::binding::RowBuffers buffers =
+      families::decoder::binding::ProjectionRows(s, logits);
   const models::QwenLayerWeights& l() const { return weights.layers[layer]; }
   float* read(const Op& op, unsigned i = 0) const {
     return buffers[op.reads[i].index];
@@ -247,9 +248,7 @@ struct QwenGpuExecutor::BatchFrame {
   using Group = families::decoder::ColumnGroup;
   template<Group group>
   void group_terms() {
-    auto ports = BindMixerOperands(c, s);
-    ports.alpha = buffers[Alpha];
-    ports.beta = buffers[Beta];
+    auto ports = BindMixerOperands(c, buffers);
     ports.rank = stride;
     constexpr auto site =
         group == Group::GateUp ? QwenSite::kGateUp : QwenSite::kInputs;
@@ -333,7 +332,7 @@ struct QwenGpuExecutor::BatchFrame {
     const families::decoder::AttentionOperands base{
         buffers[Q], buffers[K], buffers[V], buffers[Gate], buffers[Context]};
     return {base.Rows(lane.offset, a, kv, a), lane.executor->arena_,
-            layer / c.full_attention_interval};
+            c.Decoder().AttentionBefore(layer)};
   }
   void fused_qk(const Op&) {
     for (const auto& lane : lanes)
@@ -514,7 +513,8 @@ void QwenGpuExecutor::BindBatchPlans(QwenPassPrograms& result) const {
   auto plans = std::make_shared<QwenPassPrograms::Batch>();
   const auto kernels = BatchFrame::Kernels();
   const auto& sites = model_->Terms();
-  for (unsigned i = 0; i < weights_.layers.size(); ++i) {
+  for (const auto block : weights_.config.Decoder().Layers()) {
+    const auto i = block.position.layer;
     const auto& layer = weights_.layers[i];
     const auto term = [&](QwenSite site) { return sites.Has(1 + i, site); };
     const batch::Terms t{term(QwenSite::kInputs), term(QwenSite::kWriter),
@@ -525,8 +525,8 @@ void QwenGpuExecutor::BindBatchPlans(QwenPassPrograms& result) const {
                           (shape.packed ? PackedRows | FusedRows : 0U) |
                           (t.gate ? SplitGate : 0U) | (t.down ? SplitDown : 0U);
     plans->layers.emplace_back(mask, shape, [&](Layout layout) {
-      return LayerPlan(layer, weights_.config, policy_.UsesKvarnAttentionKv(),
-                       t, layout, kernels);
+      return LayerPlan(i, layer, weights_.config,
+                       policy_.UsesKvarnAttentionKv(), t, layout, kernels);
     });
   }
   for (bool verify : {false, true})

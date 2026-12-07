@@ -160,7 +160,7 @@ inline void CheckDecodeLaunches() {
         if (trace != expected || forks != int(attached) || forks != joins)
           throw std::runtime_error(
               "decode launch order or prefetch synchronization");
-        std::vector<unsigned> captures(c.n_visits);
+        std::vector<unsigned> captures(c.Decoder().Visits());
         for (const auto& op : plan)
           for (const auto& b : op.writes) {
             if (b.slot.starts_with("verify_") || b.slot.ends_with("_history")) {

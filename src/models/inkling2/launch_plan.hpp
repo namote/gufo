@@ -22,9 +22,10 @@ inline core::plan::LaunchList PrefillVisitList(
     std::size_t* expert_start = nullptr) {
   using namespace core::plan;
   const auto& c = w.config;
-  const auto [ip, slot] = c.Visit(visit);
+  const auto block = c.Decoder().At(visit);
+  const auto [ip, slot] = block.position;
   const auto& l = w.layers[ip];
-  const bool loop = slot != ip, global = l.is_global;
+  const bool loop = block.position.repeated(), global = block.global_attention;
   const bool three = global || loop;
   const Buffer x{"hidden"}, msg{"message"}, mixed{"mixed"}, in{"normed"},
       proj{"projections"}, planes{"planes", 0, Format::kBF16}, ob{"attention"},
@@ -39,131 +40,158 @@ inline core::plan::LaunchList PrefillVisitList(
     list.Add(name, std::move(reads), std::move(writes), ip,
              Shape::PassRows(0, 0, operand), lane, join);
   };
-  const bool fused_input =
-      loop && f.proj && (key & WideCtl) && !(key & PlainKv);
-  if (l.attn_res_query)
-    add(loop ? "MixStates" : "Mix", {x}, {loop ? mixed : in});
-  if (loop)
-    add(fused_input ? "CtlNorm" : "CtlPrefill",
-        {msg, l.attn_res_query ? mixed : x}, {fused_input ? in : mixed});
-  if ((!l.attn_res_query || loop) && !fused_input)
-    for (unsigned j = 0; j < (three ? 3U : 1U); ++j)
-      add("RmsNorm", {loop ? mixed : x}, {in}, j);
-  const auto tiny = [&](Lane lane) {
-    for (unsigned j = 0; j < (global ? 3U : 1U); ++j)
-      add(f.tiny ? "SkinnyPrefill" : "TinyGemm", {in}, {{"tiny"}}, j, lane);
-  };
-  bool join = false;
-  if (f.proj) {
-    for (unsigned j : {2U, 3U, 4U})
-      add("GemmDense", {in}, {{"side_proj"}}, j, Lane::kSide);
-    if (f.tiny)
-      tiny(Lane::kSide);
-    for (unsigned j : {0U, 1U})
-      add("GemmDense", {in}, {proj}, j);
-    join = true;
-  } else if (f.bproj) {
-    for (unsigned j = 0; j < (three ? 3U : 1U); ++j)
-      add("SplitBf16", {in}, {planes}, j);
-    add("GemmBf16WmmaMulti", {planes}, {proj});
-  } else {
-    for (unsigned j : {0U, 2U, 3U, 4U, 1U})
-      add("Gemm", {in}, {proj}, j);
-  }
-  if (input_terms) {
-    add("InputTerms",
-        f.proj ? std::vector<Buffer>{proj, {"side_proj"}, in}
-               : std::vector<Buffer>{proj, in},
-        {proj}, 0, Lane::kMain, join);
-    join = false;
-  }
-  if (!f.proj || !f.tiny) {
-    const auto before = list.launches.size();
-    tiny(Lane::kMain);
-    list.launches[before].join_before = join;
-    join = false;
-  }
-  if (global && kvarn) {
-    add("KvarnPack", {kv, rec}, {{"kv_workspace"}}, 0, Lane::kMain, join);
-    join = false;
-  }
-  const Buffer cache = global && kvarn ? Buffer{"kv_workspace"} : kv;
-  std::vector<Buffer> attention{proj, {"tiny"}, cache, hist};
-  if (f.proj)
-    attention.push_back({"side_proj"});
-  add("AttnPrefill", std::move(attention), {ob, cache}, 0, Lane::kMain, join);
-  if (global && kvarn) {
-    add("KvarnQuantizeGroups", {cache}, {rec});
-    add("KvarnStoreChunk", {cache}, {kv});
-  }
-  add("CaptureHistory", {proj, hist}, {hist}, 0);
-  add("CaptureHistory", {proj, hist}, {hist}, 1);
-  add("ConvStateUpdate", {proj, hist}, {hist}, 0);
-  add("ConvStateUpdate", {proj, hist}, {hist}, 1);
   const families::decoder::RowLaunch op{ip};
-  const bool direct = f.oproj && !(key & PlainOutput),
-             planes_output = !direct && f.boproj;
-  families::decoder::AppendProjection(
-      list,
-      op(direct          ? "OutputDense"
-         : planes_output ? "OutputWmma"
-                         : "OutputGemm",
-         {planes_output ? planes : ob}, {ao}),
-      op(output_terms ? "OutputTerms" : "", {ob, ao}, {ao}),
-      op(planes_output ? "OutputPlanes" : "", {ob}, {planes}));
-  add("CaptureHistory", {ao, hist}, {hist}, 2);
-  if (ip % c.attn_res_block == 0) {
-    add("Conv", {ao, hist}, {x}, 0);
-    add("ConvStateUpdate", {ao, hist}, {hist}, 2);
-    add("SaveBlock", {x}, {x});
-  } else
-    add("ConvAdd", {ao, hist, x}, {x, hist});
-  add("CancelPoint", {}, {});
-  add(loop ? "FfnMixStates" : "FfnMix", {x}, {loop ? mixed : h});
-  if (loop) {
-    const bool fused = f.moe >= 0 && (key & WideCtl);
-    add(fused ? "FfnCtlNorm" : "FfnCtl", {mixed, msg}, {fused ? h : mixed});
-    if (!fused)
-      add("FfnRms", {mixed}, {h});
-  }
-  add("RouterPrefill", {h}, {{"router"}});
-  add("RouterTopK", {{"router"}}, {ids});
-  const bool split = key & ExpertDelta, fast = !split && (f.moe >= 0 || f.bmoe);
-  if (fast) {
-    add("MoeRoute", {ids}, {groups});
-    if (f.bmoe)
-      add("ExpertPlanes", {h}, {planes});
-  }
-  if (expert_start)
-    *expert_start = loop && ip + 1 < c.core_end ? list.launches.size()
-                                                : std::dynamic_extent;
+  const auto mix = [&](families::decoder::Mixer) {
+    const bool fused_input =
+        loop && f.proj && (key & WideCtl) && !(key & PlainKv);
+    families::decoder::Normalized(
+        [&] {
+          if (l.attn_res_query)
+            add(loop ? "MixStates" : "Mix", {x}, {loop ? mixed : in});
+          if (loop)
+            add(fused_input ? "CtlNorm" : "CtlPrefill",
+                {msg, l.attn_res_query ? mixed : x},
+                {fused_input ? in : mixed});
+          if ((!l.attn_res_query || loop) && !fused_input)
+            for (unsigned j = 0; j < (three ? 3U : 1U); ++j)
+              add("RmsNorm", {loop ? mixed : x}, {in}, j);
+        },
+        [&] {
+          const auto tiny = [&](Lane lane) {
+            for (unsigned j = 0; j < (global ? 3U : 1U); ++j)
+              add(f.tiny ? "SkinnyPrefill" : "TinyGemm", {in}, {{"tiny"}}, j,
+                  lane);
+          };
+          bool join = false;
+          if (f.proj) {
+            for (unsigned j : {2U, 3U, 4U})
+              add("GemmDense", {in}, {{"side_proj"}}, j, Lane::kSide);
+            if (f.tiny)
+              tiny(Lane::kSide);
+            for (unsigned j : {0U, 1U})
+              add("GemmDense", {in}, {proj}, j);
+            join = true;
+          } else if (f.bproj) {
+            for (unsigned j = 0; j < (three ? 3U : 1U); ++j)
+              add("SplitBf16", {in}, {planes}, j);
+            add("GemmBf16WmmaMulti", {planes}, {proj});
+          } else {
+            for (unsigned j : {0U, 2U, 3U, 4U, 1U})
+              add("Gemm", {in}, {proj}, j);
+          }
+          if (input_terms) {
+            add("InputTerms",
+                f.proj ? std::vector<Buffer>{proj, {"side_proj"}, in}
+                       : std::vector<Buffer>{proj, in},
+                {proj}, 0, Lane::kMain, join);
+            join = false;
+          }
+          if (!f.proj || !f.tiny) {
+            const auto before = list.launches.size();
+            tiny(Lane::kMain);
+            list.launches[before].join_before = join;
+            join = false;
+          }
+          if (global && kvarn) {
+            add("KvarnPack", {kv, rec}, {{"kv_workspace"}}, 0, Lane::kMain,
+                join);
+            join = false;
+          }
+          const Buffer cache = global && kvarn ? Buffer{"kv_workspace"} : kv;
+          std::vector<Buffer> attention{proj, {"tiny"}, cache, hist};
+          if (f.proj)
+            attention.push_back({"side_proj"});
+          add("AttnPrefill", std::move(attention), {ob, cache}, 0, Lane::kMain,
+              join);
+          if (global && kvarn) {
+            add("KvarnQuantizeGroups", {cache}, {rec});
+            add("KvarnStoreChunk", {cache}, {kv});
+          }
+          add("CaptureHistory", {proj, hist}, {hist}, 0);
+          add("CaptureHistory", {proj, hist}, {hist}, 1);
+          add("ConvStateUpdate", {proj, hist}, {hist}, 0);
+          add("ConvStateUpdate", {proj, hist}, {hist}, 1);
+          const bool direct = f.oproj && !(key & PlainOutput),
+                     planes_output = !direct && f.boproj;
+          families::decoder::AppendProjection(
+              list,
+              op(direct          ? "OutputDense"
+                 : planes_output ? "OutputWmma"
+                                 : "OutputGemm",
+                 {planes_output ? planes : ob}, {ao}),
+              op(output_terms ? "OutputTerms" : "", {ob, ao}, {ao}),
+              op(planes_output ? "OutputPlanes" : "", {ob}, {planes}));
+        },
+        [&] {
+          add("CaptureHistory", {ao, hist}, {hist}, 2);
+          if (block.starts_residual_group) {
+            add("Conv", {ao, hist}, {x}, 0);
+            add("ConvStateUpdate", {ao, hist}, {hist}, 2);
+            add("SaveBlock", {x}, {x});
+          } else
+            add("ConvAdd", {ao, hist, x}, {x, hist});
+          add("CancelPoint", {}, {});
+        });
+  };
+  const auto feed = [&](families::decoder::AttentionMixExperts ffn) {
+    const bool split = key & ExpertDelta,
+               fast = !split && (f.moe >= 0 || f.bmoe);
+    families::decoder::Normalized(
+        [&] {
+          add(ffn.message ? "FfnMixStates" : "FfnMix", {x},
+              {ffn.message ? mixed : h});
+          if (ffn.message) {
+            const bool fused = f.moe >= 0 && (key & WideCtl);
+            add(fused ? "FfnCtlNorm" : "FfnCtl", {mixed, msg},
+                {fused ? h : mixed});
+            if (!fused)
+              add("FfnRms", {mixed}, {h});
+          }
+        },
+        [&] {
+          add("RouterPrefill", {h}, {{"router"}});
+          add("RouterTopK", {{"router"}}, {ids});
+          if (fast) {
+            add("MoeRoute", {ids}, {groups});
+            if (f.bmoe)
+              add("ExpertPlanes", {h}, {planes});
+          }
+          if (expert_start)
+            *expert_start =
+                block.next_message ? list.launches.size() : std::dynamic_extent;
 
-  families::decoder::Mlp experts{};
-  Launch dispatch{}, combine{};
-  if (split)
-    experts.gate = op("AdaptedExperts", {ids, h}, {expert});
-  else if (fast) {
-    experts.gate = op(f.bmoe ? "MoeGuBf16Wmma" : "MoeGuPrefill",
-                      {groups, f.bmoe ? planes : h}, {act});
-    experts.down = op(f.bmoe ? "MoeDownBf16Wmma" : "MoeDownPrefill",
-                      {groups, act}, {expert});
-  } else {
-    dispatch = op("RouteBuild", {ids}, {groups});
-    experts.gate = op("MoeGate", {groups, h}, {act});
-    experts.activation = op("Situ", {act}, {act});
-    experts.down = op("MoeDown", {groups, act}, {expert});
-    combine = op("MoeCombine", {expert, ids}, {expert});
-  }
-  families::decoder::AppendMoe(list, std::move(dispatch), std::move(experts),
-                               std::move(combine));
-  add(fast ? "CapturePartials" : "CaptureHistory", {expert, hist}, {hist}, 3);
-  if (fast)
-    add("MoeTail", {expert, hist, x}, {x, hist});
-  else {
-    add("Conv", {expert, hist}, {ao}, 1);
-    add("ConvStateUpdate", {expert, hist}, {hist}, 3);
-    add("Add", {ao, x}, {x});
-  }
+          families::decoder::Mlp experts{};
+          Launch dispatch{}, combine{};
+          if (split)
+            experts.gate = op("AdaptedExperts", {ids, h}, {expert});
+          else if (fast) {
+            experts.gate = op(f.bmoe ? "MoeGuBf16Wmma" : "MoeGuPrefill",
+                              {groups, f.bmoe ? planes : h}, {act});
+            experts.down = op(f.bmoe ? "MoeDownBf16Wmma" : "MoeDownPrefill",
+                              {groups, act}, {expert});
+          } else {
+            dispatch = op("RouteBuild", {ids}, {groups});
+            experts.gate = op("MoeGate", {groups, h}, {act});
+            experts.activation = op("Situ", {act}, {act});
+            experts.down = op("MoeDown", {groups, act}, {expert});
+            combine = op("MoeCombine", {expert, ids}, {expert});
+          }
+          families::decoder::AppendMoe(list, std::move(dispatch),
+                                       std::move(experts), std::move(combine));
+        },
+        [&] {
+          add(fast ? "CapturePartials" : "CaptureHistory", {expert, hist},
+              {hist}, 3);
+          if (fast)
+            add("MoeTail", {expert, hist, x}, {x, hist});
+          else {
+            add("Conv", {expert, hist}, {ao}, 1);
+            add("ConvStateUpdate", {expert, hist}, {hist}, 3);
+            add("Add", {ao, x}, {x});
+          }
+        });
+  };
+  block.Lower(mix, feed);
   return list;
 }
 
@@ -186,11 +214,12 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
     if (inverse)
       op.writes.push_back({"inverse_rms", b});
   };
-  for (unsigned v = 0; v < c.n_visits; ++v) {
-    const auto [ip, slot] = c.Visit(v);
-    if (v == c.core_start)
+  for (const auto block : c.Decoder().Layers()) {
+    const auto v = block.ordinal;
+    const auto [ip, slot] = block.position;
+    if (block.starts_repeat_span && !block.position.repeated())
       list.Unary("SavePrelude", x, pre);
-    else if (ip == c.core_start && v != ip) {
+    else if (block.starts_repeat_span) {
       list.Unary("RestorePrelude", pre, bank, v);
       list.launches.back().reads.push_back(x);
       list.launches.back().writes.push_back(x);
@@ -206,7 +235,7 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
       if (inverse)
         layer.reads.push_back({"inverse_rms", b});
       layer.join_before = true;
-      if (ip + 1 < c.core_end) {
+      if (block.next_message) {
         message("NextMessage", v + 1);
         list.Unary("ExpertTail", x, x, v);
       }

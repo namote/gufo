@@ -521,6 +521,37 @@ bool Executor::ForwardScoreRows(Session& session,
   return true;
 }
 
+bool Executor::ForwardMixer(families::decoder::Mixer mixer, Session& session,
+                            const MixerPass& pass, HcMixed mixed,
+                            const std::uint16_t* rotated, std::string* error) {
+  const auto il = pass.layer;
+  const auto& layer = model_->layers()[il];
+  const auto* checkpoint = pass.checkpoint;
+  const auto recurrent = [&] {
+    const auto capture =
+        checkpoint ? GdnCheckpoint{checkpoint->state->linear_[il].state,
+                                   checkpoint->state->linear_[il].conv_state,
+                                   checkpoint->tokens}
+                   : GdnCheckpoint{};
+    const auto& state = session.linear_[il];
+    const GdnChain chain = pass.chain && state.ring
+                               ? GdnChain{pass.chain, state.ring}
+                               : GdnChain{};
+    return LinearAttention(layer, session.linear_[il], s_.mixed, s_.block_out,
+                           pass.rows, pass.speculative, error, false, true,
+                           capture, chain, rotated, mixed);
+  };
+  return mixer.Select(
+      [&] {
+        return Attention(
+            layer, session.attention_[il], s_.mixed, s_.block_out, pass.rows,
+            &session.control_->position, &session.control_->blocks, pass.start,
+            pass.pool, session.max_context_, pass.sparse, error, pass.last,
+            false, true, checkpoint ? checkpoint->tokens : 0, rotated, mixed);
+      },
+      recurrent);
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -558,7 +589,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   const auto& layers = model_->layers();
   HcNorm xn_input{};
   HcMixed mixed;
-  for (std::uint32_t il = first_layer; il < end_layer; ++il) {
+  for (const auto block : c.Decoder().Layers(first_layer, end_layer)) {
+    const auto il = block.position.layer;
     if (!session.CheckCancellation(error_msg))
       return false;
     const DeviceLayer& l = layers[il];
@@ -566,124 +598,115 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  embeddings_ready, checkpoint, next)) {
       return false;
     }
-    // Both stacked SSM projections consume the same F16 input. Avoid writing
-    // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = n <= scratch_rows_ && HalfOnlyMixer(l, n);
-    // The mixer's EXL3 decode projections of `mixed`.
-    const auto mixer_rotate = MixerRotateOf(l);
-    const std::uint16_t* mixed_rotated = nullptr;
-    const bool mixed_ok =
-        HcMix(l.hc_attn, s_.res, s_.mixed, s_.inject, n, error_msg, half_only,
-              false, mixer_rotate.span(), &mixed_rotated, xn_input, &mixed);
-    if (!mixed_ok)
-      return false;
-    // The last target layer's query outputs have no later cache consumer.
-    // Preserve all K/V/indexer rows and the final query's original tile. An
-    // all-rows observer (answer collection) reads every row of every layer:
-    // no shortcut computes only the last ones.
     const bool every_row = session.observe_all_rows_;
-    const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
-                                il + 1 == c.num_layers && n_logits == 1 &&
-                                checkpoint == nullptr && !every_row;
-    if (l.linear) {
-      const auto capture =
-          checkpoint ? GdnCheckpoint{checkpoint->state->linear_[il].state,
-                                     checkpoint->state->linear_[il].conv_state,
-                                     checkpoint->tokens}
-                     : GdnCheckpoint{};
-      const auto& state = session.linear_[il];
-      const GdnChain chain = chain_words && state.ring
-                                 ? GdnChain{chain_words, state.ring}
-                                 : GdnChain{};
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           speculative, error_msg, false, true, capture, chain,
-                           mixed_rotated, mixed)) {
-        return false;
-      }
-    } else if (!Attention(
-                   l, session.attention_[il], s_.mixed, s_.block_out, n,
-                   &session.control_->position, &session.control_->blocks,
-                   start_pos, pool_grid, session.max_context_, sparse,
-                   error_msg, last_attention, false, true,
-                   checkpoint ? checkpoint->tokens : 0, mixed_rotated, mixed)) {
-      return false;
-    }
-
-    // Nonzero residual strengths project the post-layer residual after the
-    // FFN combine. That combine then forms no norm (nor inject partials) of
-    // the next mixer, as before a PLE layer: the next mixer normalizes the
-    // projected residual itself.
-    const float* const residual_settings = ResidualAbliteration(session);
-    const auto* next_norm = NextMixer(il, residual_settings != nullptr);
-    // The next layer's attention mixer, when it follows this layer's last
-    // combine in this pass with nothing reading the residual in between:
-    // a decode combine (and MoE epilogue) then joins its fused launch.
-    // A DFlash-2 tap reads the residual after this layer too.
     const bool tap = session.dflash_taps_ && DFlashTapSlot(il).has_value();
-    const DeviceMixer* const next_mixer =
-        next_norm != nullptr && il + 1 < end_layer &&
-                !session.activation_observer_ && !detect && !tap
-            ? &layers[il + 1].hc_attn
-            : nullptr;
-    // Cache updates precede the FFN. Without MTP, only requested head rows
-    // and the checkpoint frontier consume the final layer's residual.
-    // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
-    const auto needed =
-        std::max({96U, n_logits, checkpoint ? n - checkpoint->tokens + 1 : 0U});
-    // An all-rows observer reads every row of the last layer too.
-    const auto skipped = prefill_phase && !session.mtp_enabled_ && !every_row &&
-                                 il + 1 == c.num_layers && n > needed
-                             ? (n - needed) / 128 * 128
-                             : 0U;
-    const auto finish = [&](std::uint32_t rows) {
-      const auto ffn = FfnRoutesFor(l, rows, next_mixer);
-      if (!Combine(xn_input, error_msg, s_.res, mixed.inject_parts, &l.hc_ffn,
-                   rows, ffn.defer_residual, AbliterationAt(session, il, false),
-                   true))
-        return false;
-      const DeviceTensor* const shared_rotate[] = {&l.shexp_gate, &l.shexp_up};
-      const std::uint16_t* shared_rotated = nullptr;
+    const auto mix = [&](families::decoder::Mixer mixer) {
+      // Both stacked SSM projections consume the same F16 input. Avoid writing
+      // unused F32/Q8 copies when the wide mixer can supply that input
+      // directly.
+      const bool half_only = n <= scratch_rows_ && HalfOnlyMixer(l, n);
+      // The mixer's EXL3 decode projections of `mixed`.
+      const auto mixer_rotate = mixer.Select(
+          [&] { return MixerRotate{{&l.attn_q, &l.attn_k, &l.attn_v}, 3}; },
+          [&] {
+            return MixerRotate{{&l.ssm_qkv, &l.ssm_gate},
+                               l.ssm_in.empty() ? 2U : 0U};
+          });
+      const std::uint16_t* mixed_rotated = nullptr;
       const bool mixed_ok =
-          HcMix(l.hc_ffn, s_.res, s_.mixed, s_.inject, rows, error_msg, false,
-                ffn.half_mix, shared_rotate, &shared_rotated, xn_input, &mixed);
+          HcMix(l.hc_attn, s_.res, s_.mixed, s_.inject, n, error_msg, half_only,
+                false, mixer_rotate.span(), &mixed_rotated, xn_input, &mixed);
       if (!mixed_ok)
         return false;
-      // Only the combine below reads this MoE output: EXL3 prefill folds the
-      // expert sum into it. A decode MoE epilogue runs in the next layer's
-      // fused mixer when the combine below joins it.
-      MoeOutput moe_output{};
-      if (!Moe(l, s_.mixed, s_.block_out, rows, error_msg, false,
-               ffn.defer_epilogue, shared_rotated, &moe_output, mixed))
-        return false;
-      // The next layer's attention mixer follows the MoE epilogue (upstream
-      // #1433).
-      if (il + 1 < end_layer)
-        PrefetchWeights(rows, &DecodeMixerDown(layers[il + 1].hc_attn),
-                        kPrefetchMixerBytes);
-      if (!Combine(xn_input, error_msg, s_.res, mixed.inject_parts, next_norm,
-                   rows, false, AbliterationAt(session, il, true),
-                   next_mixer != nullptr, moe_output, xn_input))
-        return false;
-      if (residual_settings != nullptr) {
-        ProjectResidual(s_.res, session, il, rows);
-      }
-      return true;
+      // The last target layer's query outputs have no later cache consumer.
+      // Preserve all K/V/indexer rows and the final query's original tile. An
+      // all-rows observer (answer collection) reads every row of every layer:
+      // no shortcut computes only the last ones.
+      const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
+                                  il + 1 == c.num_layers && n_logits == 1 &&
+                                  checkpoint == nullptr && !every_row;
+      return ForwardMixer(mixer, session,
+                          {il, n, start_pos, pool_grid, sparse, last_attention,
+                           speculative, checkpoint, chain_words},
+                          mixed, mixed_rotated, error_msg);
     };
-    if (skipped != 0) {
-      struct RestoreScratch {
-        Executor* executor;
-        Scratch scratch;
-        ~RestoreScratch() { executor->s_ = scratch; }
-      } restore{this, s_};
-      auto tail = RowScratch(s_, skipped);
-      tail.inject =
-          s_.inject + std::size_t{skipped} * c.hc_count * mixed.inject_parts;
-      s_ = tail;
-      if (!finish(n - skipped))
-        return false;
-    } else if (!finish(n)) {
+    const auto feed = [&](families::decoder::HyperExperts) {
+      // Nonzero residual strengths project the post-layer residual after the
+      // FFN combine. That combine then forms no norm (nor inject partials) of
+      // the next mixer, as before a PLE layer: the next mixer normalizes the
+      // projected residual itself.
+      const float* const residual_settings = ResidualAbliteration(session);
+      const auto* next_norm = NextMixer(il, residual_settings != nullptr);
+      // The next layer's attention mixer, when it follows this layer's last
+      // combine in this pass with nothing reading the residual in between:
+      // a decode combine (and MoE epilogue) then joins its fused launch.
+      // A DFlash-2 tap reads the residual after this layer too.
+      const DeviceMixer* const next_mixer =
+          next_norm != nullptr && il + 1 < end_layer &&
+                  !session.activation_observer_ && !detect && !tap
+              ? &layers[il + 1].hc_attn
+              : nullptr;
+      // Cache updates precede the FFN. Without MTP, only requested head rows
+      // and the checkpoint frontier consume the final layer's residual.
+      // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
+      const auto needed = std::max(
+          {96U, n_logits, checkpoint ? n - checkpoint->tokens + 1 : 0U});
+      // An all-rows observer reads every row of the last layer too.
+      const auto skipped = prefill_phase && !session.mtp_enabled_ &&
+                                   !every_row && il + 1 == c.num_layers &&
+                                   n > needed
+                               ? (n - needed) / 128 * 128
+                               : 0U;
+      const auto finish = [&](std::uint32_t rows) {
+        const auto ffn = FfnRoutesFor(l, rows, next_mixer);
+        const std::uint16_t* shared_rotated = nullptr;
+        MoeOutput moe_output{};
+        const auto norm = [&] {
+          const DeviceTensor* const rotate[]{&l.shexp_gate, &l.shexp_up};
+          return Combine(xn_input, error_msg, s_.res, mixed.inject_parts,
+                         &l.hc_ffn, rows, ffn.defer_residual,
+                         AbliterationAt(session, il, false), true) &&
+                 HcMix(l.hc_ffn, s_.res, s_.mixed, s_.inject, rows, error_msg,
+                       false, ffn.half_mix, rotate, &shared_rotated, xn_input,
+                       &mixed);
+        };
+        const auto experts = [&] {
+          return Moe(l, s_.mixed, s_.block_out, rows, error_msg, false,
+                     ffn.defer_epilogue, shared_rotated, &moe_output, mixed);
+        };
+        return families::decoder::Normalized(norm, experts, [&] {
+          // The next layer's attention mixer follows the MoE epilogue (upstream
+          // #1433).
+          if (il + 1 < end_layer)
+            PrefetchWeights(rows, &DecodeMixerDown(layers[il + 1].hc_attn),
+                            kPrefetchMixerBytes);
+          if (!Combine(xn_input, error_msg, s_.res, mixed.inject_parts,
+                       next_norm, rows, false,
+                       AbliterationAt(session, il, true), next_mixer != nullptr,
+                       moe_output, xn_input))
+            return false;
+          if (residual_settings != nullptr) {
+            ProjectResidual(s_.res, session, il, rows);
+          }
+          return true;
+        });
+      };
+      if (skipped != 0) {
+        struct RestoreScratch {
+          Executor* executor;
+          Scratch scratch;
+          ~RestoreScratch() { executor->s_ = scratch; }
+        } restore{this, s_};
+        auto tail = RowScratch(s_, skipped);
+        tail.inject =
+            s_.inject + std::size_t{skipped} * c.hc_count * mixed.inject_parts;
+        s_ = tail;
+        return finish(n - skipped);
+      }
+      return finish(n);
+    };
+    if (!block.Lower(mix, feed))
       return false;
-    }
     if (session.activation_observer_) {
       const std::uint32_t observed = session.observe_all_rows_ ? n : 1;
       std::vector<float> row(std::size_t{observed} * c.HcDim());

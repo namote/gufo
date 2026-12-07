@@ -60,6 +60,28 @@ constexpr MatrixRows RowsFor(TextMatrix role) {
 
 using RowBuffers = std::array<float*, RowCount>;
 
+template<class Views>
+RowBuffers ProjectionRows(const Views& s, float* logits = nullptr) {
+  return {s.decode.hidden.data(),
+          s.decode.normed.data(),
+          s.ssm.qkv.data(),
+          s.attention.q.data(),
+          s.attention.k.data(),
+          s.attention.v.data(),
+          s.ssm.gate.data(),
+          s.ssm.alpha.data(),
+          s.ssm.beta.data(),
+          s.ssm.out.data(),
+          s.attention.output.data(),
+          s.ffn.gate.data(),
+          s.ffn.up.data(),
+          s.ffn.activation.data(),
+          s.ffn.out.data(),
+          reinterpret_cast<float*>(s.decode.weight_bf16.data()),
+          logits,
+          nullptr};
+}
+
 inline auto BindRows(const RowBuffers& buffers, TextMatrix role,
                      std::size_t context_offset = 0) {
   const auto [input, output] = RowsFor(role);
@@ -73,7 +95,7 @@ inline auto BindRows(const RowBuffers& buffers, TextMatrix role,
 // convolution history. A decode table and a session use the same indices.
 struct LayerVisit {
   unsigned layer, slot;
-  bool repeated() const { return layer != slot; }
+  constexpr bool repeated() const { return layer != slot; }
 
   template<class Layers, class History>
   auto Bind(const Layers& layers, History* history) const {

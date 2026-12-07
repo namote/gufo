@@ -7,6 +7,7 @@
 
 #include "src/cache/backing_plan.hpp"
 #include "src/cache/types.hpp"
+#include "src/families/decoder/snapshot.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 
@@ -53,11 +54,7 @@ enum class ContinuationPart {
          part == ContinuationPart::kDraftPooledKeys;
 }
 
-struct ContinuationComponent {
-  cache::ComponentDescriptor descriptor;
-  ContinuationPart part;
-  std::uint32_t layer{0};
-};
+using ContinuationComponent = families::decoder::SnapshotSlot<ContinuationPart>;
 
 // Host metadata has an explicit fixed-size representation. It includes the
 // model-owned length policy, PLE n-gram tail, hidden frontier and input
@@ -67,7 +64,8 @@ inline constexpr std::size_t kContinuationMetadataBytes = 160;
 
 using cache::ContinuationBackingClass;
 
-class ContinuationLayout {
+class ContinuationLayout
+    : public families::decoder::SnapshotSlots<ContinuationComponent> {
 public:
   /// FP16 recurrent state components hold half the bytes under layout
   /// version 2 (FP32: 1), so neither restores into the other.
@@ -75,13 +73,9 @@ public:
       const Config&, bool mtp, std::uint32_t context, std::uint32_t kept_rows,
       bool kvarn = false, int kvarn_bits = 4,
       rocm::GdnStateFormat recurrent_state = rocm::GdnStateFormat::kFp32);
-  [[nodiscard]] std::span<const ContinuationComponent> Components() const {
-    return components_;
-  }
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
       std::uint32_t target, std::uint32_t draft, std::uint32_t blocks,
       std::uint32_t draft_blocks) const;
-  [[nodiscard]] std::size_t PrivateBytes() const noexcept;
   // Precommitted classes include allocator headroom. Preserve row capacity
   // for independent execution slots and budget checkpoint tails explicitly;
   // remaining capacity extends private-state retention.
@@ -99,7 +93,6 @@ public:
 private:
   std::uint32_t context_, ratio_, raw_capacity_;
   bool mtp_;
-  std::vector<ContinuationComponent> components_;
 };
 
 }  // namespace gufo::models::qwen4exp

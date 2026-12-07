@@ -25,8 +25,7 @@ namespace gufo::models::qwen {
 /// DeltaNet), as the weight loader decides.
 [[nodiscard]] constexpr bool IsFullAttentionLayer(
     const ModelConfig& config, std::uint32_t layer) noexcept {
-  return config.full_attention_interval != 0 &&
-         (layer + 1) % config.full_attention_interval == 0;
+  return config.Decoder().FullAttention(layer);
 }
 
 /// The schema of a loaded configuration. Its architecture is

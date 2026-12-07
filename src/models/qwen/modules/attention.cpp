@@ -76,7 +76,7 @@ void AttnForward(const CpuLayerContext& ctx, const AttnLayerView& view,
 
   ForwardAttention(arena.q, arena.k, arena.v, arena.ssm_gate.subspan(0, q_size),
                    view.output, kv,
-                   ctx.LayerIndex() / config.full_attention_interval, pos,
+                   config.Decoder().AttentionBefore(ctx.LayerIndex()), pos,
                    config.num_attention_heads, config.num_key_value_heads,
                    config.head_dim, hidden_size, arena.attn_scores, out);
 }

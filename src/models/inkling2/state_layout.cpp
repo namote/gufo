@@ -1,7 +1,6 @@
 #include "src/models/inkling2/state_layout.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <cstring>
 #include <stdexcept>
 
@@ -20,59 +19,36 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
   if (ring_rows < kWindowRows + kRowsPerChunk - 1)
     throw std::invalid_argument(
         "inkling2: sliding-window ring smaller than a checkpoint keeps");
-  const auto add = [&](Part part, cache::ComponentKind kind, std::size_t row,
-                       std::size_t state, std::uint32_t visit, bool global,
-                       cache::Rows chunk = kRowsPerChunk,
-                       std::uint32_t version = 1) {
-    const auto id = static_cast<std::uint32_t>(components_.size() + 1);
-    // Inkling 2 private state never names rows (cache::PrivateStateBytes is
-    // then state_bytes).
-    assert(kind == cache::ComponentKind::kAppendRows || !row);
-    cache::ComponentDescriptor d;
-    d.id = {id};
-    d.layout_version = version;
-    d.kind = kind;
-    d.row_bytes = row;
-    d.rows_per_chunk = row ? chunk : 0;
-    d.state_bytes = state;
-    components_.push_back({d, part, visit, global});
-  };
-  add(Part::kMeta, cache::ComponentKind::kPrivateState, 0, kMetaBytes, 0,
-      false);
-  add(Part::kLogits, cache::ComponentKind::kPrivateState, 0, logits_bytes_, 0,
-      false);
-  add(Part::kConv, cache::ComponentKind::kPrivateState, 0, kConvBytes, 0,
-      false);
+  AddSlot(Part::kMeta, 0, kMetaBytes, 0, kRowsPerChunk, 1, false);
+  AddSlot(Part::kLogits, 0, logits_bytes_, 0, kRowsPerChunk, 1, false);
+  AddSlot(Part::kConv, 0, kConvBytes, 0, kRowsPerChunk, 1, false);
   // Global visits: append rows. Window visits: private window state.
   const auto stream = [&](Part part, std::uint32_t visit, bool global) {
-    if (global)
-      add(part, cache::ComponentKind::kAppendRows, kKvRowBytes, 0, visit, true);
-    else
-      add(part, cache::ComponentKind::kPrivateState, 0, kWindowStateBytes,
-          visit, false);
+    AddSlot(part, global ? kKvRowBytes : 0, global ? 0 : kWindowStateBytes,
+            visit, kRowsPerChunk, 1, global);
   };
   // KVarN: one group per record row and chunk (a group never crosses a
   // page, so every chunk can be retained); the version names the type.
   const auto kvarn_version = static_cast<std::uint32_t>(kv) + 1;
-  for (std::uint32_t v = 0; v < kVisits; ++v) {
-    const bool global = c.global_layer[c.PhysOfVisit(v)];
+  const auto decoder = c.Decoder();
+  for (const auto [layer, v] : decoder.Slots()) {
+    const bool global = c.global_layer[layer];
     if (global && IsKvarn(kv)) {
-      add(Part::kKvarnRecords, cache::ComponentKind::kAppendRows,
-          kvarn_.group_bytes, 0, v, true, 1, kvarn_version);
-      add(Part::kKvarnPlane, cache::ComponentKind::kPrivateState, 0,
-          kKvarnPlaneStateBytes, v, true, kRowsPerChunk, kvarn_version);
+      AddSlot(Part::kKvarnRecords, kvarn_.group_bytes, 0, v, 1, kvarn_version,
+              true);
+      AddSlot(Part::kKvarnPlane, 0, kKvarnPlaneStateBytes, v, kRowsPerChunk,
+              kvarn_version, true);
       continue;
     }
     stream(Part::kKey, v, global);
     stream(Part::kValue, v, global);
   }
   if (drafter) {
-    add(Part::kDraftF, cache::ComponentKind::kPrivateState, 0, kDraftFBytes, 0,
-        false);
+    AddSlot(Part::kDraftF, 0, kDraftFBytes, 0, kRowsPerChunk, 1, false);
     for (std::uint32_t l = 0; l < kDraftLayers; ++l) {
       const bool global = !Drafter::WindowLayer(static_cast<int>(l));
-      stream(Part::kKey, kVisits + l, global);
-      stream(Part::kValue, kVisits + l, global);
+      stream(Part::kKey, decoder.Visits() + l, global);
+      stream(Part::kValue, decoder.Visits() + l, global);
     }
   }
 }
@@ -85,12 +61,9 @@ const StateComponent& StateLayout::Component(cache::ComponentId id) const {
 
 std::vector<cache::ComponentPosition> StateLayout::Positions(
     std::size_t position) const {
-  std::vector<cache::ComponentPosition> p;
-  p.reserve(components_.size());
-  for (const auto& c : components_)
-    p.push_back({c.descriptor.id,
-                 IsKvarnRecords(c) ? KvarnRecordRows(position) : position});
-  return p;
+  return SlotPositions([position](const auto& c) {
+    return IsKvarnRecords(c) ? KvarnRecordRows(position) : position;
+  });
 }
 
 std::pair<cache::Rows, cache::Rows> StateLayout::RestoreRange(
@@ -98,14 +71,6 @@ std::pair<cache::Rows, cache::Rows> StateLayout::RestoreRange(
   if (d.kind == cache::ComponentKind::kPrivateState)
     return {0, cache::PrivateStateBytes(d, position)};
   return {0, position};
-}
-
-std::size_t StateLayout::PrivateBytes() const {
-  std::size_t b = 0;
-  for (const auto& c : components_)
-    if (c.descriptor.kind == cache::ComponentKind::kPrivateState)
-      b += cache::PrivateStateMaxBytes(c.descriptor);
-  return b;
 }
 
 std::size_t StateLayout::SessionBytes(std::uint32_t context) const {
@@ -154,8 +119,8 @@ void MaskKvarnPlane(std::uint64_t position, std::size_t offset,
 SessionStateAccess::Stream SessionStateAccess::RowStream(const Session& s,
                                                          std::uint32_t visit,
                                                          bool value) {
-  if (visit >= kVisits) {
-    const std::uint32_t l = visit - kVisits;
+  if (visit >= s.slots_.size()) {
+    const std::uint32_t l = visit - s.slots_.size();
     if (l >= kDraftLayers || s.draft_.k[l] == nullptr)
       throw std::invalid_argument("inkling2: no drafter layer for the visit");
     return {value ? s.draft_.v[l] : s.draft_.k[l], s.draft_.cap[l],

@@ -474,8 +474,6 @@ void Executor::PrepareAttentionPlans() {
       profiles;
   plans_.attention.resize(model_->layers().size() + model_->has_mtp());
   const auto prepare = [&](const DeviceLayer& l) {
-    if (l.linear)
-      return;
     auto loaded = std::make_shared<AttentionLayer>();
     auto& f = *loaded;
     f.stacked = !l.attn_qkv.empty();
@@ -585,8 +583,8 @@ void Executor::PrepareAttentionPlans() {
     f.programs = programs;
     plans_.attention[LayerIndex(l)] = std::move(loaded);
   };
-  for (const auto& l : model_->layers())
-    prepare(l);
+  for (auto i : c.Decoder().StateLayers(false))
+    prepare(model_->layers()[i]);
   if (model_->has_mtp())
     prepare(model_->mtp());
 }

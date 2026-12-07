@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/families/decoder/definition.hpp"
 #include "src/models/qwen4exp/profiles.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
@@ -84,6 +85,12 @@ struct Config {
   // Speculative MTP block (`nextn`), present in the draft sidecar only.
   std::uint32_t nextn_layers{0};
 
+  [[nodiscard]] constexpr auto Decoder() const noexcept {
+    using namespace families::decoder;
+    return Definition<Residual::HyperConnection, Block::Experts>{
+        {num_layers, full_attention_interval}};
+  }
+
   [[nodiscard]] std::uint32_t GenerationVocabSize() const noexcept {
     return generation_vocab_size ? generation_vocab_size : vocab_size;
   }
@@ -116,14 +123,20 @@ struct Config {
 
   /// Linear (GatedDeltaNet) layers: all but every full_attention_interval-th.
   [[nodiscard]] std::uint32_t LinearLayerCount() const noexcept {
-    return num_layers - num_layers / full_attention_interval;
+    return Decoder().RecurrentBefore(num_layers);
+  }
+  [[nodiscard]] std::size_t StateElements() const noexcept {
+    return std::size_t{ssm_num_v_heads} * ssm_head_dim * ssm_head_dim;
+  }
+  [[nodiscard]] std::size_t PleHistoryElements() const noexcept {
+    return ple_layer >= 0 ? std::size_t{PleConvHistory()} * HcDim() : 0;
   }
   /// Elements of one linear layer's convolution history.
   [[nodiscard]] std::size_t ConvHistoryElements() const noexcept {
     return std::size_t{ssm_conv_kernel - 1} * SsmConvChannels();
   }
   [[nodiscard]] bool IsLinearLayer(std::uint32_t layer) const noexcept {
-    return layer < num_layers && ((layer + 1) % full_attention_interval) != 0;
+    return Decoder().Recurrent(layer);
   }
   [[nodiscard]] bool IsPleLayer(std::uint32_t layer) const noexcept {
     return ple_layer >= 0 && layer == static_cast<std::uint32_t>(ple_layer);

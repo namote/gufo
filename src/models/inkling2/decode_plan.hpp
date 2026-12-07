@@ -174,130 +174,137 @@ inline core::plan::LaunchList DecodeLaunchList(
   };
   add("Embed", {step}, {x});
   add("EmbedNorm", {x}, {x});
-  for (unsigned visit = 0; visit < c.n_visits; ++visit) {
-    const auto position = c.Visit(visit);
+  for (const auto block : c.Decoder().Layers()) {
+    const auto visit = block.ordinal;
+    const auto position = block.position;
     layer = position.layer;
     slot = position.slot;
-    const bool loop = slot != layer, global = c.global_layer[layer];
+    const bool loop = position.repeated(), global = block.global_attention;
     const auto& p = f.layer[layer];
     const auto& s = sites[layer];
-    const bool compressed = kvarn && global;
-    if (layer == c.core_start) {
-      if (pending)
+    const auto mix = [&](families::decoder::Mixer) {
+      const bool compressed = kvarn && global;
+      if (block.starts_repeat_span) {
+        if (pending)
+          finish(add("Flush", {x}, {}));
+        if (!loop)
+          add("SavePrelude", {x}, {prelude});
+        else {
+          add("SaveBank", {x}, {bank});
+          add("RestorePrelude", {prelude}, {x});
+          add("Messages", {bank}, {msg});
+        }
+      }
+      if (key.has(DecodeShape::Prefetch) && (p.proj || p.bproj)) {
+        touch("TouchProjection", ProjectionWeight);
+      }
+      if (pending && (global || !s.query_mix))
         finish(add("Flush", {x}, {}));
-      if (!loop)
-        add("SavePrelude", {x}, {prelude});
-      else {
-        add("SaveBank", {x}, {bank});
-        add("RestorePrelude", {prelude}, {x});
-        add("Messages", {bank}, {msg});
-      }
-    }
-    if (key.has(DecodeShape::Prefetch) && (p.proj || p.bproj)) {
-      touch("TouchProjection", ProjectionWeight);
-    }
-    if (pending && (global || !s.query_mix))
-      finish(add("Flush", {x}, {}));
-    if (s.query_mix)
-      finish(add("MixAttention", {x}, {loop ? mixed : in}));
-    if (draft && DraftTap(slot) >= 0)
-      add("CaptureVisit", {x}, {{"features", unsigned(DraftTap(slot))}});
-    if (loop)
-      add("ControllerAttention", {s.query_mix ? mixed : x, msg}, {ctl});
-    if (loop || !s.query_mix)
-      add(loop ? "ControllerAttentionNorm" : "AttentionNorm", {loop ? ctl : x},
-          {in});
-    const bool fused_tiny = p.tiny && (p.proj || p.btiny);
-    std::vector<Buffer> projections{proj};
-    if (fused_tiny)
-      projections.push_back(tiny);
-    if (p.proj) {
-      if (key.has(global || loop ? DecodeShape::FullTile
-                                 : DecodeShape::BeyondTile)) {
-        add("QuantInputs", {in}, {quant});
-        add("ProjectMma", {in, quant}, projections);
-      } else
-        add("ProjectQ8", {in}, projections);
-    } else if (p.bproj)
-      add("ProjectBf16", {in}, projections);
-    else
-      for (unsigned i = 0; i < 5; ++i)
-        add("ProjectMatrix", {in}, {proj}, i);
-    if (s.inputs)
-      add("InputTerms", {in, proj}, {proj});
-    if (!fused_tiny) {
-      if (p.tiny)
-        add("Tiny", {in}, {tiny});
+      if (s.query_mix)
+        finish(add("MixAttention", {x}, {loop ? mixed : in}));
+      if (draft && DraftTap(slot) >= 0)
+        add("CaptureVisit", {x}, {{"features", unsigned(DraftTap(slot))}});
+      if (loop)
+        add("ControllerAttention", {s.query_mix ? mixed : x, msg}, {ctl});
+      if (loop || !s.query_mix)
+        add(loop ? "ControllerAttentionNorm" : "AttentionNorm",
+            {loop ? ctl : x}, {in});
+      const bool fused_tiny = p.tiny && (p.proj || p.btiny);
+      std::vector<Buffer> projections{proj};
+      if (fused_tiny)
+        projections.push_back(tiny);
+      if (p.proj) {
+        if (key.has(global || loop ? DecodeShape::FullTile
+                                   : DecodeShape::BeyondTile)) {
+          add("QuantInputs", {in}, {quant});
+          add("ProjectMma", {in, quant}, projections);
+        } else
+          add("ProjectQ8", {in}, projections);
+      } else if (p.bproj)
+        add("ProjectBf16", {in}, projections);
       else
-        for (unsigned i = 0; i < (global ? 3U : 1U); ++i)
-          add("TinyMatrix", {in}, {tiny}, i);
-    }
-    if (key.has(DecodeShape::Prefetch) && (p.oproj || p.boproj) &&
-        (!global || !key.has(DecodeShape::Deep))) {
-      touch("TouchOutput", OutputWeight);
-    }
-    const Buffer kv{"kv", slot, Format::kF16};
-    list.inputs.push_back(kv);
-    list.outputs.push_back(kv);
-    auto& prep = add(key.has(DecodeShape::Verify) || compressed ? "PrepareKv"
-                                                                : "KvAttention",
-                     {proj, tiny, kv}, {kv});
-    history(prep, slot, "k_history", "verify_k");
-    history(prep, slot, "v_history", "verify_v");
-    const Buffer records{"records", slot, Format::kBytes};
-    if (compressed) {
-      list.inputs.push_back(records);
-      list.outputs.push_back(records);
-      add("FlushKv", {kv, records}, {kv, records});
-    }
-    const bool shared = key.has(DecodeShape::SharedKv) && global;
-    if (compressed || shared || key.has(DecodeShape::Verify)) {
-      families::decoder::AppendAttention(
-          {"VerifyAttention", "KvarnAttention", "VerifyAttentionRows"},
-          {compressed, shared}, [&](auto name, bool, unsigned) {
-            if (compressed)
-              add(name, {kv, records, proj, tiny}, {ob});
-            else {
-              add(name, {kv, proj, tiny}, {ob});
-              if (shared)
-                add("VerifyAttentionTail", {kv, proj, tiny}, {ob});
-            }
-          });
-    } else
-      prep.writes.push_back(ob);
-    const bool mma = p.oproj && key.has(DecodeShape::BeyondTile);
-    const families::decoder::RowLaunch output_row{layer,
-                                                  Shape::PassRows(0, 0, slot)};
-    families::decoder::AppendProjection(
-        list,
-        output_row(mma        ? "OutputMma"
-                   : p.oproj  ? "OutputQ8"
-                   : p.boproj ? "OutputBf16"
-                              : "OutputMatrix",
-                   {mma ? quant : ob}, {out}),
-        output_row(s.output ? "OutputTerms" : "", {ob, out}, {out}),
-        output_row(mma ? "QuantOutput" : "", {ob}, {quant}));
-    if (key.has(DecodeShape::Prefetch) && visit + 1 < c.n_visits) {
-      const auto& next = f.layer[c.PhysOfVisit(visit + 1)];
-      if (next.proj || next.bproj) {
-        touch("TouchNext", NextWeight);
+        for (unsigned i = 0; i < 5; ++i)
+          add("ProjectMatrix", {in}, {proj}, i);
+      if (s.inputs)
+        add("InputTerms", {in, proj}, {proj});
+      if (!fused_tiny) {
+        if (p.tiny)
+          add("Tiny", {in}, {tiny});
+        else
+          for (unsigned i = 0; i < (global ? 3U : 1U); ++i)
+            add("TinyMatrix", {in}, {tiny}, i);
       }
-    }
-    history(add("MixFfn", {x, out}, {x, loop ? mixed : h}), slot,
-            "attention_history", "verify_attention");
-    if (loop) {
-      add("ControllerFfn", {mixed, msg}, {ctl});
-      add("ControllerFfnNorm", {ctl}, {h});
-    }
-    add("Router", {h}, {ids});
-    if (s.experts)
-      add("ExpertRuns", {h, ids}, {expert});
-    else {
-      auto experts = DecodeExperts(p, key, layer, slot);
-      std::ranges::move(experts.launches, std::back_inserter(list.launches));
-    }
-    add("SaveResidual", {expert}, {});
-    pending = slot;
+      if (key.has(DecodeShape::Prefetch) && (p.oproj || p.boproj) &&
+          (!global || !key.has(DecodeShape::Deep))) {
+        touch("TouchOutput", OutputWeight);
+      }
+      const Buffer kv{"kv", slot, Format::kF16};
+      list.inputs.push_back(kv);
+      list.outputs.push_back(kv);
+      auto& prep =
+          add(key.has(DecodeShape::Verify) || compressed ? "PrepareKv"
+                                                         : "KvAttention",
+              {proj, tiny, kv}, {kv});
+      history(prep, slot, "k_history", "verify_k");
+      history(prep, slot, "v_history", "verify_v");
+      const Buffer records{"records", slot, Format::kBytes};
+      if (compressed) {
+        list.inputs.push_back(records);
+        list.outputs.push_back(records);
+        add("FlushKv", {kv, records}, {kv, records});
+      }
+      const bool shared = key.has(DecodeShape::SharedKv) && global;
+      if (compressed || shared || key.has(DecodeShape::Verify)) {
+        families::decoder::AppendAttention(
+            {"VerifyAttention", "KvarnAttention", "VerifyAttentionRows"},
+            {compressed, shared}, [&](auto name, bool, unsigned) {
+              if (compressed)
+                add(name, {kv, records, proj, tiny}, {ob});
+              else {
+                add(name, {kv, proj, tiny}, {ob});
+                if (shared)
+                  add("VerifyAttentionTail", {kv, proj, tiny}, {ob});
+              }
+            });
+      } else
+        prep.writes.push_back(ob);
+      const bool mma = p.oproj && key.has(DecodeShape::BeyondTile);
+      const families::decoder::RowLaunch output_row{
+          layer, Shape::PassRows(0, 0, slot)};
+      families::decoder::AppendProjection(
+          list,
+          output_row(mma        ? "OutputMma"
+                     : p.oproj  ? "OutputQ8"
+                     : p.boproj ? "OutputBf16"
+                                : "OutputMatrix",
+                     {mma ? quant : ob}, {out}),
+          output_row(s.output ? "OutputTerms" : "", {ob, out}, {out}),
+          output_row(mma ? "QuantOutput" : "", {ob}, {quant}));
+      if (key.has(DecodeShape::Prefetch) && visit + 1 < c.Decoder().Visits()) {
+        const auto& next = f.layer[c.PhysOfVisit(visit + 1)];
+        if (next.proj || next.bproj) {
+          touch("TouchNext", NextWeight);
+        }
+      }
+    };
+    const auto feed = [&](families::decoder::AttentionMixExperts ffn) {
+      history(add("MixFfn", {x, out}, {x, ffn.message ? mixed : h}), slot,
+              "attention_history", "verify_attention");
+      if (ffn.message) {
+        add("ControllerFfn", {mixed, msg}, {ctl});
+        add("ControllerFfnNorm", {ctl}, {h});
+      }
+      add("Router", {h}, {ids});
+      if (s.experts)
+        add("ExpertRuns", {h, ids}, {expert});
+      else {
+        auto experts = DecodeExperts(p, key, layer, slot);
+        std::ranges::move(experts.launches, std::back_inserter(list.launches));
+      }
+      add("SaveResidual", {expert}, {});
+      pending = slot;
+    };
+    block.Lower(mix, feed);
   }
   layer = c.n_phys;
   slot = 0;

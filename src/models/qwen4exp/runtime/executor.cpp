@@ -349,7 +349,6 @@ namespace {
 /// (about 0.53 MiB per row measured on the EXL3 pack, B7).
 constexpr std::size_t kArenaRowBytes = std::size_t{1} << 20;
 /// Alignment of the wide set's buffers inside the arena (hipMalloc's).
-constexpr std::size_t kArenaAlignment = 256;
 /// Host memory left to the OS, the RAM cache and other processes after the
 /// wide set is mapped (kHostSnapshotHeadroomBytes in serve).
 constexpr std::uint64_t kWidePassHostFloor = std::uint64_t{4} << 30;
@@ -852,9 +851,7 @@ void Session::Reset(bool reuse_mtp) {
   for (auto& l : linear_) {
     if (l.state != nullptr) {
       zero(l.conv_state, c.ConvHistoryElements() * sizeof(float));
-      zero(l.state, static_cast<std::size_t>(c.ssm_num_v_heads) *
-                        c.ssm_head_dim * c.ssm_head_dim *
-                        GdnStateElementBytes(state_format_));
+      zero(l.state, c.StateElements() * GdnStateElementBytes(state_format_));
     }
   }
   blocks_ = 0;
@@ -1249,7 +1246,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (!e->CarveRows(
             e->wide_s_, e->wide_extras_, e->wide_pass_rows_,
             [&](std::size_t bytes) {
-              return e->scratch_arena_->Take(bytes, &reason, kArenaAlignment);
+              return e->scratch_arena_->Take(
+                  bytes, &reason, families::decoder::Workspace::kAlignment);
             },
             &reason)) {
       e->scratch_arena_.reset();
@@ -1293,87 +1291,78 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
   const std::size_t slots = T * c.num_experts_used;
-  bool ok = true;
-  const auto bytes = [&](std::size_t count) {
-    void* p = allocate(std::max<std::size_t>(1, count));
-    ok = ok && p != nullptr;
-    return p;
-  };
-  const auto f32 = [&](std::size_t n) {
-    return static_cast<float*>(bytes(n * sizeof(float)));
-  };
-  const auto i32 = [&](std::size_t n) {
-    return static_cast<std::int32_t*>(bytes(n * sizeof(std::int32_t)));
-  };
-  const auto u16 = [&](std::size_t n) {
-    return static_cast<std::uint16_t*>(bytes(n * sizeof(std::uint16_t)));
-  };
-  extras = {};
+  const auto expert_shape = ExpertWorkspace(c);
+  quant::exl3::BucketLayout buckets{};
   if (format_.exl3_weights) {
-    const auto shape = ExpertWorkspace(c);
-    const auto layout = quant::exl3::PlanBuckets(shape, rows, error_msg);
-    if (!layout.bytes)
+    buckets = quant::exl3::PlanBuckets(expert_shape, rows, error_msg);
+    if (!buckets.bytes)
       return false;
-    quant::exl3::BindRows(extras.quant, shape, rows, layout, exl3_,
-                          exl3_dense_workspace_, exl3_shared_workspace_, bytes);
   }
-  s.tokens = i32(T);
-  s.x_half = u16(T * half_input_cols_);
-  s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
-  s.res = f32(T * hc_dim);
-  s.xn = f32(T * hc_dim);
-  s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
-  s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
-  s.lo = f32(T * c.hc_low_rank);
-  s.mixed = f32(T * hidden);
-  s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
-  s.block_out = f32(T * hidden);
-  s.hc_defer_w = f32(T * c.hc_count);
-  s.xn_scale = f32(T * c.hc_count);
   const std::size_t linear_projection = std::max<std::size_t>(
       c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
-  std::size_t linear_floats = T * (linear_projection + 2 * c.ssm_num_v_heads) +
-                              T * c.SsmConvChannels(),
-              attention_floats = 0, expert_floats = 0;
-  const auto measure = [T](std::size_t& size) {
-    return [T, &size](auto&, std::size_t width) { size += T * width; };
+  const auto ggml_experts = [](const DeviceLayer& layer) {
+    return !layer.ffn_gate_exps.empty() && !layer.ffn_gate_exps.exl3;
   };
-  s.RecurrentOutputs(c, measure(linear_floats));
-  s.AttentionStage(c, mask_words_, measure(attention_floats));
-  s.ExpertStage(c, measure(expert_floats));
-  // Linear/full attention and routed experts run sequentially on stream_.
-  // Their intermediates die before the next stage, including batched rows,
-  // MTP catch-up and the deferred MoE epilogue consumed by Combine. Keep
-  // stable addresses for graph replay without reserving all three stages.
-  float* const stage =
-      f32(std::max({linear_floats, attention_floats, expert_floats,
-                    T * (linear_projection + hc_dim)}));
-  if (stage == nullptr)
+  const bool routed_q8 =
+      (model.has_mtp() && ggml_experts(model.mtp())) ||
+      std::any_of(model.layers().begin(), model.layers().end(), ggml_experts);
+  extras = {};
+  families::decoder::Workspace w(rows, allocate);
+  if (format_.exl3_weights)
+    quant::exl3::BindRows(
+        extras.quant, expert_shape, rows, buckets, exl3_, exl3_dense_workspace_,
+        exl3_shared_workspace_,
+        [&](std::size_t n) { return w.Bytes(std::max<std::size_t>(n, 1)); });
+  w(s.tokens, 1);
+  s.x_half = w.Bytes(T * half_input_cols_ * sizeof(std::uint16_t));
+  s.x_q8t = w.Bytes(Q8TiledBytes(T, model.max_q8_cols()));
+  w(s.res, hc_dim);
+  w(s.xn, hc_dim);
+  w(s.xn_half, hc_dim);
+  s.xn_q8t = w.Bytes(Q8TiledBytes(T, hc_dim));
+  w(s.lo, c.hc_low_rank);
+  w(s.mixed, hidden);
+  w(s.inject, c.hc_count * HcInjectParts(hidden));
+  w(s.block_out, hidden);
+  w(s.hc_defer_w, c.hc_count);
+  w(s.xn_scale, c.hc_count);
+  // GDN, attention and routed experts use sequential main-stream stages.
+  // The HC gate must survive the PLE output at the start of the stage.
+  w.Overlay(
+      [&](auto& stage) {
+        stage(s.qkvz, linear_projection);
+        stage(s.alpha_beta, 2 * c.ssm_num_v_heads);
+        stage(s.conv_scratch, c.SsmConvChannels());
+        s.RecurrentOutputs(c, stage);
+      },
+      [&](auto& stage) {
+        stage(s.qkvz, linear_projection);
+        stage(s.hc_gate, hc_dim);
+      },
+      [&](auto& stage) { s.AttentionStage(c, mask_words_, stage); },
+      [&](auto& stage) { s.ExpertStage(c, stage); });
+  if (options_.kvarn) {
+    const auto staging =
+        (T + kKvarnCellTokens) * std::size_t{c.AttentionKvDim()};
+    w.Elements(extras.kvarn_k, staging);
+    w.Elements(extras.kvarn_v, staging);
+  }
+  w(s.router, c.num_experts + 1);
+  w(s.ids, c.num_experts_used);
+  if (routed_q8)
+    s.routed_q8t =
+        w.Bytes(std::max(gufo::hip::Q8ActTiledBytes(T, hidden),
+                         gufo::hip::Q8ActTiledBytes(slots, c.expert_ff)));
+  w(s.rows_token, c.num_experts_used);
+  w(s.rows_slot, c.num_experts_used);
+  w.Elements(s.routed_tiles,
+             3 * hip::moe::BucketCapacity(slots, c.num_experts, 16));
+  w(s.weights, c.num_experts_used);
+  s.SharedExpert(c, w);
+  if (!w.ok())
     return false;
-  // Mixer gates die before attention/experts start. PLE also uses this
-  // buffer as its key, so keep it beyond PLE's gated output at stage.
-  s.hc_gate = stage + T * linear_projection;
-  float* cursor = stage;
-  const auto take = [&](std::size_t count) {
-    float* result = cursor;
-    cursor += count;
-    return result;
-  };
-  // Stacked and separate SSM projections are mutually exclusive. MTP's
-  // projected embedding is consumed before attention and reuses this space.
-  s.qkvz = take(T * linear_projection);
   s.qkv = s.qkvz;
   s.z = s.qkvz + T * c.SsmConvChannels();
-  s.alpha_beta = take(T * 2 * c.ssm_num_v_heads);
-  s.conv_scratch = take(T * c.SsmConvChannels());
-  const auto bind_stage = [&](auto& slot, std::size_t width) {
-    using Pointer = std::remove_reference_t<decltype(slot)>;
-    static_assert(sizeof(*slot) == sizeof(float));
-    slot = reinterpret_cast<Pointer>(take(T * width));
-  };
-  s.RecurrentOutputs(c, bind_stage);
-  cursor = stage;
-  s.AttentionStage(c, mask_words_, bind_stage);
   if (c.ple_layer >= 0) {
     // PLE finishes before this layer's mixer/SSM. Its gate consumes key
     // and query before normalization/convolution reuse those two buffers.
@@ -1385,33 +1374,6 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     s.ple_norm = s.hc_gate;
     s.ple_conv = s.xn;
   }
-  if (options_.kvarn) {
-    // A prompt chunk stages the FP16 rows of its first cell before it too.
-    const std::size_t staging =
-        (std::size_t{T} + kKvarnCellTokens) * std::size_t{c.AttentionKvDim()};
-    extras.kvarn_k = static_cast<__half*>(bytes(staging * sizeof(__half)));
-    extras.kvarn_v = static_cast<__half*>(bytes(staging * sizeof(__half)));
-  }
-  s.router = f32(T * (c.num_experts + 1));
-  s.ids = i32(slots);
-  const auto ggml_experts = [](const DeviceLayer& layer) {
-    return !layer.ffn_gate_exps.empty() && !layer.ffn_gate_exps.exl3;
-  };
-  if ((model.has_mtp() && ggml_experts(model.mtp())) ||
-      std::any_of(model.layers().begin(), model.layers().end(), ggml_experts))
-    s.routed_q8t =
-        bytes(std::max(gufo::hip::Q8ActTiledBytes(T, hidden),
-                       gufo::hip::Q8ActTiledBytes(slots, c.expert_ff)));
-  s.rows_token = i32(slots);
-  s.rows_slot = i32(slots);
-  s.routed_tiles = i32(3 * hip::moe::BucketCapacity(slots, c.num_experts, 16));
-  s.weights = f32(slots);
-  cursor = stage;
-  s.ExpertStage(c, bind_stage);
-  s.SharedExpert(c, [&](auto& slot, std::size_t width) {
-    using Pointer = std::remove_reference_t<decltype(slot)>;
-    slot = static_cast<Pointer>(bytes(T * width * sizeof(*slot)));
-  });
   if (model.has_mtp()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
@@ -1421,7 +1383,7 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
     s.mtp_eproj = s.qkvz;
     s.mtp_res = s.res;
   }
-  return ok;
+  return true;
 }
 
 void Executor::UseRows(const Scratch& scratch, const RowExtras& extras,
@@ -1671,7 +1633,7 @@ std::unique_ptr<Session> Executor::CreateSession(
   // prefill tile and the decode key rows paid for these reads at depth).
   const std::uint32_t* const kernel_table = s->kv_pool_ ? kv_table : nullptr;
   const std::uint32_t attention_layers =
-      c.num_layers / c.full_attention_interval;
+      c.Decoder().AttentionBefore(c.num_layers);
   const std::size_t fp16_layer =
       std::size_t{kKvarnPlaneTokens} * c.AttentionKvDim();
   s->state_format_ = options_.recurrent_state;
@@ -1686,7 +1648,6 @@ std::unique_ptr<Session> Executor::CreateSession(
         reinterpret_cast<std::uint8_t*>(plane_layer(layout.records, 0));
     s->kvarn_records_pitch_ = kv.layer_pitch(layout.records);
   }
-  std::uint32_t kv_slot = 0;
   const std::size_t conv_elems = c.ConvHistoryElements();
   RollbackTables tables;
   const auto depth = options_.max_speculative - 1;
@@ -1696,8 +1657,9 @@ std::unique_ptr<Session> Executor::CreateSession(
   s->allocated_bytes_ += std::size_t{table_count} * depth * sizeof(float*);
   if (c.ple_layer >= 0)
     s->ple_snapshots_ = tables.Take();
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (c.IsLinearLayer(il)) {
+  for (const auto block : c.Decoder().Layers()) {
+    const auto il = block.position.layer;
+    const auto recurrent = [&] {
       auto& l = s->linear_[il];
       l.conv_snapshots = tables.Take();
       l.state_snapshots = tables.Take();
@@ -1713,7 +1675,9 @@ std::unique_ptr<Session> Executor::CreateSession(
               GdnRollbackRecordFloats(c.ssm_num_k_heads, c.ssm_num_v_heads,
                                       c.ssm_head_dim),
           error_msg, &s->allocated_bytes_);
-    } else {
+    };
+    const auto attention = [&] {
+      const auto kv_slot = c.Decoder().AttentionBefore(il);
       auto& at = s->attention_[il];
       if (layout.fp16_trunk) {
         at.k_cache =
@@ -1730,12 +1694,12 @@ std::unique_ptr<Session> Executor::CreateSession(
       at.block_k =
           reinterpret_cast<__half*>(plane_layer(layout.pooled, kv_slot));
       at.kv_blocks = kernel_table;
-      ++kv_slot;
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
           error_msg, &s->allocated_bytes_);
       at.index_capacity = s->index_capacity_;
-    }
+    };
+    block.mixer.Select(attention, recurrent);
   }
   if (c.ple_layer >= 0) {
     const std::size_t hist =
@@ -1753,13 +1717,13 @@ std::unique_ptr<Session> Executor::CreateSession(
                      error_msg, &s->allocated_bytes_);
     // The draft block's FP16 K/V follow the trunk's FP16 layers, or are the
     // only FP16 layer of a KVarN session.
-    const std::uint32_t draft_slot = layout.fp16_trunk ? kv_slot : 0;
+    const std::uint32_t draft_slot = layout.fp16_trunk ? attention_layers : 0;
     s->mtp_.k_cache =
         reinterpret_cast<__half*>(plane_layer(layout.keys, draft_slot));
     s->mtp_.v_cache =
         reinterpret_cast<__half*>(plane_layer(layout.values, draft_slot));
     s->mtp_.block_k =
-        reinterpret_cast<__half*>(plane_layer(layout.pooled, kv_slot));
+        reinterpret_cast<__half*>(plane_layer(layout.pooled, attention_layers));
     s->mtp_.kv_blocks = kernel_table;
     s->mtp_.index_k =
         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
@@ -1814,7 +1778,7 @@ std::unique_ptr<Session> Executor::CreateSession(
 void Executor::FlushKvarnGroups(const Session& session, std::uint32_t first,
                                 std::uint32_t groups) const {
   const Config& c = config();
-  const std::uint32_t attention = c.num_layers / c.full_attention_interval;
+  const std::uint32_t attention = c.Decoder().AttentionBefore(c.num_layers);
   const std::size_t layer = std::size_t{kKvarnPlaneTokens} * c.AttentionKvDim();
   KvarnQuantizeGroups(
       session.kvarn_fp16_, session.kvarn_fp16_ + std::size_t{attention} * layer,
@@ -1903,8 +1867,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
   const auto& c = config();
   const std::size_t conv = c.ConvHistoryElements();
   const std::size_t linear = c.LinearLayerCount();
-  const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const std::size_t ple = c.PleHistoryElements();
   session.rollback_allocations_.reserve(depth);
   session.ngram_snapshots_.resize(depth);
   for (auto row = session.rollback_depth_; row < depth; ++row) {
@@ -1917,18 +1880,13 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       return false;
     session.rollback_allocations_.push_back(allocation);
     session.rollback_bytes_ += bytes;
-    auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
-        continue;
-      session.linear_[il].conv_snapshots.rows[row] = next;
-      next += conv;
-      session.linear_[il].state_snapshots.rows[row] = next;
-      next += state;
+    auto slots = families::decoder::Workspace::Packed(1, allocation);
+    for (auto il : c.Decoder().StateLayers(true)) {
+      slots.Elements(session.linear_[il].conv_snapshots.rows[row], conv);
+      slots.Elements(session.linear_[il].state_snapshots.rows[row], state);
     }
-    if (ple != 0) {
-      session.ple_snapshots_.rows[row] = next;
-    }
+    if (ple)
+      slots.Elements(session.ple_snapshots_.rows[row], ple);
     session.rollback_depth_ = row + 1;
   }
   return true;
@@ -1938,13 +1896,11 @@ std::size_t Executor::SessionBytes(
     core::SessionMode mode, std::uint32_t max_context,
     std::uint32_t rollback_depth) const noexcept {
   const auto& c = config();
-  const std::size_t attention = c.num_layers / c.full_attention_interval;
+  const std::size_t attention = c.Decoder().AttentionBefore(c.num_layers);
   const std::size_t linear = c.num_layers - attention;
   const std::size_t conv = c.ConvHistoryElements();
-  const std::size_t state =
-      std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
-  const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const std::size_t state = c.StateElements();
+  const std::size_t ple = c.PleHistoryElements();
   // K/V/pooled rows and the block table (CreateSession); the raw indexer
   // rings stay per layer.
   const auto kv_layout =
@@ -2002,14 +1958,8 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 c.vocab_size * sizeof(float)
                           : 0;
   const auto linear = c.LinearLayerCount();
-  const auto conv = c.ConvHistoryElements();
-  const auto state =
-      std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
-  const auto ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
-  const auto mutable_bytes =
-      (linear * conv + ple) * sizeof(float) +
-      linear * state * GdnStateElementBytes(options_.recurrent_state);
+  const auto ple = c.PleHistoryElements();
+  const auto mutable_bytes = PlaceHistory(1).bytes;
   if (!checkpoint_storage_) {
     bytes +=
         mutable_bytes + (has_mtp() ? std::size_t{options_.max_speculative} *
@@ -2025,44 +1975,40 @@ std::size_t Executor::DeferredScratchBytes() const {
              (WideSegmentFloats() * sizeof(float) +
               (2 * linear + (ple != 0)) * kTileDrafts * sizeof(float*));
   if (wide_segments > 1 && wide_state_.empty())
-    bytes += WideStateBytes();
+    bytes += PlaceHistory(2).bytes;
   // Committed spare blocks for captures, whether or not they exist yet.
   return bytes + SnapshotAllocator::SpareBytes(mutable_bytes);
 }
 
 std::size_t Executor::GdnStateBytes() const noexcept {
   const auto& c = config();
-  return std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
-         GdnStateElementBytes(options_.recurrent_state);
+  return c.StateElements() * GdnStateElementBytes(options_.recurrent_state);
 }
 
-std::size_t Executor::WideStateBytes() const {
+Executor::HistoryPlanes Executor::PlaceHistory(unsigned copies,
+                                               void* base) const {
   const auto& c = config();
-  const std::size_t linear = c.LinearLayerCount();
-  // wide_state_ and wide_base_, then wide_conv_base_ and wide_ple_base_.
-  const std::size_t conv = c.ConvHistoryElements() * sizeof(float);
-  const std::size_t ple = c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} *
-                                                 c.HcDim() * sizeof(float)
-                                           : 0;
-  return 2 * linear * GdnStateBytes() + linear * conv + ple;
+  const auto layers = c.LinearLayerCount();
+  auto slots = families::decoder::Workspace::Packed(1, base);
+  HistoryPlanes planes;
+  slots.Elements(planes.states, layers * GdnStateBytes() * copies);
+  slots.Elements(planes.conv, layers * c.ConvHistoryElements());
+  if (const auto count = c.PleHistoryElements())
+    slots.Elements(planes.ple, count);
+  planes.bytes = slots.bytes();
+  return planes;
 }
 
 std::size_t Executor::WideSegmentFloats() const {
   const auto& c = config();
   const std::size_t conv = c.ConvHistoryElements();
-  const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const std::size_t ple = c.PleHistoryElements();
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
-  std::size_t floats = ple * (kRows + 1);
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (!c.IsLinearLayer(il))
-      continue;
-    floats += conv * (kRows + 1);
-    for (std::uint32_t row = 0; row < kRows; ++row)
-      floats += GdnRollbackRowFloats(row, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                                     c.ssm_head_dim);
-  }
-  return floats;
+  std::size_t linear = conv * (kRows + 1);
+  for (std::uint32_t row = 0; row < kRows; ++row)
+    linear += GdnRollbackRowFloats(row, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                                   c.ssm_head_dim);
+  return ple * (kRows + 1) + c.LinearLayerCount() * linear;
 }
 
 bool Executor::EnsureWideSegments(std::uint32_t segments,
@@ -2078,35 +2024,25 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
     return false;
   if (wide_state_.empty()) {
     float* allocation = nullptr;
-    if (!Check(hip::AllocateDevice(&allocation, WideStateBytes()),
+    if (!Check(hip::AllocateDevice(&allocation, PlaceHistory(2).bytes),
                "wide verification state", error_msg))
       return false;
     wide_allocations_.push_back(allocation);
     wide_state_.assign(c.num_layers, nullptr);
     wide_base_.assign(c.num_layers, nullptr);
     wide_conv_base_.assign(c.num_layers, nullptr);
-    auto* next = reinterpret_cast<std::uint8_t*>(allocation);
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
-        continue;
-      wide_state_[il] = next;
-      next += GdnStateBytes();
-      wide_base_[il] = next;
-      next += GdnStateBytes();
+    const auto history = PlaceHistory(2, allocation);
+    for (auto il : c.Decoder().StateLayers(true)) {
+      const auto index = c.Decoder().RecurrentBefore(il);
+      auto* state = history.states + 2 * index * GdnStateBytes();
+      wide_state_[il] = state;
+      wide_base_[il] = state + GdnStateBytes();
+      wide_conv_base_[il] = history.conv + index * c.ConvHistoryElements();
     }
-    const std::size_t conv_bytes = c.ConvHistoryElements() * sizeof(float);
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
-        continue;
-      wide_conv_base_[il] = reinterpret_cast<float*>(next);
-      next += conv_bytes;
-    }
-    wide_ple_base_ =
-        c.ple_layer >= 0 ? reinterpret_cast<float*>(next) : nullptr;
+    wide_ple_base_ = history.ple;
   }
   const std::size_t conv = c.ConvHistoryElements();
-  const std::size_t ple =
-      c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  const std::size_t ple = c.PleHistoryElements();
   constexpr std::uint32_t kRows = kWideSegmentRows - 1;
   static_assert(kRows == kTileDrafts);
   wide_segments_.reserve(segments);
@@ -2129,30 +2065,23 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
                "wide rollback allocation", error_msg))
       return false;
     wide_allocations_.push_back(allocation);
-    auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
-        continue;
+    auto slots = families::decoder::Workspace::Packed(1, allocation);
+    for (auto il : c.Decoder().StateLayers(true)) {
       seg.conv[il] = tables.Take();
       seg.state[il] = tables.Take();
-      seg.conv_start[il] = next;
-      next += conv;
-      for (std::uint32_t row = 0; row < kRows; ++row) {
-        seg.conv[il].rows[row] = next;
-        next += conv;
-        seg.state[il].rows[row] = next;
-        next += GdnRollbackRowFloats(row, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                                     c.ssm_head_dim);
+      slots.Elements(seg.conv_start[il], conv);
+      for (unsigned row = 0; row < kRows; ++row) {
+        slots.Elements(seg.conv[il].rows[row], conv);
+        slots.Elements(seg.state[il].rows[row],
+                       GdnRollbackRowFloats(row, c.ssm_num_k_heads,
+                                            c.ssm_num_v_heads, c.ssm_head_dim));
       }
     }
-    if (ple != 0) {
+    if (ple) {
       seg.ple = tables.Take();
-      seg.ple_start = next;
-      next += ple;
-      for (std::uint32_t row = 0; row < kRows; ++row) {
-        seg.ple.rows[row] = next;
-        next += ple;
-      }
+      slots.Elements(seg.ple_start, ple);
+      for (unsigned row = 0; row < kRows; ++row)
+        slots.Elements(seg.ple.rows[row], ple);
     }
     wide_segments_.push_back(std::move(seg));
   }

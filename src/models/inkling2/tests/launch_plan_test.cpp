@@ -80,11 +80,11 @@ void Prefill(bool q8, bool compressed, bool terms, unsigned rows,
   const auto& c = w.config;
   Names pass{"EmbedRows"_op, "EmbeddingNorm"_op, "InputRows"_op,
              "DenseItems"_op};
-  for (unsigned v = 0; v < c.n_visits; ++v) {
+  for (unsigned v = 0; v < c.Decoder().Visits(); ++v) {
     unsigned ip = c.PhysOfVisit(v);
     auto& l = w.layers[ip];
     const bool loop = c.IsCore(ip) && ip != v,
-               global = l.is_global = ip % 6 == 5;
+               global = w.config.global_layer[ip] = ip % 6 == 5;
     l.attn_res_query.data = ip ? &c : nullptr;
     auto slot = loop ? c.n_phys + v - c.core_end : ip;
     if (v == c.core_start)

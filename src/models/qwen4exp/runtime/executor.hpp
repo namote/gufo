@@ -32,6 +32,7 @@
 #include "src/core/quant/exl3/workspace.hpp"
 #include "src/core/session_mode.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
@@ -1521,7 +1522,6 @@ private:
       return {tensors.data(), count};
     }
   };
-  static MixerRotate MixerRotateOf(const DeviceLayer& l);
   /// The mixer that consumes the FFN combine of layer `il`: none after
   /// the last layer, before a PLE layer, or when the session projects its
   /// post-layer residual (`residual_projected`).
@@ -1691,6 +1691,15 @@ private:
                    std::string* error, PrefillCheckpoint* checkpoint,
                    std::span<const std::int32_t> next, float* score_logits);
   /// Enqueues one trunk batch (control and token upload through logits).
+  struct MixerPass {
+    unsigned layer, rows, start, pool;
+    bool sparse, last{}, speculative{};
+    PrefillCheckpoint* checkpoint{};
+    const GdnChainWords* chain{};
+  };
+  bool ForwardMixer(families::decoder::Mixer mixer, Session& session,
+                    const MixerPass& pass, HcMixed mixed,
+                    const std::uint16_t* rotated, std::string* error);
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
                    std::uint32_t start_pos, std::uint32_t pool_grid,
@@ -1933,34 +1942,32 @@ private:
     // One width per row-addressed operand, used to size the stage and bind
     // both its base and its slices. Convolution history is a separate prefix.
     template<class Visit>
-    void AttentionStage(const Config& c, unsigned words, Visit visit) {
+    void AttentionStage(const Config& c, unsigned words, Visit&& visit) {
       const auto query = c.AttentionQDim(), kv = c.AttentionKvDim();
       visit(qg, 2 * (query + kv));
-      visit(q, query);
+      families::decoder::AttentionRows(visit, q, k, v, query, kv);
       visit(attn_gate, query);
-      visit(k, kv);
-      visit(v, kv);
       visit(iq, c.indexer_heads * c.indexer_head_dim);
       visit(ik, c.indexer_head_dim);
       visit(mask, words);
       visit(ctx, query);
     }
     template<class Visit>
-    void RecurrentOutputs(const Config& c, Visit visit) {
+    void RecurrentOutputs(const Config& c, Visit&& visit) {
       visit(qn, c.SsmKeyDim());
       visit(kn, c.SsmKeyDim());
       visit(gdn_raw, c.SsmValueDim());
       visit(gdn_out, c.SsmValueDim());
     }
     template<class Visit>
-    void ExpertStage(const Config& c, Visit visit) {
+    void ExpertStage(const Config& c, Visit&& visit) {
       const auto used = std::size_t{c.num_experts_used};
       visit(gate_e, used * c.expert_ff);
       visit(up_e, used * c.expert_ff);
       visit(down_e, used * c.hidden_size);
     }
     template<class Visit>
-    void SharedExpert(const Config& c, Visit visit) {
+    void SharedExpert(const Config& c, Visit&& visit) {
       visit(shexp_gate, c.shared_expert_ff);
       visit(shexp_up, c.shared_expert_ff);
       visit(shexp_out, c.hidden_size);
@@ -2114,7 +2121,7 @@ private:
   /// start and wide_base_ the state before the pass (RollbackWide). For the
   /// Flash-Next geometry (36 linear layers) that is 45.7 MiB per segment
   /// past the first plus 216 MiB of wide_state_ and wide_base_ (108 MiB for
-  /// FP16 state), 536 MiB at 64 rows (WideSegmentFloats, WideStateBytes),
+  /// FP16 state), 536 MiB at 64 rows (WideSegmentFloats and PlaceHistory),
   /// allocated by ReserveDecodeScratch or else on first use, and until then
   /// reserved with the other lazy scratch (DeferredScratchBytes).
   struct WideSegment {
@@ -2147,7 +2154,14 @@ private:
   std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
   bool EnsureWideSegments(std::uint32_t segments, std::string* error);
   [[nodiscard]] std::size_t WideSegmentFloats() const;
-  [[nodiscard]] std::size_t WideStateBytes() const;
+  // Checkpoints hold one state per recurrent layer, wide verification holds
+  // two.
+  struct HistoryPlanes {
+    std::uint8_t* states{};
+    float *conv{}, *ple{};
+    std::size_t bytes{};
+  };
+  HistoryPlanes PlaceHistory(unsigned copies, void* base = nullptr) const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, WideProgress* wide,
                         std::string* error);
   /// Commits or cuts back the recurrent, convolution and PLE state of a

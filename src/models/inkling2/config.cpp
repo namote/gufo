@@ -4,17 +4,6 @@
 
 namespace gufo::models::inkling2 {
 
-std::uint32_t Inkling2Config::PhysOfVisit(std::uint32_t v) const {
-  const auto core_visits = n_passes * CoreLen();
-  if (v < core_start) {
-    return v;
-  }
-  if (v < core_start + core_visits) {
-    return core_start + (v - core_start) % CoreLen();
-  }
-  return v - (n_passes - 1) * CoreLen();
-}
-
 bool ParseConfig(const core::GgufReader& reader, Inkling2Config* out,
                  std::string* why) try {
   const auto arch = reader.GetMetadataString("general.architecture");
@@ -89,7 +78,9 @@ bool ParseConfig(const core::GgufReader& reader, Inkling2Config* out,
   const auto pattern = per_layer(pattern_field);
   c.CheckKeys();
   for (std::size_t il = 0; il < entries; ++il) {
-    const bool global = il % 6 == 5;
+    const bool global =
+        families::decoder::HybridLayers{config.n_phys, config.attn_res_block}
+            .FullAttention(il);
     if (pattern[il] != (global ? 0U : 1U))
       throw std::runtime_error(c.Key(pattern_field) + " marks layer " +
                                std::to_string(il) +

@@ -878,12 +878,6 @@ bool Executor::HalfOnlyMixer(const DeviceLayer& l,
          lora_pass_.plans->dense->mixer_half[LayerIndex(l)];
 }
 
-Executor::MixerRotate Executor::MixerRotateOf(const DeviceLayer& l) {
-  if (l.linear)
-    return {{&l.ssm_qkv, &l.ssm_gate}, l.ssm_in.empty() ? 2U : 0U};
-  return {{&l.attn_q, &l.attn_k, &l.attn_v}, 3};
-}
-
 const DeviceMixer* Executor::NextMixer(std::uint32_t il,
                                        bool residual_projected) const {
   const Config& c = config();

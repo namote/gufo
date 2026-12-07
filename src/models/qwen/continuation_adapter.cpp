@@ -49,7 +49,7 @@ std::byte* KvLayerBase(const hip::QwenGpuArena& arena,
                        const ContinuationComponent& component,
                        const models::qwen::ModelConfig& c) {
   const auto plane = component.part == ContinuationPart::kValue ? 1U : 0U;
-  const std::size_t layer = component.layer / c.full_attention_interval;
+  const std::size_t layer = c.Decoder().AttentionBefore(component.layer);
   return reinterpret_cast<std::byte*>(arena.KvPlaneBase(plane)) +
          layer * arena.KvLayerPitchRows() * component.descriptor.row_bytes;
 }
@@ -454,7 +454,7 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
         std::size_t{draft_config_.max_draft_tokens} + 1);
   // Prepare the rollback pair before readiness. Pinning the current buffer
   // for a prefill pass then requires neither an allocation nor a state copy.
-  executor->arena_.AllocateRecurrentSnapshot();
+  executor->arena_.AllocateRecurrentBank(1);
   std::unique_ptr<hip::QwenDFlashGpuDraftBackend> draft;
   if (draft_model_) {
     std::string error;
@@ -1013,7 +1013,7 @@ cache::Completion ContinuationAdapter::TransferRows(
   const auto& c = model_->GetConfig();
   auto& arena = state.executor->arena_;
   const auto row = component.descriptor.row_bytes;
-  const std::size_t layer = component.layer / c.full_attention_interval;
+  const std::size_t layer = c.Decoder().AttentionBefore(component.layer);
   const std::size_t plane = component.part == ContinuationPart::kValue
                                 ? c.FullAttentionLayerCount()
                                 : 0;

@@ -2370,7 +2370,7 @@ std::shared_ptr<server::TextModelRunner> CreateInkling2TextRunner(
         {"logits_dtype", "f32"},
         {"logits_vocab", cfg.n_vocab_text},
         {"physical_layers", cfg.n_phys},
-        {"visits", cfg.n_visits},
+        {"visits", cfg.Decoder().Visits()},
         {"core_start", cfg.core_start},
         {"core_end", cfg.core_end},
         {"passes", cfg.n_passes},

@@ -4,14 +4,21 @@
 
 namespace gufo::models::qwen4exp::route {
 
+struct BatchInputLayout {
+  core::plan::Buffer stack, first, second, value, alpha;
+};
+inline constexpr BatchInputLayout kAttentionInputs{
+    {"q_gate_kv"}, {"q_gate"}, {"k"}, {"v"}, {}};
+inline constexpr BatchInputLayout kRecurrentInputs{
+    {"qkvz"}, {"qkv"}, {"z"}, {}, {"alpha_beta"}};
+
 // A batch plan describes one slab. Its row count is supplied by the call,
 // so a full slab and a shorter verification tail share the same program.
 inline core::plan::LaunchList BatchInputs(bool packed, bool grouped,
-                                          bool linear, bool terms) {
+                                          BatchInputLayout layout, bool terms) {
   using namespace core::plan;
-  const Buffer mixed{"mixed"}, first{linear ? "qkv" : "q_gate"},
-      second{linear ? "z" : "k"}, value{"v"}, alpha{"alpha_beta"};
-  const Buffer stack{linear ? "qkvz" : "q_gate_kv"};
+  const auto [stack, first, second, value, alpha] = layout;
+  const Buffer mixed{"mixed"};
   LaunchList list{{mixed}, {}, {}};
   auto project = [&](std::string_view name, std::vector<Buffer> outputs) {
     list.launches.push_back({name, Shape::PassRows(), {mixed}, outputs});
@@ -21,16 +28,16 @@ inline core::plan::LaunchList BatchInputs(bool packed, bool grouped,
     project("packed", {stack});
   } else if (grouped) {
     std::vector<Buffer> outputs{first, second};
-    if (!linear)
+    if (!value.slot.empty())
       outputs.push_back(value);
     project("grouped", std::move(outputs));
   } else {
     project("first", {first});
     project("second", {second});
-    if (!linear)
+    if (!value.slot.empty())
       project("value", {value});
   }
-  if (linear)
+  if (!alpha.slot.empty())
     project("alpha_beta", {alpha});
   if (terms) {
     auto reads = list.outputs;

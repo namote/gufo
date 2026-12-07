@@ -6,7 +6,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
 
-#include "src/families/decoder/binding.hpp"
+#include "src/families/decoder/definition.hpp"
 
 namespace gufo::models::inkling2 {
 
@@ -22,7 +22,6 @@ struct Inkling2Config {
 
   // Trunk.
   std::uint32_t n_phys = kPhysLayers;
-  std::uint32_t n_visits = 48;  // layer applications per token
   std::uint32_t n_embd = 2304;
   std::uint32_t n_head = 24;
   std::uint32_t n_head_kv = 8;
@@ -61,25 +60,27 @@ struct Inkling2Config {
   /// True for the full-attention layers (5, 11, 17, 23).
   std::array<bool, kPhysLayers> global_layer{};
 
-  [[nodiscard]] std::uint32_t CoreLen() const { return core_end - core_start; }
+  [[nodiscard]] constexpr auto Decoder() const noexcept {
+    using namespace families::decoder;
+    return Definition<Residual::AttentionMix, Block::Experts>{
+        {n_phys, 1},
+        {core_start, core_end, n_passes},
+        global_layer,
+        attn_res_block};
+  }
+
+  [[nodiscard]] std::uint32_t CoreLen() const {
+    return Decoder().repeat.width();
+  }
   [[nodiscard]] bool IsCore(std::uint32_t il) const {
-    return il >= core_start && il < core_end;
+    return Decoder().repeat.contains(il);
   }
-  /// Physical layer applied at visit `v` (0 <= v < n_visits).
-  [[nodiscard]] std::uint32_t PhysOfVisit(std::uint32_t v) const;
+  /// Physical layer applied at visit `v` (0 <= v < Decoder().Visits()).
+  [[nodiscard]] std::uint32_t PhysOfVisit(std::uint32_t v) const {
+    return Visit(v).layer;
+  }
   [[nodiscard]] families::decoder::binding::LayerVisit Visit(unsigned v) const {
-    const auto layer = PhysOfVisit(v);
-    return {layer, VisitSlot(v, layer)};
-  }
-  /// Session tables put the first visit to each physical layer first, then
-  /// one extra span of core layers per repetition.
-  [[nodiscard]] std::uint32_t PhysOfSlot(std::uint32_t slot) const {
-    return slot < n_phys ? slot : core_start + (slot - n_phys) % CoreLen();
-  }
-  /// Repeated core visits own independent KV and convolution history.
-  [[nodiscard]] std::uint32_t VisitSlot(std::uint32_t v,
-                                        std::uint32_t physical) const {
-    return IsCore(physical) && v != physical ? n_phys + v - core_end : physical;
+    return Decoder().Visit(v);
   }
 };
 

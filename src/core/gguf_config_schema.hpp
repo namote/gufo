@@ -108,16 +108,16 @@ public:
          required);
   }
 
-  void RecurrentLayers(std::uint32_t total, std::uint32_t trunk,
-                       std::uint32_t stride) {
+  template<class Layout>
+  void RecurrentLayers(std::uint32_t total, const Layout& layout) {
     constexpr Field field{"attention.recurrent_layers"};
     if (!Has(field))
       return;
     const auto flags = Array(field);
-    if (!stride || flags.size() != total)
+    if (!layout.interval || flags.size() != total)
       throw std::runtime_error(Key(field) + " has invalid length");
     for (std::size_t i = 0; i < flags.size(); ++i)
-      if (flags[i] != (i < trunk && (i + 1) % stride != 0))
+      if (flags[i] != layout.Recurrent(i))
         throw std::runtime_error(Key(field) +
                                  " disagrees with attention interval");
   }

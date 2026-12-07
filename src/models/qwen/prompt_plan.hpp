@@ -117,7 +117,8 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
                                           unsigned key, PromptRules rules) {
   using core::plan::Buffer;
   PromptFragment f{{{{{"hidden"}}, {{"hidden"}}, {}}, l}, c, w, key, rules};
-  const bool attn = w.is_full_attention;
+  const auto mixer = c.Decoder().At(l).mixer;
+  const bool attn = !mixer.recurrent;
   const bool allq =
       attn ? PromptQuant(w.attn_q) && PromptQuant(w.attn_k) &&
                  PromptQuant(w.attn_v)
@@ -131,61 +132,65 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
     f.Add("quantize", {{"normed"}}, {{"normed"}}, c.hidden_size);
   unsigned width = attn ? c.AttentionSize() : c.ssm_inner_size;
   auto writer = attn ? Wo : Ws;
-  if (attn) {
-    const unsigned kv = c.head_dim * c.num_key_value_heads;
-    f.MatrixOp(Wq, 2 * width, c.hidden_size);
-    f.MatrixOp(Wk, kv, c.hidden_size);
-    f.MatrixOp(Wv, kv, c.hidden_size);
-    if (key & InputTerms)
-      f.Term(true, adapt::AddTerm::kLora,
-             f.half() ? "half_qkv_terms" : "qkv_terms",
-             {{"normed"}, {"qg"}, {"k"}, {"v"}}, {{"qg"}, {"k"}, {"v"}});
-    f.Add("unpack", {{"qg"}}, {{"q"}, {"z"}});
-    Buffer cache{"kv", l / c.full_attention_interval};
-    f.list.inputs.push_back(cache);
-    if (rules.fused_qk)
-      f.Add("qk_store", {{"q"}, {"k"}, {"v"}, cache}, {{"q"}, {"k"}, cache});
-    else {
-      families::decoder::AppendNormRope(
-          f, Buffer{"q"}, Buffer{"k"}, w.attn_q_norm.empty() ? "" : "q_norm",
-          w.attn_k_norm.empty() ? "" : "k_norm", "rope");
-    }
-    families::decoder::AppendAttention(
-        {"attention", key & KvarnShort ? "kvarn_pass" : "kvarn_prefill",
-         "wmma"},
-        {rules.kvarn, rules.wmma}, [&](auto name, bool, unsigned) {
-          f.Add(name, {{"q"}, {"k"}, {"v"}, {"z"}, cache},
-                {{"context"}, cache});
-        });
-    if (w.rotation.attn_out_in)
-      f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Wo);
-  } else {
-    f.MatrixOp(Wqkv, c.SsmQkvSize(), c.hidden_size);
-    f.MatrixOp(Wgate, width, c.hidden_size);
-    f.MatrixOp(Wa, c.ssm_time_step_rank, c.hidden_size);
-    f.MatrixOp(Wb, c.ssm_time_step_rank, c.hidden_size);
-    if (key & InputTerms)
-      f.Term(true, adapt::AddTerm::kLora,
-             f.half() ? "half_ssm_terms" : "ssm_terms",
-             {{"normed"}, {"qkv"}, {"z"}, {"alpha"}, {"beta"}},
-             {{"qkv"}, {"z"}, {"alpha"}, {"beta"}});
-    f.Add("capture_ssm", {{"qkv"}, {"alpha"}, {"beta"}}, {});
-    Buffer state{"state", c.SsmLayerIndex(l)};
-    f.list.inputs.push_back(state);
-    const unsigned epilogue =
-        (f.half() ? 2u : 0u) |
-        (!f.half() && !(key & WriterTerms) && PromptQuant(w.ssm_out) &&
-                 rules.epilogue_q8
-             ? 1u
-             : 0u);
-    families::decoder::AppendRecurrent(
-        f.list,
-        f.Op(rules.split_ssm ? "row_split" : "recur",
-             {{"qkv"}, {"z"}, {"alpha"}, {"beta"}}, {}, 0, 0, epilogue),
-        state, {}, {}, {{"context"}});
-    if (!rules.split_ssm && w.rotation.ssm_out_in)
-      f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Ws);
-  }
+  mixer.Select(
+      [&] {
+        const unsigned kv = c.head_dim * c.num_key_value_heads;
+        f.MatrixOp(Wq, 2 * width, c.hidden_size);
+        f.MatrixOp(Wk, kv, c.hidden_size);
+        f.MatrixOp(Wv, kv, c.hidden_size);
+        if (key & InputTerms)
+          f.Term(true, adapt::AddTerm::kLora,
+                 f.half() ? "half_qkv_terms" : "qkv_terms",
+                 {{"normed"}, {"qg"}, {"k"}, {"v"}}, {{"qg"}, {"k"}, {"v"}});
+        f.Add("unpack", {{"qg"}}, {{"q"}, {"z"}});
+        Buffer cache{"kv", c.Decoder().AttentionBefore(l)};
+        f.list.inputs.push_back(cache);
+        if (rules.fused_qk)
+          f.Add("qk_store", {{"q"}, {"k"}, {"v"}, cache},
+                {{"q"}, {"k"}, cache});
+        else {
+          families::decoder::AppendNormRope(
+              f, Buffer{"q"}, Buffer{"k"},
+              w.attn_q_norm.empty() ? "" : "q_norm",
+              w.attn_k_norm.empty() ? "" : "k_norm", "rope");
+        }
+        families::decoder::AppendAttention(
+            {"attention", key & KvarnShort ? "kvarn_pass" : "kvarn_prefill",
+             "wmma"},
+            {rules.kvarn, rules.wmma}, [&](auto name, bool, unsigned) {
+              f.Add(name, {{"q"}, {"k"}, {"v"}, {"z"}, cache},
+                    {{"context"}, cache});
+            });
+        if (w.rotation.attn_out_in)
+          f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Wo);
+      },
+      [&] {
+        f.MatrixOp(Wqkv, c.SsmQkvSize(), c.hidden_size);
+        f.MatrixOp(Wgate, width, c.hidden_size);
+        f.MatrixOp(Wa, c.ssm_time_step_rank, c.hidden_size);
+        f.MatrixOp(Wb, c.ssm_time_step_rank, c.hidden_size);
+        if (key & InputTerms)
+          f.Term(true, adapt::AddTerm::kLora,
+                 f.half() ? "half_ssm_terms" : "ssm_terms",
+                 {{"normed"}, {"qkv"}, {"z"}, {"alpha"}, {"beta"}},
+                 {{"qkv"}, {"z"}, {"alpha"}, {"beta"}});
+        f.Add("capture_ssm", {{"qkv"}, {"alpha"}, {"beta"}}, {});
+        Buffer state{"state", c.SsmLayerIndex(l)};
+        f.list.inputs.push_back(state);
+        const unsigned epilogue =
+            (f.half() ? 2u : 0u) |
+            (!f.half() && !(key & WriterTerms) && PromptQuant(w.ssm_out) &&
+                     rules.epilogue_q8
+                 ? 1u
+                 : 0u);
+        families::decoder::AppendRecurrent(
+            f.list,
+            f.Op(rules.split_ssm ? "row_split" : "recur",
+                 {{"qkv"}, {"z"}, {"alpha"}, {"beta"}}, {}, 0, 0, epilogue),
+            state, {}, {}, {{"context"}});
+        if (!rules.split_ssm && w.rotation.ssm_out_in)
+          f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Ws);
+      });
   const bool fused_out =
       !attn && rules.split_ssm &&
       (f.half() ||
@@ -205,7 +210,7 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
 inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
                                         const QwenLayerWeights& w, unsigned l,
                                         unsigned key, PromptRules rules) {
-  const auto writer = w.is_full_attention ? Wo : Ws;
+  const auto writer = c.Decoder().Recurrent(l) ? Ws : Wo;
   PromptFragment f{
       {{{{"hidden"}, {PromptFragment::slots[writer]}}, {{"hidden"}}, {}}, l},
       c,

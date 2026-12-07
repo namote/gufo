@@ -370,42 +370,23 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     source.frontier_.lineage = std::make_shared<SnapshotLineage>();
   view.frontier_.registry = source.frontier_.registry;
   view.frontier_.lineage = source.frontier_.lineage;
-  const auto conv = c.ConvHistoryElements();
-  // Recurrent states first: their FP16 rows keep every float region after
-  // them 4-byte aligned.
-  const auto recurrent = GdnStateBytes();
-  std::size_t floats =
-      has_mtp() ? std::size_t{options_.max_speculative} * c.HcDim() : 0;
-  std::size_t state_bytes = 0;
-  for (const auto& linear : source.linear_)
-    if (linear.state) {
-      floats += conv;
-      state_bytes += recurrent;
-    }
-  if (c.ple_layer >= 0)
-    floats += std::size_t{c.PleConvHistory()} * c.HcDim();
   if (!checkpoint_storage_) {
-    // Forward scratch is shared by the executor. The checkpoint is frozen
-    // into private snapshot storage before another session can reuse it.
+    const auto hidden =
+        has_mtp() ? std::size_t{options_.max_speculative} * c.HcDim() : 0;
     checkpoint_storage_ = source.frontier_.registry->allocator->Allocate(
-        state_bytes + floats * sizeof(float));
+        PlaceHistory(1).bytes + hidden * sizeof(float));
   }
-  auto* states = static_cast<std::uint8_t*>(checkpoint_storage_.get());
-  auto* storage = reinterpret_cast<float*>(states + state_bytes);
-  for (std::size_t il = 0; il < source.linear_.size(); ++il) {
-    if (!source.linear_[il].state)
-      continue;
-    view.linear_[il].conv_state = storage;
-    storage += conv;
-    view.linear_[il].state = states;
-    states += recurrent;
+  const auto history = PlaceHistory(1, checkpoint_storage_.get());
+  for (auto il : c.Decoder().StateLayers(true)) {
+    const auto index = c.Decoder().RecurrentBefore(il);
+    view.linear_[il].conv_state =
+        history.conv + index * c.ConvHistoryElements();
+    view.linear_[il].state = history.states + index * GdnStateBytes();
   }
-  if (c.ple_layer >= 0) {
-    view.ple_history_ = storage;
-    storage += std::size_t{c.PleConvHistory()} * c.HcDim();
-  }
+  view.ple_history_ = history.ple;
   if (source.mtp_enabled_)
-    view.mtp_.target_hidden = storage;
+    view.mtp_.target_hidden =
+        reinterpret_cast<float*>(history.states + history.bytes);
   return checkpoint;
 }
 
@@ -510,13 +491,13 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   h.magic[2] = SnapshotWidthTag(c.head_dim);
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
-  h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
-  h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
+  h.conv_elems = c.ConvHistoryElements();
+  h.state_elems = c.StateElements();
   h.kv_row = c.AttentionKvDim();
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
   h.hc_dim = c.HcDim();
-  h.ple_elems = c.ple_layer >= 0 ? c.PleConvHistory() * c.HcDim() : 0;
+  h.ple_elems = c.PleHistoryElements();
   h.has_mtp = has_mtp ? 1 : 0;
   h.position = session.position();
   h.image_count = std::ranges::count_if(
@@ -555,9 +536,9 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
 /// loops): every linear layer's convolution and recurrent state, then the
 /// PLE history. Their size does not depend on the position.
 std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
-  std::uint64_t linear = 0;
-  for (std::uint32_t il = 0; il < h.num_layers; ++il)
-    linear += ((il + 1) % h.full_attention_interval) != 0;
+  const families::decoder::HybridLayers layers{h.num_layers,
+                                               h.full_attention_interval};
+  const auto linear = layers.RecurrentBefore(h.num_layers);
   return sizeof(SnapshotHeader) +
          linear *
              (std::uint64_t{h.conv_elems} * sizeof(float) +
@@ -582,6 +563,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     offset += bytes;
     return true;
   };
+  const families::decoder::HybridLayers layers{h.num_layers,
+                                               h.full_attention_interval};
   const auto linear = [&](std::uint32_t il) -> const Session::LinearState* {
     return session != nullptr ? &session->linear_[il] : nullptr;
   };
@@ -589,16 +572,14 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       [&](std::uint32_t il) -> const Session::AttentionState* {
     return session != nullptr ? &session->attention_[il] : nullptr;
   };
-  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) != 0) {
-      const auto* l = linear(il);
-      if (!region(l != nullptr ? l->conv_state : nullptr,
-                  std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
-          !region(l != nullptr ? l->state : nullptr,
-                  std::uint64_t{h.state_elems} * SnapshotStateElementBytes(h),
-                  "recurrent state")) {
-        return 0;
-      }
+  for (auto il : layers.StateLayers(true)) {
+    const auto* l = linear(il);
+    if (!region(l != nullptr ? l->conv_state : nullptr,
+                std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
+        !region(l != nullptr ? l->state : nullptr,
+                std::uint64_t{h.state_elems} * SnapshotStateElementBytes(h),
+                "recurrent state")) {
+      return 0;
     }
   }
   if (!region(session != nullptr ? session->ple_history_ : nullptr,
@@ -609,111 +590,84 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       std::uint64_t{h.position} * h.kv_row * sizeof(__half);
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
-  const std::uint32_t index_begin = h.blocks * h.compress_ratio;
-  const std::uint32_t index_rows = h.position - index_begin;
-  const std::uint64_t block_bytes =
-      std::uint64_t{h.blocks} * h.indexer_head_dim * sizeof(__half);
-  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) == 0) {
-      const auto* at = attention(il);
-      if (const int bits = SnapshotKvarnBits(h.magic)) {
-        // The sink, the records of every group before the position's group
-        // floor (FinishKvarn keeps them quantized) and the FP16 tail rows
-        // after it, all copied when captured: a rewind can requantize a
-        // group and the ring is rewritten. Records lie in group order in
-        // the session's private span (identity block table).
-        const std::uint32_t base = std::max(
-            hip::kKvarnSinkTokens,
-            h.position >> hip::kKvarnGroupShift << hip::kKvarnGroupShift);
-        const std::uint64_t row = std::uint64_t{h.kv_row} * sizeof(__half);
-        const std::uint64_t sink =
-            std::min(h.position, hip::kKvarnSinkTokens) * row;
-        const std::uint64_t record =
-            std::uint64_t{config().num_kv_heads} *
-            hip::KvarnRecord(bits, hip::KvarnValueOrder::kTokenMajor, bits,
-                             config().head_dim)
-                .bytes;
-        const std::uint64_t records =
-            std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
-        // The ring rows of the position's cell (KvarnSource), in at most
-        // two runs where the ring wraps.
-        const std::uint32_t held = KvarnHeldStart(h.position);
-        const std::uint32_t tail_rows =
-            h.position > held ? h.position - held : 0;
-        const std::uint32_t first_rows =
-            std::min(tail_rows, kKvarnPlaneTokens - KvarnPlaneRow(held));
-        const std::size_t tail_row =
-            std::size_t{KvarnPlaneRow(held)} * h.kv_row;
-        const std::size_t wrap_row =
-            std::size_t{hip::kKvarnSinkTokens} * h.kv_row;
-        const std::uint64_t first_tail = std::uint64_t{first_rows} * row;
-        const std::uint64_t wrapped_tail =
-            std::uint64_t{tail_rows - first_rows} * row;
-        if (!region(at != nullptr ? at->kvarn_k : nullptr, sink,
-                    "KVarN K sink") ||
-            !region(at != nullptr ? at->kvarn_v : nullptr, sink,
-                    "KVarN V sink") ||
-            !region(at != nullptr ? at->kvarn_records + record : nullptr,
-                    records, "KVarN records") ||
-            !region(at != nullptr ? at->kvarn_k + tail_row : nullptr,
-                    first_tail, "KVarN K tail") ||
-            !region(at != nullptr ? at->kvarn_v + tail_row : nullptr,
-                    first_tail, "KVarN V tail") ||
-            (wrapped_tail != 0 &&
-             (!region(at != nullptr ? at->kvarn_k + wrap_row : nullptr,
-                      wrapped_tail, "KVarN K tail (wrapped)") ||
-              !region(at != nullptr ? at->kvarn_v + wrap_row : nullptr,
-                      wrapped_tail, "KVarN V tail (wrapped)"))))
-          return 0;
-      } else if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
-                         "K cache", std::uint64_t{h.kv_row} * sizeof(__half)) ||
-                 !region(at != nullptr ? at->v_cache : nullptr, kv_bytes,
-                         "V cache", std::uint64_t{h.kv_row} * sizeof(__half))) {
+  const auto index = [&](const auto* at, std::uint32_t position,
+                         std::uint32_t blocks, bool draft) {
+    const auto begin = blocks * h.compress_ratio;
+    const auto rows = position - begin;
+    if (at) {
+      const auto first = begin & (session->index_capacity_ - 1);
+      const auto tail = std::min(rows, session->index_capacity_ - first);
+      if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
+                  tail * index_row_bytes, "indexer tail") ||
+          !region(at->index_k, (rows - tail) * index_row_bytes, "indexer wrap"))
+        return false;
+    } else if (!region(nullptr, rows * index_row_bytes, "indexer keys"))
+      return false;
+    const auto width = std::uint64_t{h.indexer_head_dim} * sizeof(__half);
+    return region(at ? at->block_k : nullptr, blocks * width,
+                  "pooled block keys", width, draft, true);
+  };
+  for (auto il : layers.StateLayers(false)) {
+    const auto* at = attention(il);
+    if (const int bits = SnapshotKvarnBits(h.magic)) {
+      // The sink, the records of every group before the position's group
+      // floor (FinishKvarn keeps them quantized) and the FP16 tail rows
+      // after it, all copied when captured: a rewind can requantize a
+      // group and the ring is rewritten. Records lie in group order in
+      // the session's private span (identity block table).
+      const std::uint32_t base = std::max(
+          hip::kKvarnSinkTokens,
+          h.position >> hip::kKvarnGroupShift << hip::kKvarnGroupShift);
+      const std::uint64_t row = std::uint64_t{h.kv_row} * sizeof(__half);
+      const std::uint64_t sink =
+          std::min(h.position, hip::kKvarnSinkTokens) * row;
+      const std::uint64_t record =
+          std::uint64_t{config().num_kv_heads} *
+          hip::KvarnRecord(bits, hip::KvarnValueOrder::kTokenMajor, bits,
+                           config().head_dim)
+              .bytes;
+      const std::uint64_t records =
+          std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
+      // The ring rows of the position's cell (KvarnSource), in at most
+      // two runs where the ring wraps.
+      const std::uint32_t held = KvarnHeldStart(h.position);
+      const std::uint32_t tail_rows = h.position > held ? h.position - held : 0;
+      const std::uint32_t first_rows =
+          std::min(tail_rows, kKvarnPlaneTokens - KvarnPlaneRow(held));
+      const std::size_t tail_row = std::size_t{KvarnPlaneRow(held)} * h.kv_row;
+      const std::size_t wrap_row =
+          std::size_t{hip::kKvarnSinkTokens} * h.kv_row;
+      const std::uint64_t first_tail = std::uint64_t{first_rows} * row;
+      const std::uint64_t wrapped_tail =
+          std::uint64_t{tail_rows - first_rows} * row;
+      if (!region(at != nullptr ? at->kvarn_k : nullptr, sink,
+                  "KVarN K sink") ||
+          !region(at != nullptr ? at->kvarn_v : nullptr, sink,
+                  "KVarN V sink") ||
+          !region(at != nullptr ? at->kvarn_records + record : nullptr, records,
+                  "KVarN records") ||
+          !region(at != nullptr ? at->kvarn_k + tail_row : nullptr, first_tail,
+                  "KVarN K tail") ||
+          !region(at != nullptr ? at->kvarn_v + tail_row : nullptr, first_tail,
+                  "KVarN V tail") ||
+          (wrapped_tail != 0 &&
+           (!region(at != nullptr ? at->kvarn_k + wrap_row : nullptr,
+                    wrapped_tail, "KVarN K tail (wrapped)") ||
+            !region(at != nullptr ? at->kvarn_v + wrap_row : nullptr,
+                    wrapped_tail, "KVarN V tail (wrapped)"))))
         return 0;
-      }
-      // Serialize only unpooled rows, in chronological order. The physical
-      // ring may wrap, and a destination session may have another capacity.
-      if (session == nullptr) {
-        if (!region(nullptr, index_rows * index_row_bytes, "indexer keys"))
-          return 0;
-      } else {
-        const auto first = index_begin & (session->index_capacity_ - 1);
-        const auto tail =
-            std::min(index_rows, session->index_capacity_ - first);
-        if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
-                    tail * index_row_bytes, "indexer tail") ||
-            !region(at->index_k, (index_rows - tail) * index_row_bytes,
-                    "indexer wrap"))
-          return 0;
-      }
-      if (!region(at != nullptr ? at->block_k : nullptr, block_bytes,
-                  "pooled block keys",
-                  std::uint64_t{h.indexer_head_dim} * sizeof(__half), false,
-                  true))
-        return 0;
+    } else if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
+                       "K cache", std::uint64_t{h.kv_row} * sizeof(__half)) ||
+               !region(at != nullptr ? at->v_cache : nullptr, kv_bytes,
+                       "V cache", std::uint64_t{h.kv_row} * sizeof(__half))) {
+      return 0;
     }
+    if (!index(at, h.position, h.blocks, false))
+      return 0;
   }
   if (h.has_mtp != 0) {
     const auto* mtp = session != nullptr ? &session->mtp_ : nullptr;
-    const std::uint32_t begin = h.mtp_blocks * h.compress_ratio;
-    const std::uint32_t rows = h.mtp_position - begin;
-    if (session == nullptr) {
-      if (!region(nullptr, rows * index_row_bytes, "draft indexer keys"))
-        return 0;
-    } else {
-      const auto first = begin & (session->index_capacity_ - 1);
-      const auto tail = std::min(rows, session->index_capacity_ - first);
-      if (!region(mtp->index_k + std::size_t{first} * h.indexer_head_dim,
-                  tail * index_row_bytes, "draft indexer tail") ||
-          !region(mtp->index_k, (rows - tail) * index_row_bytes,
-                  "draft indexer wrap"))
-        return 0;
-    }
-    if (!region(
-            mtp ? mtp->block_k : nullptr,
-            std::uint64_t{h.mtp_blocks} * h.indexer_head_dim * sizeof(__half),
-            "draft pooled keys",
-            std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
+    if (!index(mtp, h.mtp_position, h.mtp_blocks, true))
       return 0;
     const std::uint64_t mtp_kv_bytes =
         std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);

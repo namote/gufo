@@ -140,7 +140,7 @@ void TestConfig() {
     Inkling2Config config;
     std::string why;
     CHECK(ParseConfig(*reader, &config, &why));
-    CHECK(config.n_phys == 24 && config.n_visits == 48);
+    CHECK(config.n_phys == 24 && config.Decoder().Visits() == 48);
     for (std::uint32_t il = 0; il < 24; ++il) {
       CHECK(config.global_layer[il] ==
             (il == 5 || il == 11 || il == 17 || il == 23));
@@ -150,9 +150,10 @@ void TestConfig() {
     CHECK(config.PhysOfVisit(17) == 17 && config.PhysOfVisit(18) == 6);
     CHECK(config.PhysOfVisit(41) == 17 && config.PhysOfVisit(42) == 18);
     CHECK(config.PhysOfVisit(47) == 23);
-    for (unsigned visit = 0; visit < config.n_visits; ++visit) {
+    for (unsigned visit = 0; visit < config.Decoder().Visits(); ++visit) {
       const auto physical = config.PhysOfVisit(visit);
-      CHECK(config.PhysOfSlot(config.VisitSlot(visit, physical)) == physical);
+      CHECK(config.Decoder().PhysicalSlot(config.Visit(visit).slot) ==
+            physical);
     }
     // With no tensors the probe stops at the first missing one.
     CHECK(Has(Probe(ValidMeta()), "missing tensor token_embd.weight"));

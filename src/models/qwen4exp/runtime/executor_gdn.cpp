@@ -220,10 +220,8 @@ void Executor::PrepareGdnPlans() {
   const auto kernels = GdnRun::Kernels();
   const auto& layers = model_->layers();
   programs->layers.resize(layers.size());
-  for (std::size_t i = 0; i < layers.size(); ++i) {
+  for (auto i : c.Decoder().StateLayers(true)) {
     const auto& l = layers[i];
-    if (!l.linear)
-      continue;
     auto& loaded = programs->layers[i];
     const auto& ab = l.ssm_alpha_beta;
     const auto& w = l.ssm_out;

@@ -170,7 +170,7 @@ struct SessionKvLayout {
 };
 inline SessionKvLayout SessionKvPlanes(const Config& c, bool mtp, bool kvarn,
                                        std::uint32_t max_context, int bits) {
-  const std::uint32_t attention = c.num_layers / c.full_attention_interval;
+  const std::uint32_t attention = c.Decoder().AttentionBefore(c.num_layers);
   const std::size_t kv_row = std::size_t{c.AttentionKvDim()} * sizeof(__half);
   SessionKvLayout out;
   out.fp16_trunk = !kvarn;
@@ -200,7 +200,7 @@ inline SessionKvLayout SessionKvPlanes(const Config& c, bool mtp, bool kvarn,
 /// Halves of one KVarN session's FP16 sink and tail rows: K and V of every
 /// attention layer.
 inline std::size_t KvarnFp16Elements(const Config& c) {
-  return std::size_t{2} * (c.num_layers / c.full_attention_interval) *
+  return std::size_t{2} * (c.Decoder().AttentionBefore(c.num_layers)) *
          kKvarnPlaneTokens * c.AttentionKvDim();
 }
 

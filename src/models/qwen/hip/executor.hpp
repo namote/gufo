@@ -35,6 +35,7 @@
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/core/hip/resident_weights.hpp"
@@ -193,9 +194,13 @@ private:
       sampling::TextModelPreset::kUnspecified};
 };
 
+using ArenaStorage =
+    core::hip::DeviceBuffer<std::byte, core::hip::FreeError::kCheckOnResize,
+                            LogCleanupError>;
+
 class QwenGpuSnapshot final {
 public:
-  ~QwenGpuSnapshot();
+  ~QwenGpuSnapshot() = default;
 
   QwenGpuSnapshot(const QwenGpuSnapshot&) = delete;
   QwenGpuSnapshot& operator=(const QwenGpuSnapshot&) = delete;
@@ -226,13 +231,10 @@ public:
       std::span<const std::uint8_t> payload);
 
 private:
+  auto CompactLayout() const;
   QwenGpuSnapshot() = default;
 
-  void* d_kv_f32_{nullptr};
-  void* d_kv_f16_{nullptr};
-  void* d_ssm_conv_{nullptr};
-  void* d_ssm_deltanet_{nullptr};
-  std::size_t kv_elements_per_plane_{0};
+  ArenaStorage kv_, convolution_, delta_;
   std::size_t conv_elements_{0};
   std::size_t deltanet_elements_{0};
   std::size_t conv_elements_per_layer_{0};
@@ -244,7 +246,7 @@ private:
   std::uint32_t max_context_{0};
   std::uint32_t valid_context_{0};
   std::size_t payload_bytes_{0};
-  // KVarN: d_kv_f16_ holds the records then the FP16 rows (kvarn_bytes_).
+  // KVarN: kv_ holds the records then the FP16 rows (kvarn_bytes_).
   std::size_t kvarn_bytes_{0};
   std::size_t kvarn_record_bytes_{0};
   KvarnTail kvarn_tail_;
@@ -341,6 +343,7 @@ struct QwenPassBindings {
 /// only the rows of a single-token decode, and wider passes lease the shared
 /// set, which holds the widest pass's rows for every session.
 struct QwenPassScratchSet : QwenPassBindings {
+  ArenaStorage storage;
   std::unique_ptr<std::uint32_t[]> host_rows;
   std::unique_ptr<QwenBatchSequence[]> sequences;
   QwenBatchSequence* device_sequences{};
@@ -350,7 +353,6 @@ struct QwenPassScratchSet : QwenPassBindings {
       const models::qwen::ModelConfig& config, std::size_t rows, bool weights);
   [[nodiscard]] static std::size_t Bytes(
       const models::qwen::ModelConfig& config, std::size_t rows, bool weights);
-  void Free() noexcept;
 };
 
 /// One pass scratch set for every session of a runner, leased by one pass at
@@ -366,17 +368,33 @@ public:
   QwenSharedPassScratch& operator=(const QwenSharedPassScratch&) = delete;
 
   [[nodiscard]] std::size_t rows() const noexcept { return set_.rows; }
-  [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] std::size_t bytes() const noexcept {
+    return set_.storage.bytes();
+  }
 
 private:
   friend class QwenGpuArena;
   QwenPassScratchSet set_;
-  std::size_t bytes_{0};
   hipEvent_t released_{nullptr};
   std::atomic<bool> leased_{false};
 };
 
-class QwenGpuArena : public QwenPassBindings {
+struct QwenSessionScratch {
+  float* d_alpha_buf{nullptr};
+  float* d_beta_buf{nullptr};
+  // opt-c170-deltanet-rowsplit prologue scratch: 3 floats per (token, key head)
+  // for the k/q norms and the unnormalized k . q, and 2 floats per (token,
+  // value head) for the decay and beta gates.
+  float* d_ssm_kq_scales{nullptr};
+  float* d_ssm_alpha_beta{nullptr};
+  float* d_logits{nullptr};
+  std::uint32_t* d_prompt_tokens{nullptr};
+  float* d_target_layer_features{nullptr};
+  float* d_split_k_attention{nullptr};
+  ArenaStorage storage;
+};
+
+class QwenGpuArena : public QwenPassBindings, public QwenSessionScratch {
 public:
   /// FP16 attention rows live in a KV block pool. Without `kv_pool` the
   /// arena makes its own, sized to the context, and holds all of it. With a
@@ -422,14 +440,6 @@ public:
   [[nodiscard]] recurrent::ReplayInputs GetReplayInputs(
       std::uint32_t layer, std::uint32_t position) const;
 
-  float* d_alpha_buf{nullptr};
-  float* d_beta_buf{nullptr};
-  // opt-c170-deltanet-rowsplit prologue scratch: 3 floats per (token, key head)
-  // for the k/q norms and the unnormalized k . q, and 2 floats per (token,
-  // value head) for the decay and beta gates.
-  float* d_ssm_kq_scales{nullptr};
-  float* d_ssm_alpha_beta{nullptr};
-  float* d_logits{nullptr};
   void* d_attention_kv_f16{nullptr};
   float* d_kv_cache{nullptr};
   // Mirrors of the live recurrent buffers (see BeginRecurrentWrite); reassigned
@@ -437,12 +447,9 @@ public:
   // the current state without knowing about the rollback pair.
   float* d_ssm_conv_state{nullptr};
   void* d_ssm_deltanet_state{nullptr};
-  std::uint32_t* d_prompt_tokens{nullptr};
-  float* d_target_layer_features{nullptr};
 
   hipStream_t stream{nullptr};
   hipblasHandle_t hipblas_handle{nullptr};
-  float* d_split_k_attention{nullptr};
 
   /// EXL3 projection workspace of this session (X2a reference path), or
   /// null for GGUF weights. Allocated once by AllocateExl3, before any
@@ -626,14 +633,14 @@ private:
   friend class QwenGpuExecutor;
   void AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared);
   void AllocateKvarn();
+  struct SnapshotKvRows;
+  SnapshotKvRows SnapshotRows(unsigned count) const;
   void RequireOwnKvPool() const;
-  // KVarN rows have no snapshot format until K2.
-  void RequireSnapshotStorage() const;
   /// Token rows of one layer of the FP16 pool planes.
   [[nodiscard]] std::uint32_t KvLayerTokens() const noexcept {
     return kv_pool_->blocks() * kKvBlockTokens;
   }
-  void AllocateRecurrentSnapshot();
+  void AllocateRecurrentBank(unsigned index);
   void SyncLivePointers() noexcept;
   void RequireReplayRows(std::size_t rows);
   [[nodiscard]] bool AllocateSsmReplayLog();
@@ -676,15 +683,24 @@ private:
   // SaveState. `live_recurrent_` holds the current state, `saved_recurrent_`
   // the pinned one (meaningful while has_saved_state_), `source_recurrent_`
   // the buffer the most recent pass read.
-  std::array<float*, 2> d_ssm_conv_buffers_{};
-  std::array<void*, 2> d_ssm_deltanet_buffers_{};
+  struct RecurrentStorage {
+    ArenaStorage convolution, delta;
+  };
+  std::array<RecurrentStorage, 2> recurrent_storage_;
   std::uint8_t live_recurrent_{0};
   std::uint8_t saved_recurrent_{0};
   std::uint8_t source_recurrent_{0};
-  float* d_ssm_replay_qkv_{nullptr};
-  float* d_ssm_replay_alpha_{nullptr};
-  float* d_ssm_replay_beta_{nullptr};
-  std::uint32_t* d_ssm_replay_enabled_{nullptr};
+  struct ReplayRows {
+    float *qkv{}, *alpha{}, *beta{};
+    std::uint32_t* enabled{};
+    void Declare(auto& slots, const models::qwen::ModelConfig& config) {
+      slots(qkv, config.SsmQkvSize());
+      slots(alpha, config.ssm_time_step_rank);
+      slots(beta, config.ssm_time_step_rank);
+      slots.Elements(enabled, 1);
+    }
+  } replay_;
+  ArenaStorage replay_storage_;
   std::uint32_t saved_context_{0};
   std::uint32_t replay_last_position_{0};
   std::size_t replay_captured_positions_{0};

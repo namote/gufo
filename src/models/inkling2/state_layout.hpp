@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "src/families/decoder/snapshot.hpp"
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
@@ -136,7 +137,7 @@ struct StateMeta {
 };
 static_assert(sizeof(StateMeta) == kMetaBytes);
 
-class StateLayout {
+class StateLayout : public families::decoder::SnapshotSlots<StateComponent> {
 public:
   /// `ring_rows`: rows of one sliding-window ring (at least window + chunk -
   /// 1). `drafter`: the session also holds a DSpark drafter's context.
@@ -166,13 +167,11 @@ public:
   /// Device bytes of one session for `context` tokens (matches
   /// Engine::session_bytes()): KVarN records in whole pages.
   [[nodiscard]] std::size_t SessionBytes(std::uint32_t context) const;
-  [[nodiscard]] std::size_t PrivateBytes() const;
   /// Bytes the growing streams take per token: 2 KiB per FP16 row stream,
   /// a record region's pages per the tokens one page holds.
   [[nodiscard]] std::size_t GrowingBytesPerToken() const;
 
 private:
-  std::vector<StateComponent> components_;
   std::uint32_t ring_rows_;
   std::size_t logits_bytes_, vocab_;
   bool drafter_;

@@ -24,33 +24,25 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0,
                        std::uint32_t version = 1) {
-    const auto id = static_cast<std::uint32_t>(components_.size() + 1);
-    components_.push_back(
-        {{{id},
-          version,
-          row ? cache::ComponentKind::kAppendRows
-              : cache::ComponentKind::kPrivateState,
-          row,
-          row ? (part == ContinuationPart::kKvarnRecords ? cache::Rows{1}
-                 : IsPoolPart(part) ? cache::Rows{256} / ratio_
-                                    : cache::Rows{256})
-              : 0,
-          state},
-         part,
-         layer});
+    AddSlot(part, row, state, layer,
+            part == ContinuationPart::kKvarnRecords ? 1
+            : IsPoolPart(part)                      ? cache::Rows{256} / ratio_
+                                                    : 256,
+            version);
   };
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
-  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
-    if (c.IsLinearLayer(layer)) {
+  for (const auto block : c.Decoder().Layers()) {
+    const auto layer = block.position.layer;
+    const auto recurrent = [&] {
       add(ContinuationPart::kConvolution, 0,
           c.ConvHistoryElements() * sizeof(float), layer);
       add(ContinuationPart::kRecurrent, 0,
-          std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
-              rocm::GdnStateElementBytes(recurrent_state),
+          c.StateElements() * rocm::GdnStateElementBytes(recurrent_state),
           layer, recurrent_state == rocm::GdnStateFormat::kFp16 ? 2 : 1);
-    } else {
+    };
+    const auto attention = [&] {
       if (kvarn) {
         add(ContinuationPart::kKvarnRecords,
             hip::KvarnRecordPlane(1, c.num_kv_heads, kvarn_bits,
@@ -80,7 +72,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       add(ContinuationPart::kRawKeys, 0,
           std::size_t{raw_capacity_} * c.indexer_head_dim * sizeof(float),
           layer);
-    }
+    };
+    block.mixer.Select(attention, recurrent);
   }
   if (c.ple_layer >= 0)
     add(ContinuationPart::kPleHistory, 0,
@@ -108,32 +101,20 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
       draft - draft_blocks * ratio_ > raw_capacity_ ||
       (!mtp_ && (draft || draft_blocks)))
     throw std::invalid_argument("invalid qwen4exp continuation frontier");
-  std::vector<cache::ComponentPosition> positions;
-  positions.reserve(components_.size());
-  for (const auto& component : components_) {
+  return SlotPositions([&](const auto& component) -> cache::Rows {
     const bool draft_part = IsDraftPart(component.part);
     // Private state belongs to this target checkpoint, including the lagging
     // predictor's residual and raw ring. Its execution frontier is recorded
     // by the draft row components and private metadata.
-    positions.push_back(
-        {component.descriptor.id,
-         component.descriptor.kind == cache::ComponentKind::kPrivateState
-             ? target
-         : component.part == ContinuationPart::kKvarnRecords
-             ? hip::KvarnReadGroups(target)
-         : IsPoolPart(component.part) ? (draft_part ? draft_blocks : blocks)
-                                      : (draft_part ? draft : target)});
-  }
-  return positions;
+    return component.descriptor.kind == cache::ComponentKind::kPrivateState
+               ? target
+           : component.part == ContinuationPart::kKvarnRecords
+               ? hip::KvarnReadGroups(target)
+           : IsPoolPart(component.part) ? (draft_part ? draft_blocks : blocks)
+                                        : (draft_part ? draft : target);
+  });
 }
 
-std::size_t ContinuationLayout::PrivateBytes() const noexcept {
-  std::size_t bytes = 0;
-  for (const auto& component : components_)
-    if (component.descriptor.kind == cache::ComponentKind::kPrivateState)
-      bytes += cache::PrivateStateMaxBytes(component.descriptor);
-  return bytes;
-}
 std::vector<ContinuationBackingClass> ContinuationLayout::BackingPlan(
     std::size_t ram, std::uint32_t concurrency) const {
   if (!concurrency || concurrency > 8)

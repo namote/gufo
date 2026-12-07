@@ -56,7 +56,6 @@ struct PromptCall {
   KvarnPrefillPlan kw;
   QwenFfnScratch workspace;
   PromptRules rules;
-  families::decoder::MixerOperands term_ports;
   families::decoder::binding::RowBuffers buffers;
   const ModelConfig& c = weights.config;
   const unsigned h = c.hidden_size, m = c.intermediate_size;
@@ -68,7 +67,7 @@ struct PromptCall {
   unsigned out_rows() const { return rows - first; }
   float* hidden() const { return a.d_hidden + std::size_t(first) * h; }
   auto& w() const { return weights.layers[l]; }
-  unsigned attn_layer() const { return l / c.full_attention_interval; }
+  unsigned attn_layer() const { return c.Decoder().AttentionBefore(l); }
   struct View {
     const models::QwenTensorRef& weight;
     float* x;
@@ -357,7 +356,7 @@ struct PromptCall {
   void group_terms() {
     constexpr auto site =
         group == Group::GateUp ? QwenSite::kGateUp : QwenSite::kInputs;
-    term_ports.Visit<group>([&](const auto& columns) {
+    BindMixerOperands(c, buffers).Visit<group>([&](const auto& columns) {
       lora.Run(site, l, input<Half>(), h, columns,
                group == Group::GateUp ? out_rows() : rows,
                group == Group::GateUp ? first : 0);
@@ -474,7 +473,8 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
   auto kernels = PromptCall::Kernels();
   p->start = BuildPlan(TextEmbedding(true), kernels);
   p->end = QwenOutputRow::Bind(weights_, true, true, model_->Terms().HasHead());
-  for (unsigned l = 0; l < c.num_layers; ++l) {
+  for (const auto block : c.Decoder().Layers()) {
+    const auto l = block.position.layer;
     const auto& w = weights_.layers[l];
     auto terms = [&](QwenSite site) {
       return model_->Terms().Has(l + 1, site);
@@ -505,9 +505,9 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
     }
     auto& layer = p->layers.emplace_back();
     layer.telemetry = ResolveQwenLayerRouteWithReasons(
-        policy_, QwenExecutionMode::kPrefill, w.is_full_attention);
+        policy_, QwenExecutionMode::kPrefill, !block.mixer.recurrent);
     layer.mixer =
-        make(common | (r.kvarn && w.is_full_attention ? KvarnShort : 0u) |
+        make(common | (r.kvarn && !block.mixer.recurrent ? KvarnShort : 0u) |
                  (terms(QwenSite::kInputs) ? InputTerms : 0u) |
                  (terms(QwenSite::kWriter) ? WriterTerms : 0u),
              PromptMixer);
@@ -581,8 +581,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                    carry.prefill,
                    attention_workspace,
                    programs.rules,
-                   BindMixerOperands(weights_.config, scratch),
-                   BindRows(scratch)};
+                   families::decoder::binding::ProjectionRows(scratch)};
   auto run = [&](const TextProgram& program) {
     if (!ExecutePlan(program, &frame))
       throw std::runtime_error("prompt launch failed");
@@ -599,7 +598,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
            batch_size * config.intermediate_size * sizeof(float))
            ? Dual
            : 0u);
-  for (unsigned l = 0; l < config.num_layers; ++l) {
+  for (const auto block : config.Decoder().Layers()) {
+    const auto l = block.position.layer;
     PrefillLayerCheckpoint(l);
     frame.l = l;
     frame.first =
@@ -616,12 +616,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     detail::EmitQwenRouteResolution(
         "prefill", l, route.plan.full_attention ? "attention" : "ssm",
         route.plan.Fingerprint(), static_cast<unsigned>(route.rejected));
-    run((*layer.mixer)[shape | active(QwenSite::kInputs, InputTerms) |
-                       active(QwenSite::kWriter, WriterTerms)]
-            .launches);
-    run((*layer.ffn)[shape | active(QwenSite::kGateUp, GateTerms) |
-                     active(QwenSite::kDown, DownTerms)]
-            .launches);
+    block.Lower(
+        [&](families::decoder::Mixer) {
+          run((*layer.mixer)[shape | active(QwenSite::kInputs, InputTerms) |
+                             active(QwenSite::kWriter, WriterTerms)]
+                  .launches);
+        },
+        [&](families::decoder::DenseResidual) {
+          run((*layer.ffn)[shape | active(QwenSite::kGateUp, GateTerms) |
+                           active(QwenSite::kDown, DownTerms)]
+                  .launches);
+        });
     if (activation_observer_) {
       auto& row = observer_row_;
       HIP_CHECK(hipMemcpyAsync(

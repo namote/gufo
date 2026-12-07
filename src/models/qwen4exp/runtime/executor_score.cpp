@@ -183,8 +183,8 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     return true;
   };
   // Layer `il` of segment i up to its FFN mixer.
-  const auto mixer_block = [&](std::size_t i, std::uint32_t il,
-                               HcNorm xn_input) {
+  const auto mixer_block = [&](families::decoder::Mixer mixer, std::size_t i,
+                               std::uint32_t il, HcNorm xn_input) {
     auto& session = *items[i].session;
     // The segment's projections are this session's rows only.
     const LoraPassScope lora_session(*this, session);
@@ -196,22 +196,13 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     if (!HcMix(l.hc_attn, s_.res, s_.mixed, s_.inject, n, error_msg,
                HalfOnlyMixer(l, n), false, {}, nullptr, xn_input, &mixed))
       return false;
-    if (l.linear) {
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           false, error_msg, false, true, {}, {}, nullptr,
-                           mixed))
-        return false;
-    } else {
-      const std::uint32_t pool_grid = sparse[i] && complete[i] > session.blocks_
-                                          ? complete[i] - session.blocks_
-                                          : 0;
-      if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                     &session.control_->position, &session.control_->blocks,
-                     session.position_, pool_grid, session.max_context_,
-                     sparse[i], error_msg, false, false, true, 0, nullptr,
-                     mixed))
-        return false;
-    }
+    const auto pool = sparse[i] && complete[i] > session.blocks_
+                          ? complete[i] - session.blocks_
+                          : 0;
+    if (!ForwardMixer(mixer, session,
+                      {il, n, session.position_, pool, sparse[i]}, mixed,
+                      nullptr, error_msg))
+      return false;
     if (!Combine(xn_input, error_msg, s_.res, mixed.inject_parts, &l.hc_ffn, n,
                  false, AbliterationAt(session, il, false)))
       return false;
@@ -247,22 +238,29 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    for (const auto block : c.Decoder().Layers()) {
+      const auto il = block.position.layer;
       // As ForwardBody checks each layer: a cancelled (or timed-out) member
       // stops the whole pack, whose caller then scores the others alone.
       for (const auto& item : items)
         if (!item.session->CheckCancellation(error_msg))
           return false;
-      if (c.IsPleLayer(il) && !WaitPle(error_msg))
-        return false;
-      for (std::size_t i = 0; i < items.size(); ++i) {
-        s_ = view(i);
-        HcNorm norm{};
-        if ((il && !ffn_combine(i, il - 1, norm)) || !mixer_block(i, il, norm))
+      const auto mix = [&](families::decoder::Mixer mixer) {
+        if (c.IsPleLayer(il) && !WaitPle(error_msg))
           return false;
-      }
-      s_ = base;
-      if (!Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg))
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          s_ = view(i);
+          HcNorm norm{};
+          if ((il && !ffn_combine(i, il - 1, norm)) ||
+              !mixer_block(mixer, i, il, norm))
+            return false;
+        }
+        return true;
+      };
+      if (!block.Lower(mix, [&](families::decoder::HyperExperts) {
+            s_ = base;
+            return Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg);
+          }))
         return false;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {

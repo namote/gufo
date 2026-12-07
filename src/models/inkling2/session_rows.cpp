@@ -12,6 +12,9 @@
 #include "src/models/inkling2/state_layout.hpp"
 
 namespace gufo::models::inkling2 {
+Session::Session(std::size_t visits, std::size_t draft_layers)
+    : slots_(visits), stream_regions_(2 * (visits + draft_layers)) {}
+
 namespace {
 
 [[noreturn]] void Fail(const char* what, const std::string& error) {

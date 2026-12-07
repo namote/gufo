@@ -1,3 +1,4 @@
+#include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/gemm/projection_bands.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -305,12 +306,56 @@ void CheckSingle() {
         {"q8_norm", "pair_q8_swiglu", "q8_gemm", "writer_direction", "residual",
          "residual_direction"});
 }
+void CheckWorkspace() {
+  using families::decoder::Workspace;
+  alignas(256) std::array<std::byte, 1024> slab{};
+  float *hidden{}, *gate{}, *up{}, *attn{}, *side{};
+  const auto stages = [&](auto& w) {
+    w(hidden, 3);
+    w.Overlay(
+        [&](auto& stage) {
+          stage(gate, 5);
+          stage(up, 2);
+        },
+        [&](auto& stage) { stage(attn, 17); });
+    w(side, 1);
+  };
+  Workspace::AllocateRows(2, stages, [&](std::size_t bytes) {
+    if (bytes != 776)
+      throw std::runtime_error("padded decoder slab");
+    return slab.data();
+  });
+  const auto offset = [&](float* p) {
+    return reinterpret_cast<std::byte*>(p) - slab.data();
+  };
+  if (offset(hidden) || offset(gate) != 256 || offset(up) != 512 ||
+      gate != attn || offset(side) != 768)
+    throw std::runtime_error("decoder workspace alias");
+  std::vector<std::size_t> allocations;
+  Workspace placed(2, [&](std::size_t bytes) -> void* {
+    allocations.push_back(bytes);
+    return slab.data() + (allocations.size() - 1) * 256;
+  });
+  stages(placed);
+  if (!placed.ok() || allocations != std::vector<std::size_t>{24, 136, 8} ||
+      gate != attn || offset(up) != 296 || offset(side) != 512)
+    throw std::runtime_error("placed decoder stages");
+  auto packed = Workspace::Packed(3, slab.data());
+  void *raw{}, *next{};
+  packed.Rows(10, raw, next);
+  if (raw != slab.data() || next != slab.data() + 32 || packed.bytes() != 62)
+    throw std::runtime_error("packed byte rows");
+  Workspace failed(2, [](std::size_t) -> void* { return nullptr; });
+  stages(failed);
+  if (failed.ok() || hidden || gate || up || attn || side)
+    throw std::runtime_error("failed decoder placement");
+}
 }  // namespace
 int main() {
+  CheckWorkspace();
   constexpr auto replay_names = std::to_array<std::string_view>(
       {"StageRows", "StagedRecurrence", "Recurrence"});
-  std::array<models::QwenLayerWeights, 3> layers{};
-  layers[1].is_full_attention = true;
+  constexpr families::decoder::HybridLayers layers{3, 2};
   for (bool staged : {false, true}) {
     const auto program = BuildPlan(ReplayList(layers, staged),
                                    test::KernelTableFor(replay_names));

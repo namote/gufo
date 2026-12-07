@@ -145,8 +145,15 @@ their add-terms, Q/K normalization and RoPE, KV attention tiles, recurrent
 state updates, dense and expert MLPs, and residual or HC combines. Execution
 binds rows using separate query, KV, gate and expert-assignment strides.
 Inkling's second visit joins the controller message from its first pass.
-The qwen4exp indexer selects attention blocks. Each model attaches those
-operations at the point where its layer consumes their outputs.
+The decoder definition derives physical layer order, repeated visit slots,
+attention and recurrent plane indices, residual groups and message boundaries
+from the loaded config. Each visit lowers its mixer and feed-forward block
+in order. The normalized sublayer binds normalization, the block operation
+and its residual combine in sequence. A pass can bind fused kernels at
+those boundaries. The qwen4exp indexer selects attention blocks.
+A single workspace cursor sizes and binds row operands, including overlaid
+stages and separately placed allocations. Snapshot slots use declaration
+order for stable component IDs and retain each encoding's row geometry.
 
 qwen4exp prepares attention, GDN, dense, MoE and MoE/HC combine plans at
 executor creation. Each call

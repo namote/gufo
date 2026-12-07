@@ -1386,7 +1386,9 @@ void CheckBatchPlans() {
           moe(false, false, false, false, false) == "rkgsE",
       "batch MoE shares one input conversion and joins routed and shared rows");
   const auto inputs = [&](bool packed, bool grouped, bool linear, bool terms) {
-    return trace(route::BatchInputs(packed, grouped, linear, terms));
+    return trace(route::BatchInputs(
+        packed, grouped,
+        linear ? route::kRecurrentInputs : route::kAttentionInputs, terms));
   };
   Require(inputs(true, false, true, true) == "pa+" &&
               inputs(false, true, true, false) == "ga" &&

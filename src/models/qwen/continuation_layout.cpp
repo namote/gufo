@@ -61,19 +61,9 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
       throw std::overflow_error("Qwen continuation inventory overflows");
     fixed_total += state;
     row_total += row;
-    components_.push_back(
-        {{{static_cast<std::uint32_t>(components_.size() + 1)},
-          version,
-          row ? cache::ComponentKind::kAppendRows
-              : cache::ComponentKind::kPrivateState,
-          row,
-          row ? cache::Rows{part == ContinuationPart::kKvarnSink
-                                ? hip::kKvarnGroupTokens
-                                : 256}
-              : 0,
-          state},
-         part,
-         layer});
+    AddSlot(part, row, state, layer,
+            part == ContinuationPart::kKvarnSink ? hip::kKvarnGroupTokens : 256,
+            version);
   };
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
   add(ContinuationPart::kLogits, 0, Product({c.vocab_size, sizeof(float)}));
@@ -85,7 +75,7 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
         "Qwen convolution width exceeds native geometry");
   const auto qkv = key_width + c.ssm_inner_size;
   const auto conv = Product({qkv, c.ssm_conv_kernel, sizeof(float)});
-  const auto recurrent = Product(
+  const auto recurrent_bytes = Product(
       {c.ssm_time_step_rank, c.ssm_state_size, c.SsmValueSize(),
        hip::QwenRecurrentStateElementBytes(policy.recurrent_state_storage)});
   // KVarN records: 128 token rows hold one group's records of every KV
@@ -107,20 +97,25 @@ ContinuationLayout::ContinuationLayout(const models::qwen::ModelConfig& c,
                                 .bytes /
                             hip::kKvarnGroupTokens;
   const auto kv_version = ContinuationKvLayoutVersion(policy.kv_cache_storage);
-  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
-    if ((layer + 1) % c.full_attention_interval == 0 && kvarn_bits != 0) {
-      add(ContinuationPart::kKvarnRecords, kvarn_row, 0, layer, kv_version);
-    } else if ((layer + 1) % c.full_attention_interval == 0) {
-      add(ContinuationPart::kKey, kv_row, 0, layer, kv_version);
-      add(ContinuationPart::kValue, kv_row, 0, layer, kv_version);
-    } else {
+  for (const auto block : c.Decoder().Layers()) {
+    const auto layer = block.position.layer;
+    const auto attention = [&] {
+      if (kvarn_bits != 0) {
+        add(ContinuationPart::kKvarnRecords, kvarn_row, 0, layer, kv_version);
+      } else {
+        add(ContinuationPart::kKey, kv_row, 0, layer, kv_version);
+        add(ContinuationPart::kValue, kv_row, 0, layer, kv_version);
+      }
+    };
+    const auto recurrent = [&] {
       add(ContinuationPart::kConvolution, 0, conv, layer);
       // Recurrent layout versions: FP32 1, BF16 2, FP16 3.
-      add(ContinuationPart::kRecurrent, 0, recurrent, layer,
+      add(ContinuationPart::kRecurrent, 0, recurrent_bytes, layer,
           policy.UsesFp16RecurrentState()   ? 3
           : policy.UsesBf16RecurrentState() ? 2
                                             : 1);
-    }
+    };
+    block.mixer.Select(attention, recurrent);
   }
   if (kvarn_bits != 0) {
     // Sink rows: one position of every layer's FP16 K and V; one 128-row
@@ -154,18 +149,7 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
     cache::Rows position) const {
   if (position > context_)
     throw std::invalid_argument("Qwen continuation frontier exceeds context");
-  std::vector<cache::ComponentPosition> result;
-  result.reserve(components_.size());
-  for (const auto& component : components_)
-    result.push_back({component.descriptor.id, position});
-  return result;
-}
-std::size_t ContinuationLayout::PrivateBytes() const noexcept {
-  std::size_t bytes = 0;
-  for (const auto& component : components_)
-    if (component.descriptor.kind == cache::ComponentKind::kPrivateState)
-      bytes += cache::PrivateStateMaxBytes(component.descriptor);
-  return bytes;
+  return SlotPositions([position](const auto&) { return position; });
 }
 std::size_t ContinuationLayout::BytesPerToken() const noexcept {
   std::size_t bytes = 0;

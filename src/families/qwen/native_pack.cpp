@@ -15,6 +15,7 @@
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/families/decoder/definition.hpp"
 #include "src/families/qwen/vision/config.hpp"
 
 namespace gufo::models::qwen {
@@ -224,12 +225,15 @@ std::vector<std::uint64_t> NativePackMetadata::Decoder(std::string prefix,
   const auto layers = text.UInt(num_hidden_layers);
   if (types.size() != layers)
     throw std::runtime_error("invalid native layer types");
-  const auto interval = text.UInt(full_attention_interval);
+  const families::decoder::HybridLayers layout{
+      layers, text.UInt(full_attention_interval)};
+  if (!layout.interval)
+    throw std::runtime_error("invalid native full_attention_interval");
   std::vector<std::uint64_t> full;
   for (const auto& type : types) {
     const bool attention = type.require_string() == "full_attention";
     if ((!attention && type.str() != "linear_attention") ||
-        attention != ((full.size() + 1) % interval == 0))
+        attention != layout.FullAttention(full.size()))
       throw std::runtime_error(
           "native layer types disagree with full_attention_interval");
     full.push_back(attention);

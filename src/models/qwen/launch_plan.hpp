@@ -16,13 +16,11 @@ inline constexpr auto text_matrices =
                    &QwenLayerWeights::ssm_out, &QwenLayerWeights::ffn_gate,
                    &QwenLayerWeights::ffn_up, &QwenLayerWeights::ffn_down});
 
-inline core::plan::LaunchList ReplayList(
-    std::span<const QwenLayerWeights> layers, bool staged) {
+inline core::plan::LaunchList ReplayList(families::decoder::HybridLayers layers,
+                                         bool staged) {
   using namespace core::plan;
   LaunchList list;
-  for (unsigned i = 0; i < layers.size(); ++i) {
-    if (layers[i].is_full_attention)
-      continue;
+  for (const unsigned i : layers.StateLayers(true)) {
     const Buffer log{"replay", i}, scratch{"staged"}, state{"recurrent", i};
     list.inputs.insert(list.inputs.end(), {log, state});
     list.outputs.push_back(state);
@@ -89,64 +87,77 @@ inline core::plan::LaunchList DecodeMixer(const ModelConfig& c,
                                           bool fused, bool kvarn, bool split,
                                           bool fused_norm, TextTerms t) {
   using core::plan::Buffer;
+  const auto mixer = c.Decoder().At(l).mixer;
+  const bool attention = !mixer.recurrent;
   const Buffer hidden{"hidden"}, x{"normed"}, qkv{"qkv"}, q{"q"}, k{"k"},
       v{"v"}, z{"gate"}, alpha{"alpha"}, beta{"beta"}, ctx{"context"},
-      out{"writer"}, kv{"kv", l / c.full_attention_interval},
-      state{"state", w.is_full_attention ? 0 : c.SsmLayerIndex(l)};
-  const Buffer matrix{w.is_full_attention ? "q_weight" : "qkv_weight", l};
+      out{"writer"}, kv{"kv", c.Decoder().AttentionBefore(l)},
+      state{"state", attention ? 0 : c.SsmLayerIndex(l)};
+  const Buffer matrix{attention ? "q_weight" : "qkv_weight", l};
   Fragment f{{{hidden, matrix, kv, state}, {out}, {}}, l};
-  const auto ex = w.is_full_attention ? w.attn_q.exl3 : w.attn_qkv.exl3;
-  f.Add(fused_norm           ? "input_norm_exl3"
-        : w.rotation.attn_in ? "input_norm_rotated"
-                             : "input_norm",
-        {hidden}, {x});
-  if (w.is_full_attention) {
-    f.Add(ex ? "exl3_qkv" : "qkv", {matrix, x}, {qkv, k, v},
-          2 * (c.AttentionSize() + c.num_key_value_heads * c.head_dim),
-          c.hidden_size);
-    f.Term(t.inputs, adapt::AddTerm::kLora, "qkv_terms", {x, qkv, k, v},
-           {qkv, k, v});
-    f.Add("unpack", {qkv}, {q, z});
-    if (fused)
-      f.Add("qk_rope_store", {q, k, v, kv}, {q, k, kv});
-    else {
-      families::decoder::AppendNormRope(
-          f, q, k, w.attn_q_norm.empty() ? "" : "q_norm",
-          w.attn_k_norm.empty() ? "" : "k_norm", "rope");
-    }
-    if (kvarn)
-      f.Add("tail_write", {k, v}, {kv});
-    families::decoder::AppendAttention(
-        {"attention", "kvarn_attention", "split_attention"}, {kvarn, split},
-        [&](auto name, bool, unsigned) {
-          f.Add(name, {q, z, k, v, kv}, {ctx});
-        });
-  } else {
-    if (ex) {
-      f.Add("exl3_qkvz", {matrix, x}, {qkv, z});
-      f.Add("gemv", {x}, {alpha}, c.ssm_time_step_rank, c.hidden_size, Wa);
-      f.Add("gemv", {x}, {beta}, c.ssm_time_step_rank, c.hidden_size, Wb);
-    } else
-      f.Add("ssm_inputs", {matrix, x}, {qkv, z, alpha, beta});
-    f.Term(t.inputs, adapt::AddTerm::kLora, "ssm_terms",
-           {x, qkv, z, alpha, beta}, {qkv, z, alpha, beta});
-    families::decoder::AppendRecurrent(
-        f.list, f.Op("recurrence", {qkv, z, alpha, beta}, {}), state, {}, {},
-        {ctx});
-  }
-  const bool attention = w.is_full_attention;
-  if (attention ? w.rotation.attn_out_in : w.rotation.ssm_out_in)
-    f.Add("rotate_writer", {ctx}, {ctx});
-  families::decoder::AppendProjection(
-      f.list,
-      f.Op((attention ? w.attn_output : w.ssm_out).exl3 ? "exl3" : "gemv",
-           {ctx}, {out}, c.hidden_size,
-           attention ? c.AttentionSize() : c.ssm_inner_size,
-           attention ? Wo : Ws),
-      f.Op(t.writer ? "writer_terms" : "", {ctx, out}, {out}));
-  families::decoder::AppendResidual(
-      f.list, f.Op("writer_add", {hidden, out}, {hidden}),
-      f.Op(t.directions ? "writer_direction" : "", {out}, {out}));
+  const auto ex = attention ? w.attn_q.exl3 : w.attn_qkv.exl3;
+  families::decoder::Normalized(
+      [&] {
+        f.Add(fused_norm           ? "input_norm_exl3"
+              : w.rotation.attn_in ? "input_norm_rotated"
+                                   : "input_norm",
+              {hidden}, {x});
+      },
+      [&] {
+        mixer.Select(
+            [&] {
+              f.Add(
+                  ex ? "exl3_qkv" : "qkv", {matrix, x}, {qkv, k, v},
+                  2 * (c.AttentionSize() + c.num_key_value_heads * c.head_dim),
+                  c.hidden_size);
+              f.Term(t.inputs, adapt::AddTerm::kLora, "qkv_terms",
+                     {x, qkv, k, v}, {qkv, k, v});
+              f.Add("unpack", {qkv}, {q, z});
+              if (fused)
+                f.Add("qk_rope_store", {q, k, v, kv}, {q, k, kv});
+              else {
+                families::decoder::AppendNormRope(
+                    f, q, k, w.attn_q_norm.empty() ? "" : "q_norm",
+                    w.attn_k_norm.empty() ? "" : "k_norm", "rope");
+              }
+              if (kvarn)
+                f.Add("tail_write", {k, v}, {kv});
+              families::decoder::AppendAttention(
+                  {"attention", "kvarn_attention", "split_attention"},
+                  {kvarn, split}, [&](auto name, bool, unsigned) {
+                    f.Add(name, {q, z, k, v, kv}, {ctx});
+                  });
+            },
+            [&] {
+              if (ex) {
+                f.Add("exl3_qkvz", {matrix, x}, {qkv, z});
+                f.Add("gemv", {x}, {alpha}, c.ssm_time_step_rank, c.hidden_size,
+                      Wa);
+                f.Add("gemv", {x}, {beta}, c.ssm_time_step_rank, c.hidden_size,
+                      Wb);
+              } else
+                f.Add("ssm_inputs", {matrix, x}, {qkv, z, alpha, beta});
+              f.Term(t.inputs, adapt::AddTerm::kLora, "ssm_terms",
+                     {x, qkv, z, alpha, beta}, {qkv, z, alpha, beta});
+              families::decoder::AppendRecurrent(
+                  f.list, f.Op("recurrence", {qkv, z, alpha, beta}, {}), state,
+                  {}, {}, {ctx});
+            });
+        if (attention ? w.rotation.attn_out_in : w.rotation.ssm_out_in)
+          f.Add("rotate_writer", {ctx}, {ctx});
+        families::decoder::AppendProjection(
+            f.list,
+            f.Op((attention ? w.attn_output : w.ssm_out).exl3 ? "exl3" : "gemv",
+                 {ctx}, {out}, c.hidden_size,
+                 attention ? c.AttentionSize() : c.ssm_inner_size,
+                 attention ? Wo : Ws),
+            f.Op(t.writer ? "writer_terms" : "", {ctx, out}, {out}));
+      },
+      [&] {
+        families::decoder::AppendResidual(
+            f.list, f.Op("writer_add", {hidden, out}, {hidden}),
+            f.Op(t.directions ? "writer_direction" : "", {out}, {out}));
+      });
   return std::move(f.list);
 }
 
@@ -158,41 +169,49 @@ inline core::plan::LaunchList DecodeFfn(const ModelConfig& c,
   const Buffer h{"hidden"}, x{"normed"}, g{"gate"}, u{"up"}, a{"activation"},
       out{"ffn_out"};
   Fragment f{{{h}, {h}, {}}, l};
-  f.Add(fused_norm          ? "ffn_norm_exl3"
-        : w.rotation.ffn_in ? "ffn_norm_rotated"
-                            : "ffn_norm",
-        {h}, {x});
-  const bool ex = bool(w.ffn_gate.exl3);
-  if (ex && !(split_gate || down_term))
-    f.Add("exl3_mlp", {x}, {out});
-  else {
-    families::decoder::Mlp mlp{};
-    if (split_gate || ex) {
-      if (ex)
-        mlp.gate = f.Op("exl3_gate_up", {x}, {g, u});
-      else {
-        mlp.gate =
-            f.Op("gemv", {x}, {g}, c.intermediate_size, c.hidden_size, Wg);
-        mlp.up = f.Op("gemv", {x}, {u}, c.intermediate_size, c.hidden_size, Wu);
-      }
-      mlp.gate_term = f.Op(t.gate ? "gate_terms" : "", {x, g, u}, {g, u});
-      mlp.activation = f.Op("swiglu", {g, u}, {a});
-    } else
-      mlp.gate = f.Op("gate_swiglu", {x}, {a});
-    families::decoder::AppendDenseMlp(f.list, std::move(mlp));
-    if (w.rotation.ffn_down_in)
-      f.Add("rotate_down", {a}, {a});
-    families::decoder::AppendProjection(
-        f.list,
-        f.Op(w.ffn_down.exl3 ? "exl3" : "gemv", {a}, {out}, c.hidden_size,
-             c.intermediate_size, Wd),
-        f.Op(t.down ? "down_terms" : "", {a, out}, {out}));
-  }
-  families::decoder::AppendResidual(
-      f.list, f.Op("ffn_add", {h, out}, {h}),
-      f.Op(t.directions ? "mlp_direction" : "", {out}, {out}),
-      f.Op(t.directions ? "residual_direction" : "", {h}, {h}));
-  f.Add("tap", {h}, {});
+  families::decoder::Normalized(
+      [&] {
+        f.Add(fused_norm          ? "ffn_norm_exl3"
+              : w.rotation.ffn_in ? "ffn_norm_rotated"
+                                  : "ffn_norm",
+              {h}, {x});
+      },
+      [&] {
+        const bool ex = bool(w.ffn_gate.exl3);
+        if (ex && !(split_gate || down_term))
+          f.Add("exl3_mlp", {x}, {out});
+        else {
+          families::decoder::Mlp mlp{};
+          if (split_gate || ex) {
+            if (ex)
+              mlp.gate = f.Op("exl3_gate_up", {x}, {g, u});
+            else {
+              mlp.gate = f.Op("gemv", {x}, {g}, c.intermediate_size,
+                              c.hidden_size, Wg);
+              mlp.up = f.Op("gemv", {x}, {u}, c.intermediate_size,
+                            c.hidden_size, Wu);
+            }
+            mlp.gate_term = f.Op(t.gate ? "gate_terms" : "", {x, g, u}, {g, u});
+            mlp.activation = f.Op("swiglu", {g, u}, {a});
+          } else
+            mlp.gate = f.Op("gate_swiglu", {x}, {a});
+          families::decoder::AppendDenseMlp(f.list, std::move(mlp));
+          if (w.rotation.ffn_down_in)
+            f.Add("rotate_down", {a}, {a});
+          families::decoder::AppendProjection(
+              f.list,
+              f.Op(w.ffn_down.exl3 ? "exl3" : "gemv", {a}, {out}, c.hidden_size,
+                   c.intermediate_size, Wd),
+              f.Op(t.down ? "down_terms" : "", {a, out}, {out}));
+        }
+      },
+      [&] {
+        families::decoder::AppendResidual(
+            f.list, f.Op("ffn_add", {h, out}, {h}),
+            f.Op(t.directions ? "mlp_direction" : "", {out}, {out}),
+            f.Op(t.directions ? "residual_direction" : "", {h}, {h}));
+        f.Add("tap", {h}, {});
+      });
   return std::move(f.list);
 }
 }  // namespace gufo::models::qwen

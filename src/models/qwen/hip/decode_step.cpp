@@ -96,9 +96,10 @@ struct DecodeCall {
         arena,
         attn_layer()};
   }
-  families::decoder::binding::RowBuffers buffers = BindRows(s);
+  families::decoder::binding::RowBuffers buffers =
+      families::decoder::binding::ProjectionRows(s);
   const auto& w() const { return weights.layers[l]; }
-  unsigned attn_layer() const { return l / c.full_attention_interval; }
+  unsigned attn_layer() const { return c.Decoder().AttentionBefore(l); }
   float* x() const { return s.decode.normed.data(); }
   float* ctx() const { return s.ssm.out.data(); }
   float* y() const { return s.attention.output.data(); }
@@ -212,7 +213,7 @@ struct DecodeCall {
   using Group = families::decoder::ColumnGroup;
   template<Group group>
   void group_terms() {
-    const auto ports = BindMixerOperands(c, s);
+    const auto ports = BindMixerOperands(c, buffers);
     constexpr auto site =
         group == Group::GateUp ? QwenSite::kGateUp : QwenSite::kInputs;
     ports.Visit<group>(
@@ -383,9 +384,10 @@ void QwenGpuExecutor::BindDecodePlans(QwenPassPrograms& result) const {
   plans->start = BuildPlan(models::qwen::TextEmbedding(false), kernels);
   plans->end =
       QwenOutputRow::Bind(weights_, false, true, model_->Terms().HasHead());
-  for (unsigned l = 0; l < weights_.layers.size(); ++l) {
+  for (const auto block : c.Decoder().Layers()) {
+    const auto l = block.position.layer;
     const auto& w = weights_.layers[l];
-    const bool attn = w.is_full_attention;
+    const bool attn = !block.mixer.recurrent;
     auto& b = plans->layers.emplace_back();
     b.rotation = attn ? w.rotation.attn_out_in : w.rotation.ssm_out_in;
     b.width = attn ? c.AttentionSize() : c.ssm_inner_size;
@@ -444,18 +446,25 @@ void QwenGpuExecutor::RunDecodePlan(unsigned pos, bool logits,
                groups};
   auto run = [&](const Program& p) { ExecutePlan(p, &f); };
   run(programs_->decode->start);
-  for (const auto& layer : programs_->decode->layers) {
+  for (const auto block : weights_.config.Decoder().Layers()) {
+    f.l = block.position.layer;
+    const auto& layer = programs_->decode->layers[f.l];
     f.fused = layer.fused;
     f.exl_groups = programs_->exl3[f.l];
     f.width = layer.width;
     f.writer_rotation = layer.rotation;
     f.attn_rotated = layer.attn_rotated.count ? &layer.attn_rotated : nullptr;
     f.ffn_rotated = layer.ffn_rotated.count ? &layer.ffn_rotated : nullptr;
-    run(layer.mixer[split & layer.mixer_mask]);
-    const auto key = unsigned(!lora.Group(QwenSite::kGateUp, f.l).empty()) +
-                     2 * unsigned(!lora.Group(QwenSite::kDown, f.l).empty());
-    run(layer.ffn[key & layer.ffn_mask]);
-    ++f.l;
+    block.Lower(
+        [&](families::decoder::Mixer) {
+          run(layer.mixer[split & layer.mixer_mask]);
+        },
+        [&](families::decoder::DenseResidual) {
+          const auto key =
+              unsigned(!lora.Group(QwenSite::kGateUp, f.l).empty()) +
+              2 * unsigned(!lora.Group(QwenSite::kDown, f.l).empty());
+          run(layer.ffn[key & layer.ffn_mask]);
+        });
   }
   if (logits)
     QwenOutputRow{weights_,

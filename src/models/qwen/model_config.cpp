@@ -72,8 +72,7 @@ std::optional<ModelConfig> ExtractModelConfig(const core::GgufReader& reader,
     throw std::runtime_error("MTP layer count exceeds qwen block count");
   config.num_layers = total_layers - layers_in_block_count;
 
-  r.RecurrentLayers(total_layers, config.num_layers,
-                    config.full_attention_interval);
+  r.RecurrentLayers(total_layers, config.Decoder());
   r.CheckKeys();
 
   if (HasVisionTensors(reader))

@@ -64,6 +64,8 @@ inline void CheckQwenBatchPlans() {
   w.config.intermediate_size = 1024;
   w.config.num_attention_heads = 4;
   w.config.num_key_value_heads = 2;
+  w.config.num_layers = 2;
+  w.config.full_attention_interval = 2;
   w.layers.resize(2);
   w.output.type = T::kBF16;
   for (bool verify : {false, true}) {
@@ -88,7 +90,7 @@ inline void CheckQwenBatchPlans() {
   layer.attn_q_norm = layer.attn_k_norm = {&w, T::kF32, 1};
   const auto policy = hip::QwenExecutionPolicy::Production();
   const b::LayerShape classify(layer, w.config, policy);
-  auto mixed = b::LayerPlan(layer, w.config, false, {true, true, true, true},
+  auto mixed = b::LayerPlan(1, layer, w.config, false, {true, true, true, true},
                             classify(0), table);
   if (mixed[1].reads[1] != core::plan::Buffer{"matrix", b::Wq} ||
       mixed[1].writes[0] != b::RowSlot(b::Qkv) || mixed[1].shape.inner != 512 ||
@@ -116,7 +118,8 @@ inline void CheckQwenBatchPlans() {
                  "DownTerms",
                  "ResidualAdd",
                  "CaptureDecode"});
-  auto kv = b::LayerPlan(layer, w.config, true, {}, classify(b::Verify), table);
+  auto kv =
+      b::LayerPlan(1, layer, w.config, true, {}, classify(b::Verify), table);
   expect(kv, {"AttnNorm", "BatchedQuantGEMMFp32", "ExactBf16GEMMFp32SmallBatch",
               "GEMV", "BatchedUnpackQG", "BatchedFusedQKNormRoPEKvWrite",
               "KvarnPassAttention", "GEMV", "ResidualAdd", "FfnNorm", "GEMV",
@@ -125,13 +128,13 @@ inline void CheckQwenBatchPlans() {
   const quant::exl3::DeviceLinear exl{};
   ssm.ffn_gate.exl3 = ssm.ffn_up.exl3 = ssm.ffn_down.exl3 = &exl;
   const b::LayerShape ssm_shape(ssm, w.config, policy);
-  expect(b::LayerPlan(ssm, w.config, false, {true, true, true, true},
+  expect(b::LayerPlan(0, ssm, w.config, false, {true, true, true, true},
                       ssm_shape(b::SplitDown), table),
          {"AttnNorm", "GEMV", "GEMV", "GEMV", "GEMV", "SsmTerms",
           "SSMConvRecurrenceBatch", "GEMV", "WriterTerms", "ResidualAdd",
           "FfnNorm", "Exl3GateUp", "GateTerms", "BatchedSwiGLU",
           "Exl3Projection", "DownTerms", "ResidualAdd", "CaptureDecode"});
-  expect(b::LayerPlan(ssm, w.config, false, {true, true, true, true},
+  expect(b::LayerPlan(0, ssm, w.config, false, {true, true, true, true},
                       ssm_shape(0), table),
          {"AttnNorm", "GEMV", "GEMV", "GEMV", "GEMV", "SsmTerms",
           "SSMConvRecurrenceBatch", "GEMV", "WriterTerms", "ResidualAdd",

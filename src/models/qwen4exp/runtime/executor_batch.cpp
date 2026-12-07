@@ -564,70 +564,78 @@ void Executor::PrepareBatchPlans() {
   cache->gdn_supported =
       hip::recurrent::ResidentDeltaShape(c.ssm_head_dim, c.ssm_head_dim) &&
       c.ssm_conv_kernel == kSsmConvTaps;
-  const auto add_layer = [&](const DeviceLayer& l) {
-    const bool linear = l.linear;
-    const bool packed = !(linear ? l.ssm_in : l.attn_qkv).empty();
-    const bool grouped = (linear ? l.ssm_qkv : l.attn_q).exl3 != nullptr;
+  const auto add_layer = [&](const DeviceLayer& l,
+                             families::decoder::Mixer mixer) {
     BatchPlans::Layer plans;
-    if (linear)
+    const auto terms = ResidentTerms(l);
+    plans.shared_gate = !(terms & route::kSharedGateTerms);
+    const auto bind = [&](route::BatchInputLayout inputs, bool packed,
+                          bool grouped, bool input_terms, Buffer input,
+                          KernelTable table) {
+      plans.inputs = BuildPlan(
+          route::BatchInputs(packed, grouped, inputs, input_terms), table);
+      const Buffer output{"block_out"};
+      for (bool flag : {false, true}) {
+        LaunchList finish{{input}, {output}, {}};
+        if (flag && table.contains("recurrence")) {
+          finish.inputs = {{"gdn_items", 0, Format::kBytes}};
+          finish.Add("recurrence", finish.inputs, {input});
+        }
+        finish.Add("output", {input}, {output});
+        plans.finish[flag] = BuildPlan(std::move(finish), table);
+      }
+    };
+    const auto attention = [&] {
+      const bool packed = !l.attn_qkv.empty(),
+                 grouped = l.attn_q.exl3 != nullptr;
+      plans.input_terms = {BindTermWeight(l.attn_q), BindTermWeight(l.attn_k),
+                           BindTermWeight(l.attn_v)};
+      plans.query_stride =
+          2 * c.AttentionQDim() + (packed ? 2 * c.AttentionKvDim() : 0);
+      bind(route::kAttentionInputs, packed, grouped,
+           !packed && !grouped && (terms & route::kQkvTerms), {"ctx"},
+           {{"packed",
+             FamilyKernel<
+                 &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
+            {"grouped", FamilyKernel<&B::GroupAttention>},
+            {"first",
+             FamilyKernel<&B::Project<&DeviceLayer::attn_q, &Scratch::qg>>},
+            {"second",
+             FamilyKernel<&B::Project<&DeviceLayer::attn_k, &Scratch::k>>},
+            {"value",
+             FamilyKernel<&B::Project<&DeviceLayer::attn_v, &Scratch::v>>},
+            {"terms", FamilyKernel<&B::AttentionTerms>},
+            {"output",
+             FamilyKernel<
+                 &B::ProjectOutput<&DeviceLayer::attn_out, &Scratch::ctx>>}});
+    };
+    const auto recurrent = [&] {
+      const bool packed = !l.ssm_in.empty();
       plans.input_terms = {BindTermWeight(l.ssm_in), BindTermWeight(l.ssm_qkv),
                            BindTermWeight(l.ssm_gate),
                            BindTermWeight(l.ssm_alpha_beta)};
-    else
-      plans.input_terms = {BindTermWeight(l.attn_q), BindTermWeight(l.attn_k),
-                           BindTermWeight(l.attn_v)};
-    const auto terms = ResidentTerms(l);
-    plans.shared_gate = !(terms & route::kSharedGateTerms);
-    plans.query_stride =
-        2 * c.AttentionQDim() + (linear || packed ? 2 * c.AttentionKvDim() : 0);
-    if (linear)
+      plans.query_stride = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
       plans.inputs_layout = BindRecurrentInputs(l);
-    const KernelTable table{
-        {"packed",
-         linear
-             ? FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>
-             : FamilyKernel<
-                   &B::ProjectHooked<&DeviceLayer::attn_qkv, &Scratch::qg>>},
-        {"grouped", linear ? FamilyKernel<&B::GroupGdn>
-                           : FamilyKernel<&B::GroupAttention>},
-        {"first",
-         linear
-             ? FamilyKernel<&B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>
-             : FamilyKernel<&B::Project<&DeviceLayer::attn_q, &Scratch::qg>>},
-        {"second",
-         linear ? FamilyKernel<&B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>
-                : FamilyKernel<&B::Project<&DeviceLayer::attn_k, &Scratch::k>>},
-        {"value", FamilyKernel<&B::Project<&DeviceLayer::attn_v, &Scratch::v>>},
-        {"alpha_beta",
-         FamilyKernel<
-             &B::Project<&DeviceLayer::ssm_alpha_beta, &Scratch::alpha_beta>>},
-        {"terms", linear ? (packed ? FamilyKernel<&B::GdnTerms<true>>
-                                   : FamilyKernel<&B::GdnTerms<false>>)
-                         : FamilyKernel<&B::AttentionTerms>},
-        {"recurrence", FamilyKernel<&B::Recurrence>},
-        {"output",
-         linear
-             ? FamilyKernel<
-                   &B::ProjectOutput<&DeviceLayer::ssm_out, &Scratch::gdn_out>>
-             : FamilyKernel<
-                   &B::ProjectOutput<&DeviceLayer::attn_out, &Scratch::ctx>>}};
-    const Buffer input{linear ? "gdn" : "ctx"}, output{"block_out"};
-    const bool grouped_terms =
-        linear ? terms & (route::kSsmInputTerms | route::kAlphaTerms)
-               : !packed && !grouped && (terms & route::kQkvTerms);
-    plans.inputs = BuildPlan(
-        route::BatchInputs(packed, grouped, linear, grouped_terms), table);
-    for (bool flag : {false, true}) {
-      LaunchList finish{{input}, {output}, {}};
-      if (flag && linear) {
-        finish.inputs = {{"gdn_items", 0, Format::kBytes}};
-        finish.launches.push_back(
-            {"recurrence", Shape::PassRows(), finish.inputs, {input}});
-      }
-      finish.launches.push_back(
-          {"output", Shape::PassRows(), {input}, {output}});
-      plans.finish[flag] = BuildPlan(std::move(finish), table);
-    }
+      bind(
+          route::kRecurrentInputs, packed, l.ssm_qkv.exl3 != nullptr,
+          terms & (route::kSsmInputTerms | route::kAlphaTerms), {"gdn"},
+          {{"packed",
+            FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>},
+           {"grouped", FamilyKernel<&B::GroupGdn>},
+           {"first",
+            FamilyKernel<&B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>},
+           {"second",
+            FamilyKernel<&B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>},
+           {"alpha_beta", FamilyKernel<&B::Project<&DeviceLayer::ssm_alpha_beta,
+                                                   &Scratch::alpha_beta>>},
+           {"terms", packed ? FamilyKernel<&B::GdnTerms<true>>
+                            : FamilyKernel<&B::GdnTerms<false>>},
+           {"recurrence", FamilyKernel<&B::Recurrence>},
+           {"output",
+            FamilyKernel<
+                &B::ProjectOutput<&DeviceLayer::ssm_out, &Scratch::gdn_out>>}});
+    };
+    mixer.Select(attention, recurrent);
     const KernelTable moe_kernels{
         {"layer", FamilyKernel<&B::MoeLayer>},
         {"router", FamilyKernel<&B::Router>},
@@ -658,8 +666,8 @@ void Executor::PrepareBatchPlans() {
     }
     cache->layers.push_back(std::move(plans));
   };
-  for (const auto& l : model_->layers())
-    add_layer(l);
+  for (const auto block : c.Decoder().Layers())
+    add_layer(model_->layers()[block.position.layer], block.mixer);
   const KernelTable seg_table{{"attention", FamilyKernel<&B::AttendSegment>},
                               {"quantize", FamilyKernel<&B::FinishGroup>}};
   const Buffer mixed{"mixed"}, ctx{"ctx"}, kv{"kv", 0, Format::kF16},
@@ -676,7 +684,7 @@ void Executor::PrepareBatchPlans() {
   }
   if (model_->has_mtp()) {
     const auto& l = model_->mtp();
-    add_layer(l);
+    add_layer(l, {false});
     const bool packed = !l.attn_qkv.empty();
     cache->mtp_cache_supported = packed || (l.attn_k.exl3 && l.attn_v.exl3);
     if (packed) {
@@ -1907,217 +1915,233 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         });
     ConvertedRows xn_input;
     HcMixed mixed;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    for (const auto block : c.Decoder().Layers()) {
+      const auto il = block.position.layer;
       if (!AnyActive(items))
         return true;
       const auto& l = layers[il];
-      if (c.IsPleLayer(il) && !WaitPle(error))
-        return false;
-      for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto& item = items[i];
-        if (item.session->Cancelled() || !c.IsPleLayer(il))
-          continue;
-        auto& session = *item.session;
-        const auto [segs, count] = segments_of(i);
-        for (std::size_t s = 0; s < count; ++s) {
-          s_ = RowScratch(base, segs[s].offset);
-          bool ok = true;
-          if (s == 0) {
-            ok = Ple(l, session, segs[s].count, s_.res, item.speculative, error,
-                     true);
-          } else {
-            // The segment starts from the history the previous one left;
-            // keep it for a rollback to this segment's first row.
-            auto& seg = wide_segments_[s - 1];
-            if (!Check(hipMemcpyAsync(seg.ple_start, session.ple_history_,
-                                      std::size_t{c.PleConvHistory()} *
-                                          c.HcDim() * sizeof(float),
-                                      hipMemcpyDeviceToDevice, stream_),
-                       error))
-              return false;
-            std::swap(session.ple_snapshots_, seg.ple);
-            ok = Ple(l, session, segs[s].count, s_.res, true, error, true);
-            std::swap(session.ple_snapshots_, seg.ple);
-          }
-          if (!ok)
-            return false;
-        }
-      }
-      s_ = base;
-      if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
-                      rows, error, xn_input, &mixed))
-        return false;
-      if (!ProjectBatchInputs(l, rows, error, false, mixed))
-        return false;
-      std::uint32_t gdn_active = 0;
-      for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto& item = items[i];
-        auto& session = *item.session;
-        const auto n = static_cast<std::uint32_t>(item.tokens.size());
-        auto view = RowScratch(base, offsets[i]);
-        const auto& layout = lora_pass_.plans->batch->layers[il];
-        view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
-        s_ = view;
-        // Attention's own projections (the indexer) cover this session's
-        // rows only.
-        const LoraPassScope lora_session(*this, session);
-        if (!session.CheckCancellation(nullptr)) {
-          auto* output = l.linear ? s_.gdn_out : s_.ctx;
-          const auto width = l.linear ? c.SsmValueDim() : c.AttentionQDim();
-          if (!Check(hipMemsetAsync(output, 0,
-                                    std::size_t{n} * width * sizeof(float),
-                                    stream_),
-                     error))
-            return false;
-          continue;
-        }
-        if (l.linear && wide) {
+      const auto mix = [&](families::decoder::Mixer mixer) {
+        if (c.IsPleLayer(il) && !WaitPle(error))
+          return false;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          const auto& item = items[i];
+          if (item.session->Cancelled() || !c.IsPleLayer(il))
+            continue;
+          auto& session = *item.session;
           const auto [segs, count] = segments_of(i);
-          const std::size_t conv_bytes =
-              c.ConvHistoryElements() * sizeof(float);
-          const auto& live = session.linear_[il];
-          // Segment 0 reads the live state and stores its end to
-          // wide_state_; middle segments run on wide_state_ in place; the
-          // last reads wide_state_ and stores its end to the live state
-          // (GdnChain::store/store_to), every segment also writing its
-          // records. After the pass the live state holds all rows (a full
-          // acceptance commits nothing), wide_state_ the last segment's
-          // start, and wide_base_ (copied before the first layer) the state
-          // before the pass: RollbackWide restores a shorter prefix from
-          // those. FP16 state rounds once per segment boundary, as
-          // consecutive verifications would; RollbackWide replays the same
-          // chain.
           for (std::size_t s = 0; s < count; ++s) {
             s_ = RowScratch(base, segs[s].offset);
-            auto state = live;
-            if (s != 0) {
-              // The live convolution history already holds the earlier
-              // rows; keep it for a rollback to this segment's first row.
+            bool ok = true;
+            if (s == 0) {
+              ok = Ple(l, session, segs[s].count, s_.res, item.speculative,
+                       error, true);
+            } else {
+              // The segment starts from the history the previous one left;
+              // keep it for a rollback to this segment's first row.
               auto& seg = wide_segments_[s - 1];
-              if (!Check(hipMemcpyAsync(seg.conv_start[il], live.conv_state,
-                                        conv_bytes, hipMemcpyDeviceToDevice,
-                                        stream_),
+              if (!Check(hipMemcpyAsync(seg.ple_start, session.ple_history_,
+                                        std::size_t{c.PleConvHistory()} *
+                                            c.HcDim() * sizeof(float),
+                                        hipMemcpyDeviceToDevice, stream_),
                          error))
                 return false;
-              state.state = wide_state_[il];
-              state.state_snapshots = seg.state[il];
-              state.conv_snapshots = seg.conv[il];
+              std::swap(session.ple_snapshots_, seg.ple);
+              ok = Ple(l, session, segs[s].count, s_.res, true, error, true);
+              std::swap(session.ple_snapshots_, seg.ple);
             }
-            wide->gdn_written = true;
-            const GdnChain chain{.store = count > 1,
-                                 .store_to = count == 1      ? nullptr
-                                             : s == 0        ? wide_state_[il]
-                                             : s + 1 < count ? nullptr
-                                                             : live.state};
-            if (!LinearAttention(l, state, s_.mixed, s_.block_out,
-                                 segs[s].count, true, error, true, false, {},
-                                 chain))
+            if (!ok)
               return false;
           }
-        } else if (l.linear) {
-          if (batch_gdn) {
-            const auto& state = session.linear_[il];
-            const auto [qkv, z] = layout.inputs_layout.Bind(view);
-            batch_gdn_host_[il * kBatchSessions + i] = {
-                qkv, z, view.alpha_beta, state.conv_state,
-                // Short convolution saves history in registers, so each
-                // request needs only its own token rows of staging.
-                base.conv_scratch +
-                    std::size_t{offsets[i]} * c.SsmConvChannels(),
-                view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
-                item.speculative ? state.state_snapshots : RollbackRows{},
-                item.speculative ? state.conv_snapshots : RollbackRows{}, n};
-            gdn_active |= 1U << i;
-          } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
-                                      s_.block_out, n, item.speculative, error,
-                                      true, false)) {
-            return false;
+        }
+        s_ = base;
+        if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
+                        rows, error, xn_input, &mixed))
+          return false;
+        if (!ProjectBatchInputs(l, rows, error, false, mixed))
+          return false;
+        std::uint32_t gdn_active = 0;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          const auto& item = items[i];
+          auto& session = *item.session;
+          const auto n = static_cast<std::uint32_t>(item.tokens.size());
+          auto view = RowScratch(base, offsets[i]);
+          const auto& layout = lora_pass_.plans->batch->layers[il];
+          view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
+          s_ = view;
+          // Attention's own projections (the indexer) cover this session's
+          // rows only.
+          const LoraPassScope lora_session(*this, session);
+          if (!session.CheckCancellation(nullptr)) {
+            auto* output = mixer.recurrent ? s_.gdn_out : s_.ctx;
+            const auto width =
+                mixer.recurrent ? c.SsmValueDim() : c.AttentionQDim();
+            if (!Check(hipMemsetAsync(output, 0,
+                                      std::size_t{n} * width * sizeof(float),
+                                      stream_),
+                       error))
+              return false;
+            continue;
           }
-        } else {
-          const auto [segs, count] = segments_of(i);
-          auto& attention = session.attention_[il];
-          for (std::size_t s = 0; s < count; ++s) {
-            const auto& seg = segs[s];
+          const auto recurrent = [&] {
             if (wide) {
-              auto seg_view = RowScratch(base, seg.offset);
-              seg_view.qg =
-                  base.qg + std::size_t{seg.offset} * layout.query_stride;
-              s_ = seg_view;
-            }
-            const auto pool = seg.sparse && seg.complete > seg.blocks
-                                  ? seg.complete - seg.blocks
-                                  : 0;
-            BatchCall call{*this, l, seg.count, error};
-            call.session = &session;
-            call.layer = il;
-            call.start = seg.start;
-            call.pool = pool;
-            call.position = seg.position;
-            call.first_block = seg.first_block;
-            call.sparse = seg.sparse;
-            // Finish this group before the next verification segment reads it.
-            const bool finish = attention.kvarn_k && s + 1 < count &&
-                                KvarnEndsGroup(seg.start + seg.count);
-            if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
-                              error))
+              const auto [segs, count] = segments_of(i);
+              const std::size_t conv_bytes =
+                  c.ConvHistoryElements() * sizeof(float);
+              const auto& live = session.linear_[il];
+              // Segment 0 reads the live state and stores its end to
+              // wide_state_; middle segments run on wide_state_ in place; the
+              // last reads wide_state_ and stores its end to the live state
+              // (GdnChain::store/store_to), every segment also writing its
+              // records. After the pass the live state holds all rows (a full
+              // acceptance commits nothing), wide_state_ the last segment's
+              // start, and wide_base_ (copied before the first layer) the state
+              // before the pass: RollbackWide restores a shorter prefix from
+              // those. FP16 state rounds once per segment boundary, as
+              // consecutive verifications would; RollbackWide replays the same
+              // chain.
+              for (std::size_t s = 0; s < count; ++s) {
+                s_ = RowScratch(base, segs[s].offset);
+                auto state = live;
+                if (s != 0) {
+                  // The live convolution history already holds the earlier
+                  // rows; keep it for a rollback to this segment's first row.
+                  auto& seg = wide_segments_[s - 1];
+                  if (!Check(hipMemcpyAsync(seg.conv_start[il], live.conv_state,
+                                            conv_bytes, hipMemcpyDeviceToDevice,
+                                            stream_),
+                             error))
+                    return false;
+                  state.state = wide_state_[il];
+                  state.state_snapshots = seg.state[il];
+                  state.conv_snapshots = seg.conv[il];
+                }
+                wide->gdn_written = true;
+                const GdnChain chain{.store = count > 1,
+                                     .store_to = count == 1 ? nullptr
+                                                 : s == 0   ? wide_state_[il]
+                                                 : s + 1 < count ? nullptr
+                                                                 : live.state};
+                if (!LinearAttention(l, state, s_.mixed, s_.block_out,
+                                     segs[s].count, true, error, true, false,
+                                     {}, chain))
+                  return false;
+              }
+            } else if (batch_gdn) {
+              const auto& state = session.linear_[il];
+              const auto [qkv, z] = layout.inputs_layout.Bind(view);
+              batch_gdn_host_[il * kBatchSessions + i] = {
+                  qkv, z, view.alpha_beta, state.conv_state,
+                  // Short convolution saves history in registers, so each
+                  // request needs only its own token rows of staging.
+                  base.conv_scratch +
+                      std::size_t{offsets[i]} * c.SsmConvChannels(),
+                  view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
+                  item.speculative ? state.state_snapshots : RollbackRows{},
+                  item.speculative ? state.conv_snapshots : RollbackRows{}, n};
+              gdn_active |= 1U << i;
+            } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
+                                        s_.block_out, n, item.speculative,
+                                        error, true, false)) {
               return false;
+            }
+            return true;
+          };
+          const auto attend = [&] {
+            const auto [segs, count] = segments_of(i);
+            auto& attention = session.attention_[il];
+            for (std::size_t s = 0; s < count; ++s) {
+              const auto& seg = segs[s];
+              if (wide) {
+                auto seg_view = RowScratch(base, seg.offset);
+                seg_view.qg =
+                    base.qg + std::size_t{seg.offset} * layout.query_stride;
+                s_ = seg_view;
+              }
+              const auto pool = seg.sparse && seg.complete > seg.blocks
+                                    ? seg.complete - seg.blocks
+                                    : 0;
+              BatchCall call{*this, l, seg.count, error};
+              call.session = &session;
+              call.layer = il;
+              call.start = seg.start;
+              call.pool = pool;
+              call.position = seg.position;
+              call.first_block = seg.first_block;
+              call.sparse = seg.sparse;
+              // Finish this group before the next verification segment reads
+              // it.
+              const bool finish = attention.kvarn_k && s + 1 < count &&
+                                  KvarnEndsGroup(seg.start + seg.count);
+              if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
+                                error))
+                return false;
+            }
+            return true;
+          };
+          if (!mixer.Select(attend, recurrent))
+            return false;
+        }
+        BatchCall call{*this, l, rows, error};
+        call.base = &base;
+        call.layer = il;
+        call.sessions = items.size();
+        call.max_tokens = max_tokens;
+        call.active = gdn_active;
+        if (!RunLayerPlan(
+                lora_pass_.plans->batch->layers[il].finish[gdn_active != 0],
+                &call, error))
+          return false;
+        if (abliteration_directions_ != nullptr)
+          BatchRowTerms(items, offsets, base.block_out, il,
+                        adapt::AbliterationPoint::kAttention, rows);
+        return true;
+      };
+      const auto feed = [&](families::decoder::HyperExperts) {
+        xn_input = CombineBatch(base.res, mixed.inject_parts,
+                                l.hc_ffn.norm.f32(), rows);
+        if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
+                        error, xn_input, &mixed))
+          return false;
+        if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
+          return false;
+        const float* next_norm =
+            il + 1 < c.num_layers
+                ? (c.IsPleLayer(il + 1) ? nullptr
+                                        : layers[il + 1].hc_attn.norm.f32())
+                : model_->hc_head().norm.f32();
+        s_ = base;
+        if (abliteration_directions_ != nullptr)
+          BatchRowTerms(items, offsets, base.block_out, il,
+                        adapt::AbliterationPoint::kMlp, rows);
+        xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
+        normed = next_norm != nullptr;
+        if (abliteration_directions_ != nullptr) {
+          // Sessions with nonzero residual strengths project their post-layer
+          // residual rows (every HC stream), then renormalize exactly those
+          // rows for the next mixer; every other session keeps the norm the
+          // combine wrote.
+          const auto changed =
+              BatchRowTerms(items, offsets, base.res, il,
+                            adapt::AbliterationPoint::kResidual, rows);
+          if (std::ranges::find(changed, true) != changed.end()) {
+            // The head normalizes the residual itself (unnormed HcMixBatch).
+            const bool renorm = normed && il + 1 < c.num_layers;
+            for (std::size_t i = 0; renorm && i < items.size(); ++i)
+              if (changed[i])
+                RmsNormRows(base.res + std::size_t{offsets[i]} * c.HcDim(),
+                            next_norm,
+                            base.xn + std::size_t{offsets[i]} * c.HcDim(),
+                            static_cast<std::uint32_t>(items[i].tokens.size()),
+                            c.HcDim(), c.hc_count, c.rms_eps, stream_);
+            // The combine's Q8_1 rows of xn (or of the residual it normed)
+            // are stale now: the next mixer quantizes the changed rows.
+            xn_input = {};
           }
         }
-      }
-      BatchCall call{*this, l, rows, error};
-      call.base = &base;
-      call.layer = il;
-      call.sessions = items.size();
-      call.max_tokens = max_tokens;
-      call.active = gdn_active;
-      if (!RunLayerPlan(
-              lora_pass_.plans->batch->layers[il].finish[gdn_active != 0],
-              &call, error))
+        return true;
+      };
+      if (!block.Lower(mix, feed))
         return false;
-      if (abliteration_directions_ != nullptr)
-        BatchRowTerms(items, offsets, base.block_out, il,
-                      adapt::AbliterationPoint::kAttention, rows);
-      xn_input =
-          CombineBatch(base.res, mixed.inject_parts, l.hc_ffn.norm.f32(), rows);
-      if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
-                      error, xn_input, &mixed))
-        return false;
-      if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
-        return false;
-      const float* next_norm =
-          il + 1 < c.num_layers
-              ? (c.IsPleLayer(il + 1) ? nullptr
-                                      : layers[il + 1].hc_attn.norm.f32())
-              : model_->hc_head().norm.f32();
-      s_ = base;
-      if (abliteration_directions_ != nullptr)
-        BatchRowTerms(items, offsets, base.block_out, il,
-                      adapt::AbliterationPoint::kMlp, rows);
-      xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
-      normed = next_norm != nullptr;
-      if (abliteration_directions_ != nullptr) {
-        // Sessions with nonzero residual strengths project their post-layer
-        // residual rows (every HC stream), then renormalize exactly those
-        // rows for the next mixer; every other session keeps the norm the
-        // combine wrote.
-        const auto changed =
-            BatchRowTerms(items, offsets, base.res, il,
-                          adapt::AbliterationPoint::kResidual, rows);
-        if (std::ranges::find(changed, true) != changed.end()) {
-          // The head normalizes the residual itself (unnormed HcMixBatch).
-          const bool renorm = normed && il + 1 < c.num_layers;
-          for (std::size_t i = 0; renorm && i < items.size(); ++i)
-            if (changed[i])
-              RmsNormRows(base.res + std::size_t{offsets[i]} * c.HcDim(),
-                          next_norm,
-                          base.xn + std::size_t{offsets[i]} * c.HcDim(),
-                          static_cast<std::uint32_t>(items[i].tokens.size()),
-                          c.HcDim(), c.hc_count, c.rms_eps, stream_);
-          // The combine's Q8_1 rows of xn (or of the residual it normed)
-          // are stale now: the next mixer quantizes the changed rows.
-          xn_input = {};
-        }
-      }
       if (detect)
         ScoreDetectors(il, base.res, 0, rows);
       // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the

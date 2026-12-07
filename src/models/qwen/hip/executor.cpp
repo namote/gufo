@@ -54,11 +54,9 @@ QwenExecutionPolicy RequireSupportedPolicy(QwenExecutionPolicy policy) {
   for (const std::uint64_t field : fields) {
     workload = ExtendQwenGraphWorkloadIdentity(workload, field);
   }
-  for (std::uint32_t layer_index = 0; layer_index < config.num_layers;
-       ++layer_index) {
-    const auto& layer = weights.layers[layer_index];
+  for (const auto block : config.Decoder().Layers()) {
     const auto resolution = ResolveQwenLayerRouteWithReasons(
-        policy, QwenExecutionMode::kDecode, layer.is_full_attention);
+        policy, QwenExecutionMode::kDecode, !block.mixer.recurrent);
     workload = ExtendQwenGraphWorkloadIdentity(workload,
                                                resolution.plan.Fingerprint());
   }
@@ -506,8 +504,8 @@ void QwenGpuExecutor::BindReplayPlans(QwenPassPrograms& plans) {
       {"StagedRecurrence", FamilyKernel<&F::recurrence<true>>},
       {"Recurrence", FamilyKernel<&F::recurrence<false>>}};
   for (bool staged : {false, true})
-    plans.replay[staged] =
-        BuildPlan(models::qwen::ReplayList(weights_.layers, staged), table);
+    plans.replay[staged] = BuildPlan(
+        models::qwen::ReplayList(weights_.config.Decoder(), staged), table);
 }
 void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
                                      std::uint32_t count) {

@@ -62,35 +62,23 @@ struct QwenAttentionRows : families::decoder::AttentionOperands {
   }
 };
 inline families::decoder::MixerOperands BindMixerOperands(
-    const models::qwen::ModelConfig& c, const QwenGpuScratchView& s) {
-  return {s.ssm.qkv.data(),     s.attention.k.data(),
-          s.attention.v.data(), s.ssm.gate.data(),
-          s.ssm.alpha.data(),   s.ssm.beta.data(),
-          s.ffn.gate.data(),    s.ffn.up.data(),
-          c.AttentionSize(),    c.num_key_value_heads * c.head_dim,
-          c.SsmQkvSize(),       c.ssm_inner_size,
-          c.ssm_time_step_rank, c.intermediate_size};
-}
-inline families::decoder::binding::RowBuffers BindRows(
-    const QwenGpuScratchView& s, float* logits = nullptr) {
-  return {s.decode.hidden.data(),
-          s.decode.normed.data(),
-          s.ssm.qkv.data(),
-          s.attention.q.data(),
-          s.attention.k.data(),
-          s.attention.v.data(),
-          s.ssm.gate.data(),
-          s.ssm.alpha.data(),
-          s.ssm.beta.data(),
-          s.ssm.out.data(),
-          s.attention.output.data(),
-          s.ffn.gate.data(),
-          s.ffn.up.data(),
-          s.ffn.activation.data(),
-          s.ffn.out.data(),
-          reinterpret_cast<float*>(s.decode.weight_bf16.data()),
-          logits,
-          nullptr};
+    const models::qwen::ModelConfig& c,
+    const families::decoder::binding::RowBuffers& rows) {
+  using namespace families::decoder::binding;
+  return {rows[Qkv],
+          rows[K],
+          rows[V],
+          rows[Gate],
+          rows[Alpha],
+          rows[Beta],
+          rows[FfnGate],
+          rows[Up],
+          c.AttentionSize(),
+          c.num_key_value_heads * c.head_dim,
+          c.SsmQkvSize(),
+          c.ssm_inner_size,
+          c.ssm_time_step_rank,
+          c.intermediate_size};
 }
 // A bound matrix and dense FP32 rows. Decode, prompt, and verify supply
 // different buffer views to the same projection families.

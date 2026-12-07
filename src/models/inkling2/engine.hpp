@@ -157,7 +157,7 @@ private:
   friend class Engine;
   friend class SessionStateAccess;  // export/import of the per-visit
                                     // state
-  Session() = default;
+  Session(std::size_t visits, std::size_t draft_layers);
   SessionHooks* hooks_ = nullptr;
   std::size_t pos_ = 0;
   std::size_t verify_rows_ = 0;  // rows of an uncommitted verification
@@ -181,7 +181,7 @@ private:
     /// rows, KvarnFp16Row), `rec` the record region (kvarn_layout.hpp).
     void* rec = nullptr;
   };
-  std::array<Slot, 48> slots_{};
+  std::vector<Slot> slots_;
   void* tbl_ = nullptr;  // device table of the 48 slots (fast::SlotEntry[48])
   /// The declared state (Engine::DeclareState), allocated by the core.
   std::unique_ptr<mem::SessionState> state_;
@@ -190,7 +190,7 @@ private:
   /// The same regions by stream: [visit * 2 + value], visits 48..50 the
   /// drafter's layers; null for a window ring. A KVarN visit's record region
   /// is at [visit * 2] ([visit * 2 + 1] null).
-  std::array<std::shared_ptr<mem::Region>, 2 * (48 + 3)> stream_regions_{};
+  std::vector<std::shared_ptr<mem::Region>> stream_regions_;
   KvType kv_ = KvType::kFp16;
   KvarnFormat kvarn_{};
   hip::KvarnTail kvarn_tail_ = KvarnResetTail();
@@ -475,10 +475,13 @@ private:
   /// the context, window visits are rings) and the convolution history.
   struct StateLayout {
     mem::StateDeclaration state{Session::kKvMarginRows};
-    std::array<mem::StateBufferId, 48> k{}, v{}, conv{};
+    struct Slot {
+      mem::StateBufferId k{}, v{}, conv{}, records{};
+      bool global{}, compressed{};
+      std::size_t rows{};
+    };
+    std::vector<Slot> slots;
     mem::StateBufferId table{};
-    /// KVarN global visits: k and v are the planes, rec the records.
-    std::array<mem::StateBufferId, 48> rec{};
     std::array<mem::StateBufferId, 3> dk{}, dv{};  // with a drafter
     mem::StateBufferId df{};
     mem::StateBufferId logits{};

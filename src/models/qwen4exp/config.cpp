@@ -69,7 +69,7 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   if (r.Optional(gg::value_dim, c.head_dim) != c.head_dim)
     throw std::runtime_error(
         "attention value length must match the supported key length");
-  r.RecurrentLayers(c.num_layers_all, c.num_layers, c.full_attention_interval);
+  r.RecurrentLayers(c.num_layers_all, c.Decoder());
   constexpr std::array<std::uint32_t, 4> sections{11, 11, 10, 0};
   if (!std::ranges::equal(r.Array(gg::rope_sections), sections))
     throw std::runtime_error("unsupported mRoPE sections");

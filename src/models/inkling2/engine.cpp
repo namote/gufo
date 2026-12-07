@@ -26,6 +26,7 @@
 #include "src/core/hip/resident_weights.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/models/inkling2/adaptation.hpp"
@@ -162,8 +163,9 @@ struct Engine::Impl {
   // allocated once (convolution histories at Init, drafter features at
   // AttachDrafter). A prefill run inside another's yield finds it busy and
   // allocates its own.
-  static constexpr std::size_t kCpConvFloats =
-      static_cast<std::size_t>(48) * kConvChannels * 3;
+  std::size_t CheckpointConvFloats() const {
+    return cfg->Decoder().Visits() * (kConvBytesPerVisit / sizeof(float));
+  }
   float* cp_conv = nullptr;
   float* cp_draft_f = nullptr;
   bool cp_busy = false;
@@ -508,13 +510,17 @@ struct Engine::Impl {
     lmoe = NewBuf(static_cast<std::size_t>(U) * kEmbd);
     loff = NewInts(cfg->n_expert + 1);
     lsorted = NewInts(pairs);
-    lgroups.sorted = NewInts(pairs);
-    lgroups.ue = NewInts(cfg->n_expert);
-    lgroups.ub = NewInts(cfg->n_expert);
-    lgroups.un = NewInts(cfg->n_expert);
-    lgroups.nd = NewInts(1);
-    lgroups.qx =
-        NewRaw(fs::MoeQuantBytes(kLoraExpertRows, cfg->n_embd, pairs, ff));
+    AllocateGroups(lgroups, kLoraExpertRows);
+  }
+  void AllocateGroups(fs::MoeGroups& groups, std::size_t rows) {
+    const auto pairs = rows * cfg->n_expert_used;
+    const auto alloc = [&](std::size_t bytes) { return NewRaw(bytes); };
+    families::decoder::Workspace slots(1, alloc);
+    slots(groups.sorted, pairs);
+    slots.Rows(cfg->n_expert, groups.ue, groups.ub, groups.un);
+    slots(groups.nd, 1);
+    groups.qx = slots.Bytes(
+        fs::MoeQuantBytes(rows, cfg->n_embd, pairs, cfg->n_ff_expert));
   }
   /// The DSpark proposal head reads the target head's rows: each proposing
   /// session's head delta applies to them (Drafter::SetHeadDelta).
@@ -820,47 +826,54 @@ struct Engine::Impl {
         std::max(e->capacities_.batch, Engine::kMaxVerifyRows));
     step_rows.resize(3 * decode_rows);
     const std::size_t u = static_cast<std::size_t>(U);
-    cur = NewBuf(u * kEmbd);
-    cp_conv = NewBuf(Engine::kMaxPassCheckpoints * kCpConvFloats);
-    prelude = NewBuf(u * kEmbd);
-    bankout = NewBuf(u * kEmbd);
-    for (auto& b : blocks)
-      b = NewBuf(u * kEmbd);
-    for (auto& b : bank)
-      b = NewBuf(u * kEmbd);
-    mixed = NewBuf(u * 3 * kEmbd);
-    for (auto& b : ctl)
-      b = NewBuf(u * kEmbd);
-    for (auto& b : in)
-      b = NewBuf(u * kEmbd);
-    msgs = NewBuf(u * 4 * kEmbd);
-    msgs_next = NewBuf(u * 4 * kEmbd);
-    minv[0] = NewBuf(u * 4);
-    minv[1] = NewBuf(u * 4);
-    xinv = NewBuf(u * 3);
-    gate64 = NewBuf(u * 64 * 3);
-    Qb = NewBuf(u * kQ);
-    Kb = NewBuf(u * kKV);
-    Vb = NewBuf(u * kKV);
-    Rb = NewBuf(u * kRel);
-    Gb = NewBuf(u * kQ);
-    Sb = NewBuf(u * 24);
-    Ob = NewBuf(u * kQ);
-    AOp = NewBuf(u * kEmbd);
-    AO = NewBuf(u * kEmbd);
-    h = NewBuf(u * kEmbd);
-    hn = NewBuf(u * kEmbd);
-    mixf = NewBuf(u * kEmbd);
-    const auto pairs = u * cfg->n_expert_used;
-    rlog = NewBuf(u * cfg->n_expert);
-    wts = NewBuf(pairs);
-    dynK = NewBuf(u * 32);
-    dynV = NewBuf(u * 32);
-    ye = NewBuf(pairs * cfg->n_embd);
-    ids_d = NewInts(pairs);
-    tok_d = NewInts(u);
-    off_d = NewInts(cfg->n_expert + 1);
-    sorted_d = NewInts(pairs);
+    moe_max_items = static_cast<int>(
+        moe::BucketCapacity(u * cfg->n_expert_used, cfg->n_expert, 32));
+    const auto declare = [&](families::decoder::Workspace& row) {
+      row.Rows(kEmbd, cur, prelude, bankout);
+      for (auto& b : blocks)
+        row(b, kEmbd);
+      for (auto& b : bank)
+        row(b, kEmbd);
+      row(mixed, 3 * kEmbd);
+      for (auto& b : ctl)
+        row(b, kEmbd);
+      for (auto& b : in)
+        row(b, kEmbd);
+      row.Rows(4 * kEmbd, msgs, msgs_next);
+      row.Rows(4, minv[0], minv[1]);
+      row(xinv, 3);
+      row(gate64, 64 * 3);
+      families::decoder::AttentionRows(row, Qb, Kb, Vb, kQ, kKV);
+      row(Rb, kRel);
+      row(Gb, kQ);
+      row(Sb, 24);
+      row(Ob, kQ);
+      row.Rows(kEmbd, AOp, AO, h, hn, mixf);
+      row(rlog, cfg->n_expert);
+      row(wts, cfg->n_expert_used);
+      row.Rows(32, dynK, dynV);
+      row(ye, std::size_t{cfg->n_expert_used} * cfg->n_embd);
+      row(ids_d, cfg->n_expert_used);
+      row(tok_d, 1);
+      row.Elements(off_d, cfg->n_expert + 1);
+      row(sorted_d, cfg->n_expert_used);
+      row.Rows(kEmbd * 2, p_iq16, p_ik16, p_iv16, p_h16);
+      row.Rows(kQ * 2, p_ob16, p_qn16);
+      row(p_act16, std::size_t{cfg->n_expert_used} * cfg->n_ff_expert * 2);
+      row(p_rn, kRel);
+      row.Elements(mws.goff, cfg->n_expert + 1);
+      row.Elements(mws.fill, cfg->n_expert);
+      row.Elements(mws.nitems, 1);
+      for (auto* slot : {&mws.item_e, &mws.item_start, &mws.item_n})
+        row.Elements(*slot, moe_max_items);
+      row.Rows(cfg->n_expert_used, mws.postok, mws.pair, mws.posw);
+      row.Elements(dn_nitems, 1);
+      for (auto* slot : {&dn_ie, &dn_is, &dn_in})
+        row.Elements(*slot, u / 64 + 2);
+    };
+    families::decoder::Workspace::AllocateRows(
+        u, declare, [&](std::size_t n) { return NewRaw(n); });
+    cp_conv = NewBuf(Engine::kMaxPassCheckpoints * CheckpointConvFloats());
     logits_d =
         NewBuf(static_cast<std::size_t>(std::max(kLogitChunk, decode_rows)) *
                cfg->n_vocab_text);
@@ -899,7 +912,7 @@ struct Engine::Impl {
     };
     for (std::size_t il = 0; il < t.size(); ++il) {
       const LayerWeights& L = wt.layers[il];
-      t[il] = {.global = L.is_global,
+      t[il] = {.global = wt.config.global_layer[il],
                .q = ty(L.attn_q),
                .k = ty(L.attn_k),
                .v = ty(L.attn_v),
@@ -917,33 +930,6 @@ struct Engine::Impl {
   }
 
   void InitDecode() {
-    {
-      const std::size_t u = static_cast<std::size_t>(U);
-      p_iq16 = NewRaw(u * kEmbd * 2);
-      p_ik16 = NewRaw(u * kEmbd * 2);
-      p_iv16 = NewRaw(u * kEmbd * 2);
-      p_ob16 = NewRaw(u * kQ * 2);
-      p_h16 = NewRaw(u * kEmbd * 2);
-      const auto pairs = u * cfg->n_expert_used;
-      p_act16 = NewRaw(pairs * cfg->n_ff_expert * 2);
-      p_qn16 = NewRaw(u * kQ * 2);
-      p_rn = NewBuf(u * kRel);
-      moe_max_items =
-          static_cast<int>(moe::BucketCapacity(pairs, cfg->n_expert, 32));
-      mws.goff = NewInts(cfg->n_expert + 1);
-      mws.fill = NewInts(cfg->n_expert);
-      mws.nitems = NewInts(1);
-      mws.item_e = NewInts(moe_max_items);
-      mws.item_start = NewInts(moe_max_items);
-      mws.item_n = NewInts(moe_max_items);
-      mws.postok = NewInts(pairs);
-      mws.pair = NewInts(pairs);
-      mws.posw = NewBuf(pairs);
-      dn_nitems = NewInts(1);
-      dn_ie = NewInts(u / 64 + 2);
-      dn_is = NewInts(u / 64 + 2);
-      dn_in = NewInts(u / 64 + 2);
-    }
     // Decode reads the router and loop-controller weights as BF16 when that
     // loses nothing (checkpoints store them in BF16; the GGUF widens them to
     // F32), otherwise as F32. Checked on the device so the host mapping is not
@@ -960,7 +946,7 @@ struct Engine::Impl {
         }
         fs::CheckBf16Exact(s, DF(t), t.size_bytes / 4, d_non_exact);
       };
-      for (std::uint32_t il = 0; il < 24 && ctl_half; ++il) {
+      for (std::uint32_t il = 0; il < cfg->n_phys && ctl_half; ++il) {
         const LayerWeights& L = w->layers[il];
         check_t(L.ffn_gate_inp);
         for (const auto& c : L.loop) {
@@ -980,7 +966,7 @@ struct Engine::Impl {
       }
     }
     if (ctl_half) {
-      for (std::uint32_t il = 0; il < 24; ++il) {
+      for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
         const LayerWeights& L = w->layers[il];
         MakeHalf(L.ffn_gate_inp);
         for (const auto& c : L.loop) {
@@ -1004,68 +990,56 @@ struct Engine::Impl {
     // Decode buffers are decode_rows tokens wide ([token][...]); a step of nb
     // tokens uses the first nb rows.
     const std::size_t B = decode_rows;
-    d_cur = NewBuf(B * kEmbd);
-    d_prelude = NewBuf(B * kEmbd);
-    d_bankout = NewBuf(B * kEmbd);
-    d_msgs = NewBuf(B * MessageRows().stride());
-    d_mixed = NewBuf(B * kSIn);
-    d_ctl = NewBuf(B * kSCtl);
-    d_in = NewBuf(B * kSIn);
-    d_g64 = NewBuf(B * 4 * 64);
-    d_proj = NewBuf(B * kSProj);
-    d_sink = NewBuf(B * 24);
-    d_dyn = NewBuf(B * 64);
-    d_ob = NewBuf(B * kQ);
-    d_ao = NewBuf(B * kEmbd);
-    d_h = NewBuf(B * kEmbd);
-    d_mixf = NewBuf(B * kEmbd);
-    d_hn = NewBuf(B * kEmbd);
-    d_moe = NewBuf(B * kEmbd);
-    const auto decode_pairs = B * cfg->n_expert_used;
-    d_rlog = NewBuf(B * cfg->n_expert);
-    d_wts8 = NewBuf(decode_pairs);
-    d_act8 = NewBuf(decode_pairs * cfg->n_ff_expert);
-    // attention split workspaces: one launch's rows
-    d_ws_o = NewBuf(kDecodeTile * kMaxSplit * 8 * 12 * 128);
-    d_ws_m = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
-    d_ws_l = NewBuf(kDecodeTile * kMaxSplit * 8 * 12);
-    for (auto& b : d_blk)
-      b = NewBuf(B * kEmbd);
-    d_moe_part = NewBuf(decode_pairs * cfg->n_embd);
-    d_ids8 = NewInts(decode_pairs);
-    d_qa = NewRaw(B * 3 * fs::kQaBytesPerVector);
-    d_qs = NewBuf(B * 3 * fs::kQsFloatsPerVector);
-    d_groups.sorted = NewInts(decode_pairs);
-    d_groups.ue = NewInts(cfg->n_expert);
-    d_groups.ub = NewInts(cfg->n_expert);
-    d_groups.un = NewInts(cfg->n_expert);
-    d_groups.nd = NewInts(1);
-    d_groups.qx = NewRaw(
-        fs::MoeQuantBytes(B, cfg->n_embd, decode_pairs, cfg->n_ff_expert));
-    d_step = NewInts(3 * B);  // tokens [B], positions [B], row in session [B]
-    d_vcap =
-        NewBuf(static_cast<std::size_t>(48) * kConvChannels * fs::kVerifyRows);
-    d_feat = NewBuf(B * Drafter::kFeatureFloats);
-    d_amax_ws = NewBuf(B * 64 * 2);
-    d_amax = NewInts(B);
+    const auto declare = [&](families::decoder::Workspace& row) {
+      row.Rows(kEmbd, d_cur, d_prelude, d_bankout);
+      row(d_msgs, MessageRows().stride());
+      row(d_mixed, kSIn);
+      row(d_ctl, kSCtl);
+      row(d_in, kSIn);
+      row(d_g64, 4 * 64);
+      row(d_proj, kSProj);
+      row(d_sink, 24);
+      row(d_dyn, 64);
+      row(d_ob, kQ);
+      row.Rows(kEmbd, d_ao, d_h, d_mixf, d_hn, d_moe);
+      row(d_rlog, cfg->n_expert);
+      row(d_wts8, cfg->n_expert_used);
+      row(d_act8, std::size_t{cfg->n_expert_used} * cfg->n_ff_expert);
+      for (auto& block : d_blk)
+        row(block, kEmbd);
+      row(d_moe_part, std::size_t{cfg->n_expert_used} * cfg->n_embd);
+      row(d_ids8, cfg->n_expert_used);
+      row(d_qa, 3 * fs::kQaBytesPerVector);
+      row(d_qs, 3 * fs::kQsFloatsPerVector);
+      row(d_step, 3);  // token, position and row within the session
+      row.Elements(d_vcap, std::size_t{cfg->Decoder().Visits()} *
+                               kConvChannels * fs::kVerifyRows);
+      row(d_feat, Drafter::kFeatureFloats);
+      row(d_amax_ws, 64 * 2);
+      row.Rows(1, d_amax, d_ls_temp, d_ls_minp, d_ls_u, d_ls_out, d_counter);
+      row(d_ls_ws, 129);
+      row(d_tbl, cfg->Decoder().Visits());
+      // Attention splits use one launch's rows independently of session
+      // capacity.
+      constexpr auto splits = kDecodeTile * kMaxSplit * 8 * 12;
+      row.Elements(d_ws_o, splits * 128);
+      row.Elements(d_ws_m, splits);
+      row.Elements(d_ws_l, splits);
+    };
+    families::decoder::Workspace::AllocateRows(
+        B, declare, [&](std::size_t n) { return NewRaw(n); });
+    AllocateGroups(d_groups, B);
     Check(host_pinned.Allocate(&h_amax, B * sizeof(int)), "pinned");
     Check(host_pinned.Allocate(&h_rows, B * cfg->n_vocab_text * sizeof(float)),
           "pinned");
-    d_ls_temp = NewBuf(B);
-    d_ls_minp = NewBuf(B);
-    d_ls_u = static_cast<double*>(NewRaw(B * sizeof(double)));
-    d_ls_ws = static_cast<double*>(NewRaw(B * 129 * sizeof(double)));
-    d_ls_out = NewInts(B);
     Check(host_pinned.Allocate(&h_ls_temp, B * sizeof(float)), "pinned");
     Check(host_pinned.Allocate(&h_ls_minp, B * sizeof(float)), "pinned");
     Check(host_pinned.Allocate(&h_ls_u, B * sizeof(double)), "pinned");
     Check(host_pinned.Allocate(&h_ls_out, B * sizeof(int)), "pinned");
-    d_counter = reinterpret_cast<unsigned*>(NewInts(B));
     Check(hipMemset(d_counter, 0, B * 4), "counter");
-    d_tbl = static_cast<fs::SlotEntry*>(NewRaw(B * 48 * sizeof(fs::SlotEntry)));
     const int ff = static_cast<int>(cfg->n_ff_expert);
     const fs::DecodePlan plan = PlanOf(*w);
-    for (std::uint32_t il = 0; il < 24; ++il) {
+    for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
       const LayerWeights& L = w->layers[il];
       LayerFast& f = lf[il];
       const fs::LayerPlan& lp = plan.layer[il];
@@ -1087,7 +1061,7 @@ struct Engine::Impl {
       // might not).
       unsigned* d_bad = reinterpret_cast<unsigned*>(NewInts(1));
       Check(hipMemsetAsync(d_bad, 0, 4, s), "mxfp8 check");
-      for (std::uint32_t il = 0; il < 24; ++il) {
+      for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
         if (!lf[il].bmx)
           continue;
         const LayerWeights& L = w->layers[il];
@@ -1107,7 +1081,7 @@ struct Engine::Impl {
             ((bad & 3u) == 3u ? " and " : "") +
             ((bad & 2u) ? "exponents outside 10..246" : ""));
     }
-    for (std::uint32_t il = 0; il < 24; ++il) {
+    for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
       const LayerWeights& L = w->layers[il];
       LayerFast& f = lf[il];
       if (!f.tiny)
@@ -1118,7 +1092,7 @@ struct Engine::Impl {
         return d;
       };
       f.sink_f = make(L.attn_sink_proj, 24);
-      if (L.is_global) {
+      if (cfg->global_layer[il]) {
         f.kconv_f = make(L.attn_k_conv_proj, 32);
         f.vconv_f = make(L.attn_v_conv_proj, 32);
       }
@@ -1185,7 +1159,7 @@ struct Engine::Impl {
   }
   struct VisitOperands {
     unsigned slot{};
-    bool loop{}, global{};
+    bool loop{}, global{}, starts_group{};
     int ni{};
     const float* norm[3]{};
     const float* x[5]{};
@@ -1231,7 +1205,7 @@ struct Engine::Impl {
     }
     void mix() {
       auto m = mix_job(L.attn_res_query);
-      m.nq = L.is_global ? 3 : 1;
+      m.nq = visit.global ? 3 : 1;
       for (int j = 0; j < m.nq; ++j) {
         m.outq[j] = e.in[j];
         m.outh[j] = F.proj ? half_input(j) : nullptr;
@@ -1242,14 +1216,14 @@ struct Engine::Impl {
     template<bool Ffn>
     void mix_states() {
       e.FMix(e.States(e.cur), e.DF(Ffn ? L.ffn_res_query : L.attn_res_query),
-             Ffn || !L.is_global ? 1 : 3, Ffn ? e.mixf : e.mixed, e.xinv);
+             Ffn || !visit.global ? 1 : 3, Ffn ? e.mixf : e.mixed, e.xinv);
     }
     template<bool Ffn, bool Fuse>
     void controller() {
       auto cj = visit.prompt_controller[Ffn];
       for (int j = 0; j < cj.n; ++j) {
         const int stream = Ffn ? kStreamFfn : kStreamQ + j;
-        const int source = L.is_global && !Ffn ? j : 0;
+        const int source = visit.global && !Ffn ? j : 0;
         auto& job = cj.j[j];
         if (!job.x)
           job.x = e.cur;
@@ -1260,7 +1234,7 @@ struct Engine::Impl {
         job.xinv = e.xinv + static_cast<std::size_t>(source) * e.T;
         if constexpr (Fuse) {
           job.nw = Ffn ? visit.norms[1].w[0] : visit.norm[j];
-          job.nout = Ffn ? e.h : (!L.is_global && j ? nullptr : e.in[j]);
+          job.nout = Ffn ? e.h : (!visit.global && j ? nullptr : e.in[j]);
           job.nout16 = Ffn ? e.p_h16 : half_input(j);
         }
       }
@@ -1269,7 +1243,7 @@ struct Engine::Impl {
     void rms(const core::plan::BoundLaunch& op) {
       auto j = op.shape.range;
       kk::RmsNorm(e.s, msg ? e.ctl[j] : e.cur, kEmbd, visit.norm[j],
-                  F.proj && j && !L.is_global && !keep_kv ? nullptr : e.in[j],
+                  F.proj && j && !visit.global && !keep_kv ? nullptr : e.in[j],
                   kEmbd, kEmbd, e.T, e.cfg->rms_eps,
                   F.proj ? half_input(j) : nullptr);
     }
@@ -1322,7 +1296,7 @@ struct Engine::Impl {
                     e.KvarnWsV(), e.pos0, e.eng->kvarn_);
     }
     void attention() {
-      const bool compressed = L.is_global && IsKvarn(e.eng->kv_);
+      const bool compressed = visit.global && IsKvarn(e.eng->kv_);
       auto pa = visit.prompt;
       pa.n = e.T;
       pa.pos0 = e.pos0;
@@ -1563,15 +1537,17 @@ struct Engine::Impl {
     void* planes[]{p_bpl, p_bpl_k, p_bpl_v};
     return planes[input];
   }
-  VisitOperands MakeVisitOperands(unsigned visit) {
+  VisitOperands MakeVisitOperands(const auto& block) {
     VisitOperands v{};
-    const auto position = cfg->Visit(visit);
+    const auto visit = block.ordinal;
+    const auto position = block.position;
     const auto [ip, slot] = position;
     const auto [l, history] = position.Bind(w->layers, d_tbl);
     v.slot = slot;
     v.loop = position.repeated();
     const auto& f = lf[ip];
-    v.global = l.is_global;
+    v.global = block.global_attention;
+    v.starts_group = block.starts_residual_group;
     v.ni = v.global || v.loop ? 3 : 1;
     const int offset[]{0, kQ, 2 * kQ, 2 * kQ + kRel, 2 * kQ + kRel + kKV};
     v.bf16.k = kEmbd;
@@ -1728,7 +1704,7 @@ struct Engine::Impl {
         v.prefetch[OutputWeight].Add(HW(l.ffn_gate_inp),
                                      l.ffn_gate_inp.size_bytes / 2);
     }
-    if (visit + 1 < cfg->n_visits) {
+    if (visit + 1 < cfg->Decoder().Visits()) {
       const auto next = cfg->Visit(visit + 1);
       const auto& n = w->layers[next.layer];
       v.prefetch[NextWeight].Add(D(n.attn_q), n.attn_q.size_bytes);
@@ -1919,7 +1895,7 @@ struct Engine::Impl {
       const auto aa = attention(V(op));
       DecodeTiles<Range>(e.nb, [&](auto off, int count) {
         auto a = aa;
-        a.slot += off * e.cfg->n_visits;
+        a.slot += off * e.cfg->Decoder().Visits();
         a.pos += off;
         a.q += off * kSProj;
         a.r += off * kSProj;
@@ -1967,7 +1943,7 @@ struct Engine::Impl {
       deferred.cur = e.d_cur;
       deferred.cap = e.VCap(v.slot);
       deferred.ri = e.VRows();
-      if (!ffn && op.layer % e.cfg->attn_res_block == 0) {
+      if (!ffn && v.starts_group) {
         if (e.nblk_alloc >= int(std::size(e.d_blk)))
           throw std::runtime_error("inkling2: too many blocks");
         deferred.blk = e.d_blk[e.nblk_alloc++];
@@ -2432,8 +2408,9 @@ struct Engine::Impl {
         step_rows[decode_rows + n] = pos + j;
         if (verifying)
           step_rows[2 * decode_rows + n] = j;
-        Check(hipMemcpyAsync(d_tbl + n * 48, sessions[g]->tbl_,
-                             48 * sizeof(fs::SlotEntry),
+        Check(hipMemcpyAsync(d_tbl + n * cfg->Decoder().Visits(),
+                             sessions[g]->tbl_,
+                             cfg->Decoder().Visits() * sizeof(fs::SlotEntry),
                              hipMemcpyDeviceToDevice, ds),
               "slot table");
       }
@@ -2709,12 +2686,12 @@ struct Engine::Impl {
     void experts() { core::plan::ExecutePlan(tail, &frame.value()); }
     void end(const core::plan::BoundLaunch& op) {
       e.Tap(op.layer, "l_out");
-      const auto position = e.cfg->Visit(op.layer);
-      const auto ip = position.layer;
-      if (op.layer + 1 < e.cfg->n_visits && e.MaybeYield(e.run, true) &&
-          position.repeated() && ip + 1 < e.cfg->core_end) {
+      const auto block = e.cfg->Decoder().At(op.layer);
+      if (op.layer + 1 < e.cfg->Decoder().Visits() &&
+          e.MaybeYield(e.run, true) && block.next_message) {
         fork();
-        e.PrefillMessage(ip + 1, bank_size, e.T >= kMsgInvTokens);
+        e.PrefillMessage(block.position.layer + 1, bank_size,
+                         e.T >= kMsgInvTokens);
       }
     }
   };
@@ -2859,20 +2836,19 @@ struct Engine::Impl {
         BuildPlan(PrefillHeadList(false, bool(dsp), false), head_kernels);
     auto output = BuildPlan(PrefillHeadList(true, false, !head_terms.empty()),
                             head_kernels);
-    std::vector<VisitOperands> visits(cfg->n_visits);
-    for (unsigned i = 0; i < cfg->n_visits; ++i) {
-      auto v = MakeVisitOperands(i);
-      visits[v.slot] = v;
-    }
+    const auto decoder = cfg->Decoder();
+    std::vector<VisitOperands> visits(decoder.Visits());
     decltype(PrefillPrograms::layers) layers;
-    for (unsigned v = 0; v < cfg->n_visits; ++v) {
-      const auto position = cfg->Visit(v);
+    for (const auto block : decoder.Layers()) {
+      const auto v = block.ordinal;
+      const auto position = block.position;
+      visits[position.slot] = MakeVisitOperands(block);
       const auto ip = position.layer;
       const auto& f = lf[ip];
       const bool loop = position.repeated();
       const unsigned mask =
           (ctl_half && loop && (f.proj || f.moe >= 0) ? WideCtl : 0U) |
-          (loop && f.proj && !w->layers[ip].is_global && !f.inputs.empty()
+          (loop && f.proj && !block.global_attention && !f.inputs.empty()
                ? PlainKv
                : 0U) |
           (f.oproj && !f.output.empty() ? PlainOutput : 0U) |
@@ -3142,20 +3118,23 @@ Engine::StateLayout Engine::DeclareState() const {
     return global ? state.Context(kv_rows)
                   : state.Fixed(kKvRowBytes * ring_rows());
   };
-  for (unsigned v = 0; v < layout.k.size(); ++v) {
-    const bool global = config().global_layer[config().PhysOfSlot(v)];
-    if (global && IsKvarn(kv_)) {
-      layout.k[v] = state.Fixed(kKvarnPlaneBytes);
-      layout.v[v] = state.Fixed(kKvarnPlaneBytes);
-      layout.rec[v] = state.Context(
+  for (const auto [layer, index] : config().Decoder().Slots()) {
+    auto& slot = layout.slots.emplace_back();
+    slot.global = config().global_layer[layer];
+    slot.compressed = slot.global && IsKvarn(kv_);
+    slot.rows = slot.compressed ? kKvarnPlaneRows
+                : slot.global   ? capacities_.context
+                                : ring_rows();
+    slot.k = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
+                             : kv_buffer(slot.global);
+    slot.v = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
+                             : kv_buffer(slot.global);
+    if (slot.compressed)
+      slot.records = state.Context(
           {kKvarnSubRowBytes, KvarnRegionSubRows(kvarn_, capacities_.context)});
-    } else {
-      layout.k[v] = kv_buffer(global);
-      layout.v[v] = kv_buffer(global);
-    }
-    layout.conv[v] = state.Fixed(kConvBytesPerVisit);
+    slot.conv = state.Fixed(kConvBytesPerVisit);
   }
-  layout.table = state.Fixed(layout.k.size() * sizeof(fs::SlotEntry));
+  layout.table = state.Fixed(layout.slots.size() * sizeof(fs::SlotEntry));
   layout.logits = state.Fixed(size_t(config().n_vocab_text) * sizeof(float));
   if (impl_ && has_drafter()) {
     for (unsigned l = 0; l < layout.dk.size(); ++l) {
@@ -3200,18 +3179,17 @@ std::size_t Engine::pages_per_block() const {
     return context_regions();
   // One page of each record region; the FP16 regions (the drafter's global
   // layer) take a page per 1,024 rows of the block.
-  std::size_t records = 0, rows = 0;
-  for (int i = 0; i < 48; ++i) {
-    const auto phys = config().PhysOfSlot(i);
-    records += weights_.config.global_layer[phys] ? 1 : 0;
-  }
-  rows = context_regions() - records;
+  const auto records = std::ranges::count_if(
+      config().Decoder().Layers(),
+      [](const auto& layer) { return layer.global_attention; });
+  const auto rows = context_regions() - records;
   return records + rows * ((kvarn_.tokens_per_page + 1023) / 1024);
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
-  std::unique_ptr<Session> s(new Session());
   const StateLayout layout = DeclareState();
+  std::unique_ptr<Session> s(
+      new Session(layout.slots.size(), layout.dk.size()));
   std::string error;
   // The backend takes the capture gate around its HIP calls.
   s->state_ = mem::SessionState::Create(layout.state, pages_, &error);
@@ -3220,33 +3198,34 @@ std::unique_ptr<Session> Engine::NewSession() {
   const auto& state = *s->state_;
   s->bytes_ = state.allocated_bytes();
   const std::size_t ring = ring_rows();
-  fs::SlotEntry host[48];
+  std::vector<fs::SlotEntry> host(layout.slots.size());
   s->kv_ = kv_;
   s->kvarn_ = kvarn_;
-  for (int i = 0; i < 48; ++i) {
-    const auto phys = config().PhysOfSlot(i);
+  for (std::size_t i = 0; i < layout.slots.size(); ++i) {
+    const auto& slot = layout.slots[i];
     auto& sl = s->slots_[i];
-    sl.global = weights_.config.global_layer[phys];
-    sl.rows = sl.global ? capacities_.context : ring;
-    sl.k = state.data(layout.k[i]);
-    sl.v = state.data(layout.v[i]);
-    sl.conv = state.data<float>(layout.conv[i]);
-    if (sl.global && IsKvarn(kv_)) {
-      sl.rows = kKvarnPlaneRows;
-      sl.rec = state.data(layout.rec[i]);
-      s->regions_.push_back(state.region(layout.rec[i]));
-      s->kvarn_regions_.push_back(state.region(layout.rec[i]));
-      s->stream_regions_[2 * i] = state.region(layout.rec[i]);
-      host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 1, sl.rec};
-      continue;
+    sl = {state.data(slot.k),
+          state.data(slot.v),
+          state.data<float>(slot.conv),
+          slot.global,
+          slot.rows,
+          slot.compressed ? state.data(slot.records) : nullptr};
+    if (slot.global) {
+      const auto retain = [&](auto id, unsigned plane) {
+        auto region = state.region(id);
+        s->regions_.push_back(region);
+        s->stream_regions_[2 * i + plane] = region;
+        return region;
+      };
+      if (slot.compressed)
+        s->kvarn_regions_.push_back(retain(slot.records, 0));
+      else {
+        retain(slot.k, 0);
+        retain(slot.v, 1);
+      }
     }
-    if (sl.global) {
-      s->regions_.push_back(state.region(layout.k[i]));
-      s->regions_.push_back(state.region(layout.v[i]));
-      s->stream_regions_[2 * i] = state.region(layout.k[i]);
-      s->stream_regions_[2 * i + 1] = state.region(layout.v[i]);
-    }
-    host[i] = {sl.k, sl.v, sl.conv, static_cast<int>(sl.rows), 0, nullptr};
+    host[i] = {sl.k,  sl.v, sl.conv, static_cast<int>(sl.rows), slot.compressed,
+               sl.rec};
   }
   s->tbl_ = state.data(layout.table);
   s->dlogits_ = state.data<float>(layout.logits);
@@ -3259,15 +3238,18 @@ std::unique_ptr<Session> Engine::NewSession() {
       if (!Drafter::WindowLayer(l)) {
         s->regions_.push_back(state.region(layout.dk[l]));
         s->regions_.push_back(state.region(layout.dv[l]));
-        s->stream_regions_[2 * (48 + l)] = state.region(layout.dk[l]);
-        s->stream_regions_[2 * (48 + l) + 1] = state.region(layout.dv[l]);
+        s->stream_regions_[2 * (layout.slots.size() + l)] =
+            state.region(layout.dk[l]);
+        s->stream_regions_[2 * (layout.slots.size() + l) + 1] =
+            state.region(layout.dv[l]);
       }
     }
     s->draft_.f = state.data<float>(layout.df);
   }
   {
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    Check(hipMemcpy(s->tbl_, host, sizeof host, hipMemcpyHostToDevice),
+    Check(hipMemcpy(s->tbl_, host.data(), host.size() * sizeof(host[0]),
+                    hipMemcpyHostToDevice),
           "slot table");
   }
   Reset(*s);
@@ -3767,7 +3749,7 @@ bool Engine::CanCaptureInPass(std::size_t offset, std::size_t consumed,
 }
 
 std::size_t Engine::PrefillCheckpointScratchBytes() const {
-  return static_cast<std::size_t>(48) * kConvChannels * 3 * sizeof(float) +
+  return impl_->CheckpointConvFloats() * sizeof(float) +
          (has_drafter() ? static_cast<std::size_t>(kEmbd) * sizeof(float) : 0);
 }
 
@@ -3797,7 +3779,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     const std::size_t ubatches = (tokens.size() + ubatch_ - 1) / ubatch_;
     run.spec = yield;
     run.lock = &lock;
-    run.total = ubatches * 48;
+    run.total = ubatches * config().Decoder().Visits();
     yr = &run;
   }
   for (const auto& r : rows)
@@ -3856,14 +3838,14 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         }
       }
     } cp_dev{.impl = impl_.get()};
-    constexpr std::size_t kConvFloats = Impl::kCpConvFloats;
+    const auto conv_floats = impl_->CheckpointConvFloats();
     if (n_interior > 0) {
       float* conv = impl_->cp_conv;
       float* draft_f = programs->drafter ? impl_->cp_draft_f : nullptr;
       if (impl_->cp_busy) {  // a prefill inside another's yield
         const std::shared_lock<std::shared_mutex> gate(CaptureGate());
         Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.conv),
-                        n_interior * kConvFloats * sizeof(float)),
+                        n_interior * conv_floats * sizeof(float)),
               "cp conv alloc");
         if (programs->drafter)
           Check(hipMalloc(reinterpret_cast<void**>(&cp_dev.draft_f),
@@ -3878,7 +3860,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
       std::size_t slot = 0;
       for (auto& cp : u_cps) {
         if (cp.position < u_end) {
-          cp.conv = conv + slot * kConvFloats;
+          cp.conv = conv + slot * conv_floats;
           if (draft_f != nullptr)
             cp.draft_f = draft_f + slot * kEmbd;
           ++slot;

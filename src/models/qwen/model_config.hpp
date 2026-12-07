@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "src/families/decoder/definition.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 
 namespace gufo::core {
@@ -42,6 +43,12 @@ struct ModelConfig {
   float rope_scale{1.0F};
   bool is_text_only{true};
 
+  [[nodiscard]] constexpr auto Decoder() const noexcept {
+    using namespace families::decoder;
+    return Definition<Residual::Add, Block::Dense>{
+        {num_layers, full_attention_interval}};
+  }
+
   [[nodiscard]] constexpr std::uint32_t GenerationVocabSize() const noexcept {
     return generation_vocab_size ? generation_vocab_size : vocab_size;
   }
@@ -52,8 +59,7 @@ struct ModelConfig {
 
   [[nodiscard]] constexpr std::uint32_t FullAttentionLayerCount()
       const noexcept {
-    return full_attention_interval == 0 ? 0
-                                        : num_layers / full_attention_interval;
+    return Decoder().AttentionBefore(num_layers);
   }
 
   [[nodiscard]] constexpr std::uint32_t SsmLayerCount() const noexcept {
@@ -63,9 +69,7 @@ struct ModelConfig {
   /// Dense state index for a recurrent transformer layer.
   [[nodiscard]] constexpr std::uint32_t SsmLayerIndex(
       std::uint32_t layer) const noexcept {
-    return full_attention_interval == 0
-               ? layer
-               : layer - layer / full_attention_interval;
+    return Decoder().RecurrentBefore(layer);
   }
 
   [[nodiscard]] constexpr std::uint32_t SsmValueSize() const noexcept {

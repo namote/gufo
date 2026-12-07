@@ -428,7 +428,7 @@ std::vector<std::string> TargetTensorNames(
   for (std::uint32_t i = 0; i < config.num_layers; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
     qwen::VisitLayerWeights(
-        config, (i + 1) % config.full_attention_interval == 0,
+        config, !config.Decoder().Recurrent(i),
         [&](const qwen::LayerWeight& field) {
           // The native checkpoint recipe uses the long post-attention name.
           names.push_back(

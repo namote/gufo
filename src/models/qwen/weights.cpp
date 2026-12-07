@@ -224,7 +224,7 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
     const auto index = std::to_string(i);
     const auto prefix = "blk." + index + ".";
     auto& layer = weights.layers[i];
-    layer.is_full_attention = (i + 1) % c.full_attention_interval == 0;
+    layer.is_full_attention = !c.Decoder().Recurrent(i);
     if (!layer.is_full_attention && (!find(prefix + "attn_q.weight").empty() ||
                                      !find(prefix + "wq.weight").empty()))
       throw std::runtime_error("Unexpected Qwen layer kind at blk." + index +
