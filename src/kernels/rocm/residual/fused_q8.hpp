@@ -60,19 +60,17 @@ __launch_bounds__(kThreads) __global__
 
   // MoeEpilogueKernel, grid (t, hidden / kThreads), its k <= 16 route: the
   // block_out rows the combine reads.
-  const unsigned kMoeChunks = kFusedHidden / kThreads;
   if (a.moe_out != nullptr) {
     for (unsigned e;
-         (e = FusedTake(&st->taken[4], &item)) < kTokens * kMoeChunks;) {
-      const std::uint32_t t = e / kMoeChunks;
-      const std::uint32_t i = (e % kMoeChunks) * kThreads + threadIdx.x;
+         (e = FusedTake(&st->taken[4], &item)) < kTokens * kFusedParts;) {
+      const std::uint32_t t = e / kFusedParts;
+      const std::uint32_t i = (e % kFusedParts) * kThreads + threadIdx.x;
       const std::uint32_t k = a.moe_k;
-      const std::uint32_t dim = kFusedHidden;
-      const float* rows = a.moe_out + static_cast<std::size_t>(t) * k * dim + i;
+      const float* rows = a.moe_out + std::size_t{t} * k * kFusedHidden + i;
       float acc[1];
-      ::gufo::hip::moe::CombineRow(rows, a.moe_weights + size_t(t) * k, k, dim,
-                                   acc);
-      const std::size_t idx = static_cast<std::size_t>(t) * dim + i;
+      ::gufo::hip::moe::CombineRow(rows, a.moe_weights + std::size_t{t} * k, k,
+                                   kFusedHidden, acc);
+      const std::size_t idx = std::size_t{t} * kFusedHidden + i;
       const float g = a.moe_gate[std::size_t(t) * a.moe_gate_stride];
       ::gufo::hip::moe::AddShared(acc, a.moe_shared + idx, SigmoidF(g));
       a.moe_block_out[idx] = acc[0];
@@ -83,7 +81,7 @@ __launch_bounds__(kThreads) __global__
   // HcCombineKernel, grid (t, s), its held-row route (hidden <= 10 x 256).
   for (unsigned u; (u = FusedTake(&st->taken[0], &item)) < kRows;) {
     if (a.moe_out != nullptr) {
-      FusedWait(&st->done[2], kTokens * kMoeChunks);
+      FusedWait(&st->done[2], kTokens * kFusedParts);
     }
     CombineStream<HcNormPack::kRow>(
         a.res, a.block_out, a.inject, a.inject_parts, a.gamma, a.xn, a.xn_q8,
@@ -110,9 +108,7 @@ __launch_bounds__(kThreads) __global__
 
   // A mix unit owns 32 channels in each stream.
   bool lo_ready = false;
-  bool took_unit = false;
   for (unsigned unit; (unit = FusedTake(&st->taken[2], &item)) < kFusedUnits;) {
-    took_unit = true;
     const unsigned s = wave / 2, e0 = (wave % 2) * 16;
     const Q8_0Block* rows =
         up +
@@ -157,12 +153,10 @@ __launch_bounds__(kThreads) __global__
       for (std::uint32_t k = threadIdx.x; k < kTokens * kFusedRank;
            k += kThreads) {
         const float lo = SiluF(down_scratch[k] * a.scale);
-        QuantizeQ8_1Lane(lo, lo_s, k);
-        if (unit == 0) {
+        if (unit == 0)
           a.lo[k] = lo;
-          QuantizeQ8_1Lane(lo, a.lo_q8,
-                           (k / kFusedRank) * a.lo_q8_cols + k % kFusedRank);
-        }
+        QuantizeQ8_1Lane(lo, lo_s, k, unit == 0 ? a.lo_q8 : nullptr,
+                         (k / kFusedRank) * a.lo_q8_cols + k % kFusedRank);
       }
       __syncthreads();
       lo_ready = true;
@@ -250,7 +244,7 @@ __launch_bounds__(kThreads) __global__
   // Blocks without a mix unit idle through the SiLU, up products and
   // epilogue, which read nothing from DRAM: once the down tiles are done
   // they warm the cache with the head of the weights the next kernel reads.
-  if (!took_unit && a.next_bytes != 0) {
+  if (!lo_ready && a.next_bytes != 0) {
     FusedWait(&st->done[1], kFusedDownTiles);
     constexpr unsigned kChunk = kThreads * 16 * 4;
     const auto* next = static_cast<const uint4*>(a.next);

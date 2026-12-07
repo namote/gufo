@@ -17,9 +17,11 @@ __device__ __forceinline__ float Materialize(float v) {
   return v;
 }
 
-/// An aligned wave writes one serialized K32 row block with F16 scale and sum.
+/// Write a K32 block with F16 scale and sum. Mirror indices use the same lane.
 __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
-                                                 std::size_t i) {
+                                                 std::size_t i,
+                                                 void* mirror = nullptr,
+                                                 std::size_t j = 0) {
   const float xi = Materialize(v);
   float amax = fabsf(xi);
 #pragma unroll
@@ -39,11 +41,15 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
   sumq += XorLane(sumq, 4);
   sumq += XorLane(sumq, 2);
   sumq += XorLane(sumq, 1);
-  Q8_1Block* blocks = static_cast<Q8_1Block*>(y);
-  blocks[i / 32].qs[i % 32] = q;
-  if (i % 32 == 0) {
-    blocks[i / 32].ds = make_half2(d, d * sumq);
-  }
+  const auto store = [&](void* dest, std::size_t index) {
+    auto& block = static_cast<Q8_1Block*>(dest)[index / 32];
+    block.qs[index % 32] = q;
+    if (index % 32 == 0)
+      block.ds = make_half2(d, d * sumq);
+  };
+  store(y, i);
+  if (mirror)
+    store(mirror, j);
 }
 
 // Four-dimensional input view in elements; output rows are packed and padded.

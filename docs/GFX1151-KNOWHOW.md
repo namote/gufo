@@ -7114,3 +7114,18 @@ Only the six singleton projection instances change their resource
 reports. The CPU F32 GDN reference and route-policy checks pass.
 Projected serial saving is 5 ms. Device correctness and speed are
 pending, with the descriptor build as the regression control.
+
+### 10n Fused HC low-rank quantization
+
+The GGUF P16/N64 serial trace reports 293 → 336 ms across 6,016
+fused HC launches against `1700ab736`. The first mix unit uses the
+same Q8_1 codes and header for its LDS activation and the padded
+global low-rank output. One wave quantization now supplies both
+stores. Other units still prepare their own LDS activation once.
+The rank and the output pitch are both multiples of 32.
+
+The singleton builds to 16,008 bytes against 16,520, with 133 VGPRs,
+82 → 84 SGPRs and no scratch. The host test matched both stores and
+the ordinary packer against independent F32 for 1,280 codes, their
+headers and the padding. The launch count is unchanged. Projected
+saving is 2 ms. GPU timing remains pending.
