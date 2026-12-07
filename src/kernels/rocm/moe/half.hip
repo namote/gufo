@@ -121,9 +121,10 @@ struct Weights {
   }
 };
 
-template<int Products>
+template<int Products, bool HalfDown = false>
 struct Output {
   static constexpr int kProducts = Products;
+  static constexpr bool kHalfDown = HalfDown;
   const int* dest;
   unsigned stride;
   const float* gate;
@@ -190,23 +191,26 @@ bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
     return false;
   const Items items{weights, reinterpret_cast<const _Float16*>(input),
                     tiles.gather, channels * QuantRowBytes(T, k), tiles};
-  const auto launch = [&]<int Products, unsigned Rows>() {
+  const auto launch = [&]<int Products, bool HalfDown, unsigned Rows>() {
     constexpr unsigned columns = 128 / Products;
     const dim3 grid((channels + columns - 1) / columns, tiles.count);
     RoutedF16Product<Rows><<<grid, 256, 0, stream>>>(
-        items, Output<Products>{tiles.scatter, channels, gate, out, half},
+        items,
+        Output<Products, HalfDown>{tiles.scatter, channels, gate, out, half},
         channels, k, Weights<T>{weights, up});
   };
-  const auto launch_height = [&]<int Products>() {
+  const auto launch_height = [&]<int Products, bool HalfDown = false>() {
     if (tiles.height <= 16)
-      launch.template operator()<Products, 16>();
+      launch.template operator()<Products, HalfDown, 16>();
     else if (tiles.height <= 64)
-      launch.template operator()<Products, 64>();
+      launch.template operator()<Products, HalfDown, 64>();
     else
-      launch.template operator()<Products, 128>();
+      launch.template operator()<Products, HalfDown, 128>();
   };
   if (up)
     launch_height.template operator()<2>();
+  else if (half && !gate)
+    launch_height.template operator()<1, true>();
   else
     launch_height.template operator()<1>();
   return hipGetLastError() == hipSuccess;

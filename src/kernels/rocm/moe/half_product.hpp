@@ -38,6 +38,9 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   const unsigned first_half = lane / 16;
   constexpr unsigned strips = 4, threads = 256;
   constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
+  constexpr unsigned stage_bytes = 2 * strips * Rows * sizeof(uint4);
+  constexpr bool transpose =
+      Output::kHalfDown && stage_bytes >= 16 * block_cols * sizeof(_Float16);
   // Each strip starts two 16-byte bank groups after the previous one.
   // Eight writer lanes cover two rows by four strips. Readers of one strip
   // cover consecutive rows, with the same addresses in both half-waves.
@@ -120,8 +123,9 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
                 const unsigned input = t * 16 + lane % 16;
                 const uint4 x[2]{activation[slot][2 * h][input],
                                  activation[slot][2 * h + 1][input]};
-                sums[t] = gemm::Accumulate<false>(
-                    __builtin_bit_cast(HalfFragment, x), w, sums[t]);
+                const auto a = __builtin_bit_cast(HalfFragment, x);
+                sums[t] = transpose ? gemm::Accumulate<false>(w, a, sums[t])
+                                    : gemm::Accumulate<false>(a, w, sums[t]);
               }
             __builtin_amdgcn_sched_barrier(0);
           }
@@ -132,12 +136,20 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         constexpr unsigned width = sizeof(uint4) / sizeof(Value);
         constexpr unsigned chunks = block_cols / width;
         constexpr unsigned slab_rows =
-            2 * strips * Rows * sizeof(uint4) / (block_cols * sizeof(Staged));
+            stage_bytes / (block_cols * sizeof(Staged));
         static_assert(slab_rows % 2 == 0 && Rows % slab_rows == 0);
+        static_assert(!transpose || slab_rows % 16 == 0);
         auto* stage = reinterpret_cast<unsigned char*>(&activation);
         const unsigned col0 = blockIdx.x * block_cols;
         const unsigned chunk_col = (tid % chunks) * width;
         const unsigned dst_col = col0 + chunk_col;
+        const auto offset = [](unsigned row, unsigned column) {
+          // With weights in the first WMMA operand, adjacent lanes write
+          // adjacent tokens. Rotate whole 16-byte chunks across their banks.
+          if constexpr (transpose)
+            column ^= (row % 8) * width;
+          return (row * block_cols + column) * sizeof(Staged);
+        };
 #pragma unroll
         for (unsigned base = 0; base < Rows; base += slab_rows) {
           if (base >= count)
@@ -146,6 +158,10 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
 #pragma unroll
           for (unsigned r = 0; r < slab_rows; r += 2) {
             const unsigned tile_row = base + r;
+            const unsigned row =
+                transpose ? r / 16 * 16 + lane % 16 : r + first_half;
+            const unsigned column =
+                transpose ? wave * 16 + r % 16 + first_half : col - col0;
             float value = sums[tile_row / 16][tile_row % 16 / 2];
             float up = 0;
             if constexpr (products == 2)
@@ -154,9 +170,8 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
               if constexpr (products == 2)
                 value = activation::GatedValue<true>(value, value) * up;
               const Staged result = Staged(value);
-              const unsigned i =
-                  ((r + first_half) * block_cols + col - col0) * sizeof(Staged);
-              __builtin_memcpy(stage + i, &result, sizeof(result));
+              __builtin_memcpy(stage + offset(row, column), &result,
+                               sizeof(result));
             }
           }
           __syncthreads();
@@ -170,22 +185,18 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
               dest = __shfl(dest, 0, chunks);
               if (dest >= 0)
                 out.template StoreChunk<Value, Staged>(
-                    dest, dst_col,
-                    stage + (r * block_cols + chunk_col) * sizeof(Staged),
-                    valid);
+                    dest, dst_col, stage + offset(r, chunk_col), valid);
             }
           }
         }
         __syncthreads();
       };
-      if constexpr (products == 2)
+      if constexpr (products == 2 || Output::kHalfDown)
         store.template operator()<_Float16, _Float16>();
       else if (out.out)
         store.template operator()<float, float>();
-      else if (out.gate)
-        store.template operator()<_Float16, float>();
       else
-        store.template operator()<_Float16, _Float16>();
+        store.template operator()<_Float16, float>();
     }
   }
 }

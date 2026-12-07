@@ -6756,3 +6756,25 @@ and activated gates, ragged windows, convolution boundaries and a state
 checkpoint. Maximum relative L2 error was 2.912e-7 across those cases.
 The existing F32 bounds also passed for the dense and routed WMMA
 projections, paired packed GGML rows, and fused F32/F16 row projections.
+
+### 10j Flash-Next GGUF pp2048, routed output staging
+
+The supplied repeated traces for `1700ab736` and `ef4d0296f` agree within
+0.5% per build. Normal prefill is 1,907 → 1,693 tok/s. In serial, routed
+gate/up and down together are 792 → 938 ms. The control splits into
+472 ms gate/up and 320 ms down. The candidate's 144 gate/up and 144 down
+launches share the kernel name and require separate timing by instance.
+
+| Mechanism | Control | Shared kernel before this change |
+| --- | --- | --- |
+| Paired gate/up | K64 activation stage, raw nibble-group codes in registers | Ping-pong K32 activation stages, raw superblock codes in registers, F32 affine coefficients |
+| Down | K64 activation stage, weights first in WMMA, half rows staged in LDS for 16-byte stores | Ping-pong K32 stages, activations first in WMMA, half rows staged in LDS for 16-byte stores |
+
+Single F16 down now stages complete 16-token panels with weights as the
+first WMMA operand and XORs the LDS chunk index by the token bank group.
+The K16 accumulation chain, launch count and 128-token LDS allocation of
+16,640 bytes are unchanged. Pinned ROCm 10.1 uses 162 → 163 VGPRs for the
+128-token Q5_K down instance and 151 → 152 for Q5_1, both with zero scratch
+and spills. The F32 CPU reference for half-rounded operands matched exactly,
+including a 131-column F16 output and a partial second slab. Real LDS stalls,
+gate/up versus down attribution and GPU model quality remain unmeasured.
