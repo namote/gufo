@@ -7259,3 +7259,13 @@ loop. The matched run must check that estimate and wide-token occupancy.
   HcMixQ8Fused 336 → 354 ms (P=16 N=64). Reverted.
 - Kept 10o indexed K-quant scale decode and F32 affine accumulation:
   decode RowGemm 1,677 → 1,666 ms.
+
+### 10q centred packed F16 affine decode (rejected)
+
+Real Flash-Next UD-Q4_K_XL scales (all 308M Q4_K and 1,127M Q5_1 blocks):
+max d*sc 0.1224, dmin*m 1.203, 31*d 1.089, |m| 0.695, so F16 coefficients
+never overflow on this model. Speed decided it instead (serial pp2048):
+centred packed decode (98fb097c7) RoutedF16Product 935 → 972 ms, TiledGemm
+766 → 767; with an approximate reciprocal for the centre 935 → 949 ms,
+TiledGemm 766 → 781 ms. Rejected; the F32 affine decode stays. Removing
+decode VALU does not speed these kernels, so their limit is elsewhere.
