@@ -1,16 +1,16 @@
 // Session snapshots: the pinned snapshot allocator and registry,
 // prefill checkpoints, and the saved-session format (save and restore).
 
-#include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
+#include "src/models/qwen4exp/continuation_layout.hpp"
+#include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
 namespace {
 
-void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
-                            std::uint64_t worker_limit = 4) {
-  platform::PopulateWritablePages(data, static_cast<std::size_t>(bytes),
-                                  static_cast<std::size_t>(worker_limit));
+// Row limits in the snapshot lineage and borrowed-region registry.
+constexpr unsigned SnapshotAxis(bool draft, bool pooled) {
+  return (pooled ? 2u : 0u) + (draft ? 1u : 0u);
 }
 
 }  // namespace
@@ -21,283 +21,20 @@ std::shared_ptr<hip::SnapshotAllocator> Executor::GetSnapshotAllocator() const {
       kSnapshotSpareBlocks);
 }
 
-void SnapshotState::Preserve(std::uint32_t position, std::uint32_t mtp_position,
-                             std::uint32_t blocks, std::uint32_t mtp_blocks,
-                             bool detach) {
-  std::unique_ptr<gufo::hip::SnapshotTransfer> transfer;
-  for (auto& region : regions_) {
-    auto rows = region.draft ? mtp_position : position;
-    if (region.pooled)
-      rows = region.draft ? mtp_blocks : blocks;
-    const auto keep = std::uint64_t{rows} * region.row_bytes;
-    if (keep < region.pending_bytes) {
-      if (!transfer)
-        transfer = registry_->allocator->Transfer();
-      transfer->Copy(region.host + keep,
-                     static_cast<const std::uint8_t*>(region.device) + keep,
-                     region.pending_bytes - keep);
-      region.pending_bytes = keep;
-    }
-    if (detach)
-      region.live_bytes = std::min(region.live_bytes, keep);
-  }
-}
-
-void SnapshotState::Materialize() {
-  std::lock_guard lock(registry_->mutex);
-  if (registry_->failure)
-    std::rethrow_exception(registry_->failure);
-  MaterializeLocked();
-}
-
-void SnapshotState::MaterializeLocked() {
-  const auto transfer = registry_->allocator->Transfer();
-  for (const auto& region : regions_) {
-    PopulateSnapshotPrefix(region.host, region.bytes);
-    for (const auto& saved : region.saved)
-      transfer->Enqueue(region.host + saved.offset, saved.chunk->device,
-                        saved.bytes);
-  }
-  transfer->Finish();
-  Preserve(0, 0, 0, 0, false);
-  if (frontier_storage_) {
-    PopulateSnapshotPrefix(payload_ + frontier_offset_, frontier_bytes_);
-    transfer->Copy(payload_ + frontier_offset_, frontier_device_,
-                   frontier_bytes_);
-    frontier_storage_.reset();
-  }
-  if (extra_storage_) {
-    for (const auto& extra : extras_)
-      transfer->Enqueue(payload_ + extra.offset, extra.device, extra.bytes);
-    transfer->Finish();
-    extras_.clear();
-    extra_storage_.reset();
-  }
-  for (auto& region : regions_)
-    region.saved.clear();
-}
-
-std::uint64_t SnapshotState::DeviceBytes() const {
-  std::lock_guard lock(registry_->mutex);
-  std::uint64_t bytes = (frontier_storage_ ? frontier_bytes_ : 0) +
-                        (extra_storage_ ? extra_bytes_ : 0);
-  std::vector<const SnapshotBlock*> blocks;
-  for (const auto& region : regions_)
-    for (const auto& saved : region.saved) {
-      const auto* block = saved.chunk->block.get();
-      if (std::find(blocks.begin(), blocks.end(), block) == blocks.end()) {
-        blocks.push_back(block);
-        bytes += block->capacity;
-      }
-    }
-  return bytes;
-}
-
-void SnapshotRegistry::Preserve(std::uint32_t position,
-                                std::uint32_t mtp_position,
-                                std::uint32_t blocks,
-                                std::uint32_t mtp_blocks) {
-  struct Group {
-    void* device;
-    std::uint64_t keep;
-    std::uint64_t end;
-    std::vector<std::pair<SnapshotState::Region*, std::size_t>> regions;
-  };
-  std::vector<std::shared_ptr<SnapshotState>> snapshots;
-  std::vector<Group> groups;
-  std::vector<std::shared_ptr<SnapshotBlock>> available;
-  // Only overwritten rows need backing storage. Appending borrows K/V in
-  // place and does not allocate another context's worth of device pages.
-  for (auto it = reserve.begin(); it != reserve.end();) {
-    if (auto block = it->lock()) {
-      if (block->chunks == 0)
-        block->used = 0;
-      if (block->used < block->capacity &&
-          block->capacity - block->used <= kSnapshotReuseBytes)
-        available.push_back(std::move(block));
-      ++it;
-    } else {
-      it = reserve.erase(it);
-    }
-  }
-  for (auto it = pending.begin(); it != pending.end();) {
-    if (auto snapshot = it->lock()) {
-      for (auto& region : snapshot->regions_) {
-        auto rows = region.draft ? mtp_position : position;
-        if (region.pooled)
-          rows = region.draft ? mtp_blocks : blocks;
-        const auto keep = std::uint64_t{rows} * region.row_bytes;
-        if (keep < region.pending_bytes) {
-          auto group = std::find_if(
-              groups.begin(), groups.end(),
-              [&](const auto& entry) { return entry.device == region.device; });
-          if (group == groups.end()) {
-            groups.push_back({region.device,
-                              keep,
-                              region.pending_bytes,
-                              {{&region, snapshots.size()}}});
-          } else {
-            group->end = std::max(group->end, region.pending_bytes);
-            group->regions.emplace_back(&region, snapshots.size());
-          }
-        }
-      }
-      snapshots.push_back(std::move(snapshot));
-      ++it;
-    } else {
-      it = pending.erase(it);
-    }
-  }
-  struct Copy {
-    void* device;
-    std::uint64_t begin;
-    std::uint64_t end;
-    std::vector<SnapshotState::Region*> regions;
-    std::vector<std::size_t> owners;
-  };
-  std::vector<Copy> copies;
-  for (const auto& group : groups) {
-    std::vector<std::uint64_t> ends{group.keep};
-    for (const auto& [region, owner] : group.regions) {
-      (void)owner;
-      ends.push_back(region->pending_bytes);
-    }
-    std::sort(ends.begin(), ends.end());
-    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
-    for (std::size_t index = 1; index < ends.size(); ++index) {
-      Copy copy{group.device, ends[index - 1], ends[index], {}, {}};
-      for (const auto& [region, owner] : group.regions)
-        if (region->pending_bytes >= copy.end) {
-          copy.regions.push_back(region);
-          copy.owners.push_back(owner);
-        }
-      copies.push_back(std::move(copy));
-    }
-  }
-  // Pack rows with the same consumers together across layers. Each consumer
-  // set gets one allocation, so protecting a deep prefix avoids dozens of
-  // small allocations. A short checkpoint retains only its own rows and at
-  // most bounded slack from a reused block belonging to other consumers.
-  std::stable_sort(copies.begin(), copies.end(),
-                   [](const auto& left, const auto& right) {
-                     return left.owners < right.owners;
-                   });
-  std::uint64_t capacity = 0;
-  for (const auto& block : available)
-    capacity += block->capacity - block->used;
-  // Allocate before enqueuing any copy or changing a checkpoint. Allocation
-  // failure then leaves the source and every retained checkpoint intact.
-  std::vector<std::uint64_t> commits;
-  std::uint64_t needed = 0;
-  for (std::size_t first = 0; first < copies.size();) {
-    auto last = first;
-    std::uint64_t bytes = 0;
-    while (last < copies.size() &&
-           copies[last].owners == copies[first].owners) {
-      bytes += copies[last].end - copies[last].begin;
-      ++last;
-    }
-    const auto reused = std::min(capacity, bytes);
-    capacity -= reused;
-    bytes -= reused;
-    if (bytes != 0) {
-      commits.push_back(bytes);
-      needed += bytes;
-    }
-    first = last;
-  }
-  bool device = needed == 0 || allocator->Fits(needed);
-  if (device) {
-    try {
-      for (const auto bytes : commits) {
-        auto block = std::make_shared<SnapshotBlock>(allocator, bytes);
-        reserve.push_back(block);
-        available.push_back(std::move(block));
-      }
-    } catch (const hip::SnapshotDeviceExhausted&) {
-      device = false;
-    }
-  }
-  if (!device) {
-    // No device room for the overwritten rows: move each affected checkpoint
-    // into its host payload, which the snapshot budget already charges. This
-    // also releases the device copies it held from earlier rewinds.
-    std::vector<bool> affected(snapshots.size());
-    for (const auto& copy : copies)
-      for (const auto owner : copy.owners)
-        affected[owner] = true;
-    for (std::size_t index = 0; index < snapshots.size(); ++index)
-      if (affected[index])
-        snapshots[index]->MaterializeLocked();
-    copies.clear();
-    available.clear();
-  }
-  std::size_t block_index = 0;
-  std::unique_ptr<gufo::hip::SnapshotTransfer> transfer;
-  for (auto& copy : copies) {
-    for (auto begin = copy.begin; begin < copy.end;) {
-      if (block_index < available.size() &&
-          available[block_index]->used == available[block_index]->capacity)
-        ++block_index;
-      if (block_index >= available.size())
-        throw std::logic_error(
-            "snapshot protection exceeded allocated storage");
-      auto& used = available[block_index]->used;
-      const auto bytes =
-          std::min(available[block_index]->capacity - used, copy.end - begin);
-      auto chunk = std::make_shared<SnapshotChunk>();
-      chunk->block = available[block_index];
-      ++chunk->block->chunks;
-      chunk->device =
-          static_cast<std::uint8_t*>(chunk->block->storage.get()) + used;
-      if (!transfer)
-        transfer = allocator->Transfer();
-      transfer->Enqueue(chunk->device,
-                        static_cast<const std::uint8_t*>(copy.device) + begin,
-                        bytes, hipMemcpyDeviceToDevice);
-      for (auto* region : copy.regions)
-        region->saved.push_back({begin, bytes, chunk});
-      used += bytes;
-      begin += bytes;
-    }
-  }
-  if (transfer)
-    transfer->Finish();
-  for (const auto& snapshot : snapshots) {
-    for (auto& region : snapshot->regions_) {
-      auto rows = region.draft ? mtp_position : position;
-      if (region.pooled)
-        rows = region.draft ? mtp_blocks : blocks;
-      const auto keep = std::uint64_t{rows} * region.row_bytes;
-      region.pending_bytes = std::min(region.pending_bytes, keep);
-      region.live_bytes = std::min(region.live_bytes, keep);
-    }
-  }
-}
-
 void Session::PreserveSnapshots(std::uint32_t position,
                                 std::uint32_t mtp_position) const {
-  if (!frontier_.registry || (position >= frontier_.position &&
-                              mtp_position >= frontier_.mtp_position))
+  if (!frontier_.registry)
     return;
-  std::lock_guard lock(frontier_.registry->mutex);
-  if (frontier_.registry->failure)
-    std::rethrow_exception(frontier_.registry->failure);
   const auto ratio = owner_->config().compress_ratio;
-  frontier_.registry->Preserve(
-      position, mtp_position, ratio ? std::min(blocks_, position / ratio) : 0,
-      ratio ? std::min(mtp_.blocks, mtp_position / ratio) : 0);
-  frontier_.position = std::min(frontier_.position, position);
-  frontier_.mtp_position = std::min(frontier_.mtp_position, mtp_position);
+  frontier_.Preserve({position, mtp_position,
+                      std::min(blocks_, position / ratio),
+                      std::min(mtp_.blocks, mtp_position / ratio)});
 }
 
 PrefillCheckpoint::~PrefillCheckpoint() {
   if (!state)
     return;
-  source->frontier_.position =
-      std::max(source->frontier_.position, state->frontier_.position);
-  source->frontier_.mtp_position =
-      std::max(source->frontier_.mtp_position, state->frontier_.mtp_position);
+  source->frontier_.Include(state->frontier_.held);
   // The view owns no cache allocations. Its borrowed rows belong to source.
   state->frontier_.registry.reset();
 }
@@ -360,11 +97,8 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   std::vector<std::uint32_t> rows(std::size_t{prefix} * c.ple_heads);
   if (c.ple_layer >= 0)
     HashNgramRows(c, view.ngram_, tokens.first(prefix), rows);
-  if (!source.frontier_.registry)
-    source.frontier_.registry =
-        std::make_shared<SnapshotRegistry>(GetSnapshotAllocator());
-  if (!source.frontier_.lineage)
-    source.frontier_.lineage = std::make_shared<SnapshotLineage>();
+  source.frontier_.Open([&] { return GetSnapshotAllocator(); },
+                        kSnapshotReuseBytes);
   view.frontier_.registry = source.frontier_.registry;
   view.frontier_.lineage = source.frontier_.lineage;
   if (!checkpoint_storage_) {
@@ -545,67 +279,110 @@ std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
 
 }  // namespace
 
-template<typename Visit>
-std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
-                                     const Session* session,
-                                     Visit&& visit) const {
+void* Session::SlotData(ContinuationPart part, unsigned layer) const {
+  using enum ContinuationPart;
+  switch (part) {
+    case kConvolution:
+      return linear_[layer].conv_state;
+    case kRecurrent:
+      return linear_[layer].state;
+    case kPleHistory:
+      return ple_history_;
+    case kKey:
+      return attention_[layer].k_cache;
+    case kValue:
+      return attention_[layer].v_cache;
+    case kKvarnRecords:
+      return attention_[layer].kvarn_records;
+    case kKvarnKeyTail:
+      return attention_[layer].kvarn_k;
+    case kKvarnValueTail:
+      return attention_[layer].kvarn_v;
+    case kPooledKeys:
+      return attention_[layer].block_k;
+    case kRawKeys:
+      return attention_[layer].index_k;
+    case kDraftKey:
+      return mtp_.k_cache;
+    case kDraftValue:
+      return mtp_.v_cache;
+    case kDraftPooledKeys:
+      return mtp_.block_k;
+    case kDraftRawKeys:
+      return mtp_.index_k;
+    case kDraftResidual:
+      return mtp_.h;
+    case kKeptHidden:
+      return mtp_.target_hidden;
+    default:
+      throw std::invalid_argument("component has no device state");
+  }
+}
+
+struct Executor::SnapshotSlots {
+  const Config& config;
+  const SnapshotHeader& h;
+  const Session* session;
+  const RegionVisitor& visit;
   std::uint64_t offset = sizeof(SnapshotHeader);
-  const auto region = [&](void* device, std::uint64_t bytes, const char* what,
-                          std::uint64_t row_bytes = 0, bool draft = false,
-                          bool pooled = false) {
+
+  bool Region(void* device, std::uint64_t bytes, const char* what,
+              std::uint64_t row_bytes = 0, bool draft = false,
+              bool pooled = false) {
     if (bytes != 0 &&
         !visit(device, offset, bytes, what, row_bytes, draft, pooled)) {
       return false;
     }
     offset += bytes;
     return true;
-  };
-  const families::decoder::HybridLayers layers{h.num_layers,
-                                               h.full_attention_interval};
-  const auto linear = [&](std::uint32_t il) -> const Session::LinearState* {
-    return session != nullptr ? &session->linear_[il] : nullptr;
-  };
-  const auto attention =
-      [&](std::uint32_t il) -> const Session::AttentionState* {
-    return session != nullptr ? &session->attention_[il] : nullptr;
-  };
-  for (auto il : layers.StateLayers(true)) {
-    const auto* l = linear(il);
-    if (!region(l != nullptr ? l->conv_state : nullptr,
-                std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
-        !region(l != nullptr ? l->state : nullptr,
+  }
+
+  bool Slot(ContinuationPart part, unsigned layer, std::uint64_t bytes,
+            const char* name, std::uint64_t width = 0) {
+    return Region(session ? session->SlotData(part, layer) : nullptr, bytes,
+                  name, width, IsDraftPart(part), IsPoolPart(part));
+  }
+  bool Recurrent(const core::plan::BoundLaunch& op) {
+    const auto layer = op.reads.back().index;
+    return Slot(ContinuationPart::kConvolution, layer,
+                std::uint64_t{h.conv_elems} * sizeof(float), "conv state") &&
+           Slot(ContinuationPart::kRecurrent, layer,
                 std::uint64_t{h.state_elems} * SnapshotStateElementBytes(h),
-                "recurrent state")) {
-      return 0;
-    }
+                "recurrent state");
   }
-  if (!region(session != nullptr ? session->ple_history_ : nullptr,
-              std::uint64_t{h.ple_elems} * sizeof(float), "PLE history")) {
-    return 0;
+  bool Ple() {
+    return Slot(ContinuationPart::kPleHistory, 0,
+                std::uint64_t{h.ple_elems} * sizeof(float), "PLE history");
   }
-  const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
-  const std::uint64_t index_row_bytes =
-      std::uint64_t{h.indexer_head_dim} * sizeof(float);
-  const auto index = [&](const auto* at, std::uint32_t position,
-                         std::uint32_t blocks, bool draft) {
-    const auto begin = blocks * h.compress_ratio;
-    const auto rows = position - begin;
-    if (at) {
-      const auto first = begin & (session->index_capacity_ - 1);
-      const auto tail = std::min(rows, session->index_capacity_ - first);
-      if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
-                  tail * index_row_bytes, "indexer tail") ||
-          !region(at->index_k, (rows - tail) * index_row_bytes, "indexer wrap"))
+  bool Index(unsigned layer, std::uint32_t position, std::uint32_t blocks,
+             bool draft) {
+    const auto begin = blocks * h.compress_ratio, rows = position - begin;
+    if (session) {
+      auto* keys = static_cast<float*>(session->SlotData(
+          draft ? ContinuationPart::kDraftRawKeys : ContinuationPart::kRawKeys,
+          layer));
+      if (!session->VisitIndexRows(
+              keys, begin, rows, h.indexer_head_dim,
+              [&](void* device, std::size_t offset, std::size_t bytes) {
+                return Region(device, bytes,
+                              offset ? "indexer wrap" : "indexer tail");
+              }))
         return false;
-    } else if (!region(nullptr, rows * index_row_bytes, "indexer keys"))
+    } else if (!Region(nullptr,
+                       std::uint64_t{rows} * h.indexer_head_dim * sizeof(float),
+                       "indexer keys"))
       return false;
     const auto width = std::uint64_t{h.indexer_head_dim} * sizeof(__half);
-    return region(at ? at->block_k : nullptr, blocks * width,
-                  "pooled block keys", width, draft, true);
-  };
-  for (auto il : layers.StateLayers(false)) {
-    const auto* at = attention(il);
+    return Slot(draft ? ContinuationPart::kDraftPooledKeys
+                      : ContinuationPart::kPooledKeys,
+                layer, blocks * width, "pooled block keys", width);
+  }
+
+  bool Attention(const core::plan::BoundLaunch& op) {
+    const auto* at =
+        session ? &session->attention_[op.reads.back().index] : nullptr;
+    const std::uint64_t kv_bytes =
+        std::uint64_t{h.position} * h.kv_row * sizeof(__half);
     if (const int bits = SnapshotKvarnBits(h.magic)) {
       // The sink, the records of every group before the position's group
       // floor (FinishKvarn keeps them quantized) and the FP16 tail rows
@@ -619,9 +396,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       const std::uint64_t sink =
           std::min(h.position, hip::kKvarnSinkTokens) * row;
       const std::uint64_t record =
-          std::uint64_t{config().num_kv_heads} *
+          std::uint64_t{config.num_kv_heads} *
           hip::KvarnRecord(bits, hip::KvarnValueOrder::kTokenMajor, bits,
-                           config().head_dim)
+                           config.head_dim)
               .bytes;
       const std::uint64_t records =
           std::uint64_t{(base >> hip::kKvarnGroupShift) - 1} * record;
@@ -637,54 +414,69 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       const std::uint64_t first_tail = std::uint64_t{first_rows} * row;
       const std::uint64_t wrapped_tail =
           std::uint64_t{tail_rows - first_rows} * row;
-      if (!region(at != nullptr ? at->kvarn_k : nullptr, sink,
+      if (!Region(at != nullptr ? at->kvarn_k : nullptr, sink,
                   "KVarN K sink") ||
-          !region(at != nullptr ? at->kvarn_v : nullptr, sink,
+          !Region(at != nullptr ? at->kvarn_v : nullptr, sink,
                   "KVarN V sink") ||
-          !region(at != nullptr ? at->kvarn_records + record : nullptr, records,
+          !Region(at != nullptr ? at->kvarn_records + record : nullptr, records,
                   "KVarN records") ||
-          !region(at != nullptr ? at->kvarn_k + tail_row : nullptr, first_tail,
+          !Region(at != nullptr ? at->kvarn_k + tail_row : nullptr, first_tail,
                   "KVarN K tail") ||
-          !region(at != nullptr ? at->kvarn_v + tail_row : nullptr, first_tail,
+          !Region(at != nullptr ? at->kvarn_v + tail_row : nullptr, first_tail,
                   "KVarN V tail") ||
           (wrapped_tail != 0 &&
-           (!region(at != nullptr ? at->kvarn_k + wrap_row : nullptr,
+           (!Region(at != nullptr ? at->kvarn_k + wrap_row : nullptr,
                     wrapped_tail, "KVarN K tail (wrapped)") ||
-            !region(at != nullptr ? at->kvarn_v + wrap_row : nullptr,
+            !Region(at != nullptr ? at->kvarn_v + wrap_row : nullptr,
                     wrapped_tail, "KVarN V tail (wrapped)"))))
-        return 0;
-    } else if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
+        return false;
+    } else if (!Region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
                        "K cache", std::uint64_t{h.kv_row} * sizeof(__half)) ||
-               !region(at != nullptr ? at->v_cache : nullptr, kv_bytes,
+               !Region(at != nullptr ? at->v_cache : nullptr, kv_bytes,
                        "V cache", std::uint64_t{h.kv_row} * sizeof(__half))) {
-      return 0;
+      return false;
     }
-    if (!index(at, h.position, h.blocks, false))
-      return 0;
+    return Index(op.reads.back().index, h.position, h.blocks, false);
   }
-  if (h.has_mtp != 0) {
-    const auto* mtp = session != nullptr ? &session->mtp_ : nullptr;
-    if (!index(mtp, h.mtp_position, h.mtp_blocks, true))
-      return 0;
-    const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
-    if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
-        !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
-        !region(
-            mtp != nullptr ? mtp->h : nullptr,
-            h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
-            "draft residual") ||
-        !region(mtp != nullptr ? mtp->target_hidden : nullptr,
+
+  bool Draft() {
+    if (!h.has_mtp)
+      return true;
+    const auto width = std::uint64_t{h.kv_row} * sizeof(__half);
+    const auto bytes = h.mtp_position * width;
+    return Index(0, h.mtp_position, h.mtp_blocks, true) &&
+           Slot(ContinuationPart::kDraftKey, 0, bytes, "draft K cache",
+                width) &&
+           Slot(ContinuationPart::kDraftValue, 0, bytes, "draft V cache",
+                width) &&
+           Slot(ContinuationPart::kDraftResidual, 0,
+                h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float)
+                                     : 0,
+                "draft residual") &&
+           Slot(ContinuationPart::kKeptHidden, 0,
                 std::uint64_t{h.hidden_rows} * h.hc_dim * sizeof(float),
-                "kept trunk rows")) {
-      return 0;
-    }
+                "kept trunk rows");
   }
-  return offset +
+};
+
+void Executor::BindSnapshotSlots(core::plan::BlockTable& bindings) {
+  using core::plan::FamilyKernel;
+  // This order is the persisted payload ABI, independent of the visit order.
+  bindings.at("recurrent").state = {0, FamilyKernel<&SnapshotSlots::Recurrent>};
+  bindings.at("embed input").state = {1, FamilyKernel<&SnapshotSlots::Ple>};
+  bindings.at("attention").state = {2, FamilyKernel<&SnapshotSlots::Attention>};
+  bindings.at("output head").state = {3, FamilyKernel<&SnapshotSlots::Draft>};
+}
+
+template<class Visit>
+std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
+                                     const Session* session,
+                                     Visit&& visit) const {
+  const RegionVisitor visitor = std::ref(visit);
+  SnapshotSlots slots{config(), h, session, visitor};
+  if (!runtime_.programs().sequence.VisitRegions(&slots))
+    return 0;
+  return slots.offset +
          std::uint64_t{h.image_count} * sizeof(qwen::vision::ImageGrid);
 }
 
@@ -750,16 +542,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
       AssignError(error_msg, "borrowed snapshot needs owned payload storage");
       return false;
     }
-    if (!session.frontier_.registry)
-      session.frontier_.registry =
-          std::make_shared<SnapshotRegistry>(GetSnapshotAllocator());
-    pending = std::make_shared<SnapshotState>();
-    pending->registry_ = session.frontier_.registry;
-    if (!session.frontier_.lineage)
-      session.frontier_.lineage = std::make_shared<SnapshotLineage>();
-    pending->lineage_ = session.frontier_.lineage;
-    pending->storage_ = std::move(storage);
-    pending->payload_ = payload.data();
+    session.frontier_.Open([&] { return GetSnapshotAllocator(); },
+                           kSnapshotReuseBytes);
     // The mutable block holds the position-independent state regions that
     // lead every payload (SnapshotStateEnd), so every capture asks the
     // allocator for the same spare size, the one DeferredScratchBytes
@@ -767,43 +551,31 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     // that follow are not row regions; they grow with the position and go
     // to the extra storage like those of the later attention layers.
     const std::uint64_t mutable_prefix = SnapshotStateEnd(h);
-    (void)WalkSnapshot(
+    std::uint64_t extra_bytes = 0;
+    WalkSnapshot(
         h, nullptr,
         [&](void*, std::uint64_t offset, std::uint64_t bytes, const char*,
             std::uint64_t row_bytes, bool, bool) {
-          if (offset < mutable_prefix &&
-              (row_bytes != 0 || offset + bytes > mutable_prefix))
-            throw std::logic_error("snapshot state regions changed layout");
-          return offset < mutable_prefix;
+          if (offset < mutable_prefix) {
+            if (row_bytes || bytes > mutable_prefix - offset)
+              throw std::logic_error("snapshot state regions changed layout");
+          } else if (!row_bytes) {
+            extra_bytes += bytes;
+          }
+          return true;
         });
-    std::uint64_t extra_bytes = 0;
-    (void)WalkSnapshot(h, nullptr,
-                       [&](void*, std::uint64_t offset, std::uint64_t bytes,
-                           const char*, std::uint64_t row_bytes, bool, bool) {
-                         if (row_bytes == 0 && offset >= mutable_prefix)
-                           extra_bytes += bytes;
-                         return true;
-                       });
-    pending->frontier_offset_ = sizeof(SnapshotHeader);
-    pending->frontier_bytes_ = mutable_prefix - sizeof(SnapshotHeader);
     try {
-      pending->frontier_storage_ =
-          session.frontier_.registry->allocator->AllocateSpare(
-              pending->frontier_bytes_);
-      pending->frontier_device_ =
-          static_cast<std::uint8_t*>(pending->frontier_storage_.get());
-      if (extra_bytes != 0) {
-        pending->extra_storage_ =
-            session.frontier_.registry->allocator->Allocate(extra_bytes);
-        pending->extra_bytes_ = extra_bytes;
-      }
+      pending = std::make_shared<SnapshotState>(
+          session.frontier_.registry, storage, payload, sizeof(SnapshotHeader),
+          mutable_prefix, extra_bytes);
+      pending->lineage = session.frontier_.lineage;
     } catch (const hip::SnapshotDeviceExhausted&) {
       // No device room to freeze this capture: copy it to its host payload.
       pending.reset();
     }
   }
   if (!pending)
-    PopulateSnapshotPrefix(payload.data(), payload.size());
+    platform::PopulateWritablePages(payload.data(), payload.size());
   std::memcpy(payload.data(), &h, sizeof(h));
   const auto grid_bytes =
       std::size_t{h.image_count} * sizeof(qwen::vision::ImageGrid);
@@ -811,7 +583,6 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     std::memcpy(payload.data() + payload.size() - grid_bytes,
                 session.VisionLayout().images.data(), grid_bytes);
   }
-  std::uint64_t extra_used = 0;
   const bool saved =
       WalkSnapshot(
           h, &session,
@@ -819,52 +590,18 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
               const char*, std::uint64_t row_bytes, bool draft, bool pooled) {
             if (!session.CheckCancellation(error_msg))
               return false;
-            if (pending && row_bytes != 0) {
-              pending->regions_.push_back({device,
-                                           payload.data() + offset,
-                                           bytes,
-                                           bytes,
-                                           bytes,
-                                           row_bytes,
-                                           draft,
-                                           pooled,
-                                           {}});
-            } else {
-              auto* destination = payload.data() + offset;
-              auto kind = hipMemcpyDeviceToHost;
-              if (pending && offset >= pending->frontier_offset_ &&
-                  offset + bytes <=
-                      pending->frontier_offset_ + pending->frontier_bytes_) {
-                destination = pending->frontier_device_ + offset -
-                              pending->frontier_offset_;
-                kind = hipMemcpyDeviceToDevice;
-              } else if (pending && pending->extra_storage_) {
-                if (extra_used + bytes > pending->extra_bytes_)
-                  throw std::logic_error("snapshot extra regions overflow");
-                destination =
-                    static_cast<std::uint8_t*>(pending->extra_storage_.get()) +
-                    extra_used;
-                kind = hipMemcpyDeviceToDevice;
-                pending->extras_.push_back({offset, bytes, destination});
-                extra_used += bytes;
-              }
-              if (pending)
-                transfer->Enqueue(destination, device, bytes, kind);
-              else
-                transfer->Copy(destination, device, bytes);
-            }
+            if (pending)
+              pending->Capture(*transfer, device, offset, bytes, row_bytes,
+                               SnapshotAxis(draft, pooled));
+            else
+              transfer->Copy(payload.data() + offset, device, bytes);
             return true;
           }) != 0;
   transfer->Finish();
-  if (saved && pending) {
-    std::lock_guard lock(session.frontier_.registry->mutex);
-    std::erase_if(session.frontier_.registry->pending,
-                  [](const auto& entry) { return entry.expired(); });
-    session.frontier_.registry->pending.push_back(pending);
-    session.frontier_.position =
-        std::max(session.frontier_.position, session.position_);
-    session.frontier_.mtp_position =
-        std::max(session.frontier_.mtp_position, session.mtp_.position);
+  if (saved && deferred) {
+    if (pending)
+      session.frontier_.Publish(
+          pending, {h.position, h.mtp_position, h.blocks, h.mtp_blocks});
     *deferred = std::move(pending);
   }
   return saved;
@@ -900,6 +637,11 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   if (session.owner_ != this) {
     AssignError(error_msg, "session belongs to another executor");
+    return false;
+  }
+  if (deferred && !deferred->Matches(payload)) {
+    AssignError(error_msg,
+                "snapshot storage does not match its deferred state");
     return false;
   }
   if (payload.size() < sizeof(SnapshotHeader)) {
@@ -966,243 +708,73 @@ bool Executor::RestoreSnapshot(Session& session,
   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
     return false;
   }
-  const bool borrowed =
-      deferred && deferred->registry_ == session.frontier_.registry;
-  std::unique_lock<std::mutex> snapshot_lock;
-  std::unique_lock<std::mutex> source_lock;
-  if (session.frontier_.registry)
-    snapshot_lock =
-        std::unique_lock(session.frontier_.registry->mutex, std::defer_lock);
-  if (deferred && !borrowed)
-    source_lock = std::unique_lock(deferred->registry_->mutex, std::defer_lock);
-  if (snapshot_lock.mutex() && source_lock.mutex())
-    std::lock(snapshot_lock, source_lock);
-  else if (snapshot_lock.mutex())
-    snapshot_lock.lock();
-  else if (source_lock.mutex())
-    source_lock.lock();
-  if (session.frontier_.registry && session.frontier_.registry->failure)
-    std::rethrow_exception(session.frontier_.registry->failure);
-  if (deferred && deferred->registry_->failure)
-    std::rethrow_exception(deferred->registry_->failure);
-  // A same-session restore retains the still-live prefix. Only detached rows
-  // are uploaded. Save other checkpoints' overwritten suffixes first.
-  std::uint32_t trunk_keep = 0;
-  std::uint32_t draft_keep = 0;
-  std::uint32_t trunk_blocks = 0;
-  std::uint32_t draft_blocks = 0;
-  if (borrowed) {
-    trunk_keep = h.position;
-    draft_keep = h.mtp_position;
-    trunk_blocks = h.blocks;
-    draft_blocks = h.mtp_blocks;
-    for (const auto& region : deferred->regions_) {
-      const auto rows =
-          static_cast<std::uint32_t>(region.live_bytes / region.row_bytes);
-      if (region.pooled) {
-        if (region.draft)
-          draft_blocks = std::min(draft_blocks, rows);
-        else
-          trunk_blocks = std::min(trunk_blocks, rows);
-      } else {
-        if (region.draft)
-          draft_keep = std::min(draft_keep, rows);
-        else
-          trunk_keep = std::min(trunk_keep, rows);
-      }
-    }
-  } else if (deferred) {
-    const auto common = SnapshotLineage::Common(
-        session.frontier_.lineage, deferred->lineage_,
-        {std::min(session.position_, h.position),
-         std::min(session.mtp_.position, h.mtp_position),
-         std::min(session.blocks_, h.blocks),
-         std::min(session.mtp_.blocks, h.mtp_blocks)});
-    trunk_keep = common[0];
-    draft_keep = common[1];
-    trunk_blocks = common[2];
-    draft_blocks = common[3];
-  }
-  trunk_blocks = h.compress_ratio
-                     ? std::min(trunk_blocks, trunk_keep / h.compress_ratio)
-                     : 0;
-  draft_blocks = h.compress_ratio
-                     ? std::min(draft_blocks, draft_keep / h.compress_ratio)
-                     : 0;
-  auto restored_lineage =
-      deferred ? std::make_shared<SnapshotLineage>(
-                     deferred->lineage_,
-                     SnapshotLineage::Rows{h.position, h.mtp_position, h.blocks,
-                                           h.mtp_blocks})
-               : nullptr;
-  if (session.frontier_.registry) {
-    session.frontier_.registry->Preserve(trunk_keep, draft_keep, trunk_blocks,
-                                         draft_blocks);
-  }
-  // The first change to the session, after every check that can refuse the
-  // restore: a refused restore keeps the session's images.
-  if (layout.images.empty())
-    session.ConfigureVision(nullptr, nullptr, stream_);
-  // Every recurrent state and history is overwritten below: a chain no
-  // longer applies (and no rollback rows may be read for it).
-  session.DropGdnChain();
-  // If restoration fails after a partial write, no provenance may survive.
-  session.frontier_.lineage.reset();
-  // Every live state region is overwritten below. Retain only scratch that
-  // the restored operation can use; this never allocates new rollback rows.
-  // Explicit reset and failed restoration still release all scratch.
-  const auto remaining = session.max_context_ - h.position;
-  session.TrimRollback(std::min({next_drafts, options_.max_speculative - 1,
-                                 remaining ? remaining - 1 : 0}));
-  // A borrowed restore may reuse its source slot. Keep recorded graphs, but
-  // let unrecorded shapes run eagerly once in the restored request before
-  // recording them, just as they would in a fresh execution slot.
-  session.graphs_.RetainCapturedShapes();
-  std::unique_ptr<gufo::hip::SnapshotTransfer> fork_transfer;
-  const auto upload = [&](void* device, const std::uint8_t* source,
-                          std::uint64_t bytes, const char* what,
-                          hipMemcpyKind kind = hipMemcpyHostToDevice) {
-    if (!session.CheckCancellation(error_msg))
-      return false;
-    if (deferred) {
-      if (!fork_transfer)
-        fork_transfer = GetSnapshotAllocator()->Transfer();
-      fork_transfer->Enqueue(device, source, bytes, kind);
-      return true;
-    }
-    return Check(hipMemcpy(device, source, bytes, hipMemcpyHostToDevice), what,
-                 error_msg);
+  const SnapshotRows saved{h.position, h.mtp_position, h.blocks, h.mtp_blocks};
+  const SnapshotRows live{session.position_, session.mtp_.position,
+                          session.blocks_, session.mtp_.blocks};
+  const auto clamp = [&](SnapshotRows& keep) {
+    keep[2] = std::min(keep[2], keep[0] / h.compress_ratio);
+    keep[3] = std::min(keep[3], keep[1] / h.compress_ratio);
   };
+  const auto write = [&](bool borrowed, const SnapshotRows& keep) {
+    // The first change to the session, after every check that can refuse the
+    // restore: a refused restore keeps the session's images.
+    if (layout.images.empty())
+      session.ConfigureVision(nullptr, nullptr, stream_);
+    // Every recurrent state and history is overwritten below: a chain no
+    // longer applies (and no rollback rows may be read for it).
+    session.DropGdnChain();
+    // Every live state region is overwritten below. Retain only scratch that
+    // the restored operation can use; this never allocates new rollback rows.
+    // Explicit reset and failed restoration still release all scratch.
+    const auto remaining = session.max_context_ - h.position;
+    session.TrimRollback(std::min({next_drafts, options_.max_speculative - 1,
+                                   remaining ? remaining - 1 : 0}));
+    // A borrowed restore may reuse its source slot. Keep recorded graphs, but
+    // let unrecorded shapes run eagerly once in the restored request before
+    // recording them, just as they would in a fresh execution slot.
+    session.graphs_.RetainCapturedShapes();
+    std::unique_ptr<gufo::hip::SnapshotTransfer> fork_transfer;
+    const auto upload = [&](void* device, const std::uint8_t* source,
+                            std::uint64_t bytes, const char* what,
+                            hipMemcpyKind kind = hipMemcpyHostToDevice) {
+      if (!session.CheckCancellation(error_msg))
+        return false;
+      if (deferred) {
+        if (!fork_transfer)
+          fork_transfer = GetSnapshotAllocator()->Transfer();
+        fork_transfer->Enqueue(device, source, bytes, kind);
+        return true;
+      }
+      return Check(hipMemcpy(device, source, bytes, hipMemcpyHostToDevice),
+                   what, error_msg);
+    };
 
-  if (WalkSnapshot(
-          h, &session,
-          [&](void* device, std::uint64_t offset, std::uint64_t bytes,
-              const char* what, std::uint64_t row_bytes, bool draft,
-              bool pooled) {
-            const auto original_offset = offset;
-            const auto original_bytes = bytes;
-            if (deferred && row_bytes != 0) {
-              auto rows = draft ? draft_keep : trunk_keep;
-              if (pooled)
-                rows = draft ? draft_blocks : trunk_blocks;
-              const auto skip =
-                  std::min(bytes, std::uint64_t{rows} * row_bytes);
-              device = static_cast<std::uint8_t*>(device) + skip;
-              offset += skip;
-              bytes -= skip;
-            }
-            if (deferred && !borrowed && row_bytes != 0) {
-              // Fork directly from the source's still-live prefix.
-              // Its detached tail is already present in the payload.
-              // Hold both registries until the copy completes so a
-              // reset or destruction cannot invalidate either side.
-              for (const auto& region : deferred->regions_) {
-                if (region.host != payload.data() + original_offset)
-                  continue;
-                const auto skip = offset - original_offset;
-                const auto copied =
-                    region.live_bytes > skip
-                        ? std::min(bytes, region.live_bytes - skip)
-                        : 0;
-                if (copied != 0) {
-                  if (!session.CheckCancellation(error_msg))
-                    return false;
-                  if (!fork_transfer)
-                    fork_transfer = GetSnapshotAllocator()->Transfer();
-                  fork_transfer->Enqueue(
-                      device,
-                      static_cast<const std::uint8_t*>(region.device) + skip,
-                      copied, hipMemcpyDeviceToDevice);
-                }
-                device = static_cast<std::uint8_t*>(device) + copied;
-                offset += copied;
-                bytes -= copied;
-                break;
-              }
-            }
-            if (bytes == 0)
-              return true;
-            if (deferred && row_bytes != 0) {
-              for (const auto& region : deferred->regions_) {
-                if (region.host != payload.data() + original_offset ||
-                    region.saved.empty())
-                  continue;
-                const auto skip = offset - original_offset;
-                for (const auto& saved : region.saved) {
-                  const auto begin = std::max(skip, saved.offset);
-                  const auto end =
-                      std::min(original_bytes, saved.offset + saved.bytes);
-                  if (begin < end) {
-                    if (!session.CheckCancellation(error_msg))
-                      return false;
-                    if (!fork_transfer)
-                      fork_transfer = GetSnapshotAllocator()->Transfer();
-                    fork_transfer->Enqueue(
-                        static_cast<std::uint8_t*>(device) + begin - skip,
-                        saved.chunk->device + begin - saved.offset, end - begin,
-                        hipMemcpyDeviceToDevice);
-                  }
-                }
-                return true;
-              }
-            }
-            const auto* source = payload.data() + offset;
-            auto kind = hipMemcpyHostToDevice;
-            if (deferred && deferred->frontier_storage_ &&
-                offset >= deferred->frontier_offset_ &&
-                offset + bytes <=
-                    deferred->frontier_offset_ + deferred->frontier_bytes_) {
-              source = deferred->frontier_device_ + offset -
-                       deferred->frontier_offset_;
-              kind = hipMemcpyDeviceToDevice;
-            } else if (deferred && deferred->extra_storage_ && row_bytes == 0) {
-              // The destination may split a ring region differently from the
-              // source, so copy every overlapping frozen piece.
-              auto* target = static_cast<std::uint8_t*>(device);
-              for (const auto& extra : deferred->extras_) {
-                const auto begin = std::max(offset, extra.offset);
-                const auto end =
-                    std::min(offset + bytes, extra.offset + extra.bytes);
-                if (begin < end &&
-                    !upload(target + (begin - offset),
-                            extra.device + (begin - extra.offset), end - begin,
-                            what, hipMemcpyDeviceToDevice))
-                  return false;
-              }
-              return true;
-            }
-            return upload(device, source, bytes, what, kind);
-          }) == 0) {
+    const hip::DeferredSnapshot::Upload restore_upload = std::cref(upload);
+    if (WalkSnapshot(
+            h, &session,
+            [&](void* device, std::uint64_t offset, std::uint64_t bytes,
+                const char* what, std::uint64_t row_bytes, bool draft,
+                bool pooled) {
+              if (!deferred)
+                return upload(device, payload.data() + offset, bytes, what);
+              return deferred->Restore(restore_upload, borrowed,
+                                       keep[SnapshotAxis(draft, pooled)],
+                                       device, offset, bytes, row_bytes, what);
+            }) == 0) {
+      if (fork_transfer)
+        fork_transfer->Finish();
+      return false;
+    }
     if (fork_transfer)
       fork_transfer->Finish();
-    if (snapshot_lock.owns_lock())
-      snapshot_lock.unlock();
-    session.Reset();
+    session.RestoreVisionLayout(layout, stream_);
+    session.RestoreFrontier(h.position, h.blocks, h.mtp_position, h.mtp_blocks,
+                            h.mtp_residual_valid != 0, {h.ngram_prev});
+    return true;
+  };
+  if (!session.frontier_.Restore(deferred, live, saved, clamp, write,
+                                 [&] { session.Reset(); }))
     return false;
-  }
-  if (fork_transfer)
-    fork_transfer->Finish();
-  session.RestoreVisionLayout(layout, stream_);
-  session.position_ = h.position;
-  session.blocks_ = h.blocks;
-  if (session.kvarn_) {
-    // The payload's records end at the group floor and its ring rows start
-    // at the position's cell.
-    session.kvarn_tail_ = KvarnTailAt(h.position);
-    session.kvarn_pass_ = {};
-  }
-  session.mtp_.position = h.mtp_position;
-  session.mtp_.blocks = h.mtp_blocks;
-  session.mtp_.residual_valid = h.mtp_residual_valid != 0;
-  session.frontier_.lineage = std::move(restored_lineage);
-  if (borrowed)
-    for (auto& region : deferred->regions_)
-      region.live_bytes = region.bytes;
-  session.frontier_.position = borrowed ? h.position : trunk_keep;
-  session.frontier_.mtp_position = borrowed ? h.mtp_position : draft_keep;
-  session.spec_base_ = h.position;
-  session.spec_tokens_ = 0;
-  session.ngram_.prev = h.ngram_prev;
   if (info != nullptr) {
     info->position = h.position;
     info->hidden_rows = h.hidden_rows;

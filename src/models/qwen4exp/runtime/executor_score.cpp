@@ -103,26 +103,16 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& session = *items[i].session;
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-    const auto end = session.position_ + n;
     // A scoring pass reads the recurrent states as they are: store a chain
     // first (GdnChainWords; ordered on the stream before the pass).
     if (!CommitPendingSpeculation(session, error_msg) ||
         !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
       return false;
-    session.EnsureKvRows(end);
-    if (session.continuation_hooks_)
-      session.continuation_hooks_->BeforeWrite(
-          false, session.position_, end, session.blocks_,
-          PooledBlocksAt(c, end, session.blocks_).after);
+    session.BeforeAppend(false, n);
     session.PreserveSnapshots(session.position_, session.mtp_.position);
-    ++session.mutation_epoch_;
-    session.spec_base_ = session.position_;
-    session.spec_tokens_ = 0;
-    score_controls_[i] = {session.position_,     session.blocks_,
-                          session.mtp_.position, -1,
-                          session.mtp_.blocks,   {}};
-    std::copy(items[i].tokens.begin(), items[i].tokens.end(),
-              tokens_host_ + offsets[i]);
+    session.BeginTarget(0);
+    session.StageInput(items[i].tokens, tokens_host_ + offsets[i],
+                       score_controls_[i]);
   }
   if (c.ple_layer >= 0) {
     if (ngram_ == nullptr) {
@@ -241,8 +231,9 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);
     const auto mix = [&](unsigned il, families::decoder::Mixer mixer) {
-      // As ForwardBody checks each layer: a cancelled (or timed-out) member
-      // stops the whole pack, whose caller then scores the others alone.
+      // As the single-session trunk checks each layer: a cancelled (or
+      // timed-out) member stops the whole pack, whose caller then scores the
+      // others alone.
       for (const auto& item : items)
         if (!item.session->CheckCancellation(error_msg))
           return false;
@@ -262,7 +253,7 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
       return Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg);
     };
     PackedTrunk trunk{std::cref(mix), std::cref(feed)};
-    if (!runtime_.Run(score_trunk_.launches(), &trunk))
+    if (!runtime_.Run(runtime_.programs().packed_prefill.launches(), &trunk))
       return false;
     for (std::size_t i = 0; i < items.size(); ++i) {
       s_ = view(i);
@@ -318,17 +309,9 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
                                 hipMemcpyDeviceToHost, stream_),
                  "scoring results download", error_msg);
   };
-  bool ok = false;
-  try {
-    ok = body();
-  } catch (...) {
-    (void)hipStreamSynchronize(stream_);
-    s_ = base;
-    throw;
-  }
-  const auto status = hipStreamSynchronize(stream_);
-  s_ = base;
-  if (!ok || !Check(status, "scoring pack", error_msg))
+  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
+        return Check(status, "scoring pack", error_msg);
+      }))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& session = *items[i].session;

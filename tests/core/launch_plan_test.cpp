@@ -83,6 +83,66 @@ void CheckTrunkProgram() {
   throw std::runtime_error("trunk segment exceeded the prepared visits");
 }
 
+// Four visits alternate between two state families. Snapshots put both
+// recurrent regions first, and a prefix commit submits each family once.
+void CheckPrefixState() {
+  using namespace gufo::families::decoder;
+  Definition<Residual::Add, Block::Dense> decoder{{4, 2}};
+  struct Frame {
+    std::vector<unsigned> visited;
+    unsigned boundary{};
+    bool fail{}, invalid{};
+    bool InvalidPrefix() { throw std::out_of_range("prefix"); }
+    bool Prepare() { return true; }
+    void Protect(unsigned position) { boundary = position; }
+    bool Finish() const { return true; }
+    void Invalidate() { invalid = true; }
+    void Region(const BoundLaunch& op) { visited.push_back(op.layer); }
+  } frame;
+  const auto region = FamilyKernel<&Frame::Region>;
+  const BlockBinding launch{region};
+  BlockTable bindings{
+      {"attention", launch}, {"recurrent", launch}, {"feed forward", launch}};
+  bindings.at("recurrent").state = {0, region, [](void* p) {
+                                      auto& frame = *static_cast<Frame*>(p);
+                                      frame.visited.push_back(10);
+                                      return !frame.fail;
+                                    }};
+  bindings.at("attention").state = {
+      1, region, [](void* p) {
+        static_cast<Frame*>(p)->visited.push_back(11);
+        return true;
+      }};
+  BlockProgram program{TrunkPlan(decoder), bindings};
+  if (!program.VisitRegions(&frame) ||
+      frame.visited != std::vector<unsigned>{0, 2, 1, 3})
+    throw std::runtime_error("snapshot wire order changed");
+  for (bool fail : {false, true}) {
+    frame = {};
+    frame.fail = fail;
+    DecoderFrontier cursor;
+    cursor.RestorePosition(4);
+    cursor.BeginTarget(3);
+    cursor.position_ += 3;
+    if (cursor.CommitPrefix(program, 2, frame) == fail ||
+        frame.invalid != fail || frame.boundary != 6 || cursor.spec_tokens_ ||
+        cursor.position_ != (fail ? 7U : 6U) ||
+        frame.visited !=
+            (fail ? std::vector<unsigned>{10} : std::vector<unsigned>{10, 11}))
+      throw std::runtime_error(
+          "invalid partial commit or publication after a failed slot");
+  }
+  // A cancelled packed row can have pending slot state without a published
+  // position. Accepting the full prefix must not publish that cancelled row.
+  frame = {};
+  DecoderFrontier cancelled;
+  cancelled.RestorePosition(4);
+  cancelled.BeginTarget(3);
+  if (!cancelled.CommitPrefix(program, 3, frame) || cancelled.position_ != 4 ||
+      cancelled.spec_tokens_ || frame.boundary)
+    throw std::runtime_error("full commit advanced an unpublished position");
+}
+
 void CheckDecoderOperands() {
   using namespace gufo::families::decoder;
   float storage[64]{};
@@ -171,6 +231,7 @@ void CheckTermOperands() {
 int main() {
   CheckBatchRows();
   CheckTrunkProgram();
+  CheckPrefixState();
   CheckTermOperands();
   CheckDecoderOperands();
   const Buffer x{"x"}, rotated{"rotated"}, packed{"packed", 0, Format::kBytes};

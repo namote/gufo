@@ -26,6 +26,7 @@
 #include "src/core/adapt/add_term_plan.hpp"
 #include "src/core/adapt/lora_device.hpp"
 #include "src/core/adapt/lora_registry.hpp"
+#include "src/core/hip/deferred_snapshot.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/core/hip/scratch_arena.hpp"
@@ -53,6 +54,10 @@
 
 namespace gufo::core::plan {
 struct BoundLaunch;
+}
+
+namespace gufo::models::qwen4exp {
+enum class ContinuationPart;
 }
 
 namespace gufo::models::qwen4exp::rocm {
@@ -86,12 +91,8 @@ class Executor;
 struct AbliterationSpan;
 struct AbliterationAddSpan;
 struct SnapshotHeader;
-struct SnapshotRegistry;
-struct SnapshotLineage;
+using SnapshotRows = std::array<std::uint32_t, 4>;
 struct PrefillCheckpoint;
-
-struct SnapshotBlock;
-struct SnapshotChunk;
 
 /// Sessions one batched pass packs (ForwardBatch, MtpForwardBatch, a
 /// decode cohort; ModelOptions::decode_concurrency's limit).
@@ -121,60 +122,10 @@ struct PooledBlocks {
           sparse ? complete : blocks};
 }
 
-/// Mutable checkpoint state is copied immediately; committed rows borrow
-/// append-only device storage until a rewind needs their shared device copy.
-/// Byte readers assemble the payload under the same lock used by writers.
-class SnapshotState {
+class SnapshotState : public hip::DeferredSnapshot {
 public:
-  void Materialize();
-  [[nodiscard]] std::uint64_t DeviceBytes() const;
-
-private:
-  friend class Executor;
-  friend class Session;
-  friend struct SnapshotRegistry;
-  struct Saved {
-    std::uint64_t offset;
-    std::uint64_t bytes;
-    std::shared_ptr<const SnapshotChunk> chunk;
-  };
-  struct Region {
-    void* device;
-    std::uint8_t* host;
-    std::uint64_t bytes;
-    // Restore reattaches these rows under the registry lock.
-    mutable std::uint64_t live_bytes;
-    std::uint64_t pending_bytes;
-    std::uint64_t row_bytes;
-    bool draft;
-    bool pooled;
-    std::vector<Saved> saved;
-  };
-  void Preserve(std::uint32_t position, std::uint32_t mtp_position,
-                std::uint32_t blocks, std::uint32_t mtp_blocks,
-                bool detach = true);
-  /// Materialize with the registry mutex already held.
-  void MaterializeLocked();
-  std::shared_ptr<SnapshotRegistry> registry_;
-  std::shared_ptr<const SnapshotLineage> lineage_;
-  std::shared_ptr<void> storage_;
-  std::vector<Region> regions_;
-  std::uint8_t* payload_ = nullptr;
-  std::shared_ptr<void> frontier_storage_;
-  std::uint8_t* frontier_device_ = nullptr;
-  std::uint64_t frontier_offset_ = 0;
-  std::uint64_t frontier_bytes_ = 0;
-  // The other small non-row regions (indexer ring, draft state, kept rows),
-  // also frozen on the device until a byte reader needs them. Copying them
-  // into untouched pageable payload pages cost several ms per capture.
-  struct Extra {
-    std::uint64_t offset;
-    std::uint64_t bytes;
-    std::uint8_t* device;
-  };
-  std::vector<Extra> extras_;
-  std::shared_ptr<void> extra_storage_;
-  std::uint64_t extra_bytes_ = 0;
+  using DeferredSnapshot::DeferredSnapshot;
+  std::shared_ptr<const hip::SnapshotLineage<SnapshotRows>> lineage;
 };
 
 /// The KVarN plan of one forward over rows [start, start + rows): decode and
@@ -197,7 +148,8 @@ struct KvarnPass {
 /// caches, PLE conv history, plus the host-side n-gram window. A
 /// speculative forward additionally keeps per-token snapshots of every
 /// recurrent buffer so the batch can be cut back to its accepted prefix.
-class Session : public ::gufo::hip::KvBlockSession {
+class Session : public ::gufo::hip::KvBlockSession,
+                private core::plan::DecoderFrontier {
 public:
   ~Session();
   Session(const Session&) = delete;
@@ -313,7 +265,7 @@ public:
   }
   [[nodiscard]] bool OwnsSnapshot(
       const SnapshotState& snapshot) const noexcept {
-    return frontier_.registry == snapshot.registry_;
+    return frontier_.registry == snapshot.registry();
   }
   void ConfigureVision(std::shared_ptr<const qwen::vision::Prompt> prompt,
                        std::shared_ptr<qwen::vision::Encoder> encoder,
@@ -374,6 +326,27 @@ private:
     /// uploaded them (other passes upload their own control).
     GdnChainWords gdn_chain;
   };
+  void StageInput(std::span<const std::int32_t> tokens,
+                  std::int32_t* destination, Control& control,
+                  std::int32_t hidden_row = -1) const {
+    std::ranges::copy(tokens, destination);
+    control = {position_, blocks_, mtp_.position, hidden_row, mtp_.blocks, {}};
+  }
+  void BeforeAppend(bool draft, std::uint32_t rows);
+  void* SlotData(ContinuationPart part, unsigned layer) const;
+  // Ring slots serialize chronologically, even when the physical ring wraps
+  // at a different row in a destination session.
+  bool VisitIndexRows(float* base, unsigned first, unsigned rows,
+                      unsigned width, auto visit) const {
+    const auto start = first & (index_capacity_ - 1);
+    const auto tail = std::min(rows, index_capacity_ - start);
+    const auto pitch = std::size_t{width} * sizeof(float);
+    return visit(base + std::size_t{start} * width, 0, tail * pitch) &&
+           visit(base, tail * pitch, (rows - tail) * pitch);
+  }
+  void RestoreFrontier(std::uint32_t position, std::uint32_t blocks,
+                       std::uint32_t draft, std::uint32_t draft_blocks,
+                       bool residual, const NgramHistory& ngram);
   struct MtpState {
     __half* k_cache{nullptr};
     __half* v_cache{nullptr};
@@ -392,7 +365,6 @@ private:
   };
 
   mutable bool cancelled_{false};
-  std::uint64_t mutation_epoch_{0};
   bool wide_pass_undone_{false};  ///< WidePassUndone()
   Executor* owner_{nullptr};
   qwen::vision::DeviceInput vision_input_;
@@ -437,7 +409,6 @@ private:
   ActivationObserver activation_observer_;
   bool observe_all_rows_{false};
   std::uint32_t index_capacity_{0};  ///< power-of-two raw indexer ring rows
-  std::uint32_t position_{0};
   ContinuationHooks* continuation_hooks_{nullptr};
   std::span<const GdnChainLayer> chain_layers_;
   GdnRestoreLayer* restore_layers_{};
@@ -478,10 +449,6 @@ private:
   std::vector<NgramHistory> ngram_snapshots_;
   // Prefetches count against the const session that will consume them.
   NgramCounters ngram_counters_;
-  std::uint32_t spec_base_{0};    ///< position before the speculative batch
-  bool segmented_speculation_{};  ///< per-segment rollback tables from
-                                  ///< ForwardWide
-  std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
   /// The chained recurrent state (GdnChainWords): the update rows from ring
   /// slot chain_.start that the states in memory still lack, the FP16 rounding
   /// mask by slot, whether the pending speculative batch chained its rows, and
@@ -514,13 +481,7 @@ private:
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
   void TrimRollback(std::uint32_t depth) noexcept;
-  struct SnapshotFrontier {
-    std::shared_ptr<SnapshotRegistry> registry;
-    std::shared_ptr<const SnapshotLineage> lineage;
-    std::uint32_t position{0};
-    std::uint32_t mtp_position{0};
-  };
-  mutable SnapshotFrontier frontier_;
+  mutable hip::SnapshotFrontier<SnapshotRows> frontier_;
   void PreserveSnapshots(std::uint32_t position,
                          std::uint32_t mtp_position) const;
 };
@@ -1408,7 +1369,13 @@ private:
   /// Visits every device region of a snapshot in payload order with
   /// (device pointer or null when sizing, payload offset, bytes, name).
   /// Returns the payload size, or 0 once a visit failed.
-  template<typename Visit>
+  using RegionVisitor =
+      std::function<bool(void*, std::uint64_t, std::uint64_t, const char*,
+                         std::uint64_t, bool, bool)>;
+  struct SnapshotSlots;
+  struct PrefixCommit;
+  static void BindSnapshotSlots(core::plan::BlockTable& bindings);
+  template<class Visit>
   std::uint64_t WalkSnapshot(const SnapshotHeader& h, const Session* session,
                              Visit&& visit) const;
 
@@ -1675,21 +1642,13 @@ private:
   bool ForwardMixer(families::decoder::Mixer mixer, Session& session,
                     const MixerPass& pass, HcMixed mixed,
                     const std::uint16_t* rotated, std::string* error);
+  struct TargetPass;
   struct TrunkCall;
   struct TrunkState;
   static core::plan::BlockTable TrunkBindings(core::plan::Kernel attention,
                                               core::plan::Kernel recurrent,
                                               core::plan::Kernel feed);
-  core::plan::BlockProgram trunk_, packed_trunk_, score_trunk_;
   void BindTrunk();
-  bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
-                   bool download_logits, bool speculative, bool sparse,
-                   std::uint32_t start_pos, std::uint32_t pool_grid,
-                   std::uint32_t first_layer, std::uint32_t end_layer,
-                   const GdnChainWords* chain_words, std::string* error_msg,
-                   PrefillCheckpoint* checkpoint = nullptr,
-                   bool embeddings_ready = false, float* score_logits = nullptr,
-                   std::span<const std::int32_t> next = {});
   void EmbedMtpRows(unsigned rows);
   bool ProjectMtpRows(unsigned rows, std::string* error);
   struct MtpPass;
@@ -2231,11 +2190,10 @@ private:
   /// prefill combines then emit tiled Q8 norms instead of F16.
   bool hc_down_q8_{false};
   /// Replays `keep` of the deferred n-token speculative batch into every
-  /// recurrent state (nothing for n <= 1). With `conv_restored` and a proper
-  /// prefix of a narrow batch, the same launch may also copy every layer's
-  /// convolution history row back; it then sets *conv_restored.
+  /// recurrent state (nothing for n <= 1). A narrow partial commit restores
+  /// each layer's convolution history in the same launch.
   bool CommitGdnStates(Session& session, std::uint32_t keep, std::uint32_t n,
-                       std::string* error_msg, bool* conv_restored = nullptr);
+                       std::string* error_msg);
   /// Keeps all of a speculative batch that was never rolled back (before a
   /// new forward overwrites its records).
   bool CommitPendingSpeculation(Session& session, std::string* error_msg);

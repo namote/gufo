@@ -227,7 +227,7 @@ add_subdirectory(src/cache)
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_hip_host STATIC src/core/hip/host_allocations.cpp
     src/core/hip/kv_block_pool.cpp src/core/hip/kv_block_session.cpp src/core/hip/scratch_arena.cpp
-    src/core/hip/scratch_arena_vmm.cpp src/core/hip/vmm_pages.cpp
+    src/core/hip/scratch_arena_vmm.cpp src/core/hip/vmm_pages.cpp src/core/hip/deferred_snapshot.cpp
     src/kernels/rocm/kv/snapshot_copy.hip)
   target_link_libraries(gufo_hip_host PUBLIC hip::host gufo_platform)
   # HIP loads ROCr through libamdhip64's own RUNPATH, so a build tree runs
@@ -1547,6 +1547,11 @@ if (BUILD_TESTING)
     add_test(NAME scratch_arena_gpu_test COMMAND scratch_arena_gpu_test)
     set_tests_properties(scratch_arena_gpu_test PROPERTIES
       LABELS "gpu;hip;gfx1151" TIMEOUT 120)
+
+    add_executable(snapshot_frontier_test tests/core/snapshot_frontier_test.cpp)
+    target_link_libraries(snapshot_frontier_test PRIVATE gufo_hip_host)
+    add_test(NAME snapshot_frontier_test COMMAND snapshot_frontier_test)
+    set_tests_properties(snapshot_frontier_test PROPERTIES LABELS "cpu;core;cache")
 
     add_executable(snapshot_copy_test tests/core/snapshot_copy_test.cpp)
     target_link_libraries(snapshot_copy_test PRIVATE gufo_core hip::host)

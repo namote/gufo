@@ -803,24 +803,6 @@ bool Executor::ProjectMtpTail(const DeviceLayer& l, std::uint32_t rows,
   return RunLayerPlan(lora_pass_.plans->batch->mtp_single_tail, &call, error);
 }
 
-namespace {
-template<class Scratch, class Work>
-bool RunBatchPass(hipStream_t stream, Scratch& live, const Scratch& base,
-                  Work work, std::string* error) {
-  bool ok = false;
-  try {
-    ok = work();
-  } catch (...) {
-    (void)hipStreamSynchronize(stream);
-    live = base;
-    throw;
-  }
-  const auto status = hipStreamSynchronize(stream);
-  live = base;
-  return ok && Check(status, error);
-}
-}  // namespace
-
 struct Executor::MtpBatchPass {
   Executor& e;
   std::span<const MtpBatchItem> items;
@@ -1310,16 +1292,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   }
   for (const auto& item : items) {
     auto& session = *item.session;
-    if (!session.Cancelled()) {
-      const auto end = session.mtp_.position +
-                       static_cast<std::uint32_t>(item.tokens.size());
-      session.EnsureKvRows(end);
-      if (!session.continuation_hooks_)
-        continue;
-      session.continuation_hooks_->BeforeWrite(
-          true, session.mtp_.position, end, session.mtp_.blocks,
-          PooledBlocksAt(c, end, session.mtp_.blocks).after);
-    }
+    if (!session.Cancelled())
+      session.BeforeAppend(true,
+                           static_cast<std::uint32_t>(item.tokens.size()));
   }
   for (const auto& item : items)
     if (!item.session->Cancelled())
@@ -1331,11 +1306,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     const auto& session = *item.session;
-    batch_controls_[i] = {session.position_, session.blocks_,
-                          session.mtp_.position, item.hidden_row,
-                          session.mtp_.blocks};
-    std::copy(item.tokens.begin(), item.tokens.end(),
-              tokens_host_ + offsets[i]);
+    session.StageInput(item.tokens, tokens_host_ + offsets[i],
+                       batch_controls_[i], item.hidden_row);
   }
   const Scratch base = s_;
   // A mixed cohort was split above, so every row shares one route.
@@ -1356,7 +1328,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                       base,  rows,  cache_only, error};
     return core::plan::ExecutePlan(mtp_batch_plans_[cache_only], &pass);
   };
-  if (!RunBatchPass(stream_, s_, base, body, error))
+  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
+        return Check(status, error);
+      }))
     return false;
   for (const auto& item : items) {
     if (item.session->Cancelled())
@@ -1461,7 +1435,9 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     const unsigned key = mixed ? 1 : subset_rows ? 2 : 0;
     return core::plan::ExecutePlan(mtp_head_plans_[key], &pass);
   };
-  if (!RunBatchPass(stream_, s_, base, body, error))
+  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
+        return Check(status, error);
+      }))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (items[i].session->Cancelled())
@@ -1680,16 +1656,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                                  BatchHasBodyTerms(items));
   for (const auto& item : items) {
     auto& session = *item.session;
-    if (!session.Cancelled()) {
-      const auto end =
-          session.position_ + static_cast<std::uint32_t>(item.tokens.size());
-      session.EnsureKvRows(end);
-      if (!session.continuation_hooks_)
-        continue;
-      session.continuation_hooks_->BeforeWrite(
-          false, session.position_, end, session.blocks_,
-          PooledBlocksAt(c, end, session.blocks_).after);
-    }
+    if (!session.Cancelled())
+      session.BeforeAppend(false,
+                           static_cast<std::uint32_t>(item.tokens.size()));
   }
   // A chain stored below (MaterializeGdn on the stream) must be complete
   // before anything returns: a later reader of an emptied chain copies the
@@ -1793,19 +1762,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     auto& session = *item.session;
-    ++session.mutation_epoch_;
-    session.spec_base_ = session.position_;
-    session.segmented_speculation_ = wide;
-    session.spec_tokens_ = item.speculative ? item.tokens.size() : 0;
+    session.BeginTarget(
+        item.speculative ? static_cast<std::uint32_t>(item.tokens.size()) : 0,
+        wide != nullptr);
     // The pending wide batch's rows are the executor's from here on, also
     // when the pass below fails (RollbackWide still owns them).
     if (wide)
       wide_owner_ = &session;
-    batch_controls_[i] = {session.position_,     session.blocks_,
-                          session.mtp_.position, -1,
-                          session.mtp_.blocks,   {}};
-    std::copy(item.tokens.begin(), item.tokens.end(),
-              tokens_host_ + offsets[i]);
+    session.StageInput(item.tokens, tokens_host_ + offsets[i],
+                       batch_controls_[i]);
     if (c.ple_layer >= 0) {
       ngram_owners_.push_back(
           {item.tokens.size() * c.ple_heads, &session.ngram_counters_});
@@ -2149,7 +2114,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       return true;
     };
     PackedTrunk trunk{std::cref(mix), std::cref(feed)};
-    if (!runtime_.Run(packed_trunk_.launches(), &trunk))
+    if (!runtime_.Run(runtime_.programs().packed_decode.launches(), &trunk))
       return cancelled;
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
@@ -2177,19 +2142,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                         base.mixed, batch_logits_, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };
-  bool ok = false;
-  try {
-    ok = body();
-  } catch (...) {
-    (void)hipStreamSynchronize(stream_);
-    s_ = base;
-    throw;
-  }
-  const auto status = hipStreamSynchronize(stream_);
-  s_ = base;
-  if (!ok || !Check(status, error)) {
+  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
+        return Check(status, error);
+      }))
     return false;
-  }
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (diagnostics_active_ && items[i].speculative)
       cycle_diagnostics_.verify_rows += items[i].tokens.size();

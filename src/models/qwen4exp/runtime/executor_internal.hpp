@@ -38,6 +38,13 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
+// Device memory kept free beyond the executor's own lazy scratch, for the
+// runtime and driver. Snapshot storage never grows into it.
+constexpr std::uint64_t kSnapshotDeviceSlackBytes = 512ULL << 20;
+
+constexpr std::size_t kSnapshotSpareBlocks = 2;
+
 // Packed scoring and grouped verification use the same HC block order. Each
 // pass supplies its own row view and cancellation semantics.
 struct PackedTrunk {

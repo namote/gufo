@@ -506,20 +506,11 @@ bool Executor::MtpForward(Session& session,
     AssignError(error_msg, "MTP context is full");
     return false;
   }
-  session.EnsureKvRows(pos + n);
-  if (session.continuation_hooks_)
-    session.continuation_hooks_->BeforeWrite(
-        true, pos, pos + n, session.mtp_.blocks,
-        PooledBlocksAt(config(), pos + n, session.mtp_.blocks).after);
+  session.BeforeAppend(true, n);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
-  std::copy(tokens.begin(), tokens.end(), tokens_host_);
-  control_host_->position = session.position_;
-  control_host_->blocks = session.blocks_;
-  control_host_->mtp_position = pos;
-  control_host_->hidden_row = hidden_row;
-  control_host_->mtp_blocks = session.mtp_.blocks;
+  session.StageInput(tokens, tokens_host_, *control_host_, hidden_row);
   const auto& c = config();
   const auto pooled = PooledBlocksAt(c, pos + n, session.mtp_.blocks);
   const bool sparse = pooled.sparse;

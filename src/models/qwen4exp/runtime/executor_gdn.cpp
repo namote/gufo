@@ -357,8 +357,7 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
 }
 
 bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
-                               std::uint32_t n, std::string* error_msg,
-                               bool* conv_restored) {
+                               std::uint32_t n, std::string* error_msg) {
 #ifndef NDEBUG
   // Only unchained verifications commit, from materialized states.
   if (n > 1) {
@@ -366,14 +365,12 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
     assert(session.chain_.rows == 0);
   }
 #endif
-  if (conv_restored != nullptr)
-    *conv_restored = false;
   if (n <= 1)
     return true;  // a one-token batch updates its state in place
   if (session.segmented_speculation_)
     return RollbackWide(session, keep, n, error_msg);
   const Config& c = config();
-  const bool conv = conv_restored && keep < n;
+  const bool conv = keep < n;
   const auto batch = session.GatherGdnLayers(
       stream_, error_msg, [&](auto& entry, std::size_t, const auto& l) {
         entry = {l.state, nullptr, l.state_snapshots, l.conv_state,
@@ -383,8 +380,6 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
     return false;
   RestoreGdnLayers(*batch, options_.recurrent_state, keep, n, c.ssm_num_k_heads,
                    c.ssm_num_v_heads, c.ConvHistoryElements(), stream_);
-  if (conv_restored)
-    *conv_restored = conv;
   return Check(hipGetLastError(), "state commit", error_msg);
 }
 

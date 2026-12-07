@@ -1,6 +1,7 @@
 // The forward pass: Run (graph capture and replay), Forward and its
 // per-layer body, speculative commit and rollback, and output-head replay.
 
+#include "src/core/text/batch_rows.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
@@ -67,294 +68,6 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       [&](hipError_t status, const char* what) {
         return Check(status, what, error_msg);
       });
-}
-
-bool Executor::ForwardImpl(Session& session,
-                           std::span<const std::int32_t> tokens,
-                           std::uint32_t n_logits, float* logits,
-                           ForwardMode mode, std::string* error_msg,
-                           PrefillCheckpoint* checkpoint,
-                           std::span<const std::int32_t> next,
-                           float* score_logits) {
-  DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
-  const bool scoring = score_logits != nullptr;
-  const bool speculative = mode == ForwardMode::kVerify;
-  PrefillPhase phase(mode == ForwardMode::kPrefill);
-  selected_logits_ = nullptr;
-  wide_rows_ = 0;
-  const Config& c = config();
-  const auto n = static_cast<std::uint32_t>(tokens.size());
-  if (checkpoint && (mode != ForwardMode::kPrefill ||
-                     checkpoint->source != &session || checkpoint->tokens > n ||
-                     checkpoint->state->position_ !=
-                         session.position_ + checkpoint->tokens)) {
-    AssignError(error_msg, "prefill checkpoint does not match this pass");
-    return false;
-  }
-  // A prompt pass wider than max_batch runs on the wide scratch set, which
-  // only AcquireWidePasses() maps (upstream #1265).
-  const bool wide_pass = n > options_.max_batch;
-  if (n == 0 || n > pass_rows() ||
-      (wide_pass && (mode != ForwardMode::kPrefill || scoring)) ||
-      (speculative && n > options_.max_speculative)) {
-    AssignError(error_msg, "token batch is empty or exceeds the batch limit");
-    return false;
-  }
-  // Declared before every guard that drains the stream on failure, so the
-  // narrow set returns only after this pass's work is done or drained;
-  // ReleaseWidePasses() leaves the set mapped while wide rows are active.
-  struct WidePassScope {
-    Executor* executor;
-    bool wide;
-    ~WidePassScope() {
-      if (wide) {
-        executor->UseRows(executor->narrow_s_, executor->narrow_extras_,
-                          executor->options_.max_batch);
-      }
-    }
-  } wide_scope{this, wide_pass};
-  if (wide_pass) {
-    UseRows(wide_s_, wide_extras_, wide_pass_rows_);
-  }
-  if (n_logits > n ||
-      n_logits > (scoring ? max_score_rows() : options_.max_logit_rows)) {
-    AssignError(error_msg, "requested logit rows exceed the batch or limit");
-    return false;
-  }
-  if (session.owner_ != this || session.position_ + n > session.max_context_) {
-    AssignError(error_msg, "session context is full");
-    return false;
-  }
-  for (auto t : tokens) {
-    if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
-      AssignError(error_msg, "token out of range");
-      return false;
-    }
-  }
-  const std::uint32_t start_pos = session.position_;
-  if (!session.CheckCancellation(error_msg))
-    return false;
-  if ((session.kvarn_ || session.kv_pool_) && checkpoint) {
-    AssignError(error_msg,
-                "KVarN or shared KV sessions take no in-pass checkpoints");
-    return false;
-  }
-  if (session.mtp_enabled_ && prefill_phase &&
-      session.mtp_.position != start_pos) {
-    AssignError(error_msg,
-                "MTP must consume the preceding frontier before prefill");
-    return false;
-  }
-  // A pending batch nobody rolled back is kept whole before anything
-  // reuses its records or rollback rows.
-  if (!CommitPendingSpeculation(session, error_msg))
-    return false;
-  if (speculative && !EnsureRollback(session, n - 1, error_msg))
-    return false;
-  // Failed eager/captured work can still be reading pinned inputs. Drain it
-  // before another request reuses those buffers; successful forwards already
-  // synchronize below and need no additional wait.
-  struct PinnedInputGuard {
-    hipStream_t stream;
-    bool completed{false};
-    ~PinnedInputGuard() {
-      if (!completed)
-        (void)hipStreamSynchronize(stream);
-    }
-  } pinned_inputs{stream_};
-  // A decode pass chains its recurrent state (GdnChainWords, FN-F item 6);
-  // every other pass reads the states as they are, so the chain is stored
-  // first (ordered on the stream before this pass).
-  const bool chain = gdn_chain_enabled_ && !prefill_phase &&
-                     checkpoint == nullptr && n <= kRecurrentTileRows &&
-                     !scoring;
-  if (!chain && !MaterializeGdn(session, error_msg, MaterializeOn::kStream))
-    return false;
-  if (chain) {
-    const std::lock_guard lock(session.chain_.mutex);
-    if (session.chain_.broken) {
-      AssignError(error_msg,
-                  "a failed decode pass left the recurrent state inconsistent");
-      return false;
-    }
-  }
-  session.EnsureKvRows(start_pos + n);
-  // Start the disk rows before protecting checkpoint rows, which can commit
-  // device pages: layer 0 alone cannot hide the whole read.
-  if (session.continuation_hooks_) {
-    const auto end =
-        session.position_ + static_cast<std::uint32_t>(tokens.size());
-    session.continuation_hooks_->BeforeWrite(
-        false, session.position_, end, session.blocks_,
-        PooledBlocksAt(c, end, session.blocks_).after);
-  }
-  if (session.kvarn_ && !PlanKvarn(session, start_pos, n, error_msg))
-    return false;
-  const auto ngram = session.ngram_;
-  if (c.ple_layer >= 0) {
-    if (ngram_ == nullptr) {
-      AssignError(error_msg, "n-gram table is not open");
-      return false;
-    }
-    if (!PleFetch(session, tokens, speculative, error_msg)) {
-      // PleFetch hashed the window forward before its read failed. The
-      // session is untouched (its epoch has not moved) and may be retried.
-      session.ngram_ = ngram;
-      return false;
-    }
-  }
-  try {
-    session.PreserveSnapshots(session.position_, session.mtp_.position);
-  } catch (...) {
-    // The forward never ran; leave the n-gram window where it was.
-    (void)WaitPle(nullptr);
-    session.ngram_ = ngram;
-    throw;
-  }
-  ++session.mutation_epoch_;
-  session.spec_base_ = start_pos;
-  session.segmented_speculation_ = false;
-  session.spec_tokens_ = speculative ? n : 0;
-  // Everything the launched work reads from the host sits in pinned
-  // buffers the graph nodes point at: tokens, the control block (positions
-  // the kernels read on the device) and the n-gram rows.
-  std::copy(tokens.begin(), tokens.end(), tokens_host_);
-  control_host_->position = start_pos;
-  control_host_->blocks = session.blocks_;
-  control_host_->mtp_position = session.mtp_.position;
-  control_host_->mtp_blocks = session.mtp_.blocks;
-  control_host_->hidden_row = -1;
-  // The chain words this pass uploads with its control (only this pass reads
-  // them). The pass stores the replayed state first (a flush) when its rows
-  // would take the chain past kGdnChainRows; its rows go to the slots after
-  // the chain.
-  bool flush = false;
-  std::uint32_t first_slot = 0;
-  if (chain) {
-    const std::lock_guard lock(session.chain_.mutex);
-    flush = session.chain_.rows + n > kGdnChainRows;
-    first_slot = (session.chain_.start + session.chain_.rows) % kGdnChainSlots;
-    control_host_->gdn_chain = {session.chain_.start, session.chain_.rows,
-                                flush ? 1U : 0U, session.chain_.round};
-  } else {
-    control_host_->gdn_chain = {};
-  }
-  const auto* chain_words = chain ? &session.control_->gdn_chain : nullptr;
-  // A chained pass that fails or throws may have flushed or appended in
-  // some layers only: the session refuses chained passes and readers until
-  // a reset or restore drops the chain.
-  struct ChainFailure {
-    const Session& session;
-    bool armed;
-    ~ChainFailure() {
-      if (armed) {
-        const std::lock_guard lock(session.chain_.mutex);
-        session.chain_.broken = true;
-      }
-    }
-  } chain_failure{session, chain};
-  // Sparse selection only changes the result once a query can see more
-  // than the token budget; every layer of this model shares one ratio.
-  const auto pooled = PooledBlocksAt(c, start_pos + n, session.blocks_);
-  const bool sparse = pooled.sparse;
-  const std::uint32_t complete = pooled.complete;
-  const std::uint32_t pool_grid = pooled.pool;
-  // Decode-sized batches replay as graphs; a pooling backlog (the first
-  // batch past the budget) needs the wider eager grid.
-  const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = !diagnostics_active_ && !prefill_phase && n <= kVecBatch &&
-                     pool_grid <= graph_pool_grid &&
-                     session.position_ >= session.VisionLayout().PrefixLength();
-  const std::uint64_t key =
-      static_cast<std::uint64_t>(n) |
-      (static_cast<std::uint64_t>(n_logits) << 16) |
-      (static_cast<std::uint64_t>(speculative) << 32) |
-      (static_cast<std::uint64_t>(sparse) << 33) |
-      (std::uint64_t{logits != nullptr} << 34) |
-      (std::uint64_t{scoring} << 36) |
-      (std::uint64_t{(!scoring && Detects(session))} << 38) |
-      (std::uint64_t{chain} << 39);
-  // PLE first consumes the disk rows at its injection layer. Queue the
-  // preceding layers before waiting, including on captured graph replay.
-  // Both pieces use the same stream and arithmetic as the unsplit graph.
-  const std::uint32_t first_layer =
-      graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
-  if (first_layer > 0) {
-    const auto prefix = [&] {
-      return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                         graph_pool_grid, 0, first_layer, chain_words,
-                         error_msg, nullptr, false, score_logits);
-    };
-    constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
-    if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
-      return false;
-    }
-  }
-  const auto body = [&] {
-    return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
-                       sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, chain_words, error_msg,
-                       checkpoint, graph, score_logits, next);
-  };
-  // The prefix is already queued. Wait once before the suffix so recording
-  // its graph can reuse these pinned rows while the eager pass executes.
-  if (graph && ple_pending_ && !WaitPle(error_msg)) {
-    return false;
-  }
-  dflash_tap_rows_ = 0;
-  if (!Run(session, key, graph, body, error_msg)) {
-    return false;
-  }
-  if (session.dflash_taps_ && dflash_taps_ != nullptr) {
-    // ForwardBody captured the pass's last rows (also on graph replay).
-    dflash_tap_rows_ = std::min(n, options_.dflash_rows);
-    dflash_tap_first_ = n - dflash_tap_rows_;
-  }
-  if (chain) {
-    // The rows now follow the chain (after the flushed state's, if any);
-    // their slots' FP16 roundings are this pass's: one after its last row.
-    const std::lock_guard lock(session.chain_.mutex);
-    if (flush) {
-      session.chain_.start = first_slot;
-      session.chain_.rows = 0;
-    }
-    session.chain_.rows += n;
-    session.chain_.round = (session.chain_.round & ~ChainSlots(first_slot, n)) |
-                           1U << ((first_slot + n - 1) % kGdnChainSlots);
-    session.chain_.speculative = speculative;
-    chain_failure.armed = false;
-  }
-  if (n_logits > 0 && logits != nullptr) {
-    std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
-                logits);
-  }
-  // The pass downloaded its detector scores with its logits: a prefill pass
-  // scores its last row, any other pass every row.
-  if (!scoring && Detects(session)) {
-    const bool prefill = mode == ForwardMode::kPrefill;
-    KeepDetectorScores(session, 0, prefill ? 1 : n,
-                       prefill ? start_pos + n - 1 : start_pos, prefill);
-  }
-
-  session.position_ += n;
-  if (diagnostics_active_ && speculative)
-    cycle_diagnostics_.verify_rows += n;
-  if (sparse) {
-    session.blocks_ = complete;
-  }
-  if (session.kvarn_ && !FinishKvarn(session, error_msg))
-    return false;
-  if (session.mtp_enabled_ && prefill_phase && n > 1) {
-    // Every successor except the last one is already known. Consume it while
-    // the trunk residual is still in shared scratch. MtpBody reads that
-    // residual into xn before reusing res for the predictor output.
-    PrefillPhase draft_phase(false);
-    if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
-                    s_.res))
-      return false;
-  }
-  pinned_inputs.completed = true;
-  return true;
 }
 
 bool Executor::EnsureScoreBuffers(std::string* error_msg) {
@@ -493,10 +206,101 @@ struct Executor::TrunkCall {
   PrefillCheckpoint* checkpoint;
   std::span<const std::int32_t> next;
   std::string* error_msg;
+  bool download_logits;
+  float* score_logits;
   const Config& c = e.config();
   const std::vector<DeviceLayer>& layers = e.model_->layers();
   HcNorm xn_input{};
   HcMixed mixed{};
+  LoraPassScope lora{e, session};
+
+  bool Input() {
+    if (!Check(hipMemcpyAsync(session.control_, e.control_host_,
+                              sizeof(Session::Control), hipMemcpyHostToDevice,
+                              e.stream_),
+               "control upload", error_msg) ||
+        !Check(hipMemcpyAsync(e.s_.tokens, e.tokens_host_,
+                              n * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                              e.stream_),
+               "token upload", error_msg)) {
+      return false;
+    }
+    EmbedTokens(e.model_->token_embd().data,
+                SmallType(e.model_->token_embd().type), e.s_.tokens, e.s_.res,
+                n, c.hidden_size, c.hc_count, e.stream_);
+    session.vision_input_.Inject(e.s_.res, start_pos, n, c.hidden_size,
+                                 c.hc_count, e.stream_);
+    return true;
+  }
+
+  bool Output() {
+    if (checkpoint) {
+      if (checkpoint->hidden_rows != 0 &&
+          !Check(
+              hipMemcpyAsync(checkpoint->state->mtp_.target_hidden,
+                             e.s_.res + std::size_t{checkpoint->tokens -
+                                                    checkpoint->hidden_rows} *
+                                            c.HcDim(),
+                             std::size_t{checkpoint->hidden_rows} * c.HcDim() *
+                                 sizeof(float),
+                             hipMemcpyDeviceToDevice, e.stream_),
+              "checkpoint hidden rows", error_msg))
+        return false;
+      PrefillPhase head_phase(false);
+      if (!e.HcMix(e.model_->hc_head(),
+                   e.s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(),
+                   e.s_.mixed, nullptr, 1, error_msg, false, false, {}, nullptr,
+                   {}, &mixed) ||
+          !e.Dense({e.stream_, e.exl3_, nullptr, mixed}, e.model_->output(),
+                   e.s_.mixed, e.s_.logits, 1, error_msg) ||
+          !e.HeadLora(session, e.s_.mixed, e.s_.logits, 1, error_msg) ||
+          !Check(hipMemcpyAsync(checkpoint->logits.data(), e.s_.logits,
+                                std::size_t{c.vocab_size} * sizeof(float),
+                                hipMemcpyDeviceToHost, e.stream_),
+                 "checkpoint logits", error_msg))
+        return false;
+    }
+    // Prefill catches up immediately from shared scratch. Only the short tail
+    // needed across calls belongs to this session.
+    const auto kept = std::min(
+        checkpoint && checkpoint->tokens < n ? n - checkpoint->tokens : n,
+        e.options_.max_speculative);
+    if (session.mtp_enabled_ &&
+        !Check(hipMemcpyAsync(
+                   session.mtp_.target_hidden,
+                   e.s_.res + static_cast<std::size_t>(n - kept) * c.HcDim(),
+                   static_cast<std::size_t>(kept) * c.HcDim() * sizeof(float),
+                   hipMemcpyDeviceToDevice, e.stream_),
+               "hidden keep", error_msg)) {
+      return false;
+    }
+    if (n_logits > 0) {
+      PrefillPhase head_phase(false);
+      // Only the requested tail needs the head's normalization.
+      const std::size_t skip = static_cast<std::size_t>(n - n_logits);
+      const DeviceMixer& head = e.model_->hc_head();
+      float* output = score_logits ? score_logits : e.s_.logits;
+      if (!e.HcMix(head, e.s_.res + skip * c.HcDim(), e.s_.mixed, nullptr,
+                   n_logits, error_msg, false, false, {}, nullptr, {},
+                   &mixed) ||
+          !e.Dense({e.stream_, e.exl3_, nullptr, mixed}, e.model_->output(),
+                   e.s_.mixed, output, n_logits, error_msg) ||
+          !e.HeadLora(session, e.s_.mixed, output, n_logits, error_msg)) {
+        return false;
+      }
+      if (download_logits &&
+          !Check(hipMemcpyAsync(e.logits_host_, e.s_.logits,
+                                static_cast<std::size_t>(n_logits) *
+                                    c.vocab_size * sizeof(float),
+                                hipMemcpyDeviceToHost, e.stream_),
+                 "logits download", error_msg)) {
+        return false;
+      }
+    }
+    // On the same stream as the logits: the pass's own synchronization
+    // covers it.
+    return !detect || e.DownloadDetectorScores(detect_rows, error_msg);
+  }
 
   template<bool recurrent>
   bool Mix(const core::plan::BoundLaunch& op) {
@@ -644,132 +448,446 @@ struct Executor::TrunkCall {
   }
 };
 
+struct Executor::PrefixCommit {
+  Executor& e;
+  Session& session;
+  unsigned keep, rows;
+  bool chained;
+  std::string* error;
+
+  float* logits{};
+
+  bool InvalidPrefix() const {
+    AssignError(error, "rollback outside the pending speculative batch");
+    return false;
+  }
+  bool Prepare() {
+    // A chained batch's rows are the chain's last n: drop the rejected ones
+    // (no state write) before the hook below, whose captures may read the
+    // states, and mark the kept prefix's end for the FP16 rounding.
+    {
+      const std::lock_guard lock(session.chain_.mutex);
+      // A failed or cancelled wide pass left mixed per-layer states
+      // (ForwardWide): nothing can be committed from them.
+      if (session.chain_.broken) {
+        AssignError(
+            error,
+            "a failed decode pass left the recurrent state inconsistent");
+        return false;
+      }
+      chained = std::exchange(session.chain_.speculative, false);
+      if (chained) {
+        if (session.chain_.rows < rows) {
+          session.chain_.broken = true;
+          AssignError(error, "chained rollback outside its pass");
+          return false;
+        }
+        const std::uint32_t first =
+            (session.chain_.start + session.chain_.rows - rows) %
+            kGdnChainSlots;
+        session.chain_.rows -= rows - keep;
+        session.chain_.round |= 1U << ((first + keep - 1) % kGdnChainSlots);
+        // No record of this batch exists to commit later, whatever happens
+        // below.
+        session.spec_tokens_ = 0;
+      }
+    }
+    return true;
+  }
+  void Protect(std::uint32_t end) const {
+    if (session.continuation_hooks_)
+      session.continuation_hooks_->BeforeWrite(
+          false, end, session.position_,
+          std::min(session.blocks_, end / e.config().compress_ratio),
+          session.blocks_);
+  }
+  bool Finish() const {
+    const auto& c = e.config();
+    if (logits &&
+        !Check(
+            hipMemcpyAsync(
+                e.logits_host_,
+                e.VerificationLogits() + std::size_t{keep - 1} * c.vocab_size,
+                c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, e.stream_),
+            "frontier download", error))
+      return false;
+    if (keep == rows && !logits)
+      return rows <= 1 || chained ||
+             Check(hipStreamSynchronize(e.stream_), "rollback commit", error);
+    if (!Check(hipStreamSynchronize(e.stream_), "rollback", error))
+      return false;
+    if (logits)
+      std::copy_n(e.logits_host_, c.vocab_size, logits);
+    if (keep < rows)
+      session.blocks_ = std::min(
+          session.blocks_, (session.spec_base_ + keep) / c.compress_ratio);
+    return true;
+  }
+  void Invalidate() const {
+    const std::lock_guard lock(session.chain_.mutex);
+    session.chain_.broken = true;
+  }
+
+  bool Recurrent() const {
+    if (!chained)
+      return e.CommitGdnStates(session, keep, rows, error);
+    if (keep == rows)
+      return true;
+    const auto histories = session.GatherGdnLayers(
+        e.stream_, error, [&](auto& entry, std::size_t, const auto& l) {
+          entry.conv = l.conv_state;
+          entry.conv_src = l.conv_snapshots.rows[keep - 1];
+        });
+    if (!histories)
+      return false;
+    CopyGdnHistories(*histories, e.config().ConvHistoryElements(), e.stream_);
+    return Check(hipGetLastError(), "history rollback", error);
+  }
+
+  bool Ple() const {
+    if (keep < rows && session.ple_history_) {
+      const auto& c = e.config();
+      if (!session.segmented_speculation_ &&
+          !Check(
+              hipMemcpyAsync(
+                  session.ple_history_, session.ple_snapshots_.rows[keep - 1],
+                  std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
+                  hipMemcpyDeviceToDevice, e.stream_),
+              "PLE rollback", error))
+        return false;
+      session.ngram_ = session.ngram_snapshots_[keep - 1];
+    }
+    return true;
+  }
+};
+
 void Executor::BindTrunk() {
   using core::plan::FamilyKernel;
   auto graph = families::decoder::TrunkPlan(config().Decoder());
-  trunk_ = {graph, TrunkBindings(FamilyKernel<&TrunkCall::Mix<false>>,
-                                 FamilyKernel<&TrunkCall::Mix<true>>,
-                                 FamilyKernel<&TrunkCall::Feed>)};
   const core::plan::BlockTable packed{
       {"attention", FamilyKernel<&PackedTrunk::Mix<false>>},
       {"recurrent", FamilyKernel<&PackedTrunk::Mix<true>>},
       {"feed forward", FamilyKernel<&PackedTrunk::Feed>}};
-  packed_trunk_ = {std::move(graph), packed};
-  score_trunk_ = {
+  hip::DecoderExecutor::Programs programs;
+  programs.packed_decode = {graph, packed};
+  programs.packed_prefill = {
       families::decoder::TrunkPlan<families::decoder::FeedOutput::Deferred>(
           config().Decoder()),
       packed};
+  const core::plan::Buffer tokens{"tokens", 0, core::plan::Format::kI32},
+      control{"control", 0, core::plan::Format::kBytes}, residual{"residual"},
+      logits{"head output"};
+  // The input launch produces the residual which a bare trunk receives.
+  std::erase(graph.graph.inputs, residual);
+  graph.graph.inputs.insert(graph.graph.inputs.end(), {tokens, control});
+  graph.graph.outputs.push_back(logits);
+  graph.graph.launches.insert(graph.graph.launches.begin(),
+                              {"embed input",
+                               core::plan::Shape::PassRows(),
+                               {tokens, control},
+                               {residual}});
+  for (auto& offset : graph.boundaries)
+    if (offset != 0)
+      ++offset;
+  graph.graph.Add("output head", {residual}, {logits});
+  auto bindings = TrunkBindings(FamilyKernel<&TrunkCall::Mix<false>>,
+                                FamilyKernel<&TrunkCall::Mix<true>>,
+                                FamilyKernel<&TrunkCall::Feed>);
+  bindings.emplace("embed input", FamilyKernel<&TrunkCall::Input>);
+  bindings.emplace("output head", FamilyKernel<&TrunkCall::Output>);
+  BindSnapshotSlots(bindings);
+  bindings.at("recurrent").state.commit = [](void* frame) {
+    return static_cast<PrefixCommit*>(frame)->Recurrent();
+  };
+  bindings.at("embed input").state.commit = [](void* frame) {
+    return static_cast<PrefixCommit*>(frame)->Ple();
+  };
+  programs.sequence = {std::move(graph), bindings};
+  runtime_.Bind(std::move(programs));
 }
 
-bool Executor::ForwardBody(Session& session, std::uint32_t n,
-                           std::uint32_t n_logits, bool download_logits,
-                           bool speculative, bool sparse,
-                           std::uint32_t start_pos, std::uint32_t pool_grid,
-                           std::uint32_t first_layer, std::uint32_t end_layer,
-                           const GdnChainWords* chain_words,
-                           std::string* error_msg,
-                           PrefillCheckpoint* checkpoint, bool embeddings_ready,
-                           float* score_logits,
-                           std::span<const std::int32_t> next) {
-  const Config& c = config();
-  // The session's LoRA hooks for every row of this pass.
-  const LoraPassScope lora_scope(*this, session);
-  // Dynamic-abliteration detectors read the residual exactly where the
-  // collector does (the observer below): after the layer's last combine and
-  // any residual projection, the last row of a prefill pass, every row
-  // otherwise.
-  const bool detect = !score_logits && Detects(session);
-  const std::uint32_t detect_rows = prefill_phase ? 1 : n;
-  if (first_layer == 0) {
-    if (!Check(hipMemcpyAsync(session.control_, control_host_,
-                              sizeof(Session::Control), hipMemcpyHostToDevice,
-                              stream_),
-               "control upload", error_msg) ||
-        !Check(hipMemcpyAsync(s_.tokens, tokens_host_, n * sizeof(std::int32_t),
-                              hipMemcpyHostToDevice, stream_),
-               "token upload", error_msg)) {
+// Invocation-local bindings. The shared executor owns the sequencing and
+// captured segments; only the model knows how to stage its control words.
+struct Executor::TargetPass {
+  Executor& e;
+  Session& session;
+  std::span<const std::int32_t> tokens;
+  unsigned n_logits;
+  float* logits;
+  ForwardMode mode;
+  std::string* error_msg;
+  PrefillCheckpoint* checkpoint;
+  std::span<const std::int32_t> next;
+  float* score_logits;
+
+  const Config& c = e.config();
+  const unsigned visits = c.num_layers, start_pos = session.position_;
+  const unsigned n = static_cast<unsigned>(tokens.size());
+  const bool scoring = score_logits != nullptr,
+             speculative = mode == ForwardMode::kVerify;
+  DiagnosticPhase diagnostic{e, DiagnosticStage::kTarget};
+  PrefillPhase phase{mode == ForwardMode::kPrefill};
+  bool restore_rows{}, drain{}, invalidate_chain{};
+  bool chain{}, flush{}, sparse{}, graph{};
+  unsigned first_slot{}, complete{}, pool_rows{}, split{};
+  std::uint64_t key{};
+
+  ~TargetPass() {
+    if (invalidate_chain) {
+      const std::lock_guard lock(session.chain_.mutex);
+      session.chain_.broken = true;
+    }
+    if (drain)
+      (void)hipStreamSynchronize(e.stream_);
+    if (restore_rows)
+      e.UseRows(e.narrow_s_, e.narrow_extras_, e.options_.max_batch);
+  }
+  bool Prepare() {
+    e.selected_logits_ = nullptr;
+    e.wide_rows_ = 0;
+    if (checkpoint &&
+        (mode != ForwardMode::kPrefill || checkpoint->source != &session ||
+         checkpoint->tokens > n ||
+         checkpoint->state->position_ !=
+             session.position_ + checkpoint->tokens)) {
+      AssignError(error_msg, "prefill checkpoint does not match this pass");
       return false;
     }
-    EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
-                s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
-    session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
-                                 c.hc_count, stream_);
-  }
-  TrunkCall trunk{*this,       session,          n,         n_logits,
-                  start_pos,   pool_grid,        end_layer, sparse,
-                  speculative, embeddings_ready, detect,    detect_rows,
-                  chain_words, checkpoint,       next,      error_msg};
-  if (!runtime_.Run(trunk_.Segment(first_layer, end_layer), &trunk))
-    return false;
-  auto& mixed = trunk.mixed;
-
-  if (end_layer < c.num_layers) {
+    // A prompt pass wider than max_batch runs on the wide scratch set, which
+    // only AcquireWidePasses() maps (upstream #1265).
+    const bool wide_pass = n > e.options_.max_batch;
+    if (tokens.empty() || tokens.size() > e.pass_rows() ||
+        (wide_pass && (mode != ForwardMode::kPrefill || scoring)) ||
+        (speculative && n > e.options_.max_speculative)) {
+      AssignError(error_msg, "token batch is empty or exceeds the batch limit");
+      return false;
+    }
+    if (wide_pass) {
+      restore_rows = true;
+      e.UseRows(e.wide_s_, e.wide_extras_, e.wide_pass_rows_);
+    }
+    if (n_logits > n ||
+        n_logits > (scoring ? e.max_score_rows() : e.options_.max_logit_rows)) {
+      AssignError(error_msg, "requested logit rows exceed the batch or limit");
+      return false;
+    }
+    if (session.owner_ != &e ||
+        !core::BatchRows::FitsContext(session.position_, n,
+                                      session.max_context_)) {
+      AssignError(error_msg, "session context is full");
+      return false;
+    }
+    for (auto t : tokens) {
+      if (t < 0 || static_cast<std::uint32_t>(t) >= c.vocab_size) {
+        AssignError(error_msg, "token out of range");
+        return false;
+      }
+    }
+    if (!session.CheckCancellation(error_msg))
+      return false;
+    if ((session.kvarn_ || session.kv_pool_) && checkpoint) {
+      AssignError(error_msg,
+                  "KVarN or shared KV sessions take no in-pass checkpoints");
+      return false;
+    }
+    if (session.mtp_enabled_ && prefill_phase &&
+        session.mtp_.position != start_pos) {
+      AssignError(error_msg,
+                  "MTP must consume the preceding frontier before prefill");
+      return false;
+    }
+    // A pending batch nobody rolled back is kept whole before anything
+    // reuses its records or rollback rows.
+    if (!e.CommitPendingSpeculation(session, error_msg))
+      return false;
+    if (speculative && !e.EnsureRollback(session, n - 1, error_msg))
+      return false;
+    // Failed eager/captured work can still be reading pinned inputs. Drain it
+    // before another request reuses those buffers; successful forwards already
+    // synchronize below and need no additional wait.
+    drain = true;
+    // A decode pass chains its recurrent state (GdnChainWords, FN-F item 6);
+    // every other pass reads the states as they are, so the chain is stored
+    // first (ordered on the stream before this pass).
+    chain = e.gdn_chain_enabled_ && !prefill_phase && checkpoint == nullptr &&
+            n <= kRecurrentTileRows && !scoring;
+    if (!chain && !e.MaterializeGdn(session, error_msg, MaterializeOn::kStream))
+      return false;
+    if (chain) {
+      const std::lock_guard lock(session.chain_.mutex);
+      if (session.chain_.broken) {
+        AssignError(
+            error_msg,
+            "a failed decode pass left the recurrent state inconsistent");
+        return false;
+      }
+    }
+    session.BeforeAppend(false, n);
+    if (session.kvarn_ && !e.PlanKvarn(session, start_pos, n, error_msg))
+      return false;
+    const auto ngram = session.ngram_;
+    if (c.ple_layer >= 0) {
+      if (e.ngram_ == nullptr) {
+        AssignError(error_msg, "n-gram table is not open");
+        return false;
+      }
+      if (!e.PleFetch(session, tokens, speculative, error_msg)) {
+        // e.PleFetch hashed the window forward before its read failed. The
+        // session is untouched (its epoch has not moved) and may be retried.
+        session.ngram_ = ngram;
+        return false;
+      }
+    }
+    try {
+      session.PreserveSnapshots(session.position_, session.mtp_.position);
+    } catch (...) {
+      // The forward never ran; leave the n-gram window where it was.
+      (void)e.WaitPle(nullptr);
+      session.ngram_ = ngram;
+      throw;
+    }
+    session.BeginTarget(speculative ? n : 0);
+    session.StageInput(tokens, e.tokens_host_, *e.control_host_);
+    // The chain words this pass uploads with its control (only this pass reads
+    // them). The pass stores the replayed state first (a flush) when its rows
+    // would take the chain past kGdnChainRows; its rows go to the slots after
+    // the chain.
+    if (chain) {
+      const std::lock_guard lock(session.chain_.mutex);
+      flush = session.chain_.rows + n > kGdnChainRows;
+      first_slot =
+          (session.chain_.start + session.chain_.rows) % kGdnChainSlots;
+      e.control_host_->gdn_chain = {session.chain_.start, session.chain_.rows,
+                                    flush ? 1U : 0U, session.chain_.round};
+    }
+    invalidate_chain = chain;
+    // Sparse selection only changes the result once a query can see more
+    // than the token budget; every layer of this model shares one ratio.
+    const auto pooled = PooledBlocksAt(c, start_pos + n, session.blocks_);
+    sparse = pooled.sparse;
+    complete = pooled.complete;
+    const std::uint32_t pool_grid = pooled.pool;
+    // Decode-sized batches replay as graphs; a pooling backlog (the first
+    // batch past the budget) needs the wider eager grid.
+    const std::uint32_t graph_pool_grid =
+        n / std::max(c.compress_ratio, 1u) + 1;
+    graph = !e.diagnostics_active_ && !prefill_phase && n <= kVecBatch &&
+            pool_grid <= graph_pool_grid &&
+            session.position_ >= session.VisionLayout().PrefixLength();
+    pool_rows = graph ? graph_pool_grid : pool_grid;
+    key = static_cast<std::uint64_t>(n) |
+          (static_cast<std::uint64_t>(n_logits) << 16) |
+          (static_cast<std::uint64_t>(speculative) << 32) |
+          (static_cast<std::uint64_t>(sparse) << 33) |
+          (std::uint64_t{logits != nullptr} << 34) |
+          (std::uint64_t{scoring} << 36) |
+          (std::uint64_t{(!scoring && e.Detects(session))} << 38) |
+          (std::uint64_t{chain} << 39);
+    // PLE first consumes the disk rows at its injection layer. Queue the
+    // preceding layers before waiting, including on captured graph replay.
+    // Both pieces use the same stream and arithmetic as the unsplit graph.
+    split =
+        graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
     return true;
   }
-  if (checkpoint) {
-    if (checkpoint->hidden_rows != 0 &&
-        !Check(hipMemcpyAsync(checkpoint->state->mtp_.target_hidden,
-                              s_.res + std::size_t{checkpoint->tokens -
-                                                   checkpoint->hidden_rows} *
-                                           c.HcDim(),
-                              std::size_t{checkpoint->hidden_rows} * c.HcDim() *
-                                  sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
-               "checkpoint hidden rows", error_msg))
-      return false;
-    PrefillPhase head_phase(false);
-    if (!HcMix(model_->hc_head(),
-               s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(),
-               s_.mixed, nullptr, 1, error_msg, false, false, {}, nullptr, {},
-               &mixed) ||
-        !Dense({stream_, exl3_, nullptr, mixed}, model_->output(), s_.mixed,
-               s_.logits, 1, error_msg) ||
-        !HeadLora(session, s_.mixed, s_.logits, 1, error_msg) ||
-        !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
-                              std::size_t{c.vocab_size} * sizeof(float),
-                              hipMemcpyDeviceToHost, stream_),
-               "checkpoint logits", error_msg))
-      return false;
+
+  TrunkCall Bind(unsigned end, bool prefix) const {
+    return {e,
+            session,
+            n,
+            prefix ? 0U : n_logits,
+            start_pos,
+            pool_rows,
+            end,
+            sparse,
+            speculative,
+            graph && !prefix,
+            !scoring && e.Detects(session),
+            prefill_phase ? 1U : n,
+            chain ? &session.control_->gdn_chain : nullptr,
+            prefix ? nullptr : checkpoint,
+            prefix ? std::span<const std::int32_t>{} : next,
+            error_msg,
+            !prefix && logits,
+            score_logits};
   }
-  // Prefill catches up immediately from shared scratch. Only the short tail
-  // needed across calls belongs to this session.
-  const auto kept = std::min(
-      checkpoint && checkpoint->tokens < n ? n - checkpoint->tokens : n,
-      options_.max_speculative);
-  if (session.mtp_enabled_ &&
-      !Check(hipMemcpyAsync(
-                 session.mtp_.target_hidden,
-                 s_.res + static_cast<std::size_t>(n - kept) * c.HcDim(),
-                 static_cast<std::size_t>(kept) * c.HcDim() * sizeof(float),
-                 hipMemcpyDeviceToDevice, stream_),
-             "hidden keep", error_msg)) {
-    return false;
+
+  bool Record(bool prefix, const std::function<bool()>& body) const {
+    constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
+    return e.Run(session, prefix ? key | kPrefixKey : key, graph, body,
+                 error_msg, !prefix);
   }
-  if (n_logits > 0) {
-    PrefillPhase head_phase(false);
-    // Only the requested tail needs the head's normalization.
-    const std::size_t skip = static_cast<std::size_t>(n - n_logits);
-    const DeviceMixer& head = model_->hc_head();
-    float* output = score_logits ? score_logits : s_.logits;
-    if (!HcMix(head, s_.res + skip * c.HcDim(), s_.mixed, nullptr, n_logits,
-               error_msg, false, false, {}, nullptr, {}, &mixed) ||
-        !Dense({stream_, exl3_, nullptr, mixed}, model_->output(), s_.mixed,
-               output, n_logits, error_msg) ||
-        !HeadLora(session, s_.mixed, output, n_logits, error_msg)) {
+  bool AwaitInputs() const {
+    if (graph && e.ple_pending_ && !e.WaitPle(error_msg))
       return false;
+    e.dflash_tap_rows_ = 0;
+    return true;
+  }
+  bool Complete() {
+    if (session.dflash_taps_ && e.dflash_taps_ != nullptr) {
+      // The trunk captured the pass's last rows (also on graph replay).
+      e.dflash_tap_rows_ = std::min(n, e.options_.dflash_rows);
+      e.dflash_tap_first_ = n - e.dflash_tap_rows_;
     }
-    if (download_logits &&
-        !Check(hipMemcpyAsync(logits_host_, s_.logits,
-                              static_cast<std::size_t>(n_logits) *
-                                  c.vocab_size * sizeof(float),
-                              hipMemcpyDeviceToHost, stream_),
-               "logits download", error_msg)) {
-      return false;
+    if (chain) {
+      // The rows now follow the chain (after the flushed state's, if any);
+      // their slots' FP16 roundings are this pass's: one after its last row.
+      const std::lock_guard lock(session.chain_.mutex);
+      if (flush) {
+        session.chain_.start = first_slot;
+        session.chain_.rows = 0;
+      }
+      session.chain_.rows += n;
+      session.chain_.round =
+          (session.chain_.round & ~ChainSlots(first_slot, n)) |
+          1U << ((first_slot + n - 1) % kGdnChainSlots);
+      session.chain_.speculative = speculative;
+      invalidate_chain = false;
     }
+    if (n_logits > 0 && logits != nullptr) {
+      std::copy_n(e.logits_host_,
+                  static_cast<std::size_t>(n_logits) * c.vocab_size, logits);
+    }
+    // The pass downloaded its detector scores with its logits: a prefill pass
+    // scores its last row, any other pass every row.
+    if (!scoring && e.Detects(session)) {
+      const bool prefill = mode == ForwardMode::kPrefill;
+      e.KeepDetectorScores(session, 0, prefill ? 1 : n,
+                           prefill ? start_pos + n - 1 : start_pos, prefill);
+    }
+
+    session.position_ += n;
+    if (e.diagnostics_active_ && speculative)
+      e.cycle_diagnostics_.verify_rows += n;
+    if (sparse) {
+      session.blocks_ = complete;
+    }
+    if (session.kvarn_ && !e.FinishKvarn(session, error_msg))
+      return false;
+    if (session.mtp_enabled_ && prefill_phase && n > 1) {
+      // Every successor except the last one is already known. Consume it while
+      // the trunk residual is still in shared scratch. MtpBody reads that
+      // residual into xn before reusing res for the predictor output.
+      PrefillPhase draft_phase(false);
+      if (!e.MtpForward(session, tokens.subspan(1), 0, {.kv_only = true},
+                        error_msg, e.s_.res))
+        return false;
+    }
+    drain = false;
+    return true;
   }
-  // On the same stream as the logits: the pass's own synchronization
-  // covers it.
-  return !detect || DownloadDetectorScores(detect_rows, error_msg);
+};
+
+bool Executor::ForwardImpl(Session& session,
+                           std::span<const std::int32_t> tokens,
+                           std::uint32_t n_logits, float* logits,
+                           ForwardMode mode, std::string* error_msg,
+                           PrefillCheckpoint* checkpoint,
+                           std::span<const std::int32_t> next,
+                           float* score_logits) {
+  TargetPass pass{*this, session,   tokens,     n_logits, logits,
+                  mode,  error_msg, checkpoint, next,     score_logits};
+  return runtime_.RunSequence(pass);
 }
 
 bool Executor::CommitPendingSpeculation(Session& session,
@@ -789,7 +907,10 @@ bool Executor::CommitPendingSpeculation(Session& session,
       return false;
     }
   }
-  if (CommitGdnStates(session, n, n, error_msg))
+  if (!n)
+    return true;
+  PrefixCommit commit{*this, session, n, n, false, error_msg};
+  if (runtime_.programs().sequence.CommitState(&commit))
     return true;
   const std::lock_guard lock(session.chain_.mutex);
   session.chain_.broken = true;
@@ -798,147 +919,13 @@ bool Executor::CommitPendingSpeculation(Session& session,
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
                         std::string* error_msg, float* logits) {
-  const Config& c = config();
-  const std::uint32_t n = session.spec_tokens_;
-  if (n == 0 || keep == 0 || keep > n) {
-    AssignError(error_msg, "rollback outside the pending speculative batch");
+  if (session.owner_ != this) {
+    AssignError(error_msg, "session belongs to another executor");
     return false;
   }
-  // A chained batch's rows are the chain's last n: drop the rejected ones
-  // (no state write) before the hook below, whose captures may read the
-  // states, and mark the kept prefix's end for the FP16 rounding.
-  bool chained = false;
-  {
-    const std::lock_guard lock(session.chain_.mutex);
-    // A failed or cancelled wide pass left mixed per-layer states
-    // (ForwardWide): nothing can be committed from them.
-    if (session.chain_.broken) {
-      AssignError(error_msg,
-                  "a failed decode pass left the recurrent state inconsistent");
-      return false;
-    }
-    chained = std::exchange(session.chain_.speculative, false);
-    if (chained) {
-      if (session.chain_.rows < n) {
-        session.chain_.broken = true;
-        AssignError(error_msg, "chained rollback outside its pass");
-        return false;
-      }
-      const std::uint32_t first =
-          (session.chain_.start + session.chain_.rows - n) % kGdnChainSlots;
-      session.chain_.rows -= n - keep;
-      session.chain_.round |= 1U << ((first + keep - 1) % kGdnChainSlots);
-      // No record of this batch exists to commit later, whatever happens
-      // below.
-      session.spec_tokens_ = 0;
-    }
-  }
-  const auto commit = [&]() -> bool {
-    if (session.continuation_hooks_ && keep < n) {
-      const auto end = session.spec_base_ + keep;
-      session.continuation_hooks_->BeforeWrite(
-          false, end, session.position_,
-          std::min(session.blocks_, end / c.compress_ratio), session.blocks_);
-    }
-    session.spec_tokens_ = 0;
-    // The batch left each recurrent state at its value before the batch:
-    // commit the kept prefix, accepted in full or not. A chained batch's kept
-    // rows stay in the chain; only the kept history is copied back, in one
-    // launch.
-    bool conv_restored = false;
-    if (chained) {
-      if (keep < n) {
-        const auto histories = session.GatherGdnLayers(
-            stream_, error_msg, [&](auto& entry, std::size_t, const auto& l) {
-              entry.conv = l.conv_state;
-              entry.conv_src = l.conv_snapshots.rows[keep - 1];
-            });
-        if (!histories)
-          return false;
-        CopyGdnHistories(*histories, c.ConvHistoryElements(), stream_);
-        conv_restored = true;
-        if (!Check(hipGetLastError(), "history rollback", error_msg))
-          return false;
-      }
-    } else if (!CommitGdnStates(session, keep, n, error_msg, &conv_restored)) {
-      return false;
-    }
-    if (logits != nullptr &&
-        !Check(
-            hipMemcpyAsync(
-                logits_host_,
-                VerificationLogits() +
-                    static_cast<std::size_t>(keep - 1) * c.vocab_size,
-                c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_),
-            "frontier download", error_msg)) {
-      return false;
-    }
-    // Snapshot and continuation captures copy the states on other streams:
-    // settle the commit first.
-    // (A chained batch queued nothing; captures apply the chain themselves.)
-    if (keep == n && logits == nullptr) {
-      return n <= 1 || chained ||
-             Check(hipStreamSynchronize(stream_), "rollback commit", error_msg);
-    }
-    if (keep < n) {
-      const std::size_t conv_elems = c.ConvHistoryElements();
-      const std::size_t slot = keep - 1;
-      // A wide batch's convolution and PLE histories were cut back with its
-      // recurrent states (RollbackWide); the batched commit may have copied
-      // the convolution histories as well.
-      const bool wide = session.segmented_speculation_;
-      for (auto& l : session.linear_) {
-        if (l.state == nullptr || wide || conv_restored) {
-          continue;
-        }
-        if (!Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[slot],
-                                  conv_elems * sizeof(float),
-                                  hipMemcpyDeviceToDevice, stream_),
-                   "conv rollback", error_msg)) {
-          return false;
-        }
-      }
-      if (session.ple_history_ != nullptr) {
-        const std::size_t hist =
-            static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
-        if (!wide &&
-            !Check(hipMemcpyAsync(
-                       session.ple_history_, session.ple_snapshots_.rows[slot],
-                       hist * sizeof(float), hipMemcpyDeviceToDevice, stream_),
-                   "PLE rollback", error_msg)) {
-          return false;
-        }
-        session.ngram_ = session.ngram_snapshots_[slot];
-      }
-      session.position_ = session.spec_base_ + keep;
-      // Pooled block keys past the kept prefix are stale; they are rebuilt
-      // from the raw keys when needed.
-      session.blocks_ =
-          c.compress_ratio == 0
-              ? 0
-              : std::min(session.blocks_, session.position_ / c.compress_ratio);
-    }
-    if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
-      return false;
-    }
-    if (logits != nullptr) {
-      std::copy_n(logits_host_, c.vocab_size, logits);
-    }
-    return true;
-  };
-  const auto invalidate = [&] {
-    const std::lock_guard lock(session.chain_.mutex);
-    session.chain_.broken = true;
-  };
-  try {
-    if (commit())
-      return true;
-  } catch (...) {
-    invalidate();
-    throw;
-  }
-  invalidate();
-  return false;
+  PrefixCommit slots{*this, session,   keep,  session.spec_tokens_,
+                     false, error_msg, logits};
+  return session.CommitPrefix(runtime_.programs().sequence, keep, slots);
 }
 
 bool Executor::ReplayOutputHead(std::uint32_t batch_rows,

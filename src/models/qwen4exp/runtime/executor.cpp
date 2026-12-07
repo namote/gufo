@@ -10,7 +10,7 @@
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
-#include "src/models/qwen4exp/runtime/executor_snapshot.hpp"
+#include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -54,6 +54,32 @@ Session::~Session() {
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
+}
+
+void Session::BeforeAppend(bool draft, std::uint32_t rows) {
+  const auto first = draft ? mtp_.position : position_;
+  const auto blocks = draft ? mtp_.blocks : blocks_;
+  const auto end = first + rows;
+  EnsureKvRows(end);
+  if (continuation_hooks_)
+    continuation_hooks_->BeforeWrite(
+        draft, first, end, blocks,
+        PooledBlocksAt(owner_->config(), end, blocks).after);
+}
+
+void Session::RestoreFrontier(std::uint32_t position, std::uint32_t blocks,
+                              std::uint32_t draft, std::uint32_t draft_blocks,
+                              bool residual, const NgramHistory& ngram) {
+  if (kvarn_) {
+    kvarn_tail_ = KvarnTailAt(position);
+    kvarn_pass_ = {};
+  }
+  RestorePosition(position);
+  blocks_ = blocks;
+  mtp_.position = draft;
+  mtp_.blocks = draft_blocks;
+  mtp_.residual_valid = residual;
+  ngram_ = ngram;
 }
 
 void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
@@ -929,7 +955,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         !std::is_sorted(options.dflash_layers.begin(),
                         options.dflash_layers.end()) ||
         options.dflash_layers.back() + 1 >= c.num_layers) {
-      // The last layer's rows may be skipped (ForwardBody `skipped`).
+      // The last layer's rows may be skipped (TrunkCall::Feed).
       AssignError(error_msg, "invalid DFlash-2 tap layers");
       return nullptr;
     }
@@ -1637,7 +1663,7 @@ std::unique_ptr<Session> Executor::CreateSession(
   TrunkState bindings{
       *this,   *s,           tables,     layout,           kv,
       kv_rows, kernel_table, fp16_layer, attention_layers, error_msg};
-  if (!trunk_.PlaceState(&bindings))
+  if (!runtime_.programs().sequence.PlaceState(&bindings))
     return nullptr;
   if (c.ple_layer >= 0) {
     const std::size_t hist =

@@ -35,6 +35,16 @@ public:
   DecoderExecutor& operator=(const DecoderExecutor&) = delete;
   ~DecoderExecutor() { Close(); }
 
+  // Bound at load. A segment changes the row bindings, while a packed
+  // prefill may defer the residual across visits and needs its own program.
+  struct Programs {
+    core::plan::BlockProgram sequence, packed_decode, packed_prefill;
+  };
+  void Bind(Programs programs) {
+    programs_ = std::make_unique<const Programs>(std::move(programs));
+  }
+  const Programs& programs() const { return *programs_; }
+
   hipStream_t stream{};
   SideLane projection, prefetch;
 
@@ -52,6 +62,7 @@ public:
   }
   // Open, Close and Swap require exclusive use of the execution domain.
   hipError_t Close() noexcept {
+    programs_.reset();
     snapshot_memory_.reset();
     transfers_.reset();
     projection.Reset();
@@ -65,6 +76,7 @@ public:
         (void)hipStreamSynchronize(lane);
   }
   void Swap(DecoderExecutor& other) noexcept {
+    programs_.swap(other.programs_);
     std::swap(stream, other.stream);
     projection.Swap(other.projection);
     prefetch.Swap(other.prefetch);
@@ -113,6 +125,39 @@ public:
                                               hipGetErrorString(status));
                    return true;
                  });
+  }
+
+  // Host inputs and state advance once per request. Each recording gets
+  // fresh operand bindings; replay does not repeat the host preparation.
+  bool RunSequence(auto& pass) const {
+    if (!pass.Prepare())
+      return false;
+    const auto submit = [&](unsigned first, unsigned end, bool prefix) {
+      const auto ops = programs().sequence.Segment(first, end);
+      return pass.Record(prefix, [&] {
+        auto frame = pass.Bind(end, prefix);
+        return Run(ops, &frame);
+      });
+    };
+    return (!pass.split || submit(0, pass.split, true)) && pass.AwaitInputs() &&
+           submit(pass.split, pass.visits, false) && pass.Complete();
+  }
+
+  // Each segment borrows a different view of the row workspace. Drain its
+  // pending reads before returning that workspace to the next submission.
+  bool RunPacked(auto& live, const auto& base, auto&& work,
+                 auto&& check) const {
+    bool ok;
+    try {
+      ok = work();
+    } catch (...) {
+      (void)hipStreamSynchronize(stream);
+      live = base;
+      throw;
+    }
+    const auto status = hipStreamSynchronize(stream);
+    live = base;
+    return ok && check(status);
   }
 
   template<typename CaptureFn>
@@ -230,6 +275,7 @@ public:
   }
 
 private:
+  std::unique_ptr<const Programs> programs_;
   std::shared_ptr<SnapshotStreams> SnapshotStreamsLocked() const {
     if (!transfers_)
       transfers_ = std::make_shared<SnapshotStreams>();

@@ -399,27 +399,9 @@ const ContinuationComponent& ContinuationAdapter::Component(
 }
 void* ContinuationAdapter::RowData(
     State& state, const ContinuationComponent& component) const {
-  auto& native = state.CaptureState();
-  switch (component.part) {
-    case ContinuationPart::kTokens:
-      return state.session->tokens_.data();
-    case ContinuationPart::kKvarnRecords:
-      return native.attention_[component.layer].kvarn_records;
-    case ContinuationPart::kKey:
-      return native.attention_[component.layer].k_cache;
-    case ContinuationPart::kValue:
-      return native.attention_[component.layer].v_cache;
-    case ContinuationPart::kPooledKeys:
-      return native.attention_[component.layer].block_k;
-    case ContinuationPart::kDraftKey:
-      return native.mtp_.k_cache;
-    case ContinuationPart::kDraftValue:
-      return native.mtp_.v_cache;
-    case ContinuationPart::kDraftPooledKeys:
-      return native.mtp_.block_k;
-    default:
-      throw std::invalid_argument("component has no append rows");
-  }
+  if (component.part == ContinuationPart::kTokens)
+    return state.session->tokens_.data();
+  return state.CaptureState().SlotData(component.part, component.layer);
 }
 
 Rows ContinuationAdapter::BlockRows(
@@ -547,20 +529,16 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       add(state.metadata.data(), bytes, true);
       break;
     case ContinuationPart::kConvolution:
-      add(native.linear_[component.layer].conv_state, bytes);
-      break;
     case ContinuationPart::kRecurrent:
-      add(native.linear_[component.layer].state, bytes);
-      break;
     case ContinuationPart::kPleHistory:
-      add(native.ple_history_, bytes);
+      add(native.SlotData(component.part, component.layer), bytes);
       break;
     case ContinuationPart::kDraftResidual:
       if (loading || native.mtp_.residual_valid)
-        add(native.mtp_.h, bytes);
+        add(native.SlotData(component.part, component.layer), bytes);
       break;
     case ContinuationPart::kKeptHidden:
-      add(native.mtp_.target_hidden,
+      add(native.SlotData(component.part, component.layer),
           loading ? bytes
                   : std::size_t{state.checkpoint ? state.checkpoint->hidden_rows
                                                  : session.KeptHiddenRows()} *
@@ -571,11 +549,8 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto target =
           loading ? state.expected.front().valid_rows : native.position_;
       const auto width = std::size_t{model_->config().AttentionKvDim()} * 2;
-      auto& attention = native.attention_[component.layer];
-      auto* base = reinterpret_cast<std::byte*>(
-          component.part == ContinuationPart::kKvarnKeyTail
-              ? attention.kvarn_k
-              : attention.kvarn_v);
+      auto* base = static_cast<std::byte*>(
+          native.SlotData(component.part, component.layer));
       const auto sink = std::min<Rows>(target, hip::kKvarnSinkTokens);
       add(base, sink * width);
       // The FP16 rows of the frontier's cell (a prompt chunk continuing it
@@ -613,14 +588,14 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto& c = model_->config();
       const auto begin = blocks * c.compress_ratio;
       const auto rows = position - begin;
-      const auto physical = begin & (native.index_capacity_ - 1);
-      const auto tail = std::min(rows, native.index_capacity_ - physical);
-      const auto width = std::size_t{c.indexer_head_dim} * sizeof(float);
-      auto* pointer = reinterpret_cast<std::byte*>(
-          draft ? native.mtp_.index_k
-                : native.attention_[component.layer].index_k);
-      add(pointer + physical * width, tail * width);
-      add(pointer, (rows - tail) * width, false, tail * width);
+      auto* keys =
+          static_cast<float*>(native.SlotData(component.part, component.layer));
+      native.VisitIndexRows(
+          keys, begin, rows, c.indexer_head_dim,
+          [&](void* data, std::size_t offset, std::size_t count) {
+            add(data, count, false, offset);
+            return true;
+          });
       break;
     }
     default:
@@ -1045,20 +1020,9 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
   } catch (...) {
     return false;
   }
-  if (native.kvarn_) {
-    // Records reach the group floor; the ring holds FP16 rows from the
-    // frontier's cell start (PrivateRegion).
-    native.kvarn_tail_ = KvarnTailAt(metadata.target);
-    native.kvarn_pass_ = {};
-  }
-  native.position_ = metadata.target;
-  native.blocks_ = metadata.blocks;
-  native.mtp_.position = metadata.draft;
-  native.mtp_.blocks = metadata.draft_blocks;
-  native.mtp_.residual_valid = metadata.residual_valid;
-  native.ngram_ = metadata.ngram;
-  native.spec_base_ = metadata.target;
-  native.spec_tokens_ = 0;
+  native.RestoreFrontier(metadata.target, metadata.blocks, metadata.draft,
+                         metadata.draft_blocks, metadata.residual_valid != 0,
+                         metadata.ngram);
   native.frontier_.lineage.reset();
   session.hidden_base_ = metadata.hidden_base;
   session.draft_length_ = policy;
