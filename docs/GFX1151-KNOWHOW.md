@@ -51,6 +51,17 @@ wave. Packed SiLU output retains the 32-channel cooperative tile. All
 three keep one launch per projection. The calibrated read ceiling is
 240 GB/s. Candidate bandwidth, decode speed and end-to-end quality
 require a GPU run.
+The same trace shows 973 ms for expert products and 10 ms for expert
+packing at the baseline versus 1,129 ms for the products after the
+refactor. Each trace has 13,056 expert product launches. The shared
+Q4_K/Q5_K packed gate/up dots now reuse a 16-byte strip across both
+nibbles, as the F32 input dots already did. Q6_K rows reuse their 16-byte
+low and high strips across segments two apart. This covers the F32 down
+products and changes the order of their F32 reduction. The prequantized
+Q4_K and Q5_K indexed kernels stay scratch-free, with VGPRs 28→32 and
+33→40. The Q6_K F32 indexed instantiations stay scratch-free, with VGPRs
+48→48 and 50→53. Candidate expert and 27B decode times are unmeasured.
+
 
 ## Shared EXL3 projections (2026-12-07)
 

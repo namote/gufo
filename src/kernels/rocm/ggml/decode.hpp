@@ -417,6 +417,68 @@ __device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
   DecodeAffineSub16<SharedScales>(block, sb32, low, high, out);
 }
 
+template<class Block, class Apply>
+__device__ inline void ForAffineStrips(const void* row, unsigned k,
+                                       unsigned lane, Apply apply) {
+  const auto* blocks = static_cast<const Block*>(row);
+  // Two K16 fragments (32 elements apart) share the same packed strip.
+  const unsigned strips = k / kQ4KBlockSize * (kQ4KBlockSize / 32);
+  for (unsigned strip = lane; strip < strips; strip += 32) {
+    const auto& block = blocks[strip / 8];
+    const unsigned sub = strip % 8, segment = (sub / 2) * 2;
+    std::uint32_t low[4], high[4];
+    LoadQuantWords16(block.qs + sub * 16, low);
+    if constexpr (std::is_same_v<Block, Q5KBlock>)
+      LoadQuantWords16(block.qh + (sub % 2) * 16, high);
+    const unsigned first = strip * 2 - sub % 2;
+    QuantSub16 weight;
+#pragma unroll 1
+    for (unsigned half = 0; half < 2; ++half) {
+      DecodeAffineSub16<false>(block, segment + half, low, high, weight);
+      apply(weight, first + half * 2);
+    }
+  }
+}
+
+__device__ inline void DecodeQ6Sub16(const Q6KBlock& block, unsigned sub16,
+                                     const std::uint32_t (&low)[4],
+                                     const std::uint32_t (&high)[4],
+                                     QuantSub16& out) {
+  const unsigned segment = sub16 / 2 % 4;
+  const unsigned low_shift = segment / 2 * 4, high_shift = segment * 2;
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto lo = (low[i] >> low_shift) & 0x0F0F0F0FU;
+    const auto hi = (high[i] >> high_shift) & 0x03030303U;
+    out.w[i] = SubBytes(lo | (hi << 4), 0x20202020U);
+  }
+  out.scale = __half2float(block.d) * float(block.scales[sub16]);
+  out.offset = 0;
+}
+
+template<class Apply>
+__device__ inline void ForQ6Strips(const void* row, unsigned k, unsigned lane,
+                                   Apply apply) {
+  const auto* blocks = static_cast<const Q6KBlock*>(row);
+  const unsigned strips = k / kQ6KBlockSize * (kQ6KBlockSize / 32);
+  for (unsigned strip = lane; strip < strips; strip += 32) {
+    const auto& block = blocks[strip / 8];
+    const unsigned sub = strip % 8;
+    std::uint32_t low[4], high[4];
+    LoadQuantWords16(block.ql + sub * 16, low);
+    LoadQuantWords16(block.qh + (sub / 4 * 2 + sub % 2) * 16, high);
+    // A low strip holds segment s and s+2. The high strip holds both.
+    const unsigned first = sub / 4 * 8 + sub % 4;
+    QuantSub16 weight;
+#pragma unroll 1
+    for (unsigned half = 0; half < 2; ++half) {
+      const unsigned j = first + half * 4;
+      DecodeQ6Sub16(block, j, low, high, weight);
+      apply(weight, strip / 8 * 16 + j);
+    }
+  }
+}
+
 template<bool SharedScales = false, class Format>
 __device__ inline void DecodeQuantSub16(Format type,
                                         const void* __restrict__ row,
@@ -456,28 +518,13 @@ __device__ inline void DecodeQuantSub16(Format type,
       return;
     case core::GgmlType::kQ6_K: {
       const auto& blk = static_cast<const Q6KBlock*>(row)[sub16 / 16];
-      const std::size_t sb32 = (sub16 / 2) % 8;
-      const std::size_t half = sb32 / 4;
-      const std::size_t segment = sb32 % 4;
-      const std::size_t lane0 = (sub16 % 2) * 16;
-      const std::size_t ql_base =
-          (half * 64) + (((segment & 1U) != 0U) ? 32 : 0);
-      const unsigned ql_shift = (segment >= 2) ? 4U : 0U;
-      const unsigned qh_shift = 2U * static_cast<unsigned>(segment);
-      std::uint32_t low_bits[4];
-      std::uint32_t high_bits[4];
-      LoadQuantWords16(blk.ql + ql_base + lane0, low_bits);
-      LoadQuantWords16(blk.qh + (half * 32) + lane0, high_bits);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const std::uint32_t low = (low_bits[i] >> ql_shift) & 0x0F0F0F0FU;
-        const std::uint32_t high = (high_bits[i] >> qh_shift) & 0x03030303U;
-        // Each byte is 0..63 here, so the biased subtract lands in [-32, 31].
-        out.w[i] = SubBytes(low | (high << 4U), 0x20202020U);
-      }
-      const std::size_t scale_index = (half * 8) + (segment * 2) + (sub16 % 2);
-      out.scale =
-          __half2float(blk.d) * static_cast<float>(blk.scales[scale_index]);
+      const unsigned half = sub16 / 8 % 2;
+      const unsigned segment = sub16 / 2 % 2;
+      const unsigned lane0 = (sub16 % 2) * 16;
+      std::uint32_t low[4], high[4];
+      LoadQuantWords16(blk.ql + half * 64 + segment * 32 + lane0, low);
+      LoadQuantWords16(blk.qh + half * 32 + lane0, high);
+      DecodeQ6Sub16(blk, sub16 % 16, low, high, out);
       return;
     }
     case core::GgmlType::kQ3_K: {
@@ -626,25 +673,14 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
     } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
       using Block =
           std::conditional_t<Type == GgmlType::kQ4_K, Q4KBlock, Q5KBlock>;
-      const auto* blocks = reinterpret_cast<const Block*>(row);
-      // Each lane consumes both nibbles of one 16-byte strip. Its two
-      // logical segments are 32 elements apart and have independent scales.
-      const unsigned strips = (k / kQ4KBlockSize) * (kQ4KBlockSize / 32);
-      for (unsigned strip = lane; strip < strips; strip += 32) {
-        const auto& block = blocks[strip / 8];
-        const unsigned sub = strip % 8, sb32 = (sub / 2) * 2;
-        std::uint32_t low[4], high[4];
-        LoadQuantWords16(block.qs + sub * 16, low);
-        if constexpr (Type == GgmlType::kQ5_K)
-          LoadQuantWords16(block.qh + (sub % 2) * 16, high);
-        const X* input = x + (strip * 2 - sub % 2) * 16;
-        QuantSub16 weight;
-#pragma unroll 1
-        for (unsigned half = 0; half < 2; ++half) {
-          DecodeAffineSub16<false>(block, sb32 + half, low, high, weight);
-          sum += Sub16Dot<true>(weight, input + half * 32);
-        }
-      }
+      ForAffineStrips<Block>(row, k, lane,
+                             [&](const QuantSub16& weight, unsigned j) {
+                               sum += Sub16Dot<true>(weight, x + j * 16);
+                             });
+    } else if constexpr (Type == GgmlType::kQ6_K) {
+      ForQ6Strips(row, k, lane, [&](const QuantSub16& weight, unsigned j) {
+        sum += Sub16Dot<false>(weight, x + j * 16);
+      });
     } else {
       constexpr unsigned block = QuantBlockQK(Type);
       const unsigned subs = (k / block) * (block / 16);

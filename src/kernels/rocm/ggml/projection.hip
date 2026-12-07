@@ -34,7 +34,7 @@ struct PackedRows {
                        unsigned token, std::size_t ldx) const {
     const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
-    if (type == Type::kQ8_0) {
+    if constexpr (Format{} == Type::kQ8_0) {
       float sums[1];
       w8a8::PackedRowDot(static_cast<const Q8_0Block*>(w) + row * (k / 32),
                          w8a8::PackedInput{x, stride}, token, 1, k / 32, sums);
@@ -44,22 +44,29 @@ struct PackedRows {
         static_cast<const uint8_t*>(w) + row * QuantRowBytes(type, k);
     const auto* input = x + std::size_t(token) * stride;
     float result = 0;
-    for (unsigned j = lane; j < k / 16; j += 32) {
-      QuantSub16 weight;
-      DecodeQuantSub16(type, weights, j, weight);
+    const auto add = [&](const QuantSub16& weight, unsigned j) {
       const auto& block = input[j / 2];
       Words v;
       __builtin_memcpy(&v, block.qs + (j % 2) * 16, sizeof(v));
-      int dot = 0;
-#pragma unroll
-      for (int n = 0; n < 4; ++n)
-        dot =
-            __builtin_amdgcn_sudot4(true, weight.w[n], true, v[n], dot, false);
+      const int dot = w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v);
       result += (weight.scale * __low2float(block.ds)) * dot;
       // Affine GGML formats share their minimum across both K16 halves.
       // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
       if (j % 2 == 0 && weight.offset != 0)
         result -= weight.offset * __high2float(block.ds);
+    };
+    if constexpr (Format{} == Type::kQ4_K) {
+      ForAffineStrips<Q4KBlock>(weights, k, lane, add);
+    } else if constexpr (Format{} == Type::kQ5_K) {
+      ForAffineStrips<Q5KBlock>(weights, k, lane, add);
+    } else if constexpr (Format{} == Type::kQ6_K) {
+      ForQ6Strips(weights, k, lane, add);
+    } else {
+      for (unsigned j = lane; j < k / 16; j += 32) {
+        QuantSub16 weight;
+        DecodeQuantSub16(type, weights, j, weight);
+        add(weight, j);
+      }
     }
     for (int d = 16; d; d /= 2)
       result += XorLane(result, d);
