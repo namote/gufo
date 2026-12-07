@@ -7075,3 +7075,24 @@ Serial decode trace (P=16, N=64, Flash-Next, whole trace, after preflight):
 Kept 10m: narrow-row wave K split took EXL3 RowGemm 753 → 586 ms, HC combine
 91 → 77 ms, native F16 depth binding HalfPrefill 339 → 306 ms; EXL3 tg32
 26.6 → 28.3 tok/s (base 28.0).
+
+### 10n Routed F16 affine byte conversion
+
+The GGUF pp2048 trace against `1700ab736` reports 462 → 534 ms
+for Q4_K gate/up and 287 → 357 ms for Q5_1 down. The existing
+routed tile already reads four contiguous activation strips per token
+and exchanges one F32 K-quant coefficient between half-waves. Packing
+those coefficients to half would change the arithmetic. For example,
+d = dmin = 2048, scale = minimum = 63, and code = 1 cancel exactly in
+F32. Both coefficients overflow in half.
+
+The shared decoder converts the unsigned code bytes directly to F32,
+removing the intermediate half representation while keeping the affine
+evaluation and final FP16 rounding. The launch and K16 accumulation
+order are unchanged. Pinned 128-row Q4_K pair code is 27,952 → 27,400
+bytes and Q5_1 down to float is 16,064 → 15,908 bytes. VGPRs, LDS and
+zero scratch are unchanged, and all routed Q8_0 code bodies match.
+The host routed check matched the independently dequantized F32
+sums with half-rounded operands exactly and passed the cancellation
+case. The format control and correctness still need the matched GPU
+pass. Projected saving is 8 ms in the serial pp2048 trace.
