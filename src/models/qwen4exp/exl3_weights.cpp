@@ -10,6 +10,7 @@
 #include "src/core/mapped_safetensors.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/quant/exl3/packed_sidecar.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
 
@@ -121,7 +122,7 @@ struct Binder {
           Fail("missing calibrated HC " + std::string(original.name));
         auto ref = original;
         ref.data = tensor->data;
-        ref.type = core::GgmlType::kQ8_0;
+        ref.type = kHcSidecarFormat;
         ref.safetensors = false;
         // A separate immutable mapping owns this buffer; it is not a shard
         // offset inside the original model's upload stager.
@@ -341,10 +342,35 @@ std::uint32_t Exl3VHeadDestination(std::uint32_t index, std::uint32_t dim,
       ex::TiledVHeadIndex(index, dim, c.ssm_num_k_heads, c.ssm_num_v_heads));
 }
 
+void PrepareExl3HcQ8(Exl3Storage& storage, const Config& config,
+                     const std::filesystem::path& model) {
+  std::vector<quant::exl3::SidecarMatrix> matrices;
+  const auto add = [&](const std::string& prefix) {
+    matrices.push_back({prefix + ".input_mix_weight_down.weight",
+                        config.hc_low_rank, config.HcDim()});
+    matrices.push_back({prefix + ".input_mix_weight_up.weight", config.HcDim(),
+                        config.hc_low_rank});
+  };
+  for (std::uint32_t i = 0; i < config.num_layers; ++i) {
+    const auto prefix = "model.language_model.layers." + std::to_string(i);
+    add(prefix + ".attn_hyper_connection");
+    add(prefix + ".mlp_hyper_connection");
+  }
+  add("model.language_model.hyper_connection_mixer");
+  if (config.nextn_layers) {
+    add("mtp.layers.0.attn_hyper_connection");
+    add("mtp.layers.0.mlp_hyper_connection");
+    add("mtp.hyper_connection_mixer");
+  }
+  storage.hc_q8 = quant::exl3::OpenPackedSidecar(
+      model, "hc_q8", "gufo.flash-next.hc-q8.v1", storage.checkpoint.get(),
+      matrices, kHcSidecarFormat);
+}
+
 void ApplyExl3HcMode(Exl3Storage& storage, const Config& config,
                      const std::filesystem::path& model, HcMode mode) {
   storage.hc_q8.reset();
-  if (mode != HcMode::kQ8Calibrated)
+  if (!HcModeSpecFor(mode).sidecar)
     return;
   // Never fall back to another mode: an absent or invalid sidecar fails.
   try {

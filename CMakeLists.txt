@@ -327,6 +327,7 @@ add_library(gufo_core STATIC
   src/core/quant/rotation.cpp
   src/core/quant/exl3/format.cpp
   src/core/quant/exl3/checkpoint.cpp
+  src/core/quant/exl3/packed_sidecar.cpp
   src/core/quant/exl3/coverage.cpp
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})

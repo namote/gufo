@@ -227,8 +227,11 @@ void CheckPinned(const qfn::Config& c, const char* name) {
   const std::uint32_t hc_dim = c.HcDim();
   const std::uint32_t qkv = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
   // Config-level fields, as the former RoutePolicyFor computed them.
-  Require(p.fused_hc_mixer, tag + "fused HC mixer");
-  Require(p.hc_projection && sr.hc_down_deep_f16,
+  Require(route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+          tag + "fused HC mixer");
+  Require(route::HcFusedProjectionSupported(c.hc_count, c.hidden_size,
+                                            c.hc_low_rank) &&
+              sr.hc_down_deep_f16,
           tag + "four-stream HC projections");
   Require(sr.hc_down_silu_q8 ==
               (r > 0 && r % 32 == 0 && hc_dim > 0 && hc_dim % 32 == 0),
@@ -294,8 +297,11 @@ void CheckFlashNext() {
               2 * c.AttentionQDim() + 2 * c.AttentionKvDim() == 13312 &&
               c.SsmConvChannels() + c.SsmValueDim() == 16384,
           "Flash-Next tensor shapes");
-  Require(p.fused_hc_mixer, "Flash-Next fused HC mixer (2560/320)");
-  Require(p.hc_projection, "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
+  Require(route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+          "Flash-Next fused HC mixer (2560/320)");
+  Require(route::HcFusedProjectionSupported(c.hc_count, c.hidden_size,
+                                            c.hc_low_rank),
+          "Flash-Next HcDownF16Gemm + HcMixF16Gemm");
   Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
           "Flash-Next 320 x 10240 decode HC down kernels");
 
@@ -317,8 +323,11 @@ void CheckQwen4() {
               c.SsmConvChannels() + c.SsmValueDim() == 12288 &&
               c.SsmValueDim() == 4096,
           "Qwen4 tensor shapes");
-  Require(p.fused_hc_mixer, "Qwen4 fused HC mixer (2048/256)");
-  Require(p.hc_projection, "Qwen4 fused HC projection with the 32-tile mixer");
+  Require(route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+          "Qwen4 fused HC mixer (2048/256)");
+  Require(route::HcFusedProjectionSupported(c.hc_count, c.hidden_size,
+                                            c.hc_low_rank),
+          "Qwen4 fused HC projection with the 32-tile mixer");
   Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
           "256 x 8192 uses the shared Q8 epilogue");
   Require(sr.attention_qkv_epilogue, "Qwen4 16-head QKV epilogue");
@@ -365,12 +374,15 @@ void CheckSynthetic() {
     // Generic kernels: legal shapes take them.
     Require(route::HcDownF16Tiles(384, 12288),
             "rank 384 x K 12288 HC down is whole 64-row tiles");
-    Require(p.hc_projection, "48 up tiles: eight-tile groups");
+    Require(route::HcFusedProjectionSupported(c.hc_count, c.hidden_size,
+                                              c.hc_low_rank),
+            "48 up tiles: eight-tile groups");
     Require(sr.ssm_out_half,
             "3072-row SSM out: twelve tiles in groups of four");
 
     // Fixed-dimension instances: none for these dimensions.
-    Require(!p.fused_hc_mixer, "no fused decode mixer for 3072 / 384");
+    Require(!route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+            "no fused decode mixer for 3072 / 384");
     Require(sr.hc_down_deep_f16 && sr.hc_down_silu_q8,
             "aligned 384 x 12288 uses the shared Q8 epilogue");
     Require(sr.attention_qkv_epilogue, "32-head QKV epilogue");
@@ -392,9 +404,12 @@ void CheckSynthetic() {
     Require(sr.ssm_fused_conv, "8192-channel SSM conv at K 3072");
     Require(p.wmma_prefill == route::WmmaPrefill::kGroup8,
             "16-head WMMA prefill at hidden 3072");
-    Require(p.hc_projection && sr.ssm_out_half,
+    Require(route::HcFusedProjectionSupported(c.hc_count, c.hidden_size,
+                                              c.hc_low_rank) &&
+                sr.ssm_out_half,
             "generic HC pair and SSM out at hidden 3072");
-    Require(!p.fused_hc_mixer, "fused decode mixer exceeds its register row");
+    Require(!route::FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank),
+            "fused decode mixer exceeds its register row");
   }
   Require(route::FusedHcMixer(4, 1536, 224) &&
               !route::FusedHcMixer(4, 1535, 224) &&

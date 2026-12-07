@@ -1108,12 +1108,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
   }
-  // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
-  // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
-  // a Q8_0 down projection.
-  e->wide_mixer_ = route::HcWideMixerGeometry(c.hc_count, c.hidden_size) &&
-                   !model.layers().empty() &&
-                   model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   // Draft selection and verification scratch: the MTP head's and every
   // drafter's verification (GreedyMtpPredictions, SampledMtpCandidates).
   if (e->verifies_drafts()) {

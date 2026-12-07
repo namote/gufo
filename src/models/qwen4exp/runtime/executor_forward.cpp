@@ -368,7 +368,8 @@ struct Executor::TrunkCall : TargetOperands {
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
-      const auto ffn = e.FfnRoutesFor(l, rows, next_mixer);
+      const auto ffn =
+          e.FfnRoutesFor(l, rows, next_norm, next_mixer != nullptr);
       const std::uint16_t* shared_rotated = nullptr;
       MoeOutput moe_output{};
       const auto norm = [&] {

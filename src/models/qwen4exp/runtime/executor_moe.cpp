@@ -544,15 +544,15 @@ struct Executor::MoeRun {
 };
 
 Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
-                                           const DeviceMixer* next) const {
+                                           const DeviceMixer* next,
+                                           bool adjacent) const {
   const auto& layer = lora_pass_.plans->moe->layers[LayerIndex(l)];
   const bool defer = layer.defer_wmma && ExpertMatrixRows(rows);
+  const bool wide = WideMixer(next) && MatrixRows(rows);
   const bool half =
-      defer && layer.half_mix && prefill_phase && rows <= scratch_rows_;
-  return {wide_mixer_ && MatrixRows(rows)
-              ? defer
-              : layer.exl3 && layer.exl3_chunk.empty(),
-          half, layer.exl3 ? prefill_phase : next && FusedMixer(*next, rows)};
+      wide && defer && layer.half_mix && prefill_phase && rows <= scratch_rows_;
+  return {wide ? defer : layer.exl3 && layer.exl3_chunk.empty(), half,
+          layer.exl3 ? prefill_phase : adjacent && FusedMixer(*next, rows)};
 }
 
 void Executor::PrepareMoePlans() {

@@ -74,6 +74,7 @@ struct DeviceTensor {
   }
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
+  [[nodiscard]] bool has_rows() const noexcept { return data && !exl3; }
   [[nodiscard]] const float* f32() const noexcept {
     return static_cast<const float*>(data);
   }

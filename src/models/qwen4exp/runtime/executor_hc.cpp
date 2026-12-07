@@ -7,6 +7,36 @@
 
 namespace decoder = gufo::families::decoder;
 namespace gufo::models::qwen4exp::rocm {
+namespace {
+namespace residual = hip::residual;
+
+struct MixKernels {
+  decltype(&HcMixQ8Fused) fused;
+  residual::WideMix<decltype(&HcDownF16Gemm), decltype(&HcMixF16Gemm)> wide;
+  decltype(&W8A8Gemm) tiled;
+  decltype(&HcDownSiluQ8_1) packed_down;
+  decltype(&HcDownSiluF16) half_down;
+  decltype(&SiluScaleQ8_1) packed_up;
+  decltype(&HcUpF16Gemm) half_gate_up;
+};
+constexpr MixKernels kMixKernels{HcMixQ8Fused,  {HcDownF16Gemm, HcMixF16Gemm},
+                                 W8A8Gemm,      HcDownSiluQ8_1,
+                                 HcDownSiluF16, SiluScaleQ8_1,
+                                 HcUpF16Gemm};
+constexpr auto kMixEntries = residual::MixEntries(kMixKernels);
+constexpr residual::MixRegistry<MixKernels> kMixRegistry(kMixEntries);
+
+residual::MixMatrix MixMatrix(const DeviceTensor& tensor) {
+  return {tensor.type, tensor.rows, tensor.cols, tensor.has_rows()};
+}
+
+template<class Member>
+auto MixKernel(residual::MixStep step, residual::MixShape shape,
+               Member member) {
+  const auto* kernels = residual::ResolveMix(kMixRegistry, step, shape);
+  return kernels ? kernels->*member : nullptr;
+}
+}  // namespace
 
 struct Executor::CombinePrograms {
   using Cache = core::plan::PlanCache<decoder::CombineLayout>;
@@ -15,15 +45,25 @@ struct Executor::CombinePrograms {
     const float* inject{};
     const void* warm{};
     std::size_t warm_bytes{};
-    bool fused{}, full_norm{};
+    decltype(&HcMixQ8Fused) fused{};
+    const decltype(kMixKernels.wide)* wide{};
+    decltype(&W8A8Gemm) tiled{}, tiled_copy{};
+    decltype(&HcDownSiluQ8_1) packed_down{};
+    decltype(&HcDownSiluF16) half_down{}, batch_half_down{};
+    decltype(&SiluScaleQ8_1) packed_up{};
+    decltype(&HcUpF16Gemm) half_gate_up{};
+    bool full_norm{};
   };
   std::map<const DeviceMixer*, Mixer> mixers;
   Cache cache;
   CombinePrograms(decoder::CombineGeometry geometry,
                   const core::plan::KernelTable& kernels)
       : cache(
-            decoder::FullNorm * 2 - 1,
-            [&](unsigned key) { return decoder::SelectCombine(geometry, key); },
+            decoder::WideMixer * 2 - 1,
+            [&](unsigned key) {
+              geometry.wide = key & decoder::WideMixer;
+              return decoder::SelectCombine(geometry, key);
+            },
             [&](decoder::CombineLayout layout) {
               return decoder::BuildCombinePlan(layout, kernels);
             }) {}
@@ -144,7 +184,6 @@ struct Executor::CombineCall {
 
 bool Executor::CombineCall::next_mixer() {
   const auto& m = *next;
-  const bool fused_inject = mixer.inject != nullptr;
   // The combine, both projections, SiLU and the epilogue in one launch, with
   // the outputs and producer-written Q8_1 rows of the separate kernels.
   HcFusedMix mix{
@@ -162,10 +201,10 @@ bool Executor::CombineCall::next_mixer() {
       static_cast<std::uint32_t>(::gufo::hip::ggml::PackedRowsBytes(
                                      1, static_cast<int>(c.hc_low_rank)) /
                                  36 * 32),
-      fused_inject ? m.inject.f32() : nullptr,
+      mixer.inject,
       s.mixed,
       s.mixed_q8_1,
-      fused_inject ? s.inject : nullptr,
+      mixer.inject ? s.inject : nullptr,
       c.hidden_size,
       c.hc_count,
       c.hc_low_rank,
@@ -182,9 +221,9 @@ bool Executor::CombineCall::next_mixer() {
     mix.moe_k = c.num_experts_used;
     mix.moe_block_out = s.block_out;
   }
-  if (!HcMixQ8Fused(e.hc_fused_state_, mix, rows, e.stream_))
+  if (!mixer.fused(e.hc_fused_state_, mix, rows, e.stream_))
     return false;
-  return m.inject.empty() || fused_inject ||
+  return m.inject.empty() || mixer.inject ||
          e.Dense({e.stream_, e.exl3_, nullptr, {.q8 = s.xn_q8_1}}, m.inject,
                  s.xn, s.inject, rows, error);
 }
@@ -206,7 +245,7 @@ void Executor::PrepareCombinePlans() {
   const auto& c = config();
   auto plans = std::make_shared<CombinePrograms>(
       decoder::CombineGeometry{
-          wide_mixer_, route::HcFourLaneCombine(c.hc_count, c.hidden_size),
+          false, route::HcFourLaneCombine(c.hc_count, c.hidden_size),
           route::HcHalfExpertCombine(c.hc_count, c.hidden_size),
           format_.fixed_width_prefill, hc_down_q8_,
           UnpaddedQ8(c.HcDim()) && c.hidden_size % 32 == 0},
@@ -214,30 +253,63 @@ void Executor::PrepareCombinePlans() {
   auto add = [&](const DeviceMixer& m, const DeviceTensor& warm) {
     auto& binding = plans->mixers[&m];
     binding.gamma = m.norm.f32();
-    binding.inject = InjectWeights(m);
+    binding.inject = residual::MixReadsFloatInject(MixMatrix(m.inject))
+                         ? m.inject.f32()
+                         : nullptr;
+    const residual::MixShape shape{c.hc_count, c.hidden_size, c.hc_low_rank,
+                                   MixMatrix(m.down), MixMatrix(m.up)};
+    auto copy = shape;
+    copy.down = MixMatrix(m.down_q8);
+    using S = residual::MixStep;
+    binding.tiled = MixKernel(S::kTiledDown, shape, &MixKernels::tiled);
+    binding.tiled_copy = MixKernel(S::kTiledDown, copy, &MixKernels::tiled);
     binding.full_norm = (!m.inject.empty() && !binding.inject) ||
-                        (hc_down_q8_ && m.down_q8.empty());
+                        (hc_down_q8_ && !binding.tiled_copy);
+    if (const auto* kernels =
+            residual::ResolveMix(kMixRegistry, S::kWide, shape))
+      binding.wide = &kernels->wide;
+    binding.packed_up = MixKernel(S::kPackedUp, shape, &MixKernels::packed_up);
+    binding.half_gate_up =
+        MixKernel(S::kHalfGateUp, shape, &MixKernels::half_gate_up);
+    if (format_.decode_mixer_copies) {
+      binding.packed_down =
+          MixKernel(S::kPackedDown, copy, &MixKernels::packed_down);
+      binding.half_down =
+          MixKernel(S::kHalfDown, shape, &MixKernels::half_down);
+      binding.batch_half_down =
+          MixKernel(S::kBatchHalfDown, shape, &MixKernels::half_down);
+    }
+    if (hc_fused_state_ && format_.fused_decode_kernels)
+      binding.fused = MixKernel(S::kFused, shape, &MixKernels::fused);
     if (!warm.empty() &&
         reinterpret_cast<std::uintptr_t>(warm.data) % 16 == 0) {
       binding.warm = warm.data;
       binding.warm_bytes = std::min(kMixNextBytes, WeightBytes(warm)) / 16 * 16;
     }
-    binding.fused = hc_fused_state_ && format_.fused_decode_kernels &&
-                    routes_.fused_hc_mixer && UnpaddedQ8(c.HcDim()) &&
-                    UnpaddedQ8(c.hidden_size) && !m.down.exl3 &&
-                    m.down.type == GgmlType::kQ8_0 &&
-                    m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
-                    !m.up.exl3 && m.up.type == GgmlType::kQ8_0 &&
-                    m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
   };
   for (const auto& l : model_->layers()) {
     add(l.hc_attn, l.linear ? (l.ssm_in.empty() ? l.ssm_qkv : l.ssm_in)
                             : (l.attn_qkv.empty() ? l.attn_q : l.attn_qkv));
     add(l.hc_ffn, l.router);
   }
-  if (model_->has_mtp())
-    add(model_->mtp().hc_ffn, model_->mtp().router);
+  add(model_->hc_head(), {});
+  if (model_->has_mtp()) {
+    const auto& mtp = model_->mtp();
+    add(mtp.hc_attn, {});
+    add(mtp.hc_ffn, mtp.router);
+    add(mtp.nextn_head, {});
+  }
+  wide_mixer_ = std::ranges::any_of(model_->layers(), [&](const auto& layer) {
+    return plans->mixers.at(&layer.hc_attn).tiled ||
+           plans->mixers.at(&layer.hc_ffn).tiled;
+  });
   combine_plans_ = std::move(plans);
+}
+
+bool Executor::WideMixer(const DeviceMixer* next) const {
+  const auto& c = config();
+  return residual::HcWideMixerGeometry(c.hc_count, c.hidden_size) &&
+         (next ? bool(combine_plans_->mixers.at(next).tiled) : wide_mixer_);
 }
 
 bool Executor::FusedMixer(const DeviceMixer& m, unsigned rows) const {
@@ -264,7 +336,8 @@ bool Executor::Combine(HcNorm& output, std::string* error, float* res,
       (mixer.inject && rows >= 96 &&
        parts == HcInjectPartsVec4(c.hidden_size)) *
           decoder::InjectPartials |
-      mixer.full_norm * decoder::FullNorm;
+      mixer.full_norm * decoder::FullNorm |
+      WideMixer(next) * decoder::WideMixer;
   const auto& program = combine_plans_->cache[key];
   CombineCall call{*this,    program.layout, res,   rows,
                    ablation, next,           mixer, moe,
@@ -296,7 +369,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
       *mixed_rows = norm.mixed;
     return true;
   }
-  const bool q8_down = !wide_norm && xn_input.tiled && !m.down_q8.empty();
+  const auto& mixer = combine_plans_->mixers.at(&m);
+  const bool q8_down = !wide_norm && xn_input.tiled && mixer.tiled_copy;
   if (!norm.f32 && !xn_input.half && !xn_input.tiled) {
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
@@ -305,53 +379,33 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
   const bool extras =
       n_tokens <= scratch_rows_ && c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
-      wide_norm && n_tokens >= 96 && extras && routes_.hc_projection &&
-      m.down.type == GgmlType::kQ8_0 &&
-      route::HcDownF16Tiles(m.down.rows, m.down.cols) &&
-      m.down.rows == c.hc_low_rank && m.up.type == GgmlType::kQ8_0 &&
-      m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
-  // EXL3 decode/verify reads the Q8_0 copy the prefill W8A8 route uses:
-  // 3.4 instead of 6.6 MB per mixer and token step.
+      wide_norm && n_tokens >= 96 && extras && mixer.wide;
   const bool q8_decode_down = !q8_down && format_.decode_mixer_copies &&
                               !wide_norm && !MatrixRows(n_tokens) &&
                               !m.down_q8.empty();
-  // EXL3 decode/verify: each down block finishes its own Q8_1 group of lo
-  // (SiLU, scale, quantize) for the Q8_0 up projection: one launch fewer,
-  // the same arithmetic, no block waiting for another.
   const bool q8_decode_silu =
-      q8_decode_down && n_tokens <= kHcDecodeMaxRows &&
-      route::HcDownSiluQ8(c.hc_count, c.hc_low_rank, m.down_q8.rows,
-                          m.down_q8.cols) &&
-      m.down_q8.type == GgmlType::kQ8_0 && m.up.type == GgmlType::kQ8_0 &&
-      m.up.cols == c.hc_low_rank;
-  const bool fused_down =
-      !q8_down && !q8_decode_down && format_.decode_mixer_copies &&
-      !wide_norm && !MatrixRows(n_tokens) && m.down.type == GgmlType::kF16 &&
-      m.up.type == GgmlType::kF16 &&
-      route::HcDownSiluF16Supported(c.hc_count, c.hc_low_rank, m.down.rows,
-                                    m.down.cols);
-  // EXL3 prefill stores the HC gate as F16 (the Q8_0 up GEMM's F16-store
-  // variant), halving its write and the vectorized epilogue's read.
+      q8_decode_down && n_tokens <= kHcDecodeMaxRows && mixer.packed_down;
+  const bool fused_down = !q8_down && !q8_decode_down && !wide_norm &&
+                          !MatrixRows(n_tokens) && mixer.half_down;
   const bool half_gate = !fused_projection && format_.fixed_width_prefill &&
                          prefill_phase && !wide_norm && extras &&
-                         route::HcVec4Epilogue(c.hc_count, c.hidden_size) &&
-                         m.up.type == GgmlType::kQ8_0 && m.up.rows % 8 == 0 &&
-                         DenseF16Route(m.up, n_tokens) &&
+                         mixer.half_gate_up && DenseF16Route(m.up, n_tokens) &&
                          m.up.cols <= half_input_cols_;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
-    if (!HcDownF16Gemm(m.down.data, xn_input.tiled,
-                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens, stream_,
-                       m.down.rows, m.down.cols)) {
+    if (!mixer.wide->down(m.down.data, xn_input.tiled,
+                          reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
+                          stream_, m.down.rows, m.down.cols)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
   } else {
     if (wide_norm || q8_down) {
       const DeviceTensor& down = q8_down ? m.down_q8 : m.down;
-      if (!W8A8Gemm(down.data, xn_input.tiled, s_.lo, n_tokens, down.rows,
-                    down.cols, stream_)) {
-        AssignError(error_msg, "W8A8 mixer down projection failed");
+      const auto project = q8_down ? mixer.tiled_copy : mixer.tiled;
+      if (!project || !project(down.data, xn_input.tiled, s_.lo, n_tokens,
+                               down.rows, down.cols, stream_)) {
+        AssignError(error_msg, "tiled HC down projection failed");
         return false;
       }
     } else if (q8_decode_silu) {
@@ -359,14 +413,14 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
       if (!Quantize(stream_, xn, n_tokens, m.down_q8.cols, &q, error_msg,
                     xn_input.q8))
         return false;
-      if (!HcDownSiluQ8_1(m.down_q8.data, q.data, s_.lo,
-                          1.0F / static_cast<float>(c.hc_count), n_tokens,
-                          static_cast<std::uint32_t>(
-                              ::gufo::hip::ggml::PackedRowsBytes(
-                                  1, static_cast<int>(c.hc_low_rank)) /
-                              36 * 32),
-                          s_.lo_q8_1, stream_, m.down_q8.cols,
-                          m.down_q8.rows)) {
+      if (!mixer.packed_down(m.down_q8.data, q.data, s_.lo,
+                             1.0F / static_cast<float>(c.hc_count), n_tokens,
+                             static_cast<std::uint32_t>(
+                                 ::gufo::hip::ggml::PackedRowsBytes(
+                                     1, static_cast<int>(c.hc_low_rank)) /
+                                 36 * 32),
+                             s_.lo_q8_1, stream_, m.down_q8.cols,
+                             m.down_q8.rows)) {
         AssignError(error_msg, "fused HC down projection failed");
         return false;
       }
@@ -375,8 +429,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
                  n_tokens, error_msg))
         return false;
     } else if (fused_down) {
-      HcDownSiluF16(m.down.data, xn, s_.lo, n_tokens, stream_, m.down.rows,
-                    m.down.cols);
+      mixer.half_down(m.down.data, xn, s_.lo, n_tokens, stream_, m.down.rows,
+                      m.down.cols);
     } else if (!Dense({stream_, exl3_, nullptr, xn_input}, m.down, xn, s_.lo,
                       n_tokens, error_msg)) {
       return false;
@@ -386,10 +440,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
         ::gufo::hip::ggml::PackedRowsBytes(1, static_cast<int>(c.hc_low_rank)) /
         36 * 32);
     if (q8_decode_silu ||
-        (!MatrixRows(n_tokens) && m.up.type == GgmlType::kQ8_0 &&
-         m.up.cols == c.hc_low_rank &&
-         SiluScaleQ8_1(s_.lo, scale, n_tokens, c.hc_low_rank, lo_q8_cols,
-                       s_.lo_q8_1, stream_))) {
+        (!MatrixRows(n_tokens) && mixer.packed_up &&
+         mixer.packed_up(s_.lo, scale, n_tokens, c.hc_low_rank, lo_q8_cols,
+                         s_.lo_q8_1, stream_))) {
       const Q8Input lo{s_.lo, s_.lo_q8_1, n_tokens, c.hc_low_rank};
       if (!Dense({stream_, exl3_}, m.up, lo, s_.hc_gate, error_msg)) {
         return false;
@@ -402,9 +455,10 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
         if (diagnostics_active_)
           cycle_diagnostics_.prefill_plain_rows += n_tokens;
         PrepareHalfInput(stream_, s_.lo, n_tokens, m.up.cols);
-        if (!HcUpF16Gemm(m.up.data, static_cast<const __half*>(s_.x_half),
-                         reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                         m.up.rows, m.up.cols, stream_)) {
+        if (!mixer.half_gate_up(m.up.data,
+                                static_cast<const __half*>(s_.x_half),
+                                reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
+                                m.up.rows, m.up.cols, stream_)) {
           AssignError(error_msg, "HC up F16 GEMM failed");
           return false;
         }
@@ -414,8 +468,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
       }
     }
   }
-  const bool fused_inject =
-      inject != nullptr && !m.inject.empty() && m.inject.type == GgmlType::kF32;
+  const bool fused_inject = inject != nullptr && mixer.inject;
   // The previous combine already wrote these partials from the same norm.
   const bool inject_done = norm.inject_partials != nullptr;
   // A separate inject projection can overwrite the half workspace. Keep
@@ -429,19 +482,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
   // projections that follow.
   if (wide_norm) {
     if (fused_projection) {
-      if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
-                        xn_input.half,
-                        fused_inject && !inject_done ? m.inject.f32() : nullptr,
-                        half_only || no_f32 ? nullptr : mixed,
-                        static_cast<__half*>(s_.x_half),
-                        half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+      if (!mixer.wide->up(
+              m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
+              xn_input.half,
+              fused_inject && !inject_done ? mixer.inject : nullptr,
+              half_only || no_f32 ? nullptr : mixed,
+              static_cast<__half*>(s_.x_half), half_only ? nullptr : s_.x_q8t,
+              inject, n_tokens, c.hidden_size, c.hc_low_rank, stream_)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
     } else {
       HcMixEpilogueVec4F16(xn_input.half, s_.hc_gate,
-                           fused_inject ? m.inject.f32() : nullptr, mixed,
+                           fused_inject ? mixer.inject : nullptr, mixed,
                            extras ? static_cast<__half*>(s_.x_half) : nullptr,
                            extras ? s_.x_q8t : nullptr, inject, n_tokens,
                            c.hidden_size, stream_);
@@ -464,14 +517,13 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
         half_gate ? reinterpret_cast<const __half*>(s_.hc_gate) : nullptr;
     if (norm.scale)
       HcMixEpilogueVec4FromRes(res, m.norm.f32(), norm.scale, s_.hc_gate,
-                               fused_inject ? m.inject.f32() : nullptr, mixed,
+                               fused_inject ? mixer.inject : nullptr, mixed,
                                inject, n_tokens, c.hidden_size, stream_,
                                mixed_half, gate_half, norm.update);
     else
       half_written = HcMixEpilogueVec4(
-          xn, s_.hc_gate, fused_inject ? m.inject.f32() : nullptr, mixed,
-          inject, n_tokens, c.hidden_size, c.hc_count, stream_, mixed_half,
-          gate_half);
+          xn, s_.hc_gate, fused_inject ? mixer.inject : nullptr, mixed, inject,
+          n_tokens, c.hidden_size, c.hc_count, stream_, mixed_half, gate_half);
     if (half_written && mixed_rows)
       mixed_rows->half = mixed_half;
   } else {
@@ -483,9 +535,11 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
     // their separate rotation launch; the same rounded FP16 values.
     const auto slabs =
         rotated ? Exl3Slabs(rotate_for, n_tokens) : Exl3InputSlabs{};
-    if (HcMixEpilogue(xn, s_.hc_gate, fused_inject ? m.inject.f32() : nullptr,
+    const bool rotation_written =
+        HcMixEpilogue(xn, s_.hc_gate, fused_inject ? mixer.inject : nullptr,
                       mixed, inject, n_tokens, c.hidden_size, c.hc_count,
-                      stream_, q8 ? s_.mixed_q8_1 : nullptr, slabs))
+                      stream_, q8 ? s_.mixed_q8_1 : nullptr, slabs);
+    if (rotated && rotation_written)
       *rotated = slabs.out;
     if (q8 && mixed_rows)
       mixed_rows->q8 = s_.mixed_q8_1;
@@ -513,6 +567,94 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
                inject, n_tokens, error_msg)) {
       return false;
     }
+  }
+  return true;
+}
+
+bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
+                          float* mixed, float* inject, std::uint32_t rows,
+                          std::string* error, ConvertedRows xn,
+                          HcMixed* mixed_rows) {
+  const auto& c = config();
+  if (mixed_rows)
+    *mixed_rows = {};
+  if (!normed) {
+    xn = {};
+    RmsNormRows(res, m.norm.f32(), s_.xn, rows, c.HcDim(), c.hc_count,
+                c.rms_eps, stream_);
+  }
+  // The epilogues below also write the Q8_1 rows the following Q8_0
+  // projections read, byte-identical to ::gufo::hip::ggml::PackRows: the HC up
+  // projection's whenever it is Q8_0 (GGUF, and EXL3's q8/calibrated
+  // mixers, as HcMix does), mixed's for GGUF only (an EXL3 model's
+  // projections of mixed read FP32 or rotated rows).
+  const auto q8t_fits = [&](std::uint32_t cols) {
+    const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
+    return ::gufo::hip::ggml::PackedRowsBytes(padded, static_cast<int>(cols)) <=
+           Q8TiledBytes(scratch_rows_, model_->max_q8_cols());
+  };
+  const auto& mixer = combine_plans_->mixers.at(&m);
+  const bool q8_down = format_.decode_mixer_copies && !m.down_q8.empty();
+  const float scale = 1.0F / static_cast<float>(c.hc_count);
+  bool up_done = false;
+  if (mixer.batch_half_down && !q8_down) {
+    mixer.batch_half_down(m.down.data, s_.xn, s_.lo, rows, stream_, m.down.rows,
+                          m.down.cols);
+  } else {
+    if (!DenseBatch(q8_down ? m.down_q8 : m.down, s_.xn, s_.lo, rows, error,
+                    xn))
+      return false;
+    const std::uint32_t lo_q8_cols = static_cast<std::uint32_t>(
+        ::gufo::hip::ggml::PackedRowsBytes(1, static_cast<int>(c.hc_low_rank)) /
+        36 * 32);
+    if (mixer.packed_up) {
+      if (rows <= kDecodeRows &&
+          mixer.packed_up(s_.lo, scale, rows, c.hc_low_rank, lo_q8_cols,
+                          s_.lo_q8_1, stream_)) {
+        if (!Dense({stream_, exl3_}, m.up,
+                   Q8Input{s_.lo, s_.lo_q8_1, rows, c.hc_low_rank}, s_.hc_gate,
+                   error))
+          return false;
+        up_done = true;
+      } else if (rows > kDecodeRows && q8t_fits(c.hc_low_rank) &&
+                 mixer.packed_up(s_.lo, scale, rows, c.hc_low_rank, lo_q8_cols,
+                                 s_.x_q8t, stream_)) {
+        if (!DenseBatch(m.up, s_.lo, s_.hc_gate, rows, error, {.q8 = s_.x_q8t}))
+          return false;
+        up_done = true;
+      }
+    }
+    if (!up_done)
+      SiluScale(s_.lo, scale, std::size_t{rows} * c.hc_low_rank, stream_);
+  }
+  if (!up_done && !DenseBatch(m.up, s_.lo, s_.hc_gate, rows, error))
+    return false;
+  const bool fused_inject = inject != nullptr && mixer.inject;
+  const bool separate_inject =
+      inject != nullptr && !m.inject.empty() && !fused_inject;
+  // Keep each row's scalar epilogue/reduction independently of the total
+  // row count, including prompt replay and concatenated decode batches.
+  // A separate inject projection requantizes xn into x_q8t, so wide rows
+  // then leave mixed to its consumers' own quantization.
+  void* mixed_q8 = nullptr;
+  if (format_.batch_q8_rows && UnpaddedQ8(c.hidden_size)) {
+    if (rows <= kDecodeRows)
+      mixed_q8 = s_.mixed_q8_1;
+    else if (!separate_inject && q8t_fits(c.hidden_size))
+      mixed_q8 = s_.x_q8t;
+  }
+  HcMixEpilogue(s_.xn, s_.hc_gate, fused_inject ? mixer.inject : nullptr, mixed,
+                inject, rows, c.hidden_size, c.hc_count, stream_, mixed_q8);
+  if (mixed_rows)
+    mixed_rows->q8 = mixed_q8;
+  if (mixed_rows)
+    mixed_rows->inject_parts = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+  if (separate_inject) {
+    // Wide decode reuses the norm buffer for the up projection; narrow
+    // decode keeps it in a dedicated Q8 row slot.
+    if (!DenseBatch(m.inject, s_.xn, inject, rows, error,
+                    rows <= kDecodeRows ? xn : ConvertedRows{}))
+      return false;
   }
   return true;
 }

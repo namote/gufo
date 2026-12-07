@@ -328,16 +328,6 @@ struct Executor::MixerProjection {
                                &MixerProjection::Run<Weight, Output, true>>);
   }
 };
-namespace {
-
-/// A mixer's F32 inject weights, which its combine can apply (see Combine).
-inline const float* InjectWeights(const DeviceMixer& m) {
-  return !m.inject.empty() && m.inject.type == GgmlType::kF32 ? m.inject.f32()
-                                                              : nullptr;
-}
-
-}  // namespace
-
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_MODELS_QWEN4EXP_RUNTIME_EXECUTOR_INTERNAL_HPP_

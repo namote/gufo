@@ -17,7 +17,8 @@ enum CombineKey : unsigned {
   HalfResidual = 512,
   PriorResidual = 1024,
   InjectPartials = 2048,
-  FullNorm = 4096
+  FullNorm = 4096,
+  WideMixer = 8192
 };
 struct CombineGeometry {
   bool wide, four_lane, half_experts, fixed, tiled_norm, decode_q8;

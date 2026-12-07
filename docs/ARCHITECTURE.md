@@ -267,6 +267,10 @@ is created when its first kernel moves in:
   recipes cover the shared expert, attention and indexer projections and
   the native output head. Embedding broadcast, fused indexer projections
   and packed dense and shared expert launches have typed registry entries.
+  Hyper-connection mix plans bind the combine rewrite and projection
+  launchers from the down/up pair and optional resident down copy. The
+  package declares the calibrated sidecar tensor map and the shared reader
+  verifies its packed layout and checkpoint identity.
   Load-time draft-prefix encoders are package extensions. The placement
   rules record the resident encoding before a tensor is sized and uploaded.
 

@@ -13,7 +13,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/kernels/rocm/attention/selected_shape.hpp"
-#include "src/kernels/rocm/residual/shape.hpp"
+#include "src/kernels/rocm/residual/mix_registry.hpp"
 #include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/qwen4exp/config.hpp"
 
@@ -22,38 +22,11 @@ namespace gufo::models::qwen4exp::route {
 // The HC mixer.
 
 using hip::residual::FusedHcMixer;
-/// HcDownF16Gemm (w8a8/projection_ops.hip): W8A8BlockedWmmaGEMMKernel's F16
-/// SiLU epilogue over 32-row (narrow) or 64-row tiles of the actual rows and K.
-/// The grid takes rows / 32 and rows / 64 without a remainder; stores are
-/// bounds-checked per row and K blocks past the end contribute zero.
-[[nodiscard]] constexpr bool HcDownF16Tiles(std::uint32_t rows,
-                                            std::uint32_t cols) noexcept {
-  return gufo::hip::w8a8::SiluHalfShape(rows, cols);
-}
-
-/// Four streams are interleaved by output channel and quantized in 32s.
-[[nodiscard]] constexpr bool HcFusedProjectionSupported(
-    std::uint32_t streams, std::uint32_t hidden, std::uint32_t rank) noexcept {
-  return streams == 4 && hidden && hidden % 32 == 0 &&
-         HcDownF16Tiles(rank, streams * hidden);
-}
-
-/// Four HC streams are projected onto the rank before the SiLU scale.
-[[nodiscard]] constexpr bool HcDownSiluF16Supported(
-    std::uint32_t streams, std::uint32_t rank, std::uint32_t rows,
-    std::uint32_t cols) noexcept {
-  return streams == 4 && rank && rows == rank && cols && cols % streams == 0;
-}
-
-/// Decode HC down + SiLU + Q8_1 in one launch. Fallback: Dense down, then
-/// SiluScaleQ8_1.
-[[nodiscard]] constexpr bool HcDownSiluQ8(std::uint32_t hc_count,
-                                          std::uint32_t rank,
-                                          std::uint32_t down_rows,
-                                          std::uint32_t down_cols) noexcept {
-  return hc_count != 0 && rank == down_rows &&
-         gufo::hip::w8a8::SiluQ8Shape(down_rows, down_cols);
-}
+using hip::residual::HcDownF16Tiles;
+using hip::residual::HcDownSiluF16Supported;
+using hip::residual::HcDownSiluQ8;
+using hip::residual::HcFusedProjectionSupported;
+using hip::residual::HcWideMixerGeometry;
 
 // ---------------------------------------------------------------------------
 // Attention.
@@ -102,17 +75,12 @@ using core::weights::UploadRole;
 /// Executor::Create. Shape-level predicates stay calls at their launch sites
 /// (route_policy_test.cpp evaluates them on every bound tensor shape).
 struct RoutePolicy {
-  bool fused_hc_mixer{};
-  bool hc_projection{};
   WmmaPrefill wmma_prefill{WmmaPrefill::kNone};
   std::uint32_t wmma_context_limit{0};
 };
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
   RoutePolicy p;
-  p.fused_hc_mixer = FusedHcMixer(c.hc_count, c.hidden_size, c.hc_low_rank);
-  p.hc_projection =
-      HcFusedProjectionSupported(c.hc_count, c.hidden_size, c.hc_low_rank);
   p.wmma_prefill = WmmaPrefillKernel(c.num_heads, c.num_kv_heads, c.head_dim,
                                      c.compress_ratio);
   p.wmma_context_limit = WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
@@ -140,14 +108,6 @@ using hip::residual::HcHalfExpertCombine;
 [[nodiscard]] constexpr bool HcVec4Epilogue(std::uint32_t hc_count,
                                             std::uint32_t hidden) noexcept {
   return hc_count == 4 && hidden % 4 == 0;
-}
-
-/// The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
-/// W8A8 down projection): four streams and 32-wide Q8 blocks of the hidden
-/// row. The caller also requires a Q8_0 down projection.
-[[nodiscard]] constexpr bool HcWideMixerGeometry(
-    std::uint32_t hc_count, std::uint32_t hidden) noexcept {
-  return hc_count == 4 && hidden % 32 == 0;
 }
 
 /// Wide dense Q8_0 projections take the F16 WMMA GEMM (F16 activation rows,

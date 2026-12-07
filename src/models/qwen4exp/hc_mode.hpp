@@ -5,6 +5,7 @@
 #include <optional>
 #include <string_view>
 
+#include "src/core/gguf_reader.hpp"
 #include "src/core/text/model_option.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -24,26 +25,45 @@ enum class HcMode : std::uint8_t {
 
 inline constexpr HcMode kDefaultHcMode = HcMode::kFp16;
 
-[[nodiscard]] constexpr std::string_view HcModeName(HcMode mode) noexcept {
-  switch (mode) {
-    case HcMode::kQ8:
-      return "q8";
-    case HcMode::kQ8Calibrated:
-      return "q8-calibrated";
-    case HcMode::kFp16:
-      break;
-  }
-  return "fp16";
+struct HcModeSpec {
+  HcMode mode;
+  std::string_view name;
+  std::string_view requires_native;
+  bool convert{};
+  bool sidecar{};
+};
+
+inline constexpr HcModeSpec kHcModes[]{
+    {HcMode::kFp16, "fp16", {}},
+    {HcMode::kQ8, "q8",
+     "--hc-mode q8 requires a native EXL3 pack (it converts the "
+     "pack's F16 HC weights)",
+     true},
+    {HcMode::kQ8Calibrated, "q8-calibrated",
+     "--hc-mode q8-calibrated requires a native EXL3 pack with its "
+     "calibrated hc_q8/ sidecar",
+     false, true}};
+
+[[nodiscard]] constexpr const HcModeSpec& HcModeSpecFor(HcMode mode) noexcept {
+  for (const auto& spec : kHcModes)
+    if (spec.mode == mode)
+      return spec;
+  return kHcModes[0];
 }
 
-/// The one canonical spelling of each mode.
+[[nodiscard]] constexpr std::string_view HcModeName(HcMode mode) noexcept {
+  return HcModeSpecFor(mode).name;
+}
+
 [[nodiscard]] constexpr std::optional<HcMode> ParseHcMode(
     std::string_view value) noexcept {
-  for (const auto mode : {HcMode::kFp16, HcMode::kQ8, HcMode::kQ8Calibrated})
-    if (value == HcModeName(mode))
-      return mode;
+  for (const auto& spec : kHcModes)
+    if (spec.name == value)
+      return spec.mode;
   return std::nullopt;
 }
+
+inline constexpr core::GgmlType kHcSidecarFormat = core::GgmlType::kQ8_0;
 
 inline constexpr server::TextModelOption kHcModeOption{
     "--hc-mode",
@@ -60,19 +80,7 @@ inline constexpr server::TextModelOption kHcModeOption{
 /// which keys cache identity, so they are refused rather than recorded.
 [[nodiscard]] constexpr std::string_view HcModeUnavailable(HcMode mode,
                                                            bool exl3) noexcept {
-  if (exl3)
-    return {};
-  switch (mode) {
-    case HcMode::kQ8:
-      return "--hc-mode q8 requires a native EXL3 pack (it converts the "
-             "pack's F16 HC weights)";
-    case HcMode::kQ8Calibrated:
-      return "--hc-mode q8-calibrated requires a native EXL3 pack with its "
-             "calibrated hc_q8/ sidecar";
-    case HcMode::kFp16:
-      break;
-  }
-  return {};
+  return exl3 ? std::string_view{} : HcModeSpecFor(mode).requires_native;
 }
 
 /// Device placement of one mixer's down/up weights under a mode.
@@ -83,21 +91,23 @@ struct HcMixerPlan {
   bool convert_up{false};    ///< Replace the F16 up by its Q8_0 copy.
 };
 
-/// `calibrated` whether the mixer carries the sidecar pair; `down_f16` /
-/// `up_f16` whether each stored operand is a plain F16 matrix with 32-wide
-/// rows; `exl3` a native EXL3 pack. Only q8-calibrated uploads the sidecar,
-/// and it must be present there; only q8 on a native EXL3 pack converts (no
-/// GGUF reader takes a Q8_0 copy); fp16 uploads the stored weights.
+/// `calibrated` whether the mixer carries the sidecar pair; `can_copy_down` /
+/// `can_copy_up` whether the upload registry supports a packed copy; `exl3` a
+/// native EXL3 pack. Only q8-calibrated uploads the sidecar, and it must be
+/// present there; only q8 on a native EXL3 pack converts (no GGUF reader takes
+/// a Q8_0 copy); fp16 uploads the stored weights.
 [[nodiscard]] constexpr HcMixerPlan PlanHcMixer(HcMode mode, bool calibrated,
-                                                bool down_f16, bool up_f16,
+                                                bool can_copy_down,
+                                                bool can_copy_up,
                                                 bool exl3) noexcept {
-  if (calibrated != (mode == HcMode::kQ8Calibrated))
+  const auto& spec = HcModeSpecFor(mode);
+  if (calibrated != spec.sidecar)
     return {.valid = false};
   if (calibrated)
     return {.calibrated = true};
-  if (mode != HcMode::kQ8 || !exl3 || !down_f16)
+  if (!spec.convert || !exl3 || !can_copy_down)
     return {};
-  return {.convert_down = true, .convert_up = up_f16};
+  return {.convert_down = true, .convert_up = can_copy_up};
 }
 
 }  // namespace gufo::models::qwen4exp

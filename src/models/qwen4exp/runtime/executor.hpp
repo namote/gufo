@@ -1481,6 +1481,7 @@ private:
                const DeviceMixer* consumer, std::uint32_t n_tokens,
                bool defer_res = false, AbliterationSite ablation = {},
                bool adjacent = false, MoeOutput moe = {}, HcNorm prior = {});
+  bool WideMixer(const DeviceMixer* next) const;
   bool FusedMixer(const DeviceMixer& mixer, std::uint32_t rows) const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.
@@ -1555,7 +1556,7 @@ private:
     bool defer_residual, half_mix, defer_epilogue;
   };
   FfnRoutes FfnRoutesFor(const DeviceLayer& l, unsigned rows,
-                         const DeviceMixer* next) const;
+                         const DeviceMixer* next, bool adjacent) const;
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error);
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
@@ -2172,7 +2173,8 @@ private:
   float* score_moe_out_{nullptr};
   std::int32_t* mtp_token_host_{nullptr};
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
-  /// The model geometry allows the wide mixer route (see Combine).
+  /// A trunk mixer can read tiled norms. Enables wide sums without a norm
+  /// consumer.
   bool wide_mixer_{false};
   /// Every trunk mixer has a Q8_0 down copy (DeviceMixer::down_q8): EXL3
   /// prefill combines then emit tiled Q8 norms instead of F16.
