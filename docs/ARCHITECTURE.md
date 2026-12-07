@@ -138,6 +138,9 @@ The decoder definition expands the loop into visits and sizes their cache
 components. The common dense and expert tables qualify resident projections
 and select the packed or exact expert recipes. The package supplies the
 layer's tensor roles, including the companions of block-scaled weights.
+The GGUF matrix binder checks the rank and mapped payload of those named
+fields and owns widened data. The model's labels also drive weight enumeration
+and dense re-encoding.
 The draft loader and vision sidecar use the same tensor binder and visit
 definition. The vision projector binds its output width to the target
 embedding rows before publishing the loaded sidecar.

@@ -18,6 +18,7 @@
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/weights/gguf_binder.hpp"
+#include "src/core/weights/gguf_matrix_binder.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 namespace {
@@ -769,9 +770,62 @@ void TestNativeTensorStorage() {
          "a present optional vector still requires its declared extent");
 }
 
+void TestWeightLabels() {
+  using namespace gufo::core;
+  using namespace gufo::core::weights;
+  GgufBuilder source;
+  source.AddTensor("expert", {64, 2}, kNvfp4, 0);
+  source.AddTensor("norm", {2}, GgmlType::kBF16, 96);
+  const auto image = source.Build(128);
+  std::string error;
+  const auto reader = GgufReader::OpenMemory(image.data(), image.size(), &error,
+                                             {.allow_unsized_tensors = true});
+  Expect(static_cast<bool>(reader), "open extended weight fixture");
+  const std::uint64_t expert_axes[]{64, 2};
+  const std::uint64_t norm_axes[]{2};
+  GgufMatrixBinder binder(*reader, &error);
+  const auto expert =
+      binder.ReadField({"expert", expert_axes, UploadRole::kBlockScaleExperts});
+  const auto norm =
+      binder.ReadField({"norm", norm_axes, UploadRole::kWidenBf16});
+  Expect(expert.data && expert.type == kNvfp4 && expert.bytes == 72 &&
+             norm.data && norm.type == GgmlType::kF32 && norm.bytes == 8 &&
+             binder.CheckAllFields(),
+         "field extent ignores padding and widened values retain ownership");
+
+  GgufMatrixBinder missing(*reader, &error);
+  Expect(
+      !missing.ReadField({"optional", norm_axes, UploadRole::kWidenBf16, false})
+              .data &&
+          missing.ok() && !missing.CheckAllFields(),
+      "optional absence preserves admission but unclaimed weights fail");
+
+  GgufMatrixBinder rank(*reader, &error);
+  const std::uint64_t matrix_axes[]{2, 1};
+  Expect(!rank.ReadField({"norm", matrix_axes, UploadRole::kWidenBf16}).data &&
+             !rank.ok(),
+         "field axes require the declared rank even for trailing ones");
+
+  GgufBuilder truncated;
+  truncated.AddTensor("expert", {64, 2}, kNvfp4, 0);
+  const auto short_image = truncated.Build(64);
+  const auto short_reader =
+      GgufReader::OpenMemory(short_image.data(), short_image.size(), &error,
+                             {.allow_unsized_tensors = true});
+  Expect(static_cast<bool>(short_reader), "open unsized tensor descriptor");
+  GgufMatrixBinder short_payload(*short_reader, &error);
+  Expect(!short_payload
+                 .ReadField(
+                     {"expert", expert_axes, UploadRole::kBlockScaleExperts})
+                 .data &&
+             !short_payload.ok(),
+         "extended weight must fit in its reserved payload");
+}
+
 }  // namespace
 
 int main() {
+  TestWeightLabels();
   TestNativeTensorStorage();
   TestMappedPrefetch();
   TestIntegerRoutingTensor();

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <deque>
+#include <limits>
 #include <memory>
+#include <unordered_set>
 
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/gguf_binder.hpp"
@@ -18,6 +20,61 @@ public:
   /// References to widened weights share ownership with the bound model.
   std::shared_ptr<std::deque<std::vector<float>>> converted{
       std::make_shared<std::deque<std::vector<float>>>()};
+
+  struct Field {
+    std::string_view name;
+    std::span<const std::uint64_t> axes;
+    UploadRole role;
+    bool required{true};
+  };
+
+  struct FieldView {
+    const void* data{};
+    GgmlType type{};
+    std::size_t bytes{};
+  };
+
+  // Exact-rank fields can include extended GGUF encodings. The file's
+  // reserved range may be larger than the bytes consumed by the kernel.
+  FieldView ReadField(Field field) {
+    const auto* tensor = Find(
+        field.name, field.axes,
+        [&](GgmlType type) { return UploadAccepts(field.role, type); },
+        field.required);
+    if (!tensor)
+      return {};
+    claimed_.insert(tensor->name);
+    if (payload_ == Payload::Describe)
+      return {nullptr, tensor->type, 0};
+    const auto elements = tensor->ElementCount();
+    const auto extent = tensor->sized
+                            ? tensor->size_bytes
+                            : ExtendedTensorBytes(tensor->type, elements);
+    const auto location = reader().LocateData(tensor->data);
+    if (!extent || !location ||
+        extent > std::min(tensor->size_bytes, location->available_bytes)) {
+      Fail("tensor " + std::string(field.name) + " has invalid payload size");
+      return {};
+    }
+    if (UploadEncodingFor(field.role, tensor->type) == UploadEncoding::kF32) {
+      const auto stored_bytes = UploadedRowBytes(tensor->type, elements);
+      if (!stored_bytes || stored_bytes > extent ||
+          elements > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+        Fail("tensor " + std::string(field.name) + " cannot be widened");
+        return {};
+      }
+      return {Widen(tensor->type, tensor->data, elements), GgmlType::kF32,
+              static_cast<std::size_t>(elements) * sizeof(float)};
+    }
+    return {tensor->data, tensor->type, static_cast<std::size_t>(extent)};
+  }
+
+  bool CheckAllFields() {
+    for (const auto& tensor : reader().GetTensors())
+      if (!claimed_.contains(tensor.name))
+        return Fail("unexpected tensor " + std::string(tensor.name));
+    return ok();
+  }
 
   /// Binds `name` with the exact shape and one of `types` (tensors the
   /// runtime reads on the host, or as F32 vectors).
@@ -129,6 +186,7 @@ public:
 
 private:
   Payload payload_;
+  std::unordered_set<std::string_view> claimed_;
 };
 
 }  // namespace gufo::core::weights
