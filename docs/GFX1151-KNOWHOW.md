@@ -7148,3 +7148,31 @@ has identical code. The host routed check validates F32 results and
 counter reuse through 24 calls with different producer orders.
 Projected serial saving is 5 ms. GPU speed and correctness are
 pending.
+
+### 10n Indexed GGML row address resolution
+
+Replaying the ordered capture symbols accounts for every launch in
+the GGUF P16/N64 serial traces. The `1700ab736` Q8 ahead, expert and
+plain kernels total 1,616.216 ms across 20,358 launches. The 195 HC
+down and 768 BF16 projection launches are part of the candidate's
+RowGemm aggregate, giving a like-for-like control of 1,624.133 ms
+against 1,691.281 ms across 21,321 launches. Indexed gate/up Q4_K
+costs 289.537 → 349.736 ms and indexed down Q5_1 costs 187.634 →
+204.015 ms. The large contiguous Q8 groups already approach the
+240 GB/s read ceiling. The control keeps several narrow strips in
+flight per lane, and the shared Q8 dot already overlaps two wider
+strips.
+
+The mapped row dispatcher resolves its source extent once on the
+host. Indexed and tiled products share the same source and
+destination lookup. Tightly packed expert IDs address the job
+directly. Padded IDs add one row's padding per preceding row.
+The launch layout, input addresses, accumulation and output
+positions stay the same.
+
+Pinned packed Q4_K row code takes 3,684 → 3,616 bytes, and direct
+Q5_1 takes 3,464 → 3,404. Both use 42 → 40 SGPRs with unchanged
+VGPRs and zero scratch. The host F32 check passed tight and padded
+IDs, sorted padded entries, explicit source bounds and an unsigned
+extent limit. Projected serial saving is 4 ms. GPU timing and
+model-quality measurements are pending.

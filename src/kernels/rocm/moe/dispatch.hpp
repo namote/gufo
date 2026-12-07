@@ -18,6 +18,8 @@ bool Dispatch(Rows rows, unsigned channels, unsigned k, TileProduct product) {
     rows.ldy = channels;
   if (!rows.entries)
     rows.entries = rows.pairs;
+  if (!rows.source_rows)
+    rows.source_rows = 1 + (rows.pairs - 1) / rows.input_divisor;
   if (rows.ldx < k || (rows.pairs > 1 && rows.ldy < channels) ||
       (!rows.offsets && rows.entries != rows.pairs))
     return false;

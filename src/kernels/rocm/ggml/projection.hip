@@ -25,9 +25,7 @@ struct WeightFormat {
 
 using gemm::RowGemm;
 using moe::FiniteOrZero;
-using moe::InputCount;
 using moe::MappedProjection;
-using moe::ValidBounds;
 
 struct PackedRows {
   const w8a8::Q8_1Block* x;
@@ -125,21 +123,14 @@ struct ExpertSlice {
   unsigned start, token_count, rows;
   float scale;
   static constexpr unsigned input = 0;
-  __device__ unsigned Destination(unsigned t) const {
-    return map.destination ? unsigned(map.destination[start + t]) : start + t;
-  }
-  __device__ unsigned Source(unsigned t) const {
-    return map.source ? unsigned(map.source[start + t])
-                      : Destination(t) / map.input_divisor;
-  }
   __device__ unsigned SourceToken(unsigned t) const {
     // An inactive lane still supplies a bounded fragment to its WMMA wave.
-    const auto src = Source(t);
-    return src < InputCount(map) ? src : 0;
+    const auto src = Source(map, start + t);
+    return src < map.source_rows ? src : 0;
   }
   __device__ void Store(unsigned t, unsigned r, float v) const {
-    const unsigned dst = Destination(t);
-    if (dst < map.pairs && Source(t) < InputCount(map)) {
+    const unsigned dst = Destination(map, start + t);
+    if (dst < map.pairs && Source(map, start + t) < map.source_rows) {
       const float result = scale * v;
       out[std::size_t(dst) * map.ldy + r] =
           map.zero_invalid ? FiniteOrZero(result) : result;
@@ -271,7 +262,8 @@ bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
       if (ldx == k && ldy == m &&
           TryProjectGrouped(type, w, x, y, t, m, k, stream))
         return hipGetLastError() == hipSuccess;
-    const Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
+    Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
+    map.source_rows = map.pairs;
     if (!VisitFormat(type, [&]<Type Format>() {
           gemm::LaunchRowMap(
               MappedProjection<WeightFormat<Format>, DirectRows<X>>{

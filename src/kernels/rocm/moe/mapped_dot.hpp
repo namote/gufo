@@ -9,13 +9,16 @@ struct Pair {
   int expert;
 };
 
-__device__ inline unsigned InputCount(const Rows& map) {
-  return map.source_rows ? map.source_rows
-                         : 1 + (map.pairs - 1) / map.input_divisor;
-}
 __device__ inline bool ValidBounds(const Rows& map) {
   return map.offsets[0] == 0 &&
          unsigned(map.offsets[map.experts]) <= map.entries;
+}
+__device__ inline unsigned Destination(const Rows& map, unsigned i) {
+  return map.destination ? unsigned(map.destination[i]) : i;
+}
+__device__ inline unsigned Source(const Rows& map, unsigned i) {
+  return map.source ? unsigned(map.source[i])
+                    : Destination(map, i) / map.input_divisor;
 }
 
 __device__ inline Pair Locate(const Rows& map, unsigned i) {
@@ -33,11 +36,10 @@ __device__ inline Pair Locate(const Rows& map, unsigned i) {
     }
     expert = int(lo);
   } else if (map.ids) {
-    expert = map.ids[std::size_t(i / map.used) * map.ids_stride + i % map.used];
+    const std::size_t padding = map.ids_stride - map.used;
+    expert = map.ids[padding ? i + (i / map.used) * padding : i];
   }
-  const unsigned dst = map.destination ? unsigned(map.destination[i]) : i;
-  return {map.source ? unsigned(map.source[i]) : dst / map.input_divisor, dst,
-          expert};
+  return {Source(map, i), Destination(map, i), expert};
 }
 
 __device__ inline float FiniteOrZero(float value) {
@@ -58,7 +60,7 @@ struct MappedProjection {
                           unsigned k) const {
     static_assert(Tokens == 1);
     const auto pair = Locate(map, job);
-    if (pair.output >= map.pairs || pair.input >= InputCount(map))
+    if (pair.output >= map.pairs || pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
     if (!valid && (map.offsets || !map.zero_invalid))
