@@ -7595,3 +7595,16 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   Kept.
 - Prefill operand reuse in TiledGemm (84d092784): TiledGemm 726 → 745 ms.
   Reverted.
+
+### 10w decode, measured (serial P=16 N=128 trace after preflight)
+
+- Router single-token selection in the shared select CTA plus full-strip
+  projection loads (e655bc80b): RouterFused 139 → 102 ms. Kept.
+- GDN decode register wave reduction (3a4443096): GdnDecodeFused
+  178 → 139 ms. Kept.
+- Expert address shared across short projection blocks (43537f5bd):
+  RowGemm neutral (3,246 → 3,249 ms). Kept, fewer lines.
+- Packed decode strips staged before the dot (7f206bd4d): RowGemm
+  3,249 → 3,266 ms, HcMix 668 → 671 ms. Reverted. HcMix still trails
+  1700ab736 by ~0.68 ms/token; deeper prefetch in the shared packed dot
+  did not recover it.
