@@ -7344,3 +7344,13 @@ counts. Host packed-row tests agree exactly with the independent F32
 dot over 1–33 K32 blocks, including inactive lanes and padded strides.
 A 1% saving on the recorded 336 ms P16/N64 fused mix would be about
 3 ms. Device speed and quality are unmeasured.
+
+### 10r load-wait audit, measured
+
+Serial Flash-Next GGUF pp2048 (after preflight):
+- Next Q8 half strips kept in flight, HC up scale deferred, Q5 header decode
+  deferred (82e0ff65b, ae2a7426d, 171ee2964): TiledGemm 761 → 729 ms
+  (1700ab736 DenseF16GEMM: 728 ms).
+- 171ee2964 alone is a wash: without it RoutedF16Product 910 → 898 ms and
+  TiledGemm 729 → 740 ms. Kept for the smaller source.
+- P=16 N=64 decode trace: RowGemm 1,669 → 1,664 ms, HcMix 336 → 337 ms.
