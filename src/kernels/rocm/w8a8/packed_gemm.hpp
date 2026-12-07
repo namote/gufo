@@ -1,5 +1,6 @@
 #pragma once
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
@@ -85,57 +86,52 @@ __device__ __forceinline__ void PackedRowDot(
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
 
+// Every wave finishes one row. A Q8 output block gathers 32 finished rows.
 template<PackedOutput Output>
-constexpr unsigned kPackedChannels = Output == PackedOutput::kSiluQ8 ? 32 : 8;
+struct PackedProjection {
+  static constexpr unsigned kCooperativeChannels =
+      Output == PackedOutput::kSiluQ8 ? 32 : 8;
+  const Q8_0Block *weights, *gate;
+  PackedInput input;
+  float* out;
+  void* quantized;
+  unsigned rows, padded;
+  float scale;
 
-// One wave finishes a projection row. If the output is packed, eight
-// waves cooperate to produce all 32 codes and the scale of each Q8 block.
-template<PackedOutput Output, unsigned Tokens>
-__global__ __launch_bounds__(256) void PackedRows(
-    const Q8_0Block* weights, const Q8_0Block* gate, PackedInput input,
-    float* out, void* quantized, unsigned tokens, unsigned m, unsigned blocks,
-    unsigned padded, float scale) {
-  const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-  const unsigned first = blockIdx.y * Tokens;
-  __shared__ float group[Tokens][32];
-  constexpr unsigned channels = kPackedChannels<Output>;
-  for (unsigned sub = wave; sub < channels; sub += 8) {
-    const unsigned row = blockIdx.x * channels + sub;
-    if (row >= m)
-      break;
-    float value[Tokens];
-    const auto active = min(Tokens, tokens - first);
-    PackedRowDot(weights + std::size_t{row} * blocks, input, first, active,
-                 blocks, value);
-    float gate_value[Tokens];
+  template<unsigned Tokens>
+  __device__ void Project(unsigned row, unsigned first, unsigned count,
+                          unsigned blocks, float* group = nullptr) const {
+    float value[Tokens], gate_value[Tokens];
+    const auto offset = std::size_t{row} * blocks;
+    PackedRowDot(weights + offset, input, first, count, blocks, value);
     if constexpr (Output == PackedOutput::kSwiGlu)
-      PackedRowDot(gate + std::size_t{row} * blocks, input, first, active,
-                   blocks, gate_value);
+      PackedRowDot(gate + offset, input, first, count, blocks, gate_value);
+    if (threadIdx.x % 32 != 0)
+      return;
 #pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t) {
-      if (t >= active)
-        break;
-      if (!lane) {
-        float v = value[t];
-        if constexpr (Output == PackedOutput::kSwiGlu) {
-          const float g = gate_value[t];
-          v *= activation::GatedValue<true>(g, g);
-        } else if constexpr (Output == PackedOutput::kSiluQ8) {
-          const float z = scale * v;
-          v = activation::GatedValue<true>(z, z);
-          group[t][sub] = v;
-        }
-        out[std::size_t{first + t} * m + row] = v;
+    for (unsigned t = 0; t < Tokens && t < count; ++t) {
+      float v = value[t];
+      if constexpr (Output == PackedOutput::kSwiGlu)
+        v *= activation::GatedValue<true>(gate_value[t], gate_value[t]);
+      if constexpr (Output == PackedOutput::kSiluQ8) {
+        v = activation::GatedValue<true>(scale * v, scale * v);
+        group[t * 32 + row % 32] = v;
       }
+      out[std::size_t{first + t} * rows + row] = v;
     }
   }
-  if constexpr (Output == PackedOutput::kSiluQ8) {
+
+  template<unsigned Tokens>
+  __device__ void ProjectGroup(unsigned row, unsigned first, unsigned count,
+                               unsigned blocks) const {
+    __shared__ float group[Tokens * 32];
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    for (unsigned sub = wave; sub < 32; sub += 8)
+      Project<Tokens>(row + sub, first, count, blocks, group);
     __syncthreads();
-    if (wave < Tokens && first + wave < tokens) {
-      const std::size_t offset =
-          std::size_t{first + wave} * padded + blockIdx.x * 32 + lane;
-      QuantizeQ8_1Lane(group[wave][lane], quantized, offset);
-    }
+    if (wave < count)
+      QuantizeQ8_1Lane(group[wave * 32 + lane], quantized,
+                       std::size_t{first + wave} * padded + row + lane);
   }
-}
+};
 }  // namespace gufo::hip::w8a8

@@ -30,8 +30,8 @@ __device__ __forceinline__ void ReadDotStrip(const T* row, unsigned col,
 
 // Grouped inputs reuse the loaded weight strips across their token rows.
 // Fused producers use short strips to issue more reads at the same time.
-template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8, class W,
-         class Inputs>
+template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
+         bool ChainAcrossStrips = Width == 4, class W, class Inputs>
 __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
                                             unsigned k, unsigned count,
                                             float (&sums)[Tokens]) {
@@ -60,7 +60,7 @@ __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
 #pragma unroll
       for (unsigned s = 0; s < Strips; ++s)
         if (s == 0 || s * wave_strip < k - col) {
-          if constexpr (Width == 4)
+          if constexpr (ChainAcrossStrips)
             sums[tok] = DotStrip<Width>(w[s], values[s], sums[tok]);
           else
             sums[tok] += DotStrip<Width>(w[s], values[s], 0);
@@ -73,12 +73,12 @@ __device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
       sums[t] += __shfl_xor(sums[t], off, 32);
 }
 
-template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8, class W,
-         class X>
+template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
+         bool ChainAcrossStrips = Width == 4, class W, class X>
 __device__ __forceinline__ void RowDots(const W* weights, const X* input,
                                         unsigned k, size_t stride,
                                         unsigned count, float (&sums)[Tokens]) {
-  RowDotsFrom<Tokens, Strips, Width>(
+  RowDotsFrom<Tokens, Strips, Width, ChainAcrossStrips>(
       weights, [&](unsigned t) { return input + t * stride; }, k, count, sums);
 }
 
@@ -89,14 +89,25 @@ __device__ __forceinline__ float RowDot(const W* w, const X* x, unsigned k) {
   return sum[0];
 }
 
+template<class Map>
+__host__ __device__ constexpr unsigned RowChannels() {
+  if constexpr (requires { Map::kCooperativeChannels; })
+    return Map::kCooperativeChannels;
+  return 8;
+}
+
 template<unsigned Tokens, class Map>
 __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
   constexpr bool indexed = requires { Map::kIndexed; };
-  const unsigned r = (indexed ? blockIdx.y : blockIdx.x) * 8 + threadIdx.x / 32;
+  const unsigned row = (indexed ? blockIdx.y : blockIdx.x) * RowChannels<Map>();
   const unsigned t = (indexed ? blockIdx.x : blockIdx.y) * Tokens;
-  if (r < rows)
-    map.template Project<Tokens>(r, t, min(Tokens, tokens - t), k);
+  const auto count = min(Tokens, tokens - t);
+  if constexpr (RowChannels<Map>() > 8) {
+    map.template ProjectGroup<Tokens>(row, t, count, k);
+  } else if (const unsigned r = row + threadIdx.x / 32; r < rows) {
+    map.template Project<Tokens>(r, t, count, k);
+  }
 }
 
 struct Identity {
@@ -131,10 +142,11 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
                   hipStream_t stream) {
   if (!tokens || !rows)
     return;
+  const unsigned blocks = 1 + (rows - 1) / RowChannels<Map>();
   if (tokens == 1)
-    RowGemm<1><<<dim3((rows + 7) / 8), 256, 0, stream>>>(map, tokens, rows, k);
+    RowGemm<1><<<blocks, 256, 0, stream>>>(map, tokens, rows, k);
   else
-    RowGemm<4><<<dim3((rows + 7) / 8, (tokens + 3) / 4), 256, 0, stream>>>(
+    RowGemm<4><<<dim3(blocks, 1 + (tokens - 1) / 4), 256, 0, stream>>>(
         map, tokens, rows, k);
 }
 

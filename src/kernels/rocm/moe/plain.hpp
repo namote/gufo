@@ -1,51 +1,23 @@
 #pragma once
+#include "src/kernels/rocm/gemm/row_dot.hpp"
+
 namespace gufo::hip::moe {
-struct FloatInputs {
-  const float* x;
-  template<unsigned N, class Weight>
-  __device__ void DotRows(Weight weight, const void* w, size_t row, unsigned k,
-                          const unsigned (&tokens)[N], unsigned count,
-                          size_t ldx, float (&sums)[N]) const {
-    for (unsigned i = threadIdx.x % 32;
-         i < (k + Weight::width - 1) / Weight::width; i += 32) {
-      float values[Weight::width];
-      weight.Read(w, row, i, k, values);
-#pragma unroll
-      for (unsigned t = 0; t < N; ++t) {
-        if (t >= count)
-          break;
-        const auto* a = x + size_t(tokens[t]) * ldx + i * Weight::width;
-        float partial = 0;
-#pragma unroll
-        for (unsigned j = 0; j < Weight::width && i * Weight::width + j < k;
-             ++j)
-          partial = __builtin_fmaf(a[j], values[j], partial);
-        sums[t] += partial;
-      }
-    }
-#pragma unroll
-    for (unsigned t = 0; t < N; ++t)
-      if (t < count)
-        for (int d = 16; d; d /= 2)
-          sums[t] += __shfl_xor(sums[t], d, 32);
-  }
-  template<class Weight>
-  __device__ float Dot(Weight weight, const void* w, size_t row, unsigned k,
-                       unsigned token, size_t ldx) const {
-    const unsigned tokens[]{token};
-    float sum[1]{};
-    DotRows(weight, w, row, k, tokens, 1, ldx, sum);
-    return sum[0];
-  }
-};
 template<class T>
 struct ScalarWeight {
-  static constexpr unsigned width = 16 / sizeof(T);
-  __device__ void Read(const void* w, size_t row, unsigned i, unsigned k,
-                       float* values) const {
-    const auto* p = static_cast<const T*>(w) + row * k;
-    for (unsigned j = 0; j < width; ++j)
-      values[j] = i * width + j < k ? float(p[i * width + j]) : 0.f;
+  using Value = T;
+};
+
+struct FloatInputs {
+  const float* x;
+  template<class Weight>
+  __device__ float Dot(Weight, const void* w, size_t row, unsigned k,
+                       unsigned token, size_t ldx) const {
+    using T = typename Weight::Value;
+    float sum[1];
+    gemm::RowDots<1, 1, 16 / sizeof(T), false>(
+        static_cast<const T*>(w) + row * k, x + size_t(token) * ldx, k, ldx, 1,
+        sum);
+    return sum[0];
   }
 };
 }  // namespace gufo::hip::moe

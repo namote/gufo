@@ -109,36 +109,31 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
         <<<dim3((rows + 15) / 16, (tokens + 15) / 16), 128, 0, stream>>>(
             matrix, input, tokens, k);
   } else {
-    const auto launch = [&]<PackedOutput Op, unsigned Width>() {
-      constexpr unsigned channels = kPackedChannels<Op>;
-      PackedRows<Op, Width>
-          <<<dim3(1 + (rows - 1) / channels, (tokens + Width - 1) / Width), 256,
-             0, stream>>>(static_cast<const Q8_0Block*>(weights),
-                          static_cast<const Q8_0Block*>(gate), input, out,
-                          packed_output, tokens, rows, k / 32, padded, scale);
-    };
-    const auto dispatch = [&]<PackedOutput Op>() {
-      if (tokens == 1)
-        launch.template operator()<Op, 1>();
-      else
-        launch.template operator()<Op, 4>();
+    const auto launch = [&]<PackedOutput Op>() {
+      gemm::LaunchRowMap(
+          PackedProjection<Op>{static_cast<const Q8_0Block*>(weights),
+                               static_cast<const Q8_0Block*>(gate), input, out,
+                               packed_output, rows, padded, scale},
+          tokens, rows, k / 32, stream);
     };
     if (packed_output)
-      dispatch.template operator()<PackedOutput::kSiluQ8>();
+      launch.template operator()<PackedOutput::kSiluQ8>();
     else if (gate)
-      dispatch.template operator()<PackedOutput::kSwiGlu>();
+      launch.template operator()<PackedOutput::kSwiGlu>();
     else
-      dispatch.template operator()<PackedOutput::kPlain>();
+      launch.template operator()<PackedOutput::kPlain>();
   }
   return hipGetLastError() == hipSuccess;
 }
 
 hipError_t PreparePacked() {
+  using Plain = PackedProjection<PackedOutput::kPlain>;
+  using Silu = PackedProjection<PackedOutput::kSiluQ8>;
   hipFuncAttributes attr{};
   for (const void* kernel :
-       {reinterpret_cast<const void*>(PackedRows<PackedOutput::kPlain, 1>),
-        reinterpret_cast<const void*>(PackedRows<PackedOutput::kSiluQ8, 1>),
-        reinterpret_cast<const void*>(PackedRows<PackedOutput::kSiluQ8, 4>)}) {
+       {reinterpret_cast<const void*>(gemm::RowGemm<1, Plain>),
+        reinterpret_cast<const void*>(gemm::RowGemm<1, Silu>),
+        reinterpret_cast<const void*>(gemm::RowGemm<4, Silu>)}) {
     const auto status = hipFuncGetAttributes(&attr, kernel);
     if (status != hipSuccess)
       return status;
