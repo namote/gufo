@@ -10,6 +10,9 @@ using w8a8::Q8_1Block;
 // Down and up share the packed Q8 row dot with standalone GEMV. Work
 // counters order the combine, down and mix phases within a single launch.
 static_assert(sizeof(Q8_1Block) == kPackedRankBytes);
+constexpr unsigned kFusedMaxTokens =
+    kFusedWaves;  // one epilogue wave per token
+constexpr unsigned kFusedMoeSlots = kHcMixFusedMoeSlots;
 
 struct HcFusedState {
   unsigned taken[5];  ///< items taken: combine rows, down tiles, mix units,
@@ -36,7 +39,7 @@ __launch_bounds__(kThreads) __global__
     void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
   const unsigned kFusedHidden = a.hidden, kFusedRank = a.rank;
   float* down_scratch = reinterpret_cast<float*>(st + 1);
-  float* dots = down_scratch + std::size_t(kFusedWaves) * a.rank;
+  float* dots = down_scratch + std::size_t(kFusedMaxTokens) * a.rank;
   const unsigned kFusedDim = kFusedStreams * kFusedHidden;
   const unsigned kFusedDimBlocks = kFusedDim / 32;
   const unsigned kFusedRankBlocks = kFusedRank / 32;
@@ -88,7 +91,6 @@ __launch_bounds__(kThreads) __global__
   }
 
   namespace q8 = ::gufo::hip::w8a8;
-  // Few down tiles are resident. Keep two wave strips in flight for one row.
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
     FusedWait(&st->done[0], kRows);
@@ -114,12 +116,12 @@ __launch_bounds__(kThreads) __global__
     FusedWait(&st->done[0], kRows);
     // Start the up reads while the down phase produces their activations.
     const unsigned b = unsigned(lane) / 2;
-    q8::PackedStrip first[kTokens <= 4 ? 8 : 4]{};
+    q8::PackedWeight first[kTokens <= 4 ? 8 : 4]{};
     if (b < kFusedRankBlocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
-        first[r] = q8::PackedStrip::Fetch(rows[r * kFusedRankBlocks + b],
-                                          (unsigned(lane) % 2) * 16);
+        first[r] = q8::FetchPackedWeight(rows[r * kFusedRankBlocks + b],
+                                         unsigned(lane) % 2);
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
@@ -159,22 +161,21 @@ __launch_bounds__(kThreads) __global__
       lo_ready = true;
     }
     const q8::PackedInput low{lo_s, kFusedRankBlocks};
-    const auto mix_row = [&](unsigned r, q8::PackedStrip prefetched,
-                             bool ahead) {
-      if (ahead)
-        asm volatile("" : "+v"(prefetched.scale_bits));
+    const auto mix_row = [&](unsigned r, q8::PackedWeight* prefetched) {
+      if (prefetched)
+        asm volatile("" : "+v"(prefetched->scale_bits));
       float sums[kTokens];
-      q8::PackedRowDot<kTokens, 1>(rows + r * kFusedRankBlocks, low, 0, kTokens,
-                                   kFusedRankBlocks, sums, prefetched, ahead);
+      q8::PackedRowDot(rows + r * kFusedRankBlocks, low, 0, kTokens,
+                       kFusedRankBlocks, sums, prefetched);
       if (!lane)
         for (int t = 0; t < kTokens; ++t)
           gate_s[t][s][e0 + r] = sums[t];
     };
 #pragma unroll
     for (unsigned r = 0; r < std::size(first); ++r)
-      mix_row(r, first[r], true);
+      mix_row(r, &first[r]);
     for (unsigned r = std::size(first); r < 16; ++r)
-      mix_row(r, {}, false);
+      mix_row(r, nullptr);
     __syncthreads();
     if (wave < kTokens) {
       const std::uint32_t t = wave;
@@ -287,7 +288,7 @@ void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
         (HcMixQ8FusedKernel<kTokens>),
         dim3(mix.rank / kFusedWaves + mix.hidden / 32), dim3(kThreads),
         kTokens * (mix.rank / 32) * sizeof(Q8_1Block), stream, mix, state);
-  } else if constexpr (kTokens < static_cast<int>(kFusedWaves)) {
+  } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
     LaunchHcMixQ8Fused<kTokens + 1>(mix, state, n_tokens, stream);
   }
 }

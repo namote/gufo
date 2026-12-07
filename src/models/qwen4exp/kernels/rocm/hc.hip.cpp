@@ -203,19 +203,19 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
 
 std::size_t HcMixQ8FusedStateBytes(unsigned hidden, unsigned rank) {
   return sizeof(HcFusedState) +
-         sizeof(float) * kFusedWaves *
+         sizeof(float) * kFusedMaxTokens *
              (size_t(rank) + size_t(kFusedStreams) * (hidden / 32));
 }
 
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream) {
-  if (state == nullptr || n_tokens == 0 || n_tokens > kFusedWaves ||
+  if (state == nullptr || n_tokens == 0 || n_tokens > kFusedMaxTokens ||
       mix.gamma == nullptr || mix.xn_q8 == nullptr || mix.lo_q8 == nullptr ||
       mix.lo_q8_cols < mix.rank || mix.lo_q8_cols % 32 != 0 ||
       (mix.inject_w != nullptr && mix.inject_out == nullptr) ||
       (mix.next_bytes % 16 != 0) ||
       (mix.moe_out != nullptr &&
-       (mix.moe_k == 0 || mix.moe_k > kHcMixFusedMoeSlots ||
+       (mix.moe_k == 0 || mix.moe_k > kFusedMoeSlots ||
         mix.moe_block_out != mix.block_out))) {
     return false;
   }
