@@ -11,7 +11,10 @@ namespace gufo::core::weights {
 
 class GgufMatrixBinder : public GgufBinder {
 public:
-  using GgufBinder::GgufBinder;
+  enum class Payload { Bind, Describe };
+  GgufMatrixBinder(const GgufReader& reader, std::string* error,
+                   Payload payload = Payload::Bind)
+      : GgufBinder(reader, error), payload_(payload) {}
   /// References to widened weights share ownership with the bound model.
   std::shared_ptr<std::deque<std::vector<float>>> converted{
       std::make_shared<std::deque<std::vector<float>>>()};
@@ -62,12 +65,14 @@ public:
         required, true);
     if (!info)
       return t;
-    t.data = info->data;
     t.type = info->type;
     t.cols = cols;
     t.rows = rows;
     t.experts = experts;
     t.name = info->name;
+    if (payload_ == Payload::Describe)
+      return t;
+    t.data = info->data;
     // Locate the shard so disk readers can address the payload directly, and
     // so a payload running past its shard is caught here rather than as a
     // fault later.
@@ -90,7 +95,8 @@ public:
                          std::uint64_t rows) {
     Matrix t = whole;
     const std::size_t skip = whole.RowBytes() * first;
-    t.data = static_cast<const std::uint8_t*>(whole.data) + skip;
+    if (whole.data)
+      t.data = static_cast<const std::uint8_t*>(whole.data) + skip;
     t.file_offset = whole.file_offset + skip;
     t.rows = rows;
     return t;
@@ -120,6 +126,9 @@ public:
     t.file_offset = 0;
     return t;
   }
+
+private:
+  Payload payload_;
 };
 
 }  // namespace gufo::core::weights

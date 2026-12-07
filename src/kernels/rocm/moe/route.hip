@@ -5,6 +5,7 @@
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/route.hpp"
 #include "src/kernels/rocm/moe/route_tiles.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 
 namespace gufo::hip::moe {
 namespace {
@@ -306,7 +307,7 @@ __global__ void CombineKernel(const T* experts, const float* weights,
 namespace {
 /// RouterTopKBody holds at most 1024 expert probabilities and 32 choices.
 void CheckRouterTopK(std::uint32_t n_experts, std::uint32_t k) {
-  if (n_experts == 0 || n_experts > 1024 || k == 0 || k > 32 || k > n_experts)
+  if (!RouterTopKShape(n_experts, k))
     throw std::invalid_argument(
         "router top-k takes at most 1024 experts and 32 choices");
 }

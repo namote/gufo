@@ -92,22 +92,6 @@ using hip::attention::WmmaPrefillKernel;
 
 // Projections of the hidden row and the routed experts.
 
-/// Formats accepted by the routed half-input projection.
-enum class RoutedDown : std::uint8_t { kNone, kShared };
-
-[[nodiscard]] constexpr RoutedDown RoutedWmmaDown(
-    core::GgmlType down) noexcept {
-  using core::GgmlType;
-  switch (down) {
-    case GgmlType::kQ5_1:
-    case GgmlType::kQ8_0:
-    case GgmlType::kQ5_K:
-      return RoutedDown::kShared;
-    default:
-      return RoutedDown::kNone;
-  }
-}
-
 using core::weights::KernelsRead;
 using core::weights::UploadAccepts;
 using core::weights::UploadEncoding;

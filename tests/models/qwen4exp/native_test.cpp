@@ -372,7 +372,7 @@ void MetadataRejections() {
   };
   reject(
       tokenizer,
-      "truncated header");  // Accepted tokenizer, deliberately invalid weights.
+      "truncated safetensors header");  // Accepted tokenizer, invalid weights.
   const auto altered = [&](std::string from, std::string to) {
     auto text = tokenizer;
     const auto at = text.find(from);

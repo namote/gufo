@@ -173,6 +173,9 @@ struct GgufOpenOptions {
   bool allow_unsized_tensors{false};
   /// Preserve the wire representation for GGUF-to-GGUF exporters.
   bool retain_encoded_metadata{false};
+  /// Parse descriptors but leave every tensor payload unbound. Used to
+  /// validate a GGUF weight layout from its header alone.
+  bool tensor_headers_only{false};
 };
 
 /// Zero-copy, lightweight GGUF binary reader and tensor indexer.

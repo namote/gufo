@@ -23,7 +23,6 @@
 #include "src/core/weights/reencode.hpp"
 #include "src/models/qwen4exp/exl3_weights.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/profiles.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/weight_map.hpp"
 
@@ -620,16 +619,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
     std::string* error_msg) {
-  // The metadata loader recognizes more size profiles than the kernels are
-  // validated for; refuse those before allocating device weights.
-  const ProfileTraits traits = Traits(w.config.profile);
-  if (!traits.kernels_qualified) {
-    if (error_msg != nullptr) {
-      *error_msg = "no validated HIP kernels for the " +
-                   std::string(traits.name) + " size profile";
-    }
-    return nullptr;
-  }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   const auto regions = reader.GetMappedRegions();
@@ -658,7 +647,6 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!stager) {
     return nullptr;
   }
-  const PrecisionPolicy precision = traits.precision;
   // Measure first: the placement is decided once, from the bytes this walk
   // will request of the device heap.
   const auto prepare = [&](Uploader& visitor) {
@@ -667,7 +655,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     visitor.exl3_model = w.exl3_storage != nullptr;
     visitor.hc_mode = w.hc_mode;
     visitor.draft_head = mtp != nullptr;
-    visitor.bf16_as_f16 = precision.bf16_matrices_as_f16;
+    visitor.bf16_as_f16 = w.config.narrow_weights_to_half;
   };
   std::uint64_t measured = 0;
   {

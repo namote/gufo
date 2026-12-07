@@ -10,7 +10,9 @@
 #include <type_traits>
 #include <variant>
 
+#include "src/families/decoder/trunk_plan.hpp"
 #include "src/families/qwen/gguf_vocab.hpp"
+#include "src/models/qwen4exp/weight_map.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 
@@ -67,13 +69,20 @@ void CheckSidecarCompatibility() {
   Require(sidecar.MtpMatches(trunk), "YaRN trunk rejected an unscaled sidecar");
 }
 
-using Value =
-    std::variant<std::uint32_t, float, std::string, std::vector<std::uint64_t>,
-                 std::vector<std::int64_t>, std::vector<double>>;
+using Value = std::variant<std::uint32_t, float, bool, std::string,
+                           std::vector<std::uint64_t>,
+                           std::vector<std::int64_t>, std::vector<double>>;
 using Metadata = std::map<std::string, Value>;
 
-// Minimal metadata-only GGUF: no model or GPU is needed to test the loader.
-std::optional<qfn::Config> Parse(const Metadata& fields, bool trunk = true) {
+struct TensorHeader {
+  std::string name;
+  std::vector<std::uint64_t> dimensions;
+  gufo::core::GgmlType type;
+};
+
+// Serialize metadata and shape declarations without any weight payload.
+std::vector<std::uint8_t> MakeHeader(
+    const Metadata& fields, std::span<const TensorHeader> tensors = {}) {
   std::vector<std::uint8_t> bytes;
   const auto pod = [&]<class T>(T value) {
     const auto begin = bytes.size();
@@ -86,7 +95,7 @@ std::optional<qfn::Config> Parse(const Metadata& fields, bool trunk = true) {
   };
   pod(std::uint32_t{0x46554747});
   pod(std::uint32_t{3});
-  pod(std::uint64_t{0});
+  pod(std::uint64_t{tensors.size()});
   pod(std::uint64_t{fields.size()});
   for (const auto& [key, value] : fields) {
     text(key);
@@ -99,6 +108,9 @@ std::optional<qfn::Config> Parse(const Metadata& fields, bool trunk = true) {
           } else if constexpr (std::is_same_v<T, float>) {
             pod(std::uint32_t{6});
             pod(item);
+          } else if constexpr (std::is_same_v<T, bool>) {
+            pod(std::uint32_t{7});
+            pod(static_cast<std::uint8_t>(item));
           } else if constexpr (std::is_same_v<T, std::string>) {
             pod(std::uint32_t{8});
             text(item);
@@ -115,7 +127,25 @@ std::optional<qfn::Config> Parse(const Metadata& fields, bool trunk = true) {
         },
         value);
   }
+  std::uint64_t offset = 0;
+  for (const auto& t : tensors) {
+    text(t.name);
+    pod(static_cast<std::uint32_t>(t.dimensions.size()));
+    for (const auto n : t.dimensions)
+      pod(n);
+    pod(static_cast<std::uint32_t>(t.type));
+    pod(offset);
+    const gufo::core::GgufTensorInfo info{t.name, t.dimensions, t.type};
+    offset +=
+        (gufo::quant::EncodedSizeBytes(t.type, info.ElementCount()) + 31) / 32 *
+        32;
+  }
   bytes.resize((bytes.size() + 31) / 32 * 32);
+  return bytes;
+}
+
+std::optional<qfn::Config> Parse(const Metadata& fields, bool trunk = true) {
+  const auto bytes = MakeHeader(fields);
   std::string error;
   const auto reader =
       gufo::core::GgufReader::OpenMemory(bytes.data(), bytes.size(), &error);
@@ -230,8 +260,9 @@ void CheckMalformedMetadata() {
         std::pair{"attention.indexer.key_length", 256U},
         std::pair{"attention.key_length", 96U},
         std::pair{"attention.value_length", 128U},
-        std::pair{"embedding_length", 5120U}, std::pair{"ssm.state_size", 64U},
-        std::pair{"expert_count", 2048U}, std::pair{"expert_used_count", 11U},
+        std::pair{"embedding_length", UINT32_MAX},
+        std::pair{"ssm.state_size", 64U}, std::pair{"expert_count", 2048U},
+        std::pair{"expert_used_count", 33U},
         std::pair{"attention.indexer.top_k", 2047U},
         std::pair{"nextn_predict_layers", 48U}}) {
     auto wrong = valid;
@@ -312,25 +343,160 @@ void AddPle(Metadata& fields, std::uint32_t head_dim) {
   fields["qwen4exp.ple.head_vocab_sizes"] = vocab;
 }
 
-void CheckSizeProfiles() {
-  const auto flash = Parse(ValidMetadata());
-  Require(flash && flash->profile == qfn::Profile::kFlashNext,
-          "Flash-Next metadata not recognized");
-  const auto q4 = Parse(Qwen4Metadata());
-  Require(q4 && q4->profile == qfn::Profile::kQwen4_35bA3b,
-          "Qwen4-35B-A3B metadata not recognized");
-  Require(q4->hidden_size == 2048 && q4->num_layers == 40 &&
-              q4->ssm_num_v_heads == 32 && q4->SsmValueDim() == 4096 &&
-              q4->context_length == 1048576,
-          "Qwen4-35B-A3B dimensions misread");
-  Require(qfn::Traits(qfn::Profile::kFlashNext).kernels_qualified,
-          "Flash-Next must have kernels");
-  // Qwen4's routes follow route_policy.hpp's shape rules; keep this expectation
-  // in step with ProfileTraits::kernels_qualified.
-  Require(qfn::Traits(qfn::Profile::kQwen4_35bA3b).kernels_qualified,
-          "Qwen4 kernels not enabled");
+std::vector<TensorHeader> DescribeWeights(const qfn::Config& c, bool combined) {
+  using enum gufo::core::GgmlType;
+  std::vector<TensorHeader> tensors;
+  const auto add = [&](std::string name, std::vector<std::uint64_t> dims,
+                       gufo::core::GgmlType type = kF32) {
+    tensors.push_back({std::move(name), std::move(dims), type});
+  };
+  const auto hidden = c.hidden_size;
+  const auto hc = c.HcDim();
+  const auto rank = c.hc_low_rank;
+  const auto mixer = [&](const std::string& prefix, bool inject) {
+    add(prefix + "_norm.weight", {hc});
+    if (inject && combined)
+      add(prefix + "_down_inject.weight", {hc, rank + c.hc_count});
+    else {
+      add(prefix + "_down.weight", {hc, rank});
+      if (inject)
+        add(prefix + "_inject.weight", {hc, c.hc_count});
+    }
+    add(prefix + "_up.weight", {rank, hc});
+  };
+  add("token_embd.weight", {hidden, 248320});
+  mixer("output_hc", false);
+  add("per_layer_token_embd.weight", {c.ple_head_dim, c.ple_rows}, kBF16);
+  for (const auto visit : c.Decoder().Layers()) {
+    const auto i = visit.position.layer;
+    const bool recurrent = visit.mixer.recurrent;
+    const auto prefix = "blk." + std::to_string(i) + ".";
+    qfn::VisitLayerFields(
+        c, recurrent, c.IsPleLayer(i), false, [&](const qfn::LayerField& f) {
+          const auto type = f.member == &qfn::LayerWeights::ple_conv1d
+                                ? kF16
+                                : (f.experts == 1 ? kF32 : kQ8_0);
+          add(prefix + f.gguf, {f.cols, f.rows, f.experts}, type);
+        });
+    mixer(prefix + "hc_attn", true);
+    mixer(prefix + "hc_ffn", true);
+    if (recurrent) {
+      if (combined) {
+        add(prefix + "attn_qkv_gate.weight",
+            {hidden, c.SsmConvChannels() + c.SsmValueDim()});
+        add(prefix + "ssm_beta_alpha.weight", {hidden, 2 * c.ssm_num_v_heads});
+      } else {
+        add(prefix + "attn_qkv.weight", {hidden, c.SsmConvChannels()});
+        add(prefix + "attn_gate.weight", {hidden, c.SsmValueDim()});
+        add(prefix + "ssm_beta.weight", {hidden, c.ssm_num_v_heads});
+        add(prefix + "ssm_alpha.weight", {hidden, c.ssm_num_v_heads});
+      }
+    } else {
+      add(prefix + "indexer.q_proj.weight",
+          {hidden, c.indexer_heads * c.indexer_head_dim});
+      add(prefix + "indexer.k_proj.weight", {hidden, c.indexer_head_dim});
+    }
+  }
+  return tensors;
+}
 
-  // A profile is all-or-nothing: one dimension of the other profile fails.
+void CheckDecoderGeometry(const Metadata& fields, std::uint32_t layers,
+                          std::uint32_t hidden, std::uint32_t heads,
+                          std::uint32_t experts, bool combined = false) {
+  const auto c = Parse(fields);
+  Require(c && c->num_layers == layers && c->hidden_size == hidden &&
+              c->num_heads == heads && c->num_experts == experts,
+          "decoder dimensions differ from GGUF metadata");
+
+  const auto tensors = DescribeWeights(*c, combined);
+  const auto header = MakeHeader(fields, tensors);
+  std::string error;
+  const auto reader = gufo::core::GgufReader::OpenMemory(
+      header.data(), header.size(), &error, {.tensor_headers_only = true});
+  Require(reader && reader->GetTensorCount() == tensors.size(),
+          "could not parse the GGUF descriptors");
+  Require(std::ranges::all_of(reader->GetTensors(),
+                              [](const auto& t) { return t.data == nullptr; }),
+          "weight validation must not bind payloads");
+  const bool valid_layout = qfn::ValidateGgufWeightLayout(*reader, &error);
+  Require(valid_layout, error.c_str());
+  Require(!qfn::ModelWeights::Bind(*reader, &error) &&
+              error.find("truncated") != std::string::npos,
+          "regular binding accepted descriptors without payloads");
+
+  auto unsupported = tensors;
+  const auto bank = std::ranges::find(unsupported, "blk.0.ffn_gate_exps.weight",
+                                      &TensorHeader::name);
+  Require(bank != unsupported.end(), "fixture omits the first expert bank");
+  bank->type = gufo::core::GgmlType::kF32;
+  const auto bad_header = MakeHeader(fields, unsupported);
+  error.clear();
+  const auto bad =
+      gufo::core::GgufReader::OpenMemory(bad_header.data(), bad_header.size(),
+                                         &error, {.tensor_headers_only = true});
+  Require(bad && !qfn::ValidateGgufWeightLayout(*bad, &error) &&
+              error.find("unsupported format") != std::string::npos,
+          "unsupported storage must fail weight binding");
+  const auto plan = gufo::families::decoder::TrunkPlan(c->Decoder());
+  Require(plan.boundaries.size() == layers &&
+              plan.graph.launches.size() == 2 * layers,
+          "trunk must lower a mixer and expert block per layer");
+  for (std::uint32_t i = 0; i < layers; ++i) {
+    const auto& mixer = plan.graph.launches[plan.boundaries[i]];
+    const bool recurrent = i % 4 != 3;
+    Require(mixer.layer == i && mixer.reads.front().index == i &&
+                mixer.kernel == (recurrent ? "recurrent" : "attention"),
+            "trunk mixer or weight binding does not match the layer");
+
+    std::map<std::string_view, qfn::LayerField> names;
+    qfn::VisitLayerFields(*c, recurrent, c->IsPleLayer(i), false,
+                          [&](const auto& field) {
+                            Require(names.emplace(field.gguf, field).second,
+                                    "duplicate GGUF name in the weight map");
+                          });
+    const auto& bank = names.at("ffn_gate_exps.weight");
+    Require(bank.cols == hidden && bank.rows == c->expert_ff &&
+                bank.experts == experts,
+            "routed expert weight map does not match the config");
+    if (recurrent) {
+      const auto& output = names.at("ssm_out.weight");
+      Require(output.rows == hidden && output.cols == c->SsmValueDim(),
+              "recurrent weight map does not match the config");
+    } else {
+      const auto& query = names.at("attn_q.weight");
+      Require(query.cols == hidden && query.rows == 2 * heads * c->head_dim,
+              "attention weight map does not match the config");
+    }
+  }
+}
+
+void CheckDecoderSizes() {
+  auto flash_fields = ValidMetadata();
+  AddPle(flash_fields, 160);
+  auto q4_fields = Qwen4Metadata();
+  AddPle(q4_fields, 128);
+  CheckDecoderGeometry(flash_fields, 48, 2560, 24, 512);
+  CheckDecoderGeometry(q4_fields, 40, 2048, 16, 256, true);
+  auto synthetic = flash_fields;
+  synthetic["qwen4exp.block_count"] = 52U;
+  synthetic["qwen4exp.embedding_length"] = 3072U;
+  synthetic["qwen4exp.attention.head_count"] = 32U;
+  synthetic["qwen4exp.expert_count"] = 384U;
+  auto& ratios = std::get<std::vector<std::uint64_t>>(
+      synthetic["qwen4exp.attention.compress_ratios"]);
+  ratios.resize(52);
+  ratios.back() = 4;
+  CheckDecoderGeometry(synthetic, 52, 3072, 32, 384);
+
+  const auto flash = Parse(flash_fields);
+  const auto q4 = Parse(q4_fields);
+  Require(q4 && q4->ssm_num_v_heads == 32 && q4->SsmValueDim() == 4096 &&
+              q4->context_length == 1048576 && q4->ple_head_dim == 128,
+          "Qwen4 dimensions misread");
+  Require(flash && flash->ple_head_dim == 160, "Flash-Next PLE misread");
+
+  // Geometry is validated by actual requirements. Mix and match legal
+  // dimensions, but reject fractional query/SSM groups and invalid shapes.
   for (const auto& [key, value] :
        std::initializer_list<std::pair<const char*, std::uint32_t>>{
            {"embedding_length", 2560},
@@ -340,29 +506,29 @@ void CheckSizeProfiles() {
            {"expert_used_count", 10},
            {"expert_feed_forward_length", 640},
            {"expert_shared_feed_forward_length", 640}}) {
-    auto wrong = Qwen4Metadata();
-    wrong[std::string{"qwen4exp."} + key] = value;
-    Require(!Parse(wrong), "mixed size profile accepted");
+    auto mixed = q4_fields;
+    mixed[std::string{"qwen4exp."} + key] = value;
+    Require(Parse(mixed).has_value(),
+            "valid mixed decoder dimensions rejected");
   }
-  auto wrong_ssm = Qwen4Metadata();
-  wrong_ssm["qwen4exp.ssm.time_step_rank"] = std::uint32_t{48};
-  wrong_ssm["qwen4exp.ssm.inner_size"] = std::uint32_t{6144};
-  Require(!Parse(wrong_ssm), "Flash-Next DeltaNet heads on Qwen4 accepted");
-
-  // The PLE head dimension is part of the profile when a PLE layer exists.
-  auto q4_ple = Qwen4Metadata();
-  AddPle(q4_ple, 128);
-  const auto with_ple = Parse(q4_ple);
-  Require(with_ple && with_ple->ple_head_dim == 128 &&
-              with_ple->profile == qfn::Profile::kQwen4_35bA3b,
-          "Qwen4 PLE metadata rejected");
-  AddPle(q4_ple, 160);
-  Require(!Parse(q4_ple), "Flash-Next PLE head dimension on Qwen4 accepted");
-  auto flash_ple = ValidMetadata();
-  AddPle(flash_ple, 160);
-  Require(Parse(flash_ple).has_value(), "Flash-Next PLE metadata rejected");
-  AddPle(flash_ple, 128);
-  Require(!Parse(flash_ple), "Qwen4 PLE head dimension on Flash-Next accepted");
+  auto router_edge = q4_fields;
+  router_edge["qwen4exp.expert_count"] = 1024U;
+  router_edge["qwen4exp.expert_used_count"] = 32U;
+  Require(Parse(router_edge).has_value(), "router limit shape rejected");
+  router_edge["qwen4exp.expert_count"] = 1025U;
+  Require(!Parse(router_edge), "unsafe router shape accepted");
+  auto mixed_ssm = q4_fields;
+  mixed_ssm["qwen4exp.ssm.time_step_rank"] = 48U;
+  mixed_ssm["qwen4exp.ssm.inner_size"] = 6144U;
+  Require(Parse(mixed_ssm).has_value(), "valid recurrent shape rejected");
+  mixed_ssm["qwen4exp.ssm.inner_size"] = 4096U;
+  Require(!Parse(mixed_ssm), "inconsistent recurrent inner size accepted");
+  AddPle(q4_fields, 160);
+  Require(Parse(q4_fields).has_value(), "valid PLE width rejected");
+  AddPle(flash_fields, 128);
+  Require(Parse(flash_fields).has_value(), "valid PLE width rejected");
+  AddPle(flash_fields, 0);
+  Require(!Parse(flash_fields), "zero PLE width accepted");
 
   // The separate Qwen4 MTP sidecar: trunk plus one block.
   auto sidecar = Qwen4Metadata();
@@ -376,10 +542,20 @@ void CheckSizeProfiles() {
   // The unsloth main file carries the MTP block itself: 41 blocks, one nextn.
   const auto main_with_mtp = Parse(sidecar, true);
   Require(main_with_mtp && main_with_mtp->num_layers == 40 &&
-              main_with_mtp->nextn_layers == 1 &&
-              main_with_mtp->profile == qfn::Profile::kQwen4_35bA3b,
+              main_with_mtp->nextn_layers == 1,
           "Qwen4 main file with an MTP block rejected");
   Require(!draft->MtpMatches(*flash), "Qwen4 MTP matched a Flash-Next trunk");
+}
+
+void CheckWeightPrecision() {
+  auto fields = ValidMetadata();
+  Require(!Parse(fields)->narrow_weights_to_half, "default precision changed");
+  fields["tokenizer.ggml.pre"] = std::string{"qwen4"};
+  Require(Parse(fields)->narrow_weights_to_half, "legacy precision lost");
+  fields["qwen4exp.weight_precision.narrow_to_half"] = false;
+  Require(!Parse(fields)->narrow_weights_to_half, "explicit precision ignored");
+  fields["qwen4exp.weight_precision.narrow_to_half"] = std::uint32_t{0};
+  Require(!Parse(fields), "non-boolean precision accepted");
 }
 
 void CheckGenerationVocabulary() {
@@ -427,7 +603,8 @@ void CheckScaledContext() {
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
-  CheckSizeProfiles();
+  CheckDecoderSizes();
+  CheckWeightPrecision();
   CheckGenerationVocabulary();
   CheckScaledContext();
   std::cout << "Flash-Next metadata checks passed.\n";

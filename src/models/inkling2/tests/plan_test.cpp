@@ -13,11 +13,11 @@
 #include <string>
 #include <vector>
 
+#include "src/core/quant/mxfp8.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/fast_plan.hpp"
-#include "src/models/inkling2/mxfp8.hpp"
 #include "src/models/inkling2/tests/gguf_builder.hpp"
 #include "src/models/inkling2/weights.hpp"
 
@@ -113,7 +113,8 @@ void TestMxfp8Layout() {
 // float) for every non-NaN code and every exponent of the valid range.
 void TestMxfp8Decode() {
   int bad = 0;
-  for (std::uint32_t e = kMx8MinExponent; e <= kMx8MaxExponent; ++e) {
+  for (std::uint32_t e = gufo::quant::kMx8MinExponent;
+       e <= gufo::quant::kMx8MaxExponent; ++e) {
     for (std::uint32_t q = 0; q < 256; ++q) {
       if ((q & 0x7Fu) == 0x7Fu)
         continue;  // NaN
@@ -128,23 +129,26 @@ void TestMxfp8Decode() {
       const bool exact = static_cast<double>(f) == v && (bits & 0xFFFFu) == 0;
       // every value of the range is a normal BF16 or zero
       const bool normal = mag == 0 || ((bits >> 23) & 0xFFu) != 0;
-      if (!exact || !normal || Mx8Bf16(q, e) != bits >> 16) {
+      if (!exact || !normal || gufo::quant::Mx8Bf16(q, e) != bits >> 16) {
         if (bad++ < 5)
           std::fprintf(stderr,
                        "Mx8Bf16(0x%02x, %u) = 0x%04x, expected 0x%04x\n", q, e,
-                       Mx8Bf16(q, e), bits >> 16);
+                       gufo::quant::Mx8Bf16(q, e), bits >> 16);
       }
     }
   }
   CHECK(bad == 0);
   // the packed pairs keep the element order of a BF16 row
   const std::uint32_t w = 0x38B04000u;  // codes 0x00, 0x40, 0xB0, 0x38
-  CHECK(Mx8Bf16Pair(w, 0, 120) ==
-        (Mx8Bf16(0x00, 120) | Mx8Bf16(0x40, 120) << 16));
-  CHECK(Mx8Bf16Pair(w, 1, 120) ==
-        (Mx8Bf16(0xB0, 120) | Mx8Bf16(0x38, 120) << 16));
+  CHECK(gufo::quant::Mx8Bf16Pair(w, 0, 120) ==
+        (gufo::quant::Mx8Bf16(0x00, 120) | gufo::quant::Mx8Bf16(0x40, 120)
+                                               << 16));
+  CHECK(gufo::quant::Mx8Bf16Pair(w, 1, 120) ==
+        (gufo::quant::Mx8Bf16(0xB0, 120) | gufo::quant::Mx8Bf16(0x38, 120)
+                                               << 16));
   // -0 keeps its sign
-  CHECK(Mx8Bf16(0x80, 115) == 0x8000u && Mx8Bf16(0x00, 115) == 0u);
+  CHECK(gufo::quant::Mx8Bf16(0x80, 115) == 0x8000u &&
+        gufo::quant::Mx8Bf16(0x00, 115) == 0u);
 }
 
 // QuantizeBf16ToQ8_0 against llama.cpp's reference rule written with the

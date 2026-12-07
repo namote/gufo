@@ -39,22 +39,11 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     pack.Text("general.architecture", "qwen4exp");
     using namespace gufo::config;
     auto ratios = pack.Decoder("qwen4exp.", c);
-    // The display name follows the size profile of the pack's dimensions;
-    // an unmatched pack fails Config::FromGguf below, naming its dimensions.
-    const auto profile = MatchProfile(
-        ProfileDims{.layers = c.UInt(num_hidden_layers),
-                    .hidden = c.UInt(hidden_size),
-                    .hc_low_rank = c.UInt(Field::Uint("hc_lowrank")),
-                    .heads = c.UInt(num_attention_heads),
-                    .ssm_v_heads = c.UInt(linear_num_value_heads),
-                    .experts = c.UInt(num_experts),
-                    .experts_used = c.UInt(num_experts_per_tok),
-                    .expert_ff = c.UInt(moe_intermediate_size),
-                    .shared_expert_ff = c.UInt(shared_expert_intermediate_size),
-                    .ple_head_dim = ngram.dim},
-        !c.Member("ple_layer_ids").require_array().empty());
-    pack.Text("general.name",
-              std::string(profile ? Traits(*profile).model_name : "qwen4exp"));
+    const auto directory = path.lexically_normal();
+    const auto name = directory.has_filename()
+                          ? directory.filename()
+                          : directory.parent_path().filename();
+    pack.Text("general.name", name.empty() ? "qwen4exp" : name.string());
     if (c.Member("output_gate_type").require_string() != "sigmoid" ||
         c.Boolean("mtp_use_dedicated_embeddings") ||
         c.UInt(Field::Uint("indexer_kv_heads")) != 1)

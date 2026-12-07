@@ -20,7 +20,7 @@ namespace gufo::models::qwen4exp {
 // --yarn-factor 4 --context 1048576 --batch 4224. Allocation and C1 graph
 // capture are warmed outside the measurement; each row is the median of three
 // complete cycles. Use --depth N to audit one depth. See benchmarks.
-inline constexpr float kFlashNextMtpCycleMilliseconds[3][5][8] = {
+inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     {
         // Context 0
         {35.2F, 43.6F, 51.6F, 60.7F, 66.8F, 75.7F, 83.4F, 90.2F},         // C1
@@ -54,14 +54,13 @@ inline constexpr float kFlashNextMtpCycleMilliseconds[3][5][8] = {
 // above remain separate: pricing the smaller head as a full projection
 // unnecessarily shortens profitable draft chains. See the model's ROCM.md.
 // Full target-row transfers also retain the original curve in the engine.
-inline constexpr float kFlashNextMtpSampledSubsetMilliseconds[3][8] = {
+inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
     {35.3F, 42.0F, 48.6F, 56.3F, 60.7F, 68.0F, 74.9F, 80.1F},
     {36.0F, 43.5F, 50.3F, 57.4F, 62.3F, 70.5F, 78.4F, 84.4F},
     {36.2F, 43.6F, 50.2F, 57.1F, 62.7F, 71.0F, 78.9F, 85.1F},
 };
 
-/// The MTP draft cycle costs of one profile; profiles.hpp selects the table
-/// (ProfileTraits::mtp_costs).
+/// Measured MTP draft cycle costs used to bootstrap the width policy.
 struct MtpCostTable {
   static constexpr unsigned kMeasuredCohort = 8;
   std::array<float, 8> operator()(unsigned context, unsigned concurrency,
@@ -73,15 +72,14 @@ struct MtpCostTable {
   /// The C1 sampled-prefix head: [context][draft width 1..8].
   const float (&sampled_subset_ms)[3][8];
   /// Contexts beyond 32768 extrapolate the measured slope up to this length
-  /// (the native context of the profile the table was measured on) and
+  /// (the native context of the measured artifact) and
   /// price longer contexts as this one.
   std::uint32_t extrapolation_limit;
 };
 
-/// Measured on Flash-Next, whose native context is 262144 tokens.
-inline constexpr MtpCostTable kFlashNextMtpCosts{
-    kFlashNextMtpCycleMilliseconds, kFlashNextMtpSampledSubsetMilliseconds,
-    262144U};
+/// Default for this decoder family. Measured on Flash-Next at 262144 context.
+inline constexpr MtpCostTable kDefaultMtpCosts{
+    kMtpCycleMilliseconds, kMtpSampledSubsetMilliseconds, 262144U};
 
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,

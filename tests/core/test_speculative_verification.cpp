@@ -811,8 +811,8 @@ struct NativeLane {
 };
 struct CpuSession {
   gufo::speculative::PromptLookup<> lookup_;
-  m::qwen4exp::MtpLengthController draft_length_{
-      m::qwen4exp::kFlashNextMtpCosts, 3};
+  m::qwen4exp::MtpLengthController draft_length_{m::qwen4exp::kDefaultMtpCosts,
+                                                 3};
   int draft_token_{};
   bool valid_{true};
   unsigned device_position{};

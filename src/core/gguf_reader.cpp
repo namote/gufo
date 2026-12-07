@@ -805,6 +805,16 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
   }
   const std::size_t data_base = offset + padding;
   data_offset_ = data_base;
+  if (options.tensor_headers_only) {
+    for (const auto& tensor : tensors_) {
+      if (tensor.offset % alignment_ != 0) {
+        if (error_msg)
+          *error_msg = "Unaligned GGUF tensor: " + std::string(tensor.name);
+        return false;
+      }
+    }
+    return true;
+  }
   if (options.allow_unsized_tensors) {
     // An unsized tensor spans the bytes up to the next tensor's offset, or
     // to the end of the data.

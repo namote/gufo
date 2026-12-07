@@ -11,20 +11,21 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/families/decoder/definition.hpp"
-#include "src/models/qwen4exp/profiles.hpp"
+#include "src/families/qwen/chat_template.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 
 namespace gufo::models::qwen4exp {
 
 /// Architecture parameters of a `qwen4exp` GGUF artifact. Every value is read
-/// from the file; the fixed limits below only bound what this runtime was
-/// written and validated for (the profiles in profiles.hpp).
+/// from the file and validated against the decoder and kernel contracts.
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;
 
-  Profile profile{Profile::kFlashNext};  ///< Set by FromGguf.
-  std::uint32_t num_layers{0};           ///< Trunk layers (MTP block excluded).
+  tokenization::ChatTemplateFamily chat_family{
+      tokenization::ChatTemplateFamily::kQwen38};
+  bool narrow_weights_to_half{};
+  std::uint32_t num_layers{0};      ///< Trunk layers (MTP block excluded).
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.
   std::uint32_t hidden_size{0};     ///< n_embd, e.g. 2560 on Flash-Next.
   std::uint32_t vocab_size{0};      ///< 248320.
@@ -158,8 +159,8 @@ struct Config {
   /// PLE/SSM parameters are intentionally excluded: the draft is full
   /// attention.
   [[nodiscard]] bool MtpMatches(const Config& trunk) const noexcept {
-    return nextn_layers == 1 && profile == trunk.profile &&
-           num_layers == trunk.num_layers && hidden_size == trunk.hidden_size &&
+    return nextn_layers == 1 && num_layers == trunk.num_layers &&
+           hidden_size == trunk.hidden_size &&
            context_length == trunk.context_length && rms_eps == trunk.rms_eps &&
            hc_count == trunk.hc_count && hc_low_rank == trunk.hc_low_rank &&
            num_heads == trunk.num_heads && num_kv_heads == trunk.num_kv_heads &&

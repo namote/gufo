@@ -17,11 +17,9 @@ model) and its `Session`s. The implementation is split by stage:
 | `executor_batch.cpp` | Batched decode across sessions |
 | `executor_internal.hpp` | Private helpers shared by the executor files |
 | [`../route_policy.hpp`](../route_policy.hpp) | Which shape-specialized kernel routes a model takes (fused HC mixer, QKV/SSM epilogues, row groups, WMMA prefill attention, ...); a route is on when its kernel's shape rule accepts the launch, and the generic route named beside each predicate runs otherwise. Predicates that still test exact dimensions are debt to convert to shape rules |
-| [`../profiles.hpp`](../profiles.hpp) | The size profiles and everything decided per profile (dimensions, upload precision, kernels qualified, chat family, MTP cost table), one table |
 
 Decisions are taken in three places, each once:
 
-- **Per profile**: `Traits(config.profile)` in `profiles.hpp`. `DeviceModel::Upload` reads the precision and whether the kernels are qualified; nothing tests the profile itself.
 - **Per model (config-level routes)**: `Executor::Create` stores `route::RoutePolicyFor(config)`, and call sites read `Executor::routes()` (the fused HC mixer, the wide HC projection pair, the WMMA prefill context limit).
 - **Per launch (shape-level routes)**: predicates that take the actual rows, columns, token or batch count stay calls at the launch site. The list of both kinds is at the top of `route_policy.hpp`.
 

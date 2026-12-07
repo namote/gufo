@@ -24,6 +24,12 @@ MODEL_PATH = re.compile(r"(?<![\w/])(?:src/)?models/([\w-]+)(?=/|\b)")
 LINK_LIBRARIES = re.compile(r"\b(?:target_link_libraries|gufo_model)\s*\(([^)]*)\)", re.S)
 LIBRARY = re.compile(r"\badd_library\s*\(\s*([\w.-]+)")
 
+OVERRIDE_CALL = re.compile(r"\bOverrideKernel\s*\(")
+KERNEL_OVERRIDE = re.compile(
+    r'\s*(?:[\w:]+\s*)?\{\s*([\w:]+|"[^"\r\n]+")\s*,\s*([\w:]+)\s*,'
+    r'\s*"([^"\r\n]+)"\s*\}\s*,\s*([^,{}]+)\s*,\s*'
+    r'"([^"\r\n]+)"\s*\)')
+
 
 def blank(value):
     return re.sub(r"[^\n]", " ", value)
@@ -145,6 +151,25 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     args = parser.parse_args()
     errors = list(check(args.root))
+    overrides = []
+    for path in sorted((args.root / "src/models").rglob("*")):
+        if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
+            continue
+        source = without_comments(path.read_text(encoding="utf-8", errors="replace"))
+        code = CPP_TOKENS.sub(lambda token: blank(token[0]), source)
+        for call in OVERRIDE_CALL.finditer(code):
+            line = source.count("\n", 0, call.start()) + 1
+            location = f"{path.relative_to(args.root)}:{line}"
+            declaration = KERNEL_OVERRIDE.match(source, call.end())
+            if not declaration or not declaration[5].strip():
+                errors.append(f"{location}: OverrideKernel requires a literal key and a one-line reason")
+                continue
+            operation, storage, shape, kernel, reason = declaration.groups()
+            overrides.append(f"{location}: {operation}, {storage}, {shape.strip()} -> {kernel.strip()}: {reason}")
+    for override in overrides:
+        print(f"Kernel override {override}")
+    if not overrides:
+        print("Kernel overrides: none")
     for error in errors:
         print(error)
     if not errors:

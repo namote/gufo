@@ -160,7 +160,7 @@ def mxfp8_expert_bf16(st, prefix: str, w13: bool, n_exp: int) -> Callable[[], It
 
 
 # UE8M0 exponents the engine decodes exactly (every E4M3 code times 2^(s-127)
-# a normal BF16, src/models/inkling2/mxfp8.hpp). The official ones lie inside.
+# a normal BF16, src/core/quant/mxfp8.hpp). The official ones lie inside.
 MX_SCALE_MIN, MX_SCALE_MAX = 10, 246
 MXFP8_E4M3, UE8M0 = TYPE_ID["MXFP8_E4M3"], TYPE_ID["UE8M0"]
 

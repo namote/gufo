@@ -245,7 +245,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
-  m->batch_policy_.emplace(*Traits(c.profile).mtp_costs, options.width_mode);
+  m->batch_policy_.emplace(kDefaultMtpCosts, options.width_mode);
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
@@ -664,8 +664,13 @@ bool Model::InDraftSubset(std::int32_t token) const {
 }
 
 std::string Model::ModelName() const {
-  return std::string(reader_->GetMetadataString("general.name")
-                         .value_or(Traits(config().profile).model_name));
+  if (const auto name = reader_->GetMetadataString("general.name");
+      name && !name->empty())
+    return std::string(*name);
+  const auto regions = reader_->GetMappedRegions();
+  if (!regions.empty() && !regions.front().source_path.empty())
+    return regions.front().source_path.stem().string();
+  return "qwen4exp";
 }
 
 const Config& Model::config() const noexcept {
@@ -812,8 +817,7 @@ Session::Session(std::shared_ptr<Model> model,
                  std::unique_ptr<rocm::Session> session)
     : model_(std::move(model)),
       session_(std::move(session)),
-      draft_length_(*Traits(model_->config().profile).mtp_costs,
-                    model_->options_.max_draft_tokens,
+      draft_length_(kDefaultMtpCosts, model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency(), model_->options_.width_mode),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());

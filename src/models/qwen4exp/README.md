@@ -12,13 +12,12 @@ Everything here is in `gufo::models::qwen4exp`; the GPU code is in its
 
 | Path | Contents |
 | --- | --- |
-| `profiles.hpp` | The size profiles (`Profile`) and one `ProfileTraits` entry per profile: the dimensions the loader matches, the upload precision, whether the kernels are qualified, the chat template family and the MTP cost table. Every per-profile decision reads it; nothing else tests which profile is loaded |
 | `route_policy.hpp` | Kernel routes. Config-level routes are decided once (`RoutePolicyFor`, stored by the executor); shape-level predicates take the actual launch shape. Upload re-encoding by tensor role and stored format (`UploadEncodingFor`) |
 | `config.*`, `rope_scaling.*`, `native_metadata.*` | Architecture parameters from GGUF or a native EXL3 pack, static YaRN, native pack metadata |
 | `weights.*`, `exl3_weights.*`, `exl3_ngram.*`, `ngram.*` | Host weight views (GGUF and EXL3 descriptors) and the PLE n-gram embedding tables |
 | `engine.*` | The Gufo-facing API: one resident model, sessions, shared projection batches |
 | `continuation_*` | Continuation-cache adapter: state inventory, capacity checks and hooks |
-| `mtp_*.hpp`, `draft_vocab.hpp`, `continuation_hooks.hpp` | MTP draft policy, cost tables (selected per profile in `profiles.hpp`), sampling and the draft vocabulary; host callbacks of adapter-owned sessions |
+| `mtp_*.hpp`, `draft_vocab.hpp`, `continuation_hooks.hpp` | MTP draft policy, the default cost table, sampling and the draft vocabulary; host callbacks of adapter-owned sessions |
 | `host_reencode.*` | Host re-encoding of IQ4_NL, Q6_K and Q5_K to Q8_0 on upload |
 | `reference.*`, `cpu_ops.*` | Scalar F32 reference model (`gufo_qwen4exp_reference`, built only by validation targets) |
 | [`kernels/rocm/`](kernels/rocm/) | Model stages and their fused epilogues. The host adapter binds compressed tensor views to the shared [EXL3 kernels](../../core/quant/exl3/). |

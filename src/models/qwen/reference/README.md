@@ -46,10 +46,10 @@ line endings (SHA-256
 pinned. It is reference data only: `chat_template_qwen4.cpp` is compiled from
 the official `encoding_qwen4.py`, whose text the unit-test goldens reproduce.
 
-Qwen4 shares the `qwen4exp` architecture with Qwen3.8-Flash-Next. An artifact
-is Qwen4 when its `tokenizer.ggml.pre` is `qwen4` or its `general.name`
-contains `Qwen4`, and it must then carry a pinned Qwen4 template; any other
-`qwen4exp` template is refused instead of getting the Qwen3.8 formatter.
+Qwen4 shares the `qwen4exp` architecture with Qwen3.8-Flash-Next. A pinned
+`tokenizer.chat_template` selects the formatter independently of the display
+name. A file declaring `tokenizer.ggml.pre=qwen4` must carry a pinned Qwen4
+template. Both formatters reject unrecognized `qwen4exp` templates.
 Efforts are `xhigh`, `high` (default), `low` and `off` (disabled thinking);
 provider-neutral `minimal`/`medium`/`max` map to `low`/`high`/`xhigh`.
 The generation prompt ends with the `<think>` control token (followed by

@@ -42,7 +42,7 @@ f32 = np.float32
 MAX_DRAFTS = 7          # kMaxMtpDraftTokens
 MAX_SPECULATIVE = 8     # executor rows: max_draft_tokens + 1
 
-# mtp_costs.hpp kFlashNextMtpCycleMilliseconds (an older revision), C1 rows at contexts 0 / 4096 / 32768 (widths 1..8).
+# mtp_costs.hpp kMtpCycleMilliseconds (an older revision), C1 rows at contexts 0 / 4096 / 32768 (widths 1..8).
 C1_COSTS = [
     [38.5, 47.3, 56.1, 65.7, 74.1, 82.2, 89.7, 96.8],
     [39.7, 49.3, 59.8, 69.7, 79.1, 89.1, 98.6, 108.8],

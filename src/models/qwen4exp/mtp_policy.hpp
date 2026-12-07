@@ -16,7 +16,7 @@
 namespace gufo::models::qwen4exp {
 
 inline constexpr unsigned kMeasuredMtpDrafts =
-    std::extent_v<decltype(kFlashNextMtpSampledSubsetMilliseconds), 1> - 1;
+    std::extent_v<decltype(kMtpSampledSubsetMilliseconds), 1> - 1;
 
 /// The occupancy an unplanned draft cycle is priced at, or 0 for the
 /// configured session count. Greedy output does not depend on the width, and

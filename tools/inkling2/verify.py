@@ -63,7 +63,7 @@ def rss() -> float:
 
 
 def mx8_to_bf16_bits(q: np.ndarray, s: np.ndarray) -> np.ndarray:
-    """The engine's integer rule (src/models/inkling2/mxfp8.hpp), written again
+    """The engine's integer rule (src/core/quant/mxfp8.hpp), written again
     here: E4M3 code q (uint8) times 2^(s - 127) (s uint8, broadcast) as BF16
     bits, valid for 10 <= s <= 246 and q not NaN."""
     q = q.astype(np.int64)

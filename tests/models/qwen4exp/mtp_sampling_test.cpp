@@ -20,7 +20,7 @@ namespace qfn = gufo::models::qwen4exp;
 namespace sampling = gufo::sampling;
 
 // The table every Flash-Next policy prices drafts with (profiles.hpp).
-const qfn::MtpCostTable& kCosts = qfn::kFlashNextMtpCosts;
+const qfn::MtpCostTable& kCosts = qfn::kDefaultMtpCosts;
 
 void Require(bool condition, const char* message) {
   if (!condition)

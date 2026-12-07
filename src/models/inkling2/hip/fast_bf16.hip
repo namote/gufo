@@ -10,7 +10,6 @@
 
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
-#include "src/models/inkling2/mxfp8.hpp"
 
 namespace gufo::models::inkling2::fast {
 namespace {

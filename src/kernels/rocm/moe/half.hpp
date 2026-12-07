@@ -2,7 +2,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/gemm/weight_type.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
 namespace gufo::hip::moe {
@@ -16,6 +16,20 @@ struct HalfTiles {
   const unsigned* bucket_count{};
 };
 hipError_t PrepareHalfTiles();
+using HalfTileKernel = bool (*)(const void* weights, const void* up,
+                                const __half* input, HalfTiles tiles,
+                                const float* gate, float* output,
+                                __half* output_half, unsigned channels,
+                                unsigned columns, hipStream_t stream);
+
+inline constexpr std::string_view kHalfTileGateUp = "gate_up";
+inline constexpr std::string_view kHalfTileDown = "down";
+struct HalfTileShape {
+  unsigned channels, columns;
+};
+using HalfTileRegistry =
+    core::weights::KernelRegistry<HalfTileShape, HalfTileKernel>;
+const HalfTileRegistry& SharedHalfTileRegistry();
 bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
                       const __half* input, HalfTiles tiles, const float* gate,
                       float* out, __half* half, unsigned channels, unsigned k,

@@ -1330,15 +1330,16 @@ void TestModelIdentity() {
         "the repository's CRLF copy of the template is pinned too");
   }
   {
-    // Name or tokenizer alone identifies Qwen4.
+    // The template identifies the formatter independently of the display name.
     const auto binary = GgufBuilder()
                             .Add("general.architecture", "qwen4exp")
-                            .Add("general.name", "Qwen4-35B-A3B-Instruct")
+                            .Add("general.name", "Renamed native checkpoint")
+                            .Add("tokenizer.ggml.pre", "qwen35")
                             .Add("tokenizer.chat_template", qwen4_template)
                             .Build();
     const auto reader = Open(binary);
     Expect(QwenChatTemplate::CreateFromGguf(*reader, &error) != nullptr,
-           "general.name containing Qwen4 identifies the artifact");
+           "a renamed native artifact uses the pinned template");
   }
   {
     error.clear();

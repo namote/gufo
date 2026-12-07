@@ -308,7 +308,7 @@ struct WidthPolicy {
   template<class Costs, unsigned Depths>
   class ChainHistory {
   public:
-    /// `costs` is the loaded profile's table (ProfileTraits::mtp_costs).
+    /// `costs` is the provider’s initial cycle-cost table.
     ChainHistory(const Costs& costs, std::uint32_t limit,
                  std::uint32_t concurrency = 1,
                  WidthMode mode = WidthMode::kAdaptive)
@@ -482,7 +482,7 @@ struct WidthPolicy {
   template<class Costs, unsigned Depths>
   class CohortHistory {
   public:
-    /// `costs` is the loaded profile's table (ProfileTraits::mtp_costs).
+    /// `costs` is the provider’s initial cycle-cost table.
     explicit CohortHistory(const Costs& costs,
                            WidthMode mode = WidthMode::kAdaptive) noexcept
         : mode_(mode), costs_(&costs) {}

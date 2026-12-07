@@ -1,5 +1,7 @@
 #pragma once
 
+#include <iterator>
+
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 
@@ -108,64 +110,65 @@ enum class UploadEncoding : std::uint8_t {
   return false;
 }
 
+namespace detail {
+using enum UploadRole;
+template<class... Role>
+constexpr std::uint32_t Roles(Role... role) {
+  return ((std::uint32_t{1} << static_cast<unsigned>(role)) | ...);
+}
+
+struct Reencoding {
+  GgmlType stored;
+  UploadEncoding resident;
+  std::uint32_t roles;
+};
+
+// Source-format rules. Each role chooses one resident representation.
+inline constexpr Reencoding kReencoding[] = {
+    {GgmlType::kIQ4_NL, UploadEncoding::kQ8_0,
+     Roles(kTokenEmbedding, kOutputHead)},
+    {GgmlType::kQ6_K, UploadEncoding::kQ8_0,
+     Roles(kTokenEmbedding, kRoutedExperts, kDenseMatrix)},
+    {GgmlType::kQ6_K, UploadEncoding::kNativeQ6K, Roles(kOutputHead)},
+    {GgmlType::kQ5_K, UploadEncoding::kQ8_0, Roles(kDenseMatrix)},
+    {GgmlType::kBF16, UploadEncoding::kQ8_0, Roles(kRequantizeBf16)},
+    {GgmlType::kBF16, UploadEncoding::kF32,
+     Roles(kWidenBf16, kHcInject, kSsmGate)},
+    {GgmlType::kF16, UploadEncoding::kF32, Roles(kHcInject)},
+    {GgmlType::kQ8_0, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
+    {GgmlType::kQ5_K, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
+    {GgmlType::kQ6_K, UploadEncoding::kF32, Roles(kHcInject, kSsmGate)},
+    {GgmlType::kF32, UploadEncoding::kBF16,
+     Roles(kSelectorMatrix, kSelectorBf16)},
+    {GgmlType::kQ4_K, UploadEncoding::kBF16, Roles(kSelectorBf16)},
+    {GgmlType::kQ6_K, UploadEncoding::kBF16, Roles(kSelectorBf16)},
+    {GgmlType::kQ8_0, UploadEncoding::kBF16, Roles(kSelectorBf16)},
+};
+
+constexpr bool UniqueReencoding() {
+  for (std::size_t i = 0; i < std::size(kReencoding); ++i)
+    for (std::size_t j = 0; j < i; ++j)
+      if (kReencoding[i].stored == kReencoding[j].stored &&
+          (kReencoding[i].roles & kReencoding[j].roles))
+        return false;
+  return true;
+}
+static_assert(UniqueReencoding());
+}  // namespace detail
+
 [[nodiscard]] constexpr UploadEncoding UploadEncodingFor(
-    UploadRole role, core::GgmlType type) noexcept {
-  using core::GgmlType;
+    UploadRole role, GgmlType type) noexcept {
   if (KernelsRead(role, type))
     return UploadEncoding::kAsStored;
-  switch (role) {
-    case UploadRole::kTokenEmbedding:
-      return type == GgmlType::kIQ4_NL || type == GgmlType::kQ6_K
-                 ? UploadEncoding::kQ8_0
-                 : UploadEncoding::kUnsupported;
-    case UploadRole::kOutputHead:
-      if (type == GgmlType::kQ6_K)
-        return UploadEncoding::kNativeQ6K;
-      return type == GgmlType::kIQ4_NL ? UploadEncoding::kQ8_0
-                                       : UploadEncoding::kUnsupported;
-    case UploadRole::kRoutedExperts:
-      return type == GgmlType::kQ6_K ? UploadEncoding::kQ8_0
-                                     : UploadEncoding::kUnsupported;
-    case UploadRole::kDenseMatrix:
-      // The dense kernel reads these packed rows after one more rounding to
-      // Q8_0.
-      return type == GgmlType::kQ5_K || type == GgmlType::kQ6_K
-                 ? UploadEncoding::kQ8_0
-                 : UploadEncoding::kUnsupported;
-    case UploadRole::kWidenBf16:
-      return type == GgmlType::kBF16 ? UploadEncoding::kF32
-                                     : UploadEncoding::kUnsupported;
-    case UploadRole::kDirectDense:
-    case UploadRole::kBlockScaleExperts:
-    case UploadRole::kMxExponent:
-    case UploadRole::kBlockDot:
-    case UploadRole::kFloatVector:
-    case UploadRole::kFloatOrBf16:
-      return UploadEncoding::kUnsupported;
-    case UploadRole::kSelectorMatrix:
-      return type == GgmlType::kF32 ? UploadEncoding::kBF16
-                                    : UploadEncoding::kUnsupported;
-    case UploadRole::kSelectorBf16:
-      return type == GgmlType::kF32 || type == GgmlType::kQ4_K ||
-                     type == GgmlType::kQ6_K || type == GgmlType::kQ8_0
-                 ? UploadEncoding::kBF16
-                 : UploadEncoding::kUnsupported;
-    case UploadRole::kNextTokenMatrix:
-      return KernelsRead(UploadRole::kBlockDot, type)
-                 ? UploadEncoding::kBF16
-                 : UploadEncoding::kUnsupported;
-    case UploadRole::kRequantizeBf16:
-      return type == GgmlType::kBF16 ? UploadEncoding::kQ8_0
-                                     : UploadEncoding::kUnsupported;
-    case UploadRole::kHcInject:
-    case UploadRole::kSsmGate:
-      // Exact: the stored values, decoded once (a few rows per layer).
-      return type == GgmlType::kQ8_0 || type == GgmlType::kBF16 ||
-                     type == GgmlType::kF16 || type == GgmlType::kQ5_K ||
-                     type == GgmlType::kQ6_K
-                 ? UploadEncoding::kF32
-                 : UploadEncoding::kUnsupported;
-  }
+  if (role == UploadRole::kNextTokenMatrix &&
+      KernelsRead(UploadRole::kBlockDot, type))
+    return UploadEncoding::kBF16;
+  if (role > UploadRole::kNextTokenMatrix)
+    return UploadEncoding::kUnsupported;
+  const auto requested = detail::Roles(role);
+  for (const auto& rule : detail::kReencoding)
+    if (rule.stored == type && (rule.roles & requested))
+      return rule.resident;
   return UploadEncoding::kUnsupported;
 }
 

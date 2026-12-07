@@ -129,6 +129,11 @@ struct ModelWeights {
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
 
+/// Validates the same tensor names, shapes and storage as Bind without
+/// mapping or reading payloads. Accepts a header-only GGUF reader.
+[[nodiscard]] bool ValidateGgufWeightLayout(const core::GgufReader& reader,
+                                            std::string* error_msg = nullptr);
+
 /// Binds one hyper-connection mixer named `<prefix>_{norm,down,up,inject}` or
 /// `<prefix>_{norm,down_inject,up}`; see the layouts in weights.cpp. Returns an
 /// empty mixer and sets `error_msg` on failure.

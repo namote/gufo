@@ -1551,7 +1551,6 @@ private:
            bool last_only = false, bool defer_epilogue = false,
            const std::uint16_t* shared_rotated = nullptr,
            MoeOutput* produced = nullptr, ConvertedRows converted = {});
-  static bool WmmaExpertShape(const DeviceLayer& l, const Config& c);
   struct FfnRoutes {
     bool defer_residual, half_mix, defer_epilogue;
   };

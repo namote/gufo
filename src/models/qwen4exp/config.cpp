@@ -8,28 +8,13 @@
 
 #include "src/core/gguf_config_schema.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
 
 constexpr std::string_view kArchitecture = "qwen4exp";
-
-/// The profile whose dimensions (ProfileTraits::dims) equal `c`'s.
-std::optional<Profile> MatchProfile(const Config& c) {
-  return qwen4exp::MatchProfile(
-      ProfileDims{.layers = c.num_layers,
-                  .hidden = c.hidden_size,
-                  .hc_low_rank = c.hc_low_rank,
-                  .heads = c.num_heads,
-                  .ssm_v_heads = c.ssm_num_v_heads,
-                  .experts = c.num_experts,
-                  .experts_used = c.num_experts_used,
-                  .expert_ff = c.expert_ff,
-                  .shared_expert_ff = c.shared_expert_ff,
-                  .ple_head_dim = c.ple_head_dim},
-      c.ple_layer >= 0);
-}
 
 }  // namespace
 
@@ -44,6 +29,19 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   }
 
   Config c;
+  const auto chat_template = gguf.GetMetadataString("tokenizer.chat_template");
+  if (chat_template && !chat_template->empty())
+    c.chat_family =
+        tokenization::QwenChatTemplate::CreateDefault(*chat_template)
+            ->GetFamily();
+  constexpr cfg::Field narrow_weights{"weight_precision.narrow_to_half"};
+  // Legacy artifacts used the Qwen4 tokenizer metadata to identify the
+  // checkpoints with half-precision matrix products.
+  c.narrow_weights_to_half =
+      r.Has(narrow_weights)
+          ? r.Boolean(narrow_weights)
+          : c.chat_family == tokenization::ChatTemplateFamily::kQwen4 ||
+                gguf.GetMetadataString("tokenizer.ggml.pre") == "qwen4";
   c.num_layers_all = r.UInt(cfg::num_hidden_layers);
   c.nextn_layers = r.Optional(gg::mtp, 0U);
   if (c.nextn_layers >= c.num_layers_all)
@@ -127,20 +125,7 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     throw std::runtime_error("shared next-token tensors require an MTP layer");
   r.CheckKeys();
 
-  // Structural limits of this runtime, not of the format.
-  if (c.context_length > INT32_MAX || c.hc_count < 2 ||
-      c.num_heads % c.num_kv_heads || c.rotary_dim == 0 || c.rotary_dim % 2 ||
-      c.rotary_dim > c.head_dim || c.rotary_dim > c.indexer_head_dim ||
-      c.ssm_num_v_heads % c.ssm_num_k_heads ||
-      c.ssm_inner_size != std::uint64_t{c.ssm_head_dim} * c.ssm_num_v_heads ||
-      c.num_experts_used > c.num_experts) {
-    throw std::runtime_error(
-        "qwen4exp metadata describes an unsupported shape");
-  }
-  // Satisfying divisibility alone does not make a shape executable. First
-  // the structure every size profile shares, then the profile itself; whether
-  // the kernels handle a profile is decided later
-  // (ProfileTraits::kernels_qualified).
+  // Geometry required by the recurrent, attention and HC implementations.
   if (c.nextn_layers > 1 || c.hc_count != 4 || c.full_attention_interval != 4 ||
       c.num_kv_heads != 2 || !hip::KvarnSupportsHeadDim(c.head_dim) ||
       c.rotary_dim != 64 || c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
@@ -150,21 +135,24 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     throw std::runtime_error(
         "unsupported qwen4exp structure (shared geometry mismatch)");
   }
-  const auto profile = MatchProfile(c);
-  if (!profile) {
+  // Structural limits of this runtime, not of the format.
+  if (c.context_length > INT32_MAX || c.hc_count < 2 ||
+      c.num_heads % c.num_kv_heads || c.rotary_dim == 0 || c.rotary_dim % 2 ||
+      c.rotary_dim > c.head_dim || c.rotary_dim > c.indexer_head_dim ||
+      c.ssm_num_v_heads % c.ssm_num_k_heads ||
+      c.ssm_inner_size != std::uint64_t{c.ssm_head_dim} * c.ssm_num_v_heads ||
+      !hip::moe::RouterTopKShape(c.num_experts, c.num_experts_used) ||
+      std::uint64_t{c.hidden_size} * c.hc_count > UINT32_MAX ||
+      2 * (std::uint64_t{c.num_heads} + c.num_kv_heads) * c.head_dim >
+          UINT32_MAX ||
+      2 * (std::uint64_t{c.ssm_num_k_heads} + c.ssm_num_v_heads) *
+              c.ssm_head_dim >
+          UINT32_MAX ||
+      std::uint64_t{c.ple_heads} * c.ple_head_dim > UINT32_MAX ||
+      c.hc_low_rank > UINT32_MAX - c.hc_count) {
     throw std::runtime_error(
-        "unsupported qwen4exp size profile: layers=" +
-        std::to_string(c.num_layers) +
-        " hidden=" + std::to_string(c.hidden_size) +
-        " hc_low_rank=" + std::to_string(c.hc_low_rank) +
-        " heads=" + std::to_string(c.num_heads) +
-        " ssm_v_heads=" + std::to_string(c.ssm_num_v_heads) +
-        " experts=" + std::to_string(c.num_experts) + "/" +
-        std::to_string(c.num_experts_used) + " expert_ff=" +
-        std::to_string(c.expert_ff) + "/" + std::to_string(c.shared_expert_ff) +
-        " ple_head_dim=" + std::to_string(c.ple_head_dim));
+        "qwen4exp metadata describes an unsupported shape");
   }
-  c.profile = *profile;
   if (require_trunk) {
     if (c.num_layers == 0 || c.num_layers % c.full_attention_interval != 0) {
       throw std::runtime_error(

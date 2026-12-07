@@ -116,10 +116,14 @@ A size variant of an architecture is a config, not a profile enum value.
 Per-size decisions that are measured (cost tables, upload precision) are data
 keyed by shape, with a default computed from the shape.
 
-**Replaces:** `MatchProfile` exact-size matching (`qwen4exp/config.cpp`,
-`profiles.hpp`) becomes shape validation plus measured-data lookup. `profiles.hpp` and
-`route_policy.hpp` are the good precedent (decided once, exhaustive, CPU
-tested); their content moves into the kernel shape rules (section 4).
+For qwen4exp, the GGUF template selects prompt formatting and the artifact
+supplies the display name. The optional boolean
+`qwen4exp.weight_precision.narrow_to_half` controls matrix narrowing. The
+reader derives the legacy default from tokenizer metadata. MTP bootstraps
+from the family’s measured default and updates its estimates from cycles.
+
+**Replaces:** the remaining format-specific route choices in
+`qwen4exp/route_policy.hpp` move beside the kernels they select.
 
 ## 3. Plan and execute
 
@@ -252,6 +256,13 @@ is created when its first kernel moves in:
   compile-time instance to its predicate.
 - **Format is the axis of variation**, not the model: a GEMM exists per
   (weight format, activation format), and a model picks by its weight map.
+- **Kernel registrations.** Common entries bind an operation, storage format
+  and shape predicate to a launcher. A model may resolve against its own
+  table of additional registrations and explicit overrides with one-line
+  reasons. Identical keys in a table are errors. Resolution preserves the
+  common table order and only an override replaces a matching common entry.
+  The routed half projection binds the launcher when it builds its MoE plan.
+
 - **Our own kernels.** Libraries we link (hipBLASLt, hipBLAS) are fine.
   Kernels copied or ported from another project are not; the ones in the
   tree are listed in section 11 as code to replace.

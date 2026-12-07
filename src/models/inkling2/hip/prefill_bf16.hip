@@ -9,7 +9,6 @@
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/prefill_bf16.hpp"
-#include "src/models/inkling2/mxfp8.hpp"
 
 namespace gufo::models::inkling2::fast {
 namespace {

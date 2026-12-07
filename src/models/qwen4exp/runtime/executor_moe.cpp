@@ -13,15 +13,6 @@ using decoder::MoeFeatures;
 using decoder::MoeLayout;
 }  // namespace
 
-bool Executor::WmmaExpertShape(const DeviceLayer& l, const Config& c) {
-  return (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
-         l.ffn_gate_exps.type == l.ffn_up_exps.type &&
-         route::RoutedWmmaDown(l.ffn_down_exps.type) !=
-             route::RoutedDown::kNone &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
-}
-
 struct Executor::MoePrograms {
   using Cache = core::plan::PlanCache<MoeLayout>;
   struct Layer {
@@ -33,7 +24,7 @@ struct Executor::MoePrograms {
     hip::moe::RouterFusedLaunch router{};
     gufo::hip::Exl3FastMlp shared_mlp{};
     bool shared_prerotated{};
-    WeightType gate{}, down{};
+    hip::moe::HalfTileKernel half_gate{}, half_down{};
   };
   std::map<MoeFeatures, Cache> shapes;
   std::vector<Layer> layers;
@@ -246,9 +237,10 @@ struct Executor::MoeRun {
             nullptr, s.routed_cursors + 1),
         "group expert tiles", error);
   }
-  bool half_product(const ggml::Rows& rows, const DeviceTensor& w,
-                    const void* other, const __half* input, const int* gather,
-                    const float* gate, float* out, __half* half) {
+  bool half_product(hip::moe::HalfTileKernel project, const ggml::Rows& rows,
+                    const DeviceTensor& w, const void* other,
+                    const __half* input, const int* gather, const float* gate,
+                    float* out, __half* half) {
     const ::gufo::hip::moe::HalfTiles map{
         nullptr,
         s.routed_bounds,
@@ -258,9 +250,8 @@ struct Executor::MoeRun {
         tile_rows,
         reinterpret_cast<const hip::moe::Bucket*>(s.routed_tiles),
         reinterpret_cast<const unsigned*>(s.routed_cursors)};
-    return ::gufo::hip::moe::ProjectHalfTiles(w.type, w.data, other, input, map,
-                                              gate, out, half, rows.ldy,
-                                              rows.ldx, e.stream_);
+    return project(w.data, other, input, map, gate, out, half, rows.ldy,
+                   rows.ldx, e.stream_);
   }
   void half_input() {
     e.PrepareHalfInput(e.stream_, x, rows, c.hidden_size);
@@ -270,19 +261,21 @@ struct Executor::MoeRun {
   bool wmma_gate(const ggml::Rows& map) {
     auto* up = reinterpret_cast<__half*>(s.up_e);
     if constexpr (Wide)
-      return check(
-          half_product(map, l.ffn_gate_exps, l.ffn_up_exps.data, converted.half,
-                       s.rows_token, nullptr, nullptr, up),
-          "routed F16 gate/up GEMM failed");
-    return check(half_product(map, l.ffn_gate_exps, nullptr, converted.half,
-                              s.rows_token, nullptr, s.gate_e, nullptr) &&
-                     half_product(map, l.ffn_up_exps, nullptr, converted.half,
-                                  s.rows_token, s.gate_e, nullptr, up),
-                 "routed F16 gate/up GEMM failed");
+      return check(half_product(layer.half_gate, map, l.ffn_gate_exps,
+                                l.ffn_up_exps.data, converted.half,
+                                s.rows_token, nullptr, nullptr, up),
+                   "routed F16 gate/up GEMM failed");
+    return check(
+        half_product(layer.half_gate, map, l.ffn_gate_exps, nullptr,
+                     converted.half, s.rows_token, nullptr, s.gate_e,
+                     nullptr) &&
+            half_product(layer.half_gate, map, l.ffn_up_exps, nullptr,
+                         converted.half, s.rows_token, s.gate_e, nullptr, up),
+        "routed F16 gate/up GEMM failed");
   }
   bool wmma_down(const ggml::Rows& map) {
     return check(
-        half_product(map, l.ffn_down_exps, nullptr,
+        half_product(layer.half_down, map, l.ffn_down_exps, nullptr,
                      reinterpret_cast<const __half*>(s.up_e), s.rows_slot,
                      nullptr, nullptr, reinterpret_cast<__half*>(s.down_e)),
         "routed F16 down GEMM failed");
@@ -290,8 +283,8 @@ struct Executor::MoeRun {
   bool adapted_wmma_gate(const ggml::Rows& map) {
     // The up dots occupy the not-yet-written down rows (expert_ff <= hidden).
     const auto project = [&](const DeviceTensor& w, float* dst) {
-      return half_product(map, w, nullptr, converted.half, s.rows_token,
-                          nullptr, dst, nullptr);
+      return half_product(layer.half_gate, map, w, nullptr, converted.half,
+                          s.rows_token, nullptr, dst, nullptr);
     };
     return check(
         project(l.ffn_gate_exps, s.gate_e) && project(l.ffn_up_exps, s.down_e),
@@ -310,10 +303,10 @@ struct Executor::MoeRun {
     auto* act = reinterpret_cast<__half*>(s.up_e);
     SwigluHalf(s.gate_e, s.down_e, act, std::size_t{slots} * c.expert_ff,
                e.stream_);
-    return check(
-        half_product(map, l.ffn_down_exps, nullptr, act, s.rows_slot, nullptr,
-                     nullptr, reinterpret_cast<__half*>(s.down_e)),
-        "routed F16 down GEMM failed");
+    return check(half_product(layer.half_down, map, l.ffn_down_exps, nullptr,
+                              act, s.rows_slot, nullptr, nullptr,
+                              reinterpret_cast<__half*>(s.down_e)),
+                 "routed F16 down GEMM failed");
   }
   bool half_down_terms() {
     return e.ExpertTerms(
@@ -567,6 +560,7 @@ void Executor::PrepareMoePlans() {
   using namespace decoder;
   auto programs = std::make_shared<MoePrograms>();
   const auto kernels = MoeRun::Kernels();
+  const auto& half = hip::moe::SharedHalfTileRegistry();
   const auto& c = config();
   const auto prepare = [&](const DeviceLayer& l) {
     const auto& a = l.ffn_gate_exps;
@@ -578,12 +572,12 @@ void Executor::PrepareMoePlans() {
     layer.gates = {BindTermWeight(a), BindTermWeight(b)};
     layer.down_terms = BindTermWeight(d);
     layer.shared_terms = BindTermWeight(sd);
-    layer.wmma = WmmaExpertShape(l, c);
-    layer.gate =
-        a.type == GgmlType::kQ5_K ? WeightType::kQ5_K : WeightType::kQ4_K;
-    layer.down = d.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-                 : d.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                             : WeightType::kQ5_1;
+    layer.half_gate =
+        half.Resolve(hip::moe::kHalfTileGateUp, a.type, {a.rows, a.cols});
+    layer.half_down =
+        half.Resolve(hip::moe::kHalfTileDown, d.type, {d.rows, d.cols});
+    layer.wmma = layer.half_gate && layer.half_down && a.type == b.type &&
+                 c.expert_ff % 64 == 0;
     const bool plain = !l.router.exl3 && (l.router.type == GgmlType::kF32 ||
                                           l.router.type == GgmlType::kF16 ||
                                           l.router.type == GgmlType::kBF16);

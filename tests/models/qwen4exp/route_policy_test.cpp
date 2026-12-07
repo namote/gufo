@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/weights/kernel_registry.hpp"
 #include "src/core/weights/reencode.hpp"
 #include "src/families/decoder/moe.hpp"
 #include "src/families/decoder/projection.hpp"
@@ -26,6 +27,7 @@
 #include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
+#include "src/models/qwen4exp/mtp_costs.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "tests/support/launch_plan.hpp"
@@ -51,7 +53,6 @@ void Require(bool condition, const std::string& message) {
 
 qfn::Config FlashNext() {
   qfn::Config c;
-  c.profile = qfn::Profile::kFlashNext;
   c.num_layers = 48;
   c.num_layers_all = 49;
   c.hidden_size = 2560;
@@ -84,7 +85,6 @@ qfn::Config FlashNext() {
 
 qfn::Config Qwen4() {
   qfn::Config c = FlashNext();
-  c.profile = qfn::Profile::kQwen4_35bA3b;
   c.num_layers = 40;
   c.num_layers_all = 40;
   c.hidden_size = 2048;
@@ -101,7 +101,7 @@ qfn::Config Qwen4() {
   return c;
 }
 
-/// A geometry no profile has: hidden 3072, rank 384, 32 query heads, 64
+/// A different decoder geometry: hidden 3072, rank 384, 32 query heads, 64
 /// DeltaNet value heads, expert FF 768.
 qfn::Config Synthetic() {
   qfn::Config c = FlashNext();
@@ -426,89 +426,55 @@ void CheckSynthetic() {
       "one complete head per tile, stacked rows, Q8 blocks and rotary pairs");
 }
 
-bool SameDims(const qfn::ProfileDims& a, const qfn::ProfileDims& b) {
-  return a.layers == b.layers && a.hidden == b.hidden &&
-         a.hc_low_rank == b.hc_low_rank && a.heads == b.heads &&
-         a.ssm_v_heads == b.ssm_v_heads && a.experts == b.experts &&
-         a.experts_used == b.experts_used && a.expert_ff == b.expert_ff &&
-         a.shared_expert_ff == b.shared_expert_ff &&
-         a.ple_head_dim == b.ple_head_dim;
+void CheckKernelRegistry() {
+  using gufo::core::GgmlType;
+  using gufo::core::weights::KernelRegistry;
+  using Registry = KernelRegistry<unsigned, unsigned (*)(unsigned)>;
+  constexpr auto aligned = +[](unsigned n) { return n && n % 32 == 0; };
+  constexpr auto shared_kernel = +[](unsigned n) { return n / 32; };
+  constexpr auto local_kernel = +[](unsigned n) { return n / 16; };
+  const Registry::Entry shared[] = {
+      {{"gate", GgmlType::kQ8_0, "aligned"}, aligned, shared_kernel}};
+  const Registry::Entry extra[] = {
+      {{"package expert down", GgmlType::kQ6_K, "aligned"},
+       aligned,
+       local_kernel}};
+  const auto overrides = std::array{Registry::OverrideKernel(
+      {"gate", GgmlType::kQ8_0, "aligned"}, local_kernel,
+      "This package has a different gate output stride")};
+  const Registry common{shared};
+  const auto package = common.ForPackage(extra, overrides);
+  Require(common.Resolve("gate", GgmlType::kQ8_0, 64) == shared_kernel &&
+              package.Resolve("gate", GgmlType::kQ8_0, 64) == local_kernel,
+          "kernel override did not stay within its package");
+  Require(!common.Resolve("package expert down", GgmlType::kQ6_K, 64) &&
+              package.Resolve("package expert down", GgmlType::kQ6_K, 64) ==
+                  local_kernel &&
+              !package.Resolve("package expert down", GgmlType::kQ6_K, 65),
+          "kernel extension ignored its scope or shape");
+
+  const Registry::Entry duplicate[] = {shared[0], shared[0]};
+  const auto rejects = [](auto build) {
+    try {
+      build();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  Require(rejects([&] { (void)Registry{duplicate}; }) &&
+              rejects([&] { (void)Registry{shared, shared}; }) && rejects([&] {
+                (void)Registry{shared,
+                               {},
+                               std::array{Registry::OverrideKernel(
+                                   shared[0].key, local_kernel, "")}};
+              }),
+          "invalid kernel registration accepted");
 }
 
-// The whole profile table (profiles.hpp), field by field. Changing a value
-// here changes what a profile loads, how it uploads or how it drafts.
-void CheckProfileTable() {
-  using gufo::tokenization::ChatTemplateFamily;
-  Require(qfn::kProfiles.size() == 2, "two profiles");
-
-  const qfn::ProfileTraits flash = qfn::Traits(qfn::Profile::kFlashNext);
-  Require(flash.name == "flash-next" &&
-              qfn::ProfileName(qfn::Profile::kFlashNext) == "flash-next",
-          "Flash-Next name");
-  // The deployed pack's general.name: changing it changes the served model
-  // id and the Qwen3.8 chat-template identification.
-  Require(flash.model_name == "Qwen3.8 Flash Next", "Flash-Next model name");
-  Require(SameDims(flash.dims, {.layers = 48,
-                                .hidden = 2560,
-                                .hc_low_rank = 320,
-                                .heads = 24,
-                                .ssm_v_heads = 48,
-                                .experts = 512,
-                                .experts_used = 10,
-                                .expert_ff = 640,
-                                .shared_expert_ff = 640,
-                                .ple_head_dim = 160}),
-          "Flash-Next dimensions");
-  // The deployed numerics: changing either flag changes production output.
-  Require(!flash.precision.bf16_matrices_as_f16,
-          "Flash-Next keeps BF16 weights as BF16");
-  Require(flash.kernels_qualified, "Flash-Next kernels are qualified");
-  Require(flash.chat_family == ChatTemplateFamily::kQwen38,
-          "Flash-Next formats Qwen3.8 prompts");
-  Require(flash.mtp_costs == &qfn::kFlashNextMtpCosts,
-          "Flash-Next prices drafts with its measured table");
-
-  const qfn::ProfileTraits q4 = qfn::Traits(qfn::Profile::kQwen4_35bA3b);
-  Require(q4.name == "qwen4-35b-a3b" &&
-              qfn::ProfileName(qfn::Profile::kQwen4_35bA3b) == "qwen4-35b-a3b",
-          "Qwen4 name");
-  Require(q4.model_name == "Qwen4 35B A3B" &&
-              q4.model_name.find("Qwen4") != std::string_view::npos,
-          "Qwen4 model name (identifies a Qwen4 artifact)");
-  // Matching by dimensions: each profile's own, the PLE head dimension only
-  // with a PLE layer, nothing for another geometry.
-  for (const qfn::Profile profile : qfn::kProfiles) {
-    qfn::ProfileDims d = qfn::Traits(profile).dims;
-    Require(qfn::MatchProfile(d, true) == profile, "profile matches its dims");
-    d.ple_head_dim += 16;
-    Require(
-        !qfn::MatchProfile(d, true) && qfn::MatchProfile(d, false) == profile,
-        "PLE head dimension counts only with a PLE layer");
-    d.hidden += 64;
-    Require(!qfn::MatchProfile(d, false), "another hidden size matches none");
-  }
-  Require(SameDims(q4.dims, {.layers = 40,
-                             .hidden = 2048,
-                             .hc_low_rank = 256,
-                             .heads = 16,
-                             .ssm_v_heads = 32,
-                             .experts = 256,
-                             .experts_used = 8,
-                             .expert_ff = 512,
-                             .shared_expert_ff = 512,
-                             .ple_head_dim = 128}),
-          "Qwen4 dimensions");
-  Require(q4.precision.bf16_matrices_as_f16,
-          "Qwen4 BF16 matrices must run with F16 activations");
-  Require(q4.kernels_qualified, "Qwen4 kernels are qualified");
-  Require(q4.chat_family == ChatTemplateFamily::kQwen4,
-          "Qwen4 formats Qwen4 prompts");
-  // Unmeasured on Qwen4: the Flash-Next table, marked as such.
-  Require(q4.mtp_costs == &qfn::kFlashNextMtpCosts,
-          "Qwen4 borrows the Flash-Next MTP table, unmeasured");
-
+void CheckMtpCostTable() {
   // Corners of the measured table, so an edit of its values shows here.
-  const qfn::MtpCostTable& t = qfn::kFlashNextMtpCosts;
+  const qfn::MtpCostTable& t = qfn::kDefaultMtpCosts;
   Require(t.cycle_ms[0][0][0] == 35.2F && t.cycle_ms[0][4][7] == 338.7F &&
               t.cycle_ms[2][0][0] == 36.2F && t.cycle_ms[2][4][7] == 377.8F &&
               t.sampled_subset_ms[0][0] == 35.3F &&
@@ -1531,7 +1497,8 @@ int main() {
     CheckLoraRoutes();
     CheckAttentionTiles();
     CheckAttentionSchedule();
-    CheckProfileTable();
+    CheckMtpCostTable();
+    CheckKernelRegistry();
     CheckPinned(FlashNext(), "Flash-Next");
     CheckPinned(Qwen4(), "Qwen4");
     CheckMeasuredTables();

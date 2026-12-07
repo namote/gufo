@@ -80,7 +80,85 @@ struct Output {
     half[i] = __float2half(value);
   }
 };
+template<core::GgmlType T>
+bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
+                      HalfTiles tiles, const float* gate, float* out,
+                      __half* half, unsigned channels, unsigned k,
+                      hipStream_t stream) {
+  const auto qk = QuantBlockQK(T);
+  if (!weights || !input || !tiles.count || !tiles.height ||
+      (!tiles.tiles && !(tiles.buckets && tiles.bucket_count)) ||
+      !tiles.bounds || !tiles.gather || !tiles.scatter || !channels || !k ||
+      !qk || k % qk || (out == nullptr) == (half == nullptr) ||
+      ((up || gate) && !half) || (up && gate))
+    return false;
+  const Items items{weights, reinterpret_cast<const _Float16*>(input),
+                    tiles.gather, channels * QuantRowBytes(T, k), tiles};
+  const auto launch =
+      [&]<int Products, unsigned Groups, unsigned TokenTiles>() {
+        const dim3 grid((channels + Groups * 32 - 1) / (Groups * 32),
+                        tiles.count);
+        IndexedHalfGemm<Groups, TokenTiles><<<grid, 256, 0, stream>>>(
+            items, Output<Products>{tiles.scatter, channels, gate, out, half},
+            channels, k, Weights<T>{weights, up});
+      };
+  if (up)
+    launch.template operator()<2, 2, 2>();
+  else if (tiles.height <= 16)
+    launch.template operator()<1, 8, 1>();
+  else if (tiles.height <= 64)
+    launch.template operator()<1, 4, 2>();
+  else
+    launch.template operator()<1, 2, 2>();
+  return hipGetLastError() == hipSuccess;
+}
+
+template<core::GgmlType T>
+bool HalfTileAligned(HalfTileShape shape) {
+  static_assert(QuantBlockQK(T) != 0);
+  return shape.channels && shape.columns &&
+         shape.columns % QuantBlockQK(T) == 0;
+}
+
+using enum core::GgmlType;
+// Keep gate/up and down eligibility independent so the planner can preserve
+// the existing mix of fast and generic expert projections.
+constexpr HalfTileRegistry::Entry kHalfTiles[] = {
+    {{kHalfTileGateUp, kQ4_K, "whole_block"},
+     HalfTileAligned<kQ4_K>,
+     ProjectHalfTiles<kQ4_K>},
+    {{kHalfTileGateUp, kQ5_K, "whole_block"},
+     HalfTileAligned<kQ5_K>,
+     ProjectHalfTiles<kQ5_K>},
+    {{kHalfTileDown, kQ5_K, "whole_block"},
+     HalfTileAligned<kQ5_K>,
+     ProjectHalfTiles<kQ5_K>},
+    {{kHalfTileDown, kQ5_1, "whole_block"},
+     HalfTileAligned<kQ5_1>,
+     ProjectHalfTiles<kQ5_1>},
+    {{kHalfTileDown, kQ8_0, "whole_block"},
+     HalfTileAligned<kQ8_0>,
+     ProjectHalfTiles<kQ8_0>},
+};
+
+constexpr HalfTileRegistry kRegistry{kHalfTiles};
+
+HalfTileKernel ResolveHalfTiles(core::GgmlType type, HalfTileShape shape) {
+  if (const auto gate = kRegistry.Resolve(kHalfTileGateUp, type, shape))
+    return gate;
+  return kRegistry.Resolve(kHalfTileDown, type, shape);
+}
+
 }  // namespace
+
+bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
+                      const __half* input, HalfTiles tiles, const float* gate,
+                      float* out, __half* half, unsigned channels, unsigned k,
+                      hipStream_t stream) {
+  const auto project = ResolveHalfTiles(type, {channels, k});
+  return project && project(weights, up, input, tiles, gate, out, half,
+                            channels, k, stream);
+}
 
 hipError_t PrepareHalfTiles() {
   hipFuncAttributes attr{};
@@ -89,55 +167,10 @@ hipError_t PrepareHalfTiles() {
   return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel));
 }
 
-bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
-                      const __half* input, HalfTiles tiles, const float* gate,
-                      float* out, __half* half, unsigned channels, unsigned k,
-                      hipStream_t stream) {
-  const auto qk = QuantBlockQK(type);
-  if (!weights || !input || !tiles.count || !tiles.height ||
-      (!tiles.tiles && !(tiles.buckets && tiles.bucket_count)) ||
-      !tiles.bounds || !tiles.gather || !tiles.scatter || !channels || !k ||
-      !qk || k % qk || (out == nullptr) == (half == nullptr) ||
-      ((up || gate) && !half) || (up && gate))
-    return false;
-  const Items items{weights, reinterpret_cast<const _Float16*>(input),
-                    tiles.gather, channels * QuantRowBytes(type, k), tiles};
-  const auto launch = [&]<core::GgmlType T, int Products, unsigned Groups,
-                          unsigned TokenTiles>() {
-    const dim3 grid((channels + Groups * 32 - 1) / (Groups * 32), tiles.count);
-    IndexedHalfGemm<Groups, TokenTiles><<<grid, 256, 0, stream>>>(
-        items, Output<Products>{tiles.scatter, channels, gate, out, half},
-        channels, k, Weights<T>{weights, up});
-  };
-  const auto select = [&]<core::GgmlType T>() {
-    if (up)
-      launch.template operator()<T, 2, 2, 2>();
-    else if (tiles.height <= 16)
-      launch.template operator()<T, 1, 8, 1>();
-    else if (tiles.height <= 64)
-      launch.template operator()<T, 1, 4, 2>();
-    else
-      launch.template operator()<T, 1, 2, 2>();
-  };
-  using enum core::GgmlType;
-  switch (type) {
-    case kQ4_K:
-      select.template operator()<kQ4_K>();
-      break;
-    case kQ5_K:
-      select.template operator()<kQ5_K>();
-      break;
-    case kQ5_1:
-      select.template operator()<kQ5_1>();
-      break;
-    case kQ8_0:
-      select.template operator()<kQ8_0>();
-      break;
-    default:
-      return false;
-  }
-  return hipGetLastError() == hipSuccess;
+const HalfTileRegistry& SharedHalfTileRegistry() {
+  return kRegistry;
 }
+
 namespace {
 
 // Routed expert GEMMs: assignment rows are compacted by expert with every

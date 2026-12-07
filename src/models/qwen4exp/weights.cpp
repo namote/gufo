@@ -38,7 +38,7 @@ struct Binder : core::weights::GgufMatrixBinder {
     } else if (has_combined) {
       const TensorRef whole =
           Get(combined, cols, first_rows + second_rows, 1, {role});
-      if (!whole.empty()) {
+      if (whole.cols != 0) {
         first = RowSlice(whole, 0, first_rows);
         second = RowSlice(whole, first_rows, second_rows);
       }
@@ -77,7 +77,7 @@ struct Binder : core::weights::GgufMatrixBinder {
       const TensorRef whole =
           Get(combined_name, hc_dim, c.hc_low_rank + c.hc_count, 1,
               {dense, inject});
-      if (!whole.empty()) {
+      if (whole.cols != 0) {
         m.down = RowSlice(whole, 0, c.hc_low_rank);
         m.inject = RowSlice(whole, c.hc_low_rank, c.hc_count);
       }
@@ -158,13 +158,15 @@ LayerWeights BindLayer(
   return b.ok() ? l : LayerWeights{};
 }
 
-std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
-                                               std::string* error_msg) {
+namespace {
+std::optional<ModelWeights> BindModel(const core::GgufReader& reader,
+                                      std::string* error_msg,
+                                      Binder::Payload payload) {
   auto config = Config::FromGguf(reader, true, error_msg);
   if (!config.has_value()) {
     return std::nullopt;
   }
-  Binder b{reader, error_msg};
+  Binder b{reader, error_msg, payload};
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
@@ -187,7 +189,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
                        {route::UploadRole::kTokenEmbedding});
   w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
                    {route::UploadRole::kOutputHead}, false);
-  if (w.output.empty()) {
+  if (w.output.cols == 0) {
     w.output = w.token_embd;
   }
   w.hc_head = b.Mixer("output_hc", c, false);
@@ -216,6 +218,18 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   w.converted = b.converted;
   return w;
+}
+
+}  // namespace
+
+std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
+                                               std::string* error_msg) {
+  return BindModel(reader, error_msg, Binder::Payload::Bind);
+}
+
+bool ValidateGgufWeightLayout(const core::GgufReader& reader,
+                              std::string* error_msg) {
+  return BindModel(reader, error_msg, Binder::Payload::Describe).has_value();
 }
 
 std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,

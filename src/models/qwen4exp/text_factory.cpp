@@ -85,9 +85,8 @@ public:
                           std::string artifact_fingerprint = {},
                           std::string draft_fingerprint = {},
                           std::size_t kv_pool_bytes = 0)
-      : QwenChatRunner(
-            model->tokenizer(), model->VisionEncoder(), max_context,
-            models::qwen4exp::Traits(model->config().profile).chat_family),
+      : QwenChatRunner(model->tokenizer(), model->VisionEncoder(), max_context,
+                       model->config().chat_family),
         model_(std::move(model)),
         use_mtp_(use_mtp),
         max_draft_tokens_(max_draft_tokens) {
@@ -122,7 +121,7 @@ public:
     // supply file fingerprints when disk caching is disabled. Its model
     // lifetime is an exact process-local identity; durable caches still
     // require the validated full artifact fingerprints below.
-    const auto& traits = models::qwen4exp::Traits(model_->config().profile);
+    const auto chat_family = model_->config().chat_family;
     const auto payload = models::qwen4exp::Session::SnapshotPayloadVersion(
         model_->RecurrentState(), model_->Kvarn());
     std::optional<DraftIdentity> draft;
@@ -136,14 +135,14 @@ public:
       draft = provider;
     }
     component_identity_ = TextCompatibilityIdentity(
-        {.model_kind = traits.name,
+        {.model_kind = "qwen4exp",
          .artifact_scheme = model_->IsNativeExl3() ? core::kNativeIdentityScheme
                                                    : core::kGgufIdentityScheme,
          .artifact_fingerprint = artifact_fingerprint,
          .template_id =
-             tokenization::QwenChatTemplate::TemplateIdOf(traits.chat_family),
-         .template_sha256 = tokenization::QwenChatTemplate::ReferenceSha256Of(
-             traits.chat_family),
+             tokenization::QwenChatTemplate::TemplateIdOf(chat_family),
+         .template_sha256 =
+             tokenization::QwenChatTemplate::ReferenceSha256Of(chat_family),
          .state_abi_version = models::qwen4exp::kContinuationStateAbiVersion,
          .payload_layout = "qfn-rocm-session-snapshot",
          .payload_version = payload,
@@ -1315,19 +1314,6 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
     if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
                                                               &load_error)) {
       SetError(error, "Unsupported qwen4exp chat template: " + load_error);
-      return false;
-    }
-    // `qwen4exp` carries Qwen3.8-Flash-Next and Qwen4: the prompt formatter
-    // the chat template selects must be the one the profile runs with
-    // (ProfileTraits::chat_family). Checked before the heavy model creation;
-    // the same validated configuration supplies the native context above.
-    if (models::qwen4exp::Traits(profile_config->profile).chat_family !=
-        tokenization::QwenChatTemplate::FamilyFromGguf(*reader)) {
-      SetError(error,
-               "qwen4exp chat template does not match the model geometry (" +
-                   std::string(
-                       models::qwen4exp::ProfileName(profile_config->profile)) +
-                   "): refusing to format prompts with the wrong family");
       return false;
     }
   }
