@@ -644,8 +644,8 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     if (block < ab_blocks) {
       const std::uint32_t row = block * kWaves + threadIdx.x / warpSize;
       if (row < 2 * v_heads) {
-        ProjectRow<ab_type, ab_tokens, 2>(ab_w, ab_x, ab_out, 2 * v_heads, ab_k,
-                                          row, threadIdx.x % warpSize);
+        ProjectRow<ab_type, ab_tokens, 4, 4>(ab_w, ab_x, ab_out, 2 * v_heads,
+                                             ab_k, row, threadIdx.x % warpSize);
       }
       FusedDone(&st->ab_done);
       return;
