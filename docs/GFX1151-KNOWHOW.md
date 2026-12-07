@@ -7496,3 +7496,18 @@ The exponential exponent-adjustment sites drop from six to zero
 and `v_div_scale_f32` sites from twelve to eight. The host SiLU
 formula check over 262,145 values gives a maximum error of
 1.398e-7 scaled by max(1, |SiLU|), and the CPU EXL3 reference passes.
+
+### Host drift during trials; re-measured after preflight
+
+Traces after several back-to-back model loads drifted (HEAD RoutedF16Product
+902 → 941 ms, TiledGemm 731 → 792 ms) until the host preflight was rerun.
+Every trial below was re-measured after a fresh PREFLIGHT OK (serial
+Flash-Next pp2048; HEAD 902 ms routed, 731 ms tiled, GDN 204 ms):
+- Raw convolution sample reuse in prefill GDN (9cb40844f): GGUF 204 → 210 ms,
+  EXL3 212 → 249 ms. Reverted.
+- Routed panel-outer loop: 902 → 939 ms. Rejected.
+- Routed weight prefetch two groups ahead: 902 → 911 ms, TiledGemm 731 → 745.
+  Rejected.
+- EXL3 activation on the shared SiLU (caee499a1): ActivateExpertRows
+  71 → 66 ms. Kept.
+Run the preflight before every trace, not once per session.
