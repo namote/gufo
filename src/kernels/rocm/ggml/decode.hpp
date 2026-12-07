@@ -252,8 +252,13 @@ __device__ inline std::uint32_t Iq4NlLookup4(std::uint32_t nibbles) noexcept {
 //
 //     w[j] = scale * code[j] - offset      for j in [0, 16)
 //
-// Sixteen is both the smallest scale group (Q3_K and Q6_K) and one WMMA K
-// fragment. Q4_K, Q5_K and Q5_1 encode an explicit minimum.
+// This is the single primitive the decode GEMV, the prefill WMMA GEMM and the
+// embedding lookup all build on. Sixteen is the smallest scale group any of
+// these formats uses (Q3_K and Q6_K carry one scale per sixteen elements, the
+// rest per thirty-two or per super-block) AND it is exactly the K depth of one
+// `wmma_16x16x16_iu8` fragment, so the GEMM never needs a scale that changes
+// inside a fragment. `offset` is non-zero only for the two formats that encode
+// an explicit minimum (Q4_K, Q5_K and Q5_1).
 //
 // Expanding a double-width sub-block raised VGPR use from 88 to 120–136.
 struct QuantSub16 {
@@ -270,29 +275,25 @@ struct QuantSub16 {
 template<bool Signed = false>
 __device__ __forceinline__ auto DecodeHalfAffine(const QuantSub16& weight) {
   using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
-  using Bytes = std::uint8_t __attribute__((ext_vector_type(4)));
-  using Floats = float __attribute__((ext_vector_type(4)));
-  using HalfQuad = _Float16 __attribute__((ext_vector_type(4)));
+  using FloatPair = float __attribute__((ext_vector_type(2)));
   using Halves = _Float16 __attribute__((ext_vector_type(16)));
   HalfPair values[8];
   const auto convert = [&](__half2 pair) {
-    const auto q = __builtin_bit_cast(HalfPair, pair);
-    return HalfPair{
-        _Float16(__fsub_rn(__fmul_rn(q[0], weight.scale), weight.offset)),
-        _Float16(__fsub_rn(__fmul_rn(q[1], weight.scale), weight.offset))};
+    const auto q =
+        __builtin_convertvector(__builtin_bit_cast(HalfPair, pair), FloatPair);
+    if constexpr (Signed)
+      return HalfPair{static_cast<_Float16>(__fsub_rn(
+                          __fmul_rn(q[0], weight.scale), weight.offset)),
+                      static_cast<_Float16>(__fsub_rn(
+                          __fmul_rn(q[1], weight.scale), weight.offset))};
+    else
+      return __builtin_convertvector(q * weight.scale - weight.offset,
+                                     HalfPair);
   };
 #pragma unroll
   for (unsigned i = 0; i < 4; ++i) {
-    if constexpr (Signed) {
-      values[2 * i] = convert(ByteCodePair<false>(weight.w[i]));
-      values[2 * i + 1] = convert(ByteCodePair<true>(weight.w[i]));
-    } else {
-      const auto q = __builtin_convertvector(
-          __builtin_bit_cast(Bytes, weight.w[i]), Floats);
-      const auto half =
-          __builtin_convertvector(q * weight.scale - weight.offset, HalfQuad);
-      __builtin_memcpy(values + 2 * i, &half, sizeof(half));
-    }
+    values[2 * i] = convert(ByteCodePair<Signed, false>(weight.w[i]));
+    values[2 * i + 1] = convert(ByteCodePair<Signed, true>(weight.w[i]));
   }
   return __builtin_bit_cast(Halves, values);
 }

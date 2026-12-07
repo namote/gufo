@@ -7176,3 +7176,11 @@ VGPRs and zero scratch. The host F32 check passed tight and padded
 IDs, sorted padded entries, explicit source bounds and an unsigned
 extent limit. Projected serial saving is 4 ms. GPU timing and
 model-quality measurements are pending.
+
+### 10n shared affine byte conversion (reverted)
+
+Converting routed affine bytes directly to float in the shared GGML decode
+(440339eb7) left GGUF decode RowGemm unchanged (1,678.6 vs 1,677.3 ms, serial
+P=16 N=64 trace) and slowed prefill: RoutedF16Product 940 → 955 ms, TiledGemm
+763 → 771 ms (serial pp2048). Reverted. Kept 10n: router singleton selection
+(RouterFused 81.6 → 74.4 ms), GDN/HC singleton binding (neutral).

@@ -14,14 +14,15 @@ struct Q8_0Block {
 };
 static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 
-template<bool Upper>
+template<bool Signed, bool Upper>
 __device__ __forceinline__ __half2 ByteCodePair(unsigned codes) {
   constexpr unsigned selectors = Upper ? 0x03070206U : 0x01050004U;
+  constexpr unsigned bias = Signed ? 0xe480e480U : 0xe400e400U;
+  const unsigned u = Signed ? codes ^ 0x80808080U : codes;
   // Insert bytes into the mantissa at 1024, where the F16 ULP is one.
-  const auto bits =
-      __builtin_amdgcn_perm(codes ^ 0x80808080U, 0x64646464U, selectors);
+  const auto bits = __builtin_amdgcn_perm(u, 0x64646464U, selectors);
   return __hadd2(__builtin_bit_cast(__half2, bits),
-                 __builtin_bit_cast(__half2, 0xe480e480U));
+                 __builtin_bit_cast(__half2, bias));
 }
 
 // A dense panel strip, a routed WMMA operand, or a lane-owned block.
@@ -44,8 +45,8 @@ struct Q8HalfStrip {
     __half2 result[Width / 2];
 #pragma unroll
     for (unsigned i = 0; i < Width / 4; ++i) {
-      result[2 * i] = __hmul2(ByteCodePair<false>(codes[i]), scale);
-      result[2 * i + 1] = __hmul2(ByteCodePair<true>(codes[i]), scale);
+      result[2 * i] = __hmul2(ByteCodePair<true, false>(codes[i]), scale);
+      result[2 * i + 1] = __hmul2(ByteCodePair<true, true>(codes[i]), scale);
     }
     return __builtin_bit_cast(Halves, result);
   }
