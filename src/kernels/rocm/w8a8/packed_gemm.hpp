@@ -23,32 +23,47 @@ struct PackedInput {
   }
 };
 
-// A wave streams one Q8_0 row against several Q8_1 inputs. Four lanes
-// share a K32 block; even the short rank projections use every lane.
+struct PackedWeight {
+  Words codes;
+  float scale;
+};
+
+__device__ __forceinline__ PackedWeight
+FetchPackedWeight(const Q8_0Block& block, unsigned half) {
+  PackedWeight weight;
+  __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
+  weight.scale = __half2float(block.d);
+  return weight;
+}
+
+__device__ __forceinline__ int PackedDot16(Words w, Words x) {
+  int dot = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    dot = __builtin_amdgcn_sudot4(true, w[i], true, x[i], dot, false);
+  return dot;
+}
+
+// A wave streams one Q8_0 row against several Q8_1 inputs. Two lanes
+// own a K32 block and each reads a contiguous strip of sixteen codes.
 template<unsigned Tokens>
-__device__ __forceinline__ void PackedRowDot(const Q8_0Block* weights,
-                                             PackedInput input, unsigned first,
-                                             unsigned active, unsigned blocks,
-                                             float (&sums)[Tokens]) {
+__device__ __forceinline__ void PackedRowDot(
+    const Q8_0Block* weights, PackedInput input, unsigned first,
+    unsigned active, unsigned blocks, float (&sums)[Tokens]) {
   const unsigned lane = threadIdx.x % 32;
-  const unsigned offset = (lane % 4) * 8;
+  const unsigned half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
-  for (unsigned b = lane / 4; b < blocks; b += 8) {
-    int w[2];
-    __builtin_memcpy(w, weights[b].qs + offset, sizeof(w));
-    const float dw = __half2float(weights[b].d);
+  for (unsigned b = lane / 2; b < blocks; b += 16) {
+    const auto weight = FetchPackedWeight(weights[b], half);
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) {
       if (t >= active)
         break;
-      const auto& x = input.rows[std::size_t{first + t} * input.stride + b];
-      int q[2];
-      __builtin_memcpy(q, x.qs + offset, sizeof(q));
-      int dot = __builtin_amdgcn_sudot4(true, w[0], true, q[0], 0, false);
-      dot = __builtin_amdgcn_sudot4(true, w[1], true, q[1], dot, false);
-      sums[t] += (dw * __low2float(x.ds)) * dot;
+      const auto q = input.Codes(0, first + t, b, 0, half);
+      const float dx = input.Scale(0, first + t, b, 0, 0);
+      sums[t] += (weight.scale * dx) * PackedDot16(weight.codes, q);
     }
   }
 #pragma unroll
@@ -62,9 +77,11 @@ __device__ __forceinline__ void PackedRowDot(const Q8_0Block* weights,
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
 
-// One block finishes 32 output channels, including both the block scale and
-// its codes when consumed by another Q8 projection. Adjacent lanes stream
-// adjacent K32 weight blocks; up to four input tokens share each weight load.
+template<PackedOutput Output>
+constexpr unsigned kPackedChannels = Output == PackedOutput::kSiluQ8 ? 32 : 8;
+
+// One wave finishes a projection row. If the output is packed, eight
+// waves cooperate to produce all 32 codes and the scale of each Q8 block.
 template<PackedOutput Output, unsigned Tokens>
 __global__ __launch_bounds__(256) void PackedRows(
     const Q8_0Block* weights, const Q8_0Block* gate, PackedInput input,
@@ -73,8 +90,9 @@ __global__ __launch_bounds__(256) void PackedRows(
   const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
   const unsigned first = blockIdx.y * Tokens;
   __shared__ float group[Tokens][32];
-  for (unsigned sub = wave; sub < 32; sub += 8) {
-    const unsigned row = blockIdx.x * 32 + sub;
+  constexpr unsigned channels = kPackedChannels<Output>;
+  for (unsigned sub = wave; sub < channels; sub += 8) {
+    const unsigned row = blockIdx.x * channels + sub;
     if (row >= m)
       break;
     float value[Tokens];

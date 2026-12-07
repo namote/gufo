@@ -110,11 +110,12 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
             matrix, input, tokens, k);
   } else {
     const auto launch = [&]<PackedOutput Op, unsigned Width>() {
+      constexpr unsigned channels = kPackedChannels<Op>;
       PackedRows<Op, Width>
-          <<<dim3((rows + 31) / 32, (tokens + Width - 1) / Width), 256, 0,
-             stream>>>(static_cast<const Q8_0Block*>(weights),
-                       static_cast<const Q8_0Block*>(gate), input, out,
-                       packed_output, tokens, rows, k / 32, padded, scale);
+          <<<dim3(1 + (rows - 1) / channels, (tokens + Width - 1) / Width), 256,
+             0, stream>>>(static_cast<const Q8_0Block*>(weights),
+                          static_cast<const Q8_0Block*>(gate), input, out,
+                          packed_output, tokens, rows, k / 32, padded, scale);
     };
     const auto dispatch = [&]<PackedOutput Op>() {
       if (tokens == 1)

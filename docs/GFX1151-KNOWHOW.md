@@ -30,6 +30,28 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Flash-Next GGUF decode regression (2026-12-07)
+
+Flash-Next UD-Q4_K_XL, `bench -p 16 -n 128`, serial traces supplied by
+Claude, comparing `1700ab736` with `1143dab09`. Decode fell from 31.5
+to 27.6 tok/s (12.4%). The packed Q8 products took 2,185 ms across 26,118
+launches before the refactor and 2,524 ms across 26,505 launches after it.
+Activation packing took 12 and 14 ms respectively. The paired gate/up,
+stacked QKV and stacked recurrent projections each have a single call
+when those plan routes are bound. The aggregate trace cannot assign the
+difference of 387 launches to individual call sites.
+
+Each pair of lanes now covers a full Q8_0 block, including 16 contiguous
+codes per lane. The locked gfx1151 disassembly of the one-token plain dot
+shows two 128-bit loads per loop (weights and activations), replacing two
+64-bit loads. VGPRs went from 22 to 20, with zero scratch in both. Using
+eight output channels per plain or gated workgroup gives the scheduler
+more independent workgroups than 32 channels with four serial rows per
+wave. Packed SiLU output retains the 32-channel cooperative tile. All
+three keep one launch per projection. The calibrated read ceiling is
+240 GB/s. Candidate bandwidth, decode speed and end-to-end quality
+require a GPU run.
+
 ## Shared EXL3 projections (2026-12-07)
 
 Dense decode uses the existing 1/2/4/8-row trellis GEMV. Prefill chooses the
