@@ -7,11 +7,8 @@
 //    does);
 //  - assistant and reasoning text are trimmed as Python's str.strip trims.
 
-#include "src/families/qwen/chat_template_qwen4.hpp"
-
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/chat/tool_schema.hpp"
+#include "src/families/qwen/chat_template_internal.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 
 namespace gufo::tokenization::detail {
@@ -95,93 +94,11 @@ std::string_view EffortName(const ChatTemplateOptions& options) {
   return "high";
 }
 
-// json.dumps(..., ensure_ascii=False) of one string.
-void AppendJsonString(std::string& output, std::string_view value) {
-  constexpr char kHex[] = "0123456789abcdef";
-  output.push_back('"');
-  for (const unsigned char character : value) {
-    switch (character) {
-      case '"':
-        output.append("\\\"");
-        break;
-      case '\\':
-        output.append("\\\\");
-        break;
-      case '\b':
-        output.append("\\b");
-        break;
-      case '\f':
-        output.append("\\f");
-        break;
-      case '\n':
-        output.append("\\n");
-        break;
-      case '\r':
-        output.append("\\r");
-        break;
-      case '\t':
-        output.append("\\t");
-        break;
-      default:
-        if (character < 0x20) {
-          output.append("\\u00");
-          output.push_back(kHex[character >> 4]);
-          output.push_back(kHex[character & 0xf]);
-        } else {
-          output.push_back(static_cast<char>(character));
-        }
-        break;
-    }
-  }
-  output.push_back('"');
-}
-
-// json.dumps separators: ", " and ": " outside strings. Already spaced JSON
-// (the server's tojson of replayed history) is left as it is.
-std::string PythonSpacing(std::string_view value) {
-  std::string output;
-  output.reserve(value.size() + value.size() / 8);
-  bool in_string = false;
-  bool escaped = false;
-  for (std::size_t index = 0; index < value.size(); ++index) {
-    const char character = value[index];
-    output.push_back(character);
-    if (in_string) {
-      if (escaped) {
-        escaped = false;
-      } else if (character == '\\') {
-        escaped = true;
-      } else if (character == '"') {
-        in_string = false;
-      }
-      continue;
-    }
-    if (character == '"') {
-      in_string = true;
-    } else if ((character == ':' || character == ',') &&
-               (index + 1 == value.size() || value[index + 1] != ' ')) {
-      output.push_back(' ');
-    }
-  }
-  return output;
-}
-
-std::string ToolSchema(const ChatTool& tool) {
-  if (!tool.definition_json.empty())
-    return PythonSpacing(tool.definition_json);
-  std::string schema = "{\"type\": \"function\", \"function\": {\"name\": ";
-  AppendJsonString(schema, tool.name);
-  if (!tool.description.empty()) {
-    schema.append(", \"description\": ");
-    AppendJsonString(schema, tool.description);
-  }
-  schema.append(", \"parameters\": ");
-  schema.append(tool.parameters_json.empty()
-                    ? "{}"
-                    : PythonSpacing(tool.parameters_json));
-  schema.append("}}");
-  return schema;
-}
+constexpr ToolSchemaStyle kSchemaStyle{
+    .spacing = JsonSpacing::kPreserveExisting,
+    .include_empty_description = false,
+    .escape_other_control_bytes = true,
+};
 
 // _render_tools_block
 void AppendTools(Writer& writer, std::span<const ChatTool> tools) {
@@ -191,7 +108,7 @@ void AppendTools(Writer& writer, std::span<const ChatTool> tools) {
       "You are provided with function signatures within <tools></tools> XML "
       "tags:\n<tools>\n");
   for (const auto& tool : tools) {
-    writer.Data(ToolSchema(tool));
+    writer.Data(RenderToolSchema(tool, kSchemaStyle));
     writer.Frame("\n");
   }
   writer.Split();
@@ -218,8 +135,9 @@ void AppendToolCall(Writer& writer, const ChatMessage::ToolCall& call) {
   for (const auto& argument : call.arguments) {
     body.append("<parameter=").append(argument.name).append(">\n");
     // Typed values are json.dumps text; the server stores them compact.
-    body.append(argument.is_string ? argument.value
-                                   : PythonSpacing(argument.value))
+    body.append(argument.is_string
+                    ? argument.value
+                    : SpaceJsonSeparators(argument.value, kSchemaStyle.spacing))
         .append("\n</parameter>\n");
   }
   body.append("</function>\n");
@@ -287,46 +205,15 @@ std::optional<std::string> RenderQwen4(
       *error_msg = std::move(message);
     return std::nullopt;
   };
-  if (messages.empty())
-    return fail("No messages provided");
-  if (options.continue_final_message &&
-      (options.add_generation_prompt ||
-       messages.back().role != ChatRole::kAssistant ||
-       !messages.back().tool_calls.empty()))
-    return fail(
-        "continuation requires a final assistant text message and "
-        "no generation prompt");
-
-  std::size_t estimated_len = 160;
-  for (const auto& message : messages) {
-    estimated_len += message.content.size() + message.framing_suffix.size() +
-                     message.thought.size() + 48 + message.images.size() * 64;
-    std::size_t previous = 0;
-    for (const auto& image : message.images) {
-      if ((message.role != ChatRole::kUser &&
-           message.role != ChatRole::kTool) ||
-          image.bytes == nullptr || image.offset < previous ||
-          image.offset > message.content.size())
-        return fail("invalid user or tool image content");
-      previous = image.offset;
-    }
-    for (const auto& call : message.tool_calls) {
-      estimated_len += call.name.size() + 64;
-      for (const auto& argument : call.arguments)
-        estimated_len += argument.name.size() + argument.value.size() + 40;
-    }
-  }
-  for (const auto& tool : tools)
-    estimated_len += tool.name.size() + tool.description.size() +
-                     tool.parameters_json.size() +
-                     2 * tool.definition_json.size() + 512;
-  if (estimated_len > options.max_output_bytes ||
-      estimated_len >
-          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
-    return fail("Rendered prompt estimated length (" +
-                std::to_string(estimated_len) +
-                " bytes) exceeds maximum bound (" +
-                std::to_string(options.max_output_bytes) + " bytes)");
+  constexpr PromptRenderOverhead kOverhead{
+      .fixed = 160,
+      .per_message = 48,
+      .per_tool = 512,
+  };
+  const auto estimated_len = ValidatePromptAndEstimateBytes(
+      messages, tools, kOverhead, options.max_output_bytes, error_msg);
+  if (!estimated_len)
+    return std::nullopt;
 
   const auto order = RenderOrder(messages);
   const auto at = [&](std::size_t position) -> const ChatMessage& {
@@ -348,7 +235,7 @@ std::optional<std::string> RenderQwen4(
 
   Writer writer(content_spans, image_offsets);
   auto& output = writer.output();
-  output.reserve(estimated_len);
+  output.reserve(*estimated_len);
 
   // The effort turn always opens the prompt; tools join it.
   writer.Frame(kImStart);

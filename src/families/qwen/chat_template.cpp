@@ -15,9 +15,10 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/chat/tool_schema.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
-#include "src/families/qwen/chat_template_qwen4.hpp"
+#include "src/families/qwen/chat_template_internal.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/tokenizer.hpp"
 
@@ -95,18 +96,22 @@ std::string TemplateSha256(std::string_view value) {
   return crypto::Sha256Hex({begin, value.size()});
 }
 
-bool IsQwen38ReasoningTemplate(std::string_view value) {
-  const std::string hash = TemplateSha256(value);
-  return hash == QwenChatTemplate::OfficialTemplateSha256() ||
-         hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
-}
+using Profile = QwenChatTemplate::Profile;
 
-bool IsQwen4ReasoningTemplate(std::string_view value) {
-  const std::string hash = TemplateSha256(value);
-  return hash == QwenChatTemplate::Qwen4TemplateSha256() ||
-         hash == QwenChatTemplate::Qwen4CompatTemplateSha256() ||
-         hash == QwenChatTemplate::Qwen4UnslothTemplateSha256();
-}
+constexpr std::pair<std::string_view, Profile> kTemplateProfiles[] = {
+    {QwenChatTemplate::OfficialTemplateSha256(), Profile::kQwen38Reasoning},
+    {QwenChatTemplate::UnslothArtifactTemplateSha256(),
+     Profile::kQwen38Reasoning},
+    {QwenChatTemplate::Qwen4TemplateSha256(), Profile::kQwen4Reasoning},
+    {QwenChatTemplate::Qwen4CompatTemplateSha256(), Profile::kQwen4Reasoning},
+    {QwenChatTemplate::Qwen4UnslothTemplateSha256(), Profile::kQwen4Reasoning},
+};
+
+constexpr ToolSchemaStyle kSchemaStyle{
+    .spacing = JsonSpacing::kInsert,
+    .include_empty_description = true,
+    .escape_other_control_bytes = false,
+};
 
 std::string_view Trim(std::string_view value) {
   const auto whitespace = [](UChar32 cp) {
@@ -132,32 +137,6 @@ std::string_view Trim(std::string_view value) {
     last = previous;
   }
   return value.substr(first, last - first);
-}
-
-std::string PythonJsonSpacing(std::string_view value) {
-  std::string output;
-  output.reserve(value.size() + value.size() / 8);
-  bool in_string = false;
-  bool escaped = false;
-  for (const char character : value) {
-    output.push_back(character);
-    if (in_string) {
-      if (escaped) {
-        escaped = false;
-      } else if (character == '\\') {
-        escaped = true;
-      } else if (character == '"') {
-        in_string = false;
-      }
-      continue;
-    }
-    if (character == '"') {
-      in_string = true;
-    } else if (character == ':' || character == ',') {
-      output.push_back(' ');
-    }
-  }
-  return output;
 }
 
 void AppendReasoningInstruction(std::string& output,
@@ -241,39 +220,6 @@ bool AppendMessageContent(std::string& output, const ChatMessage& message,
   return !content.empty();
 }
 
-void AppendJsonString(std::string& output, std::string_view value) {
-  output.push_back('"');
-  for (const unsigned char character : value) {
-    switch (character) {
-      case '"':
-        output.append("\\\"");
-        break;
-      case '\\':
-        output.append("\\\\");
-        break;
-      case '\b':
-        output.append("\\b");
-        break;
-      case '\f':
-        output.append("\\f");
-        break;
-      case '\n':
-        output.append("\\n");
-        break;
-      case '\r':
-        output.append("\\r");
-        break;
-      case '\t':
-        output.append("\\t");
-        break;
-      default:
-        output.push_back(static_cast<char>(character));
-        break;
-    }
-  }
-  output.push_back('"');
-}
-
 void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
   if (tools.empty()) {
     return;
@@ -285,20 +231,8 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
   output.append(
       "# Tools\n\nYou have access to the following functions:\n\n<tools>");
   for (const auto& tool : tools) {
-    if (!tool.definition_json.empty()) {
-      output.push_back('\n');
-      output.append(PythonJsonSpacing(tool.definition_json));
-      continue;
-    }
-    output.append("\n{\"type\": \"function\", \"function\": {\"name\": ");
-    AppendJsonString(output, tool.name);
-    output.append(", \"description\": ");
-    AppendJsonString(output, tool.description);
-    output.append(", \"parameters\": ");
-    output.append(tool.parameters_json.empty()
-                      ? "{}"
-                      : PythonJsonSpacing(tool.parameters_json));
-    output.append("}}");
+    output.push_back('\n');
+    output.append(RenderToolSchema(tool, kSchemaStyle));
   }
   output.append(
       "\n</tools>\n\nIf you choose to call a function ONLY reply in the "
@@ -369,16 +303,17 @@ std::string_view TrimReasoning(std::string_view reasoning) {
 
 std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
     std::string_view raw_template) {
-  if (raw_template.empty()) {
-    return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
-        std::string(kDefaultChatmlTemplate),
-        TemplateSha256(kDefaultChatmlTemplate), Profile::kLegacyChatMl));
-  }
+  if (raw_template.empty())
+    raw_template = kDefaultChatmlTemplate;
+  std::string hash = TemplateSha256(raw_template);
+  const auto match = std::ranges::find_if(
+      kTemplateProfiles,
+      [&](const auto& entry) { return entry.first == hash; });
+  const auto profile = match != std::ranges::end(kTemplateProfiles)
+                           ? match->second
+                           : Profile::kLegacyChatMl;
   return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
-      std::string(raw_template), TemplateSha256(raw_template),
-      IsQwen4ReasoningTemplate(raw_template)    ? Profile::kQwen4Reasoning
-      : IsQwen38ReasoningTemplate(raw_template) ? Profile::kQwen38Reasoning
-                                                : Profile::kLegacyChatMl));
+      std::string(raw_template), std::move(hash), profile));
 }
 
 std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
@@ -386,9 +321,9 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
     case Profile::kLegacyChatMl:
       return "qwen-chatml-compiled-v1";
     case Profile::kQwen38Reasoning:
-      return "qwen38-reasoning-compiled-v3";
+      return TemplateIdOf(ChatTemplateFamily::kQwen38);
     case Profile::kQwen4Reasoning:
-      return "qwen4-chat-compiled-v1";
+      return TemplateIdOf(ChatTemplateFamily::kQwen4);
   }
   return "qwen-chatml-compiled-v1";
 }
@@ -409,6 +344,52 @@ std::string_view QwenChatTemplate::ReferenceSha256Of(
     ChatTemplateFamily family) noexcept {
   return family == ChatTemplateFamily::kQwen4 ? Qwen4TemplateSha256()
                                               : OfficialTemplateSha256();
+}
+
+std::optional<std::size_t> detail::ValidatePromptAndEstimateBytes(
+    std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
+    PromptRenderOverhead overhead, std::size_t byte_limit,
+    std::string* error_msg) {
+  std::size_t estimated_len = overhead.fixed;
+  for (const auto& msg : messages) {
+    estimated_len += msg.content.size() + msg.framing_suffix.size() +
+                     msg.thought.size() + overhead.per_message +
+                     msg.images.size() * 64;
+    std::size_t previous = 0;
+    for (const auto& image : msg.images) {
+      if ((msg.role != ChatRole::kUser && msg.role != ChatRole::kTool) ||
+          image.bytes == nullptr || image.offset < previous ||
+          image.offset > msg.content.size()) {
+        if (error_msg != nullptr)
+          *error_msg = "invalid user or tool image content";
+        return std::nullopt;
+      }
+      previous = image.offset;
+    }
+    for (const auto& call : msg.tool_calls) {
+      estimated_len += call.name.size() + 64;
+      for (const auto& argument : call.arguments) {
+        estimated_len += argument.name.size() + argument.value.size() + 40;
+      }
+    }
+  }
+  for (const auto& tool : tools) {
+    estimated_len += tool.name.size() + tool.description.size() +
+                     tool.parameters_json.size() +
+                     2 * tool.definition_json.size() + overhead.per_tool;
+  }
+  if (estimated_len > byte_limit ||
+      estimated_len >
+          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+    if (error_msg != nullptr) {
+      *error_msg = "Rendered prompt estimated length (" +
+                   std::to_string(estimated_len) +
+                   " bytes) exceeds maximum bound (" +
+                   std::to_string(byte_limit) + " bytes)";
+    }
+    return std::nullopt;
+  }
+  return estimated_len;
 }
 
 std::optional<std::string> QwenChatTemplate::Render(
@@ -433,10 +414,6 @@ std::optional<std::string> QwenChatTemplate::Render(
     content_spans->clear();
   if (stable_prefix_bytes != nullptr)
     *stable_prefix_bytes = 0;
-  if (options.family == ChatTemplateFamily::kQwen4)
-    return detail::RenderQwen4(messages, tools, options, error_msg,
-                               image_offsets, stable_prefix_bytes,
-                               content_spans, system_prefix_bytes);
   if (messages.empty()) {
     if (error_msg != nullptr) {
       *error_msg = "No messages provided";
@@ -454,6 +431,11 @@ std::optional<std::string> QwenChatTemplate::Render(
           "no generation prompt";
     return std::nullopt;
   }
+
+  if (options.family == ChatTemplateFamily::kQwen4)
+    return detail::RenderQwen4(messages, tools, options, error_msg,
+                               image_offsets, stable_prefix_bytes,
+                               content_spans, system_prefix_bytes);
 
   // The reference template accepts one leading system turn, but OpenAI clients
   // such as Codex send system/developer messages mid-conversation. Hoist them,
@@ -474,53 +456,18 @@ std::optional<std::string> QwenChatTemplate::Render(
     messages = hoisted;
   }
 
-  std::string output;
-
-  std::size_t estimated_len = 0;
-  for (const auto& msg : messages) {
-    estimated_len += msg.content.size() + msg.framing_suffix.size() +
-                     msg.thought.size() + 32 + msg.images.size() * 64;
-    std::size_t previous = 0;
-    for (const auto& image : msg.images) {
-      if ((msg.role != ChatRole::kUser && msg.role != ChatRole::kTool) ||
-          image.bytes == nullptr || image.offset < previous ||
-          image.offset > msg.content.size()) {
-        if (error_msg != nullptr)
-          *error_msg = "invalid user or tool image content";
-        return std::nullopt;
-      }
-      previous = image.offset;
-    }
-    for (const auto& call : msg.tool_calls) {
-      estimated_len += call.name.size() + 64;
-      for (const auto& argument : call.arguments) {
-        estimated_len += argument.name.size() + argument.value.size() + 40;
-      }
-    }
-  }
-  for (const auto& tool : tools) {
-    estimated_len += tool.name.size() + tool.description.size() +
-                     tool.parameters_json.size() +
-                     2 * tool.definition_json.size() + 96;
-  }
-  if (options.add_generation_prompt) {
-    estimated_len += 64;
-  }
-  estimated_len += kXHighReasoningInstruction.size() + 64;
-
-  if (estimated_len > options.max_output_bytes ||
-      estimated_len >
-          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-    if (error_msg != nullptr) {
-      *error_msg = "Rendered prompt estimated length (" +
-                   std::to_string(estimated_len) +
-                   " bytes) exceeds maximum bound (" +
-                   std::to_string(options.max_output_bytes) + " bytes)";
-    }
+  const detail::PromptRenderOverhead overhead{
+      .fixed = kXHighReasoningInstruction.size() + 64 +
+               (options.add_generation_prompt ? 64 : 0),
+      .per_message = 32,
+      .per_tool = 96,
+  };
+  const auto estimated_len = detail::ValidatePromptAndEstimateBytes(
+      messages, tools, overhead, options.max_output_bytes, error_msg);
+  if (!estimated_len)
     return std::nullopt;
-  }
-
-  output.reserve(estimated_len);
+  std::string output;
+  output.reserve(*estimated_len);
 
   std::size_t message_index = 0;
   std::string system_content;

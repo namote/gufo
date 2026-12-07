@@ -294,8 +294,11 @@ public:
     return dump(DumpOptions{.numbers = numbers, .spaced = true});
   }
 
-  static std::string quote(std::string_view text) {
-    return '"' + escape(text) + '"';
+  enum class ControlBytes { kEscape, kKeepUnescaped };
+
+  static std::string quote(std::string_view text,
+                           ControlBytes control = ControlBytes::kEscape) {
+    return '"' + escape(text, control) + '"';
   }
 
 private:
@@ -469,7 +472,8 @@ private:
     }
   }
 
-  static std::string escape(std::string_view s) {
+  static std::string escape(std::string_view s,
+                            ControlBytes control = ControlBytes::kEscape) {
     std::string out;
     out.reserve(s.size() + 2);
     for (const unsigned char c : s) {
@@ -496,7 +500,7 @@ private:
           out += "\\t";
           break;
         default:
-          if (c < 0x20) {
+          if (c < 0x20 && control == ControlBytes::kEscape) {
             char buf[8];
             (void)std::snprintf(buf, sizeof(buf), "\\u%04x", c);
             out += buf;

@@ -1,5 +1,5 @@
-#ifndef GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_QWEN4_HPP_
-#define GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_QWEN4_HPP_
+#ifndef GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_INTERNAL_HPP_
+#define GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_INTERNAL_HPP_
 
 #include <cstddef>
 #include <optional>
@@ -10,6 +10,17 @@
 #include "src/families/qwen/chat_template.hpp"
 
 namespace gufo::tokenization::detail {
+
+struct PromptRenderOverhead {
+  std::size_t fixed;
+  std::size_t per_message;
+  std::size_t per_tool;
+};
+
+std::optional<std::size_t> ValidatePromptAndEstimateBytes(
+    std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
+    PromptRenderOverhead overhead, std::size_t byte_limit,
+    std::string* error_msg);
 
 /// The Qwen4 formatter behind QwenChatTemplate::Render when
 /// `options.family == ChatTemplateFamily::kQwen4`. It reproduces the text of
@@ -31,4 +42,4 @@ namespace gufo::tokenization::detail {
 
 }  // namespace gufo::tokenization::detail
 
-#endif  // GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_QWEN4_HPP_
+#endif  // GUFO_TOKENIZATION_QWEN_CHAT_TEMPLATE_INTERNAL_HPP_
