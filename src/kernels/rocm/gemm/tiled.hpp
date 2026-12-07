@@ -147,12 +147,12 @@ __global__ __launch_bounds__(32 * RowWaves *
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
   constexpr bool raw_weights = requires { tile.template FetchWeight<8>(0, 0); };
   constexpr bool prefetch =
-      !lane_weights && !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
+      !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
   constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
   constexpr unsigned a_strips = (Tokens * 4 + lanes - 1) / lanes;
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
   decltype(MatrixStrip<BF16, true>(tile, 0, r0, 0, k)) next_w[w_strips];
-  uint4 next_a[a_strips];
+  uint4 next_a[panels][a_strips];
   // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
   const auto swizzle = [](unsigned row, unsigned col) {
     return (col ^ ((row / 2) & 3)) * 8;
@@ -201,9 +201,26 @@ __global__ __launch_bounds__(32 * RowWaves *
   struct RowHalves {
     Words parts[2];
   };
+  const auto fetch_lane_weight = [&](unsigned at) {
+    if constexpr (lane_weights)
+      return tile.template FetchWeight<32>(r0 + wr + lane, at);
+    else
+      return NoWeightPanel{};
+  };
+  auto next_lane_w =
+      k ? fetch_lane_weight(0) : decltype(fetch_lane_weight(0)){};
+  const auto fetch_activations = [&](unsigned at) {
+#pragma unroll
+    for (unsigned p = 0; p < panels; ++p)
+      if (p == 0 || at + 32 * p < k)
+        fetch.template operator()<false>(next_a[p], at + 32 * p, 0);
+  };
   if constexpr (prefetch) {
-    fetch.template operator()<true>(next_w, 0, 0);
-    fetch.template operator()<false>(next_a, 0, 0);
+    if (k) {
+      if constexpr (!lane_weights)
+        fetch.template operator()<true>(next_w, 0, 0);
+      fetch_activations(0);
+    }
   }
   for (unsigned k0 = 0; k0 < k; k0 += 32 * panels) {
     if constexpr (!lane_weights) {
@@ -219,19 +236,20 @@ __global__ __launch_bounds__(32 * RowWaves *
         if (lane_weights && at >= k)
           break;
         if constexpr (!prefetch)
-          fetch.template operator()<false>(next_a, at, term);
-        commit.template operator()<false>(a[p], next_a);
+          fetch.template operator()<false>(next_a[p], at, term);
+        commit.template operator()<false>(a[p], next_a[p]);
       }
       __syncthreads();
       if constexpr (prefetch) {
-        if (k0 + 32 < k) {
-          fetch.template operator()<true>(next_w, k0 + 32, 0);
-          fetch.template operator()<false>(next_a, k0 + 32, 0);
+        const unsigned next = k0 + 32 * panels;
+        if (next < k) {
+          if constexpr (!lane_weights)
+            fetch.template operator()<true>(next_w, k0 + 32, 0);
+          fetch_activations(next);
         }
         __builtin_amdgcn_sched_barrier(0);
       }
-      // Keep one decoded weight block live while two activation panels share
-      // LDS.
+      // Roll one raw weight block through the register buffer per K32.
 #pragma unroll 1
       for (unsigned p = 0; p < panels; ++p) {
         RowHalves own;
@@ -239,9 +257,10 @@ __global__ __launch_bounds__(32 * RowWaves *
           const unsigned at = k0 + 32 * p;
           if (at >= k)
             break;
-          const unsigned row = r0 + wr + lane;
-          const auto decoded = tile.template FetchWeight<32>(row, at).Decode();
-          own = __builtin_bit_cast(RowHalves, decoded);
+          own = __builtin_bit_cast(RowHalves, next_lane_w.Decode());
+          if (at + 32 < k)
+            next_lane_w = fetch_lane_weight(at + 32);
+          __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
         for (int k16 = 0; k16 < 32; k16 += 16) {
@@ -274,8 +293,6 @@ __global__ __launch_bounds__(32 * RowWaves *
             }
           }
         }
-        if constexpr (lane_weights)
-          __builtin_amdgcn_sched_barrier(0);
       }
       __syncthreads();
     }

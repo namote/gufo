@@ -6652,3 +6652,27 @@ longer flags that instance. Eight host RMSNorm cases passed at 1e-5.
 Fusing the next projection would repeat a 20 KiB RMS input read per CTA
 on this workload unless the whole grid shared a new synchronization
 mechanism. The launch count is unchanged. Timing was not remeasured.
+
+## 10h prefill compile and CPU checks (2026-12-07)
+
+The supplied serialized Flash-Next GGUF pp2048 result was 1,586 tok/s
+against 1,907 tok/s at `1700ab736`. The attributed gaps were about 220 ms
+in tiled GEMM and 260 ms in routed F16 projection. Compile-only control
+below is `248d4259a` with pinned ROCm 10.1, targeting gfx1151.
+
+The lane-owned Q8 tiles prefetch the next activation panels and roll one
+raw K32 weight strip forward per lane. The latter issues after decoding the
+current strip and ahead of its two K16 products. Attention, HC mix and
+convolution change from 229/196/196 to 231/230/221 VGPRs with zero scratch
+or spills. Delaying the raw load until the second K16 produced 13 VGPR
+spills and 24 bytes of scratch in all three, so the earlier issue point
+is used. The CPU F32 checks covered K32, K64 and K96, ragged row/token
+tiles and the fused convolution. Maximum relative L2 was 0.000241029.
+
+The generic 256 × 128 Q8 tile still has four row waves and two token waves.
+The eight-row-wave K64 compile probe needs 230 rather than 227 VGPRs and
+16,384 rather than 24,576 LDS bytes for the plain output variants. It
+exchanges weights within each wave and halves contraction barriers per K64
+from four to two. The four-by-two tile shares its decoded weights across
+token waves through LDS. Both shapes have zero scratch or spills. GPU
+timing is needed to choose between these costs.
