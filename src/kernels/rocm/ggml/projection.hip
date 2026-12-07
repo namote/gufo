@@ -30,47 +30,78 @@ using moe::ValidBounds;
 struct PackedRows {
   const w8a8::Q8_1Block* x;
   template<class Format>
-  __device__ float Dot(Format type, const void* w, std::size_t row, unsigned k,
-                       unsigned token, std::size_t ldx) const {
+  static constexpr bool kAffine =
+      Format{} == Type::kQ4_K || Format{} == Type::kQ5_K;
+
+  template<class Format, unsigned Products>
+  __device__ void Dots(Format type, const void* w, const void* paired,
+                       std::size_t row, unsigned k, unsigned token,
+                       std::size_t ldx, float (&sums)[Products]) const {
     const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
     if constexpr (Format{} == Type::kQ8_0) {
-      float sums[1];
       w8a8::PackedRowDot(static_cast<const Q8_0Block*>(w) + row * (k / 32),
                          w8a8::PackedInput{x, stride}, token, 1, k / 32, sums);
-      return sums[0];
+      return;
     }
-    const auto* weights =
-        static_cast<const uint8_t*>(w) + row * QuantRowBytes(type, k);
+    const auto offset = row * QuantRowBytes(type, k);
+    const auto* weights = static_cast<const uint8_t*>(w) + offset;
     const auto* input = x + std::size_t(token) * stride;
-    float result = 0;
-    const auto add = [&](const QuantSub16& weight, unsigned j) {
+    const auto add = [&](const auto& decoded, unsigned j) {
       const auto& block = input[j / 2];
       Words v;
       __builtin_memcpy(&v, block.qs + (j % 2) * 16, sizeof(v));
-      const int dot = w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v);
-      result += (weight.scale * __low2float(block.ds)) * dot;
-      // Affine GGML formats share their minimum across both K16 halves.
-      // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
-      if (j % 2 == 0 && weight.offset != 0)
-        result -= weight.offset * __high2float(block.ds);
+      const auto scale = __low2float(block.ds);
+#pragma unroll
+      for (unsigned p = 0; p < Products; ++p) {
+        const auto& weight = decoded[p];
+        const int dot =
+            w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v);
+        sums[p] += (weight.scale * scale) * dot;
+        // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
+        if (j % 2 == 0 && weight.offset != 0)
+          sums[p] -= weight.offset * __high2float(block.ds);
+      }
     };
-    if constexpr (Format{} == Type::kQ4_K) {
-      ForAffineStrips<Q4KBlock>(weights, k, lane, add);
-    } else if constexpr (Format{} == Type::kQ5_K) {
-      ForAffineStrips<Q5KBlock>(weights, k, lane, add);
+    if constexpr (kAffine<Format>) {
+      using Block =
+          std::conditional_t<Format{} == Type::kQ4_K, Q4KBlock, Q5KBlock>;
+      const auto* peer =
+          paired ? static_cast<const uint8_t*>(paired) + offset : nullptr;
+      ForAffineStrips<Block, Products>(weights, k, lane, add, peer);
     } else if constexpr (Format{} == Type::kQ6_K) {
-      ForQ6Strips(weights, k, lane, add);
+      ForQ6Strips(weights, k, lane, [&](const QuantSub16& weight, unsigned j) {
+        add(&weight, j);
+      });
     } else {
       for (unsigned j = lane; j < k / 16; j += 32) {
         QuantSub16 weight;
         DecodeQuantSub16(type, weights, j, weight);
-        add(weight, j);
+        add(&weight, j);
       }
     }
-    for (int d = 16; d; d /= 2)
-      result += XorLane(result, d);
-    return result;
+#pragma unroll
+    for (unsigned p = 0; p < Products; ++p)
+      for (int d = 16; d; d /= 2)
+        sums[p] += XorLane(sums[p], d);
+  }
+
+  template<class Format>
+  __device__ float Dot(Format type, const void* w, std::size_t row, unsigned k,
+                       unsigned token, std::size_t ldx) const {
+    float sums[1]{};
+    Dots(type, w, nullptr, row, k, token, ldx, sums);
+    return sums[0];
+  }
+  template<class Format>
+    requires(kAffine<Format>)
+  __device__ void DotPair(Format type, const void* w, const void* paired,
+                          std::size_t row, unsigned k, unsigned token,
+                          std::size_t ldx, float& gate, float& up) const {
+    float sums[2]{};
+    Dots(type, w, paired, row, k, token, ldx, sums);
+    gate = sums[0];
+    up = sums[1];
   }
 };
 

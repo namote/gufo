@@ -437,25 +437,35 @@ __device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
   DecodeAffineSub16<SharedScales>(block, sb32, low, high, out);
 }
 
-template<class Block, class Apply>
+template<class Block, unsigned Products = 1, class Apply>
 __device__ inline void ForAffineStrips(const void* row, unsigned k,
-                                       unsigned lane, Apply apply) {
-  const auto* blocks = static_cast<const Block*>(row);
+                                       unsigned lane, Apply apply,
+                                       const void* paired = nullptr) {
+  static_assert(Products == 1 || Products == 2);
+  const Block* rows[Products]{static_cast<const Block*>(row)};
+  if constexpr (Products == 2)
+    rows[1] = static_cast<const Block*>(paired);
   // Two K16 fragments (32 elements apart) share the same packed strip.
   const unsigned strips = k / kQ4KBlockSize * (kQ4KBlockSize / 32);
   for (unsigned strip = lane; strip < strips; strip += 32) {
-    const auto& block = blocks[strip / 8];
     const unsigned sub = strip % 8, segment = (sub / 2) * 2;
-    std::uint32_t low[4], high[4];
-    LoadQuantWords16(block.qs + sub * 16, low);
-    if constexpr (std::is_same_v<Block, Q5KBlock>)
-      LoadQuantWords16(block.qh + (sub % 2) * 16, high);
+    std::uint32_t low[Products][4], high[Products][4];
+#pragma unroll
+    for (unsigned p = 0; p < Products; ++p) {
+      const auto& block = rows[p][strip / 8];
+      LoadQuantWords16(block.qs + sub * 16, low[p]);
+      if constexpr (std::is_same_v<Block, Q5KBlock>)
+        LoadQuantWords16(block.qh + (sub % 2) * 16, high[p]);
+    }
     const unsigned first = strip * 2 - sub % 2;
-    QuantSub16 weight;
 #pragma unroll 1
     for (unsigned half = 0; half < 2; ++half) {
-      DecodeAffineSub16<false>(block, segment + half, low, high, weight);
-      apply(weight, first + half * 2);
+      QuantSub16 weights[Products];
+#pragma unroll
+      for (unsigned p = 0; p < Products; ++p)
+        DecodeAffineSub16<false>(rows[p][strip / 8], segment + half, low[p],
+                                 high[p], weights[p]);
+      apply(weights, first + half * 2);
     }
   }
 }
@@ -694,8 +704,8 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
       using Block =
           std::conditional_t<Type == GgmlType::kQ4_K, Q4KBlock, Q5KBlock>;
       ForAffineStrips<Block>(row, k, lane,
-                             [&](const QuantSub16& weight, unsigned j) {
-                               sum += Sub16Dot<true>(weight, x + j * 16);
+                             [&](const auto& weights, unsigned j) {
+                               sum += Sub16Dot<true>(weights[0], x + j * 16);
                              });
     } else if constexpr (Type == GgmlType::kQ6_K) {
       ForQ6Strips(row, k, lane, [&](const QuantSub16& weight, unsigned j) {

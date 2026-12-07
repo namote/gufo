@@ -95,9 +95,20 @@ __global__ __launch_bounds__(256) void MappedRows(
     float first = 0, next = 0;
     if (valid) {
       const auto row = std::size_t(pair.expert) * m + r;
-      first = input.Dot(format, w, row, k, pair.input, map.ldx);
-      if (other)
-        next = input.Dot(format, other, row, k, pair.input, map.ldx);
+      if constexpr (requires {
+                      input.DotPair(format, w, other, row, k, pair.input,
+                                    map.ldx, first, next);
+                    }) {
+        if (other)
+          input.DotPair(format, w, other, row, k, pair.input, map.ldx, first,
+                        next);
+        else
+          first = input.Dot(format, w, row, k, pair.input, map.ldx);
+      } else {
+        first = input.Dot(format, w, row, k, pair.input, map.ldx);
+        if (other)
+          next = input.Dot(format, other, row, k, pair.input, map.ldx);
+      }
       if (map.scale) {
         first *= map.scale[pair.expert];
         next *= map.scale[pair.expert];
