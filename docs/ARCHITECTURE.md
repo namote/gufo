@@ -509,7 +509,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, registered draft attention and vocabulary rules, packed receipts, component cache codecs, host selection, and bound token framing and input rows are in use. |
+| `src/models/inkling2/` (workspace, visit and graph orchestration in `engine.cpp`, request preparation and proposal orchestration in `runner.cpp`, draft execution and context in `dspark.cpp`, vision forward and preprocessing in `vision/`, and remaining tensor-role binding in `weights.cpp`) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`, integrated here in `629594dfa`. The draft checkpoint and proposal conventions draw on llama.cpp PR #32218, and the vision algorithm draws on llama.cpp `e412c6f`. | Packed verification and prefill frontier receipts, component codecs, draft attention and vocabulary rules, host selection scheduling, token framing and input joins, and draft and vision tensor admission use the contracts in §§2–7. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived
