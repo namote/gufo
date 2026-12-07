@@ -110,20 +110,24 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
                   fetch_activation(source[i], group * blocks + step + 1);
           }
           __builtin_amdgcn_sched_barrier(0);
+          const HalfFragment w[]{
+              __builtin_bit_cast(HalfFragment, first_half ? other : bits),
+              __builtin_bit_cast(HalfFragment, first_half ? bits : other)};
 #pragma unroll
-          for (unsigned h = 0; h < 2; ++h) {
-            const auto w = __builtin_bit_cast(HalfFragment,
-                                              first_half == h ? bits : other);
+          for (unsigned t = 0; t < panels; ++t) {
+            if (t >= live_panels)
+              break;
+            // Consume both K16 fragments while this token panel is live.
+            // Keep the compiler from hoisting LDS reads for later panels.
+            asm volatile("" ::: "memory");
+            const unsigned input = t * 16 + lane % 16;
 #pragma unroll
-            for (unsigned t = 0; t < panels; ++t)
-              if (t < live_panels) {
-                const unsigned input = t * 16 + lane % 16;
-                const uint4 x[2]{activation[slot][2 * h][input],
-                                 activation[slot][2 * h + 1][input]};
-                sums[t] = gemm::Accumulate<false>(
-                    __builtin_bit_cast(HalfFragment, x), w, sums[t]);
-              }
-            __builtin_amdgcn_sched_barrier(0);
+            for (unsigned h = 0; h < 2; ++h) {
+              const uint4 x[2]{activation[slot][2 * h][input],
+                               activation[slot][2 * h + 1][input]};
+              sums[t] = gemm::Accumulate<false>(
+                  __builtin_bit_cast(HalfFragment, x), w[h], sums[t]);
+            }
           }
         }
       }
