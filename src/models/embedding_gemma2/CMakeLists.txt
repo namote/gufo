@@ -1,6 +1,7 @@
 # EmbeddingGemma 2 text, image and audio embeddings: model-private BF16 safetensors runtime.
 
 add_library(gufo_embedding_gemma2 STATIC
+  embedding_entry.cpp
   audio_processor.cpp
   audio_decoder.cpp
   batch_scheduler.cpp

@@ -278,8 +278,8 @@ struct VideoJobService::Impl {
     if (!options.now) {
       options.now = UnixNow;
     }
-    if (options.model_root.empty() || options.source_manifest.empty() ||
-        options.storage_root.empty() || options.queue_capacity == 0 ||
+    if (options.model_root.empty() || options.storage_root.empty() ||
+        options.queue_capacity == 0 ||
         options.artifact_ttl <= std::chrono::seconds::zero()) {
       initialization_error = "invalid MiniMax H3 video job configuration";
       return;
@@ -293,15 +293,21 @@ struct VideoJobService::Impl {
     }
 #endif
     for (const auto& entry : media::video::Entries()) {
+      auto manifest = options.source_manifest;
+      if (manifest.empty() && entry.default_source_manifest)
+        manifest = entry.default_source_manifest();
       if (!options.validate_model_inventory ||
-          entry.inspect(options.model_root, options.source_manifest,
-                        &initialization_error)) {
+          entry.inspect(options.model_root, manifest, &initialization_error)) {
+        options.source_manifest = std::move(manifest);
         factory = &entry;
         break;
       }
     }
-    if (!factory)
+    if (!factory) {
+      if (initialization_error.empty())
+        initialization_error = "no compatible video model package is available";
       return;
+    }
     if (!options.runner)
       options.runner = factory->generate;
     std::error_code filesystem_error;

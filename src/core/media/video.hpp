@@ -67,6 +67,7 @@ struct Factory {
   bool (*inspect)(const std::filesystem::path&, const std::filesystem::path&,
                   std::string*);
   Generate* generate;
+  std::filesystem::path (*default_source_manifest)(){};
   const Alias* FindAlias(std::string_view model) const {
     for (const auto& alias : aliases)
       if (alias.model == model)

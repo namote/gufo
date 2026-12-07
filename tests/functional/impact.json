@@ -216,7 +216,6 @@
       "id": "shared-qwen-framing",
       "paths": [
         "src/families/qwen/chat_template*",
-        "src/models/qwen/chat_template_artifact.cpp",
         "src/families/qwen/score_assistant.hpp",
         "src/families/qwen/runner_prompt.*",
         "src/core/chat/**",

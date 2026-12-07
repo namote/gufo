@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "src/families/qwen/chat_template.hpp"
+#include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models {
 
@@ -33,8 +34,8 @@ QwenGenerator::QwenGenerator(std::shared_ptr<const CpuModel> model,
 
 std::shared_ptr<const CpuModel> CpuModel::Load(const core::GgufReader& reader,
                                                std::string* error_msg) {
-  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(reader,
-                                                            error_msg)) {
+  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(
+          reader, error_msg, qwen::RequiresPinnedChatTemplate(reader))) {
     return nullptr;
   }
   auto weights_opt = QwenModelWeights::LoadFromGguf(reader, error_msg);

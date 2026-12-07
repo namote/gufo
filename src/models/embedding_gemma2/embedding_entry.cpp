@@ -1,3 +1,5 @@
+#include "src/models/embedding_gemma2/embedding_entry.hpp"
+
 #include <algorithm>
 #include <optional>
 
@@ -254,7 +256,7 @@ EmbeddingModelFactory::Runner Open(const std::filesystem::path& path,
 #endif
 }
 }  // namespace
-extern const server::EmbeddingModelFactory embedding_entry{
+const server::EmbeddingModelFactory embedding_entry{
     "embeddinggemma-2", hip::kMaxSequenceTokens, LooksLikeEmbeddingGemma2,
     Open};
 }  // namespace gufo::models::embedding_gemma2

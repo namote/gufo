@@ -1,3 +1,5 @@
+#include "src/models/qwen/model_config.hpp"
+
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <cstring>
@@ -232,8 +234,9 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   // The artifact as opened: a native pack's reader is replaced below.
   const auto artifact = reader;
 
-  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
-                                                            error_msg)) {
+  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(
+          *reader, error_msg,
+          models::qwen::RequiresPinnedChatTemplate(*reader))) {
     return nullptr;
   }
 

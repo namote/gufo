@@ -100,4 +100,10 @@ std::optional<ModelConfig> ExtractModelConfig(const core::GgufReader& reader,
   return std::nullopt;
 }
 
+bool RequiresPinnedChatTemplate(const core::GgufReader& reader) {
+  const auto config = ExtractModelConfig(reader);
+  return config.has_value() && config->num_layers == 64 &&
+         config->hidden_size == 5120 && config->vocab_size == 248320;
+}
+
 }  // namespace gufo::models::qwen

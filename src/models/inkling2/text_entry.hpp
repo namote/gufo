@@ -5,6 +5,7 @@
 #include "src/models/inkling2/model_option.hpp"
 
 namespace gufo::server::inkling2_factory {
+extern const tokenization::BlockToolDialect block_tool_dialect;
 bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
 inline constexpr TextModelFactory entry{
@@ -13,6 +14,7 @@ inline constexpr TextModelFactory entry{
     .native_type = "",
     .options = std::span(&models::inkling2::kDensePrecisionOption, 1),
     .allow_unsized = true,
+    .block_tool_dialect = &block_tool_dialect,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,
 #endif

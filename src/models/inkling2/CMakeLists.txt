@@ -55,6 +55,7 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_inkling2_hip PUBLIC
     gufo_inkling2 gufo_core gufo_cache gufo_cache_hip hip::host)
 
+  target_sources(gufo_text_models PRIVATE text_factory.cpp)
   add_library(gufo_inkling2_runner STATIC runner.cpp)
   target_link_libraries(gufo_inkling2_runner PUBLIC gufo_inkling2_hip)
 endif()

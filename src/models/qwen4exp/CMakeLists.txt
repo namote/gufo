@@ -89,3 +89,7 @@ if (ENGINE_ENABLE_HIP)
       gufo_qwen4exp)
   endif()
 endif()
+
+if (ENGINE_ENABLE_HIP)
+  target_sources(gufo_text_models PRIVATE benchmark.cpp text_factory.cpp)
+endif()

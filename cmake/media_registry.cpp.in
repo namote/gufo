@@ -1,0 +1,46 @@
+#include <array>
+
+#include "src/core/media/embedding.hpp"
+#include "src/core/media/image_generation.hpp"
+#include "src/core/media/synthesis.hpp"
+#include "src/core/media/transcription.hpp"
+#include "src/core/media/video.hpp"
+
+@media_includes@
+namespace gufo::media {
+std::span<const SynthesisFactory> SynthesisEntries() {
+  static const std::array<SynthesisFactory, @synthesis_count@> entries{{
+@synthesis_entries@  }};
+  return entries;
+}
+
+std::span<const TranscriptionFactory> TranscriptionEntries() {
+  static constexpr std::array<TranscriptionFactory, @transcription_count@> entries{{
+@transcription_entries@  }};
+  return entries;
+}
+}  // namespace gufo::media
+
+namespace gufo::media::image {
+std::span<const Factory> Entries() {
+  static const std::array<Factory, @image_count@> entries{{
+@image_entries@  }};
+  return entries;
+}
+}  // namespace gufo::media::image
+
+namespace gufo::server {
+std::span<const EmbeddingModelFactory> EmbeddingEntries() {
+  static const std::array<EmbeddingModelFactory, @embedding_count@> entries{{
+@embedding_entries@  }};
+  return entries;
+}
+}  // namespace gufo::server
+
+namespace gufo::media::video {
+std::span<const Factory> Entries() {
+  static const std::array<Factory, @video_count@> entries{{
+@video_entries@  }};
+  return entries;
+}
+}  // namespace gufo::media::video

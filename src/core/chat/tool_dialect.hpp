@@ -84,6 +84,4 @@ struct BlockToolDialect {
                std::vector<std::pair<std::size_t, std::size_t>>*, bool);
 };
 
-[[nodiscard]] const BlockToolDialect& JsonBlockToolDialect() noexcept;
-
 }  // namespace gufo::tokenization

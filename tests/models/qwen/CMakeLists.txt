@@ -1,6 +1,6 @@
 function(add_qwen_cpu_test target source labels)
   add_executable(${target} ${PROJECT_SOURCE_DIR}/${source})
-  target_link_libraries(${target} PRIVATE gufo_core)
+  target_link_libraries(${target} PRIVATE gufo_qwen)
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES LABELS "${labels}")
 endfunction()
@@ -71,7 +71,7 @@ if (ENGINE_ENABLE_HIP)
   function(add_qwen_hip_test target source labels)
     add_executable(${target} ${PROJECT_SOURCE_DIR}/${source})
     target_link_libraries(${target} PRIVATE
-      gufo_core hip::host roc::hipblas roc::rocblas)
+      gufo_qwen hip::host roc::hipblas roc::rocblas)
     add_test(NAME ${target} COMMAND ${target})
     set_tests_properties(${target} PROPERTIES
       LABELS "${labels}"

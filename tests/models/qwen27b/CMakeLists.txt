@@ -9,7 +9,7 @@ set_tests_properties(qwen27b.rotquant-groups PROPERTIES
 
 function(add_qwen27b_test target source labels)
   add_executable(${target} ${CMAKE_CURRENT_SOURCE_DIR}/${source})
-  target_link_libraries(${target} PRIVATE gufo_core)
+  target_link_libraries(${target} PRIVATE gufo_qwen)
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES LABELS "qwen27b;${labels}"
     SKIP_RETURN_CODE 77)
@@ -39,39 +39,39 @@ set_tests_properties(qwen27b.kvarn-reference PROPERTIES
 # (compare against the BF16 GGUF, or write a BF16 GGUF); needs the
 # checkpoints, so no CTest.
 add_executable(qwen27b_exl3_to_gguf EXCLUDE_FROM_ALL exl3_to_gguf.cpp)
-target_link_libraries(qwen27b_exl3_to_gguf PRIVATE gufo_core)
+target_link_libraries(qwen27b_exl3_to_gguf PRIVATE gufo_qwen)
 if (ENGINE_ENABLE_HIP)
   # KVarN K0 accuracy study; needs a model and prompt files, so no CTest.
   add_executable(qwen27b_kvarn_k0 kvarn_k0.cpp)
-  target_link_libraries(qwen27b_kvarn_k0 PRIVATE gufo_core)
+  target_link_libraries(qwen27b_kvarn_k0 PRIVATE gufo_qwen)
   # RQ R0 quality harness collector (tools/qwen27b/rq_quality); needs a model
   # and corpus windows, so no CTest.
   add_executable(qwen27b_rq_logits EXCLUDE_FROM_ALL rq_logits.cpp)
-  target_link_libraries(qwen27b_rq_logits PRIVATE gufo_core hip::host)
+  target_link_libraries(qwen27b_rq_logits PRIVATE gufo_qwen hip::host)
   # RQ R2 loader check: llama.cpp --kl-divergence-base files from gufo logits.
   add_executable(qwen27b_rq_kld_base EXCLUDE_FROM_ALL rq_kld_base.cpp)
-  target_link_libraries(qwen27b_rq_kld_base PRIVATE gufo_core hip::host)
+  target_link_libraries(qwen27b_rq_kld_base PRIVATE gufo_qwen hip::host)
   # V3-4 recurrent-state storage quality (fp32 vs fp16/bf16 state); needs a
   # model and a long prompt file, so no CTest.
   add_executable(qwen27b_state_compare EXCLUDE_FROM_ALL state_compare.cpp)
-  target_link_libraries(qwen27b_state_compare PRIVATE gufo_core
+  target_link_libraries(qwen27b_state_compare PRIVATE gufo_qwen
     gufo_text_models hip::host)
   # Model-level LoRA: every target kind against the CPU reference with
   # merged weights, stacking, mixed batches and the no-adapter path; needs a
   # model (--model MODEL [--reference GGUF]), so no CTest.
   add_executable(qwen27b_lora_model_test EXCLUDE_FROM_ALL lora_model_test.cpp)
-  target_link_libraries(qwen27b_lora_model_test PRIVATE gufo_core
+  target_link_libraries(qwen27b_lora_model_test PRIVATE gufo_qwen
     gufo_text_models hip::host)
   add_executable(qwen27b_continuation_adapter_test EXCLUDE_FROM_ALL
     continuation_adapter_test.cpp continuation_fault.cpp)
-  target_link_libraries(qwen27b_continuation_adapter_test PRIVATE gufo_core ${CMAKE_DL_LIBS})
+  target_link_libraries(qwen27b_continuation_adapter_test PRIVATE gufo_qwen ${CMAKE_DL_LIBS})
   add_qwen27b_test(qwen_sampling_hip_test sampling_test.hip
     "hip;gpu;sampling;correctness")
   target_link_libraries(qwen_sampling_hip_test PRIVATE hip::host)
   # RQ R2 diagnosis probe: per-layer hidden states at a corpus position; needs
   # a model and the corpus token file, so no CTest.
   add_executable(qwen27b_rq_hidden_probe EXCLUDE_FROM_ALL rq_hidden_probe.cpp)
-  target_link_libraries(qwen27b_rq_hidden_probe PRIVATE gufo_core hip::host)
+  target_link_libraries(qwen27b_rq_hidden_probe PRIVATE gufo_qwen hip::host)
   add_qwen27b_test(qwen27b_rotation_kernels_test rotation_kernels_test.hip
     "hip;gpu;rotation;kernels;correctness")
   target_link_libraries(qwen27b_rotation_kernels_test PRIVATE hip::host)
@@ -82,7 +82,7 @@ if (ENGINE_ENABLE_HIP)
   # (tools/qwen27b/abliteration); needs a model and a dataset, so no CTest.
   add_executable(qwen27b_abliteration_collect EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/qwen27b/abliteration/collect.cpp)
-  target_link_libraries(qwen27b_abliteration_collect PRIVATE gufo_core
+  target_link_libraries(qwen27b_abliteration_collect PRIVATE gufo_qwen
     gufo_text_models)
   add_qwen27b_test(qwen27b_exl3_reference_test exl3_reference_test.hip
     "hip;gpu;exl3;correctness")
@@ -130,16 +130,17 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/cli/serve/text_generation_scheduler.cpp
     ${PROJECT_SOURCE_DIR}/src/cli/serve/inference_backend.cpp)
   target_link_libraries(qwen_serving_test_support PUBLIC gufo_logging gufo_text_models
-    gufo_verification gufo_qwen4exp gufo_cache_hip
-    gufo_inkling2_runner hip::host)
+    gufo_verification gufo_cache_hip hip::host)
   add_executable(inference_backend_gpu_test serving_test.cpp)
   target_link_libraries(inference_backend_gpu_test PRIVATE qwen_serving_test_support)
-  add_executable(qwen_vision_serving_test ../qwen/vision_serving_test.cpp)
-  target_link_libraries(qwen_vision_serving_test PRIVATE qwen_serving_test_support)
-  add_test(NAME qwen_vision_serving_test COMMAND qwen_vision_serving_test)
-  set_tests_properties(qwen_vision_serving_test PROPERTIES
-    LABELS "qwen27b;qwen38-flash-next;hip;gpu;vision;external-model"
-    SKIP_RETURN_CODE 77)
+  if (TARGET gufo_qwen4exp)
+    add_executable(qwen_vision_serving_test ../qwen/vision_serving_test.cpp)
+    target_link_libraries(qwen_vision_serving_test PRIVATE qwen_serving_test_support)
+    add_test(NAME qwen_vision_serving_test COMMAND qwen_vision_serving_test)
+    set_tests_properties(qwen_vision_serving_test PROPERTIES
+      LABELS "qwen27b;qwen38-flash-next;hip;gpu;vision;external-model"
+      SKIP_RETURN_CODE 77)
+  endif()
   add_qwen27b_test(qwen_vision_prepare_test ../qwen/vision_prepare_test.cpp
     "qwen38-flash-next;gpu;hip;vision;external-model")
   target_link_libraries(qwen_vision_prepare_test PRIVATE hip::host)

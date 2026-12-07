@@ -35,6 +35,7 @@
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/logging.hpp"
+#include "src/core/text/model_registry.hpp"
 #include "src/core/utf8.hpp"
 
 namespace gufo::server {
@@ -190,12 +191,12 @@ ToolMarkerSet ToolMarkers(
   using Format = sampling::JsonConstraint::ToolFormat;
   static constexpr std::array<std::string_view, 1> tagged{
       tokenization::TaggedToolSyntax::kCallOpen};
-  static const std::array<std::string_view, 1> blocks{
-      tokenization::JsonBlockToolDialect().call_open};
   if (!format || *format == Format::kJson)
     return kToolMarkers;
-  if (*format == Format::kJsonBlocks)
-    return blocks;
+  if (*format == Format::kJsonBlocks) {
+    const auto* dialect = FindBlockToolDialect();
+    return dialect ? ToolMarkerSet(&dialect->call_open, 1) : ToolMarkerSet{};
+  }
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
   // dialects are ordinary prose under that grammar, not additional calls.
   return tagged;
@@ -214,8 +215,8 @@ bool IsTaggedMarkers(ToolMarkerSet markers) {
 }
 
 bool IsBlockMarkers(ToolMarkerSet markers) {
-  return markers.size() == 1 &&
-         markers.front() == tokenization::JsonBlockToolDialect().call_open;
+  const auto* dialect = FindBlockToolDialect();
+  return dialect && markers.data() == &dialect->call_open;
 }
 
 // A block dialect may stop reasoning with a control token even when a thought
@@ -232,9 +233,10 @@ struct ReasoningSpelling {
 };
 
 ReasoningSpelling ReasoningDelimiters(ToolMarkerSet markers) {
-  if (IsBlockMarkers(markers))
-    return {tokenization::JsonBlockToolDialect().thought_open,
-            tokenization::JsonBlockToolDialect().thought_close, true};
+  if (IsBlockMarkers(markers)) {
+    const auto* dialect = FindBlockToolDialect();
+    return {dialect->thought_open, dialect->thought_close, true};
+  }
   return {kThinkStart, kThinkEnd};
 }
 
@@ -243,12 +245,10 @@ ReasoningSpelling ReasoningDelimiters(ToolMarkerSet markers) {
 ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
   static constexpr std::array<std::string_view, 1> tagged{
       tokenization::TaggedToolSyntax::kNativeCallOpen};
-  static const std::array<std::string_view, 1> blocks{
-      tokenization::JsonBlockToolDialect().reasoning_header};
   if (IsTaggedMarkers(markers))
     return tagged;
   if (IsBlockMarkers(markers))
-    return blocks;
+    return ToolMarkerSet(&FindBlockToolDialect()->reasoning_header, 1);
   return {};
 }
 
@@ -277,10 +277,10 @@ ToolCloserSet ToolClosers(
   using Format = sampling::JsonConstraint::ToolFormat;
   if (!format)
     return kToolClosers;
-  static const std::array<std::string_view, 1> blocks{
-      tokenization::JsonBlockToolDialect().call_close};
-  if (*format == Format::kJsonBlocks)
-    return blocks;
+  if (*format == Format::kJsonBlocks) {
+    const auto* dialect = FindBlockToolDialect();
+    return dialect ? ToolCloserSet(&dialect->call_close, 1) : ToolCloserSet{};
+  }
   // Mirror ToolMarkers: stripping follows the dialect the request admitted,
   // and another dialect's closing tags are ordinary prose like its openers —
   // the client's envelope excepted, which no dialect admits and every one of
@@ -1987,8 +1987,11 @@ void ParseBlockCalls(
     std::vector<ParsedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
     bool partial = false) {
+  const auto* dialect = FindBlockToolDialect();
+  if (!dialect)
+    return;
   std::vector<tokenization::ScannedToolCall> scanned;
-  tokenization::JsonBlockToolDialect().scan(text, &scanned, spans, partial);
+  dialect->scan(text, &scanned, spans, partial);
   for (auto& invocation : scanned) {
     const auto accepted = ScannedAcceptedArgumentCount(tools, invocation.name,
                                                        invocation.arguments);

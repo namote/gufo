@@ -1,0 +1,3 @@
+gufo_qwen_image_21_register_tests()
+
+gufo_hosted_model_tests(qwen_image_21_test)

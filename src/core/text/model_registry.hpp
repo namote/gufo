@@ -16,6 +16,10 @@
 #include "src/core/text/text_model_runner.hpp"
 #include "src/core/text_sampling_defaults.hpp"
 
+namespace gufo::tokenization {
+struct BlockToolDialect;
+}
+
 namespace gufo::server {
 
 enum class TextSpeculativeBackend : std::uint8_t {
@@ -94,6 +98,7 @@ struct TextModelFactory {
                                                    std::string*){};
   std::span<const TextModelOption> options;
   bool allow_unsized{};
+  const tokenization::BlockToolDialect* block_tool_dialect{};
   bool (*load_cpu)(TextModelReader, const TextModelSpec&, LoadedTextModel&,
                    std::string*){};
   bool (*load)(TextModelReader, const TextModelSpec&, LoadedTextModel&,
@@ -101,6 +106,7 @@ struct TextModelFactory {
 };
 
 std::span<const TextModelFactory> TextModelEntries();
+const tokenization::BlockToolDialect* FindBlockToolDialect();
 const TextModelFactory* FindTextModelFactory(std::string_view architecture);
 
 }  // namespace gufo::server

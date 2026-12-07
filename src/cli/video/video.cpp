@@ -18,14 +18,6 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
 
-#ifndef GUFO_H3_SOURCE_MANIFEST
-#define GUFO_H3_SOURCE_MANIFEST \
-  "share/gufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
-#endif
-#ifndef GUFO_H3_INSTALLED_SOURCE_MANIFEST
-#define GUFO_H3_INSTALLED_SOURCE_MANIFEST GUFO_H3_SOURCE_MANIFEST
-#endif
-
 namespace gufo::cli {
 
 namespace {
@@ -231,15 +223,6 @@ void PrintProgress(std::string_view phase, int completed, int total,
 
 }  // namespace
 
-std::filesystem::path DefaultH3SourceManifest() {
-  std::filesystem::path build_path = GUFO_H3_SOURCE_MANIFEST;
-  std::error_code error;
-  if (std::filesystem::is_regular_file(build_path, error)) {
-    return build_path;
-  }
-  return GUFO_H3_INSTALLED_SOURCE_MANIFEST;
-}
-
 void PrintVideoHelp(std::string_view program_name) {
   VideoCliOptions options;
   VideoOverrides overrides;
@@ -256,7 +239,6 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     std::span<const char* const> args, std::string* error) {
   VideoCliOptions options;
   options.request.seed = 42;
-  options.request.source_manifest = DefaultH3SourceManifest();
   VideoOverrides overrides;
   ArgParser parser("gufo video");
   RegisterVideoOptions(parser, options, overrides);
@@ -267,15 +249,21 @@ std::optional<VideoCliOptions> ParseVideoOptions(
   // an inventory here when more than one linked factory could own it.
   const auto entries = media::video::Entries();
   for (const auto& entry : entries) {
+    auto manifest = options.request.source_manifest;
+    if (manifest.empty() && entry.default_source_manifest)
+      manifest = entry.default_source_manifest();
     if (entries.size() == 1 ||
-        entry.inspect(options.request.model_root,
-                      options.request.source_manifest, error)) {
+        entry.inspect(options.request.model_root, manifest, error)) {
+      options.request.source_manifest = std::move(manifest);
       options.factory = &entry;
       break;
     }
   }
-  if (!options.factory)
+  if (!options.factory) {
+    if (entries.empty())
+      SetError(error, "no video model packages are available");
     return std::nullopt;
+  }
   auto parameters = options.factory->preset(overrides.preset, error);
   if (!parameters)
     return std::nullopt;

@@ -689,7 +689,7 @@ void PrintServeHelp(std::string_view program_name,
   if (subcommand == "video") {
     std::filesystem::path video_model;
     std::filesystem::path video_root = "video-jobs";
-    std::filesystem::path video_manifest = DefaultH3SourceManifest();
+    std::filesystem::path video_manifest;
     std::uint64_t video_ttl_seconds = 3600;
 
     gufo::cli::ArgParser parser(
@@ -1036,7 +1036,7 @@ int RunServe(std::span<const char* const> args) {
   } else if (subcommand == "video") {
     std::filesystem::path video_model;
     std::filesystem::path video_root = "video-jobs";
-    std::filesystem::path video_manifest = DefaultH3SourceManifest();
+    std::filesystem::path video_manifest;
     std::uint64_t video_ttl_seconds = 3600;
 
     gufo::cli::ArgParser video_parser(

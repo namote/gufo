@@ -104,8 +104,10 @@ The four package gates are:
    through a lower layer. Shared code moves down when the boundary requires
    it.
 4. **One directory per package.** Removing a package directory leaves the
-   remaining models buildable. A new directory and one registry entry
-   suffice to add a model.
+   remaining models buildable. A package directory contributes its targets
+   through its CMakeLists.txt and its factory through one registration in
+   model.cmake. CMake discovers those manifests and configures the registries
+   from the linked packages. Package tests register with the package.
 
 Reason: independent packages can preserve the model's own execution needs
 while reusing shared mechanisms.
@@ -335,8 +337,10 @@ this lands.
 
 - `ModelEntry` in runtime: the architecture strings it accepts, a validator
   for its own options and a factory returning a runner. Each model registers
-  one entry. One file lists the entries linked into the binary; it is the
-  only place that names models.
+  one entry in its manifest. CMake generates the text and media entry lists
+  with direct references to the factories to retain them when linking static
+  archives. Shared callers use the registry, including for a model-supplied
+  tool dialect or video manifest.
 - Serving loads through `Load(ModelSpec)`: a path, the common options and a
   map of model options, which the CLI forwards without interpreting. The
   registry finds the entry; the entry validates its own options.

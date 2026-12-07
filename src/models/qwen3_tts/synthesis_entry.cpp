@@ -1,3 +1,5 @@
+#include "src/models/qwen3_tts/synthesis_entry.hpp"
+
 #include "src/core/media/synthesis.hpp"
 #include "src/models/qwen3_tts/config.hpp"
 #include "src/models/qwen3_tts/hip/synthesis_runtime.hpp"
@@ -61,5 +63,5 @@ media::Synthesizer Open(const std::filesystem::path& path, std::size_t context,
   };
 }
 }  // namespace
-extern const media::SynthesisFactory synthesis_entry{Describe, Open};
+const media::SynthesisFactory synthesis_entry{Describe, Open};
 }  // namespace gufo::models::qwen3_tts

@@ -1,3 +1,5 @@
+#include "src/models/minimax_h3/video_entry.hpp"
+
 #include "src/models/minimax_h3/generation.hpp"
 
 namespace gufo::minimax_h3 {
@@ -10,7 +12,7 @@ constexpr media::video::Alias aliases[]{
     {"minimax-h3-dev", "dev", "development-256"},
     {"minimax-h3-fullres", "exact-1344x768", "exact-1344x768"}};
 }
-extern const media::video::Factory video_entry{
+const media::video::Factory video_entry{
     aliases,
     ResolveGenerationPreset,
     ResolveDurationFrames,
@@ -29,5 +31,11 @@ extern const media::video::Factory video_entry{
         return false;
       *report = GenerationTelemetryJson(telemetry);
       return true;
+    },
+    []() -> std::filesystem::path {
+      std::error_code error;
+      if (std::filesystem::is_regular_file(GUFO_H3_SOURCE_MANIFEST, error))
+        return GUFO_H3_SOURCE_MANIFEST;
+      return GUFO_H3_INSTALLED_SOURCE_MANIFEST;
     }};
 }  // namespace gufo::minimax_h3

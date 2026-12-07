@@ -333,7 +333,6 @@
       "priority": 30,
       "paths": [
         "src/families/qwen/**",
-        "src/models/qwen/chat_template_artifact.cpp",
         "src/models/qwen/vision/**"
       ],
       "owners": [

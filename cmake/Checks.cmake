@@ -11,7 +11,7 @@ set(gufo_pr_targets
   cache_disk_publication_test
   cache_streaming_test
   cache_tiered_test
-  arg_parser_test json_test json_constraint_test gguf_reader_test gguf_identity_test
+  arg_parser_test json_test json_constraint_test gguf_identity_test
   lora_adapter_test session_adaptation_test
   kv_block_layout_test launch_plan_test
   scratch_arena_test
@@ -21,47 +21,20 @@ set(gufo_pr_targets
   logit_sampler_test ggml_dequant_test
   quote_tracker_test loop_detector_test logprobs_test sampling_test han_script_test
   logit_bias_test logit_bias_request_test
-  openai_chat_test http_server_test http_server_signals_test trace_test
-  collection_jobs_test
+  http_server_signals_test trace_test
   audio_websocket_test
   text_generation_scheduler_test
   component_text_cache_test text_model_runner_test
-  bench_cli_test prompt_cli_test kv_cache_type_test eval_http_client_test
-  qwen_tokenizer_test qwen_chat_template_test qwen_chat_template_qwen4_test
-  qwen27b_continuation_layout_test qwen27b_launch_plan_test inkling2_launch_plan_test
-  qwen4exp_config_test qwen4exp_mtp_sampling_test
-  qwen4exp_rope_scaling_test qwen4exp_hc_mode_test
-  qwen4exp_continuation_layout_test
-  qwen4exp_activation_collection_test
-  qwen4exp_weights_test qwen4exp_route_policy_test
-  qwen4exp_host_reencode_test
-  qwen3_asr_config_test qwen3_asr_audio_api_test
-  embedding_gemma2_config_test embedding_gemma2_embeddings_api_test
-  embedding_gemma2_image_processor_test
-  embedding_gemma2_batch_scheduler_test
-  qwen3_tts_config_test qwen3_tts_audio_api_test
-  qwen_image_21_test
-  video_api_test minimax_h3_sampling_test minimax_h3_runtime_test)
-set(gufo_pr_tests ${gufo_pr_targets})
-list(REMOVE_ITEM gufo_pr_tests
-  qwen4exp_config_test qwen4exp_mtp_sampling_test
-  qwen4exp_rope_scaling_test qwen4exp_hc_mode_test
-  qwen4exp_continuation_layout_test
-  qwen4exp_activation_collection_test
-  qwen4exp_weights_test qwen4exp_route_policy_test
-  qwen4exp_host_reencode_test)
+  prompt_cli_test eval_http_client_test
+)
+set(gufo_pr_tests ${gufo_pr_targets} ${gufo_model_pr_tests})
+list(APPEND gufo_pr_targets ${gufo_model_pr_targets})
 list(APPEND gufo_pr_tests
-  "qwen4exp\\.config" "qwen4exp\\.mtp_sampling"
-  "qwen4exp\\.rope_scaling" "qwen4exp\\.hc_mode"
-  "qwen4exp\\.continuation_layout"
-  "qwen4exp\\.activation_collection"
-  "qwen4exp\\.weights" "qwen4exp\\.route_policy"
-  "qwen4exp\\.host_reencode"
   gufo_version gufo_help serve_cli_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test
-  cache_boundary_test
+  cache_boundary_test model_packages_check
   kernel_resources_parser_test check_docs_test check_pr_title_test
-  pinned_rocm101_test exl3_quant_tools_test flash_next_serving_test)
+  pinned_rocm101_test exl3_quant_tools_test)
 if (WIN32)
   # Linux-only hosted suites: RLIMIT_FSIZE and fork()-based tests, the
   # dup2/mmap/socket fixture tests,
@@ -69,13 +42,12 @@ if (WIN32)
   # per-file fsync stress in component_text_cache_test, and the Flash-Next
   # serving supervisor (fcntl, /sys paths).
   set(gufo_pr_linux_only
-    gguf_reader_test gguf_identity_test lora_adapter_test platform_publish_test
+    gguf_identity_test lora_adapter_test platform_publish_test
     platform_prefault_test trace_test http_server_signals_test
-    http_server_test audio_websocket_test
+    audio_websocket_test
     component_text_cache_test eval_http_client_test cache_disk_faults_test
     cache_boundary_test cache_adapter_test cache_slot_test cache_disk_test
-    cache_streaming_test cache_tiered_test cache_disk_publication_test
-    flash_next_serving_test)
+    cache_streaming_test cache_tiered_test cache_disk_publication_test)
   list(REMOVE_ITEM gufo_pr_targets ${gufo_pr_linux_only})
   list(REMOVE_ITEM gufo_pr_tests ${gufo_pr_linux_only})
 endif()

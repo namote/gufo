@@ -24,6 +24,7 @@ target_include_directories(gufo_qwen3_tts PUBLIC ${PROJECT_SOURCE_DIR})
 
 target_link_libraries(gufo_qwen3_tts PUBLIC
   gufo_core
+  gufo_core
   ICU::uc
   Threads::Threads)
 
@@ -34,6 +35,7 @@ if (ENGINE_ENABLE_HIP)
     hip/talker_ops.hip)
   target_compile_definitions(gufo_qwen3_tts PRIVATE ENGINE_ENABLE_HIP=1)
   target_link_libraries(gufo_qwen3_tts PUBLIC
+  gufo_core
     hip::host
     roc::hipblas
     roc::rocblas)

@@ -1,5 +1,5 @@
+#include "src/core/gguf_reader.hpp"
 #include "src/families/qwen/chat_template.hpp"
-#include "src/models/qwen/model_config.hpp"
 
 namespace gufo::tokenization {
 namespace {
@@ -22,27 +22,24 @@ bool IsQwen4Artifact(const core::GgufReader& reader) {
 
 bool IsQwen38Artifact(const core::GgufReader& reader) {
   const auto name = reader.GetMetadataString("general.name");
-  if (name.has_value() && name->find("Qwen3.8") != std::string_view::npos) {
-    return true;
-  }
-  const auto config = models::qwen::ExtractModelConfig(reader);
-  return config.has_value() && config->num_layers == 64 &&
-         config->hidden_size == 5120 && config->vocab_size == 248320;
+  return name.has_value() && name->find("Qwen3.8") != std::string_view::npos;
 }
 
 }  // namespace
 
 std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
-    const core::GgufReader& reader, std::string* error_msg) {
+    const core::GgufReader& reader, std::string* error_msg,
+    bool require_qwen38_template) {
   auto template_str = reader.GetMetadataString("tokenizer.chat_template");
   const bool qwen4_artifact = IsQwen4Artifact(reader);
+  const bool qwen38_artifact =
+      require_qwen38_template || IsQwen38Artifact(reader);
   if (!template_str.has_value() || template_str->empty()) {
-    if (qwen4_artifact || IsQwen38Artifact(reader) ||
-        IsQwenExpArchitecture(reader)) {
+    if (qwen4_artifact || qwen38_artifact || IsQwenExpArchitecture(reader)) {
       if (error_msg != nullptr) {
-        *error_msg = std::string(qwen4_artifact             ? "Qwen4"
-                                 : IsQwen38Artifact(reader) ? "Qwen3.8"
-                                                            : "qwen4exp") +
+        *error_msg = std::string(qwen4_artifact    ? "Qwen4"
+                                 : qwen38_artifact ? "Qwen3.8"
+                                                   : "qwen4exp") +
                      " GGUF is missing tokenizer.chat_template metadata";
       }
       return nullptr;
@@ -83,7 +80,7 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
     }
     return nullptr;
   }
-  if (IsQwen38Artifact(reader) && profile != Profile::kQwen38Reasoning) {
+  if (qwen38_artifact && profile != Profile::kQwen38Reasoning) {
     if (error_msg != nullptr) {
       *error_msg =
           "Qwen3.8 GGUF chat template SHA-256 is not a recognized pinned "
@@ -96,12 +93,13 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
 }
 
 bool QwenChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
-                                            std::string* error_msg) {
-  if (!IsQwen38Artifact(reader) && !IsQwen4Artifact(reader) &&
-      !IsQwenExpArchitecture(reader)) {
+                                            std::string* error_msg,
+                                            bool require_qwen38_template) {
+  if (!require_qwen38_template && !IsQwen38Artifact(reader) &&
+      !IsQwen4Artifact(reader) && !IsQwenExpArchitecture(reader)) {
     return true;
   }
-  return CreateFromGguf(reader, error_msg) != nullptr;
+  return CreateFromGguf(reader, error_msg, require_qwen38_template) != nullptr;
 }
 
 }  // namespace gufo::tokenization

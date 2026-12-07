@@ -1,0 +1,31 @@
+#include <array>
+
+#include "src/core/text/model_registry.hpp"
+
+@text_includes@
+namespace gufo::server {
+
+std::span<const TextModelFactory> TextModelEntries() {
+  static constexpr std::array<TextModelFactory, @text_count@> entries{{
+@text_entries@  }};
+  return entries;
+}
+
+const tokenization::BlockToolDialect* FindBlockToolDialect() {
+  static const auto* dialect = []() -> const tokenization::BlockToolDialect* {
+    for (const auto& entry : TextModelEntries()) {
+      if (entry.block_tool_dialect) return entry.block_tool_dialect;
+    }
+    return nullptr;
+  }();
+  return dialect;
+}
+
+const TextModelFactory* FindTextModelFactory(std::string_view architecture) {
+  for (const auto& entry : TextModelEntries()) {
+    if (entry.storage.architecture == architecture) return &entry;
+  }
+  return nullptr;
+}
+
+}  // namespace gufo::server

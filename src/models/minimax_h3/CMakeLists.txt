@@ -29,3 +29,10 @@ if (ENGINE_ENABLE_HIP)
     attention.hip)
   set_property(SOURCE dit.hip APPEND PROPERTY COMPILE_OPTIONS -O2)
 endif()
+
+set(source_manifest "MINIMAX_H3_FL2VA_BF16.source-manifest.json")
+set(manifest_destination "share/gufo/models/minimax_h3")
+target_compile_definitions(gufo_minimax_h3 PRIVATE
+  GUFO_H3_SOURCE_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/${source_manifest}"
+  GUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/${manifest_destination}/${source_manifest}")
+install(FILES "${source_manifest}" DESTINATION "${manifest_destination}")

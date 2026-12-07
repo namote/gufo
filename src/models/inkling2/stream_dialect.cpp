@@ -8,8 +8,9 @@
 #include <vector>
 
 #include "src/models/inkling2/text/tool_dialect.hpp"
+#include "src/models/inkling2/text_entry.hpp"
 
-namespace gufo::tokenization {
+namespace gufo::server::inkling2_factory {
 namespace {
 
 namespace d = ::inkling2::text::dialect;
@@ -86,11 +87,8 @@ void Scan(std::string_view text, std::vector<d::Call>* calls,
 
 }  // namespace
 
-const BlockToolDialect& JsonBlockToolDialect() noexcept {
-  static constexpr BlockToolDialect dialect{d::kInvokeJson,    d::kEndMessage,
-                                            d::kReasoningOpen, d::kEndMessage,
-                                            kReasoningHeader,  Scan};
-  return dialect;
-}
+constinit const tokenization::BlockToolDialect block_tool_dialect{
+    d::kInvokeJson, d::kEndMessage,   d::kReasoningOpen,
+    d::kEndMessage, kReasoningHeader, Scan};
 
-}  // namespace gufo::tokenization
+}  // namespace gufo::server::inkling2_factory

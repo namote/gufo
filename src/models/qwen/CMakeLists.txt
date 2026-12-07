@@ -1,69 +1,85 @@
-target_sources(gufo_core PRIVATE
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/adaptation.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_layout.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/config.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/image_cache.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/vision/prompt.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/tokenizer.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/chat_template_artifact.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/chat_template.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/chat_template_qwen4.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/model_config.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/sampling_preset.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/oracles.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/state.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/weights.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/exl3_weights.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/native_metadata.cpp
-  ${PROJECT_SOURCE_DIR}/src/families/qwen/native_pack.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/ssm.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/forward.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/attention.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/embed.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/ffn.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/norm.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/quant_gemm.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/residual.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/rope.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/sample.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/ssm.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/modules/unembed.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/generator.cpp
-  ${PROJECT_SOURCE_DIR}/src/models/qwen/mtp_reference.cpp)
+add_library(gufo_qwen STATIC
+  adaptation.cpp
+  continuation_layout.cpp
+  model_config.cpp
+  sampling_preset.cpp
+  oracles.cpp
+  state.cpp
+  weights.cpp
+  exl3_weights.cpp
+  native_metadata.cpp
+  ssm.cpp
+  forward.cpp
+  modules/attention.cpp
+  modules/embed.cpp
+  modules/ffn.cpp
+  modules/norm.cpp
+  modules/quant_gemm.cpp
+  modules/residual.cpp
+  modules/rope.cpp
+  modules/sample.cpp
+  modules/ssm.cpp
+  modules/unembed.cpp
+  generator.cpp
+  mtp_reference.cpp)
+
+target_link_libraries(gufo_qwen PUBLIC gufo_core)
 
 if (ENGINE_ENABLE_HIP)
-  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-  target_link_libraries(gufo_core PRIVATE OpenSSL::Crypto)
-  target_link_libraries(gufo_core PRIVATE gufo_cache_hip)
-  target_sources(gufo_core PRIVATE
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/continuation_adapter.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/abliteration.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_ssm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/prefill_swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/gemv.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/qkv.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/ssm.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/kernels/swiglu.hip
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/arena.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/batched_decode.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/decode.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/decode_step.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/verification_target.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/executor.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/lora.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/model_loader.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prefill.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prefill_chunk.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prompt_hidden_buffer.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/ssm_replay.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/model.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/executor.cpp
-    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/backend.cpp)
+  target_link_libraries(gufo_qwen PRIVATE gufo_verification)
+  target_include_directories(gufo_qwen SYSTEM PRIVATE ${HIPCUB_INCLUDE_DIR} ${ROCPRIM_INCLUDE_DIR})
+  target_sources(gufo_qwen PRIVATE
+    continuation_adapter.cpp
+    hip/kernels/abliteration.hip
+    hip/kernels/prefill_ssm.hip
+    hip/kernels/prefill_swiglu.hip
+    hip/kernels/gemv.hip
+    hip/kernels/qkv.hip
+    hip/kernels/ssm.hip
+    hip/kernels/swiglu.hip
+    hip/arena.cpp
+    hip/batched_decode.cpp
+    hip/decode.cpp
+    hip/decode_step.cpp
+    hip/verification_target.cpp
+    hip/executor.cpp
+    hip/lora.cpp
+    hip/model_loader.cpp
+    hip/prefill.cpp
+    hip/prefill_chunk.cpp
+    hip/prompt_hidden_buffer.cpp
+    hip/ssm_replay.cpp
+    hip/mtp/model.cpp
+    hip/mtp/executor.cpp
+    hip/mtp/backend.cpp)
 
 endif()
 
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
+  find_path(ROCTX_INCLUDE_DIR rocprofiler-sdk-roctx/roctx.h REQUIRED)
+  find_library(ROCTX_LIBRARY NAMES rocprofiler-sdk-roctx REQUIRED)
+  add_executable(gufo-kernel-bench
+    tools/kernel_bench_main.cpp
+  )
+  target_compile_definitions(gufo-kernel-bench PRIVATE
+    GUFO_REVISION="${GUFO_REVISION}")
+  target_include_directories(gufo-kernel-bench SYSTEM PRIVATE
+    ${ROCTX_INCLUDE_DIR})
+  target_link_libraries(gufo-kernel-bench PRIVATE
+    gufo_kernel_bench_support
+    gufo_diagnostics
+    gufo_qwen
+    ${ROCTX_LIBRARY})
+
+  set_target_properties(gufo-kernel-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+  install(TARGETS gufo-kernel-bench DESTINATION bin)
   add_executable(qwen27b_continuation_probe EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tests/models/qwen27b/continuation_probe.cpp)
-  target_link_libraries(qwen27b_continuation_probe PRIVATE gufo_core)
+  target_link_libraries(qwen27b_continuation_probe PRIVATE gufo_qwen)
+endif()
+
+target_sources(gufo_text_models PRIVATE cpu_text_factory.cpp execution_policy_for.cpp)
+
+if (ENGINE_ENABLE_HIP)
+  target_sources(gufo_text_models PRIVATE benchmark.cpp text_factory.cpp)
 endif()

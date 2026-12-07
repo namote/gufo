@@ -128,13 +128,15 @@ public:
   /// Creates a chat template by extracting the template string from GGUF
   /// metadata.
   [[nodiscard]] static std::unique_ptr<QwenChatTemplate> CreateFromGguf(
-      const core::GgufReader& reader, std::string* error_msg = nullptr);
+      const core::GgufReader& reader, std::string* error_msg = nullptr,
+      bool require_qwen38_template = false);
 
   /// Validates that a Qwen3.8 or Qwen4 artifact (or any `qwen4exp` one)
   /// carries a recognized, pinned chat template. Other Qwen model revisions
   /// retain their legacy formatter.
   [[nodiscard]] static bool ValidateGgufTemplate(
-      const core::GgufReader& reader, std::string* error_msg = nullptr);
+      const core::GgufReader& reader, std::string* error_msg = nullptr,
+      bool require_qwen38_template = false);
 
   /// Creates a default Qwen ChatML template formatter.
   [[nodiscard]] static std::unique_ptr<QwenChatTemplate> CreateDefault(
