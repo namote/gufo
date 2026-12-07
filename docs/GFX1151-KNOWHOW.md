@@ -6866,3 +6866,30 @@ error against the independent convolution formula was 3.57627869e-7.
 The F32 in-place raw input compile probe used 237 VGPRs, 24,896 LDS bytes,
 and 0 scratch or spills on pinned ROCm 10.1. Model-level comparison to the
 F32 reference remains for the GPU pass.
+
+### 10k plain row GEMM read scheduling
+
+The reported c03 serial trace had 8,966 launches on each revision, with
+268 ms in the base SmallGemm and 376 ms in the candidate RowGemm.
+The base uses four-wave blocks, four-element strips with up to four
+reads in flight on ordinary stable shapes, and a deeper HC down route.
+The shared kernel uses eight-wave blocks, up to four tokens per block,
+and eight-element strips. These differences and the lack of per-shape
+kernel times prevent attributing the 108 ms to any one change.
+
+The common linear-row mapper now issues two eight-element strips for a
+single token. This restores 16 in-flight elements per lane with the same
+launch geometry, accumulation order and tail behavior. Issuing one strip
+at a time differs by one launch-site expression and retains the 376 ms
+control. The projected saving is 20 ms of that serial trace. The compile
+probe for two strips at four tokens raised F16/BF16 from 31 to 78 VGPRs,
+so the grouped shape retains one strip. The singleton probe went from
+26 to 43 VGPRs, with zero spills and scratch for each probe. Grouped
+quantized maps keep their mapping. The shared loop saturates at K after
+the last iteration, preserving the full unsigned width range. Its
+instruction cost applies to all strip counts. The final compile has 43
+VGPRs for one token and 42 for four (26 and 31 in the local control),
+with zero scratch or spills. The 51-case host simulation checks the
+unchanged accumulation order and finds at most 1.1920929e-7 absolute
+error against independent products. Candidate speed and model quality
+await measurement.
