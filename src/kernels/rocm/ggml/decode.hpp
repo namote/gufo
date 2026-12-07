@@ -256,9 +256,8 @@ __device__ inline std::uint32_t Iq4NlLookup4(std::uint32_t nibbles) noexcept {
 // embedding lookup all build on. Sixteen is the smallest scale group any of
 // these formats uses (Q3_K and Q6_K carry one scale per sixteen elements, the
 // rest per thirty-two or per super-block) AND it is exactly the K depth of one
-// `wmma_16x16x16_iu8` fragment, so the GEMM never needs a scale that changes
-// inside a fragment. `offset` is non-zero only for the two formats that encode
-// an explicit minimum (Q4_K, Q5_K and Q5_1).
+// `wmma_16x16x16_iu8` fragment, so scale is constant within a fragment.
+// `offset` is used by the explicit-minimum formats Q4_K, Q5_K and Q5_1.
 //
 // Expanding a double-width sub-block raised VGPR use from 88 to 120–136.
 struct QuantSub16 {
@@ -311,9 +310,8 @@ __device__ inline void DecodeAffineCodes(unsigned block,
   }
 }
 
-/// Loads sixteen consecutive weight bytes as four 32-bit words. Quant blocks
-/// are not word aligned (block_q4_K is 144 bytes, block_q6_K 210), so this must
-/// go through memcpy rather than a reinterpreting load.
+/// Loads sixteen consecutive weight bytes as four 32-bit words. Use memcpy
+/// because the strip need not be word aligned.
 __device__ inline void LoadQuantWords16(const std::uint8_t* __restrict__ src,
                                         std::uint32_t out[4]) noexcept {
   __builtin_memcpy(out, src, 16);
@@ -678,17 +676,15 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
 
 template<bool Affine, class X>
 __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x) {
-  float dot = 0, sum = 0;
+  float dot = 0;
 #pragma unroll
   for (unsigned j = 0; j < 16; ++j) {
-    const float v = static_cast<float>(x[j]);
-    dot += static_cast<float>(weight.q[j]) * v;
-    if constexpr (Affine)
-      sum += v;
+    const float code = static_cast<float>(weight.q[j]);
+    const float w =
+        Affine ? __builtin_fmaf(weight.scale, code, -weight.offset) : code;
+    dot += w * static_cast<float>(x[j]);
   }
-  if constexpr (Affine)
-    return weight.scale * dot - weight.offset * sum;
-  return weight.scale * dot;
+  return Affine ? dot : weight.scale * dot;
 }
 
 // One wave owns the entire row. Keep the format out of the K loop, including

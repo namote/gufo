@@ -7205,3 +7205,23 @@ Both unroll screens were dropped. An independent F32 host oracle matched
 single and paired Q4_K/Q5_K strips exactly at one to eleven superblocks.
 The estimated saving is 10 ms across the trace. GPU speed, occupancy
 impact and model quality await the matched run.
+
+### 10o Indexed affine F32 row dot
+
+The GGUF P16/N64 trace's 3,096 Q5_1 down calls cost 187.634 → 204.015
+ms. The reference uses packed Q8_1 activations and four output rows per
+wave. RowGemm reads the direct F32 activations in K16 strips, with eight
+output rows per CTA. Keep F32 inputs and remove the separate activation
+sum and terminal scale/minimum subtraction. Multiply each input by its
+F32 affine weight in the existing row dot. The half-based factor times
+each integer code fits exactly in F32 before the offset subtraction.
+
+The Q5_1 F32 code has 101 → 90 static ALU delay instructions, 43 → 45
+VGPRs, unchanged waits, and zero scratch. The two-accumulator experiment
+had 83 delay instructions and 47 VGPRs but retained the cancellation in
+the two separate sums. The retained candidate passed the indexed test's
+existing weighted-magnitude bound against an independent host F32 dot,
+including zero weights encoded with nonzero scale and minimum. The
+shared Q4_K/Q5_K direct dots use the same helper and passed the host
+reference. Packed and prefill affine math is unaffected. Estimated
+saving is 10 ms. Device quality and timing are pending.
