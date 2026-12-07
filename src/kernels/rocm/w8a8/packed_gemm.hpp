@@ -1,12 +1,13 @@
 #pragma once
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
-#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "src/kernels/rocm/w8a8/projection.hpp"
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip::w8a8 {
+using PackedStrip = Q8HalfStrip<16>;
+
 struct PackedInput {
   const Q8_1Block* rows;
   std::size_t stride;
@@ -14,27 +15,14 @@ struct PackedInput {
   __device__ int planes() const { return 1; }
   __device__ Words Codes(int, unsigned t, unsigned b, int,
                          unsigned half) const {
-    Words words;
-    __builtin_memcpy(&words, rows[std::size_t{t} * stride + b].qs + half * 16,
-                     sizeof(words));
-    return words;
+    return __builtin_bit_cast(
+        Words,
+        PackedStrip::Fetch(rows[std::size_t{t} * stride + b], half * 16).codes);
   }
   __device__ float Scale(int, unsigned t, unsigned b, int, unsigned) const {
-    return __half2float(__low2half(rows[std::size_t{t} * stride + b].ds));
+    return __low2float(rows[std::size_t{t} * stride + b].ds);
   }
 };
-
-struct PackedWeight {
-  Words codes;
-  std::uint32_t scale_bits;
-};
-
-__device__ __forceinline__ PackedWeight
-FetchPackedWeight(const Q8_0Block& block, unsigned half) {
-  PackedWeight weight{{}, __half_as_ushort(block.d)};
-  __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
-  return weight;
-}
 
 __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   int dot = 0;
@@ -46,39 +34,46 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
 
 // A wave streams one Q8_0 row against several Q8_1 inputs. Two lanes
 // own a K32 block and each reads a contiguous strip of sixteen codes.
-template<unsigned Tokens>
-__device__ __forceinline__ void PackedRowDot(
-    const Q8_0Block* weights, PackedInput input, unsigned first,
-    unsigned active, unsigned blocks, float (&sums)[Tokens],
-    const PackedWeight* prefetched = nullptr) {
+template<unsigned Tokens, unsigned Strips = (Tokens == 1 ? 2 : 1)>
+__device__ __forceinline__ void PackedRowDot(const Q8_0Block* weights,
+                                             PackedInput input, unsigned first,
+                                             unsigned active, unsigned blocks,
+                                             float (&sums)[Tokens],
+                                             PackedStrip prefetched = {},
+                                             bool has_prefetched = false) {
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
-  const auto accumulate = [&](unsigned b, const PackedWeight& weight) {
+#pragma clang loop unroll_count(Tokens == 1 && Strips == 1 ? 2 : 1)
+  for (unsigned b = lane / 2; b < blocks; b += 16 * Strips) {
+    PackedStrip weight[Strips];
 #pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t) {
-      if (t >= active)
-        break;
-      const auto q = input.Codes(0, first + t, b, 0, half);
-      const float dx = input.Scale(0, first + t, b, 0, 0);
-      sums[t] += (__half2float(__ushort_as_half(weight.scale_bits)) * dx) *
-                 PackedDot16(weight.codes, q);
+    for (unsigned s = 0; s < Strips && (s == 0 || 16 * s < blocks - b); ++s)
+      weight[s] = s == 0 && has_prefetched
+                      ? prefetched
+                      : PackedStrip::Fetch(weights[b + 16 * s], half * 16);
+    has_prefetched = false;
+#pragma unroll
+    for (unsigned t = 0; t < Tokens && t < active; ++t) {
+      const auto* row = input.rows + std::size_t{first + t} * input.stride;
+      PackedStrip x[Strips];
+#pragma unroll
+      for (unsigned s = 0; s < Strips && (s == 0 || 16 * s < blocks - b); ++s)
+        x[s] = PackedStrip::Fetch(row[b + 16 * s], half * 16);
+      if constexpr (Strips > 1)
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (unsigned s = 0; s < Strips && (s == 0 || 16 * s < blocks - b); ++s)
+        sums[t] +=
+            (__half2float(weight[s].Scale()) * __half2float(x[s].Scale())) *
+            PackedDot16(__builtin_bit_cast(Words, weight[s].codes),
+                        __builtin_bit_cast(Words, x[s].codes));
     }
-  };
-  unsigned b = lane / 2;
-  if (prefetched && b < blocks)
-    accumulate(b, *prefetched);
-#pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
-  for (b += prefetched ? 16 : 0; b < blocks; b += 16)
-    accumulate(b, FetchPackedWeight(weights[b], half));
-#pragma unroll
-  for (unsigned t = 0; t < Tokens; ++t) {
-    if (t >= active)
-      break;
-    for (int d = 16; d; d /= 2)
-      sums[t] += XorLane(sums[t], d);
   }
+#pragma unroll
+  for (unsigned t = 0; t < Tokens && t < active; ++t)
+    sums[t] = WaveSum(sums[t]);
 }
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
