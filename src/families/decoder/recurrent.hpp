@@ -27,7 +27,7 @@ struct GdnGeometry {
   bool half_padded{};
   bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{},
       prefill_rotate{};
-  bool side{};
+  bool side{}, prefill_side{};
   unsigned q8_inputs{};  // bit 0: qkv, bit 1: gate
   auto operator<=>(const GdnGeometry&) const = default;
 };
@@ -65,12 +65,6 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
   const bool prefill = key & kGdnPrefill, wide = key & kGdnWide;
   const bool matrix = wide || prefill, verify = key & kGdnVerify;
   auto input = key & kGdnReady ? GdnInput::kReady : g.input;
-  const auto alpha =
-      input == GdnInput::kReady ? GdnAlpha::kReady
-      : input == GdnInput::kGroup && g.plain_alpha && !matrix && g.side
-          ? GdnAlpha::kSide
-      : g.fused_alpha && !matrix && !(key & kGdnAdaptAlpha) ? GdnAlpha::kFused
-                                                            : GdnAlpha::kMain;
   auto output = GdnOutput::kFloat;
   if (!(key & kGdnProject))
     output = GdnOutput::kNone;
@@ -90,6 +84,15 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
       output != GdnOutput::kPrefillRotated && (key & kGdnFits) &&
       !(key & kGdnAdaptInput))
     input = GdnInput::kConvolved;
+  const bool side =
+      (input == GdnInput::kGroup && g.plain_alpha && !matrix && g.side) ||
+      (input == GdnInput::kConvolved && g.prefill_side &&
+       !(key & kGdnAdaptAlpha));
+  const auto alpha = input == GdnInput::kReady ? GdnAlpha::kReady
+                     : side                    ? GdnAlpha::kSide
+                     : g.fused_alpha && !matrix && !(key & kGdnAdaptAlpha)
+                         ? GdnAlpha::kFused
+                         : GdnAlpha::kMain;
   return {input,
           alpha,
           output,
@@ -127,14 +130,20 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
                               std::move(reads), std::move(writes), 0, lane,
                               join});
   };
-  if (recipe.alpha == GdnAlpha::kSide)
-    add("side_alpha", {mixed}, {ab}, g.alpha_rows, g.hidden, Lane::kSide);
+  if (recipe.input == GdnInput::kConvolved)
+    add("half_input", {mixed}, {half}, g.hidden);
+  if (recipe.alpha == GdnAlpha::kSide) {
+    std::vector<Buffer> reads{mixed};
+    if (recipe.input == GdnInput::kConvolved)
+      reads.push_back(half);
+    add("side_alpha", std::move(reads), {ab}, g.alpha_rows, g.hidden,
+        Lane::kSide);
+  }
   switch (recipe.input) {
     case GdnInput::kReady:
       graph.inputs.insert(graph.inputs.end(), {qkv, z, ab});
       break;
     case GdnInput::kConvolved:
-      add("half_input", {mixed}, {half}, g.hidden);
       add("convolve", {half, history}, {qkv, z, convolved},
           g.channels + g.value, g.hidden);
       break;

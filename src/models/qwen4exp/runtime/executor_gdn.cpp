@@ -276,6 +276,8 @@ void Executor::PrepareGdnPlans() {
                           output->k == c.SsmValueDim() &&
                           gufo::hip::Exl3PrefillSupported(*output),
         .side = SideBranchAvailable(),
+        .prefill_side = runtime_.projection.stream() && alpha_type &&
+                        *alpha_type == WeightType::kF16 && ab.cols == in.cols,
         .q8_inputs =
             format_.stable_projections
                 ? 0U

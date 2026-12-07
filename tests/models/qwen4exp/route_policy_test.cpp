@@ -1308,6 +1308,15 @@ void CheckGdnPlan() {
       decoder::kGdnPrefill | decoder::kGdnWide | decoder::kGdnFits;
   Require(execute(cache[plain_out | wide].launches, 64).calls == "hcfaro",
           "wide prefill consumes the fused convolution");
+  auto side_prefill = g;
+  side_prefill.prefill_side = true;
+  const decoder::GdnPlanSet side_prefill_plans(side_prefill, kernels);
+  Require(execute(side_prefill_plans[plain_out | wide].launches, 64).calls ==
+                  "h(scf)ro" &&
+              execute(side_prefill_plans[adapted | wide].launches, 64).calls ==
+                  "hcfa+ro",
+          "prefill forks after half input and keeps adapted alpha on the main "
+          "lane");
   Require(execute(cache[decoder::kGdnReady | decoder::kGdnTerms].launches, 1)
                   .calls == "r",
           "preprojected batch executes only recurrence");

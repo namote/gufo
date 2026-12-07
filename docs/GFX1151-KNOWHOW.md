@@ -6704,3 +6704,55 @@ The host ran the routed kernel body against the independent F32
 reference with half-rounded operands and found zero absolute and
 relative L2 error for Q4_K, Q5_K, Q5_1 and Q8_0. Model-level quality,
 actual bank conflict rates and prefill throughput await GPU measurement.
+
+### 2026-12-07 — Flash-Next pp2048 kernel and overlap attribution
+
+The supplied UD-Q4_K_XL GGUF measurements compare `1700ab736` with the
+10i input revision `fd1439102`. Two serialized traces per build agreed
+within 0.5%. Serialized throughput was 1,818 → 1,640 tok/s and GPU busy
+time was 3,344 → 3,750 ms. Normal throughput was 1,907 → 1,610 tok/s.
+An earlier serialized trace counted 1,217 → 2,776 marker events. The
+marker total does not identify which forks, waits or other calls produced
+them.
+
+| Kernel group | Control ms | 10i input ms |
+| --- | ---: | ---: |
+| Routed half gate/up and down | 792 | 935 |
+| GDN prefill and boundaries | 147 | 228 |
+| Dense F16 projection | 727 | 801 |
+| Mapped expert rows | 285 | 322 |
+| Fused HC mix | 147 | 175 |
+| Causal WMMA attention | 68 | 89 |
+| Fused router | 29 | 36 |
+| Fused GDN decode | 33 | 38 |
+
+The baseline overlapped a separate recurrent Z projection with boundary
+convolution. The shared plan keeps one QKVZ product and overlaps an
+independent F16 alpha/beta projection when it can read the prepared half
+input without adapter terms. It joins before the recurrence reads those
+gates. The Q8 shared-expert fork already exists. The difference in marker
+count and the amount of restored overlap still need stream attribution.
+
+Compile-only results on the pinned gfx1151 toolchain: the cooperative
+256 × 128 Q8/F16 GEMM uses 216 instead of 227 VGPRs, with the same
+24,576 bytes of LDS. Two 8-value LDS strips share a single scale load.
+Vectorized attention score reads add 1,536 LDS bytes and leave VGPR
+counts at 244 unpacked and 239 packed. Paired routed Q4_K at 128 rows
+uses 159 instead of 151 VGPRs. These instances have zero scratch and spills.
+The GDN window preload, paired packed expert input reuse, wider fused HC
+up preload and four-strip fused projections still need matched GPU
+timing and model quality measurement.
+
+The fused HC single-token code object issues eight 16-byte weight loads
+before the first VM wait. A separate operand anchor per row issued a wait
+after each pair of scale and code loads, so the batch uses compiler and
+scheduler barriers after all reads. A down-loop lookahead trial modified
+the shared PackedRows device code and was dropped. All 12 PackedRows
+symbols and descriptors match the phase's input build. Every fused HC
+width uses zero scratch.
+
+The host ran the modified GDN window against the F32 recurrence for raw
+and activated gates, ragged windows, convolution boundaries and a state
+checkpoint. Maximum relative L2 error was 2.912e-7 across those cases.
+The existing F32 bounds also passed for the dense and routed WMMA
+projections, paired packed GGML rows, and fused F32/F16 row projections.
