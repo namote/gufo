@@ -355,7 +355,7 @@ struct InjectParts {
 enum class HcNormPack { kNone, kRow, kTile };
 
 // One block owns one residual stream and its norm.
-template<HcNormPack Pack, typename XnT>
+template<HcNormPack Pack, bool BlockAligned = false, typename XnT>
 __device__ inline void CombineStream(float* res, const float* block_out,
                                      const float* inject,
                                      std::uint32_t inject_parts,
@@ -368,8 +368,7 @@ __device__ inline void CombineStream(float* res, const float* block_out,
   const std::size_t base = (static_cast<std::size_t>(t) * streams + s) * hidden;
   float* dst = res + base;
   const float* src = block_out + static_cast<std::size_t>(t) * hidden;
-  const float* g =
-      gamma ? gamma + static_cast<std::size_t>(s) * hidden : nullptr;
+  const float* g = gamma ? gamma + std::size_t(s) * hidden : nullptr;
   const auto store = [&](unsigned i, float value) {
     xn[base + i] = static_cast<XnT>(value);
     if constexpr (Pack == HcNormPack::kRow) {
@@ -382,9 +381,9 @@ __device__ inline void CombineStream(float* res, const float* block_out,
                            QuantizeQ8WaveLane(value));
     }
   };
-  // Issue inject and clamped channel reads before updating the residual.
-  constexpr std::uint32_t kHeld = kRegisterChunks;
-  if (hidden != 0 && hidden <= kHeld * kThreads) {
+  if (BlockAligned || (hidden && hidden <= kRegisterChunks * kThreads)) {
+    constexpr unsigned kHeld = kRegisterChunks;
+    const unsigned first = BlockAligned ? 0 : threadIdx.x;
     const InjectParts inject_sum(parts, inject_parts);
     float r[kHeld];
     float b[kHeld];
@@ -392,10 +391,12 @@ __device__ inline void CombineStream(float* res, const float* block_out,
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * kThreads;
-      const std::uint32_t k = i < hidden ? i : hidden - 1;
-      r[c] = dst[k];
-      b[c] = src[k];
-      gv[c] = gamma != nullptr ? g[k] : 0.0f;
+      if (!BlockAligned || first + c * kThreads < hidden) {
+        const unsigned k = BlockAligned ? i : min(i, hidden - 1);
+        r[c] = dst[k];
+        b[c] = src[k];
+        gv[c] = g ? g[k] : 0.0f;
+      }
     }
     const float w =
         2.0f * SigmoidF(inject_sum.Sum() / static_cast<float>(streams));
@@ -403,7 +404,7 @@ __device__ inline void CombineStream(float* res, const float* block_out,
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * kThreads;
-      if (i < hidden) {
+      if (first + c * kThreads < hidden) {
         r[c] = r[c] + b[c] * w;
         dst[i] = r[c];
         ss = Materialize(ss + r[c] * r[c]);
@@ -416,7 +417,7 @@ __device__ inline void CombineStream(float* res, const float* block_out,
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * kThreads;
-      if (i < hidden)
+      if (first + c * kThreads < hidden)
         store(i, r[c] * scale * gv[c]);
     }
     return;

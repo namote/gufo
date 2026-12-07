@@ -37,15 +37,15 @@ __device__ __forceinline__ unsigned FusedTake(unsigned* counter,
 template<int kTokens>
 __launch_bounds__(kThreads) __global__
     void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
-  const unsigned kFusedHidden = a.hidden, kFusedRank = a.rank;
+  const unsigned hidden = a.hidden, rank = a.rank;
   float* down_scratch = reinterpret_cast<float*>(st + 1);
   float* dots = down_scratch + std::size_t(kFusedMaxTokens) * a.rank;
-  const unsigned kFusedDim = kFusedStreams * kFusedHidden;
+  const unsigned kFusedDim = kFusedStreams * hidden;
   const unsigned kFusedDimBlocks = kFusedDim / 32;
-  const unsigned kFusedRankBlocks = kFusedRank / 32;
-  const unsigned kFusedParts = kFusedHidden / kThreads;
-  const unsigned kFusedUnits = kFusedHidden / 32;
-  const unsigned kFusedDownTiles = kFusedRank / kFusedWaves;
+  const unsigned rank_blocks = rank / 32;
+  const unsigned kFusedParts = hidden / kThreads;
+  const unsigned kFusedUnits = hidden / 32;
+  const unsigned kFusedDownTiles = rank / kFusedWaves;
 
   __shared__ float shared[32];
   __shared__ unsigned item;
@@ -66,11 +66,11 @@ __launch_bounds__(kThreads) __global__
       const std::uint32_t t = e / kFusedParts;
       const std::uint32_t i = (e % kFusedParts) * kThreads + threadIdx.x;
       const std::uint32_t k = a.moe_k;
-      const float* rows = a.moe_out + std::size_t{t} * k * kFusedHidden + i;
+      const float* rows = a.moe_out + std::size_t{t} * k * hidden + i;
       float acc[1];
       ::gufo::hip::moe::CombineRow(rows, a.moe_weights + std::size_t{t} * k, k,
-                                   kFusedHidden, acc);
-      const std::size_t idx = std::size_t{t} * kFusedHidden + i;
+                                   hidden, acc);
+      const std::size_t idx = std::size_t{t} * hidden + i;
       const float g = a.moe_gate[std::size_t(t) * a.moe_gate_stride];
       ::gufo::hip::moe::AddShared(acc, a.moe_shared + idx, SigmoidF(g));
       a.moe_block_out[idx] = acc[0];
@@ -78,12 +78,11 @@ __launch_bounds__(kThreads) __global__
     }
   }
 
-  // HcCombineKernel, grid (t, s), its held-row route (hidden <= 10 x 256).
   for (unsigned u; (u = FusedTake(&st->taken[0], &item)) < kRows;) {
     if (a.moe_out != nullptr) {
       FusedWait(&st->done[2], kTokens * kFusedParts);
     }
-    CombineStream<HcNormPack::kRow>(
+    CombineStream<HcNormPack::kRow, true>(
         a.res, a.block_out, a.inject, a.inject_parts, a.gamma, a.xn, a.xn_q8,
         a.hidden, kFusedStreams, a.eps, u / kFusedStreams, u % kFusedStreams,
         shared);
@@ -102,7 +101,7 @@ __launch_bounds__(kThreads) __global__
                      kTokens, kFusedDimBlocks, sums);
     if (!lane)
       for (int t = 0; t < kTokens; ++t)
-        down_scratch[t * kFusedRank + row] = sums[t];
+        down_scratch[t * rank + row] = sums[t];
     FusedDone(&st->done[1]);
   }
 
@@ -111,21 +110,19 @@ __launch_bounds__(kThreads) __global__
   for (unsigned unit; (unit = FusedTake(&st->taken[2], &item)) < kFusedUnits;) {
     const unsigned s = wave / 2, e0 = (wave % 2) * 16;
     const Q8_0Block* rows =
-        up +
-        (std::size_t{s} * kFusedHidden + unit * 32 + e0) * kFusedRankBlocks;
+        up + (std::size_t{s} * hidden + unit * 32 + e0) * rank_blocks;
     FusedWait(&st->done[0], kRows);
     // Start the up reads while the down phase produces their activations.
     const unsigned b = unsigned(lane) / 2;
     q8::PackedWeight first[kTokens <= 4 ? 8 : 4]{};
-    if (b < kFusedRankBlocks) {
+    if (b < rank_blocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
-        first[r] = q8::FetchPackedWeight(rows[r * kFusedRankBlocks + b],
+        first[r] = q8::FetchPackedWeight(rows[r * rank_blocks + b],
                                          unsigned(lane) % 2);
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
-    const std::uint32_t hidden = kFusedHidden;
     const std::uint32_t i = unit * 32 + lane;
     float v[kFusedStreams];
     float wv[kFusedStreams][kFusedStreams];
@@ -149,24 +146,24 @@ __launch_bounds__(kThreads) __global__
     if (!lo_ready) {
       FusedWait(&st->done[1], kFusedDownTiles);
       // Rank alignment keeps each 32-lane group inside one row.
-      for (std::uint32_t k = threadIdx.x; k < kTokens * kFusedRank;
-           k += kThreads) {
+      for (std::uint32_t k = threadIdx.x; k < kTokens * rank; k += kThreads) {
         const float lo = SiluF(down_scratch[k] * a.scale);
         if (unit == 0)
           a.lo[k] = lo;
-        QuantizeQ8_1Lane(lo, lo_s, k, unit == 0 ? a.lo_q8 : nullptr,
-                         (k / kFusedRank) * a.lo_q8_cols + k % kFusedRank);
+        QuantizeQ8_1Lane(
+            lo, lo_s, k, unit == 0 ? a.lo_q8 : nullptr,
+            k + (kTokens == 1 ? 0 : k / rank) * (a.lo_q8_cols - rank));
       }
       __syncthreads();
       lo_ready = true;
     }
-    const q8::PackedInput low{lo_s, kFusedRankBlocks};
+    const q8::PackedInput low{lo_s, rank_blocks};
     const auto mix_row = [&](unsigned r, q8::PackedWeight* prefetched) {
       if (prefetched)
         asm volatile("" : "+v"(prefetched->scale_bits));
       float sums[kTokens];
-      q8::PackedRowDot(rows + r * kFusedRankBlocks, low, 0, kTokens,
-                       kFusedRankBlocks, sums, prefetched);
+      q8::PackedRowDot(rows + r * rank_blocks, low, 0, kTokens, rank_blocks,
+                       sums, prefetched);
       if (!lane)
         for (int t = 0; t < kTokens; ++t)
           gate_s[t][s][e0 + r] = sums[t];

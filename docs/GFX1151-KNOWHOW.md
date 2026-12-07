@@ -7627,3 +7627,12 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   b64/b32/b16. All four singleton F16 LinearRows symbols in the Flash-Next
   object match the post-revert control byte for byte with the new rule.
   Estimated router saving 0.20 ms/token. Matched device timing is pending.
+- **HC mix.** The fused launch qualifies whole block-width residual chunks,
+  so the shared combine skips absent chunks uniformly. The singleton
+  low-rank Q8 epilogue also drops its mirror row division. Against 10w the
+  singleton goes 15,724 → 15,568 B and 133 → 117 VGPRs, with 129 global
+  load sites, 126 vmcnt sites and 121 LDS sites in both versions. Base
+  1700ab736 has 204, 84, and 40 sites respectively, with four rather than
+  two lanes per K32 and the low-rank inputs read outside the up-row loop.
+  Static totals cannot price the LDS traffic or the new register allocation.
+  Estimated saving 0.05 ms/token. Matched device timing is pending.
