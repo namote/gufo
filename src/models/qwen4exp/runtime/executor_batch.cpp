@@ -1898,8 +1898,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
           s_ = RowScratch(base, segs[s].offset);
           bool ok = true;
           if (s == 0) {
-            ok = Ple(l, session, segs[s].count, s_.res, item.speculative, error,
-                     true);
+            ok =
+                Ple(l, session, segs[s].count, s_.res, item.speculative, error);
           } else {
             // The segment starts from the history the previous one left;
             // keep it for a rollback to this segment's first row.
@@ -1911,7 +1911,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                        error))
               return false;
             std::swap(session.ple_snapshots_, seg.ple);
-            ok = Ple(l, session, segs[s].count, s_.res, true, error, true);
+            ok = Ple(l, session, segs[s].count, s_.res, true, error);
             std::swap(session.ple_snapshots_, seg.ple);
           }
           if (!ok)

@@ -433,7 +433,7 @@ public:
   };
   /// ScorePrompt for several sessions of one model. Requests whose unfed
   /// rows fit one pass share prompt passes of up to ScorePackRows() rows
-  /// and Executor::kScorePackSessions sessions (Executor::ForwardScorePack):
+  /// and Executor::kScorePackSessions sessions (Executor::ScorePacked):
   /// the expert weights stream once per pack. Their sessions skip the draft
   /// block and are left invalid (the next Sync resets them); scoring
   /// requests publish nothing. KVarN and image sessions, and longer
@@ -660,8 +660,8 @@ private:
                              const PrefillCapture&, std::string*);
 
   /// The tokens Feed's next pass takes when `remaining` follow tokens_.
-  [[nodiscard]] std::size_t PassTokens(std::size_t remaining,
-                                       bool prefill) const;
+  [[nodiscard]] std::size_t PassTokens(std::size_t remaining, bool prefill,
+                                       std::size_t checkpoint = 0) const;
   bool Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
             bool prefill = false, std::uint32_t boundary = 0,
             std::unique_ptr<SessionSnapshot>* checkpoint = nullptr,

@@ -1,0 +1,165 @@
+#pragma once
+
+#include <array>
+#include <optional>
+#include <utility>
+
+#include "src/core/text/batch_rows.hpp"
+#include "src/core/text/block_program.hpp"
+
+namespace gufo::core::plan {
+
+// A target selects a contiguous tail of input rows. The result buffer is
+// compact across lanes, even when an intervening lane has no output.
+template<class Session>
+struct LaneRequest {
+  Session* session;
+  std::span<const std::int32_t> tokens, targets;
+  std::uint32_t expected = session ? session->position() : 0;
+  std::size_t selected = targets.size();
+  std::uint64_t epoch = session ? session->MutationEpoch() : 0;
+};
+
+struct LaneRows {
+  DecoderFrontier* state;
+  std::uint64_t epoch;
+  std::uint32_t start, first, count, output, selected;
+  struct Counter {
+    std::uint32_t* address{};
+    std::uint32_t value{};
+  } counter{};
+  std::uint32_t head_first() const { return first + count - selected; }
+  bool armed() const {
+    return state->position_ == start && state->mutation_epoch_ == epoch;
+  }
+};
+
+struct PassFrame {
+  std::span<LaneRows> lanes;
+  std::uint32_t rows{}, outputs{}, visit_end{};
+
+  bool Arm(bool provisional) const {
+    for (const auto& lane : lanes)
+      if (lane.state->position_ != lane.start ||
+          lane.state->mutation_epoch_ + 1 != lane.epoch)
+        return false;
+    for (const auto& lane : lanes)
+      lane.state->BeginTarget(provisional ? lane.count : 0);
+    return true;
+  }
+
+  template<class Session>
+  BatchRows::Error Bind(std::span<const LaneRequest<Session>> requests,
+                        std::uint32_t capacity, auto&& frontier) {
+    using Error = BatchRows::Error;
+    if (requests.size() != lanes.size())
+      return Error::Width;
+    const auto pack = BatchRows::Pack(
+        lanes.size(), capacity, [&](auto i) { return requests[i].session; },
+        [&](auto i) { return requests[i].tokens.size(); });
+    if (pack.error != Error::None)
+      return pack.error;
+    rows = outputs = 0;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      const auto& request = requests[i];
+      auto& state = frontier(*request.session);
+      const auto n = static_cast<std::uint32_t>(request.tokens.size());
+      if (request.expected != state.position_ ||
+          request.epoch != state.mutation_epoch_ || request.selected > n ||
+          (!request.targets.empty() &&
+           request.targets.size() != request.selected) ||
+          n > UINT32_MAX - request.expected)
+        return Error::Width;
+      lanes[i] = {&state,
+                  state.mutation_epoch_ + 1,
+                  request.expected,
+                  rows,
+                  n,
+                  outputs,
+                  static_cast<std::uint32_t>(request.selected)};
+      rows += n;
+      outputs += lanes[i].selected;
+    }
+    return Error::None;
+  }
+};
+
+inline std::size_t PassRows(std::size_t start, std::size_t remaining,
+                            std::size_t capacity, std::size_t chunk,
+                            std::size_t alignment, std::size_t checkpoint,
+                            std::size_t capture_limit,
+                            std::size_t output_limit = SIZE_MAX) {
+  auto n = remaining <= capacity ? remaining : std::min(remaining, chunk);
+  n = std::min(n, output_limit);
+  const auto end = start + n;
+  const auto tail = end % alignment;
+  if (n < remaining && n > tail)
+    n -= tail;
+  if (checkpoint > start && checkpoint - start < n && start + n > capture_limit)
+    n = checkpoint - start;
+  return n;
+}
+
+// Keep the submission's marks inline. A later binding of the row workspace
+// cannot change which sessions or epochs this receipt can publish.
+template<std::size_t Capacity>
+class PassReceipt {
+public:
+  PassReceipt(const PassReceipt&) = delete;
+  PassReceipt(PassReceipt&& other) noexcept
+      : marks_(other.marks_), count_(std::exchange(other.count_, 0)) {}
+  bool Resolve() && {
+    const auto marks = std::span(marks_).first(std::exchange(count_, 0));
+    if (marks.empty() || !std::ranges::all_of(marks, &LaneRows::armed))
+      return false;
+    for (const auto& lane : marks) {
+      if (lane.counter.address)
+        *lane.counter.address = lane.counter.value;
+      lane.state->position_ = lane.start + lane.count;
+    }
+    return true;
+  }
+
+  // Record encloses one existing synchronization/capture window. Eager
+  // segments share that window and their live operands. A replayable prefix
+  // must finish recording before the host waits on the input ticket.
+  static std::optional<PassReceipt> Submit(const PassFrame& frame,
+                                           unsigned visits, int input_visit,
+                                           bool capture, auto&& live,
+                                           auto&& join, auto&& record,
+                                           auto&& execute) {
+    if (frame.lanes.empty() || frame.lanes.size() > Capacity ||
+        !std::ranges::all_of(frame.lanes, &LaneRows::armed))
+      return {};
+    const auto cut =
+        input_visit < 0 ? visits : static_cast<unsigned>(input_visit);
+    if (cut > visits)
+      return {};
+    PassReceipt receipt(frame.lanes);
+    const auto await = [&] { return live() && join() && live(); };
+    bool ok;
+    if (cut == visits) {
+      ok = record(false, [&] { return execute(0, visits, visits); });
+    } else if (capture) {
+      ok = (!cut || record(true, [&] { return execute(0, cut, cut); })) &&
+           await() &&
+           record(false, [&] { return execute(cut, visits, visits); });
+    } else {
+      ok = record(false, [&] {
+        return (!cut || execute(0, cut, visits)) && await() &&
+               execute(cut, visits, visits);
+      });
+    }
+    if (!ok)
+      return {};
+    return receipt;
+  }
+
+private:
+  explicit PassReceipt(std::span<const LaneRows> lanes) : count_(lanes.size()) {
+    std::ranges::copy(lanes, marks_.begin());
+  }
+  std::array<LaneRows, Capacity> marks_{};
+  std::size_t count_;
+};
+}  // namespace gufo::core::plan

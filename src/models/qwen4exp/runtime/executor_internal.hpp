@@ -38,6 +38,31 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+// Both target programs bind the same token/control upload, stream, weights
+// and current scratch rows. Only the model's arithmetic lives on its backend.
+struct Executor::TargetOperands {
+  const core::plan::PassFrame& frame;
+  const DeviceModel& weights;
+  Scratch& scratch;
+  hipStream_t stream;
+  const std::int32_t* tokens;
+  const Session::Control* controls;
+  std::string* error_msg;
+  const Config& c = weights.config();
+
+  bool Embed(std::span<const LaneRequest> requests) const;
+};
+
+// Failed submissions may still have readers on the main queue or the input
+// worker.
+struct Executor::TargetWorkspace {
+  Executor& e;
+  const Scratch* restore{};
+  bool wide{}, drain{true};
+  Session* dirty_chain{};
+  ~TargetWorkspace();
+};
+
 constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
 // Device memory kept free beyond the executor's own lazy scratch, for the
 // runtime and driver. Snapshot storage never grows into it.

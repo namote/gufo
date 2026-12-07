@@ -142,15 +142,10 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
   // discarded pointers; ordinary decode and MTP graphs do not.
-  for (auto it = graphs_.captured.begin(); it != graphs_.captured.end();) {
-    if ((it->first & (std::uint64_t{1} << 32)) != 0 &&
-        (it->first & (std::uint64_t{1} << 40)) == 0 &&
-        (it->first & 0xFFFFU) > depth + 1) {
-      it = graphs_.captured.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  graphs_.Discard([&](auto key) {
+    return (key & (std::uint64_t{1} << 32)) != 0 &&
+           (key & (std::uint64_t{1} << 40)) == 0 && (key & 0xffffU) > depth + 1;
+  });
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
@@ -788,8 +783,7 @@ void Session::Reset(bool reuse_mtp) {
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   frontier_.lineage.reset();
-  position_ = 0;
-  spec_tokens_ = 0;
+  RestorePosition(0);
   kvarn_tail_ = {};
   kvarn_pass_ = {};
   ngram_.Reset();

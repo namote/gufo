@@ -462,7 +462,8 @@ bool Executor::SampledMtpCandidates(
 bool Executor::MtpForward(Session& session,
                           std::span<const std::int32_t> tokens,
                           std::int32_t hidden_row, MtpOutput output,
-                          std::string* error_msg, const float* hidden_source) {
+                          std::string* error_msg, const float* hidden_source,
+                          const core::plan::LaneRows* submitting_target) {
   DiagnosticPhase diagnostic(*this, hidden_row >= 0 ? DiagnosticStage::kCatchUp
                                                     : DiagnosticStage::kDraft);
   const auto n = static_cast<std::uint32_t>(tokens.size());
@@ -506,9 +507,22 @@ bool Executor::MtpForward(Session& session,
     AssignError(error_msg, "MTP context is full");
     return false;
   }
+  if (submitting_target &&
+      (submitting_target->state != &session || !submitting_target->armed() ||
+       !hidden_source || hidden_row != 0 || !output.kv_only ||
+       submitting_target->start != pos || n != submitting_target->count - 1)) {
+    AssignError(error_msg, "stale target for draft catch-up");
+    return false;
+  }
   session.BeforeAppend(true, n);
-  session.PreserveSnapshots(session.position_, session.mtp_.position);
-  ++session.mutation_epoch_;
+  // The target already protected its snapshot rows and armed the shared epoch.
+  // The draft write still protects the draft frontier at its own position.
+  session.PreserveSnapshots(
+      submitting_target ? submitting_target->start + submitting_target->count
+                        : session.position_,
+      session.mtp_.position);
+  if (!submitting_target)
+    ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
   session.StageInput(tokens, tokens_host_, *control_host_, hidden_row);
   const auto& c = config();

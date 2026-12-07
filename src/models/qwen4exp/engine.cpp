@@ -1458,24 +1458,14 @@ bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
   return items.empty() || exec.MtpForwardBatch(items, error_msg);
 }
 
-std::size_t Session::PassTokens(std::size_t remaining, bool prefill) const {
-  const rocm::Executor& exec = *model_->executor_;
-  const std::size_t ratio =
-      std::max<std::uint32_t>(1, model_->config().compress_ratio);
-  // A prompt pass is wide only while the wide scratch is mapped (Feed);
-  // other passes keep the narrow capacities.
-  const std::size_t through =
-      prefill ? std::size_t{exec.pass_rows()} : std::size_t{exec.max_batch()};
-  const auto capacity =
-      remaining <= through ? through
-                           : (prefill ? model_->PassChunk()
-                                      : std::size_t{model_->PrefillCapacity()});
-  std::size_t n = std::min<std::size_t>(capacity, remaining);
-  // A following pass starts on a selection block (WmmaCausalAttention).
-  if (const auto end = tokens_.size() + n;
-      prefill && n < remaining && end % ratio != 0 && n > end % ratio)
-    n -= end % ratio;
-  return n;
+std::size_t Session::PassTokens(std::size_t remaining, bool prefill,
+                                std::size_t checkpoint) const {
+  const auto& exec = *model_->executor_;
+  return core::plan::PassRows(
+      tokens_.size(), remaining, prefill ? exec.pass_rows() : exec.max_batch(),
+      prefill ? model_->PassChunk() : model_->PrefillCapacity(),
+      prefill ? std::max(1U, model_->config().compress_ratio) : 1U, checkpoint,
+      exec.routes().wmma_context_limit);
 }
 
 std::size_t Session::PrefillPassTokens(std::size_t remaining) const {
@@ -1495,17 +1485,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     (void)model_->AcquireWidePasses();
   for (std::size_t off = 0; off < tokens.size();) {
     const auto remaining = tokens.size() - off;
-    std::size_t n = PassTokens(remaining, prefill);
-    // Extended-context attention can fall back from WMMA to the per-token
-    // kernel. Its checkpoint must end a pass: the fused in-pass path requires
-    // WMMA for both query groups. Preserve ordinary split-pass arithmetic on
-    // either side of the boundary. Use the actual launch capability rather
-    // than the model's independently configured native context length.
-    if ((checkpoint || consume) && boundary > tokens_.size() &&
-        boundary < tokens_.size() + n &&
-        tokens_.size() + n > model_->executor_->routes().wmma_context_limit) {
-      n = boundary - tokens_.size();
-    }
+    const auto n =
+        PassTokens(remaining, prefill, checkpoint || consume ? boundary : 0);
     const auto chunk = tokens.subspan(off, n);
     if (MtpEnabled() && !tokens_.empty() &&
         !DraftCatchUp(chunk[0], false, error_msg)) {
@@ -1779,15 +1760,9 @@ bool Session::ScorePromptImpl(std::span<const std::int32_t> prompt,
     const std::size_t logit_from = std::max(start, first);
     const auto remaining = fed.size() - off;
     // Feed's chunking, bounded so the logit rows fit the scoring head.
-    std::size_t n = std::min<std::size_t>(
-        {remaining,
-         remaining <= exec.max_batch() ? exec.max_batch()
-                                       : model_->PrefillCapacity(),
-         logit_from - start + exec.max_score_rows()});
-    // As in Feed: a following pass starts on a selection block.
-    if (const auto end = start + n;
-        off + n < fed.size() && end % ratio != 0 && n > end % ratio)
-      n -= end % ratio;
+    const auto n = core::plan::PassRows(
+        start, remaining, exec.max_batch(), model_->PrefillCapacity(), ratio, 0,
+        0, logit_from - start + exec.max_score_rows());
     const auto chunk = std::span<const std::int32_t>(fed).subspan(off, n);
     const auto logit_rows =
         start + n > logit_from ? start + n - logit_from : std::size_t{0};
@@ -1911,7 +1886,7 @@ void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
       rows += packable[end++].plan.fed.size();
     const auto pack = std::span(packable).subspan(begin, end - begin);
     begin = end;
-    std::vector<rocm::Executor::ScorePackItem> items;
+    std::vector<rocm::Executor::LaneRequest> items;
     std::deque<ExecutionScope> scopes;
     std::string pack_error;
     bool ok = true;
@@ -1926,7 +1901,7 @@ void Session::ScoreBatch(std::span<const ScoreRequest> requests) {
              std::span(p.request->tokens).subspan(p.request->scored->size())});
       }
       std::span<const rocm::ScoredLogprob> rows;
-      ok = exec.ForwardScorePack(items, &rows, &pack_error);
+      ok = exec.ScorePacked(items, &rows, &pack_error);
       for (std::size_t i = 0, q = 0; ok && i < pack.size(); ++i) {
         const auto count = items[i].targets.size();
         AppendScored(rows.subspan(q, count), items[i].targets,

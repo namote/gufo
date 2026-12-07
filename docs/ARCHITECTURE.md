@@ -109,8 +109,7 @@ verify), the row count, weight formats, which roles carry add-terms
 (section 5) and the capacities (section 9). Each launch names an op, its
 shape and the slots it reads and writes. A slot is a named buffer with a
 format, owned by the plan; nothing remembers raw pointers between calls.
-Plans are cached by their inputs, so planning costs one lookup per pass (the
-executor already does one graph lookup per pass). Adapter choice and scales
+Plans are cached by their structural inputs. A session indexes its replay slots by graph variant and row shape. Adapter choice and scales
 are run-time data read by the launches, not plan inputs, so changing them
 does not rebuild plans or captured graphs.
 
@@ -129,6 +128,14 @@ marked main launch joins before using the side results. The planner rejects
 conflicting slot accesses across an open fork. The executor holds no flags
 describing what an earlier launch left behind. Graph capture and replay key
 on the plan, not on buffer addresses.
+
+Sequential target and packed scoring programs share the lane submission in
+`src/core/text/decoder_submission.hpp`. Each admitted lane binds its expected
+frontier, epoch, input extent and selected tail. The executor cuts visits at
+the first input consumer. Eager execution keeps live operands across the
+wait, and captured segments wait outside recording and replay. A receipt
+owns each lane's publication marks. Resolve validates the entire submission
+before advancing its positions and pooled-row counters.
 
 **CPU-testable.** Plans are data. Tests build the plan for every model
 config, pass kind, ragged row count and add-term combination without a GPU

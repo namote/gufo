@@ -138,14 +138,8 @@ void Executor::FinishPrefetch() {
 
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
-                   bool embeddings_ready, PrefillCheckpoint* checkpoint,
-                   std::span<const std::int32_t> next) {
+                   PrefillCheckpoint* checkpoint) {
   const Config& c = config();
-  if (!embeddings_ready && !WaitPle(error_msg)) {
-    return false;
-  }
-  if (!embeddings_ready && !next.empty())
-    PrefetchPle(session, next);
   const std::uint32_t hc_dim = c.HcDim();
   Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
   if ((!format_.stable_projections && !MatrixRows(n) &&

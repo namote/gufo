@@ -9,6 +9,7 @@ namespace gufo::core::plan {
 struct BlockList {
   LaunchList graph;
   std::vector<std::size_t> boundaries;
+  int input_visit = -1;  // First consumer of an asynchronous input, if present.
 };
 
 // Reading and writing a snapshot use the same region layout. Payload order
@@ -29,17 +30,41 @@ struct BlockBinding {
 };
 using BlockTable = std::map<std::string_view, BlockBinding>;
 
+// Resident kernel services are fixed with the program. Per-call operands
+// can be rebound to another lane or scratch view without rebinding code.
+struct BlockInvocation {
+  void* backend;
+  void* operands;
+};
+template<class Backend, auto Method,
+         class Frame = typename decltype(MethodOwner(Method))::type>
+constexpr Kernel ResidentKernel = [](void* call, const BoundLaunch& op) {
+  const auto& bound = *static_cast<BlockInvocation*>(call);
+  auto& backend = *static_cast<Backend*>(bound.backend);
+  auto& frame = *static_cast<Frame*>(bound.operands);
+  if constexpr (requires { (frame.*Method)(backend, op); })
+    return (frame.*Method)(backend, op);
+  else
+    return (frame.*Method)(backend);
+};
+
 class BlockProgram {
 public:
   BlockProgram() = default;
-  BlockProgram(BlockList list, const BlockTable& blocks)
-      : offsets_(std::move(list.boundaries)) {
+  BlockProgram(BlockList list, const BlockTable& blocks,
+               void* backend = nullptr)
+      : backend_(backend),
+        input_visit_(list.input_visit),
+        offsets_(std::move(list.boundaries)) {
     const auto& ops = list.graph.launches;
     if (offsets_.empty())
       offsets_.push_back(0);
     if (offsets_.front() != 0 || offsets_.back() > ops.size() ||
         !std::ranges::is_sorted(offsets_))
       throw std::invalid_argument("invalid block program boundaries");
+    if (input_visit_ >= 0 &&
+        static_cast<std::size_t>(input_visit_) >= offsets_.size())
+      throw std::invalid_argument("input join outside the block program");
     offsets_.push_back(ops.size());
     KernelTable kernels;
     for (const auto& [name, block] : blocks)
@@ -72,6 +97,13 @@ public:
     ops_ = BuildPlan(std::move(list.graph), kernels);
   }
 
+  unsigned visits() const {
+    return offsets_.empty() ? 0 : static_cast<unsigned>(offsets_.size() - 1);
+  }
+  int input_visit() const { return input_visit_; }
+  BlockInvocation BindOperands(void* operands) const {
+    return {backend_, operands};
+  }
   bool PlaceState(void* bindings) const {
     for (const auto& [i, place] : slots_)
       if (!place(bindings, ops_[i]))
@@ -97,6 +129,8 @@ public:
   std::span<const BoundLaunch> launches() const { return ops_; }
 
 private:
+  void* backend_{};
+  int input_visit_ = -1;
   std::vector<bool (*)(void*)> commits_;
   std::vector<std::pair<std::size_t, StateOperations>> state_;
   std::vector<BoundLaunch> ops_;
@@ -119,6 +153,7 @@ struct DecoderFrontier {
     segmented_speculation_ = segmented;
   }
   void RestorePosition(std::uint32_t position) {
+    ++mutation_epoch_;
     position_ = spec_base_ = position;
     spec_tokens_ = 0;
     segmented_speculation_ = false;

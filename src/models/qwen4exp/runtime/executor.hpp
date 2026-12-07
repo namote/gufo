@@ -257,7 +257,7 @@ public:
     return vision_input_.Bytes();
   }
   [[nodiscard]] std::size_t GraphCount() const noexcept {
-    return graphs_.captured.size();
+    return graphs_.Count([](auto) { return true; });
   }
   /// PLE rows this session has gathered, including prefetches, since creation.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept {
@@ -678,12 +678,7 @@ public:
                              std::uint32_t n_logits, float* logits,
                              ForwardMode mode, std::string* error_msg,
                              PrefillCheckpoint* checkpoint = nullptr,
-                             std::span<const std::int32_t> next = {}) {
-    return ForwardImpl(
-        session, tokens, n_logits, logits, mode, error_msg, checkpoint,
-        mode == ForwardMode::kPrefill ? next : std::span<const std::int32_t>{},
-        nullptr);
-  }
+                             std::span<const std::int32_t> next = {});
 
   /// Rows a scoring pass (ForwardScoreRows) may return logits for. Kept
   /// apart from max_logit_rows, which also bounds speculative verification.
@@ -702,11 +697,7 @@ public:
   /// stay as they were for servers that never score.
   /// One session's rows in a scoring pack: its next `tokens` and the target
   /// token of each of their last targets.size() rows.
-  struct ScorePackItem {
-    Session* session;
-    std::span<const std::int32_t> tokens;
-    std::span<const std::int32_t> targets;
-  };
+  using LaneRequest = core::plan::LaneRequest<Session>;
   static constexpr std::uint32_t kScorePackSessions = 32;
   /// Prompt (kPrefill) rows of up to kScorePackSessions sessions in one
   /// pass, at most max_batch() rows in all. Row-wise work (embedding, routed
@@ -722,9 +713,9 @@ public:
   /// only the cancelled one fails.
   /// `results` then points at every item's scored rows in item order
   /// (ScoredLogprob, pinned, valid until the next scoring pass).
-  [[nodiscard]] bool ForwardScorePack(std::span<const ScorePackItem> items,
-                                      std::span<const ScoredLogprob>* results,
-                                      std::string* error_msg);
+  [[nodiscard]] bool ScorePacked(std::span<const LaneRequest> items,
+                                 std::span<const ScoredLogprob>* results,
+                                 std::string* error_msg);
   [[nodiscard]] bool ForwardScoreRows(Session& session,
                                       std::span<const std::int32_t> tokens,
                                       std::span<const std::int32_t> targets,
@@ -871,11 +862,11 @@ public:
   /// Projects each session's carried draft hidden state with shared weights.
   [[nodiscard]] bool MtpHeads(std::span<const MtpHeadItem> items,
                               std::string* error_msg);
-  [[nodiscard]] bool MtpForward(Session& session,
-                                std::span<const std::int32_t> tokens,
-                                std::int32_t hidden_row, MtpOutput output,
-                                std::string* error_msg,
-                                const float* hidden_source = nullptr);
+  [[nodiscard]] bool MtpForward(
+      Session& session, std::span<const std::int32_t> tokens,
+      std::int32_t hidden_row, MtpOutput output, std::string* error_msg,
+      const float* hidden_source = nullptr,
+      const core::plan::LaneRows* submitting_target = nullptr);
   /// Leading kept trunk rows, for independent predictor qualification.
   [[nodiscard]] bool CopyTrunkHidden(const Session& session,
                                      std::span<float> hidden,
@@ -1520,9 +1511,7 @@ private:
   void FinishPrefetch();
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
            bool speculative, std::string* error_msg,
-           bool embeddings_ready = false,
-           PrefillCheckpoint* checkpoint = nullptr,
-           std::span<const std::int32_t> next = {});
+           PrefillCheckpoint* checkpoint = nullptr);
   struct GdnRun;
   void PrepareGdnPlans();
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -1628,10 +1617,12 @@ private:
                const float* res, bool token, bool candidates,
                const Session* draft, std::string* error_msg,
                bool sketch = false);
-  bool ForwardImpl(Session& session, std::span<const std::int32_t> tokens,
-                   unsigned n_logits, float* logits, ForwardMode mode,
-                   std::string* error, PrefillCheckpoint* checkpoint,
-                   std::span<const std::int32_t> next, float* score_logits);
+  bool Sequence(const LaneRequest& request, float* logits, ForwardMode mode,
+                std::string* error, PrefillCheckpoint* checkpoint,
+                std::span<const std::int32_t> next, bool scoring);
+  bool BindLanes(std::span<const LaneRequest> requests,
+                 core::plan::PassFrame& frame, unsigned capacity,
+                 std::string* error) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   struct MixerPass {
     unsigned layer, rows, start, pool;
@@ -1642,7 +1633,15 @@ private:
   bool ForwardMixer(families::decoder::Mixer mixer, Session& session,
                     const MixerPass& pass, HcMixed mixed,
                     const std::uint16_t* rotated, std::string* error);
-  struct TargetPass;
+  struct TargetOperands;
+  struct TargetWorkspace;
+  bool StageTargetInput(std::span<const LaneRequest> requests,
+                        const core::plan::PassFrame& frame,
+                        Session::Control* controls, bool provisional,
+                        std::string* error);
+  void BindTargetIO(core::plan::BlockList& graph, bool packed) const;
+  struct ScoreFrame;
+  core::plan::BlockProgram BindScoreProgram();
   struct TrunkCall;
   struct TrunkState;
   static core::plan::BlockTable TrunkBindings(core::plan::Kernel attention,
@@ -2176,9 +2175,11 @@ private:
   bool EnsureScoreBuffers(std::string* error_msg);
   /// Reduces head rows [0, rows) of score_logits_ into results [first, ...)
   /// against targets [first, ...) (ScoreLogprobs).
+  bool UploadScoreTargets(unsigned count, std::string* error) const;
+  bool DownloadScores(unsigned count, std::string* error) const;
   bool ScoreHeadRows(std::uint32_t first, std::uint32_t rows,
                      std::string* error_msg) const;
-  /// ForwardScorePack: pinned per-session controls and the shared MoE
+  /// ScorePacked: pinned per-session controls and the shared MoE
   /// output rows (max_batch() rows), allocated on first use.
   Session::Control* score_controls_{nullptr};
   float* score_moe_out_{nullptr};

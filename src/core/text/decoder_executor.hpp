@@ -1,28 +1,54 @@
 #pragma once
 
-#include <unordered_map>
-#include <unordered_set>
-
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/side_lane.hpp"
 #include "src/core/hip/snapshot_allocator.hpp"
-#include "src/core/text/block_program.hpp"
+#include "src/core/text/decoder_submission.hpp"
 
 namespace gufo::hip {
 
 // Captured commands keep addresses in one session's state and scratch.
 struct SessionGraphs {
-  std::unordered_map<std::uint64_t, CapturedGraph> captured;
-  std::unordered_set<std::uint64_t> warmed;
+  struct Slot {
+    CapturedGraph graph;
+    std::uint64_t key{};
+    bool warmed{};
+  };
 
-  void Reset() {
-    captured.clear();
-    warmed.clear();
+  Slot& Bind(unsigned variant, unsigned extent, std::uint64_t key) {
+    if (variants.size() <= variant)
+      variants.resize(variant + 1);
+    auto& slots = variants[variant];
+    if (slots.size() <= extent)
+      slots.resize(extent + 1);
+    auto& slot = slots[extent];
+    slot.key = key;
+    return slot;
   }
+  std::size_t Count(auto matches) const {
+    std::size_t n = 0;
+    for (const auto& slots : variants)
+      for (const auto& slot : slots)
+        n += slot.graph && matches(slot.key);
+    return n;
+  }
+  void Discard(auto matches) {
+    for (auto& slots : variants)
+      for (auto& slot : slots)
+        if (slot.graph && matches(slot.key))
+          slot.graph.Reset();
+  }
+  void Reset() { variants.clear(); }
   void RetainCapturedShapes() {
-    std::erase_if(warmed, [&](auto key) { return !captured.contains(key); });
+    for (auto& slots : variants)
+      for (auto& slot : slots)
+        slot.warmed = static_cast<bool>(slot.graph);
   }
+
+private:
+  // Only graph-eligible shapes grow storage, on their first eager warm-up.
+  std::vector<std::vector<Slot>> variants;
 };
 
 // The primary queue and the two independent overlap lanes belong to one
@@ -127,20 +153,17 @@ public:
                  });
   }
 
-  // Host inputs and state advance once per request. Each recording gets
-  // fresh operand bindings; replay does not repeat the host preparation.
-  bool RunSequence(auto& pass) const {
-    if (!pass.Prepare())
-      return false;
-    const auto submit = [&](unsigned first, unsigned end, bool prefix) {
-      const auto ops = programs().sequence.Segment(first, end);
-      return pass.Record(prefix, [&] {
-        auto frame = pass.Bind(end, prefix);
-        return Run(ops, &frame);
-      });
-    };
-    return (!pass.split || submit(0, pass.split, true)) && pass.AwaitInputs() &&
-           submit(pass.split, pass.visits, false) && pass.Complete();
+  template<std::size_t Capacity>
+  auto Submit(const core::plan::BlockProgram& program,
+              core::plan::PassFrame& frame, void* operands, bool capture,
+              auto&& live, auto&& join, auto&& record) const {
+    auto call = program.BindOperands(operands);
+    return core::plan::PassReceipt<Capacity>::Submit(
+        frame, program.visits(), program.input_visit(), capture, live, join,
+        record, [&](unsigned first, unsigned end, unsigned window_end) {
+          frame.visit_end = window_end;
+          return Run(program.Segment(first, end), &call);
+        });
   }
 
   // Each segment borrows a different view of the row workspace. Drain its
@@ -232,19 +255,18 @@ public:
   // A warmed shape can record while a previously enqueued execution runs.
   // Exactly one execution reaches the stream. Drop incomplete captures and
   // recover per-pass counters only when executing/recording the body failed.
-  bool Run(SessionGraphs& graphs, std::uint64_t key, bool capture,
-           bool enqueue_before_capture, bool synchronize, auto&& body,
-           auto&& recover, auto&& check) const {
-    if (!capture || !graphs.warmed.contains(key)) {
+  bool Run(SessionGraphs::Slot* slot, bool enqueue_before_capture,
+           bool synchronize, auto&& body, auto&& recover, auto&& check) const {
+    if (!slot || !slot->warmed) {
       if (!body()) {
         recover();
         return false;
       }
-      graphs.warmed.insert(key);
+      if (slot)
+        slot->warmed = true;
     } else {
-      auto it = graphs.captured.find(key);
       bool enqueued = false;
-      if (it == graphs.captured.end()) {
+      if (!slot->graph) {
         if (enqueue_before_capture) {
           if (!body()) {
             recover();
@@ -252,7 +274,6 @@ public:
           }
           enqueued = true;
         }
-        CapturedGraph recorded;
         bool ended = false;
         const auto status = [&](hipError_t err, CapturedGraph::Stage stage) {
           ended = stage == CapturedGraph::Stage::End;
@@ -261,14 +282,13 @@ public:
                             : ended ? "graph capture end"
                                     : "graph instantiate");
         };
-        if (!recorded.Record(stream, body, status)) {
+        if (!slot->graph.Record(stream, body, status)) {
           if (ended)
             recover();
           return false;
         }
-        it = graphs.captured.try_emplace(key, std::move(recorded)).first;
       }
-      if (!enqueued && !check(it->second.Launch(stream), "graph launch"))
+      if (!enqueued && !check(slot->graph.Launch(stream), "graph launch"))
         return false;
     }
     return !synchronize || check(hipStreamSynchronize(stream), "forward");

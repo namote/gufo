@@ -4,7 +4,7 @@
 
 #include "src/core/adapt/add_term_plan.hpp"
 #include "src/core/text/batch_rows.hpp"
-#include "src/core/text/block_program.hpp"
+#include "src/core/text/decoder_submission.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
@@ -31,10 +31,106 @@ void CheckBatchRows() {
     throw std::runtime_error("invalid packed session geometry");
 }
 
+void CheckSubmission() {
+  struct Session : DecoderFrontier {
+    unsigned position() const { return position_; }
+    auto MutationEpoch() const { return mutation_epoch_; }
+  } sessions[3];
+  using Request = LaneRequest<Session>;
+  const std::array<std::int32_t, 5> values{};
+  const auto tokens = std::span(values);
+  const Request requests[] = {{&sessions[0], tokens, tokens.first(2)},
+                              {&sessions[1], tokens.first(2), {}},
+                              {&sessions[2], tokens.first(3), tokens.first(1)}};
+  std::array<LaneRows, 3> lanes;
+  const auto state = [](Session& s) -> DecoderFrontier& { return s; };
+  for (const auto count : {1U, 3U}) {
+    PassFrame frame{std::span(lanes).first(count)};
+    if (frame.Bind(std::span(requests).first(count), 10, state) !=
+            BatchRows::Error::None ||
+        lanes[0].head_first() != 3 || lanes[0].output != 0 ||
+        (count == 3 && (lanes[1].selected || lanes[2].first != 7 ||
+                        lanes[2].head_first() != 9 || lanes[2].output != 2 ||
+                        frame.outputs != 3)))
+      throw std::runtime_error("selected head rows crossed a lane");
+  }
+  PassFrame frame{lanes};
+  if (frame.Bind(std::span<const Request>(requests), 10, state) !=
+      BatchRows::Error::None)
+    throw std::runtime_error("valid scoring lanes rejected");
+  unsigned pooled = 0;
+  lanes[0].counter = {&pooled, 7};
+  if (!frame.Arm(false) || frame.Arm(false))
+    throw std::runtime_error("submission armed twice");
+
+  // 0/1 cancels immediately before/after the input wait. Exercise both a
+  // replayable prefix and a single eager window retaining the prefix operands.
+  for (bool capture : {false, true})
+    for (int cancel_at : {0, 1, 2}) {
+      unsigned joins = 0, records = 0;
+      int polls = 0;
+      std::vector<unsigned> visits;
+      auto receipt = PassReceipt<3>::Submit(
+          frame, 4, 2, capture, [&] { return polls++ != cancel_at; },
+          [&] {
+            ++joins;
+            return true;
+          },
+          [&](bool, auto&& work) {
+            ++records;
+            return work();
+          },
+          [&](unsigned first, unsigned end, unsigned window_end) {
+            if (window_end != (capture ? end : 4U))
+              throw std::runtime_error("wrong fusion boundary");
+            for (; first < end; ++first)
+              visits.push_back(first);
+            return true;
+          });
+      const bool ok = cancel_at == 2;
+      if (bool(receipt) != ok || joins != (cancel_at != 0) ||
+          records != (ok && capture ? 2U : 1U) ||
+          visits != (ok ? std::vector<unsigned>{0, 1, 2, 3}
+                        : std::vector<unsigned>{0, 1}))
+        throw std::runtime_error(
+            "input cancellation submitted the wrong visits");
+      for (const auto& session : sessions)
+        if (session.position())
+          throw std::runtime_error("unresolved lane published");
+      if (ok && capture) {
+        // Reusing submission scratch cannot redirect a receipt to a newer
+        // epoch.
+        sessions[2].RestorePosition(0);
+        lanes[2].epoch = sessions[2].mutation_epoch_;
+        if (std::move(*receipt).Resolve() || sessions[0].position() || pooled)
+          throw std::runtime_error("stale pack partially published");
+      } else if (ok) {
+        if (!std::move(*receipt).Resolve() || std::move(*receipt).Resolve() ||
+            sessions[0].position() != 5 || sessions[1].position() != 2 ||
+            sessions[2].position() != 3 || pooled != 7)
+          throw std::runtime_error("receipt lost its lane or resolved twice");
+        pooled = 0;
+        for (auto& session : sessions) {
+          session.RestorePosition(0);
+          session.BeginTarget(0);
+        }
+        for (auto& lane : lanes)
+          lane.epoch = lane.state->mutation_epoch_;
+      }
+    }
+
+  if (PassRows(4, 12, 12, 8, 4, 11, 16) != 12 ||
+      PassRows(4, 12, 12, 8, 4, 11, 15) != 7 ||
+      PassRows(3, 20, 12, 8, 4, 0, 0) != 5 ||
+      PassRows(3, 12, 12, 8, 4, 0, 0, 6) != 5)
+    throw std::runtime_error("checkpoint, output or alignment cut lost");
+}
+
 void CheckTrunkProgram() {
   using namespace gufo::families::decoder;
   Definition<Residual::Add, Block::Dense> decoder{{4, 2}, {1, 3, 2}};
   auto graph = TrunkPlan(decoder);
+  graph.input_visit = 3;
   const Buffer residual{"residual"};
   if (graph.graph.launches.front().writes.front() != residual ||
       graph.graph.launches[1].reads.back() != residual)
@@ -63,7 +159,8 @@ void CheckTrunkProgram() {
       {{"recurrent", {FamilyKernel<&Trace::mix>, FamilyKernel<&Trace::place>}},
        {"attention", {FamilyKernel<&Trace::mix>, FamilyKernel<&Trace::place>}},
        {"feed forward", FamilyKernel<&Trace::feed>}});
-  if (program.PlaceState(&trace) ||
+  if (program.visits() != 6 || program.input_visit() != 3 ||
+      program.PlaceState(&trace) ||
       trace.slots != std::vector<unsigned>{0, 1, 2, 4})
     throw std::runtime_error(
         "state placement used the wrong visit or ignored a failure");
@@ -230,6 +327,7 @@ void CheckTermOperands() {
 
 int main() {
   CheckBatchRows();
+  CheckSubmission();
   CheckTrunkProgram();
   CheckPrefixState();
   CheckTermOperands();
