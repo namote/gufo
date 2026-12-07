@@ -7064,3 +7064,14 @@ loop. The locked F16-projection, F32-state kernel shrinks from 15,256
 to 14,904 bytes with unchanged 120 VGPR, 79 SGPR and zero scratch.
 An independent FP32 convolution check covered 14,562 output values
 and their history and rollback writes. Projected saving is 2 ms.
+
+### 10m decode trials reverted
+
+Serial decode trace (P=16, N=64, Flash-Next, whole trace, after preflight):
+- Router tie reduction in one pass (8d3aa1eac): RouterTopKTiles 55 → 62 ms
+  (EXL3), RouterFused 77 → 82 ms (GGUF). Reverted.
+- Paired expert input rotation on separate waves (f9d86568a): RotateExpertRows
+  37 → 28 ms but RoutedGemv 411 → 431 ms, net +11 ms. Reverted.
+Kept 10m: narrow-row wave K split took EXL3 RowGemm 753 → 586 ms, HC combine
+91 → 77 ms, native F16 depth binding HalfPrefill 339 → 306 ms; EXL3 tg32
+26.6 → 28.3 tok/s (base 28.0).
