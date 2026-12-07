@@ -7280,3 +7280,6 @@ was already raw, was at parity with 1700ab736. Moving the header decode
 into `Decode` lets the load stay in flight behind the WMMAs. Serial Flash-Next
 GGUF pp2048: RoutedF16Product 935 → 898 ms (Q4_K pair 519 → 486, Q5_1 down
 349 → 312).
+Making the routed activation prefetch a global load (offset from the kernel
+argument instead of a nullable pointer, so no flat_load) left the kernel at
+898 → 899 ms. Not kept.
