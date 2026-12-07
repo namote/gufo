@@ -60,10 +60,7 @@ struct MappedProjection {
   }
   __device__ void ProjectIndexed(unsigned base, unsigned job,
                                  unsigned k) const {
-    __shared__ Pair pair;
-    if (threadIdx.x == 0)
-      pair = Locate(map, job);
-    __syncthreads();
+    const Pair pair = Locate(map, job);
     const unsigned r = base + threadIdx.x / 32;
     if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
       return;

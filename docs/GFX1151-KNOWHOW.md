@@ -7636,3 +7636,15 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   two lanes per K32 and the low-rank inputs read outside the up-row loop.
   Static totals cannot price the LDS traffic or the new register allocation.
   Estimated saving 0.05 ms/token. Matched device timing is pending.
+- **Expert gate/up.** Per-wave uniform map lookup removes the shared
+  Pair exchange before contraction and retains the 43537f5bd launch
+  geometry. For the packed Q4_K MappedProjection singleton, 3,492 →
+  3,384 B, 60 → 57 VGPRs, 46 → 40 SGPRs, five → zero LDS sites and
+  one → zero block barriers. The 1700ab736 gated Q4_K control uses 1,636 B
+  and 43 VGPRs. It still reads the expert ID, maps each wave to one product
+  over two rows and uses LDS after the dot, while the shared kernel maps
+  one row per wave with both products and supports indexed or bucketed
+  maps. Replay of 126 complete graphs in the saved serial P16/N128 traces,
+  matching 47 gate/up slots per graph, gives 4.0546 ms/token at base,
+  4.6538 before 43537f5bd, 4.6114 after it and 4.6141 after the 10w
+  reverts. Estimated saving 0.04 ms/token. Matched device timing is pending.
