@@ -371,6 +371,15 @@ __device__ inline void CombineStream(
   const float* src = block_out + static_cast<std::size_t>(t) * hidden;
   const float* g =
       gamma ? gamma + static_cast<std::size_t>(s) * hidden : nullptr;
+  const auto store = [&](unsigned i, float value) {
+    xn[base + i] = static_cast<XnT>(value);
+    if (xn_q8_1)
+      QuantizeQ8_1Lane(value, xn_q8_1, base + i);
+    if (xn_q8)
+      StoreQ8PayloadLane(xn_q8, std::size_t(streams) * hidden / 32, t,
+                         (std::size_t(s) * hidden + i) / 32, i % 32,
+                         QuantizeQ8WaveLane(value));
+  };
   // A row of up to kHeld elements per thread stays in registers between the
   // two passes, every read issued up front (a strided loop of loads behind
   // stores to `res` would wait out each one): the inject partials first, as
@@ -411,18 +420,8 @@ __device__ inline void CombineStream(
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * blockDim.x;
-      if (i < hidden) {
-        const float v = r[c] * scale * gv[c];
-        xn[base + i] = static_cast<XnT>(v);
-        if (xn_q8_1 != nullptr) {
-          QuantizeQ8_1Lane(v, xn_q8_1, base + i);
-        }
-        if (xn_q8 != nullptr) {
-          StoreQ8PayloadLane(xn_q8, size_t(streams) * hidden / 32, t,
-                             (size_t(s) * hidden + i) / 32, i % 32,
-                             QuantizeQ8WaveLane(v));
-        }
-      }
+      if (i < hidden)
+        store(i, r[c] * scale * gv[c]);
     }
     return;
   }
@@ -438,20 +437,8 @@ __device__ inline void CombineStream(
     return;
   }
   const float scale = norm::InverseRms(ss, hidden, eps, shared);
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    const float v = dst[i] * scale * g[i];
-    xn[base + i] = static_cast<XnT>(v);
-    if (xn_q8_1 != nullptr) {
-      // The small-batch mixer down projection's input, as mmq would
-      // quantize xn (float rows only; hidden % 32 == 0).
-      QuantizeQ8_1Lane(v, xn_q8_1, base + i);
-    }
-    if (xn_q8 != nullptr) {
-      StoreQ8PayloadLane(xn_q8, size_t(streams) * hidden / 32, t,
-                         (size_t(s) * hidden + i) / 32, i % 32,
-                         QuantizeQ8WaveLane(v));
-    }
-  }
+  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x)
+    store(i, dst[i] * scale * g[i]);
 }
 
 template<typename XnT>
