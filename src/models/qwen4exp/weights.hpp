@@ -11,14 +11,15 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/weights/matrix.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/hc_mode.hpp"
 
 namespace gufo::models::qwen4exp {
 
 struct Exl3Storage;
-struct Exl3HostLinear;
+using core::weights::Exl3HostLinear;
+using TensorRef = core::weights::Matrix;
 
 /// Optional host destinations for independent predictor qualification.
 /// Every populated span contains the final complete row of its stage.
@@ -38,42 +39,6 @@ struct MtpTrace {
       if (!row.empty() && row.size() != H)
         return false;
     return true;
-  }
-};
-
-/// Non-owning view of a GGUF tensor or an EXL3 descriptor bank. `rows` x `cols`
-/// follows the GGUF convention: cols (ne[0]) is the contiguous reduction
-/// dimension, rows (ne[1]) the output dimension, and `experts` (ne[2]) stacks
-/// whole matrices.
-struct TensorRef {
-  const void* data{nullptr};
-  core::GgmlType type{core::GgmlType::kF32};
-  std::uint64_t cols{0};
-  std::uint64_t rows{1};
-  std::uint64_t experts{1};
-  std::uint64_t file_offset{0};  ///< Byte offset inside the owning shard.
-  std::uint32_t shard{0};        ///< Mapped region index in the reader.
-  std::string_view name;
-
-  std::span<const Exl3HostLinear> exl3;
-  std::uint32_t output_begin{0};  ///< View after the full output Hadamard.
-  bool safetensors{false};
-  bool memory_owned{false};
-
-  [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
-  [[nodiscard]] std::uint64_t ElementCount() const noexcept {
-    return cols * rows * experts;
-  }
-  /// Encoded bytes of one row (`cols` elements) in this format.
-  [[nodiscard]] std::size_t RowBytes() const noexcept;
-  [[nodiscard]] std::size_t SizeBytes() const noexcept {
-    return RowBytes() * rows * experts;
-  }
-  /// Base address of one stacked expert matrix.
-  [[nodiscard]] const std::uint8_t* Expert(std::uint64_t e) const noexcept {
-    if (!exl3.empty())
-      return nullptr;
-    return static_cast<const std::uint8_t*>(data) + RowBytes() * rows * e;
   }
 };
 

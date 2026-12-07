@@ -24,6 +24,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/rotation.hpp"
+#include "src/core/weights/reencode.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/mtp_reference.hpp"
 #include "src/models/qwen/state.hpp"
@@ -171,7 +172,8 @@ struct Model {
     folded.push_back("output.weight");
   }
 
-  [[nodiscard]] std::vector<std::uint8_t> Build() const {
+  [[nodiscard]] std::vector<std::uint8_t> Build(
+      bool complete_prediction = false) const {
     GgufImage image;
     image.AddString("general.architecture", "qwen35");
     image.AddUint32("qwen35.block_count", 5);
@@ -224,6 +226,22 @@ struct Model {
     // Embedded MTP layer, outside the main stack.
     image.AddTensorF32("blk.4.nextn.eh_proj.weight", {2 * kHidden, kHidden});
     image.AddTensorF32("blk.4.ffn_gate.weight", {kHidden, kFfn});
+    if (complete_prediction) {
+      for (const auto* name :
+           {"nextn.enorm.weight", "nextn.hnorm.weight",
+            "nextn.shared_head_norm.weight", "attn_norm.weight",
+            "post_attention_norm.weight"})
+        image.AddTensorF32(std::string("blk.4.") + name, {kHidden});
+      for (const auto* name : {"attn_k_norm.weight", "attn_q_norm.weight"})
+        image.AddTensorF32(std::string("blk.4.") + name, {128});
+      for (const auto* name : {"attn_k.weight", "attn_v.weight"})
+        image.AddTensorRaw(std::string("blk.4.") + name, {kHidden, 128},
+                           GgmlType::kQ8_0, EncodeQ8_0(Ramp(kHidden * 128, 1)));
+      image.AddTensorF32("blk.4.attn_q.weight", {kHidden, 2 * kAttention});
+      image.AddTensorF32("blk.4.attn_output.weight", {kAttention, kHidden});
+      image.AddTensorF32("blk.4.ffn_down.weight", {kFfn, kHidden});
+      image.AddTensorF32("blk.4.ffn_up.weight", {kHidden, kFfn});
+    }
     if (rotate) {
       image.AddUint32("prism.hadamard.version", 1);
       image.AddUint32("prism.hadamard.block_size", 128);
@@ -386,6 +404,13 @@ void ExpectRefused(const Model& model, std::string_view fragment,
 void TestRefusals() {
   {
     Model model;
+    auto& [name, dims] = model.projections.front();
+    std::swap(dims[0], dims[1]);
+    ExpectRefused(model, "tensor shape mismatch: " + name,
+                  "transposed projection with the same element count");
+  }
+  {
+    Model model;
     model.folded.push_back("blk.4.ffn_gate.weight");
     ExpectRefused(model,
                   "blk.4.ffn_gate.weight is rotated but its role has no "
@@ -442,6 +467,43 @@ void TestCpuMtpAndV1Refusals() {
   Expect(!mtp.has_value(), "MTP refuses a rotated head");
   Expect(error == gufo::speculative::kMtpRotatedHeadError,
          "MTP refusal message: " + error);
+
+  // The native 27B prediction block stores K/V in Q8_0. Its index follows
+  // the configured trunk depth (four in this fixture).
+  model.rotate = false;
+  const auto prediction_bytes = model.Build(true);
+  auto prediction = Load(prediction_bytes);
+  if (prediction.reader) {
+    const auto weights = gufo::speculative::QwenMtpWeights::LoadFromGguf(
+        *prediction.reader, &error);
+    Expect(weights && weights->layer.attn_k.type == GgmlType::kQ8_0 &&
+               weights->layer.attn_v.type == GgmlType::kQ8_0,
+           "native prediction weights: " + error);
+    if (weights) {
+      using namespace gufo::core::weights;
+      const auto& k = weights->layer.attn_k;
+      Expect(UploadEncodingFor(UploadRole::kNextTokenMatrix, k.type) ==
+                 UploadEncoding::kBF16,
+             "Q8_0 prediction matrix expands to BF16");
+      const auto expected = EncodeBf16(Decode(k.type, k.data, k.num_elements));
+      std::vector<std::uint8_t> resident(expected.size());
+      DecodeFloatRows(
+          k.type, GgmlType::kBF16, static_cast<const std::uint8_t*>(k.data),
+          UploadedRowBytes(k.type, kHidden), k.num_elements / kHidden, kHidden,
+          resident.data(), kHidden * 2, 1);
+      Expect(resident == expected,
+             "every expanded prediction row matches Q8_0 decode and BF16 "
+             "rounding");
+      Expect(
+          !UploadAccepts(UploadRole::kFloatVector, GgmlType::kBF16) &&
+              !UploadAccepts(UploadRole::kFloatVector, GgmlType::kQ8_0) &&
+              !UploadAccepts(UploadRole::kBlockDot, GgmlType::kF16) &&
+              !UploadAccepts(UploadRole::kNextTokenMatrix, GgmlType::kI32),
+          "27B raw F32 norms, native projection and prediction format limits");
+    }
+  } else {
+    Expect(false, prediction.error);
+  }
 
   // v1 files are refused by name.
   {

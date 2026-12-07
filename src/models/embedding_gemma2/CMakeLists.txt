@@ -7,14 +7,13 @@ add_library(gufo_embedding_gemma2 STATIC
   image_processor.cpp
   config.cpp
   loader.cpp
-  tensor.cpp
   tokenizer.cpp
   tokenizer_loader.cpp
 )
 
 target_include_directories(gufo_embedding_gemma2 PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(gufo_embedding_gemma2 PUBLIC Threads::Threads
-  gufo_platform PkgConfig::SNDFILE PkgConfig::SOXR)
+target_link_libraries(gufo_embedding_gemma2 PUBLIC gufo_core
+  PkgConfig::SNDFILE PkgConfig::SOXR)
 
 # Float32 CPU oracle for the HIP runtime; tests link it explicitly.
 add_library(gufo_embedding_gemma2_reference STATIC EXCLUDE_FROM_ALL

@@ -42,6 +42,10 @@ struct Executor::LoraDevice {
   }
 };
 
+std::size_t Executor::LoraWeightBytes() const noexcept {
+  return lora_ ? lora_->bank->WeightBytes() : 0;
+}
+
 bool Executor::UploadLoras(std::shared_ptr<const adapt::LoraRegistry> registry,
                            std::string* error) {
   if (lora_) {

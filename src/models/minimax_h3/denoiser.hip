@@ -27,6 +27,7 @@
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
+#include "src/models/minimax_h3/weight_upload.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -123,101 +124,6 @@ public:
   }
 };
 
-bool HasShape(const TensorDescriptor& descriptor, DType dtype,
-              std::initializer_list<std::uint64_t> shape) {
-  return descriptor.dtype == dtype &&
-         descriptor.shape ==
-             std::vector<std::uint64_t>(shape.begin(), shape.end());
-}
-
-const TensorDescriptor* RequireTensor(
-    const ModelInventory& inventory, std::string_view name, DType dtype,
-    std::initializer_list<std::uint64_t> shape, std::string* error) {
-  const TensorDescriptor* descriptor = inventory.FindTensor(name);
-  if (descriptor == nullptr) {
-    SetError(error,
-             "MiniMax H3 denoiser tensor is missing: " + std::string(name));
-    return nullptr;
-  }
-  if (!HasShape(*descriptor, dtype, shape)) {
-    SetError(error, "MiniMax H3 denoiser tensor contract differs: " +
-                        std::string(name));
-    return nullptr;
-  }
-  return descriptor;
-}
-
-bool LoadTensor(const ModelInventory& inventory,
-                const TensorDescriptor& descriptor, int device,
-                hipStream_t stream, void* staging, std::size_t staging_bytes,
-                const CancellationToken* cancellation, DeviceBuffer* output,
-                std::string* error) {
-  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max() ||
-      !output->Allocate(static_cast<std::size_t>(descriptor.payload_bytes),
-                        error)) {
-    return false;
-  }
-  const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  std::string open_error;
-  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
-  if (!platform::FileValid(file)) {
-    SetError(error, "cannot open MiniMax H3 shard " + path.string() + ": " +
-                        open_error);
-    output->Reset();
-    return false;
-  }
-  const std::size_t bytes = output->bytes();
-  std::size_t copied = 0;
-  bool success = true;
-  while (copied < bytes) {
-    if (IsCancelled(cancellation)) {
-      SetError(error, "MiniMax H3 tensor load cancelled");
-      success = false;
-      break;
-    }
-    const std::size_t chunk = std::min(staging_bytes, bytes - copied);
-    std::size_t read_bytes = 0;
-    while (read_bytes < chunk) {
-      std::error_code read_error;
-      const std::size_t result =
-          platform::ReadAt(file, descriptor.file_offset + copied + read_bytes,
-                           static_cast<std::byte*>(staging) + read_bytes,
-                           chunk - read_bytes, read_error);
-      if (read_error == std::errc::interrupted)
-        continue;
-      if (result == 0) {
-        SetError(error,
-                 "short read loading MiniMax H3 tensor " + descriptor.name);
-        success = false;
-        break;
-      }
-      read_bytes += static_cast<std::size_t>(result);
-    }
-    if (!success) {
-      break;
-    }
-    hipError_t status = hipSetDevice(device);
-    if (status == hipSuccess) {
-      status = hipMemcpyAsync(static_cast<std::byte*>(output->data()) + copied,
-                              staging, chunk, hipMemcpyHostToDevice, stream);
-    }
-    if (status == hipSuccess) {
-      status = hipStreamSynchronize(stream);
-    }
-    if (status != hipSuccess) {
-      SetError(error, HipError("copy MiniMax H3 tensor", status));
-      success = false;
-      break;
-    }
-    copied += chunk;
-  }
-  platform::CloseFile(file);
-  if (!success) {
-    output->Reset();
-  }
-  return success;
-}
-
 bool ReadTensorHost(const ModelInventory& inventory,
                     const TensorDescriptor& descriptor, void* output,
                     std::size_t bytes, std::string* error) {
@@ -233,25 +139,14 @@ bool ReadTensorHost(const ModelInventory& inventory,
                         open_error);
     return false;
   }
-  std::size_t completed = 0;
-  while (completed < bytes) {
-    std::error_code read_error;
-    const std::size_t result =
-        platform::ReadAt(file, descriptor.file_offset + completed,
-                         static_cast<std::byte*>(output) + completed,
-                         bytes - completed, read_error);
-    if (read_error == std::errc::interrupted)
-      continue;
-    if (result == 0) {
-      platform::CloseFile(file);
-      SetError(error,
-               "short host read loading MiniMax H3 tensor " + descriptor.name);
-      return false;
-    }
-    completed += static_cast<std::size_t>(result);
-  }
+  std::error_code ec;
+  const bool read = platform::ReadFullyAt(file, descriptor.file_offset, output,
+                                          bytes, bytes, ec);
   platform::CloseFile(file);
-  return true;
+  if (!read)
+    SetError(error,
+             "short host read loading MiniMax H3 tensor " + descriptor.name);
+  return read;
 }
 
 bool CheckLaunch(std::string_view operation, std::string* error) {
@@ -497,24 +392,23 @@ bool LoadRefinerBlock(const ModelInventory& inventory, std::size_t block,
   const std::string prefix =
       "token_refiner.blocks." + std::to_string(block) + ".";
   const std::array<const TensorDescriptor*, 8> tensors = {
-      RequireTensor(inventory, prefix + "norm1.weight", DType::kBFloat16,
-                    {kDitHiddenSize}, error),
-      RequireTensor(inventory, prefix + "norm2.weight", DType::kBFloat16,
-                    {kDitHiddenSize}, error),
-      RequireTensor(inventory, prefix + "attn.qkv_proj.weight",
-                    DType::kBFloat16, {kDitAttentionWidth * 3U, kDitHiddenSize},
-                    error),
-      RequireTensor(inventory, prefix + "attn.q_norm.weight", DType::kBFloat16,
-                    {kDitHeadDimension}, error),
-      RequireTensor(inventory, prefix + "attn.k_norm.weight", DType::kBFloat16,
-                    {kDitHeadDimension}, error),
-      RequireTensor(inventory, prefix + "attn.out_proj.weight",
-                    DType::kBFloat16, {kDitHiddenSize, kDitAttentionWidth},
-                    error),
-      RequireTensor(inventory, prefix + "mlp.fc1.weight", DType::kBFloat16,
-                    {kDitFeedForwardSize * 2U, kDitHiddenSize}, error),
-      RequireTensor(inventory, prefix + "mlp.fc2.weight", DType::kBFloat16,
-                    {kDitHiddenSize, kDitFeedForwardSize}, error),
+      inventory.RequireTensor(prefix + "norm1.weight", DType::kBFloat16,
+                              {kDitHiddenSize}, error),
+      inventory.RequireTensor(prefix + "norm2.weight", DType::kBFloat16,
+                              {kDitHiddenSize}, error),
+      inventory.RequireTensor(prefix + "attn.qkv_proj.weight", DType::kBFloat16,
+                              {kDitAttentionWidth * 3U, kDitHiddenSize}, error),
+      inventory.RequireTensor(prefix + "attn.q_norm.weight", DType::kBFloat16,
+                              {kDitHeadDimension}, error),
+      inventory.RequireTensor(prefix + "attn.k_norm.weight", DType::kBFloat16,
+                              {kDitHeadDimension}, error),
+      inventory.RequireTensor(prefix + "attn.out_proj.weight", DType::kBFloat16,
+                              {kDitHiddenSize, kDitAttentionWidth}, error),
+      inventory.RequireTensor(prefix + "mlp.fc1.weight", DType::kBFloat16,
+                              {kDitFeedForwardSize * 2U, kDitHiddenSize},
+                              error),
+      inventory.RequireTensor(prefix + "mlp.fc2.weight", DType::kBFloat16,
+                              {kDitHiddenSize, kDitFeedForwardSize}, error),
   };
   if (std::ranges::any_of(tensors, [](const TensorDescriptor* value) {
         return value == nullptr;
@@ -638,15 +532,14 @@ struct DenoiserSession::Impl {
     const std::size_t fc1_elements = rows * kDitFeedForwardSize * 2U;
     const std::size_t activated_elements = rows * kDitFeedForwardSize;
 
-    const TensorDescriptor* condition_weight =
-        RequireTensor(*inventory, "condition_proj.weight", DType::kBFloat16,
-                      {kDitHiddenSize, kH3TextConditionWidth}, error);
-    const TensorDescriptor* condition_bias =
-        RequireTensor(*inventory, "condition_proj.bias", DType::kBFloat16,
-                      {kDitHiddenSize}, error);
+    const TensorDescriptor* condition_weight = inventory->RequireTensor(
+        "condition_proj.weight", DType::kBFloat16,
+        {kDitHiddenSize, kH3TextConditionWidth}, error);
+    const TensorDescriptor* condition_bias = inventory->RequireTensor(
+        "condition_proj.bias", DType::kBFloat16, {kDitHiddenSize}, error);
     const TensorDescriptor* final_norm =
-        RequireTensor(*inventory, "token_refiner.final_norm.weight",
-                      DType::kBFloat16, {kDitHiddenSize}, error);
+        inventory->RequireTensor("token_refiner.final_norm.weight",
+                                 DType::kBFloat16, {kDitHiddenSize}, error);
     if (condition_weight == nullptr || condition_bias == nullptr ||
         final_norm == nullptr) {
       return false;
@@ -844,9 +737,8 @@ struct DenoiserSession::Impl {
 
   bool BuildRope(std::vector<std::uint16_t>* cosine,
                  std::vector<std::uint16_t>* sine, std::string* error) {
-    const TensorDescriptor* descriptor =
-        RequireTensor(*inventory, "rope.inv_freq", DType::kFloat32,
-                      {kRopeFrequencies}, error);
+    const TensorDescriptor* descriptor = inventory->RequireTensor(
+        "rope.inv_freq", DType::kFloat32, {kRopeFrequencies}, error);
     if (descriptor == nullptr) {
       return false;
     }
@@ -879,18 +771,18 @@ struct DenoiserSession::Impl {
   bool BuildTimeEmbedding(DeviceBuffer* output,
                           const CancellationToken* cancellation,
                           std::string* error) {
-    const TensorDescriptor* input_weight = RequireTensor(
-        *inventory, "time_embedder.proj_in.weight", DType::kFloat32,
+    const TensorDescriptor* input_weight = inventory->RequireTensor(
+        "time_embedder.proj_in.weight", DType::kFloat32,
         {kTimeHiddenWidth, kTimeInputWidth}, error);
     const TensorDescriptor* input_bias =
-        RequireTensor(*inventory, "time_embedder.proj_in.bias", DType::kFloat32,
-                      {kTimeHiddenWidth}, error);
-    const TensorDescriptor* output_weight = RequireTensor(
-        *inventory, "time_embedder.proj_out.weight", DType::kFloat32,
+        inventory->RequireTensor("time_embedder.proj_in.bias", DType::kFloat32,
+                                 {kTimeHiddenWidth}, error);
+    const TensorDescriptor* output_weight = inventory->RequireTensor(
+        "time_embedder.proj_out.weight", DType::kFloat32,
         {kTimeOutputWidth, kTimeHiddenWidth}, error);
     const TensorDescriptor* output_bias =
-        RequireTensor(*inventory, "time_embedder.proj_out.bias",
-                      DType::kFloat32, {kTimeOutputWidth}, error);
+        inventory->RequireTensor("time_embedder.proj_out.bias", DType::kFloat32,
+                                 {kTimeOutputWidth}, error);
     if (input_weight == nullptr || input_bias == nullptr ||
         output_weight == nullptr || output_bias == nullptr) {
       return false;
@@ -976,12 +868,12 @@ struct DenoiserSession::Impl {
                          const CancellationToken* cancellation,
                          std::vector<std::uint16_t>* host_output,
                          std::string* error) {
-    const TensorDescriptor* weight = RequireTensor(
-        *inventory, std::string(prefix) + ".linear.weight", DType::kBFloat16,
+    const TensorDescriptor* weight = inventory->RequireTensor(
+        std::string(prefix) + ".linear.weight", DType::kBFloat16,
         {output_width, kTimeOutputWidth}, error);
     const TensorDescriptor* bias =
-        RequireTensor(*inventory, std::string(prefix) + ".linear.bias",
-                      DType::kBFloat16, {output_width}, error);
+        inventory->RequireTensor(std::string(prefix) + ".linear.bias",
+                                 DType::kBFloat16, {output_width}, error);
     if (weight == nullptr || bias == nullptr) {
       return false;
     }
@@ -1317,32 +1209,31 @@ struct DenoiserSession::Impl {
 
   bool LoadHeads(const CancellationToken* cancellation, std::string* error) {
     const TensorDescriptor* video_weight =
-        RequireTensor(*inventory, "video_patch_proj.weight", DType::kFloat32,
-                      {kDitHiddenSize, kH3VideoPatchWidth}, error);
-    const TensorDescriptor* video_bias =
-        RequireTensor(*inventory, "video_patch_proj.bias", DType::kFloat32,
-                      {kDitHiddenSize}, error);
-    const TensorDescriptor* audio_weight =
-        RequireTensor(*inventory, "audio_patch_proj.weight", DType::kFloat32,
-                      {kDitHiddenSize, kH3AudioLatentChannels}, error);
-    const TensorDescriptor* audio_bias =
-        RequireTensor(*inventory, "audio_patch_proj.bias", DType::kFloat32,
-                      {kDitHiddenSize}, error);
-    const TensorDescriptor* final_norm =
-        RequireTensor(*inventory, "final_layer.norm.weight", DType::kBFloat16,
-                      {kDitHiddenSize}, error);
-    const TensorDescriptor* final_video_weight_descriptor = RequireTensor(
-        *inventory, "final_layer.video_out.weight", DType::kFloat32,
-        {kH3VideoPatchWidth, kDitHiddenSize}, error);
+        inventory->RequireTensor("video_patch_proj.weight", DType::kFloat32,
+                                 {kDitHiddenSize, kH3VideoPatchWidth}, error);
+    const TensorDescriptor* video_bias = inventory->RequireTensor(
+        "video_patch_proj.bias", DType::kFloat32, {kDitHiddenSize}, error);
+    const TensorDescriptor* audio_weight = inventory->RequireTensor(
+        "audio_patch_proj.weight", DType::kFloat32,
+        {kDitHiddenSize, kH3AudioLatentChannels}, error);
+    const TensorDescriptor* audio_bias = inventory->RequireTensor(
+        "audio_patch_proj.bias", DType::kFloat32, {kDitHiddenSize}, error);
+    const TensorDescriptor* final_norm = inventory->RequireTensor(
+        "final_layer.norm.weight", DType::kBFloat16, {kDitHiddenSize}, error);
+    const TensorDescriptor* final_video_weight_descriptor =
+        inventory->RequireTensor("final_layer.video_out.weight",
+                                 DType::kFloat32,
+                                 {kH3VideoPatchWidth, kDitHiddenSize}, error);
     const TensorDescriptor* final_video_bias_descriptor =
-        RequireTensor(*inventory, "final_layer.video_out.bias", DType::kFloat32,
-                      {kH3VideoPatchWidth}, error);
-    const TensorDescriptor* final_audio_weight_descriptor = RequireTensor(
-        *inventory, "final_layer.audio_out.weight", DType::kFloat32,
-        {kH3AudioLatentChannels, kDitHiddenSize}, error);
+        inventory->RequireTensor("final_layer.video_out.bias", DType::kFloat32,
+                                 {kH3VideoPatchWidth}, error);
+    const TensorDescriptor* final_audio_weight_descriptor =
+        inventory->RequireTensor(
+            "final_layer.audio_out.weight", DType::kFloat32,
+            {kH3AudioLatentChannels, kDitHiddenSize}, error);
     const TensorDescriptor* final_audio_bias_descriptor =
-        RequireTensor(*inventory, "final_layer.audio_out.bias", DType::kFloat32,
-                      {kH3AudioLatentChannels}, error);
+        inventory->RequireTensor("final_layer.audio_out.bias", DType::kFloat32,
+                                 {kH3AudioLatentChannels}, error);
     if (video_weight == nullptr || video_bias == nullptr ||
         audio_weight == nullptr || audio_bias == nullptr ||
         final_norm == nullptr || final_video_weight_descriptor == nullptr ||

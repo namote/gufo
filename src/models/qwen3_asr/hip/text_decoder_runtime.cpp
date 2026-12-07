@@ -61,22 +61,11 @@ using core::hip::DeviceBuffer;
 
 using core::hip::DeviceRegion;
 
-const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
-                            std::span<const std::uint64_t> shape) {
-  const Tensor* tensor = store.Find(name);
-  if (tensor == nullptr || tensor->dtype != DType::kBF16 ||
-      !std::ranges::equal(tensor->shape, shape)) {
-    throw std::runtime_error("unexpected Qwen3-ASR text tensor: " +
-                             std::string(name));
-  }
-  return *tensor;
-}
-
 const void* ResolveTensor(
     const TensorStore& store,
     const std::vector<std::unique_ptr<DeviceRegion>>& regions,
     std::string_view name, std::span<const std::uint64_t> shape) {
-  const Tensor& tensor = RequireTensor(store, name, shape);
+  const Tensor& tensor = store.Require(name, DType::kBF16, shape);
   for (const auto& region : regions) {
     if (const void* result = region->Resolve(tensor.data); result != nullptr) {
       return result;

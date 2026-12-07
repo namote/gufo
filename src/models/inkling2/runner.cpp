@@ -264,7 +264,7 @@ public:
   }
   [[nodiscard]] g::TextRunnerResourceClaim ResourceClaim() const override {
     g::TextRunnerResourceClaim c;
-    c.resident_weights_bytes = engine_->weight_bytes();
+    auto weights = engine_->capacities().weights;
     // One session = its device KV (8 global visits x max_context rows + 40
     // rings) + conv history. The host multiplies by --sessions and checks the
     // product against state_capacity_bytes, so a
@@ -283,11 +283,11 @@ public:
     c.temporary_scratch_bytes = 0;
     if (vision_) {  // the encoder's weights (~0.65 GB as f16) and its workspace
                     // for a 4096-token image
-      c.resident_weights_bytes =
-          c.resident_weights_bytes.value_or(0) + vision_->device_bytes();
+      weights.Add(vision_->device_bytes());
       c.temporary_scratch_bytes = c.temporary_scratch_bytes.value_or(0) +
                                   kVisionScratchBytes + ImageCache::kRowsBytes;
     }
+    c.resident_weights_bytes = weights.bytes;
     std::size_t free_bytes = 0, total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
       c.state_capacity_bytes = free_bytes;
@@ -2229,8 +2229,10 @@ DefaultContext PlanDefaultContext(const core::GgufReader& reader,
     in.host_available = host->available;
     in.host_total = host->total;
   }
+  core::WeightBudget weights;
   for (const auto& region : reader.GetMappedRegions())
-    in.weight_bytes += region.size;
+    weights.Add(region.size);
+  in.weight_bytes = weights.bytes;
   in.sessions = std::max<std::size_t>(1, sessions);
   if (ParseConfig(reader, &config, &why)) {
     in.native_context = config.n_ctx_train;

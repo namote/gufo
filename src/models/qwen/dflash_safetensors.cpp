@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -16,9 +15,9 @@
 
 #include "src/core/config_schema.hpp"
 #include "src/core/json.hpp"
-#include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors_reader.hpp"
+#include "src/core/weight_tensors.hpp"
 #include "src/models/qwen/dflash_config.hpp"
+#include "src/models/qwen/dflash_weight_map.hpp"
 
 namespace gufo::speculative {
 namespace {
@@ -26,122 +25,6 @@ namespace {
 void SetError(std::string* error_msg, std::string message) {
   if (error_msg != nullptr)
     *error_msg = std::move(message);
-}
-
-/// One F32/BF16 tensor of a mapped model.safetensors.
-struct SafetensorsTensor {
-  models::QwenTensorRef ref;
-  std::vector<std::size_t> shape;
-};
-
-/// A mapped model.safetensors and its F32/BF16 tensors by name.
-struct SafetensorsFile {
-  platform::ReadOnlyMappedFile file;
-  std::map<std::string, SafetensorsTensor, std::less<>> tensors;
-};
-
-[[nodiscard]] bool ReadSafetensors(const std::filesystem::path& path,
-                                   SafetensorsFile& out,
-                                   std::string* error_msg) {
-  std::string error;
-  out.file = platform::ReadOnlyMappedFile::Open(path, &error);
-  if (!out.file.valid() || out.file.size() < 8) {
-    SetError(error_msg, "cannot map DFlash-2 safetensors " + path.string() +
-                            (error.empty() ? "" : ": " + error));
-    return false;
-  }
-  const std::uint8_t* base = out.file.data();
-  const std::size_t size = out.file.size();
-  core::SafetensorsReader reader;
-  try {
-    reader = core::SafetensorsReader::Read(base, size, 64U << 20U);
-  } catch (const std::exception& e) {
-    SetError(error_msg, path.string() + ": " + e.what());
-    return false;
-  }
-  const auto* payload_base = base + reader.payload_offset;
-  constexpr auto kInvalid = std::numeric_limits<std::size_t>::max();
-  for (const auto& [name, entry] : reader.header.members()) {
-    if (name == "__metadata__")
-      continue;
-    const auto layout = core::SafetensorsReader::Decode(
-        entry, [](const auto& v) { return v.as_size(kInvalid); });
-    if (!layout) {
-      SetError(error_msg, path.string() + ": invalid entry " + name);
-      return false;
-    }
-    const auto elements = layout->Elements();
-    if (!elements || !*elements ||
-        std::find(layout->shape.begin(), layout->shape.end(), kInvalid) !=
-            layout->shape.end()) {
-      SetError(error_msg, path.string() + ": invalid shape of " + name);
-      return false;
-    }
-    if (!layout->InBounds(reader.payload_size)) {
-      SetError(error_msg, path.string() + ": tensor " + name +
-                              " lies outside the payload");
-      return false;
-    }
-    const auto& dtype = layout->dtype;
-    core::GgmlType type = core::GgmlType::kF32;
-    std::size_t element_bytes = 0;
-    if (dtype == "BF16") {
-      type = core::GgmlType::kBF16;
-      element_bytes = 2;
-    } else if (dtype == "F32") {
-      element_bytes = 4;
-    } else {
-      // Other dtypes stay unbound: a required tensor then reports missing.
-      continue;
-    }
-    if (!layout->MatchesBytes(element_bytes)) {
-      SetError(error_msg,
-               path.string() + ": tensor " + name + " has a wrong byte size");
-      return false;
-    }
-    out.tensors.emplace(
-        name,
-        SafetensorsTensor{
-            .ref =
-                {
-                    .data = payload_base + layout->begin,
-                    .type = type,
-                    .num_elements = *elements,
-                    .available_bytes = reader.payload_size - layout->begin,
-                },
-            .shape = {layout->shape.begin(), layout->shape.end()},
-        });
-  }
-  return true;
-}
-
-/// Binds `name`, which must have exactly `shape` (Hugging Face order:
-/// matrices [out][in]); a transposed tensor of the same size is refused.
-[[nodiscard]] bool BindSafetensor(const SafetensorsFile& file,
-                                  const std::string& name,
-                                  const std::vector<std::size_t>& shape,
-                                  models::QwenTensorRef& destination,
-                                  std::string* error_msg) {
-  const auto it = file.tensors.find(name);
-  if (it == file.tensors.end()) {
-    SetError(error_msg,
-             "DFlash-2 safetensors lacks the F32/BF16 tensor '" + name + "'");
-    return false;
-  }
-  if (it->second.shape != shape) {
-    const auto text = [](const std::vector<std::size_t>& dims) {
-      std::string out = "[";
-      for (std::size_t i = 0; i < dims.size(); ++i)
-        out += (i ? "," : "") + std::to_string(dims[i]);
-      return out + "]";
-    };
-    SetError(error_msg, "DFlash-2 tensor '" + name + "' has shape " +
-                            text(it->second.shape) + "; expected " +
-                            text(shape));
-    return false;
-  }
-  destination = it->second.ref;
-  return true;
 }
 
 /// A member that is absent, null, false or numerically `neutral`: a feature
@@ -297,75 +180,29 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromSafetensors(
     token->require_string();
   cfg.CheckKeys({}, true);
   draft.CheckKeys();
-  auto file = std::make_shared<SafetensorsFile>();
-  if (!ReadSafetensors(tensors_path, *file, error_msg))
-    return std::nullopt;
-  const std::size_t hidden = config.hidden_size;
-  const std::size_t intermediate = config.intermediate_size;
-  const std::size_t attention = config.AttentionSize();
-  const std::size_t kv =
-      static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim;
-  const std::size_t dynamic = std::size_t{2} * df_cfg.conv_kernel_size *
-                              (hidden / df_cfg.conv_group_size);
-  const std::size_t vocab = config.vocab_size;
-  const std::size_t rank = df_cfg.selector_rank;
-  const std::vector<std::size_t> conv_base{2U, df_cfg.conv_kernel_size, hidden};
-  const auto& f = *file;
-  // Hugging Face names. The layouts equal the GGUF tensors': matrices
-  // [out][in], codebooks [vocab][rank], conv bases [side][tap][hidden].
-  if (!BindSafetensor(f, "candidate_selector.predecessor_codebook",
-                      {vocab, rank}, weights.selector_predecessor, error_msg) ||
-      !BindSafetensor(f, "candidate_selector.successor_codebook", {vocab, rank},
-                      weights.selector_successor, error_msg) ||
-      !BindSafetensor(f, "candidate_selector.hidden_projection.weight",
-                      {rank, hidden}, weights.selector_hidden, error_msg) ||
-      !BindSafetensor(f, "fc.weight",
-                      {hidden, df_cfg.target_layer_ids.size() * hidden},
-                      weights.fc_projection, error_msg) ||
-      !BindSafetensor(f, "hidden_norm.weight", {hidden}, weights.fc_norm,
-                      error_msg) ||
-      !BindSafetensor(f, "norm.weight", {hidden}, weights.output_norm,
-                      error_msg)) {
-    return std::nullopt;
-  }
-  weights.layers.resize(df_cfg.num_layers);
-  for (std::uint32_t i = 0; i < df_cfg.num_layers; ++i) {
-    const std::string prefix = "layers." + std::to_string(i) + ".";
-    auto& layer = weights.layers[i];
-    auto& t = layer.transformer;
-    t.is_full_attention = true;
-    const struct {
-      const char* name;
-      std::vector<std::size_t> shape;
-      models::QwenTensorRef* destination;
-    } bindings[] = {
-        {"input_layernorm.weight", {hidden}, &t.attn_norm},
-        {"self_attn.q_proj.weight", {attention, hidden}, &t.attn_q},
-        {"self_attn.k_proj.weight", {kv, hidden}, &t.attn_k},
-        {"self_attn.v_proj.weight", {kv, hidden}, &t.attn_v},
-        {"self_attn.o_proj.weight", {hidden, attention}, &t.attn_output},
-        {"self_attn.q_norm.weight", {config.head_dim}, &t.attn_q_norm},
-        {"self_attn.k_norm.weight", {config.head_dim}, &t.attn_k_norm},
-        {"post_attention_layernorm.weight", {hidden}, &t.ffn_norm},
-        {"mlp.gate_proj.weight", {intermediate, hidden}, &t.ffn_gate},
-        {"mlp.up_proj.weight", {intermediate, hidden}, &t.ffn_up},
-        {"mlp.down_proj.weight", {hidden, intermediate}, &t.ffn_down},
-        {"attention_conv.base_kernel", conv_base, &layer.attention_conv_base},
-        {"attention_conv.kernel_projection.weight",
-         {dynamic, hidden},
-         &layer.attention_conv_projection},
-        {"mlp_conv.base_kernel", conv_base, &layer.ffn_conv_base},
-        {"mlp_conv.kernel_projection.weight",
-         {dynamic, hidden},
-         &layer.ffn_conv_projection},
-    };
-    for (const auto& binding : bindings) {
-      if (!BindSafetensor(f, prefix + binding.name, binding.shape,
-                          *binding.destination, error_msg))
-        return std::nullopt;
-    }
-  }
-  weights.storage = std::move(file);
+  using namespace core::weights;
+  MappedWeights file;
+  file.LoadShard(tensors_path, {.require_explicit_shape = true,
+                                .f32_bf16_only = true,
+                                .header_limit = 64U << 20U});
+  BindDraftWeights(
+      weights, false,
+      [&](TensorRef& ref, const std::string& name,
+          std::initializer_list<std::size_t> shape, UploadRole) {
+        const auto* tensor = file.store->Find(name);
+        if (!tensor)
+          throw std::runtime_error(
+              "DFlash-2 safetensors lacks the F32/BF16 tensor '" + name + "'");
+        if (!std::ranges::equal(tensor->shape, shape))
+          throw std::runtime_error("DFlash-2 tensor '" + name +
+                                   "' has an unexpected shape");
+        ref = {.data = tensor->data,
+               .type = tensor->dtype == DType::kF32 ? core::GgmlType::kF32
+                                                    : core::GgmlType::kBF16,
+               .num_elements = *tensor->NumElements(),
+               .available_bytes = static_cast<std::size_t>(tensor->byte_count)};
+      });
+  weights.storage = std::move(file.mappings.front());
   return weights;
 } catch (const std::exception& e) {
   SetError(error_msg, e.what());

@@ -15,25 +15,36 @@
 #include <string>
 #include <string_view>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/weights/reencode.hpp"
 #include "src/models/inkling2/dspark_shape.hpp"
 
 namespace gufo::models::inkling2 {
 
 enum class DraftMatrixType { kQ8_0, kBF16 };
 
-/// One layer matrix of the drafter: `blk.N.<suffix>`, `elements` values.
+struct DraftLayerWeights {
+  const float *attn_norm{}, *ffn_norm{}, *q_norm{}, *k_norm{}, *k_ctx_norm{},
+      *ctx_norm{};
+  const void *wq{}, *wk{}, *wv{}, *wo{}, *wg{}, *wu{}, *wd{}, *wk_ctx{},
+      *wv_ctx{};
+};
+
 struct DraftMatrix {
+  const void* DraftLayerWeights::* member;
   std::string_view suffix;
   std::uint64_t input_columns, output_rows;
   std::uint64_t elements = input_columns * output_rows;
 };
 inline constexpr DraftMatrix kDraftMatrices[] = {
-    {"attn_q.weight", 2304, 3072},     {"attn_k.weight", 2304, 1024},
-    {"attn_v.weight", 2304, 1024},     {"attn_output.weight", 3072, 2304},
-    {"ffn_gate.weight", 2304, 9216},   {"ffn_up.weight", 2304, 9216},
-    {"ffn_down.weight", 9216, 2304},   {"attn_k_ctx.weight", 2304, 1024},
-    {"attn_v_ctx.weight", 2304, 1024},
+    {&DraftLayerWeights::wq, "attn_q.weight", 2304, 3072},
+    {&DraftLayerWeights::wk, "attn_k.weight", 2304, 1024},
+    {&DraftLayerWeights::wv, "attn_v.weight", 2304, 1024},
+    {&DraftLayerWeights::wo, "attn_output.weight", 3072, 2304},
+    {&DraftLayerWeights::wg, "ffn_gate.weight", 2304, 9216},
+    {&DraftLayerWeights::wu, "ffn_up.weight", 2304, 9216},
+    {&DraftLayerWeights::wd, "ffn_down.weight", 9216, 2304},
+    {&DraftLayerWeights::wk_ctx, "attn_k_ctx.weight", 2304, 1024},
+    {&DraftLayerWeights::wv_ctx, "attn_v_ctx.weight", 2304, 1024},
 };
 
 /// What the loader knows about a tensor of the file.
@@ -55,7 +66,7 @@ using DraftTensorLookup =
 
 /// Bytes of `n` values (n % 32 == 0) as Q8_0 blocks (2-byte scale + 32 int8).
 [[nodiscard]] constexpr std::uint64_t Q8_0Bytes(std::uint64_t n) {
-  return n / 32 * 34;
+  return core::weights::Q8_0Bytes(1, n);
 }
 /// `n` BF16 values (n % 32 == 0) to ggml Q8_0 blocks, by llama.cpp's
 /// reference rule (quantize_row_q8_0_ref, which llama-quantize applies): per

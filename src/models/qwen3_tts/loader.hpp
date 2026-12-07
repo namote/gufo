@@ -13,30 +13,14 @@
 
 namespace gufo::models::qwen3_tts {
 
-struct MappedRegion {
-  const std::byte* data = nullptr;
-  std::size_t size = 0;
-  // Byte offset of the safetensors payload. Tensor offsets are relative to it,
-  // so a device copy can restore vectorized-load alignment by shifting here.
-  std::size_t payload_offset = 0;
-};
+using core::weights::MappedRegion;
 
 /// Result of loading the model directory. `tensors` payload pointers stay
 /// valid for the lifetime of this struct (mappings are owned by it).
-struct LoadResult {
-  bool ok = false;
+struct LoadResult : core::weights::MappedWeights {
+  bool ok{false};
   std::string error;
   ModelConfig config;
-  std::unique_ptr<TensorStore> store;
-
-  // Owned file mappings; payload pointers in `store` point into these.
-  std::vector<std::shared_ptr<void>> mappings;
-  std::vector<MappedRegion> mapped_regions;
-
-  /// Page-aligned envelopes of the named component's tensors. Payload
-  /// alignment is preserved when these ranges are copied to device memory.
-  [[nodiscard]] std::vector<MappedRegion> RegionsFor(
-      std::string_view prefix) const;
 };
 
 /// Loads a quality-qualified Qwen3-TTS 12.5 Hz 1.7B model directory.

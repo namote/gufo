@@ -10,8 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/weight_upload.hpp"
+#include "src/core/quant/ggml_gemm.hpp"
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/attention/per_query.hpp"
 #include "src/kernels/rocm/convolution/spatial.hpp"
@@ -174,20 +175,19 @@ AudioRuntime::AudioRuntime(const std::string& model_dir, hipStream_t stream)
   for (const auto& expected : ExpectedAudioTensors()) {
     const auto* tensor = loaded.store->Find(expected.name);
     const auto count = *tensor->NumElements();
-    std::vector<float> values(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      std::uint16_t bits;
-      std::memcpy(&bits, tensor->data + i * 2, 2);
-      values[i] = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
-    }
     if (expected.shape.empty()) {
-      a.scalars.emplace(expected.name, values[0]);
+      float scalar;
+      quant::Dequantize(core::GgmlType::kBF16, tensor->data, &scalar, 1);
+      a.scalars.emplace(expected.name, scalar);
     } else {
       auto [it, inserted] = a.weights.try_emplace(
           expected.name, count, core::hip::EmptyAllocation::kAllocate);
       (void)inserted;
-      HIP_CHECK(hipMemcpy(it->second.get(), values.data(),
-                          count * sizeof(float), hipMemcpyHostToDevice));
+      std::string error;
+      if (!gufo::hip::WeightUpload::PutRows(
+              {tensor->data}, core::GgmlType::kBF16, core::GgmlType::kF32, 1,
+              count, it->second.get(), &error))
+        throw std::runtime_error(error);
     }
   }
   std::vector<float> positions(13 * 1024);
@@ -201,8 +201,8 @@ AudioRuntime::AudioRuntime(const std::string& model_dir, hipStream_t stream)
       positions[t * 1024 + d + 512] = std::cos(angle);
     }
   }
-  HIP_CHECK(hipMemcpy(a.positions.get(), positions.data(),
-                      positions.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_CHECK(gufo::hip::WeightUpload::CopyHost(
+      a.positions.get(), positions.data(), positions.size() * sizeof(float)));
 }
 AudioRuntime::~AudioRuntime() = default;
 

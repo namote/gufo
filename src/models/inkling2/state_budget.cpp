@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 
+#include "src/core/text/capacities.hpp"
 #include "src/ext/session_state.hpp"
 
 namespace gufo::models::inkling2 {
@@ -65,13 +66,13 @@ DefaultContext ChooseDefaultContext(const DefaultContextInputs& in) {
     return {in.native_context, "no_host_sample"};
   const std::uint64_t floor =
       in.floor_bytes ? in.floor_bytes : mem::HostFloorBytes(*in.host_total);
-  const std::uint64_t taken =
-      in.weight_bytes + std::uint64_t{in.sessions} * in.fixed_session_bytes +
-      floor;
-  const std::uint64_t room =
-      *in.host_available > taken ? *in.host_available - taken : 0;
+  auto room = core::WeightBudget{in.weight_bytes}.Remaining(*in.host_available);
+  room -= std::min(room, floor);
+  room = in.sessions && in.fixed_session_bytes > room / in.sessions
+             ? 0
+             : room - in.sessions * in.fixed_session_bytes;
   const auto fits = [&](std::uint32_t context) {
-    return std::uint64_t{context} * in.bytes_per_token <= room;
+    return !context || in.bytes_per_token <= room / context;
   };
   if (fits(in.native_context))
     return {in.native_context, "native"};

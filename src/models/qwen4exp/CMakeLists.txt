@@ -12,7 +12,6 @@ add_library(gufo_qwen4exp STATIC
   ngram.cpp
   native_metadata.cpp
   rope_scaling.cpp
-  host_reencode.cpp
   weights.cpp)
 
 target_include_directories(gufo_qwen4exp PUBLIC ${PROJECT_SOURCE_DIR})

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -159,11 +160,19 @@ struct GgufMappedRegion {
   std::size_t data_offset{0};
 };
 
+struct GgufDataLocation {
+  std::uint32_t shard;
+  std::size_t file_offset;
+  std::size_t available_bytes;
+};
+
 struct GgufOpenOptions {
   /// Accept tensors whose storage type or shape core cannot size, such as an
   /// extension's own quantization (Inkling 2's NVFP4), instead of rejecting
   /// the file. Only callers that load such tensors themselves set this.
   bool allow_unsized_tensors{false};
+  /// Preserve the wire representation for GGUF-to-GGUF exporters.
+  bool retain_encoded_metadata{false};
 };
 
 /// Zero-copy, lightweight GGUF binary reader and tensor indexer.
@@ -186,6 +195,19 @@ public:
   [[nodiscard]] static std::unique_ptr<GgufReader> FromMetadata(
       std::vector<std::pair<std::string, GgufMetadataValue>> entries);
 
+  /// Pack native tensor payloads directly in one aligned region and retain
+  /// the typed metadata. Names, shapes, metadata and payload become owned.
+  [[nodiscard]] static std::unique_ptr<GgufReader> FromTensors(
+      const GgufReader& metadata, std::vector<GgufTensorInfo> tensors,
+      const std::function<void(std::size_t, std::span<std::uint8_t>)>& fill);
+
+  using EncodedEntry =
+      std::pair<std::string_view, std::span<const std::uint8_t>>;
+  [[nodiscard]] std::span<const EncodedEntry> EncodedMetadata() const noexcept {
+    return shards_.empty() ? std::span<const EncodedEntry>(encoded_metadata_)
+                           : shards_.front()->EncodedMetadata();
+  }
+
   /// Parses a GGUF file from an existing in-memory buffer without file mapping.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenMemory(
       const void* data, std::size_t size, std::string* error_msg = nullptr,
@@ -204,6 +226,8 @@ public:
   /// Returns the contiguous backing pointer for single-file readers only.
   [[nodiscard]] const void* GetData() const noexcept { return data_; }
   [[nodiscard]] std::size_t GetSize() const noexcept { return size_; }
+  [[nodiscard]] std::optional<GgufDataLocation> LocateData(
+      const void* data) const noexcept;
   [[nodiscard]] std::span<const GgufMappedRegion> GetMappedRegions()
       const noexcept {
     return mapped_regions_;
@@ -275,6 +299,8 @@ private:
   std::unordered_map<std::string_view, std::size_t> tensor_index_;
   std::vector<GgufMappedRegion> mapped_regions_;
   std::vector<std::unique_ptr<GgufReader>> shards_;
+  std::vector<EncodedEntry> encoded_metadata_;
+  std::vector<std::uint8_t> owned_data_;
   std::deque<std::string> owned_metadata_;
 };
 

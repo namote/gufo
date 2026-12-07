@@ -12,160 +12,17 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/matrix_upload.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/host_convert.hpp"
+#include "src/models/qwen/dflash_weight_map.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 
 namespace gufo::hip {
 namespace {
-
-constexpr std::size_t kPackChunkBytes = 8ULL << 20;
-
-[[nodiscard]] const void* QuantizedRow(const models::QwenTensorRef& tensor,
-                                       std::size_t row,
-                                       std::size_t columns) noexcept {
-  const std::size_t row_bytes = quant::QuantizedRowBytes(tensor.type, columns);
-  if (row_bytes == 0) {
-    return nullptr;
-  }
-  return static_cast<const std::uint8_t*>(tensor.data) + (row * row_bytes);
-}
-
-void ReadMatrixRow(const models::QwenTensorRef& tensor, std::size_t row,
-                   std::size_t columns, float* output) {
-  if (tensor.type == core::GgmlType::kF32) {
-    const auto* source =
-        static_cast<const float*>(tensor.data) + (row * columns);
-    std::copy_n(source, columns, output);
-    return;
-  }
-  if (tensor.type == core::GgmlType::kBF16) {
-    const std::size_t offset = row * columns;
-    for (std::size_t column = 0; column < columns; ++column) {
-      const auto bits =
-          static_cast<const std::uint16_t*>(tensor.data)[offset + column];
-      output[column] = quant::Bf16ToFloat(bits);
-    }
-    return;
-  }
-
-  const void* source = QuantizedRow(tensor, row, columns);
-  if (source == nullptr) {
-    throw std::runtime_error("unsupported DFlash matrix quantization");
-  }
-  if (!quant::SupportsBlockDot(tensor.type))
-    throw std::runtime_error("unsupported DFlash tensor format for packing");
-  quant::Dequantize(tensor.type, source, output, columns);
-}
-
-void CopyToDevice(void* destination, const void* source, std::size_t bytes) {
-  const auto error =
-      hipMemcpy(destination, source, bytes, hipMemcpyHostToDevice);
-  if (error != hipSuccess) {
-    throw std::runtime_error(std::string("DFlash hipMemcpy failed: ") +
-                             hipGetErrorString(error));
-  }
-}
-
-models::QwenTensorRef CopyVectorF32(const models::QwenTensorRef& source,
-                                    std::size_t elements,
-                                    std::vector<void*>& allocations,
-                                    std::size_t& packed_bytes) {
-  if (source.empty() || elements == 0) {
-    return {};
-  }
-  std::vector<float> host(elements);
-  for (std::size_t index = 0; index < elements; ++index) {
-    host[index] = source.Get(index);
-  }
-  const std::size_t bytes = elements * sizeof(float);
-  void* device = detail::AllocateDevice(bytes);
-  allocations.push_back(device);
-  CopyToDevice(device, host.data(), bytes);
-  packed_bytes += bytes;
-  return {
-      .data = device,
-      .type = core::GgmlType::kF32,
-      .num_elements = elements,
-  };
-}
-
-models::QwenTensorRef PackMatrixBf16(const models::QwenTensorRef& source,
-                                     std::size_t rows, std::size_t columns,
-                                     std::vector<void*>& allocations,
-                                     std::size_t& packed_bytes) {
-  if (source.empty() || rows == 0 || columns == 0) {
-    return {};
-  }
-  const std::size_t total_elements = rows * columns;
-  const std::size_t total_bytes = total_elements * sizeof(std::uint16_t);
-  void* device = detail::AllocateDevice(total_bytes);
-  allocations.push_back(device);
-
-  if (source.type == core::GgmlType::kBF16) {
-    CopyToDevice(device, source.data, total_bytes);
-    packed_bytes += total_bytes;
-    return {.data = device,
-            .type = core::GgmlType::kBF16,
-            .num_elements = total_elements};
-  }
-
-  const std::size_t chunk_rows = std::min(
-      rows, std::max<std::size_t>(
-                1, kPackChunkBytes / (columns * sizeof(std::uint16_t))));
-  std::vector<float> float_rows(chunk_rows * columns);
-  std::vector<std::uint16_t> bf16_rows(chunk_rows * columns);
-  for (std::size_t start = 0; start < rows; start += chunk_rows) {
-    const std::size_t count = std::min(chunk_rows, rows - start);
-    for (std::size_t local_row = 0; local_row < count; ++local_row) {
-      ReadMatrixRow(source, start + local_row, columns,
-                    float_rows.data() + (local_row * columns));
-    }
-    const std::size_t chunk_elements = count * columns;
-    for (std::size_t index = 0; index < chunk_elements; ++index) {
-      bf16_rows[index] = quant::FloatToBf16Rne(float_rows[index]);
-    }
-    CopyToDevice(static_cast<std::uint8_t*>(device) +
-                     (start * columns * sizeof(std::uint16_t)),
-                 bf16_rows.data(), chunk_elements * sizeof(std::uint16_t));
-  }
-
-  packed_bytes += total_bytes;
-  return {
-      .data = device,
-      .type = core::GgmlType::kBF16,
-      .num_elements = total_elements,
-  };
-}
-
-models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
-                                      std::size_t rows, std::size_t columns,
-                                      std::vector<void*>& allocations,
-                                      std::size_t& packed_bytes) {
-  // Keep the quantized formats accepted by the DFlash loader packed: draft
-  // matrices are read on every speculation step.
-  if (!quant::SupportsBlockDot(source.type)) {
-    return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
-  }
-
-  const std::size_t row_bytes = quant::QuantizedRowBytes(source.type, columns);
-  if (source.empty() || rows == 0 || columns == 0 || row_bytes == 0) {
-    return {};
-  }
-  const std::size_t total_bytes = rows * row_bytes;
-  void* device = detail::AllocateDevice(total_bytes);
-  allocations.push_back(device);
-  CopyToDevice(device, source.data, total_bytes);
-  packed_bytes += total_bytes;
-  return {
-      .data = device,
-      .type = source.type,
-      .num_elements = rows * columns,
-  };
-}
 
 /// Builds the draft-private Q8_0 LM head. Halves the largest read in the draft
 /// graph; cannot affect an emitted token because the verifier keeps the BF16
@@ -194,80 +51,20 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
 void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
                        std::vector<void*>& allocations,
                        std::size_t& packed_bytes) {
-  const auto& cfg = weights.config;
-  const auto& df_cfg = weights.dflash_config;
-  const std::size_t hidden = cfg.hidden_size;
-  const std::size_t intermediate = cfg.intermediate_size;
-  const std::size_t attention = cfg.AttentionSize();
-  const std::size_t kv =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
-
-  // Feature Fusion Encoder
-  weights.fc_norm =
-      CopyVectorF32(weights.fc_norm, hidden, allocations, packed_bytes);
-  weights.fc_projection = PackMatrixBf16(weights.fc_projection, hidden,
-                                         enc_in_dim, allocations, packed_bytes);
-
-  weights.output_norm =
-      CopyVectorF32(weights.output_norm, hidden, allocations, packed_bytes);
-
-  // Candidate selector.
-  weights.selector_predecessor =
-      PackMatrixBf16(weights.selector_predecessor, cfg.vocab_size,
-                     df_cfg.selector_rank, allocations, packed_bytes);
-  weights.selector_successor =
-      PackMatrixBf16(weights.selector_successor, cfg.vocab_size,
-                     df_cfg.selector_rank, allocations, packed_bytes);
-  weights.selector_hidden =
-      PackBlockMatrix(weights.selector_hidden, df_cfg.selector_rank, hidden,
-                      allocations, packed_bytes);
-
-  // Draft Transformer Layers
-  for (std::size_t i = 0; i < weights.layers.size(); ++i) {
-    auto& layer = weights.layers[i];
-    auto& transformer = layer.transformer;
-    transformer.attn_norm =
-        CopyVectorF32(transformer.attn_norm, hidden, allocations, packed_bytes);
-    transformer.attn_q = PackBlockMatrix(transformer.attn_q, attention, hidden,
-                                         allocations, packed_bytes);
-    // Prompt target-feature injection projects a full context through K/V
-    // with the dense batched GEMM path, so these two matrices retain BF16
-    // storage even when the draft artifact is Q8_0.
-    transformer.attn_k = PackMatrixBf16(transformer.attn_k, kv, hidden,
-                                        allocations, packed_bytes);
-    transformer.attn_v = PackMatrixBf16(transformer.attn_v, kv, hidden,
-                                        allocations, packed_bytes);
-    transformer.attn_output = PackBlockMatrix(
-        transformer.attn_output, hidden, attention, allocations, packed_bytes);
-    transformer.attn_q_norm = CopyVectorF32(
-        transformer.attn_q_norm, cfg.head_dim, allocations, packed_bytes);
-    transformer.attn_k_norm = CopyVectorF32(
-        transformer.attn_k_norm, cfg.head_dim, allocations, packed_bytes);
-    transformer.ffn_norm =
-        CopyVectorF32(transformer.ffn_norm, hidden, allocations, packed_bytes);
-    transformer.ffn_gate = PackBlockMatrix(transformer.ffn_gate, intermediate,
-                                           hidden, allocations, packed_bytes);
-    transformer.ffn_up = PackBlockMatrix(transformer.ffn_up, intermediate,
-                                         hidden, allocations, packed_bytes);
-    transformer.ffn_down = PackBlockMatrix(
-        transformer.ffn_down, hidden, intermediate, allocations, packed_bytes);
-
-    const std::size_t groups = hidden / df_cfg.conv_group_size;
-    const std::size_t dynamic_size = 2U * df_cfg.conv_kernel_size * groups;
-    layer.attention_conv_base = CopyVectorF32(
-        layer.attention_conv_base, hidden * df_cfg.conv_kernel_size * 2U,
-        allocations, packed_bytes);
-    layer.ffn_conv_base = CopyVectorF32(layer.ffn_conv_base,
-                                        hidden * df_cfg.conv_kernel_size * 2U,
-                                        allocations, packed_bytes);
-    layer.attention_conv_projection =
-        PackBlockMatrix(layer.attention_conv_projection, dynamic_size, hidden,
-                        allocations, packed_bytes);
-    layer.ffn_conv_projection =
-        PackBlockMatrix(layer.ffn_conv_projection, dynamic_size, hidden,
-                        allocations, packed_bytes);
-  }
+  std::string error;
+  MatrixUpload upload{nullptr, nullptr, allocations, packed_bytes, &error, 0};
+  speculative::BindDraftWeights(
+      weights, true,
+      [&](models::QwenTensorRef& tensor, const std::string& name,
+          std::initializer_list<std::size_t> shape,
+          core::weights::UploadRole role) {
+        const auto columns = role == core::weights::UploadRole::kWidenBf16
+                                 ? tensor.num_elements
+                                 : *(shape.end() - 1);
+        upload.Bind(tensor, name, columns, role);
+        if (!upload.ok)
+          throw std::runtime_error(error);
+      });
 }
 
 }  // namespace

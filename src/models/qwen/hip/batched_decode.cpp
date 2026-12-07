@@ -83,25 +83,7 @@ struct QwenGpuExecutor::BatchFrame {
       unsigned(std::size_t{rows} * 2 * stride * sizeof(float) <=
                s.decode.weight_bf16.size_bytes()) *
           ControlRows;
-  std::array<float*, RowCount> buffers{
-      s.decode.hidden.data(),
-      s.decode.normed.data(),
-      s.ssm.qkv.data(),
-      s.attention.q.data(),
-      s.attention.k.data(),
-      s.attention.v.data(),
-      s.ssm.gate.data(),
-      s.ssm.alpha.data(),
-      s.ssm.beta.data(),
-      s.ssm.out.data(),
-      s.attention.output.data(),
-      s.ffn.gate.data(),
-      s.ffn.up.data(),
-      s.ffn.activation.data(),
-      s.ffn.out.data(),
-      reinterpret_cast<float*>(s.decode.weight_bf16.data()),
-      logits,
-      nullptr};
+  families::decoder::binding::RowBuffers buffers = BindRows(s, logits);
   const models::QwenLayerWeights& l() const { return weights.layers[layer]; }
   float* read(const Op& op, unsigned i = 0) const {
     return buffers[op.reads[i].index];

@@ -5,6 +5,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "src/core/hip/weight_upload.hpp"
+
 namespace gufo::adapt {
 namespace {
 namespace lora = kernels::rocm::adapt;
@@ -62,7 +64,8 @@ std::unique_ptr<const LoraDevice> LoraDevice::Upload(
       return nullptr;
     }
     device->allocations_.push_back(core::hip::DeviceBuffer<>::Adopt(p, bytes));
-    if (hipMemcpy(p, src, bytes, hipMemcpyHostToDevice) != hipSuccess) {
+    device->capacities_.weights.Add(bytes);
+    if (hip::WeightUpload::CopyHost(p, src, bytes) != hipSuccess) {
       Fail(error, what + ": LoRA upload failed");
       return nullptr;
     }

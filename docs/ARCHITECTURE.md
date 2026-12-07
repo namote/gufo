@@ -71,7 +71,12 @@ A model directory holds four things and nothing else:
    `src/core/config_fields.hpp`. JSON and GGUF readers bind those fields to
    model defaults, check required values and reject unknown architecture keys.
    The model declares its extensions and layer topology constraints.
-2. **Weight map**: tensor name to role, stored format to upload format.
+2. **Weight map**: logical fields, tensor names, dimensions and kernel roles.
+   The GGUF and safetensors readers own the storage. Shared binders validate
+   names, axes and encoded extents. `core/weights` selects the resident
+   format by role. `core/hip` places rows, packed EXL3 descriptors and mapped
+   regions and accounts for their allocation in bytes. Target and draft
+   models supply their maps and any checkpoint-specific transformations.
 3. **Layer graph**: a pure function from config to the op list of one pass
    (section 3), built from family and runtime blocks.
 4. **Numerics, only where the math differs**: an op no other model has (for

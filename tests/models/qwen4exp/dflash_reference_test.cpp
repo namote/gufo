@@ -422,19 +422,25 @@ void TestForward(const QwenDFlashWeights& weights) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool loader_only =
+      argc == 2 && std::string_view(argv[1]) == "--loader-only";
+  if (argc != 1 && !loader_only)
+    return 2;
   const auto root =
       fs::temp_directory_path() /
       ("gufo-dflash2-reference-" + std::to_string(std::random_device{}()));
   const auto tensors = MakeTensors();
   TestLoader(root, tensors);
-  std::string error;
-  const auto weights =
-      QwenDFlashWeights::LoadFromSafetensors(root / "ok", &error);
-  if (weights)
-    TestForward(*weights);
-  else
-    Expect(false, "tiny checkpoint loads for the forward: " + error);
+  if (!loader_only) {
+    std::string error;
+    const auto weights =
+        QwenDFlashWeights::LoadFromSafetensors(root / "ok", &error);
+    if (weights)
+      TestForward(*weights);
+    else
+      Expect(false, "tiny checkpoint loads for the forward: " + error);
+  }
   std::error_code ec;
   fs::remove_all(root, ec);
   if (failures != 0) {

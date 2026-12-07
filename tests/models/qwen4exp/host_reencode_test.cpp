@@ -2,8 +2,6 @@
 // within the documented per-block bound, the parallel driver equals the serial
 // one, and the F16 rounding helper is right.
 
-#include "src/models/qwen4exp/host_reencode.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,8 +10,9 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/weights/reencode.hpp"
 
-namespace q = gufo::models::qwen4exp;
+namespace q = gufo::core::weights;
 namespace quant = gufo::quant;
 using gufo::core::GgmlType;
 

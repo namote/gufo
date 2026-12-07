@@ -222,7 +222,9 @@ public:
   ~Engine();
 
   [[nodiscard]] const Inkling2Config& config() const { return weights_.config; }
-  [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
+  [[nodiscard]] std::size_t weight_bytes() const {
+    return capacities_.weights.bytes;
+  }
   /// Dense matrices quantized from BF16 to Q8_0 at load (0 unless
   /// DensePrecision::kQ8_0 found BF16 ones). They change the model's
   /// numerics, so the cache identity names them.
@@ -489,7 +491,6 @@ private:
   std::unique_ptr<Impl> impl_;
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
-  std::size_t weight_bytes_ = 0;
   std::size_t dense_q8_tensors_ = 0;
   core::Capacities capacities_{};
   bool configured_batch_{};

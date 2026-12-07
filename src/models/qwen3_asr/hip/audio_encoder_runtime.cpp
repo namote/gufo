@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/tensor_group.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/models/qwen3_asr/hip/audio_ops.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
@@ -65,31 +65,12 @@ void RequireHipblas(hipblasStatus_t status, std::string_view operation) {
 
 using core::hip::DeviceBuffer;
 
-const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
-                            std::span<const std::uint64_t> shape) {
-  const Tensor* tensor = store.Find(name);
-  if (tensor == nullptr || tensor->dtype != DType::kBF16 ||
-      !std::ranges::equal(tensor->shape, shape)) {
-    throw std::runtime_error("unexpected Qwen3-ASR tensor: " +
-                             std::string(name));
-  }
-  return *tensor;
-}
-
 DeviceBuffer<hip_bfloat16> UploadBfloat16Async(
     const TensorStore& store, std::string_view name,
     std::span<const std::uint64_t> shape, hipStream_t stream) {
-  const Tensor& tensor = RequireTensor(store, name, shape);
-  const auto elements = tensor.NumElements();
-  if (!elements.has_value()) {
-    throw std::runtime_error("invalid Qwen3-ASR tensor size: " +
-                             std::string(name));
-  }
-  DeviceBuffer<hip_bfloat16> result(*elements);
-  RequireHip(hipMemcpyAsync(result.get(), tensor.data, tensor.byte_count,
-                            hipMemcpyHostToDevice, stream),
-             "hipMemcpyAsync Qwen3-ASR weight");
-  return result;
+  const Tensor& tensor = store.Require(name, DType::kBF16, shape);
+  return gufo::hip::UploadTensorGroup<DeviceBuffer<hip_bfloat16>>({&tensor},
+                                                                  stream);
 }
 
 std::string LayerName(std::size_t layer, std::string_view suffix) {

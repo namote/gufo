@@ -14,6 +14,7 @@
 
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/tensor_group.hpp"
 #include "src/models/embedding_gemma2/batch_scheduler.hpp"
 #include "src/models/embedding_gemma2/hip/audio_runtime.hpp"
 #include "src/models/embedding_gemma2/hip/blas.hpp"
@@ -34,7 +35,7 @@ public:
   explicit DeviceBuffer(std::size_t bytes)
       : Storage(bytes, core::hip::EmptyAllocation::kAllocate) {}
   void Upload(std::size_t offset, const void* host, std::size_t bytes) const {
-    HIP_CHECK(hipMemcpy(get() + offset, host, bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(gufo::hip::WeightUpload::CopyHost(get() + offset, host, bytes));
   }
 
   /// Queues the copy on `stream`, ordered with the kernels that read it. The
@@ -45,24 +46,6 @@ public:
                              stream));
   }
 };
-
-/// Concatenates BF16 tensors row-wise into one device buffer. The tensors
-/// must share a column count.
-DeviceBuffer UploadConcatenated(const TensorStore& store,
-                                const std::vector<std::string>& names) {
-  std::size_t total = 0;
-  for (const std::string& name : names) {
-    total += store.Find(name)->byte_count;
-  }
-  DeviceBuffer buffer(total);
-  std::size_t offset = 0;
-  for (const std::string& name : names) {
-    const Tensor* tensor = store.Find(name);
-    buffer.Upload(offset, tensor->data, tensor->byte_count);
-    offset += tensor->byte_count;
-  }
-  return buffer;
-}
 
 /// Rows per chunk when a GEMM and its consumer run back to back. Chunking
 /// bounds the float32 scratch. Unchunked, the gate/up buffer for 8,192 tokens
@@ -197,10 +180,7 @@ void EncoderRuntime::Impl::Upload() {
   const TensorStore& store = *loaded.store;
   const std::string prefix = kTextTensorPrefix;
   const auto upload = [&](const std::string& name) {
-    const Tensor* tensor = store.Find(name);
-    DeviceBuffer buffer(tensor->byte_count);
-    buffer.Upload(0, tensor->data, tensor->byte_count);
-    return buffer;
+    return gufo::hip::UploadTensorGroup<DeviceBuffer>({store.Find(name)});
   };
   embed_table = upload(prefix + "embed_tokens.weight");
   final_norm = upload(prefix + "norm.weight");
@@ -226,14 +206,16 @@ void EncoderRuntime::Impl::Upload() {
     layer.post_feedforward_norm =
         upload(p + "post_feedforward_layernorm.weight");
     layer.layer_scalar = upload(p + "layer_scalar");
-    layer.qkv = UploadConcatenated(
-        store, {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
-                p + "self_attn.v_proj.weight"});
+    layer.qkv = gufo::hip::UploadTensorGroup<DeviceBuffer>(
+        {store.Find(p + "self_attn.q_proj.weight"),
+         store.Find(p + "self_attn.k_proj.weight"),
+         store.Find(p + "self_attn.v_proj.weight")});
     layer.output = upload(p + "self_attn.o_proj.weight");
     layer.query_norm = upload(p + "self_attn.q_norm.weight");
     layer.key_norm = upload(p + "self_attn.k_norm.weight");
-    layer.gate_up = UploadConcatenated(
-        store, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+    layer.gate_up = gufo::hip::UploadTensorGroup<DeviceBuffer>(
+        {store.Find(p + "mlp.gate_proj.weight"),
+         store.Find(p + "mlp.up_proj.weight")});
     layer.down = upload(p + "mlp.down_proj.weight");
     layer.ple_gate = upload(p + "ple_block.per_layer_input_gate.weight");
     layer.ple_projection = upload(p + "ple_block.per_layer_projection.weight");
@@ -253,10 +235,8 @@ void EncoderRuntime::Impl::LoadVision() {
     throw std::runtime_error(weights.error);
   auto candidate = std::make_unique<Vision>();
   const auto upload = [&](const std::string& name) {
-    const auto* tensor = weights.store->Find(name);
-    DeviceBuffer buffer(tensor->byte_count);
-    buffer.Upload(0, tensor->data, tensor->byte_count);
-    return buffer;
+    return gufo::hip::UploadTensorGroup<DeviceBuffer>(
+        {weights.store->Find(name)});
   };
   candidate->input = upload("vision_tower.patch_embedder.input_proj.weight");
   candidate->position_table =
@@ -272,16 +252,16 @@ void EncoderRuntime::Impl::LoadVision() {
     layer.pre_feedforward_norm = upload(p + "pre_feedforward_layernorm.weight");
     layer.post_feedforward_norm =
         upload(p + "post_feedforward_layernorm.weight");
-    layer.qkv = UploadConcatenated(*weights.store,
-                                   {p + "self_attn.q_proj.linear.weight",
-                                    p + "self_attn.k_proj.linear.weight",
-                                    p + "self_attn.v_proj.linear.weight"});
+    layer.qkv = gufo::hip::UploadTensorGroup<DeviceBuffer>(
+        {weights.store->Find(p + "self_attn.q_proj.linear.weight"),
+         weights.store->Find(p + "self_attn.k_proj.linear.weight"),
+         weights.store->Find(p + "self_attn.v_proj.linear.weight")});
     layer.output = upload(p + "self_attn.o_proj.linear.weight");
     layer.query_norm = upload(p + "self_attn.q_norm.weight");
     layer.key_norm = upload(p + "self_attn.k_norm.weight");
-    layer.gate_up = UploadConcatenated(
-        *weights.store,
-        {p + "mlp.gate_proj.linear.weight", p + "mlp.up_proj.linear.weight"});
+    layer.gate_up = gufo::hip::UploadTensorGroup<DeviceBuffer>(
+        {weights.store->Find(p + "mlp.gate_proj.linear.weight"),
+         weights.store->Find(p + "mlp.up_proj.linear.weight")});
     layer.down = upload(p + "mlp.down_proj.linear.weight");
   }
   constexpr std::size_t n = 2520, h = 768;

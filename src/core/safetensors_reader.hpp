@@ -1,10 +1,12 @@
 #ifndef GUFO_CORE_SAFETENSORS_READER_HPP_
 #define GUFO_CORE_SAFETENSORS_READER_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,7 +33,8 @@ struct SafetensorsReader {
       return begin <= end && end <= payload_size;
     }
 
-    std::optional<std::uint64_t> Elements() const noexcept {
+    static std::optional<std::uint64_t> ElementCount(
+        std::span<const std::uint64_t> shape) noexcept {
       std::uint64_t count = 1;
       for (const auto dimension : shape) {
         if (dimension && count > UINT64_MAX / dimension)
@@ -39,6 +42,10 @@ struct SafetensorsReader {
         count *= dimension;
       }
       return count;
+    }
+
+    std::optional<std::uint64_t> Elements() const noexcept {
+      return ElementCount(shape);
     }
 
     bool MatchesBytes(std::uint64_t element_bytes) const noexcept {
@@ -99,6 +106,39 @@ struct SafetensorsReader {
   /// shape as scalar and invalid integer values as zero.
   static std::optional<Tensor> DecodeOrScalar(const json::Value& entry) {
     return Decode(entry, [](const auto& v) { return v.as_size(); }, true);
+  }
+
+  // A strict shard validates every dense tensor and excludes overlapping
+  // ranges. Packed shards also account for every payload byte.
+  enum class Coverage { kDisjoint, kPacked };
+  template<class Integer, class Format, class Bind>
+  void VisitDense(Coverage coverage, Integer integer, Format format,
+                  Bind bind) const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (const auto& [name, entry] : header.members()) {
+      if (name == "__metadata__")
+        continue;
+      auto layout = Decode(entry, integer);
+      if (!layout)
+        throw std::runtime_error("invalid tensor layout " + name);
+      const auto [dtype, width] = format(layout->dtype);
+      if (layout->begin == layout->end || !layout->InBounds(payload_size) ||
+          !layout->MatchesBytes(width))
+        throw std::runtime_error("invalid tensor extent " + name);
+      ranges.emplace_back(layout->begin, layout->end);
+      bind(name, dtype, std::move(*layout));
+    }
+    std::ranges::sort(ranges);
+    std::uint64_t end = 0;
+    for (const auto& [begin, next] : ranges) {
+      if (begin < end)
+        throw std::runtime_error("overlapping safetensors payloads");
+      if (coverage == Coverage::kPacked && begin != end)
+        throw std::runtime_error("noncontiguous safetensors payload");
+      end = next;
+    }
+    if (coverage == Coverage::kPacked && end != payload_size)
+      throw std::runtime_error("unexpected safetensors data");
   }
 
 private:

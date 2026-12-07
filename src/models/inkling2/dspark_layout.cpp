@@ -1,16 +1,17 @@
 #include "src/models/inkling2/dspark_layout.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <system_error>
 #include <thread>
-#include <vector>
 
-#include "src/core/quant/host_convert.hpp"
+#include "src/core/weights/encoding.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
+
+bool DraftFormat(core::GgmlType type) {
+  return core::weights::UploadAccepts(
+      core::weights::UploadRole::kRequantizeBf16, type);
+}
 
 bool Fail(std::string* why, std::string message) {
   if (why != nullptr)
@@ -38,8 +39,7 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
                       std::to_string(m.input_columns) + " values)");
         return std::nullopt;
       }
-      if (t->type != core::GgmlType::kQ8_0 &&
-          t->type != core::GgmlType::kBF16) {
+      if (!DraftFormat(t->type)) {
         Fail(why, name + " is " + std::string(core::ToString(t->type)) +
                       ", expected Q8_0 or BF16");
         return std::nullopt;
@@ -73,48 +73,25 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
 
 void QuantizeBf16ToQ8_0(const std::uint16_t* src, std::uint64_t n,
                         std::uint8_t* dst) {
-  for (std::uint64_t b = 0; b < n / 32; ++b) {
-    float x[32];
-    for (int j = 0; j < 32; ++j)
-      x[j] = quant::Bf16ToFloat(src[b * 32 + j]);
-    quant::EncodeQ8_0BlockRef(x, dst + b * 34);
-  }
+  core::weights::EncodeRowsQ8_0(core::GgmlType::kBF16,
+                                reinterpret_cast<const std::uint8_t*>(src), 64,
+                                n / 32, 32, dst);
 }
 
 void QuantizeBf16ToQ8_0Parallel(const std::uint16_t* src, std::uint64_t n,
                                 std::uint8_t* dst) {
-  const std::uint64_t blocks = n / 32;
-  const unsigned nt = static_cast<unsigned>(std::clamp<std::uint64_t>(
-      std::min<std::uint64_t>(std::thread::hardware_concurrency(), blocks), 1,
-      16));
-  const auto slice = [&](unsigned i) {
-    const std::uint64_t b0 = blocks * i / nt, b1 = blocks * (i + 1) / nt;
-    QuantizeBf16ToQ8_0(src + b0 * 32, (b1 - b0) * 32, dst + b0 * 34);
-  };
-  std::vector<std::thread> pool;
-  pool.reserve(nt);
-  unsigned started = 0;
-  try {
-    for (; started + 1 < nt; ++started)
-      pool.emplace_back(slice, started);
-  } catch (const std::system_error&) {
-    // no more threads: this one quantizes the slices not started
-  }
-  for (unsigned i = started; i < nt; ++i)
-    slice(i);
-  for (auto& th : pool)
-    th.join();
+  core::weights::EncodeRowsQ8_0Parallel(
+      core::GgmlType::kBF16, reinterpret_cast<const std::uint8_t*>(src), 64,
+      n / 32, 32, dst,
+      std::clamp(std::thread::hardware_concurrency(), 1U, 16U));
 }
 
 bool DraftTargetSupported(core::GgmlType token_embd, core::GgmlType output,
                           std::string* why) {
-  const auto ok = [](core::GgmlType t) {
-    return t == core::GgmlType::kQ8_0 || t == core::GgmlType::kBF16;
-  };
-  if (!ok(token_embd))
+  if (!DraftFormat(token_embd))
     return Fail(why, "DSpark needs a Q8_0 or BF16 token embedding, not " +
                          std::string(core::ToString(token_embd)));
-  if (!ok(output))
+  if (!DraftFormat(output))
     return Fail(why, "DSpark needs a Q8_0 or BF16 LM head, not " +
                          std::string(core::ToString(output)));
   return true;

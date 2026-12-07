@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -712,9 +713,55 @@ void TestMappedPrefetch() {
   close(fd);
 }
 
+void TestNativeTensorStorage() {
+  using namespace gufo::core;
+  GgufBuilder source;
+  source.AddMetadataString("first", "value");
+  source.AddMetadataUint32("second", 42);
+  auto encoded = source.Build(0);
+  std::string error;
+  auto wire = GgufReader::OpenMemory(encoded.data(), encoded.size(), &error,
+                                     {.retain_encoded_metadata = true});
+  Expect(wire && wire->EncodedMetadata().size() == 2,
+         "retained GGUF wire entries");
+  auto offset = std::size_t{24};
+  for (const auto& [key, bytes] : wire->EncodedMetadata()) {
+    Expect(bytes.data() == encoded.data() + offset &&
+               (key == "first" || key == "second"),
+           "retained entries preserve original file ordering and bytes");
+    offset += bytes.size();
+  }
+  std::string label = "weight";
+  auto meta =
+      GgufReader::FromMetadata({{"label", {GgufValueType::kString, label}}});
+  auto native = GgufReader::FromTensors(
+      *meta, {{label, {3, 2}, GgmlType::kF32}, {"scale", {1}, GgmlType::kF32}},
+      [](std::size_t i, std::span<std::uint8_t> out) {
+        std::ranges::fill(out, static_cast<std::uint8_t>(i + 1));
+      });
+  meta.reset();
+  label.clear();
+  auto moved = std::move(*native);
+  native.reset();
+  const auto* matrix = moved.FindTensor("weight");
+  const auto* scale = moved.FindTensor("scale");
+  Expect(moved.GetMetadataString("label") == "weight" && matrix && scale,
+         "typed metadata and tensor names survive move");
+  Expect(matrix->dimensions == std::vector<std::uint64_t>{3, 2} &&
+             matrix->size_bytes == 24 && scale->offset == 32 &&
+             moved.GetSize() == 64,
+         "aligned native tensor placement");
+  const auto location = moved.LocateData(scale->data);
+  Expect(location && location->file_offset == 32 &&
+             location->available_bytes == 32 &&
+             *static_cast<const std::uint8_t*>(scale->data) == 2,
+         "native region owns the payload");
+}
+
 }  // namespace
 
 int main() {
+  TestNativeTensorStorage();
   TestMappedPrefetch();
   TestIntegerRoutingTensor();
   TestVisionMetadataArrays();

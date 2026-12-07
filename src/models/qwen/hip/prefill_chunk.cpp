@@ -57,6 +57,7 @@ struct PromptCall {
   QwenFfnScratch workspace;
   PromptRules rules;
   families::decoder::MixerOperands term_ports;
+  families::decoder::binding::RowBuffers buffers;
   const ModelConfig& c = weights.config;
   const unsigned h = c.hidden_size, m = c.intermediate_size;
   hipStream_t stream = a.stream;
@@ -81,15 +82,20 @@ struct PromptCall {
     auto r = static_cast<TextMatrix>(op.shape.range);
     const auto role = r == WdPacked ? Wd : r;
     const unsigned offset = (role == Wo || role >= Wg) ? first : 0;
-    const auto ports =
-        BindMatrix(w(), a, role, std::size_t{offset} * op.shape.inner);
+    const auto [x, y] =
+        BindRows(buffers, role, std::size_t{offset} * op.shape.inner);
     void* packed =
         r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_bf16;
     void* quant =
         r == WdPacked ? static_cast<void*>(a.d_ffn_up) : a.d_scratch_q8_act;
-    return {ports.weight,  ports.input,  packed,
-            quant,         ports.output, a.d_hidden + std::size_t{offset} * h,
-            rows - offset, offset};
+    return {w().*text_matrices[role],
+            x,
+            packed,
+            quant,
+            y,
+            a.d_hidden + std::size_t{offset} * h,
+            rows - offset,
+            offset};
   }
   float* last() const { return a.d_hidden + std::size_t(rows - 1) * h; }
   void half_gemm(const BoundLaunch& op) {
@@ -575,7 +581,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                    carry.prefill,
                    attention_workspace,
                    programs.rules,
-                   BindMixerOperands(weights_.config, scratch)};
+                   BindMixerOperands(weights_.config, scratch),
+                   BindRows(scratch)};
   auto run = [&](const TextProgram& program) {
     if (!ExecutePlan(program, &frame))
       throw std::runtime_error("prompt launch failed");

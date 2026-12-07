@@ -15,13 +15,10 @@ namespace gufo::models::embedding_gemma2 {
 /// and audio towers share the file; unused towers are not uploaded.
 inline constexpr const char* kTextTensorPrefix = "language_model.";
 
-struct LoadResult {
+struct LoadResult : core::weights::MappedWeights {
   bool ok{false};
   std::string error;
   ModelConfig config;
-  std::unique_ptr<TensorStore> store;
-  /// Keeps the memory-mapped checkpoint alive while tensors point into it.
-  std::vector<std::shared_ptr<void>> mappings;
 };
 
 /// Maps and validates the text backbone and, when requested, the vision

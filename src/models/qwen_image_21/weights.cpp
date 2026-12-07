@@ -9,8 +9,8 @@
 
 #include "src/core/config_schema.hpp"
 #include "src/core/mapped_prefetch.hpp"
+#include "src/core/mapped_safetensors.hpp"
 #include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors_reader.hpp"
 #include "src/families/qwen/vision/config.hpp"
 
 namespace gufo::models::qwen_image_21 {
@@ -156,61 +156,39 @@ Weights::Weights(const std::filesystem::path& root) {
 
 void Weights::Load(const std::filesystem::path& path,
                    const std::string& prefix) {
-  std::string open_error;
-  auto mapped = platform::RawMappedFile::OpenShared(
-      path, platform::MapHint::kNone, &open_error);
-  if (!mapped || mapped->size < 8)
-    throw std::runtime_error(open_error.empty()
-                                 ? "invalid safetensors file " + path.string()
-                                 : "cannot open " + path.string() + ": " +
-                                       open_error);
-  const auto size = mapped->size;
-  const auto* data = static_cast<const std::byte*>(mapped->data);
-  const auto reader = core::SafetensorsReader::Read(data, size, 32U << 20U);
-  const auto payload_size = reader.payload_size;
-  std::vector<std::pair<std::size_t, std::size_t>> ranges;
-  for (const auto& [name, entry] : reader.header.members()) {
-    if (name == "__metadata__")
-      continue;
-    const auto layout =
-        core::SafetensorsReader::Decode(entry, [](const json::Value& number) {
-          return static_cast<std::uint64_t>(cfg::CheckedNumber(
-              number, cfg::Field::Uint("tensor extent", 0, 1ULL << 40)));
-        });
-    if (!layout || layout->shape.size() > 5)
-      throw std::runtime_error("invalid tensor layout " + name);
-    if (layout->dtype != "BF16" && layout->dtype != "F32")
-      throw std::runtime_error("unsupported Qwen-Image weight dtype " +
-                               layout->dtype);
-    Weight weight;
-    weight.bf16 = layout->dtype == "BF16";
-    for (const auto value : layout->shape) {
-      if (!value || value > std::numeric_limits<int>::max())
-        throw std::runtime_error("invalid tensor shape " + name);
-      weight.shape.push_back(static_cast<int>(value));
-    }
-    if (!layout->InBounds(payload_size) ||
-        !layout->MatchesBytes(weight.bf16 ? 2 : 4))
-      throw std::runtime_error("invalid tensor extent " + name);
-    const auto begin = layout->begin, end = layout->end;
-    const auto bytes = end - begin;
-    weight.data = data + reader.payload_offset + begin;
-    weight.bytes = bytes;
-    ranges.emplace_back(begin, end);
-    if (!weights_.emplace(prefix + name, std::move(weight)).second)
-      throw std::runtime_error("duplicate tensor " + name);
-  }
-  std::sort(ranges.begin(), ranges.end());
-  std::size_t cursor = 0;
-  for (auto [begin, end] : ranges) {
-    if (begin != cursor)
-      throw std::runtime_error("noncontiguous safetensors payload");
-    cursor = end;
-  }
-  if (cursor != payload_size)
-    throw std::runtime_error("unexpected safetensors data");
-  mappings_.push_back(std::move(mapped));
-  regions_.emplace_back(static_cast<const std::byte*>(data), size);
+  auto shard =
+      core::MappedSafetensors::Open(path, platform::MapHint::kNone, 32U << 20U);
+  shard.reader.VisitDense(
+      core::SafetensorsReader::Coverage::kPacked,
+      [](const json::Value& number) {
+        return static_cast<std::uint64_t>(cfg::CheckedNumber(
+            number, cfg::Field::Uint("tensor extent", 0, 1ULL << 40)));
+      },
+      [](const std::string& dtype) {
+        if (dtype != "BF16" && dtype != "F32")
+          throw std::runtime_error("unsupported Qwen-Image weight dtype " +
+                                   dtype);
+        return std::pair{dtype == "BF16", dtype == "BF16" ? 2U : 4U};
+      },
+      [&](const auto& name, bool bf16, auto layout) {
+        if (layout.shape.size() > 5)
+          throw std::runtime_error("invalid tensor layout " + name);
+        Weight weight;
+        weight.bf16 = bf16;
+        for (const auto value : layout.shape) {
+          if (!value || value > std::numeric_limits<int>::max())
+            throw std::runtime_error("invalid tensor shape " + name);
+          weight.shape.push_back(static_cast<int>(value));
+        }
+        weight.data = shard.Payload() + layout.begin;
+        weight.bytes = layout.end - layout.begin;
+        if (!weights_.emplace(prefix + name, std::move(weight)).second)
+          throw std::runtime_error("duplicate tensor " + name);
+      });
+  regions_.emplace_back(
+      reinterpret_cast<const std::byte*>(shard.mapping->data()),
+      shard.mapping->size());
+  mappings_.push_back(std::move(shard.mapping));
 }
 
 void Weights::Prefetch(std::string_view prefix) const {

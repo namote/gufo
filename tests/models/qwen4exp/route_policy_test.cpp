@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/weights/reencode.hpp"
 #include "src/families/decoder/moe.hpp"
 #include "src/families/decoder/projection.hpp"
 #include "src/families/decoder/recurrent.hpp"
@@ -25,7 +26,6 @@
 #include "src/kernels/rocm/moe/group_types.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
-#include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/runtime/attention_plan.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "tests/support/launch_plan.hpp"
@@ -590,7 +590,8 @@ void CheckUploadEncoding() {
                           GgmlType::kQ5_K, GgmlType::kQ6_K}) {
     Require(enc(UploadRole::kHcInject, type) == UploadEncoding::kF32,
             "inject rows decoded to F32");
-    Require(qfn::CanDecodeF32(type), "every inject decoding has a decoder");
+    Require(gufo::core::weights::CanDecodeF32(type),
+            "every inject decoding has a decoder");
   }
   Require(enc(UploadRole::kHcInject, GgmlType::kQ4_K) ==
               UploadEncoding::kUnsupported,
@@ -672,10 +673,15 @@ void CheckUploadRoleFormats() {
                   at + "as stored only where the kernels read it");
           break;
         case UploadEncoding::kQ8_0:
-          Require(qfn::CanEncodeQ8_0(type), at + "needs a host Q8_0 encoder");
+          Require(gufo::core::weights::CanEncodeQ8_0(type),
+                  at + "needs a host Q8_0 encoder");
+          break;
+        case UploadEncoding::kBF16:
+          Require(false, at + "no target projection expands to BF16");
           break;
         case UploadEncoding::kF32:
-          Require(qfn::CanDecodeF32(type), at + "needs a host F32 decoder");
+          Require(gufo::core::weights::CanDecodeF32(type),
+                  at + "needs a host F32 decoder");
           break;
         case UploadEncoding::kNativeQ6K:
           Require(r.role == UploadRole::kOutputHead && type == GgmlType::kQ6_K,

@@ -15,237 +15,10 @@
 #include "src/core/quant/host_convert.hpp"
 #include "src/core/quant/rotation.hpp"
 #include "src/models/qwen/gguf_vocab.hpp"
-#include "src/models/qwen/state.hpp"
+#include "src/models/qwen/weight_map.hpp"
 
 namespace gufo::models {
 namespace {
-
-// EXL3 projections (QwenModelWeights::LoadFromGguf `projections`), consulted
-// when the reader does not hold a tensor. Set only while LoadFromGguf runs.
-thread_local const std::vector<std::pair<std::string, QwenTensorRef>>*
-    g_projections = nullptr;
-
-QwenTensorRef ExtractTensorRef(const core::GgufReader& reader,
-                               std::string_view name) {
-  const auto* tensor = reader.FindTensor(name);
-  if (tensor == nullptr && g_projections != nullptr) {
-    for (const auto& [projection_name, ref] : *g_projections) {
-      if (projection_name == name) {
-        return ref;
-      }
-    }
-  }
-  if (tensor == nullptr || tensor->data == nullptr) {
-    return {};
-  }
-
-  const auto tensor_address = reinterpret_cast<std::uintptr_t>(tensor->data);
-  std::size_t available_bytes = 0;
-  for (const auto& region : reader.GetMappedRegions()) {
-    const auto region_address = reinterpret_cast<std::uintptr_t>(region.data);
-    if (tensor_address >= region_address) {
-      const auto offset = tensor_address - region_address;
-      if (offset < region.size) {
-        available_bytes = region.size - offset;
-        break;
-      }
-    }
-  }
-  return {.data = tensor->data,
-          .type = tensor->type,
-          .num_elements = tensor->ElementCount(),
-          .available_bytes = available_bytes};
-}
-
-enum class TensorRole : std::uint8_t {
-  kEmbedding,
-  kNorm,
-  kProjection,
-  kSsmParameter,
-};
-
-[[nodiscard]] constexpr std::string_view TensorRoleName(
-    TensorRole role) noexcept {
-  switch (role) {
-    case TensorRole::kEmbedding:
-      return "embedding";
-    case TensorRole::kNorm:
-      return "normalization";
-    case TensorRole::kProjection:
-      return "projection";
-    case TensorRole::kSsmParameter:
-      return "SSM parameter";
-  }
-  return "unknown";
-}
-
-[[nodiscard]] constexpr bool SupportsTensorType(core::GgmlType type,
-                                                TensorRole role) noexcept {
-  switch (role) {
-    case TensorRole::kEmbedding:
-      // The production HIP embedding kernel has exact F32, BF16, and Q8_0
-      // implementations. Treating every other type as Q8_0 would decode the
-      // wrong block layout.
-      return type == core::GgmlType::kF32 || type == core::GgmlType::kBF16 ||
-             quant::SupportsBlockDot(type);
-  }
-  return false;
-}
-
-bool ValidateTensor(const QwenTensorRef& tensor, std::size_t expected_elements,
-                    TensorRole role, std::string_view name,
-                    std::string* error_msg, std::size_t row_elements = 0) {
-  if (tensor.empty()) {
-    if (error_msg != nullptr) {
-      *error_msg = "Missing required Qwen tensor: " + std::string(name);
-    }
-    return false;
-  }
-  if (tensor.exl3 != nullptr) {
-    // EXL3 projection: W [in][out] with in = row_elements.
-    const auto& linear = *tensor.exl3;
-    const std::size_t elements = static_cast<std::size_t>(linear.k) * linear.n;
-    if (role != TensorRole::kProjection || elements != expected_elements ||
-        (row_elements != 0 && linear.k != row_elements)) {
-      if (error_msg != nullptr) {
-        *error_msg = "EXL3 tensor shape or role mismatch for " +
-                     std::string(name) + ": " + std::to_string(linear.k) +
-                     " x " + std::to_string(linear.n);
-      }
-      return false;
-    }
-    return true;
-  }
-  if (!SupportsTensorType(tensor.type, role)) {
-    if (error_msg != nullptr) {
-      *error_msg = "Unsupported " + std::string(TensorRoleName(role)) +
-                   " tensor type for " + std::string(name) + ": " +
-                   std::string(core::ToString(tensor.type));
-    }
-    return false;
-  }
-  if (tensor.num_elements != expected_elements) {
-    if (error_msg != nullptr) {
-      *error_msg = "Tensor shape mismatch for " + std::string(name) +
-                   ": expected " + std::to_string(expected_elements) +
-                   " elements, found " + std::to_string(tensor.num_elements);
-    }
-    return false;
-  }
-  if (!tensor.FitsAvailableStorage()) {
-    if (error_msg != nullptr) {
-      *error_msg = "Tensor payload is truncated or has invalid encoded size: " +
-                   std::string(name);
-    }
-    return false;
-  }
-  const bool quantized = tensor.type != core::GgmlType::kF32 &&
-                         tensor.type != core::GgmlType::kF16 &&
-                         tensor.type != core::GgmlType::kBF16;
-  if (quantized && row_elements != 0 &&
-      gufo::quant::QuantizedRowBytes(tensor.type, row_elements) == 0) {
-    if (error_msg != nullptr) {
-      *error_msg =
-          "Quantized tensor row is not block aligned: " + std::string(name) +
-          " (row elements " + std::to_string(row_elements) + ")";
-    }
-    return false;
-  }
-  return true;
-}
-
-// First of `names` present in the file, or empty. Mirrors the alias order of
-// the tensor binding below.
-std::string PresentName(const core::GgufReader& reader,
-                        std::initializer_list<std::string_view> names) {
-  for (const auto name : names) {
-    if (reader.FindTensor(name) != nullptr) {
-      return std::string(name);
-    }
-  }
-  return {};
-}
-
-// Qwen 27B input groups;
-// the converter's tools/qwen27b/rotquant_groups.py defines the same groups.
-// Only layers of the main stack are listed, so a folded weight of an embedded
-// MTP (nextn) layer is refused and never counts toward "rotated in some layers
-// only". ssm_alpha and ssm_beta read the attn_in activation but are not
-// foldable upstream; they stay unrotated in the file and are folded at load
-// (FoldAlphaBeta) so every DeltaNet input projection reads one rotated row.
-gufo::quant::rotation::GroupTable BuildRotationGroups(
-    const core::GgufReader& reader, const QwenModelWeights& weights) {
-  gufo::quant::rotation::GroupTable table;
-  const auto add = [&](std::string group, std::string key,
-                       std::vector<std::string> names) {
-    std::erase(names, std::string{});
-    table.instances.push_back(
-        {std::move(group), std::move(key), std::move(names)});
-  };
-  for (std::uint32_t i = 0; i < weights.config.num_layers; ++i) {
-    const std::string p = "blk." + std::to_string(i) + ".";
-    const std::string l = ":" + std::to_string(i);
-    const auto name = [&](std::initializer_list<std::string_view> suffixes) {
-      std::vector<std::string> full;
-      for (const auto suffix : suffixes) {
-        full.push_back(p + std::string(suffix));
-      }
-      for (const auto& candidate : full) {
-        if (reader.FindTensor(candidate) != nullptr) {
-          return candidate;
-        }
-      }
-      return std::string{};
-    };
-    if (weights.layers[i].is_full_attention) {
-      add("attn_in", "attn_in" + l,
-          {name({"attn_q.weight", "wq.weight"}),
-           name({"attn_k.weight", "wk.weight"}),
-           name({"attn_v.weight", "wv.weight"})});
-      add("attn_out_in", "attn_out_in" + l,
-          {name({"attn_output.weight", "attn_out.weight", "wo.weight"})});
-    } else {
-      add("attn_in", "attn_in" + l,
-          {name({"attn_qkv.weight", "wqkv.weight"}),
-           name({"attn_gate.weight", "wqkv_gate.weight"})});
-      add("ssm_out_in", "ssm_out_in" + l, {name({"ssm_out.weight"})});
-    }
-    add("ffn_in", "ffn_in" + l,
-        {name({"ffn_gate.weight"}), name({"ffn_up.weight"})});
-    add("ffn_down_in", "ffn_down_in" + l, {name({"ffn_down.weight"})});
-  }
-  const std::string head = PresentName(reader, {"output.weight"});
-  if (!head.empty()) {
-    add("head_in", "head_in", {head});
-  }
-  return table;
-}
-
-// One row of `tensor` (K elements) as FP32.
-void DecodeRow(const QwenTensorRef& tensor, std::size_t row, std::size_t k,
-               std::span<float> out) {
-  const auto* base = static_cast<const std::uint8_t*>(tensor.data);
-  switch (tensor.type) {
-    case core::GgmlType::kF32:
-      std::memcpy(out.data(), base + row * k * sizeof(float),
-                  k * sizeof(float));
-      return;
-    case core::GgmlType::kBF16:
-      for (std::size_t i = 0; i < k; ++i) {
-        std::uint16_t half = 0;
-        std::memcpy(&half, base + (row * k + i) * sizeof(half), sizeof(half));
-        out[i] = gufo::quant::Bf16ToFloat(half);
-      }
-      return;
-    case core::GgmlType::kQ8_0:
-      gufo::quant::DequantizeQ8_0(
-          base + row * gufo::quant::QuantizedRowBytes(tensor.type, k),
-          out.data(), k);
-      return;
-    default:
-      return;
-  }
-}
 
 // One FP32 row encoded back to `type`, with the reference rounding of each
 // format (ggml quantize_row_q8_0_ref for Q8_0).
@@ -321,7 +94,9 @@ bool FoldAlphaBeta(QwenModelWeights& weights, const std::uint32_t* bits,
       const std::size_t row_bytes = tensor->EncodedSizeBytes() / rows;
       std::uint8_t* destination = storage->data() + offset;
       for (std::size_t r = 0; r < rows; ++r) {
-        DecodeRow(*tensor, r, k, row);
+        const auto* source =
+            static_cast<const std::uint8_t*>(tensor->data) + r * row_bytes;
+        quant::Dequantize(tensor->type, source, row.data(), k);
         gufo::quant::rotation::RotateRow(row, signs);
         EncodeRow(tensor->type, row, destination + r * row_bytes);
       }
@@ -342,9 +117,10 @@ bool FoldAlphaBeta(QwenModelWeights& weights, const std::uint32_t* bits,
 // to every rotated group (5120: attn_in, ffn_in, head_in; 6144: ssm_out_in,
 // attn_out_in; 17408: ffn_down_in) and folds alpha/beta.
 bool BindRotation(const core::GgufReader& reader, QwenModelWeights& weights,
+                  const quant::rotation::GroupTable& groups,
                   std::string* error_msg) {
-  const auto info = gufo::quant::rotation::ReadRotation(
-      reader, BuildRotationGroups(reader, weights), error_msg);
+  const auto info =
+      gufo::quant::rotation::ReadRotation(reader, groups, error_msg);
   if (!info.has_value()) {
     return false;
   }
@@ -403,11 +179,17 @@ bool BindRotation(const core::GgufReader& reader, QwenModelWeights& weights,
 
 std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
     const core::GgufReader& reader, std::string* error_msg,
-    const std::vector<std::pair<std::string, QwenTensorRef>>* projections) {
-  g_projections = projections;
-  struct Reset {
-    ~Reset() { g_projections = nullptr; }
-  } reset;
+    const std::vector<std::pair<std::string, QwenTensorRef>>* projections) try {
+  using namespace core::weights;
+  const auto find = [&](const std::string& name,
+                        std::initializer_list<std::uint64_t> dims = {}) {
+    if (reader.HasTensor(name) || !projections)
+      return FindGgufTensor(reader, name, dims);
+    for (const auto& [key, ref] : *projections)
+      if (key == name)
+        return ref;
+    return QwenTensorRef{};
+  };
   const auto config_opt = models::qwen::ExtractModelConfig(reader, error_msg);
   if (!config_opt.has_value()) {
     return std::nullopt;
@@ -422,199 +204,68 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
   if (*generation < weights.config.vocab_size)
     weights.config.generation_vocab_size = *generation;
 
-  weights.token_embd = ExtractTensorRef(reader, "token_embd.weight");
-  weights.output_norm = ExtractTensorRef(reader, "output_norm.weight");
-  weights.output = ExtractTensorRef(reader, "output.weight");
-  if (weights.output.empty()) {
-    // Tied LM head shares token embeddings
+  const auto& c = weights.config;
+  const std::size_t hidden = c.hidden_size, vocab = c.vocab_size;
+  weights.token_embd = find("token_embd.weight", {hidden, vocab});
+  weights.output_norm = find("output_norm.weight", {hidden});
+  weights.output = find("output.weight", {hidden, vocab});
+  if (weights.output.empty())
     weights.output = weights.token_embd;
+  RequireTensor(weights.token_embd, "token_embd.weight", UploadRole::kBlockDot,
+                vocab * hidden, hidden);
+  RequireTensor(weights.output_norm, "output_norm.weight",
+                UploadRole::kFloatVector, hidden);
+  RequireTensor(weights.output, "output.weight", UploadRole::kBlockDot,
+                vocab * hidden, hidden, true);
+
+  quant::rotation::GroupTable groups;
+  weights.layers.resize(c.num_layers);
+  for (std::uint32_t i = 0; i < c.num_layers; ++i) {
+    const auto index = std::to_string(i);
+    const auto prefix = "blk." + index + ".";
+    auto& layer = weights.layers[i];
+    layer.is_full_attention = (i + 1) % c.full_attention_interval == 0;
+    if (!layer.is_full_attention && (!find(prefix + "attn_q.weight").empty() ||
+                                     !find(prefix + "wq.weight").empty()))
+      throw std::runtime_error("Unexpected Qwen layer kind at blk." + index +
+                               ": expected Gated DeltaNet");
+    qwen::VisitLayerWeights(
+        c, layer.is_full_attention, [&](const qwen::LayerWeight& field) {
+          auto& ref = layer.*field.member;
+          std::string name;
+          for (const auto suffix : field.names) {
+            name = prefix + std::string(suffix);
+            if (field.row)
+              ref = find(name, {field.row, field.elements / field.row});
+            else if (field.member == &QwenLayerWeights::ssm_conv1d)
+              ref = find(name, {c.ssm_conv_kernel, c.SsmQkvSize()});
+            else
+              ref = find(name, {field.elements});
+            if (!ref.empty())
+              break;
+          }
+          RequireTensor(
+              ref, name,
+              field.row ? UploadRole::kBlockDot : UploadRole::kFloatVector,
+              field.elements, field.row, field.row != 0);
+          if (!field.rotation.empty()) {
+            const std::string group(field.rotation), key = group + ":" + index;
+            if (groups.instances.empty() || groups.instances.back().key != key)
+              groups.instances.push_back({group, key, {}});
+            if (reader.HasTensor(name))
+              groups.instances.back().tensors.push_back(name);
+          }
+        });
   }
-  const std::size_t hidden_size = weights.config.hidden_size;
-  const std::size_t vocab_size = weights.config.vocab_size;
-  if (!ValidateTensor(weights.token_embd, vocab_size * hidden_size,
-                      TensorRole::kEmbedding, "token_embd.weight", error_msg,
-                      hidden_size) ||
-      !ValidateTensor(weights.output_norm, hidden_size, TensorRole::kNorm,
-                      "output_norm.weight", error_msg) ||
-      !ValidateTensor(weights.output, vocab_size * hidden_size,
-                      TensorRole::kProjection, "output.weight", error_msg,
-                      hidden_size)) {
+  if (reader.HasTensor("output.weight"))
+    groups.instances.push_back({"head_in", "head_in", {"output.weight"}});
+  if (!BindRotation(reader, weights, groups, error_msg))
     return std::nullopt;
-  }
-
-  weights.layers.resize(weights.config.num_layers);
-  for (std::uint32_t i = 0; i < weights.config.num_layers; ++i) {
-    const std::string prefix = "blk." + std::to_string(i) + ".";
-    auto& l = weights.layers[i];
-
-    l.attn_norm = ExtractTensorRef(reader, prefix + "attn_norm.weight");
-    if (l.attn_norm.empty()) {
-      l.attn_norm = ExtractTensorRef(reader, prefix + "input_norm.weight");
-    }
-
-    l.ffn_norm = ExtractTensorRef(reader, prefix + "ffn_norm.weight");
-    if (l.ffn_norm.empty()) {
-      l.ffn_norm =
-          ExtractTensorRef(reader, prefix + "post_attention_norm.weight");
-    }
-    if (l.ffn_norm.empty()) {
-      l.ffn_norm = ExtractTensorRef(reader, prefix + "attn_post_norm.weight");
-    }
-
-    // Check if full attention layer
-    l.attn_q = ExtractTensorRef(reader, prefix + "attn_q.weight");
-    if (l.attn_q.empty()) {
-      l.attn_q = ExtractTensorRef(reader, prefix + "wq.weight");
-    }
-
-    if (!l.attn_q.empty()) {
-      l.is_full_attention = true;
-      l.attn_k = ExtractTensorRef(reader, prefix + "attn_k.weight");
-      if (l.attn_k.empty()) {
-        l.attn_k = ExtractTensorRef(reader, prefix + "wk.weight");
-      }
-      l.attn_v = ExtractTensorRef(reader, prefix + "attn_v.weight");
-      if (l.attn_v.empty()) {
-        l.attn_v = ExtractTensorRef(reader, prefix + "wv.weight");
-      }
-      l.attn_output = ExtractTensorRef(reader, prefix + "attn_output.weight");
-      if (l.attn_output.empty()) {
-        l.attn_output = ExtractTensorRef(reader, prefix + "attn_out.weight");
-      }
-      if (l.attn_output.empty()) {
-        l.attn_output = ExtractTensorRef(reader, prefix + "wo.weight");
-      }
-      l.attn_q_norm = ExtractTensorRef(reader, prefix + "attn_q_norm.weight");
-      l.attn_k_norm = ExtractTensorRef(reader, prefix + "attn_k_norm.weight");
-    } else {
-      l.is_full_attention = false;
-      l.attn_qkv = ExtractTensorRef(reader, prefix + "attn_qkv.weight");
-      if (l.attn_qkv.empty()) {
-        l.attn_qkv = ExtractTensorRef(reader, prefix + "wqkv.weight");
-      }
-      l.attn_gate = ExtractTensorRef(reader, prefix + "attn_gate.weight");
-      if (l.attn_gate.empty()) {
-        l.attn_gate = ExtractTensorRef(reader, prefix + "wqkv_gate.weight");
-      }
-      l.ssm_a = ExtractTensorRef(reader, prefix + "ssm_a");
-      if (l.ssm_a.empty()) {
-        l.ssm_a = ExtractTensorRef(reader, prefix + "ssm_a.weight");
-      }
-      l.ssm_conv1d = ExtractTensorRef(reader, prefix + "ssm_conv1d.weight");
-      if (l.ssm_conv1d.empty()) {
-        l.ssm_conv1d = ExtractTensorRef(reader, prefix + "ssm_conv1d");
-      }
-      l.ssm_dt = ExtractTensorRef(reader, prefix + "ssm_dt.bias");
-      if (l.ssm_dt.empty()) {
-        l.ssm_dt = ExtractTensorRef(reader, prefix + "ssm_dt.weight");
-      }
-      if (l.ssm_dt.empty()) {
-        l.ssm_dt = ExtractTensorRef(reader, prefix + "ssm_dt");
-      }
-      l.ssm_alpha = ExtractTensorRef(reader, prefix + "ssm_alpha.weight");
-      l.ssm_beta = ExtractTensorRef(reader, prefix + "ssm_beta.weight");
-      l.ssm_norm = ExtractTensorRef(reader, prefix + "ssm_norm.weight");
-      l.ssm_out = ExtractTensorRef(reader, prefix + "ssm_out.weight");
-    }
-
-    l.ffn_gate = ExtractTensorRef(reader, prefix + "ffn_gate.weight");
-    l.ffn_up = ExtractTensorRef(reader, prefix + "ffn_up.weight");
-    l.ffn_down = ExtractTensorRef(reader, prefix + "ffn_down.weight");
-
-    const bool expected_full_attention =
-        ((i + 1) % weights.config.full_attention_interval) == 0;
-    if (l.is_full_attention != expected_full_attention) {
-      if (error_msg != nullptr) {
-        *error_msg =
-            "Unexpected Qwen layer kind at blk." + std::to_string(i) +
-            ": expected " +
-            (expected_full_attention ? "full attention" : "Gated DeltaNet");
-      }
-      return std::nullopt;
-    }
-
-    const std::size_t intermediate_size = weights.config.intermediate_size;
-    if (!ValidateTensor(l.attn_norm, hidden_size, TensorRole::kNorm,
-                        prefix + "attn_norm.weight", error_msg) ||
-        !ValidateTensor(l.ffn_norm, hidden_size, TensorRole::kNorm,
-                        prefix + "post_attention_norm.weight", error_msg) ||
-        !ValidateTensor(l.ffn_gate, intermediate_size * hidden_size,
-                        TensorRole::kProjection, prefix + "ffn_gate.weight",
-                        error_msg, hidden_size) ||
-        !ValidateTensor(l.ffn_up, intermediate_size * hidden_size,
-                        TensorRole::kProjection, prefix + "ffn_up.weight",
-                        error_msg, hidden_size) ||
-        !ValidateTensor(l.ffn_down, hidden_size * intermediate_size,
-                        TensorRole::kProjection, prefix + "ffn_down.weight",
-                        error_msg, intermediate_size)) {
-      return std::nullopt;
-    }
-
-    if (l.is_full_attention) {
-      const std::size_t attention_size = weights.config.AttentionSize();
-      const std::size_t kv_size =
-          static_cast<std::size_t>(weights.config.num_key_value_heads) *
-          weights.config.head_dim;
-      if (!ValidateTensor(l.attn_q, 2 * attention_size * hidden_size,
-                          TensorRole::kProjection, prefix + "attn_q.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.attn_k, kv_size * hidden_size,
-                          TensorRole::kProjection, prefix + "attn_k.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.attn_v, kv_size * hidden_size,
-                          TensorRole::kProjection, prefix + "attn_v.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.attn_output, hidden_size * attention_size,
-                          TensorRole::kProjection,
-                          prefix + "attn_output.weight", error_msg,
-                          attention_size) ||
-          !ValidateTensor(l.attn_q_norm, weights.config.head_dim,
-                          TensorRole::kNorm, prefix + "attn_q_norm.weight",
-                          error_msg) ||
-          !ValidateTensor(l.attn_k_norm, weights.config.head_dim,
-                          TensorRole::kNorm, prefix + "attn_k_norm.weight",
-                          error_msg)) {
-        return std::nullopt;
-      }
-    } else {
-      const std::size_t qkv_size = weights.config.SsmQkvSize();
-      const std::size_t inner_size = weights.config.ssm_inner_size;
-      const std::size_t rank = weights.config.ssm_time_step_rank;
-      if (!ValidateTensor(l.attn_qkv, qkv_size * hidden_size,
-                          TensorRole::kProjection, prefix + "attn_qkv.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.attn_gate, inner_size * hidden_size,
-                          TensorRole::kProjection, prefix + "attn_gate.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.ssm_a, rank, TensorRole::kSsmParameter,
-                          prefix + "ssm_a", error_msg) ||
-          !ValidateTensor(l.ssm_conv1d,
-                          qkv_size * weights.config.ssm_conv_kernel,
-                          TensorRole::kSsmParameter,
-                          prefix + "ssm_conv1d.weight", error_msg) ||
-          !ValidateTensor(l.ssm_dt, rank, TensorRole::kSsmParameter,
-                          prefix + "ssm_dt.bias", error_msg) ||
-          !ValidateTensor(l.ssm_alpha, rank * hidden_size,
-                          TensorRole::kProjection, prefix + "ssm_alpha.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.ssm_beta, rank * hidden_size,
-                          TensorRole::kProjection, prefix + "ssm_beta.weight",
-                          error_msg, hidden_size) ||
-          !ValidateTensor(l.ssm_norm, weights.config.SsmValueSize(),
-                          TensorRole::kSsmParameter, prefix + "ssm_norm.weight",
-                          error_msg) ||
-          !ValidateTensor(l.ssm_out, hidden_size * inner_size,
-                          TensorRole::kProjection, prefix + "ssm_out.weight",
-                          error_msg, inner_size)) {
-        return std::nullopt;
-      }
-    }
-  }
-
-  if (!BindRotation(reader, weights, error_msg)) {
-    return std::nullopt;
-  }
   return weights;
+} catch (const std::exception& e) {
+  if (error_msg)
+    *error_msg = e.what();
+  return std::nullopt;
 }
 
 }  // namespace gufo::models

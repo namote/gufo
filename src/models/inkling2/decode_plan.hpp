@@ -175,8 +175,9 @@ inline core::plan::LaunchList DecodeLaunchList(
   add("Embed", {step}, {x});
   add("EmbedNorm", {x}, {x});
   for (unsigned visit = 0; visit < c.n_visits; ++visit) {
-    layer = c.PhysOfVisit(visit);
-    slot = c.VisitSlot(visit, layer);
+    const auto position = c.Visit(visit);
+    layer = position.layer;
+    slot = position.slot;
     const bool loop = slot != layer, global = c.global_layer[layer];
     const auto& p = f.layer[layer];
     const auto& s = sites[layer];

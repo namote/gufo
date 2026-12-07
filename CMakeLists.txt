@@ -307,6 +307,7 @@ add_library(gufo_core STATIC
   src/core/media/image_resize.cpp
   src/core/crypto/sha256.cpp
   src/core/device_code_identity.cpp
+  src/core/weight_tensors.cpp
   src/core/gguf_reader.cpp
   src/core/gguf_identity.cpp
   src/core/json_constraint.cpp
@@ -327,6 +328,7 @@ add_library(gufo_core STATIC
   src/eval/extract.cpp
   src/eval/regrade.cpp
   src/core/hip/hipblaslt_plan_database.cpp
+  src/core/weights/reencode.cpp
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
   src/core/quant/rotation.cpp
@@ -401,6 +403,9 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/sampling/sample.hip
     src/kernels/rocm/sampling/argmax.hip
     src/core/quant/exl3/reference.hip
+    src/core/hip/exl3_upload.cpp
+    src/core/hip/matrix_upload.cpp
+    src/core/hip/resident_weights.cpp
     src/core/hip/weight_upload.cpp
   )
   set_source_files_properties(src/kernels/rocm/gemm/staged_wave64.hip src/kernels/rocm/w8a8/direct_wave64.hip
@@ -1112,6 +1117,11 @@ if (BUILD_TESTING)
   add_test(NAME allocation_benchmark_test COMMAND allocation_benchmark_test)
   set_tests_properties(allocation_benchmark_test PROPERTIES
     LABELS "gpu;hip;gfx1151;diagnostics;allocation;opt-c091")
+
+  add_executable(weight_tensors_test tests/core/weight_tensors_test.cpp)
+  target_link_libraries(weight_tensors_test PRIVATE gufo_core)
+  add_test(NAME weight_tensors_test COMMAND weight_tensors_test)
+  set_tests_properties(weight_tensors_test PROPERTIES LABELS "cpu;core;safetensors")
 
   # the prefetch fixture uses mkstemp and mmap
   if (NOT WIN32)

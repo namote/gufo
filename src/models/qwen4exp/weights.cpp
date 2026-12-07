@@ -1,5 +1,3 @@
-#include "src/models/qwen4exp/weights.hpp"
-
 #include <algorithm>
 #include <cstring>
 #include <deque>
@@ -11,129 +9,18 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/weights/gguf_matrix_binder.hpp"
 #include "src/models/qwen/gguf_vocab.hpp"
-#include "src/models/qwen4exp/host_reencode.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
+#include "src/models/qwen4exp/weight_map.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
 
 using core::GgmlType;
 
-struct Binder {
-  const core::GgufReader& reader;
-  std::string* error;
-  bool ok{true};
-  /// Float copies of tensors the file stores in a narrower format; the
-  /// bound TensorRefs point into them (memory_owned).
-  std::shared_ptr<std::deque<std::vector<float>>> converted{
-      std::make_shared<std::deque<std::vector<float>>>()};
-
-  void Fail(const std::string& message) {
-    if (ok && error != nullptr) {
-      *error = message;
-    }
-    ok = false;
-  }
-
-  /// Binds `name` with the exact shape and one of `types` (tensors the
-  /// runtime reads on the host, or as F32 vectors).
-  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
-                std::uint64_t experts, std::initializer_list<GgmlType> types,
-                bool required = true) {
-    return Get(
-        name, cols, rows, experts,
-        [&](GgmlType type) {
-          return std::find(types.begin(), types.end(), type) != types.end();
-        },
-        required);
-  }
-
-  /// Binds a device weight read in every one of `roles`, with a format the
-  /// upload handles for each (route::UploadAccepts).
-  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
-                std::uint64_t experts,
-                std::initializer_list<route::UploadRole> roles,
-                bool required = true) {
-    return Get(
-        name, cols, rows, experts,
-        [&](GgmlType type) {
-          return std::all_of(roles.begin(), roles.end(), [&](auto role) {
-            return route::UploadAccepts(role, type);
-          });
-        },
-        required);
-  }
-
-  template<typename Accepts>
-  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
-                std::uint64_t experts, const Accepts& accepts,
-                bool required = true) {
-    TensorRef t;
-    const auto* info = reader.FindTensor(name);
-    if (info == nullptr) {
-      if (required) {
-        Fail("missing tensor " + name);
-      }
-      return t;
-    }
-    const auto& d = info->dimensions;
-    const std::uint64_t got_cols = d.size() > 0 ? d[0] : 1;
-    const std::uint64_t got_rows = d.size() > 1 ? d[1] : 1;
-    const std::uint64_t got_experts = d.size() > 2 ? d[2] : 1;
-    if (got_cols != cols || got_rows != rows || got_experts != experts ||
-        d.size() > 3) {
-      Fail("tensor " + name + " has shape [" + std::to_string(got_cols) + ", " +
-           std::to_string(got_rows) + ", " + std::to_string(got_experts) +
-           "], expected [" + std::to_string(cols) + ", " +
-           std::to_string(rows) + ", " + std::to_string(experts) + "]");
-      return t;
-    }
-    if (!accepts(info->type) || UploadedRowBytes(info->type, cols) == 0) {
-      Fail("tensor " + name + " has unsupported format " +
-           std::string(core::ToString(info->type)));
-      return t;
-    }
-    t.data = info->data;
-    t.type = info->type;
-    t.cols = cols;
-    t.rows = rows;
-    t.experts = experts;
-    t.name = info->name;
-    // Locate the shard so disk readers can address the payload directly, and
-    // so a payload running past its shard is caught here rather than as a
-    // fault later.
-    const auto regions = reader.GetMappedRegions();
-    const auto address = reinterpret_cast<std::uintptr_t>(info->data);
-    bool inside = false;
-    for (std::uint32_t i = 0; i < regions.size(); ++i) {
-      const auto base = reinterpret_cast<std::uintptr_t>(regions[i].data);
-      if (address >= base && address < base + regions[i].size) {
-        t.shard = i;
-        t.file_offset = address - base;
-        inside = t.SizeBytes() <= regions[i].size - t.file_offset;
-        break;
-      }
-    }
-    if (!inside) {
-      Fail("tensor " + name + " is truncated");
-      return TensorRef{};
-    }
-    return t;
-  }
-
-  /// Row slice [first, first + rows) of `whole`. Every supported format stores
-  /// rows independently, so the slice is a byte-offset view of the same
-  /// payload; bounds were checked for the whole tensor.
-  static TensorRef RowSlice(const TensorRef& whole, std::uint64_t first,
-                            std::uint64_t rows) {
-    TensorRef t = whole;
-    const std::size_t skip = whole.RowBytes() * first;
-    t.data = static_cast<const std::uint8_t*>(whole.data) + skip;
-    t.file_offset = whole.file_offset + skip;
-    t.rows = rows;
-    return t;
-  }
+struct Binder : core::weights::GgufMatrixBinder {
+  using GgufMatrixBinder::GgufMatrixBinder;
 
   /// Binds two projections of one input that Flash-Next stores as separate
   /// tensors and Qwen4 as one `combined` tensor whose first `first_rows` rows
@@ -142,9 +29,9 @@ struct Binder {
             std::uint64_t first_rows, const std::string& second_name,
             std::uint64_t second_rows, std::uint64_t cols,
             route::UploadRole role, TensorRef& first, TensorRef& second) {
-    const bool has_combined = reader.FindTensor(combined) != nullptr;
-    const bool has_first = reader.FindTensor(first_name) != nullptr;
-    const bool has_second = reader.FindTensor(second_name) != nullptr;
+    const bool has_combined = reader().FindTensor(combined) != nullptr;
+    const bool has_first = reader().FindTensor(first_name) != nullptr;
+    const bool has_second = reader().FindTensor(second_name) != nullptr;
     if (has_combined && (has_first || has_second)) {
       Fail("tensor " + combined + " conflicts with " + first_name + " / " +
            second_name + "; the file has both layouts");
@@ -164,26 +51,6 @@ struct Binder {
     }
   }
 
-  /// A float vector stored as F32, F16 or BF16; narrower formats are widened
-  /// exactly into memory kept alive by `converted`.
-  TensorRef FloatVector(const std::string& name, std::uint64_t cols,
-                        std::uint64_t rows) {
-    TensorRef t = Get(name, cols, rows, 1,
-                      {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
-    if (t.empty() || t.type == GgmlType::kF32) {
-      return t;
-    }
-    std::vector<float> values(cols * rows);
-    DecodeRowsF32(t.type, static_cast<const std::uint8_t*>(t.data),
-                  t.RowBytes(), rows, cols, values.data());
-    converted->push_back(std::move(values));
-    t.data = converted->back().data();
-    t.type = GgmlType::kF32;
-    t.memory_owned = true;
-    t.file_offset = 0;
-    return t;
-  }
-
   /// Binds the mixer's down/up/inject matrices. Flash-Next stores `_down` and
   /// `_inject` separately; Qwen4 stores `_down_inject`, whose first
   /// hc_low_rank rows are the down projection and last hc_count rows the
@@ -196,10 +63,10 @@ struct Binder {
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     const std::string combined_name = prefix + "_down_inject.weight";
     const bool combined =
-        with_inject && reader.FindTensor(combined_name) != nullptr;
+        with_inject && reader().FindTensor(combined_name) != nullptr;
     if (combined) {
-      if (reader.FindTensor(prefix + "_down.weight") != nullptr ||
-          reader.FindTensor(prefix + "_inject.weight") != nullptr) {
+      if (reader().FindTensor(prefix + "_down.weight") != nullptr ||
+          reader().FindTensor(prefix + "_inject.weight") != nullptr) {
         Fail("tensor " + combined_name + " conflicts with " + prefix +
              "_down.weight / " + prefix +
              "_inject.weight; the file has both HC mixer layouts");
@@ -216,8 +83,8 @@ struct Binder {
       }
     } else {
       if (with_inject &&
-          reader.FindTensor(prefix + "_down.weight") == nullptr &&
-          reader.FindTensor(prefix + "_inject.weight") == nullptr) {
+          reader().FindTensor(prefix + "_down.weight") == nullptr &&
+          reader().FindTensor(prefix + "_inject.weight") == nullptr) {
         Fail("missing HC mixer tensors: need either " + prefix +
              "_down.weight + " + prefix + "_inject.weight or " + combined_name);
         return m;
@@ -238,15 +105,12 @@ struct Binder {
     l.linear = linear;
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
-    const std::uint64_t hc_dim = c.HcDim();
-    // Device weights bind the formats their upload role handles
-    // (route::UploadEncodingFor; e.g. Q5_K and Q6_K dense matrices of
-    // UD-Q4_K_XL's MTP block are re-encoded to Q8_0).
-    const std::initializer_list<route::UploadRole> dense = {
-        route::UploadRole::kDenseMatrix};
-    const std::initializer_list<route::UploadRole> experts = {
-        route::UploadRole::kRoutedExperts};
-
+    const auto dense = route::UploadRole::kDenseMatrix;
+    VisitLayerFields(c, linear, ple, nextn, [&](const LayerField& f) {
+      l.*f.member = f.member == &LayerWeights::ple_conv1d
+                        ? FloatVector(p + f.gguf, f.cols, f.rows)
+                        : Get(p + f.gguf, f.cols, f.rows, f.experts, {f.role});
+    });
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
@@ -254,77 +118,19 @@ struct Binder {
       Pair(p + "attn_qkv_gate.weight", p + "attn_qkv.weight",
            c.SsmConvChannels(), p + "attn_gate.weight", c.SsmValueDim(), hidden,
            route::UploadRole::kDenseMatrix, l.ssm_qkv, l.ssm_gate);
-      l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
-                         c.SsmConvChannels(), 1, {GgmlType::kF32});
       // Qwen4's combined tensor holds the beta rows first, then alpha.
       Pair(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight",
            c.ssm_num_v_heads, p + "ssm_alpha.weight", c.ssm_num_v_heads, hidden,
            route::UploadRole::kSsmGate, l.ssm_beta, l.ssm_alpha);
-      l.ssm_dt =
-          Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
-      l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
-      l.ssm_norm =
-          Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
     } else {
-      l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_out =
-          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
-      l.attn_q_norm =
-          Get(p + "attn_q_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
-      l.attn_k_norm =
-          Get(p + "attn_k_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.indexer_q = Get(p + "indexer.q_proj.weight", hidden,
-                        c.indexer_heads * c.indexer_head_dim, 1, dense);
+                        c.indexer_heads * c.indexer_head_dim, 1, {dense});
       l.indexer_k = Get(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim,
-                        1, dense);
-      l.indexer_q_norm = Get(p + "indexer.q_norm.weight", c.indexer_head_dim, 1,
-                             1, {GgmlType::kF32});
-      l.indexer_k_norm = Get(p + "indexer.k_norm.weight", c.indexer_head_dim, 1,
-                             1, {GgmlType::kF32});
+                        1, {dense});
     }
-
-    if (ple) {
-      const std::uint64_t ple_dim = c.PleEmbeddingDim();
-      l.ple_key = Get(p + "ple_key.weight", ple_dim, hc_dim, 1, dense);
-      l.ple_value = Get(p + "ple_value.weight", ple_dim, hidden, 1, dense);
-      l.ple_norm_key =
-          Get(p + "ple_norm_key.weight", hc_dim, 1, 1, {GgmlType::kF32});
-      l.ple_norm_query =
-          Get(p + "ple_norm_query.weight", hc_dim, 1, 1, {GgmlType::kF32});
-      l.ple_norm_conv =
-          Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
-      l.ple_conv1d =
-          FloatVector(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim);
-    }
-
-    l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
-                   {GgmlType::kF32});
-    l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
-                          c.num_experts, experts);
-    l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
-                        c.num_experts, experts);
-    l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
-                          c.num_experts, experts);
-    l.shexp_gate_inp =
-        Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, {GgmlType::kF32});
-    l.shexp_gate =
-        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
-    l.shexp_up =
-        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
-    l.shexp_down =
-        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, dense);
-
     if (nextn) {
-      l.nextn_enorm =
-          Get(p + "nextn.enorm.weight", hidden, 1, 1, {GgmlType::kF32});
-      l.nextn_hnorm =
-          Get(p + "nextn.hnorm.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.nextn_eh_proj =
-          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, dense);
+          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, {dense});
       l.nextn_head = Mixer(p + "nextn.hc_head", c, false);
     }
     return l;
@@ -338,7 +144,7 @@ HcMixer BindHcMixer(const core::GgufReader& reader, const std::string& prefix,
                     std::string* error_msg) {
   Binder b{reader, error_msg};
   HcMixer m = b.Mixer(prefix, config, with_inject);
-  return b.ok ? m : HcMixer{};
+  return b.ok() ? m : HcMixer{};
 }
 
 LayerWeights BindLayer(
@@ -349,13 +155,7 @@ LayerWeights BindLayer(
   Binder b{reader, error_msg};
   LayerWeights l = b.Layer(config, il, linear, ple, nextn);
   converted = b.converted;
-  return b.ok ? l : LayerWeights{};
-}
-
-std::size_t TensorRef::RowBytes() const noexcept {
-  if (!exl3.empty())
-    return 0;
-  return UploadedRowBytes(type, cols);
+  return b.ok() ? l : LayerWeights{};
 }
 
 std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
@@ -411,7 +211,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     w.layers.push_back(
         b.Layer(c, il, c.IsLinearLayer(il), c.IsPleLayer(il), false));
   }
-  if (!b.ok) {
+  if (!b.ok()) {
     return std::nullopt;
   }
   w.converted = b.converted;
@@ -438,7 +238,7 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
   m.config.generation_vocab_size = trunk.generation_vocab_size;
   // The draft block is a full-attention layer at index num_layers.
   m.block = b.Layer(m.config, m.config.num_layers, false, false, true);
-  if (!b.ok) {
+  if (!b.ok()) {
     return std::nullopt;
   }
   m.converted = b.converted;

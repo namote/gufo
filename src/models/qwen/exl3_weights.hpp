@@ -57,21 +57,6 @@ struct TensorPlan {
   std::size_t bytes = 0;
 };
 
-/// One raw GGUF key/value entry (key, type and value bytes as stored).
-struct RawKv {
-  std::string key;
-  std::vector<std::uint8_t> bytes;
-};
-
-/// The key/value entries of a GGUF file, in order.
-[[nodiscard]] std::vector<RawKv> ReadRawMetadata(
-    const std::filesystem::path& path);
-
-/// The key/value entries of `reader`, sorted by key, as GGUF bytes. Integer
-/// arrays are stored as UINT32 or INT32, float arrays as FLOAT32.
-[[nodiscard]] std::vector<RawKv> SerializeMetadata(
-    const core::GgufReader& reader);
-
 /// The tensor names the 27B target forward binds (no MTP block), in GGUF
 /// naming.
 [[nodiscard]] std::vector<std::string> TargetTensorNames(
@@ -99,19 +84,13 @@ public:
   [[nodiscard]] QwenExl3HostLinear PrepareLinear(
       std::string_view gguf_name) const;
 
-  /// A GGUF image holding `metadata` and every tensor of `names` that is not
-  /// an EXL3 projection (the token embedding stays BF16).
-  [[nodiscard]] std::vector<std::uint8_t> BuildImage(
-      const std::vector<RawKv>& metadata, const std::vector<std::string>& names,
-      int threads) const;
-
 private:
   const quant::exl3::Checkpoint& checkpoint_;
   Geometry geometry_;
 };
 
-/// Direct EXL3 loading: the native metadata plus an in-memory GGUF of the
-/// unquantized tensors (the returned reader owns its bytes), and the target
+/// Direct EXL3 loading: the native metadata plus a packed region of the
+/// unquantized tensors (the returned reader owns the bytes), and the target
 /// weights with EXL3 projections (QwenTensorRef::exl3, host pointers owned by
 /// weights.exl3_storage).
 struct LoadedExl3 {

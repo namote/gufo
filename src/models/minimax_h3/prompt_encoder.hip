@@ -28,6 +28,7 @@
 
 #include "src/core/hip/blaslt_cache.hpp"
 #include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/weight_upload.hpp"
 #include "src/core/mapped_prefetch.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
@@ -142,12 +143,6 @@ struct LoadedBatch {
   }
 };
 
-struct FileInterval {
-  std::filesystem::path shard;
-  std::uint64_t begin{0};
-  std::uint64_t end{0};
-};
-
 struct HostMapping {
   std::filesystem::path shard;
   platform::RawMappedFile mapping_file;
@@ -196,61 +191,6 @@ struct HostMapping {
   }
 };
 
-std::vector<FileInterval> BuildIntervals(
-    std::span<const TensorDescriptor* const> descriptors) {
-  const auto page_size = static_cast<std::uint64_t>(platform::SystemPageSize());
-  std::vector<FileInterval> intervals;
-  intervals.reserve(descriptors.size());
-  for (const TensorDescriptor* descriptor : descriptors) {
-    if (descriptor->payload_bytes >
-        std::numeric_limits<std::uint64_t>::max() - descriptor->file_offset) {
-      throw std::overflow_error("H3 tensor mapping interval overflows");
-    }
-    intervals.push_back({
-        .shard = descriptor->shard,
-        .begin = (descriptor->file_offset / page_size) * page_size,
-        .end = descriptor->file_offset + descriptor->payload_bytes,
-    });
-  }
-  std::ranges::sort(intervals, [](const auto& left, const auto& right) {
-    return std::tie(left.shard, left.begin, left.end) <
-           std::tie(right.shard, right.begin, right.end);
-  });
-  std::vector<FileInterval> merged;
-  for (const auto& interval : intervals) {
-    if (!merged.empty() && merged.back().shard == interval.shard &&
-        interval.begin <= merged.back().end) {
-      merged.back().end = std::max(merged.back().end, interval.end);
-    } else {
-      merged.push_back(interval);
-    }
-  }
-  return merged;
-}
-
-bool HasShape(const TensorDescriptor& descriptor,
-              std::initializer_list<std::uint64_t> expected) {
-  return descriptor.dtype == DType::kBFloat16 &&
-         descriptor.shape ==
-             std::vector<std::uint64_t>(expected.begin(), expected.end());
-}
-
-const TensorDescriptor* RequireTensor(
-    const ModelInventory& inventory, std::string_view name,
-    std::initializer_list<std::uint64_t> shape, std::string* error) {
-  const TensorDescriptor* descriptor = inventory.FindTensor(name);
-  if (descriptor == nullptr) {
-    SetError(error, "required H3 text tensor is absent: " + std::string(name));
-    return nullptr;
-  }
-  if (descriptor->phase != Phase::kPromptEncoder ||
-      !HasShape(*descriptor, shape)) {
-    SetError(error, "H3 text tensor contract mismatch: " + std::string(name));
-    return nullptr;
-  }
-  return descriptor;
-}
-
 struct BatchLoadResult {
   std::optional<LoadedBatch> batch;
   std::string error;
@@ -274,7 +214,7 @@ BatchLoadResult LoadBatch(const ModelInventory& inventory,
   try {
     LoadedBatch batch;
     std::vector<HostMapping> mappings;
-    for (const auto& interval : BuildIntervals(descriptors)) {
+    for (const auto& interval : WeightFileIntervals(descriptors)) {
       if (IsCancelled(cancellation)) {
         result.error =
             "MiniMax H3 prompt encoder cancelled during file mapping";
@@ -301,19 +241,13 @@ BatchLoadResult LoadBatch(const ModelInventory& inventory,
       mapping.bytes = length;
       mapping.file_offset = interval.begin;
       core::PrefaultMappedRange(mapping.host, length);
-      status = hipHostRegister(mapping.host, length,
-                               hipHostRegisterMapped | hipHostRegisterReadOnly);
+      status = gufo::hip::WeightUpload::RegisterReadOnly(mapping.host, length,
+                                                         &mapping.device);
       if (status != hipSuccess) {
-        result.error = HipError("hipHostRegister(mapped|readonly)", status);
+        result.error = HipError("registering read-only weights", status);
         return result;
       }
       mapping.registered = true;
-      status = hipHostGetDevicePointer(&mapping.device, mapping.host, 0);
-      if (status != hipSuccess) {
-        result.error =
-            HipError("hipHostGetDevicePointer(H3 text weight)", status);
-        return result;
-      }
       const std::uint64_t registered =
           g_registered_host_bytes.fetch_add(length, std::memory_order_acq_rel) +
           length;
@@ -333,16 +267,7 @@ BatchLoadResult LoadBatch(const ModelInventory& inventory,
         return result;
       }
       const auto bytes = static_cast<std::size_t>(descriptor->payload_bytes);
-      const HostMapping* mapping = nullptr;
-      for (const auto& candidate : mappings) {
-        if (candidate.shard == descriptor->shard &&
-            descriptor->file_offset >= candidate.file_offset &&
-            descriptor->file_offset + descriptor->payload_bytes <=
-                candidate.file_offset + candidate.bytes) {
-          mapping = &candidate;
-          break;
-        }
-      }
+      const auto* mapping = FindWeightMapping(mappings, *descriptor);
       if (mapping == nullptr) {
         result.error = "H3 text tensor mapping was not found";
         return result;
@@ -403,9 +328,9 @@ std::vector<const TensorDescriptor*> LayerDescriptors(
   std::vector<const TensorDescriptor*> result;
   result.reserve(kExpected.size());
   for (const auto& expected : kExpected) {
-    const TensorDescriptor* descriptor =
-        RequireTensor(inventory, prefix + std::string(expected.suffix),
-                      expected.shape, error);
+    const TensorDescriptor* descriptor = inventory.RequireTensor(
+        prefix + std::string(expected.suffix), DType::kBFloat16, expected.shape,
+        error, Phase::kPromptEncoder);
     if (descriptor == nullptr) {
       return {};
     }
@@ -822,9 +747,10 @@ bool EncodePromptLayer50(const ModelInventory& inventory,
       static_cast<std::uint32_t>(token_ids.size()), kPromptEncoderHeadDimension,
       kRopeTheta, compute_stream);
 
-  const TensorDescriptor* embedding_descriptor = RequireTensor(
-      inventory, "model.language_model.embed_tokens.weight",
-      {kPromptEncoderVocabularySize, kPromptEncoderHiddenSize}, error);
+  const TensorDescriptor* embedding_descriptor = inventory.RequireTensor(
+      "model.language_model.embed_tokens.weight", DType::kBFloat16,
+      {kPromptEncoderVocabularySize, kPromptEncoderHiddenSize}, error,
+      Phase::kPromptEncoder);
   if (embedding_descriptor == nullptr) {
     destroy_stream();
     return false;

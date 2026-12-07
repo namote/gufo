@@ -58,38 +58,9 @@ void RequireHipblas(hipblasStatus_t status, std::string_view operation) {
   }
 }
 
-float Bfloat16ToFloat(std::uint16_t value) {
-  return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16U);
-}
-
 using core::hip::DeviceBuffer;
 
 using core::hip::DeviceRegion;
-
-const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
-                            std::span<const std::uint64_t> shape) {
-  const Tensor* tensor = store.Find(name);
-  if (tensor == nullptr) {
-    throw std::runtime_error("missing Qwen3-TTS tensor: " + std::string(name));
-  }
-  if (tensor->dtype != DType::kBF16 ||
-      !std::ranges::equal(tensor->shape, shape)) {
-    throw std::runtime_error("unexpected Qwen3-TTS tensor layout: " +
-                             std::string(name));
-  }
-  return *tensor;
-}
-
-std::vector<float> DecodeBfloat16(const Tensor& tensor) {
-  const auto elements = tensor.NumElements();
-  if (!elements.has_value()) {
-    throw std::runtime_error("invalid Qwen3-TTS BF16 tensor");
-  }
-  std::vector<float> result(*elements);
-  const auto* source = reinterpret_cast<const std::uint16_t*>(tensor.data);
-  std::transform(source, source + *elements, result.begin(), Bfloat16ToFloat);
-  return result;
-}
 
 struct DeviceNorm {
   DeviceBuffer<float> values;
@@ -98,12 +69,13 @@ struct DeviceNorm {
 DeviceNorm UploadNorm(const TensorStore& store, std::string_view name,
                       std::size_t size) {
   const std::array<std::uint64_t, 1> shape{static_cast<std::uint64_t>(size)};
-  const Tensor& tensor = RequireTensor(store, name, shape);
-  const std::vector<float> host = DecodeBfloat16(tensor);
-  DeviceNorm result{DeviceBuffer<float>(host.size())};
-  RequireHip(hipMemcpy(result.values.get(), host.data(),
-                       host.size() * sizeof(float), hipMemcpyHostToDevice),
-             "hipMemcpy norm");
+  const Tensor& tensor = store.Require(name, DType::kBF16, shape);
+  DeviceNorm result{DeviceBuffer<float>(size)};
+  std::string error;
+  if (!gufo::hip::WeightUpload::PutRows({tensor.data}, core::GgmlType::kBF16,
+                                        core::GgmlType::kF32, 1, size,
+                                        result.values.get(), &error))
+    throw std::runtime_error(error);
   return result;
 }
 
@@ -149,7 +121,7 @@ const void* ResolveMatrix(const TensorStore& store, const DeviceRegion& region,
                           std::string_view name, std::uint64_t rows,
                           std::uint64_t columns) {
   const std::array<std::uint64_t, 2> shape{rows, columns};
-  const Tensor& tensor = RequireTensor(store, name, shape);
+  const Tensor& tensor = store.Require(name, DType::kBF16, shape);
   const void* result = region.Resolve(tensor.data);
   if (result == nullptr) {
     throw std::runtime_error(
@@ -161,7 +133,7 @@ const void* ResolveMatrix(const TensorStore& store, const DeviceRegion& region,
 const void* ResolveVector(const TensorStore& store, const DeviceRegion& region,
                           std::string_view name, std::uint64_t elements) {
   const std::array<std::uint64_t, 1> shape{elements};
-  const Tensor& tensor = RequireTensor(store, name, shape);
+  const Tensor& tensor = store.Require(name, DType::kBF16, shape);
   const void* result = region.Resolve(tensor.data);
   if (result == nullptr) {
     throw std::runtime_error(
@@ -424,9 +396,9 @@ struct TalkerHipRuntime::Impl {
     embedding_tables.insert(embedding_tables.end(),
                             predictor_embeddings.begin(),
                             predictor_embeddings.end());
-    RequireHip(hipMemcpy(codec_embedding_tables.get(), embedding_tables.data(),
-                         embedding_tables.size() * sizeof(const void*),
-                         hipMemcpyHostToDevice),
+    RequireHip(gufo::hip::WeightUpload::CopyHost(
+                   codec_embedding_tables.get(), embedding_tables.data(),
+                   embedding_tables.size() * sizeof(const void*)),
                "hipMemcpy codec embedding table pointers");
   }
 

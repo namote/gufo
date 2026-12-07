@@ -5,18 +5,16 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <fstream>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <thread>
-#include <variant>
 
 #include "src/core/gguf_config_schema.hpp"
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/host_convert.hpp"
 #include "src/families/qwen/native_pack.hpp"
+#include "src/models/qwen/weight_map.hpp"
 
 namespace gufo::models::qwen_exl3 {
 namespace {
@@ -48,6 +46,19 @@ struct Recipe {
   Reorder out_order = Reorder::kNone;  // rows (output features)
   Reorder in_order = Reorder::kNone;   // columns (input features)
 };
+
+bool AcceptsWidth(Reorder order, std::size_t width, const Geometry& g) {
+  if (order == Reorder::kNone)
+    return true;
+  const auto v = static_cast<std::size_t>(g.num_v_heads);
+  if (order == Reorder::kVScalar)
+    return width == v;
+  const auto channels = v * g.head_v_dim;
+  if (order == Reorder::kVHeads)
+    return width == channels;
+  return width ==
+         2 * static_cast<std::size_t>(g.num_k_heads) * g.head_k_dim + channels;
+}
 
 // Destination index of Hugging Face index `index` under `order` for a
 // dimension of `size` entries.
@@ -303,8 +314,8 @@ std::optional<TensorPlan> Source::Plan(std::string_view gguf_name,
     plan.ne = {lin.in_features, lin.out_features};
   } else {
     const auto* t = checkpoint_.Find(recipe->source);
-    if (t == nullptr)
-      return fail("missing tensor " + recipe->source);
+    if (!t || !t->FloatType())
+      return fail("missing or non-floating tensor " + recipe->source);
     switch (recipe->kind) {
       case Kind::kBf16Copy:
       case Kind::kF16ToBf16:
@@ -332,6 +343,9 @@ std::optional<TensorPlan> Source::Plan(std::string_view gguf_name,
         t->dtype != quant::exl3::DType::kBF16)
       return fail("expected BF16");
   }
+  if (!AcceptsWidth(recipe->in_order, plan.ne.front(), geometry_) ||
+      !AcceptsWidth(recipe->out_order, plan.ne.back(), geometry_))
+    return fail("incompatible channel count for head reordering");
   std::size_t elements = 1;
   for (const auto d : plan.ne)
     elements *= d;
@@ -407,205 +421,21 @@ void Source::Produce(const TensorPlan& plan, std::span<std::uint8_t> out,
 
 // ---------------------------------------------------------------- X2a
 
-std::vector<RawKv> ReadRawMetadata(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    throw std::runtime_error("cannot open " + path.string());
-  auto read = [&](void* p, std::size_t n) {
-    if (!in.read(static_cast<char*>(p), static_cast<std::streamsize>(n)))
-      throw std::runtime_error("truncated GGUF " + path.string());
-  };
-  char magic[4];
-  read(magic, 4);
-  if (std::memcmp(magic, "GGUF", 4) != 0)
-    throw std::runtime_error(path.string() + " is not GGUF");
-  std::uint32_t version;
-  std::uint64_t tensors, kvs;
-  read(&version, 4);
-  read(&tensors, 8);
-  read(&kvs, 8);
-  static const int kSizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-  std::function<void(std::uint32_t)> skip = [&](std::uint32_t type) {
-    if (type == 8) {
-      std::uint64_t n;
-      read(&n, 8);
-      in.seekg(static_cast<std::streamoff>(n), std::ios::cur);
-    } else if (type == 9) {
-      std::uint32_t element;
-      std::uint64_t n;
-      read(&element, 4);
-      read(&n, 8);
-      if (element == 8 || element == 9) {
-        for (std::uint64_t i = 0; i < n; ++i)
-          skip(element);
-      } else if (element < 13) {
-        in.seekg(static_cast<std::streamoff>(n * kSizes[element]),
-                 std::ios::cur);
-      } else {
-        throw std::runtime_error("unknown GGUF array type");
-      }
-    } else if (type < 13) {
-      in.seekg(kSizes[type], std::ios::cur);
-    } else {
-      throw std::runtime_error("unknown GGUF value type");
-    }
-  };
-  std::vector<RawKv> out;
-  for (std::uint64_t i = 0; i < kvs; ++i) {
-    const auto start = in.tellg();
-    std::uint64_t length;
-    read(&length, 8);
-    std::string key(length, '\0');
-    read(key.data(), length);
-    std::uint32_t type;
-    read(&type, 4);
-    skip(type);
-    const auto end = in.tellg();
-    RawKv kv;
-    kv.key = key;
-    kv.bytes.resize(static_cast<std::size_t>(end - start));
-    in.seekg(start);
-    read(kv.bytes.data(), kv.bytes.size());
-    out.push_back(std::move(kv));
-  }
-  return out;
-}
-
-std::vector<RawKv> SerializeMetadata(const core::GgufReader& reader) {
-  using T = core::GgufValueType;
-  std::vector<RawKv> out;
-  for (const auto key : reader.GetMetadataKeys()) {
-    const auto& entry = *reader.FindMetadata(key);
-    RawKv kv;
-    kv.key = std::string(key);
-    auto& bytes = kv.bytes;
-    const auto put = [&](const void* p, std::size_t n) {
-      const auto* b = static_cast<const std::uint8_t*>(p);
-      bytes.insert(bytes.end(), b, b + n);
-    };
-    const auto u32 = [&](std::uint32_t v) { put(&v, 4); };
-    const auto u64 = [&](std::uint64_t v) { put(&v, 8); };
-    const auto str = [&](std::string_view v) {
-      u64(v.size());
-      put(v.data(), v.size());
-    };
-    str(key);
-    if (entry.type == T::kArray) {
-      u32(static_cast<std::uint32_t>(T::kArray));
-      if (const auto* v =
-              std::get_if<std::vector<std::string_view>>(&entry.value)) {
-        u32(static_cast<std::uint32_t>(T::kString));
-        u64(v->size());
-        for (const auto s : *v)
-          str(s);
-      } else if (const auto* v =
-                     std::get_if<std::vector<std::uint64_t>>(&entry.value)) {
-        u32(static_cast<std::uint32_t>(T::kUint32));
-        u64(v->size());
-        for (const auto x : *v) {
-          if (x > std::numeric_limits<std::uint32_t>::max())
-            throw std::runtime_error("metadata integer out of 32-bit range");
-          u32(static_cast<std::uint32_t>(x));
-        }
-      } else if (const auto* v =
-                     std::get_if<std::vector<std::int64_t>>(&entry.value)) {
-        u32(static_cast<std::uint32_t>(T::kInt32));
-        u64(v->size());
-        for (const auto x : *v) {
-          if (x < std::numeric_limits<std::int32_t>::min() ||
-              x > std::numeric_limits<std::int32_t>::max())
-            throw std::runtime_error("metadata integer out of 32-bit range");
-          const auto y = static_cast<std::int32_t>(x);
-          put(&y, 4);
-        }
-      } else if (const auto* v =
-                     std::get_if<std::vector<double>>(&entry.value)) {
-        u32(static_cast<std::uint32_t>(T::kFloat32));
-        u64(v->size());
-        for (const auto x : *v) {
-          const auto y = static_cast<float>(x);
-          put(&y, 4);
-        }
-      } else {
-        throw std::runtime_error("unsupported metadata array " + kv.key);
-      }
-    } else {
-      u32(static_cast<std::uint32_t>(entry.type));
-      switch (entry.type) {
-        case T::kString:
-          str(std::get<std::string_view>(entry.value));
-          break;
-        case T::kBool: {
-          const std::uint8_t b = std::get<bool>(entry.value) ? 1 : 0;
-          put(&b, 1);
-          break;
-        }
-        case T::kFloat32: {
-          const auto f = static_cast<float>(std::get<double>(entry.value));
-          put(&f, 4);
-          break;
-        }
-        case T::kFloat64: {
-          const auto d = std::get<double>(entry.value);
-          put(&d, 8);
-          break;
-        }
-        case T::kUint8:
-        case T::kUint16:
-        case T::kUint32:
-        case T::kUint64: {
-          const auto v = std::get<std::uint64_t>(entry.value);
-          const unsigned width = entry.type == T::kUint8    ? 1
-                                 : entry.type == T::kUint16 ? 2
-                                 : entry.type == T::kUint32 ? 4
-                                                            : 8;
-          put(&v, width);  // little endian
-          break;
-        }
-        case T::kInt8:
-        case T::kInt16:
-        case T::kInt32:
-        case T::kInt64: {
-          const auto v = std::get<std::int64_t>(entry.value);
-          const unsigned width = entry.type == T::kInt8    ? 1
-                                 : entry.type == T::kInt16 ? 2
-                                 : entry.type == T::kInt32 ? 4
-                                                           : 8;
-          put(&v, width);
-          break;
-        }
-        case T::kArray:
-          break;
-      }
-    }
-    out.push_back(std::move(kv));
-  }
-  return out;
-}
-
 std::vector<std::string> TargetTensorNames(
     const models::qwen::ModelConfig& config) {
   std::vector<std::string> names = {"token_embd.weight", "output_norm.weight",
                                     "output.weight"};
   for (std::uint32_t i = 0; i < config.num_layers; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
-    for (const char* n :
-         {"attn_norm.weight", "post_attention_norm.weight", "ffn_gate.weight",
-          "ffn_up.weight", "ffn_down.weight"})
-      names.push_back(p + n);
-    const bool full = ((i + 1) % config.full_attention_interval) == 0;
-    if (full) {
-      for (const char* n :
-           {"attn_q.weight", "attn_k.weight", "attn_v.weight",
-            "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight"})
-        names.push_back(p + n);
-    } else {
-      for (const char* n :
-           {"attn_qkv.weight", "attn_gate.weight", "ssm_a", "ssm_conv1d.weight",
-            "ssm_dt.bias", "ssm_alpha.weight", "ssm_beta.weight",
-            "ssm_norm.weight", "ssm_out.weight"})
-        names.push_back(p + n);
-    }
+    qwen::VisitLayerWeights(
+        config, (i + 1) % config.full_attention_interval == 0,
+        [&](const qwen::LayerWeight& field) {
+          // The native checkpoint recipe uses the long post-attention name.
+          names.push_back(
+              p + std::string(field.member == &QwenLayerWeights::ffn_norm
+                                  ? "post_attention_norm.weight"
+                                  : *field.names.begin()));
+        });
   }
   return names;
 }
@@ -623,6 +453,11 @@ QwenExl3HostLinear Source::PrepareLinear(std::string_view gguf_name) const {
   }
   const auto lin = checkpoint_.GetLinear(recipe->source);
   const std::size_t k = lin.in_features, n = lin.out_features;
+  if (lin.bias || k > UINT32_MAX || n > UINT32_MAX ||
+      !AcceptsWidth(recipe->in_order, k, geometry_) ||
+      !AcceptsWidth(recipe->out_order, n, geometry_))
+    throw std::invalid_argument(std::string(gguf_name) +
+                                ": incompatible projection shape or bias");
   const std::size_t words = static_cast<std::size_t>(lin.rate.TileWords());
   const std::size_t tiles_k = k / 16, tiles_n = n / 16;
   QwenExl3HostLinear h;
@@ -656,57 +491,6 @@ QwenExl3HostLinear Source::PrepareLinear(std::string_view gguf_name) const {
   return h;
 }
 
-std::vector<std::uint8_t> Source::BuildImage(
-    const std::vector<RawKv>& metadata, const std::vector<std::string>& names,
-    int threads) const {
-  std::vector<TensorPlan> entries;
-  for (const auto& name : names) {
-    if (IsProjection(name))
-      continue;
-    std::string error;
-    auto plan = Plan(name, &error);
-    if (!plan)
-      throw std::runtime_error(error);
-    entries.push_back(std::move(*plan));
-  }
-  constexpr std::size_t kAlign = 32;
-  auto align = [](std::size_t x) { return (x + kAlign - 1) / kAlign * kAlign; };
-  std::vector<std::uint8_t> image;
-  auto put = [&](const void* p, std::size_t n) {
-    const auto* b = static_cast<const std::uint8_t*>(p);
-    image.insert(image.end(), b, b + n);
-  };
-  auto u32 = [&](std::uint32_t v) { put(&v, 4); };
-  auto u64 = [&](std::uint64_t v) { put(&v, 8); };
-  put("GGUF", 4);
-  u32(3);
-  u64(entries.size());
-  u64(metadata.size());
-  for (const auto& kv : metadata)
-    put(kv.bytes.data(), kv.bytes.size());
-  std::size_t offset = 0;
-  for (const auto& e : entries) {
-    u64(e.gguf_name.size());
-    put(e.gguf_name.data(), e.gguf_name.size());
-    u32(static_cast<std::uint32_t>(e.ne.size()));
-    for (const auto d : e.ne)
-      u64(d);
-    u32(static_cast<std::uint32_t>(e.type));
-    u64(offset);
-    offset = align(offset + e.bytes);
-  }
-  image.resize(align(image.size()), 0);
-  const std::size_t data_start = image.size();
-  image.resize(data_start + offset, 0);
-  std::size_t position = data_start;
-  for (const auto& e : entries) {
-    Produce(e, std::span<std::uint8_t>(image.data() + position, e.bytes),
-            threads);
-    position += align(e.bytes);
-  }
-  return image;
-}
-
 std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
                                             std::string* error, int threads) {
   const auto directory = metadata.GetMetadataString(exl3::kCheckpointKey);
@@ -733,19 +517,26 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
     const Source source(checkpoint, *geometry);
     const auto names = TargetTensorNames(*config);
 
-    auto image = std::make_shared<std::vector<std::uint8_t>>(
-        source.BuildImage(SerializeMetadata(metadata), names, threads));
-    auto* raw = core::GgufReader::OpenMemory(image->data(), image->size(), &why)
-                    .release();
-    if (raw == nullptr)
-      return fail("in-memory GGUF: " + why);
-    std::shared_ptr<const core::GgufReader> reader(
-        raw, [image](const core::GgufReader* r) { delete r; });
+    std::vector<TensorPlan> plain;
+    std::vector<core::GgufTensorInfo> descriptors;
+    for (const auto& name : names) {
+      if (source.IsProjection(name))
+        continue;
+      auto plan = source.Plan(name, &why);
+      if (!plan)
+        return fail(why);
+      descriptors.push_back({name, plan->ne, plan->type});
+      plain.push_back(std::move(*plan));
+    }
+    std::shared_ptr<const core::GgufReader> reader =
+        core::GgufReader::FromTensors(
+            metadata, std::move(descriptors),
+            [&](std::size_t i, std::span<std::uint8_t> out) {
+              source.Produce(plain[i], out, threads);
+            });
 
     auto storage = std::make_shared<QwenExl3Storage>();
-    std::size_t projections = 0;
-    for (const auto& name : names)
-      projections += source.IsProjection(name) ? 1 : 0;
+    const auto projections = names.size() - plain.size();
     storage->host.reserve(projections);  // views must not move
     std::vector<std::pair<std::string, QwenTensorRef>> refs;
     LoadedExl3 loaded;
@@ -772,7 +563,7 @@ std::optional<LoadedExl3> LoadFromDirectory(const core::GgufReader& metadata,
         metadata, weights->config.vocab_size, true);
     weights->exl3_storage = storage;
     qwen::ValidateNativeSources(metadata);
-    loaded.image_bytes = image->size();
+    loaded.image_bytes = reader->GetSize();
     loaded.reader = std::move(reader);
     loaded.weights = std::move(*weights);
     return loaded;

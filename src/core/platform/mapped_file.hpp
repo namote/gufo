@@ -30,10 +30,9 @@ enum class MapHint { kNone, kSequential };
 
 /// Read-only demand-paged view of a whole file.
 ///
-/// Linux maps with PROT_READ/MAP_PRIVATE and a sequential-access hint;
-/// Windows uses a read-only section mapping of a FILE_FLAG_SEQUENTIAL_SCAN
-/// handle. Either way `data()` is backed by the OS page cache and stays
-/// valid for the lifetime of this object. Empty files fail to open.
+/// The access hint defaults to sequential reads on Linux and Windows. Either
+/// way `data()` is backed by the OS page cache and stays valid for the lifetime
+/// of this object. Empty files fail to open.
 class ReadOnlyMappedFile {
 public:
   ReadOnlyMappedFile() = default;
@@ -45,7 +44,8 @@ public:
 
   /// Map `path` read-only. Returns an empty view and sets `error` on failure.
   static ReadOnlyMappedFile Open(const std::filesystem::path& path,
-                                 std::string* error = nullptr);
+                                 std::string* error = nullptr,
+                                 MapHint hint = MapHint::kSequential);
 
   const std::uint8_t* data() const noexcept { return data_; }
   std::size_t size() const noexcept { return size_; }
@@ -90,10 +90,6 @@ struct RawMappedFile {
   /// expected access pattern.
   bool Open(const std::filesystem::path& path, MapHint hint = MapHint::kNone,
             std::string* error = nullptr) noexcept;
-  /// Share ownership of a mapping between tensor views of a shard.
-  static std::shared_ptr<RawMappedFile> OpenShared(
-      const std::filesystem::path& path, MapHint hint = MapHint::kNone,
-      std::string* error = nullptr);
   /// Maps the byte range [offset, offset + length) of `path`. `data` points
   /// at the requested offset, which need not be page-aligned. Zero `length`
   /// fails; on failure the object is left untouched.

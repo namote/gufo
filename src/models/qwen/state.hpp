@@ -17,6 +17,7 @@
 #include "src/core/quant/exl3/device.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
+#include "src/core/weights/tensor_ref.hpp"
 #include "src/models/qwen/model_config.hpp"
 
 namespace gufo::models {
@@ -42,88 +43,7 @@ struct QwenExl3Storage {
   std::size_t device_bytes = 0;
 };
 
-/// Non-owning reference to a mapped tensor. Consumers validate the exact
-/// formats supported for each tensor role.
-struct QwenTensorRef {
-  const void* data = nullptr;
-  core::GgmlType type = core::GgmlType::kF32;
-  std::size_t num_elements = 0;
-  /// Bytes available from `data` to the end of its mapped storage region.
-  /// Synthetic/in-process tensors default to unbounded trusted storage.
-  std::size_t available_bytes = std::numeric_limits<std::size_t>::max();
-  /// Set for an EXL3 projection (src/models/qwen/exl3_weights.hpp): `data`
-  /// is then its trellis and `type` carries no meaning; consumers branch on
-  /// this before looking at `type`.
-  const quant::exl3::DeviceLinear* exl3 = nullptr;
-
-  [[nodiscard]] bool empty() const noexcept {
-    return data == nullptr || num_elements == 0;
-  }
-
-  [[nodiscard]] std::size_t EncodedSizeBytes() const noexcept {
-    return gufo::quant::EncodedSizeBytes(type, num_elements);
-  }
-
-  [[nodiscard]] bool FitsAvailableStorage() const noexcept {
-    const std::size_t encoded_bytes = EncodedSizeBytes();
-    return encoded_bytes != 0 && encoded_bytes <= available_bytes;
-  }
-
-  [[nodiscard]] float Get(std::size_t index) const noexcept {
-    if (type == core::GgmlType::kF32) {
-      return static_cast<const float*>(data)[index];
-    }
-    if (type == core::GgmlType::kBF16) {
-      const auto u16 = static_cast<const std::uint16_t*>(data)[index];
-      const std::uint32_t u32 = static_cast<std::uint32_t>(u16) << 16;
-      float f = 0.0F;
-      std::memcpy(&f, &u32, sizeof(float));
-      return f;
-    }
-    if (type == core::GgmlType::kF16) {
-      return gufo::quant::Fp16ToFloat(
-          static_cast<const std::uint16_t*>(data)[index]);
-    }
-    if (type == core::GgmlType::kQ8_K) {
-      constexpr std::size_t kBlockSize = 256;
-      const std::size_t block_idx = index / kBlockSize;
-      const std::size_t pos = index % kBlockSize;
-      const auto* block =
-          reinterpret_cast<const gufo::quant::block_q8_K*>(data) + block_idx;
-      return block->d * static_cast<float>(block->qs[pos]);
-    }
-    if (type == core::GgmlType::kQ8_0) {
-      // Q8_0 block: fp16 scale + 32 int8 values (QK=32, 34 bytes).
-      constexpr std::size_t kBlockSize = 32;
-      const std::size_t block_idx = index / kBlockSize;
-      const std::size_t pos = index % kBlockSize;
-      const auto* block =
-          reinterpret_cast<const gufo::quant::block_q8_0*>(data) + block_idx;
-      return gufo::quant::Fp16ToFloat(block->d) *
-             static_cast<float>(block->qs[pos]);
-    }
-    if (quant::SupportsBlockDot(type)) {
-      const auto block = quant::QuantizedBlockElements(type);
-      float values[256];
-      const auto* bytes =
-          static_cast<const std::uint8_t*>(data) +
-          (index / block) * quant::QuantizedRowBytes(type, block);
-      quant::Dequantize(type, bytes, values, block);
-      return values[index % block];
-    }
-    // Unsupported (or non-block-aligned) type: fail loudly instead of silently
-    // returning 0.0F.
-    assert(false && "QwenTensorRef::Get: unsupported GgmlType");
-    std::abort();
-  }
-
-  [[nodiscard]] std::span<const float> AsFloatSpan() const noexcept {
-    if (type == core::GgmlType::kF32 && data != nullptr) {
-      return {static_cast<const float*>(data), num_elements};
-    }
-    return {};
-  }
-};
+using QwenTensorRef = core::weights::TensorRef;
 
 /// Sign vectors of one layer's rotated input groups. Bit j of word w set
 /// means element 32·w + j of the group input is negated before the 128-point

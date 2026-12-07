@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -55,6 +56,29 @@ struct TensorDescriptor {
   Phase phase{Phase::kDitCore};
 };
 
+struct FileInterval {
+  std::filesystem::path shard;
+  std::uint64_t begin{}, end{};
+};
+
+std::vector<FileInterval> WeightFileIntervals(
+    std::span<const TensorDescriptor* const> tensors);
+
+template<class Mapping>
+const Mapping* FindWeightMapping(const std::vector<Mapping>& mappings,
+                                 const TensorDescriptor& tensor) {
+  for (const auto& mapping : mappings) {
+    if (mapping.shard != tensor.shard ||
+        tensor.file_offset < mapping.file_offset)
+      continue;
+    const auto offset = tensor.file_offset - mapping.file_offset;
+    if (offset <= mapping.bytes &&
+        tensor.payload_bytes <= mapping.bytes - offset)
+      return &mapping;
+  }
+  return nullptr;
+}
+
 struct ShardDescriptor {
   std::filesystem::path relative_path;
   std::uint64_t file_bytes{0};
@@ -101,6 +125,15 @@ public:
   }
   [[nodiscard]] const TensorDescriptor* FindTensor(
       std::string_view name) const noexcept;
+  [[nodiscard]] const TensorDescriptor* RequireTensor(
+      std::string_view name, DType dtype, std::span<const std::uint64_t> shape,
+      std::string* error, std::optional<Phase> phase = std::nullopt) const;
+  [[nodiscard]] const TensorDescriptor* RequireTensor(
+      std::string_view name, DType dtype,
+      std::initializer_list<std::uint64_t> shape, std::string* error,
+      std::optional<Phase> phase = std::nullopt) const {
+    return RequireTensor(name, dtype, std::span(shape), error, phase);
+  }
   [[nodiscard]] std::vector<const TensorDescriptor*> TensorsForPhase(
       Phase phase) const;
   [[nodiscard]] std::uint64_t TensorBytesForPhase(Phase phase) const noexcept;

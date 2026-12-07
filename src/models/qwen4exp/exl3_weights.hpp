@@ -15,15 +15,6 @@
 
 namespace gufo::models::qwen4exp {
 
-/// Source descriptors borrow the checkpoint. Permutations move whole 128-wide
-/// Hadamard blocks; no compressed payload is duplicated on the host.
-struct Exl3HostLinear {
-  quant::exl3::DeviceLinear view;
-  std::uint32_t shard{0};
-  std::uint64_t trellis_offset{0}, suh_offset{0}, svh_offset{0};
-  std::vector<std::uint32_t> input_blocks, output_blocks;
-};
-
 struct Exl3Storage {
   std::shared_ptr<quant::exl3::Checkpoint> checkpoint;
   /// Immutable calibrated HC mapping, shared with the draft loader.

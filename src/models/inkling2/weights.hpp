@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
@@ -103,7 +104,7 @@ struct Inkling2Weights {
   /// controllers of the Unsloth Q8_K_XL files). The TensorRefs of those tensors
   /// point into these buffers instead of the mapped file; the engine uploads
   /// them next to the file's own tensors.
-  std::vector<std::shared_ptr<const std::vector<float>>> widened;
+  std::shared_ptr<const std::deque<std::vector<float>>> widened;
 
   /// Parses the metadata, then finds and checks every tensor: name, shape,
   /// type (supported set; F32 where the format needs it; NVFP4 only on

@@ -101,26 +101,6 @@ Phase TensorPhase(std::string_view component, std::string_view name) {
   return Phase::kDitCore;
 }
 
-bool ReadExact(platform::PlatformFile descriptor, void* output,
-               std::size_t bytes, std::uint64_t offset) {
-  auto* destination = static_cast<std::byte*>(output);
-  std::size_t completed = 0;
-  while (completed < bytes) {
-    std::error_code ec;
-    const std::size_t result =
-        platform::ReadAt(descriptor, offset + completed,
-                         destination + completed, bytes - completed, ec);
-    if (ec == std::errc::interrupted) {
-      continue;
-    }
-    if (result == 0) {
-      return false;
-    }
-    completed += result;
-  }
-  return true;
-}
-
 struct HeaderTensor {
   DType dtype{DType::kBFloat16};
   std::vector<std::uint64_t> shape;
@@ -153,7 +133,8 @@ ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
     reader = core::SafetensorsReader::ReadHeader(
         *file_size, kMaximumHeaderBytes,
         [&](auto offset, char* out, auto bytes) {
-          if (!ReadExact(descriptor, out, bytes, offset))
+          std::error_code ec;
+          if (!platform::ReadFullyAt(descriptor, offset, out, bytes, bytes, ec))
             return false;
           if (offset == 8)
             telemetry->safetensors_header_bytes_read += offset + bytes;
@@ -168,36 +149,20 @@ ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
   ParsedHeader parsed;
   parsed.payload_offset = reader.payload_offset;
   parsed.file_bytes = *file_size;
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
-  for (const auto& [name, value] : reader.header.members()) {
-    if (name == "__metadata__") {
-      continue;
-    }
-    auto tensor = core::SafetensorsReader::Decode(
-        value, [](const auto& v) { return v.require_uint64(); });
-    if (!tensor)
-      throw std::runtime_error("tensor " + name + " has invalid layout");
-    const DType dtype = ParseDType(tensor->dtype);
-    const auto begin = tensor->begin, end = tensor->end;
-    if (begin == end || !tensor->InBounds(reader.payload_size) ||
-        !tensor->MatchesBytes(DTypeSize(dtype)))
-      throw std::runtime_error("tensor " + name +
-                               " has invalid payload bounds");
-    const auto [unused, inserted] = parsed.tensors.emplace(
-        name, HeaderTensor{dtype, std::move(tensor->shape), begin, end});
-    (void)unused;
-    if (!inserted) {
-      throw std::runtime_error("duplicate tensor " + name);
-    }
-    intervals.emplace_back(begin, end);
-  }
-  std::sort(intervals.begin(), intervals.end());
-  for (std::size_t index = 1; index < intervals.size(); ++index) {
-    if (intervals[index].first < intervals[index - 1].second) {
-      throw std::runtime_error("overlapping safetensors payloads in " +
-                               path.string());
-    }
-  }
+  reader.VisitDense(
+      core::SafetensorsReader::Coverage::kDisjoint,
+      [](const auto& value) { return value.require_uint64(); },
+      [](const auto& name) {
+        const auto dtype = ParseDType(name);
+        return std::pair{dtype, DTypeSize(dtype)};
+      },
+      [&](const auto& name, auto dtype, auto layout) {
+        if (!parsed.tensors
+                 .emplace(name, HeaderTensor{dtype, std::move(layout.shape),
+                                             layout.begin, layout.end})
+                 .second)
+          throw std::runtime_error("duplicate tensor " + name);
+      });
   return parsed;
 }
 
@@ -251,13 +216,17 @@ bool InjectFailure(FailureInjector* failures, std::string_view operation,
   return false;
 }
 
-struct FileInterval {
-  std::filesystem::path shard;
-  std::uint64_t begin{0};
-  std::uint64_t end{0};
-};
+void UpdatePeak(MemoryTelemetry* telemetry) {
+  telemetry->current_live_bytes =
+      telemetry->registered_host_bytes + telemetry->device_weight_bytes +
+      telemetry->persistent_bytes + telemetry->scratch_bytes;
+  telemetry->peak_live_bytes =
+      std::max(telemetry->peak_live_bytes, telemetry->current_live_bytes);
+}
 
-std::vector<FileInterval> BuildIntervals(
+}  // namespace
+
+std::vector<FileInterval> WeightFileIntervals(
     std::span<const TensorDescriptor* const> tensors) {
   const std::uint64_t page_size =
       static_cast<std::uint64_t>(platform::SystemPageSize());
@@ -289,16 +258,6 @@ std::vector<FileInterval> BuildIntervals(
   }
   return merged;
 }
-
-void UpdatePeak(MemoryTelemetry* telemetry) {
-  telemetry->current_live_bytes =
-      telemetry->registered_host_bytes + telemetry->device_weight_bytes +
-      telemetry->persistent_bytes + telemetry->scratch_bytes;
-  telemetry->peak_live_bytes =
-      std::max(telemetry->peak_live_bytes, telemetry->current_live_bytes);
-}
-
-}  // namespace
 
 std::string_view ToString(DType dtype) noexcept {
   switch (dtype) {
@@ -540,6 +499,20 @@ const TensorDescriptor* ModelInventory::FindTensor(
   return &tensors_[iterator->second];
 }
 
+const TensorDescriptor* ModelInventory::RequireTensor(
+    std::string_view name, DType dtype, std::span<const std::uint64_t> shape,
+    std::string* error, std::optional<Phase> phase) const {
+  const auto* tensor = FindTensor(name);
+  if (!tensor || tensor->dtype != dtype ||
+      !std::ranges::equal(tensor->shape, shape) ||
+      (phase && tensor->phase != *phase)) {
+    SetError(error,
+             "MiniMax H3 tensor missing or incompatible: " + std::string(name));
+    return nullptr;
+  }
+  return tensor;
+}
+
 std::vector<const TensorDescriptor*> ModelInventory::TensorsForPhase(
     Phase phase) const {
   std::vector<const TensorDescriptor*> result;
@@ -693,7 +666,7 @@ std::optional<PhaseSession> PhaseSession::Load(
                           std::string(ToString(phase)));
       return std::nullopt;
     }
-    const auto intervals = BuildIntervals(phase_tensors);
+    const auto intervals = WeightFileIntervals(phase_tensors);
     session.mappings_.reserve(intervals.size());
     for (const auto& interval : intervals) {
       if (Cancelled(cancellation, error) ||
@@ -741,19 +714,6 @@ std::optional<PhaseSession> PhaseSession::Load(
       }
     }
 
-    const auto find_mapping =
-        [&](const TensorDescriptor& tensor) -> const Mapping* {
-      for (auto& mapping : session.mappings_) {
-        if (mapping.shard == tensor.shard &&
-            tensor.file_offset >= mapping.file_offset &&
-            tensor.file_offset + tensor.payload_bytes <=
-                mapping.file_offset + mapping.bytes) {
-          return &mapping;
-        }
-      }
-      return nullptr;
-    };
-
     if (options.mode == ResidencyMode::kMappedReadOnly) {
       for (auto& mapping : session.mappings_) {
         if (Cancelled(cancellation, error) ||
@@ -771,7 +731,7 @@ std::optional<PhaseSession> PhaseSession::Load(
         UpdatePeak(&session.telemetry_);
       }
       for (const TensorDescriptor* tensor : phase_tensors) {
-        const Mapping* mapping = find_mapping(*tensor);
+        const Mapping* mapping = FindWeightMapping(session.mappings_, *tensor);
         if (mapping == nullptr) {
           SetError(error, "MiniMax H3 tensor mapping was not found");
           return std::nullopt;
@@ -813,7 +773,7 @@ std::optional<PhaseSession> PhaseSession::Load(
           return std::nullopt;
         }
         const TensorDescriptor& tensor = *phase_tensors[index];
-        const Mapping* mapping = find_mapping(tensor);
+        const Mapping* mapping = FindWeightMapping(session.mappings_, tensor);
         if (mapping == nullptr) {
           SetError(error, "MiniMax H3 tensor mapping was not found");
           return std::nullopt;

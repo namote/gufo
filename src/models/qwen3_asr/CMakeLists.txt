@@ -7,7 +7,6 @@ add_library(gufo_qwen3_asr STATIC
   hip/transcription_runtime.cpp
   loader.cpp
   prompt.cpp
-  tensor.cpp
   tokenizer.cpp
 )
 

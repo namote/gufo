@@ -3,15 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <stdexcept>
 
+#include "src/core/mapped_safetensors.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
-#include "src/core/safetensors_reader.hpp"
 #include "src/families/qwen/native_pack.hpp"
+#include "src/models/qwen4exp/weight_map.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -42,16 +42,13 @@ struct Binder {
         t->shape.empty() ||
         (rows > 1 &&
          (t->shape[0] != rows || (cols > 1 && t->shape.back() != cols))) ||
-        (t->dtype != ex::DType::kF16 && t->dtype != ex::DType::kBF16 &&
-         t->dtype != ex::DType::kF32))
+        !t->FloatType())
       Fail("invalid unquantized operand " + name);
     TensorRef ref;
     ref.data = t->data;
     ref.cols = cols;
     ref.rows = rows;
-    ref.type = t->dtype == ex::DType::kF16    ? core::GgmlType::kF16
-               : t->dtype == ex::DType::kBF16 ? core::GgmlType::kBF16
-                                              : core::GgmlType::kF32;
+    ref.type = *t->FloatType();
     ref.shard = t->shard;
     ref.file_offset = t->file_offset;
     ref.name = Name(name);
@@ -146,6 +143,35 @@ struct Binder {
             : "model.language_model.layers." + std::to_string(index) + ".";
     LayerWeights l;
     l.linear = !mtp && c.IsLinearLayer(index);
+    VisitLayerFields(
+        c, l.linear, !mtp && c.IsPleLayer(index), mtp,
+        [&](const LayerField& f) {
+          const auto name = std::string_view(f.native).starts_with("mtp.")
+                                ? std::string(f.native)
+                                : p + f.native;
+          auto& ref = l.*f.member;
+          using N = NativeLayout;
+          switch (f.layout) {
+            case N::kProjection:
+            case N::kInputVProjection:
+              ref = Linear(name, f.cols, f.rows, f.experts,
+                           f.layout == N::kInputVProjection);
+              break;
+            case N::kPlain:
+            case N::kWiden:
+            case N::kNormPlusOne:
+            case N::kQkvConv:
+              ref = Plain(name, f.cols, f.rows, f.layout != N::kPlain,
+                          f.layout == N::kNormPlusOne, false, false,
+                          f.layout == N::kQkvConv);
+              break;
+            case N::kVHeads:
+            case N::kNegExpVHeads:
+              ref = Plain(name, 1, f.cols, true, false,
+                          f.layout == N::kNegExpVHeads, true);
+              break;
+          }
+        });
     l.hc_attn = Mixer(p + "attn_hyper_connection.", true);
     l.hc_ffn = Mixer(p + "mlp_hyper_connection.", true);
     if (l.linear) {
@@ -154,72 +180,20 @@ struct Binder {
                          1, false, false, true);
       l.ssm_gate = Linear(a + "in_proj_z", c.hidden_size, c.SsmValueDim(), 1,
                           false, true);
-      l.ssm_out =
-          Linear(a + "out_proj", c.SsmValueDim(), c.hidden_size, 1, true);
-      l.ssm_conv1d =
-          Plain(a + "conv1d.weight", c.ssm_conv_kernel, c.SsmConvChannels(),
-                true, false, false, false, true);
       l.ssm_alpha = Plain(a + "in_proj_a.weight", c.hidden_size,
                           c.ssm_num_v_heads, true, false, false, true);
       l.ssm_beta = Plain(a + "in_proj_b.weight", c.hidden_size,
                          c.ssm_num_v_heads, true, false, false, true);
-      // Vectors are treated as one scalar per output head for the reorder.
-      l.ssm_a =
-          Plain(a + "A_log", 1, c.ssm_num_v_heads, true, false, true, true);
-      l.ssm_dt =
-          Plain(a + "dt_bias", 1, c.ssm_num_v_heads, true, false, false, true);
-      l.ssm_norm = Plain(a + "norm.weight", c.ssm_head_dim, 1, true);
     } else {
       const auto a = p + "self_attn.";
-      l.attn_q = Linear(a + "q_proj", c.hidden_size, 2 * c.AttentionQDim());
-      l.attn_k = Linear(a + "k_proj", c.hidden_size, c.AttentionKvDim());
-      l.attn_v = Linear(a + "v_proj", c.hidden_size, c.AttentionKvDim());
-      l.attn_out = Linear(a + "o_proj", c.AttentionQDim(), c.hidden_size);
-      l.attn_q_norm = Plain(a + "q_norm.weight", c.head_dim, 1, true, true);
-      l.attn_k_norm = Plain(a + "k_norm.weight", c.head_dim, 1, true, true);
       l.indexer_q = Linear(a + "indexer.index_qk_proj", c.hidden_size,
                            (c.indexer_heads + 1) * c.indexer_head_dim);
       l.indexer_k = l.indexer_q;
       l.indexer_q.rows = c.indexer_heads * c.indexer_head_dim;
       l.indexer_k.rows = c.indexer_head_dim;
       l.indexer_k.output_begin = l.indexer_q.rows;
-      l.indexer_q_norm = Plain(a + "indexer.q_layernorm.weight",
-                               c.indexer_head_dim, 1, true, true);
-      l.indexer_k_norm = Plain(a + "indexer.k_layernorm.weight",
-                               c.indexer_head_dim, 1, true, true);
     }
-    if (!mtp && c.IsPleLayer(index)) {
-      const auto a = p + "ple.";
-      l.ple_key = Plain(a + "key_proj.weight", c.PleEmbeddingDim(), c.HcDim());
-      l.ple_value =
-          Plain(a + "value_proj.weight", c.PleEmbeddingDim(), c.hidden_size);
-      l.ple_norm_key = Plain(a + "norm_key.weight", c.HcDim(), 1, true, true);
-      l.ple_norm_query =
-          Plain(a + "norm_query.weight", c.HcDim(), 1, true, true);
-      l.ple_norm_conv = Plain(a + "norm_conv.weight", c.HcDim(), 1, true, true);
-      l.ple_conv1d =
-          Plain(a + "conv1d.weight", c.ple_conv_kernel, c.HcDim(), true);
-    }
-    l.router = Plain(p + "mlp.gate.weight", c.hidden_size, c.num_experts);
-    l.shexp_gate_inp =
-        Plain(p + "mlp.shared_expert_gate.weight", c.hidden_size);
-    l.ffn_gate_exps = Linear(p + "mlp.experts.{}.gate_proj", c.hidden_size,
-                             c.expert_ff, c.num_experts);
-    l.ffn_up_exps = Linear(p + "mlp.experts.{}.up_proj", c.hidden_size,
-                           c.expert_ff, c.num_experts);
-    l.ffn_down_exps = Linear(p + "mlp.experts.{}.down_proj", c.expert_ff,
-                             c.hidden_size, c.num_experts);
-    l.shexp_gate = Linear(p + "mlp.shared_expert.gate_proj", c.hidden_size,
-                          c.shared_expert_ff);
-    l.shexp_up = Linear(p + "mlp.shared_expert.up_proj", c.hidden_size,
-                        c.shared_expert_ff);
-    l.shexp_down = Linear(p + "mlp.shared_expert.down_proj", c.shared_expert_ff,
-                          c.hidden_size);
     if (mtp) {
-      l.nextn_enorm = Plain("mtp.pre_fc_norm_embedding.weight", c.hidden_size,
-                            1, true, true);
-      l.nextn_hnorm =
-          Plain("mtp.pre_fc_norm_hidden.weight", c.HcDim(), 1, true, true);
       l.nextn_fc_embedding =
           Linear("mtp.fc_embedding", c.hidden_size, c.hidden_size);
       l.nextn_fc_hidden = Linear("mtp.fc_hidden", c.hidden_size, c.hidden_size);
@@ -266,11 +240,7 @@ TensorRef BindExl3LinearBank(Exl3Storage& storage, const std::string& module,
     auto name = module;
     if (name.find("{}") != std::string::npos)
       name.replace(name.find("{}"), 2, std::to_string(e));
-    const auto lin = storage.checkpoint->GetLinear(name);
-    // Every format of the checkpoint (ex::Supports) has fast kernels.
-    if (lin.in_features != k || lin.out_features != n ||
-        !ex::Supports(lin.codebook, lin.rate) || lin.bias != nullptr)
-      Fail("invalid projection geometry/rate/codebook " + name);
+    const auto lin = storage.checkpoint->GetLinear(name, k, n, false);
     if (!bank.empty() && (lin.rate != bank.front().view.rate ||
                           lin.codebook != bank.front().view.codebook))
       Fail("mixed expert formats in bank " + module + " at " + name);
@@ -308,15 +278,9 @@ void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
       {prefix + "input_mix_weight_down.weight", {c.hc_low_rank, width}},
       {prefix + "input_mix_weight_up.weight", {width, c.hc_low_rank}}};
   if (!patch.empty()) {
-    std::ifstream in(patch, std::ios::binary | std::ios::ate);
-    if (!in || in.tellg() < 8)
-      Fail("cannot read MTP mixer patch " + patch.string());
-    const auto file_size = static_cast<std::uint64_t>(in.tellg());
-    in.seekg(0);
-    const auto reader = core::SafetensorsReader::ReadHeader(
-        file_size, 64U << 20, [&](auto, char* out, auto length) {
-          return static_cast<bool>(in.read(out, length));
-        });
+    const auto file = core::MappedSafetensors::Open(
+        patch, platform::MapHint::kNone, 64U << 20);
+    const auto& reader = file.reader;
     for (const auto& [name, entry] : reader.header.members()) {
       if (name == "__metadata__")
         continue;
@@ -347,19 +311,16 @@ void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
           !layout->MatchesBytes(element))
         Fail("MTP mixer patch payload mismatch " + name);
       tensor.bytes = layout->end - layout->begin;
-      std::vector<std::uint8_t> bytes(tensor.bytes);
-      in.seekg(reader.payload_offset + layout->begin);
-      in.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-      if (!in)
-        Fail("truncated MTP mixer patch tensor " + name);
+      const auto* bytes =
+          reinterpret_cast<const std::uint8_t*>(file.Payload()) + layout->begin;
       if (const auto* existing = storage.checkpoint->Find(name)) {
         if (existing->dtype != tensor.dtype ||
             existing->shape != tensor.shape ||
             existing->bytes != tensor.bytes ||
-            std::memcmp(existing->data, bytes.data(), tensor.bytes) != 0)
+            std::memcmp(existing->data, bytes, tensor.bytes) != 0)
           Fail("in-shard MTP mixer differs from patch " + name);
       } else {
-        storage.converted.push_back(std::move(bytes));
+        storage.converted.emplace_back(bytes, bytes + tensor.bytes);
         tensor.data = storage.converted.back().data();
         storage.supplementary.insert_or_assign(name, std::move(tensor));
       }
@@ -369,9 +330,7 @@ void PrepareExl3MtpMixer(Exl3Storage& storage, const Config& c,
     const auto* tensor = storage.checkpoint->Find(name);
     if (tensor == nullptr && storage.supplementary.contains(name))
       tensor = &storage.supplementary.at(name);
-    if (tensor == nullptr || tensor->shape != shape ||
-        (tensor->dtype != ex::DType::kF16 &&
-         tensor->dtype != ex::DType::kBF16 && tensor->dtype != ex::DType::kF32))
+    if (tensor == nullptr || tensor->shape != shape || !tensor->FloatType())
       Fail("missing/invalid MTP mixer operand " + name);
   }
 }

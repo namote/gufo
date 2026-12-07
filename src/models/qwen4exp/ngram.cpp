@@ -14,7 +14,7 @@
 #include "src/core/quant/exl3/format.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
-#include "src/models/qwen4exp/host_reencode.hpp"
+#include "src/core/weights/reencode.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -262,7 +262,8 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else {
-    DecodeRowsF32(core::GgmlType::kBF16, src, row_bytes_, 1, row_dim_, dst);
+    core::weights::DecodeRowsF32(core::GgmlType::kBF16, src, row_bytes_, 1,
+                                 row_dim_, dst);
   }
 }
 
@@ -325,19 +326,9 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   CacheEntry* entry = cache_count_ != 0 ? &cache_entries_[slot] : nullptr;
   std::uint8_t* cached =
       entry != nullptr ? cache_rows_.data() + slot * row_bytes_ : nullptr;
-  std::size_t got = 0;
   std::error_code ec;
-  while (got < needed) {
-    const std::size_t n =
-        platform::ReadAt(file, begin + got, base + got, length - got, ec);
-    if (n == 0 && ec == std::errc::interrupted) {
-      continue;
-    }
-    if (n == 0) {
-      return false;
-    }
-    got += n;
-  }
+  if (!platform::ReadFullyAt(file, begin, base, length, needed, ec))
+    return false;
   if (owner != nullptr)
     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);
   // Cache only a complete row, still in its original quantized format.

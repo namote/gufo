@@ -88,10 +88,7 @@ Exl3Weights::Exl3Weights(const std::filesystem::path& directory,
 const exl3::Tensor* Exl3Weights::Require(const std::string& name,
                                          std::vector<std::int64_t> shape) {
   const auto* tensor = checkpoint_.Find(name);
-  if (!tensor || tensor->shape != shape ||
-      (tensor->dtype != exl3::DType::kF16 &&
-       tensor->dtype != exl3::DType::kBF16 &&
-       tensor->dtype != exl3::DType::kF32))
+  if (!tensor || tensor->shape != shape || !tensor->FloatType())
     Fail("missing or invalid floating tensor: " + name);
   selected_[name] = tensor;
   return tensor;
@@ -107,13 +104,9 @@ void Exl3Weights::AddMatrix(const std::string& key, const std::string& module,
   Matrix matrix{in, out, {}, nullptr};
   std::size_t bias_width = out;
   if (checkpoint_.IsQuantized(module)) {
-    matrix.quantized = checkpoint_.GetLinear(module);
+    matrix.quantized = checkpoint_.GetLinear(module, ((in + 127) / 128) * 128,
+                                             ((out + 127) / 128) * 128, true);
     const auto& linear = *matrix.quantized;
-    if (linear.in_features != ((in + 127) / 128) * 128 ||
-        linear.out_features != ((out + 127) / 128) * 128)
-      Fail("incompatible quantized dimensions: " + module);
-    if (!linear.bias)
-      Fail("missing projection bias: " + module);
     matrix.in_features = linear.in_features;
     matrix.out_features = linear.out_features;
     bias_width = linear.out_features;
@@ -135,8 +128,7 @@ void Exl3Weights::AddMatrix(const std::string& key, const std::string& module,
 }
 
 std::vector<float> Exl3Weights::FloatValues(const exl3::Tensor& tensor) {
-  if (tensor.dtype != exl3::DType::kF16 && tensor.dtype != exl3::DType::kBF16 &&
-      tensor.dtype != exl3::DType::kF32)
+  if (!tensor.FloatType())
     Fail("expected floating point tensor");
   const auto size = static_cast<std::size_t>(tensor.Elements());
   const std::size_t element = tensor.dtype == exl3::DType::kF32 ? 4 : 2;
@@ -145,15 +137,7 @@ std::vector<float> Exl3Weights::FloatValues(const exl3::Tensor& tensor) {
     Fail("invalid floating tensor storage");
   std::vector<float> result(size);
   for (std::size_t i = 0; i < size; ++i) {
-    if (tensor.dtype == exl3::DType::kF32) {
-      std::memcpy(&result[i], tensor.data + i * 4, 4);
-    } else {
-      std::uint16_t bits;
-      std::memcpy(&bits, tensor.data + i * 2, 2);
-      result[i] = tensor.dtype == exl3::DType::kBF16
-                      ? std::bit_cast<float>(std::uint32_t{bits} << 16)
-                      : static_cast<float>(exl3::HalfToDouble(bits));
-    }
+    result[i] = tensor.Value(i);
     if (!std::isfinite(result[i]))
       Fail("non-finite floating tensor value");
   }

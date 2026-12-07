@@ -72,6 +72,8 @@ GgufReader::GgufReader(GgufReader&& other) noexcept
       tensor_index_(std::move(other.tensor_index_)),
       mapped_regions_(std::move(other.mapped_regions_)),
       shards_(std::move(other.shards_)),
+      encoded_metadata_(std::move(other.encoded_metadata_)),
+      owned_data_(std::move(other.owned_data_)),
       owned_metadata_(std::move(other.owned_metadata_)) {
   other.data_ = nullptr;
   other.size_ = 0;
@@ -90,6 +92,8 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
     version_ = other.version_;
     alignment_ = other.alignment_;
     data_offset_ = other.data_offset_;
+    encoded_metadata_ = std::move(other.encoded_metadata_);
+    owned_data_ = std::move(other.owned_data_);
     owned_metadata_ = std::move(other.owned_metadata_);
     metadata_ = std::move(other.metadata_);
     tensors_ = std::move(other.tensors_);
@@ -119,6 +123,46 @@ std::unique_ptr<GgufReader> GgufReader::FromMetadata(
     if (!out->metadata_.emplace(own(name), std::move(entry)).second)
       throw std::invalid_argument("duplicate native metadata key");
   }
+  return out;
+}
+
+std::unique_ptr<GgufReader> GgufReader::FromTensors(
+    const GgufReader& metadata, std::vector<GgufTensorInfo> tensors,
+    const std::function<void(std::size_t, std::span<std::uint8_t>)>& fill) {
+  std::vector<std::pair<std::string, GgufMetadataValue>> entries;
+  for (const auto& [key, value] : metadata.metadata_)
+    entries.emplace_back(key, value);
+  auto out = FromMetadata(std::move(entries));
+  out->alignment_ = metadata.GetMetadataUint64("general.alignment")
+                        .value_or(metadata.alignment_);
+  if (!std::has_single_bit(out->alignment_) || out->alignment_ > UINT32_MAX)
+    throw std::invalid_argument("invalid native weight alignment");
+  const auto mask = out->alignment_ - 1;
+  for (auto& t : tensors) {
+    out->owned_metadata_.emplace_back(t.name);
+    t.name = out->owned_metadata_.back();
+    if (!out->tensor_index_.emplace(t.name, out->tensor_index_.size()).second)
+      throw std::invalid_argument("duplicate native tensor: " +
+                                  std::string(t.name));
+    t.size_bytes = quant::EncodedSizeBytes(t.type, t.ElementCount());
+    if (!t.size_bytes || out->size_ > SIZE_MAX - mask ||
+        t.size_bytes > SIZE_MAX - out->size_ - mask)
+      throw std::invalid_argument("invalid native weight size: " +
+                                  std::string(t.name));
+    t.offset = out->size_;
+    out->size_ = (out->size_ + t.size_bytes + mask) & ~mask;
+  }
+  out->owned_data_.resize(out->size_);
+  out->data_ = out->owned_data_.data();
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    auto& t = tensors[i];
+    auto bytes = std::span(out->owned_data_).subspan(t.offset, t.size_bytes);
+    fill(i, bytes);
+    t.data = bytes.data();
+  }
+  out->tensors_ = std::move(tensors);
+  if (out->size_)
+    out->mapped_regions_.push_back({out->data_, out->size_});
   return out;
 }
 
@@ -406,6 +450,7 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
 
   // Parse metadata key-value pairs
   for (std::uint64_t i = 0; i < metadata_count; ++i) {
+    const auto start = offset;
     std::string_view key;
     if (!ReadString(data_, size_, offset, key)) {
       if (error_msg != nullptr) {
@@ -662,6 +707,9 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
       }
     }
 
+    if (options.retain_encoded_metadata)
+      encoded_metadata_.emplace_back(key,
+                                     std::span(data_ + start, offset - start));
     if (key == "general.alignment") {
       const auto* value = std::get_if<std::uint64_t>(&meta_val.value);
       if (!value || !std::has_single_bit(*value) || *value > UINT32_MAX) {
@@ -885,6 +933,21 @@ std::vector<std::string_view> GgufReader::GetMetadataStringArray(
     return std::get<std::vector<std::string_view>>(meta->value);
   }
   return {};
+}
+
+std::optional<GgufDataLocation> GgufReader::LocateData(
+    const void* data) const noexcept {
+  const auto address = reinterpret_cast<std::uintptr_t>(data);
+  for (std::size_t i = 0; i < mapped_regions_.size(); ++i) {
+    const auto& region = mapped_regions_[i];
+    const auto base = reinterpret_cast<std::uintptr_t>(region.data);
+    if (region.data && address >= base && address - base < region.size) {
+      const auto offset = address - base;
+      return GgufDataLocation{static_cast<std::uint32_t>(i), offset,
+                              region.size - offset};
+    }
+  }
+  return std::nullopt;
 }
 
 const GgufTensorInfo* GgufReader::FindTensor(

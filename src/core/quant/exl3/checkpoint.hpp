@@ -34,6 +34,8 @@ struct Tensor {
   std::uint32_t shard = 0;
   std::uint64_t file_offset = 0;
 
+  /// GGML layout of a directly readable floating tensor.
+  [[nodiscard]] std::optional<core::GgmlType> FloatType() const noexcept;
   [[nodiscard]] std::int64_t Elements() const noexcept;
   /// Element `i` of an F16, BF16 or F32 tensor, widened exactly to float.
   /// Throws std::logic_error for other dtypes.
@@ -98,6 +100,8 @@ public:
   /// The EXL3 linear stored under `module`. Throws std::runtime_error when a
   /// tensor is missing or inconsistent (shapes, dtypes, bit rate, codebook).
   [[nodiscard]] Linear GetLinear(std::string_view module) const;
+  [[nodiscard]] Linear GetLinear(std::string_view module, std::size_t in,
+                                 std::size_t out, bool with_bias) const;
 
 private:
   Checkpoint();

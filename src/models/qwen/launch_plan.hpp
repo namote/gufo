@@ -1,26 +1,13 @@
 #pragma once
 
+#include "src/families/decoder/binding.hpp"
 #include "src/families/decoder/blocks.hpp"
 #include "src/models/qwen/state.hpp"
 
 namespace gufo::models::qwen {
 
-enum TextMatrix : unsigned {
-  Wq,
-  Wk,
-  Wv,
-  Wqkv,
-  Wgate,
-  Wa,
-  Wb,
-  Wo,
-  Ws,
-  Wg,
-  Wu,
-  Wd,
-  Head,
-  WdPacked
-};
+using families::decoder::binding::TextMatrix;
+using enum TextMatrix;
 inline constexpr auto text_matrices =
     std::to_array({&QwenLayerWeights::attn_q, &QwenLayerWeights::attn_k,
                    &QwenLayerWeights::attn_v, &QwenLayerWeights::attn_qkv,

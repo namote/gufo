@@ -13,24 +13,12 @@
 
 namespace gufo::models::qwen3_asr {
 
-struct MappedRegion {
-  const std::byte* data{nullptr};
-  std::size_t size{0};
-  std::size_t payload_offset{0};
-};
+using core::weights::MappedRegion;
 
-struct LoadResult {
+struct LoadResult : core::weights::MappedWeights {
   bool ok{false};
   std::string error;
   ModelConfig config;
-  std::unique_ptr<TensorStore> store;
-  std::vector<std::shared_ptr<void>> mappings;
-  std::vector<MappedRegion> mapped_regions;
-
-  /// Restrict each mapped shard to tensors used by this component, preserving
-  /// the original payload alignment for GPU upload.
-  [[nodiscard]] std::vector<MappedRegion> RegionsFor(
-      std::initializer_list<std::string_view> prefixes) const;
 };
 
 [[nodiscard]] LoadResult LoadModelDirectory(const std::string& model_dir);

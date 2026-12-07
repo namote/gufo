@@ -15,29 +15,7 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
-/// One resident GGUF weight or compressed EXL3 descriptor bank.
-struct DeviceTensor {
-  void* data{nullptr};
-  core::GgmlType type{core::GgmlType::kF32};
-  std::uint32_t cols{0};
-  std::uint32_t rows{0};
-  std::uint32_t experts{1};
-
-  const quant::exl3::DeviceLinear* exl3{nullptr};  ///< Stable host descriptors.
-  const quant::exl3::DeviceLinear* device_exl3{nullptr};
-  std::uint32_t output_begin{0};
-
-  const quant::exl3::ExpertFormat* exl3_format{nullptr};
-
-  operator quant::exl3::ExpertBank() const noexcept {
-    return {exl3, device_exl3, cols, rows, experts, exl3_format};
-  }
-
-  [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
-  [[nodiscard]] const float* f32() const noexcept {
-    return static_cast<const float*>(data);
-  }
-};
+using core::weights::DeviceTensor;
 
 struct DeviceMixer {
   DeviceTensor norm;

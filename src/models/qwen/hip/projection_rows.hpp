@@ -71,22 +71,26 @@ inline families::decoder::MixerOperands BindMixerOperands(
           c.SsmQkvSize(),       c.ssm_inner_size,
           c.ssm_time_step_rank, c.intermediate_size};
 }
-struct QwenMatrixPorts {
-  const models::QwenTensorRef& weight;
-  float *input, *output;
-};
-inline QwenMatrixPorts BindMatrix(const models::QwenLayerWeights& w,
-                                  QwenGpuArena& a,
-                                  models::qwen::TextMatrix role,
-                                  std::size_t context_offset = 0) {
-  using namespace models::qwen;
-  float* outputs[] = {a.d_ssm_qkv,  a.d_k,         a.d_v,        a.d_ssm_qkv,
-                      a.d_ssm_gate, a.d_alpha_buf, a.d_beta_buf, a.d_attn_out,
-                      a.d_attn_out, a.d_ffn_gate,  a.d_ffn_up,   a.d_ffn_out};
-  float* x = role == Wo || role == Ws ? a.d_ssm_out + context_offset
-             : role == Wd             ? a.d_ffn_act
-                                      : a.d_normed;
-  return {w.*text_matrices[role], x, outputs[role]};
+inline families::decoder::binding::RowBuffers BindRows(
+    const QwenGpuScratchView& s, float* logits = nullptr) {
+  return {s.decode.hidden.data(),
+          s.decode.normed.data(),
+          s.ssm.qkv.data(),
+          s.attention.q.data(),
+          s.attention.k.data(),
+          s.attention.v.data(),
+          s.ssm.gate.data(),
+          s.ssm.alpha.data(),
+          s.ssm.beta.data(),
+          s.ssm.out.data(),
+          s.attention.output.data(),
+          s.ffn.gate.data(),
+          s.ffn.up.data(),
+          s.ffn.activation.data(),
+          s.ffn.out.data(),
+          reinterpret_cast<float*>(s.decode.weight_bf16.data()),
+          logits,
+          nullptr};
 }
 // A bound matrix and dense FP32 rows. Decode, prompt, and verify supply
 // different buffer views to the same projection families.

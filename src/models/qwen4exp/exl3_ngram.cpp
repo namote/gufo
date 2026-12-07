@@ -9,8 +9,8 @@
 #include <stdexcept>
 
 #include "src/core/json.hpp"
+#include "src/core/mapped_safetensors.hpp"
 #include "src/core/quant/exl3/format.hpp"
-#include "src/core/safetensors_reader.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -95,14 +95,9 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
   std::uint64_t row_bytes = 0;
   std::string codec;  // the first part's codec metadata, for equality
   for (std::uint32_t f = 0; f < paths.size(); ++f) {
-    std::string error;
-    auto file = platform::ReadOnlyMappedFile::Open(paths[f], &error);
-    if (!file.valid())
-      Fail(error);
-    if (file.size() < 8)
-      Fail("truncated header length");
+    platform::ReadOnlyMappedFile file;
     const auto reader =
-        core::SafetensorsReader::Read(file.data(), file.size(), 64U << 20);
+        core::MappedSafetensors::ReadFile(paths[f], file, 64U << 20);
     const auto* meta = reader.header.find("__metadata__");
     if (!meta || meta->member_str("format") != "exl3_ngram_trellis" ||
         meta->member_str("version") != "1" ||
@@ -127,37 +122,25 @@ Exl3Ngram Exl3Ngram::Open(std::span<const std::filesystem::path> paths) {
       Fail("table parts disagree on K/row_dim/rows");
     }
     const auto data = reader.payload_offset;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const auto& [name, v] : reader.header.members()) {
-      if (name == "__metadata__")
-        continue;
-      auto tensor = core::SafetensorsReader::Decode(v, Integer);
-      if (!tensor)
-        Fail("invalid tensor header");
-      const unsigned size =
-          tensor->dtype == "I64"
-              ? 8
-              : (tensor->dtype == "I16" || tensor->dtype == "F16" ? 2 : 0);
-      if (!tensor->InBounds(reader.payload_size) ||
-          tensor->begin == tensor->end || !tensor->MatchesBytes(size))
-        Fail("invalid dtype/payload for " + name);
-      Entry e{std::move(tensor->dtype), std::move(tensor->shape), tensor->begin,
-              tensor->end, f};
-      ranges.emplace_back(e.begin, e.end);
-      e.begin += data;
-      e.end += data;
-      if (name.ends_with(".head_bias")) {
-        if (!prefix.empty())
-          Fail("multiple embedding tables");
-        prefix = name.substr(0, name.size() - 10);
-      }
-      if (!entries.emplace(name, std::move(e)).second)
-        Fail("tensor " + name + " appears in several table parts");
-    }
-    std::sort(ranges.begin(), ranges.end());
-    for (std::size_t i = 1; i < ranges.size(); ++i)
-      if (ranges[i].first < ranges[i - 1].second)
-        Fail("overlapping tensors");
+    reader.VisitDense(
+        core::SafetensorsReader::Coverage::kDisjoint, Integer,
+        [](const std::string& dtype) {
+          const unsigned width =
+              dtype == "I64" ? 8 : (dtype == "I16" || dtype == "F16" ? 2 : 0);
+          return std::pair{std::string_view(dtype), width};
+        },
+        [&](const std::string& name, std::string_view,
+            core::SafetensorsReader::Tensor tensor) {
+          Entry e{std::move(tensor.dtype), std::move(tensor.shape),
+                  data + tensor.begin, data + tensor.end, f};
+          if (name.ends_with(".head_bias")) {
+            if (!prefix.empty())
+              Fail("multiple embedding tables");
+            prefix = name.substr(0, name.size() - 10);
+          }
+          if (!entries.emplace(name, std::move(e)).second)
+            Fail("tensor " + name + " appears in several table parts");
+        });
     out.files.push_back(std::move(file));
   }
   if (prefix.empty())

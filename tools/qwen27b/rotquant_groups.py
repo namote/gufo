@@ -53,9 +53,8 @@ def rotated_layers(kv: dict) -> int:
 # The loader falls back to token_embd when output.weight is absent.
 TIED_HEADS = {"head_in": "token_embd.weight"}
 
-# Types accepted by src/models/qwen/weights.cpp SupportsTensorType. Q8_K is
-# accepted there for projections but is an activation format that
-# llama-quantize cannot target, so recipes cannot select it.
+# Formats used by the rotation recipes. The shared block-dot kernels also
+# support the legacy Q5 formats and the Q8_K activation layout.
 _PROJECTION = {"F32", "BF16", "Q8_0", "Q6_K", "Q5_K", "Q4_K", "Q3_K", "IQ4_NL", "IQ4_XS", "IQ3_S"}
 _EMBEDDING = {"F32", "BF16", "Q8_0", "Q6_K", "Q5_K", "Q4_K", "Q3_K", "IQ4_NL", "IQ4_XS", "IQ3_S"}
 SUPPORTED_TYPES = {

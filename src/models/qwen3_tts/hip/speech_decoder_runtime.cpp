@@ -67,25 +67,10 @@ using DeviceBuffer =
 
 using core::hip::DeviceRegion;
 
-const Tensor& RequireF32Tensor(const TensorStore& store, std::string_view name,
-                               std::span<const std::uint64_t> shape) {
-  const Tensor* tensor = store.Find(name);
-  if (tensor == nullptr) {
-    throw std::runtime_error("missing Qwen3-TTS speech tensor: " +
-                             std::string(name));
-  }
-  if (tensor->dtype != DType::kF32 ||
-      !std::ranges::equal(tensor->shape, shape)) {
-    throw std::runtime_error("unexpected Qwen3-TTS speech tensor layout: " +
-                             std::string(name));
-  }
-  return *tensor;
-}
-
 const float* ResolveF32(const TensorStore& store, const DeviceRegion& region,
                         std::string_view name,
                         std::span<const std::uint64_t> shape) {
-  const Tensor& tensor = RequireF32Tensor(store, name, shape);
+  const Tensor& tensor = store.Require(name, DType::kF32, shape);
   const void* pointer = region.Resolve(tensor.data);
   if (pointer == nullptr) {
     throw std::runtime_error(

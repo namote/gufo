@@ -8,7 +8,7 @@
 #include <limits>
 #include <optional>
 
-#include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/weight_upload.hpp"
 #include "src/core/mapped_prefetch.hpp"
 
 namespace gufo::core::hip {
@@ -35,21 +35,15 @@ public:
         allocation_.Allocate(bytes + shift, nullptr)) {
       device_ = shift ? allocation_.get() + shift : allocation_.get();
       const auto copied =
-          stream ? hipMemcpyAsync(device_, host, bytes, hipMemcpyHostToDevice,
-                                  *stream)
-                 : hipMemcpy(device_, host, bytes, hipMemcpyHostToDevice);
+          gufo::hip::WeightUpload::CopyHost(device_, host, bytes, stream);
       if (copied == hipSuccess)
         return true;
       allocation_.Reset();
       device_ = nullptr;
     }
     auto* source = const_cast<std::byte*>(host);
-    if (hipHostRegister(source, bytes,
-                        hipHostRegisterMapped | hipHostRegisterReadOnly) !=
-        hipSuccess)
-      return false;
-    if (hipHostGetDevicePointer(&device_, source, 0) != hipSuccess) {
-      (void)hipHostUnregister(source);
+    if (gufo::hip::WeightUpload::RegisterReadOnly(source, bytes, &device_) !=
+        hipSuccess) {
       device_ = nullptr;
       return false;
     }

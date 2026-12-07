@@ -6,6 +6,8 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
 
+#include "src/families/decoder/binding.hpp"
+
 namespace gufo::models::inkling2 {
 
 inline constexpr std::size_t kKvRowBytes = 1024 * 2;  // one K or V row, f16
@@ -65,6 +67,10 @@ struct Inkling2Config {
   }
   /// Physical layer applied at visit `v` (0 <= v < n_visits).
   [[nodiscard]] std::uint32_t PhysOfVisit(std::uint32_t v) const;
+  [[nodiscard]] families::decoder::binding::LayerVisit Visit(unsigned v) const {
+    const auto layer = PhysOfVisit(v);
+    return {layer, VisitSlot(v, layer)};
+  }
   /// Session tables put the first visit to each physical layer first, then
   /// one extra span of core layers per repetition.
   [[nodiscard]] std::uint32_t PhysOfSlot(std::uint32_t slot) const {

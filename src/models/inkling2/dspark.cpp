@@ -13,6 +13,9 @@
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/weight_upload.hpp"
+#include "src/core/text/capacities.hpp"
+#include "src/core/weights/encoding.hpp"
+#include "src/core/weights/gguf_binder.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
@@ -41,13 +44,16 @@ constexpr int kE = dsp::kEmbd;
 const GgufTensorInfo& RequireDraftTensor(const GgufReader& file,
                                          std::string_view name, GgmlType type,
                                          uint64_t count, uint64_t columns = 0) {
-  const auto* tensor = file.FindTensor(name);
-  if (!tensor || tensor->type != type || tensor->ElementCount() != count)
-    throw std::runtime_error("invalid drafter tensor " + std::string(name));
-  if (columns &&
-      (tensor->dimensions.size() != 2 || tensor->dimensions.front() != columns))
-    throw std::runtime_error("invalid drafter matrix shape " +
-                             std::string(name));
+  std::string error;
+  core::weights::GgufBinder binder(file, &error);
+  const auto accepts = [type](GgmlType stored) { return type == stored; };
+  const std::array dims{columns, columns ? count / columns : 0};
+  const auto* tensor = columns ? binder.Find(name, dims, accepts)
+                               : binder.FindElements(name, count, accepts);
+  if (!tensor || (columns && count % columns))
+    throw std::runtime_error(error.empty() ? "invalid drafter matrix shape " +
+                                                 std::string(name)
+                                           : error);
   return *tensor;
 }
 void ReadDraftShape(const GgufReader& file, float target_softcap, float& theta,
@@ -102,11 +108,7 @@ struct Drafter::Impl {
   Target target{};
   float theta{}, eps{};
   int head_rows{};
-  struct Layer {
-    const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *k_ctx_norm, *ctx_norm;
-    const void *wq, *wk, *wv, *wo, *wg, *wu, *wd, *wk_ctx, *wv_ctx;
-  };
-  std::array<Layer, kDraftLayers> layer{};
+  std::array<DraftLayerWeights, kDraftLayers> layer{};
   const float *mask = nullptr, *out_norm = nullptr, *markov_norm = nullptr,
               *bj = nullptr;
   const uint16_t *w1 = nullptr, *wj = nullptr;
@@ -149,7 +151,8 @@ struct Drafter::Impl {
   template<class T>
   T* Copy(std::span<const T> host) {
     T* dst = Reserve<T>(host.size());
-    Check(hipMemcpy(dst, host.data(), host.size_bytes(), hipMemcpyHostToDevice),
+    Check(::gufo::hip::WeightUpload::CopyHost(dst, host.data(),
+                                              host.size_bytes()),
           "upload");
     return dst;
   }
@@ -628,8 +631,8 @@ struct Drafter::Impl {
       bytes += selected.size() * sizeof(uint16_t);
     } else {
       staging.Reset(selected.size());
-      Check(hipMemcpy(staging.get(), selected.data(), staging.bytes(),
-                      hipMemcpyHostToDevice),
+      Check(::gufo::hip::WeightUpload::CopyHost(staging.get(), selected.data(),
+                                                staging.bytes()),
             "stage proposal dictionary");
       score_q8 = Reserve<int8_t>(selected.size());
       score_scale = Reserve<float>(ids.size());
@@ -655,36 +658,47 @@ struct Drafter::Impl {
     const auto format = ClassifyDraftMatrices(file, &error);
     if (!format)
       throw std::runtime_error(error);
-    const bool convert = (*format == DraftMatrixType::kBF16 &&
-                          precision == DraftPrecision::kQ8_0);
-    bf16 = *format == DraftMatrixType::kBF16 && !convert;
+    const auto stored =
+        *format == DraftMatrixType::kBF16 ? GgmlType::kBF16 : GgmlType::kQ8_0;
+    const bool convert = precision == DraftPrecision::kQ8_0 &&
+                         core::weights::UploadEncodingFor(
+                             core::weights::UploadRole::kRequantizeBf16,
+                             stored) == core::weights::UploadEncoding::kQ8_0;
+    const auto resident = convert ? GgmlType::kQ8_0 : stored;
+    bf16 = resident == GgmlType::kBF16;
     head_bf16 = static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
     auto upload =
         ::gufo::hip::WeightUpload::Create(file.GetMappedRegions(), &error);
     if (!upload)
       throw std::runtime_error(error);
-    size_t total = 0;
-    const auto tensor = [&](std::string_view name, GgmlType type,
-                            size_t elements, size_t columns = 0) {
-      const auto& source =
-          RequireDraftTensor(file, name, type, elements, columns);
-      uint8_t* dest = Reserve<uint8_t>(source.size_bytes);
-      if (!upload->CopyMapped(source.data, source.size_bytes, dest, &error))
+    core::WeightBudget total;
+    const auto place = [&](const GgufTensorInfo& source, GgmlType to,
+                           std::size_t rows,
+                           std::size_t columns) -> const void* {
+      const auto stride = core::weights::UploadedRowBytes(to, columns);
+      const auto location = file.LocateData(source.data);
+      if (!location || !stride || rows > SIZE_MAX / stride)
+        throw std::runtime_error("invalid drafter tensor " +
+                                 std::string(source.name));
+      const auto bytes = rows * stride;
+      auto* dest = Reserve<uint8_t>(bytes);
+      if (!::gufo::hip::WeightUpload::PutRows(
+              {source.data, upload.get(), location->shard,
+               location->file_offset},
+              source.type, to, rows, columns, dest, &error))
         throw std::runtime_error(error);
-      total += source.size_bytes;
-      return static_cast<const void*>(dest);
+      total.Add(bytes);
+      return dest;
     };
-    const auto f32 = [&](std::string_view name, size_t n) {
-      return static_cast<const float*>(tensor(name, GgmlType::kF32, n));
+    const auto f32 = [&](std::string_view name, size_t elements) {
+      const auto& t = RequireDraftTensor(file, name, GgmlType::kF32, elements);
+      return static_cast<const float*>(place(t, t.type, 1, elements));
     };
     const auto bf = [&](std::string_view name, size_t rows, size_t columns) {
-      return static_cast<const uint16_t*>(
-          tensor(name, GgmlType::kBF16, rows * columns, columns));
+      const auto& t = RequireDraftTensor(file, name, GgmlType::kBF16,
+                                         rows * columns, columns);
+      return static_cast<const uint16_t*>(place(t, t.type, rows, columns));
     };
-    constexpr const void* Layer::* matrices[] = {
-        &Layer::wq, &Layer::wk, &Layer::wv,     &Layer::wo,    &Layer::wg,
-        &Layer::wu, &Layer::wd, &Layer::wk_ctx, &Layer::wv_ctx};
-    static_assert(std::size(matrices) == std::size(kDraftMatrices));
     for (size_t l = 0; l < layer.size(); ++l) {
       const auto prefix = "blk." + std::to_string(l) + ".";
       auto& dest = layer[l];
@@ -694,20 +708,12 @@ struct Drafter::Impl {
       dest.q_norm = f32(prefix + "attn_q_norm.weight", kHead);
       dest.k_norm = f32(prefix + "attn_k_norm.weight", kHead);
       dest.k_ctx_norm = f32(prefix + "attn_k_ctx_norm.weight", kHead);
-      for (size_t index = 0; index < std::size(matrices); ++index) {
-        const auto& spec = kDraftMatrices[index];
-        const std::string name = prefix + std::string(spec.suffix);
-        if (convert) {
-          const auto& source =
-              RequireDraftTensor(file, name, GgmlType::kBF16, spec.elements);
-          std::vector<uint8_t> encoded(Q8_0Bytes(spec.elements));
-          QuantizeBf16ToQ8_0Parallel(static_cast<const uint16_t*>(source.data),
-                                     spec.elements, encoded.data());
-          dest.*matrices[index] = Copy<uint8_t>(encoded);
-          total += encoded.size();
-        } else
-          dest.*matrices[index] = tensor(
-              name, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, spec.elements);
+      for (const auto& spec : kDraftMatrices) {
+        const auto& t =
+            RequireDraftTensor(file, prefix + std::string(spec.suffix), stored,
+                               spec.elements, spec.input_columns);
+        dest.*spec.member =
+            place(t, resident, spec.output_rows, spec.input_columns);
       }
     }
     // The checkpoint has one mask vector; the container repeats it per slot.
@@ -717,12 +723,7 @@ struct Drafter::Impl {
     if (!std::equal(mask_rows + kE, mask_rows + masks.ElementCount(),
                     mask_rows))
       throw std::runtime_error("inconsistent repeated draft mask");
-    auto* resident_mask = Reserve<float>(kE);
-    if (!upload->CopyMapped(masks.data, kE * sizeof(float), resident_mask,
-                            &error))
-      throw std::runtime_error(error);
-    mask = resident_mask;
-    total += kE * sizeof(float);
+    mask = static_cast<const float*>(place(masks, masks.type, 1, kE));
     out_norm = f32("output_norm.weight", kE);
     markov_norm = f32("markov_ctx_norm.weight", kE);
     bj = f32("joint_proj.bias", 3 * kRank);
@@ -738,7 +739,8 @@ struct Drafter::Impl {
     }
     if (!upload->Finish(&error))
       throw std::runtime_error(error);
-    return total + LoadHead(file);
+    total.Add(LoadHead(file));
+    return total.bytes;
   }
 };
 

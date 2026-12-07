@@ -42,6 +42,8 @@ add_qwen4exp_test(draft_vocab gufo_core "cpu")
 add_qwen4exp_test(draft_head_q4k gufo_core "cpu")
 # DFlash-2 Hugging Face loading and the scalar draft forward (tiny drafter).
 add_qwen4exp_test(dflash_reference gufo_core "cpu;dflash2")
+add_test(NAME qwen4exp.dflash_loader COMMAND qwen4exp_dflash_reference_test --loader-only)
+set_tests_properties(qwen4exp.dflash_loader PROPERTIES LABELS "qwen4exp;cpu;dflash2")
 
 add_executable(qwen4exp_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen4exp_reference_probe PRIVATE

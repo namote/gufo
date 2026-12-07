@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/hip/weight_upload.hpp"
+
 namespace gufo::models::qwen3_tts::hip {
 namespace {
 
@@ -74,8 +76,8 @@ const float* EncoderWeights::Load(std::string_view name,
   }
   auto allocation = std::make_unique<EncoderDeviceBuffer<float>>(host.size());
   RequireEncoderHip(
-      hipMemcpy(allocation->get(), host.data(), host.size() * sizeof(float),
-                hipMemcpyHostToDevice),
+      gufo::hip::WeightUpload::CopyHost(allocation->get(), host.data(),
+                                        host.size() * sizeof(float)),
       "copy Qwen3-TTS encoder weight");
   const float* pointer = allocation->get();
   allocations_.push_back(std::move(allocation));
@@ -113,8 +115,8 @@ const float* EncoderWeights::LoadBfloat16CodebookEmbedding(
   auto allocation =
       std::make_unique<EncoderDeviceBuffer<float>>(embedding.size());
   RequireEncoderHip(
-      hipMemcpy(allocation->get(), embedding.data(),
-                embedding.size() * sizeof(float), hipMemcpyHostToDevice),
+      gufo::hip::WeightUpload::CopyHost(allocation->get(), embedding.data(),
+                                        embedding.size() * sizeof(float)),
       "copy Qwen3-TTS encoder codebook embedding");
   const float* pointer = allocation->get();
   allocations_.push_back(std::move(allocation));

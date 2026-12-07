@@ -13,27 +13,8 @@ using core::plan::KernelTable;
 using core::plan::LaunchList;
 using core::plan::Shape;
 
-enum Row : unsigned {
-  Hidden,
-  Norm,
-  Qkv,
-  Q,
-  K,
-  V,
-  Gate,
-  Alpha,
-  Beta,
-  Context,
-  Writer,
-  FfnGate,
-  Up,
-  Activation,
-  FfnOut,
-  Packed,
-  Logits,
-  Tokens,
-  RowCount
-};
+using families::decoder::binding::Row;
+using enum Row;
 inline Buffer RowSlot(Row r) {
   return {"rows", r};
 }
@@ -51,14 +32,15 @@ inline std::string_view Projection(const QwenTensorRef& w) {
                                                       : "GEMV";
 }
 inline core::plan::Launch MatrixOp(LaunchList& list, const QwenTensorRef& w,
-                                   Matrix id, Row x, Row y, unsigned cols,
-                                   unsigned inner) {
+                                   Matrix id, unsigned cols, unsigned inner,
+                                   bool packed = false) {
+  const auto [x, y] = RowsFor(id);
   Buffer weight{"matrix", id};
   list.inputs.push_back(weight);
   return {Projection(w),
           Shape::PassRows(cols, inner),
           {RowSlot(x), weight},
-          {RowSlot(y)}};
+          {RowSlot(packed ? Packed : y)}};
 }
 
 enum Class : unsigned {
@@ -139,12 +121,13 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     else
       list.launches.push_back(std::move(launch));
   };
-  const auto matrix = [&](Matrix m, Row x, Row y, unsigned cols,
-                          unsigned inner) {
-    return MatrixOp(list, l.*matrices[m], m, x, y, cols, inner);
+  const auto matrix = [&](Matrix m, unsigned cols, unsigned inner,
+                          bool packed = false) {
+    return MatrixOp(list, l.*matrices[m], m, cols, inner, packed);
   };
-  const auto proj = [&](Matrix m, Row x, Row y, unsigned cols, unsigned inner) {
-    AppendProjection(list, matrix(m, x, y, cols, inner));
+  const auto proj = [&](Matrix m, unsigned cols, unsigned inner,
+                        bool packed = false) {
+    AppendProjection(list, matrix(m, cols, inner, packed));
   };
   const auto h = c.hidden_size, a = c.AttentionSize(),
              kv = c.num_key_value_heads * c.head_dim, ff = c.intermediate_size,
@@ -154,9 +137,9 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     if (l.attn_q.exl3)
       add("Exl3Qkv", {Norm}, {Qkv, K, V});
     else {
-      proj(Wq, Norm, Qkv, 2 * a, h);
-      proj(Wk, Norm, K, kv, h);
-      proj(Wv, Norm, V, kv, h);
+      proj(Wq, 2 * a, h);
+      proj(Wk, kv, h);
+      proj(Wv, kv, h);
     }
     if (t.inputs)
       add("QkvTerms", {Norm, Qkv, K, V}, {Qkv, K, V}, true);
@@ -179,20 +162,20 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
         });
     if (l.rotation.attn_out_in)
       add("RotateAttention", {Context}, {Context}, false, a);
-    proj(Wo, Context, Writer, h, a);
+    proj(Wo, h, a);
   } else {
     if (l.attn_qkv.exl3)
       add("Exl3QkvGate", {Norm}, {Qkv, Gate});
     else {
-      proj(Wqkv, Norm, Qkv, c.SsmQkvSize(), h);
-      proj(Wgate, Norm, Gate, z, h);
+      proj(Wqkv, c.SsmQkvSize(), h);
+      proj(Wgate, z, h);
     }
     if (shape.packed_control) {
-      proj(Wa, Norm, Packed, 2 * rank, h);
+      proj(Wa, 2 * rank, h, true);
       add("PackedControls", {Packed}, {Alpha, Beta});
     } else {
-      proj(Wa, Norm, Alpha, rank, h);
-      proj(Wb, Norm, Beta, rank, h);
+      proj(Wa, rank, h);
+      proj(Wb, rank, h);
     }
     if (t.inputs)
       add("SsmTerms", {Norm, Qkv, Gate, Alpha, Beta}, {Qkv, Gate, Alpha, Beta},
@@ -200,7 +183,7 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     add("SSMConvRecurrenceBatch", {Qkv, Gate, Alpha, Beta}, {Context});
     if (l.rotation.ssm_out_in)
       add("RotateSsm", {Context}, {Context}, false, z);
-    proj(Ws, Context, Writer, h, z);
+    proj(Ws, h, z);
   }
   if (t.writer)
     add("WriterTerms", {Context, Writer}, {Writer}, true,
@@ -218,14 +201,14 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     if (shape.fused_gate)
       mlp.gate = op("PackedQuantSwiGLU", {Norm}, {Activation});
     else if (shape.packed_gate) {
-      mlp.gate = matrix(Wg, Norm, Packed, 2 * ff, h);
+      mlp.gate = matrix(Wg, 2 * ff, h, true);
       mlp.activation = op("PackedSwiGLU", {Packed}, {Activation});
     } else {
       if (l.ffn_gate.exl3)
         mlp.gate = op("Exl3GateUp", {Norm}, {FfnGate, Up});
       else {
-        mlp.gate = matrix(Wg, Norm, FfnGate, ff, h);
-        mlp.up = matrix(Wu, Norm, Up, ff, h);
+        mlp.gate = matrix(Wg, ff, h);
+        mlp.up = matrix(Wu, ff, h);
       }
       mlp.gate_term =
           op(t.gate ? "GateTerms" : "", {Norm, FfnGate, Up}, {FfnGate, Up});
@@ -233,7 +216,7 @@ inline auto LayerPlan(const QwenLayerWeights& l, const ModelConfig& c,
     }
     if (!l.ffn_gate.exl3 && l.rotation.ffn_down_in)
       mlp.down_input = op("RotateDown", {Activation}, {Activation}, ff);
-    mlp.down = matrix(Wd, Activation, FfnOut, h, ff);
+    mlp.down = matrix(Wd, h, ff);
     mlp.down_term =
         op(t.down ? "DownTerms" : "", {Activation, FfnOut}, {FfnOut});
   }
@@ -265,8 +248,7 @@ inline auto PassPlan(const QwenModelWeights& w, bool verify, bool kvarn,
   list.Add(w.head_in_rotation ? "HeadNormRotated" : "HeadNorm", {h}, {n});
   families::decoder::AppendProjection(
       list,
-      MatrixOp(list, w.output, Head, Norm, Logits, w.config.vocab_size,
-               w.config.hidden_size),
+      MatrixOp(list, w.output, Head, w.config.vocab_size, w.config.hidden_size),
       {head_terms ? "HeadTerms" : "", Shape::PassRows(), {h, n, y}, {y}});
   list.Add("BatchedGPUArgmax", {y}, {tokens});
   return BuildPlan(std::move(list), kernels);

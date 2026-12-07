@@ -19,6 +19,7 @@
 #include "src/core/platform/os_info.hpp"
 #include "src/core/quant/exl3/layout.hpp"
 #include "src/core/speculative/verification_loop.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen4exp/adaptation.hpp"
@@ -679,11 +680,15 @@ hip::KvBlockGeometry Model::KvGeometry(core::SessionMode mode,
 std::size_t Model::ResidentBytes() const noexcept {
   // The drafter's packed weights and the executor's tap buffer (one row
   // per tap layer and hidden lane) are resident with the model.
-  const std::size_t dflash =
-      dflash_ ? dflash_->GetPackedWeightBytes() + executor_->DFlashTapBytes()
-              : 0;
-  return device_->resident_bytes() + (vision_ ? vision_->ResidentBytes() : 0) +
-         dflash;
+  core::WeightBudget weights{device_->resident_bytes()};
+  weights.Add(executor_->LoraWeightBytes());
+  if (vision_)
+    weights.Add(vision_->ResidentBytes());
+  if (dflash_) {
+    weights.Add(dflash_->GetPackedWeightBytes());
+    weights.Add(executor_->DFlashTapBytes());
+  }
+  return weights.bytes;
 }
 
 std::size_t Model::SessionBytes(core::SessionMode mode,

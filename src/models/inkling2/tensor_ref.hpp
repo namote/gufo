@@ -6,63 +6,26 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <string_view>
 
+#include "src/core/weights/encoding.hpp"
+
 namespace gufo::models::inkling2 {
 
 using core::GgmlType;
 
-/// ggml type 40. Gufo core does not know it (the reader reports such tensors
-/// as unsized), so the extension sizes it itself.
-inline constexpr GgmlType kNvfp4 = static_cast<GgmlType>(40);
-/// One NVFP4 block (the ggml block format definitions `block_nvfp4`): 4
-/// sub-blocks of 16 e2m1 values, each with its own E4M3 scale: 4 scale bytes +
-/// 32 bytes of nibbles.
-inline constexpr std::uint64_t kNvfp4BlockElements = 64;
-inline constexpr std::uint64_t kNvfp4BlockBytes = 4 + kNvfp4BlockElements / 2;
-static_assert(kNvfp4BlockBytes == 36);
-
-/// Bytes of an NVFP4 tensor with `elements` values, or 0 if they do not fill
-/// whole blocks.
-[[nodiscard]] constexpr std::uint64_t Nvfp4Bytes(std::uint64_t elements) {
-  return elements % kNvfp4BlockElements == 0
-             ? elements / kNvfp4BlockElements * kNvfp4BlockBytes
-             : 0;
-}
-
-/// Gufo-only types of the native MXFP8 experts (layers 20-23 of the official
-/// checkpoint, tools/inkling2/convert.py --mxfp8 native): `kMxfp8E4m3` holds
-/// one E4M3 code per value (`ffn_*_exps.weight`), `kUe8m0` one exponent byte
-/// per 32 values of a row (`ffn_*_exps.mx_scale`); a value is e4m3 x
-/// 2^(exponent - 127) (mxfp8.hpp). Both are 1 byte per element and unsized
-/// for core, like NVFP4.
-inline constexpr GgmlType kMxfp8E4m3 = static_cast<GgmlType>(1000);
-inline constexpr GgmlType kUe8m0 = static_cast<GgmlType>(1001);
-inline constexpr std::uint64_t kMxfp8Block = 32;
+using core::weights::kMxfp8Block;
+using core::weights::kMxfp8E4m3;
+using core::weights::kNvfp4;
+using core::weights::kNvfp4BlockBytes;
+using core::weights::kNvfp4BlockElements;
+using core::weights::kUe8m0;
+using core::weights::Nvfp4Bytes;
 
 [[nodiscard]] constexpr std::string_view TypeName(GgmlType type) {
-  if (type == kMxfp8E4m3)
-    return "MXFP8_E4M3";
-  if (type == kUe8m0)
-    return "UE8M0";
-  return type == kNvfp4 ? "NVFP4" : core::ToString(type);
+  return core::weights::WeightTypeName(type);
 }
-
-/// The tensor types Inkling 2 Mini artifacts use. Anything else is refused.
 [[nodiscard]] constexpr bool IsSupportedType(GgmlType type) {
-  switch (type) {
-    case GgmlType::kF32:
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-    case GgmlType::kQ8_0:
-    case GgmlType::kQ4_K:
-    case GgmlType::kQ5_K:
-    case GgmlType::kQ6_K:
-    case GgmlType::kQ5_0:
-    case GgmlType::kIQ4_NL:
-    case GgmlType::kIQ4_XS:
-      return true;
-    default:
-      return type == kNvfp4 || type == kMxfp8E4m3;
-  }
+  return core::weights::UploadAccepts(
+      core::weights::UploadRole::kBlockScaleExperts, type);
 }
 
 /// A tensor inside the mapped GGUF. Valid while the reader that produced it

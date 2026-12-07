@@ -96,6 +96,7 @@ struct DecodeCall {
         arena,
         attn_layer()};
   }
+  families::decoder::binding::RowBuffers buffers = BindRows(s);
   const auto& w() const { return weights.layers[l]; }
   unsigned attn_layer() const { return l / c.full_attention_interval; }
   float* x() const { return s.decode.normed.data(); }
@@ -222,10 +223,16 @@ struct DecodeCall {
              {{s.ffn.out.data(), h}}, 1);
   }
   QwenProjectionRows projection(const BoundLaunch& op) const {
-    auto ports = BindMatrix(
-        w(), arena, static_cast<models::qwen::TextMatrix>(op.shape.range));
-    return {ports.weight,  ports.input,    ports.output, 1,
-            op.shape.cols, op.shape.inner, stream,       exl3};
+    auto role = static_cast<models::qwen::TextMatrix>(op.shape.range);
+    const auto [input, output] = BindRows(buffers, role);
+    return {w().*models::qwen::text_matrices[role],
+            input,
+            output,
+            1,
+            op.shape.cols,
+            op.shape.inner,
+            stream,
+            exl3};
   }
   void swiglu() {
     LaunchBatchedSwiGLUActivation(s.ffn.gate.data(), s.ffn.up.data(),

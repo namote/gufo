@@ -17,22 +17,12 @@ void Dequantize(core::GgmlType type, const void* src, float* dst,
                 std::size_t k) {
   switch (type) {
     case core::GgmlType::kF32:
-      std::memcpy(dst, src, k * sizeof(float));
+    case core::GgmlType::kBF16:
+    case core::GgmlType::kF16:
+      // Safetensors permits payload offsets with byte alignment.
+      DecodeRowsF32(type, static_cast<const std::uint8_t*>(src),
+                    EncodedSizeBytes(type, k), 1, k, dst);
       return;
-    case core::GgmlType::kF16: {
-      const auto* p = static_cast<const std::uint16_t*>(src);
-      for (std::size_t i = 0; i < k; ++i) {
-        dst[i] = Fp16ToFloat(p[i]);
-      }
-      return;
-    }
-    case core::GgmlType::kBF16: {
-      const auto* p = static_cast<const std::uint16_t*>(src);
-      for (std::size_t i = 0; i < k; ++i) {
-        dst[i] = Bf16ToFloat(p[i]);
-      }
-      return;
-    }
     case core::GgmlType::kQ5_0:
     case core::GgmlType::kQ5_1:
       DequantizeQ5(type, src, dst, k);

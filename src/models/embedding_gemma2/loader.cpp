@@ -8,86 +8,8 @@
 #include <string_view>
 #include <utility>
 
-#include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors_reader.hpp"
-
 namespace gufo::models::embedding_gemma2 {
 namespace {
-
-DType ParseDType(std::string_view name) noexcept {
-  if (name == "F32") {
-    return DType::kF32;
-  }
-  if (name == "BF16") {
-    return DType::kBF16;
-  }
-  if (name == "F16") {
-    return DType::kF16;
-  }
-  return DType::kUnknown;
-}
-
-/// Indexes the requested backbones. Unused towers are skipped.
-bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
-                     std::vector<std::shared_ptr<void>>* mappings,
-                     std::string* error, bool include_vision,
-                     bool include_audio) {
-  auto mapping = platform::RawMappedFile::OpenShared(path);
-  if (!mapping || mapping->size < 8U) {
-    *error = "cannot map " + path.string();
-    return false;
-  }
-  core::SafetensorsReader reader;
-  try {
-    reader = core::SafetensorsReader::Read(mapping->data, mapping->size);
-  } catch (const std::exception& e) {
-    *error = std::string(e.what()) + " in " + path.string();
-    return false;
-  }
-  const auto payload_offset = reader.payload_offset;
-  for (const auto& [name, specification] : reader.header.members()) {
-    if (name == "__metadata__" ||
-        !(name.starts_with(kTextTensorPrefix) ||
-          (include_vision && (name.starts_with("vision_tower.") ||
-                              name.starts_with("embed_vision."))) ||
-          (include_audio && (name.starts_with("audio_tower.") ||
-                             name.starts_with("embed_audio."))))) {
-      continue;
-    }
-    if (!specification.is_object()) {
-      *error = "invalid tensor entry " + name;
-      return false;
-    }
-    auto layout = core::SafetensorsReader::DecodeOrScalar(specification);
-    if (!layout) {
-      *error = "missing data_offsets for " + name;
-      return false;
-    }
-    const auto dtype = ParseDType(layout->dtype);
-    if (!DTypeSize(dtype)) {
-      *error = "unsupported dtype for " + name;
-      return false;
-    }
-    if (!layout->InBounds(reader.payload_size) ||
-        layout->begin == layout->end ||
-        !layout->MatchesBytes(DTypeSize(dtype))) {
-      *error = "inconsistent tensor extent for " + name;
-      return false;
-    }
-    Tensor tensor{.name = name,
-                  .dtype = dtype,
-                  .shape = std::move(layout->shape),
-                  .data = static_cast<const std::byte*>(mapping->data) +
-                          payload_offset + layout->begin,
-                  .byte_count = layout->end - layout->begin};
-    if (!store->Add(std::move(tensor))) {
-      *error = "duplicate tensor " + name;
-      return false;
-    }
-  }
-  mappings->push_back(std::move(mapping));
-  return true;
-}
 
 void AppendLayerTensors(const TextConfig& config, std::size_t index,
                         std::vector<ExpectedTensor>* tensors) {
@@ -220,7 +142,6 @@ std::vector<ExpectedTensor> ExpectedAudioTensors() {
 LoadResult LoadModelDirectory(const std::string& model_dir, bool include_vision,
                               bool include_audio) {
   LoadResult result;
-  result.store = std::make_unique<TensorStore>();
   const auto config = LoadModelConfigFromPath(model_dir);
   if (!config.has_value()) {
     result.error =
@@ -237,10 +158,17 @@ LoadResult LoadModelDirectory(const std::string& model_dir, bool include_vision,
 
   const std::filesystem::path path =
       std::filesystem::path(model_dir) / "model.safetensors";
-  std::string error;
-  if (!LoadSafetensors(path, result.store.get(), &result.mappings, &error,
-                       include_vision, include_audio)) {
-    result.error = "embedding_gemma2: " + error;
+  std::vector<std::string_view> prefixes{kTextTensorPrefix};
+  if (include_vision) {
+    prefixes.insert(prefixes.end(), {"vision_tower.", "embed_vision."});
+  }
+  if (include_audio) {
+    prefixes.insert(prefixes.end(), {"audio_tower.", "embed_audio."});
+  }
+  try {
+    result.LoadShard(path, {.floating_point_only = true}, prefixes);
+  } catch (const std::exception& e) {
+    result.error = "embedding_gemma2: " + std::string(e.what());
     return result;
   }
   auto expected_tensors = ExpectedTextTensors(result.config.text);
@@ -261,17 +189,12 @@ LoadResult LoadModelDirectory(const std::string& model_dir, bool include_vision,
     auto audio = ExpectedAudioTensors();
     expected_tensors.insert(expected_tensors.end(), audio.begin(), audio.end());
   }
-  for (const ExpectedTensor& expected : expected_tensors) {
-    const Tensor* tensor = result.store->Find(expected.name);
-    if (tensor == nullptr) {
-      result.error = "embedding_gemma2: missing tensor " + expected.name;
-      return result;
-    }
-    if (tensor->dtype != DType::kBF16 || tensor->shape != expected.shape) {
-      result.error =
-          "embedding_gemma2: unexpected dtype or shape for " + expected.name;
-      return result;
-    }
+  try {
+    for (const ExpectedTensor& expected : expected_tensors)
+      result.store->Require(expected.name, DType::kBF16, expected.shape);
+  } catch (const std::exception& e) {
+    result.error = "embedding_gemma2: " + std::string(e.what());
+    return result;
   }
   result.ok = true;
   return result;

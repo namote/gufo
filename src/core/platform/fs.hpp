@@ -240,6 +240,33 @@ std::size_t Read(PlatformFile file, void* output, std::size_t bytes,
 std::size_t ReadAt(PlatformFile file, std::uint64_t offset, void* output,
                    std::size_t bytes, std::error_code& ec) noexcept;
 
+/// Fill at least required bytes from one range. An aligned direct-I/O request
+/// may accept a short final read after it covers the required payload.
+inline bool ReadFullyAt(PlatformFile file, std::uint64_t offset, void* output,
+                        std::size_t length, std::size_t required,
+                        std::error_code& ec) noexcept {
+  ec.clear();
+  if (required > length || required > UINT64_MAX - offset) {
+    ec = std::make_error_code(std::errc::invalid_argument);
+    return false;
+  }
+  std::size_t got = 0;
+  while (got < required) {
+    const auto count =
+        ReadAt(file, offset + got, static_cast<std::byte*>(output) + got,
+               length - got, ec);
+    if (count == 0) {
+      if (ec == std::errc::interrupted)
+        continue;
+      if (!ec)
+        ec = std::make_error_code(std::errc::io_error);
+      return false;
+    }
+    got += count;
+  }
+  return true;
+}
+
 /// Moves the read/write position to `offset` bytes from the beginning of the
 /// file. Returns false and sets `ec` on failure.
 bool SeekTo(PlatformFile file, std::uint64_t offset,

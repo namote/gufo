@@ -8,7 +8,7 @@
 #include <utility>
 
 #include "src/core/config_schema.hpp"
-#include "src/core/platform/mapped_file.hpp"
+#include "src/core/mapped_safetensors.hpp"
 #include "src/core/safetensors_reader.hpp"
 
 namespace gufo::quant::exl3 {
@@ -157,6 +157,19 @@ const std::uint16_t* U16(const Tensor& tensor) {
 
 }  // namespace
 
+std::optional<core::GgmlType> Tensor::FloatType() const noexcept {
+  switch (dtype) {
+    case DType::kF16:
+      return core::GgmlType::kF16;
+    case DType::kBF16:
+      return core::GgmlType::kBF16;
+    case DType::kF32:
+      return core::GgmlType::kF32;
+    default:
+      return std::nullopt;
+  }
+}
+
 std::int64_t Tensor::Elements() const noexcept {
   std::int64_t count = 1;
   for (const auto dim : shape) {
@@ -235,20 +248,9 @@ Checkpoint Checkpoint::Open(
   for (const auto& path : shard_names) {
     auto shard = std::make_unique<Shard>();
     shard->path = path;
-    std::string error;
-    shard->file = platform::ReadOnlyMappedFile::Open(path, &error);
-    if (!shard->file.valid() || shard->file.size() < 8) {
-      Fail("cannot map " + path.string() + (error.empty() ? "" : ": " + error));
-    }
-    const std::uint8_t* base = shard->file.data();
-    const std::size_t size = shard->file.size();
-    const auto reader = [&] {
-      try {
-        return core::SafetensorsReader::Read(base, size, 64U << 20);
-      } catch (const std::exception& e) {
-        Fail(path.string() + ": " + e.what());
-      }
-    }();
+    const auto reader =
+        core::MappedSafetensors::ReadFile(path, shard->file, 64U << 20);
+    const auto* base = shard->file.data();
     for (const auto& [name, entry] : reader.header.members()) {
       if (name == "__metadata__")
         continue;
@@ -376,6 +378,15 @@ Linear Checkpoint::GetLinear(std::string_view module) const {
     }
     Fail(m + ": suh or svh is missing");
   }
+  return linear;
+}
+
+Linear Checkpoint::GetLinear(std::string_view module, std::size_t in,
+                             std::size_t out, bool with_bias) const {
+  auto linear = GetLinear(module);
+  if (linear.in_features != in || linear.out_features != out ||
+      (linear.bias != nullptr) != with_bias)
+    Fail("invalid projection geometry or bias for " + std::string(module));
   return linear;
 }
 

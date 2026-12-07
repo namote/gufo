@@ -25,6 +25,7 @@
 #include "src/core/platform/os_info.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
 #include "src/models/minimax_h3/video_vae_ops.hip.hpp"
+#include "src/models/minimax_h3/weight_upload.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -122,100 +123,6 @@ public:
         bytes, error, "hipMalloc MiniMax H3 VisualVAE");
   }
 };
-
-bool HasShape(const TensorDescriptor& descriptor, DType dtype,
-              std::initializer_list<std::uint64_t> shape) {
-  return descriptor.dtype == dtype &&
-         descriptor.shape ==
-             std::vector<std::uint64_t>(shape.begin(), shape.end());
-}
-
-const TensorDescriptor* RequireTensor(
-    const ModelInventory& inventory, std::string_view name,
-    std::initializer_list<std::uint64_t> shape, std::string* error) {
-  const TensorDescriptor* descriptor = inventory.FindTensor(name);
-  if (descriptor == nullptr) {
-    SetError(error,
-             "MiniMax H3 VisualVAE tensor is missing: " + std::string(name));
-    return nullptr;
-  }
-  if (!HasShape(*descriptor, DType::kFloat32, shape)) {
-    SetError(error, "MiniMax H3 VisualVAE tensor contract differs: " +
-                        std::string(name));
-    return nullptr;
-  }
-  return descriptor;
-}
-
-bool LoadTensor(const ModelInventory& inventory,
-                const TensorDescriptor& descriptor, int device,
-                hipStream_t stream, void* staging, std::size_t staging_bytes,
-                const CancellationToken* cancellation, DeviceBuffer* output,
-                std::string* error) {
-  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max() ||
-      !output->Allocate(static_cast<std::size_t>(descriptor.payload_bytes),
-                        error)) {
-    return false;
-  }
-  const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  std::string open_error;
-  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
-  if (!platform::FileValid(file)) {
-    SetError(error, "cannot open MiniMax H3 VisualVAE shard " + path.string() +
-                        ": " + open_error);
-    output->Reset();
-    return false;
-  }
-  std::size_t copied = 0;
-  bool success = true;
-  while (copied < output->bytes()) {
-    if (IsCancelled(cancellation)) {
-      SetError(error, "MiniMax H3 VisualVAE weight load cancelled");
-      success = false;
-      break;
-    }
-    const std::size_t chunk = std::min(staging_bytes, output->bytes() - copied);
-    std::size_t read_bytes = 0;
-    while (read_bytes < chunk) {
-      std::error_code read_error;
-      const std::size_t result =
-          platform::ReadAt(file, descriptor.file_offset + copied + read_bytes,
-                           static_cast<std::byte*>(staging) + read_bytes,
-                           chunk - read_bytes, read_error);
-      if (read_error == std::errc::interrupted)
-        continue;
-      if (result == 0) {
-        SetError(error, "short read loading MiniMax H3 VisualVAE tensor " +
-                            descriptor.name);
-        success = false;
-        break;
-      }
-      read_bytes += static_cast<std::size_t>(result);
-    }
-    if (!success) {
-      break;
-    }
-    hipError_t status = hipSetDevice(device);
-    if (status == hipSuccess) {
-      status = hipMemcpyAsync(static_cast<std::byte*>(output->data()) + copied,
-                              staging, chunk, hipMemcpyHostToDevice, stream);
-    }
-    if (status == hipSuccess) {
-      status = hipStreamSynchronize(stream);
-    }
-    if (status != hipSuccess) {
-      SetError(error, HipError("copy MiniMax H3 VisualVAE tensor", status));
-      success = false;
-      break;
-    }
-    copied += chunk;
-  }
-  platform::CloseFile(file);
-  if (!success) {
-    output->Reset();
-  }
-  return success;
-}
 
 class F32Gemm {
 public:
@@ -528,7 +435,7 @@ struct VideoVaeDecoder::Impl {
                  DeviceBuffer* output, const CancellationToken* cancellation,
                  std::string* error) {
     const TensorDescriptor* descriptor =
-        RequireTensor(*inventory, name, shape, error);
+        inventory->RequireTensor(name, DType::kFloat32, shape, error);
     return descriptor != nullptr &&
            Load(*descriptor, output, cancellation, error);
   }

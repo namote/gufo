@@ -725,13 +725,13 @@ public:
                                          model_->GetConfig().hidden_size *
                                          sizeof(float);
     }
-    std::size_t resident_weights = model_->GetResidentBytes();
+    core::WeightBudget weights{model_->GetResidentBytes()};
     if (dflash_model_ != nullptr) {
       const auto draft = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
           *dflash_model_, max_context_, capacities_.batch, capacities_.draft);
       usage.request_state_bytes += draft.request_state_bytes;
       usage.temporary_scratch_bytes += draft.temporary_scratch_bytes;
-      resident_weights += dflash_model_->GetPackedWeightBytes();
+      weights.Add(dflash_model_->GetPackedWeightBytes());
     }
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
@@ -749,7 +749,7 @@ public:
       snapshot_ceiling = std::min(snapshot_ceiling, *capacity);
     }
     return {
-        .resident_weights_bytes = resident_weights,
+        .resident_weights_bytes = weights.bytes,
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = usage.request_state_bytes,
         .temporary_scratch_bytes = usage.temporary_scratch_bytes,

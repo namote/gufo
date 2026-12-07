@@ -108,14 +108,16 @@ void ReadOnlyMappedFile::Close() noexcept {
 }
 
 ReadOnlyMappedFile ReadOnlyMappedFile::Open(const std::filesystem::path& path,
-                                            std::string* error) {
+                                            std::string* error, MapHint hint) {
   const auto fail = [&](std::string message) {
     if (error != nullptr)
       *error = std::move(message);
     return ReadOnlyMappedFile();
   };
 #if defined(_WIN32)
-  const HANDLE file = OpenForRead(path, FILE_FLAG_SEQUENTIAL_SCAN);
+  const HANDLE file =
+      OpenForRead(path, hint == MapHint::kSequential ? FILE_FLAG_SEQUENTIAL_SCAN
+                                                     : FILE_ATTRIBUTE_NORMAL);
   if (file == INVALID_HANDLE_VALUE)
     return fail(FormatWindowsError("CreateFileW", GetLastError()));
   LARGE_INTEGER file_size{};
@@ -169,7 +171,8 @@ ReadOnlyMappedFile ReadOnlyMappedFile::Open(const std::filesystem::path& path,
     ::close(fd);
     return fail(FormatErrno("cannot mmap", code));
   }
-  (void)::madvise(view, size, MADV_SEQUENTIAL);
+  if (hint == MapHint::kSequential)
+    (void)::madvise(view, size, MADV_SEQUENTIAL);
   ReadOnlyMappedFile result;
   result.data_ = static_cast<const std::uint8_t*>(view);
   result.size_ = size;
@@ -275,16 +278,6 @@ bool RawMappedFile::Open(const std::filesystem::path& path, MapHint hint,
   return true;
 #endif
 }
-std::shared_ptr<RawMappedFile> RawMappedFile::OpenShared(
-    const std::filesystem::path& path, MapHint hint, std::string* error) {
-  std::shared_ptr<RawMappedFile> mapping(new RawMappedFile,
-                                         [](RawMappedFile* m) {
-                                           m->Close();
-                                           delete m;
-                                         });
-  return mapping->Open(path, hint, error) ? mapping : nullptr;
-}
-
 bool RawMappedFile::OpenRange(const std::filesystem::path& path,
                               std::uint64_t offset, std::size_t length,
                               MapHint hint, std::string* error) noexcept {

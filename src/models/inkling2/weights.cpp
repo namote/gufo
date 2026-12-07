@@ -9,6 +9,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "src/core/weights/gguf_matrix_binder.hpp"
+#include "src/core/weights/reencode.hpp"
 #include "src/kernels/rocm/moe/shape.hpp"
 
 namespace gufo::models::inkling2 {
@@ -16,13 +18,10 @@ namespace {
 
 using Dims = std::vector<std::uint64_t>;
 
-/// What a tensor may be stored as.
-enum class Kind {
-  kF32,      // small tensors: always F32 in every artifact
-  kMatrix,   // any supported type except NVFP4
-  kExpert,   // any supported type, NVFP4 and MXFP8 included
-  kMxScale,  // UE8M0 exponents of an MXFP8 expert tensor
-};
+using core::weights::UploadAccepts;
+using core::weights::UploadEncoding;
+using core::weights::UploadEncodingFor;
+using Role = core::weights::UploadRole;
 
 /// Which physical layers carry a tensor.
 enum class Where { kAll, kSwa, kGlobal, kNotFirst };
@@ -30,9 +29,10 @@ enum class Where { kAll, kSwa, kGlobal, kNotFirst };
 struct Field {
   std::string_view suffix;  // after `blk.N.`
   TensorRef LayerWeights::* member;
-  Kind kind;
+  Role role;
   Where where;
   Dims (*shape)(const Inkling2Config&, bool is_global);
+  bool requantize = false;
 };
 
 #define SHAPE(...) \
@@ -40,88 +40,111 @@ struct Field {
 
 // ggml order: ne[0] is the contiguous input dimension.
 const Field kFields[] = {
-    {"attn_norm.weight", &LayerWeights::attn_norm, Kind::kF32, Where::kSwa,
-     SHAPE(c.n_embd)},
-    {"attn_q_inp_norm.weight", &LayerWeights::attn_q_inp_norm, Kind::kF32,
+    {"attn_norm.weight", &LayerWeights::attn_norm, Role::kWidenBf16,
+     Where::kSwa, SHAPE(c.n_embd)},
+    {"attn_q_inp_norm.weight", &LayerWeights::attn_q_inp_norm, Role::kWidenBf16,
      Where::kGlobal, SHAPE(c.n_embd)},
-    {"attn_k_inp_norm.weight", &LayerWeights::attn_k_inp_norm, Kind::kF32,
+    {"attn_k_inp_norm.weight", &LayerWeights::attn_k_inp_norm, Role::kWidenBf16,
      Where::kGlobal, SHAPE(c.n_embd)},
-    {"attn_v_inp_norm.weight", &LayerWeights::attn_v_inp_norm, Kind::kF32,
+    {"attn_v_inp_norm.weight", &LayerWeights::attn_v_inp_norm, Role::kWidenBf16,
      Where::kGlobal, SHAPE(c.n_embd)},
-    {"attn_q.weight", &LayerWeights::attn_q, Kind::kMatrix, Where::kAll,
-     SHAPE(c.n_embd, c.n_head* c.head_dim)},
-    {"attn_k.weight", &LayerWeights::attn_k, Kind::kMatrix, Where::kAll,
-     SHAPE(c.n_embd, c.n_head_kv* c.head_dim)},
-    {"attn_v.weight", &LayerWeights::attn_v, Kind::kMatrix, Where::kAll,
-     SHAPE(c.n_embd, c.n_head_kv* c.head_dim)},
-    {"attn_gate.weight", &LayerWeights::attn_gate, Kind::kMatrix, Where::kAll,
-     SHAPE(c.n_embd, c.n_head* c.head_dim)},
-    {"attn_output.weight", &LayerWeights::attn_output, Kind::kMatrix,
-     Where::kAll, SHAPE(c.n_head* c.head_dim, c.n_embd)},
-    {"attn_rel.weight", &LayerWeights::attn_rel, Kind::kMatrix, Where::kAll,
-     SHAPE(c.n_embd, c.rel_dim* c.n_head)},
-    {"attn_sink_proj.weight", &LayerWeights::attn_sink_proj, Kind::kMatrix,
+    {"attn_q.weight", &LayerWeights::attn_q, Role::kDirectDense, Where::kAll,
+     SHAPE(c.n_embd, c.n_head* c.head_dim), true},
+    {"attn_k.weight", &LayerWeights::attn_k, Role::kDirectDense, Where::kAll,
+     SHAPE(c.n_embd, c.n_head_kv* c.head_dim), true},
+    {"attn_v.weight", &LayerWeights::attn_v, Role::kDirectDense, Where::kAll,
+     SHAPE(c.n_embd, c.n_head_kv* c.head_dim), true},
+    {"attn_gate.weight", &LayerWeights::attn_gate, Role::kDirectDense,
+     Where::kAll, SHAPE(c.n_embd, c.n_head* c.head_dim), true},
+    {"attn_output.weight", &LayerWeights::attn_output, Role::kDirectDense,
+     Where::kAll, SHAPE(c.n_head* c.head_dim, c.n_embd), true},
+    {"attn_rel.weight", &LayerWeights::attn_rel, Role::kDirectDense,
+     Where::kAll, SHAPE(c.n_embd, c.rel_dim* c.n_head), true},
+    {"attn_sink_proj.weight", &LayerWeights::attn_sink_proj, Role::kDirectDense,
      Where::kAll, SHAPE(c.n_embd, c.n_head)},
-    {"attn_q_clip.weight", &LayerWeights::attn_q_clip, Kind::kF32, Where::kAll,
-     SHAPE(c.head_dim, c.n_head)},
-    {"attn_rel_clip.weight", &LayerWeights::attn_rel_clip, Kind::kF32,
+    {"attn_q_clip.weight", &LayerWeights::attn_q_clip, Role::kWidenBf16,
+     Where::kAll, SHAPE(c.head_dim, c.n_head)},
+    {"attn_rel_clip.weight", &LayerWeights::attn_rel_clip, Role::kWidenBf16,
      Where::kAll, SHAPE(c.rel_dim, c.n_head)},
-    {"attn_rel_bias.weight", &LayerWeights::attn_rel_bias, Kind::kF32,
+    {"attn_rel_bias.weight", &LayerWeights::attn_rel_bias, Role::kWidenBf16,
      Where::kAll, SHAPE(c.rel_dim, c.rel_extent)},
-    {"attn_k_conv.weight", &LayerWeights::attn_k_conv, Kind::kF32, Where::kAll,
-     SHAPE(c.conv_kernel, c.n_head_kv* c.head_dim)},
-    {"attn_v_conv.weight", &LayerWeights::attn_v_conv, Kind::kF32, Where::kAll,
-     SHAPE(c.conv_kernel, c.n_head_kv* c.head_dim)},
-    {"attn_k_conv_proj.weight", &LayerWeights::attn_k_conv_proj, Kind::kMatrix,
-     Where::kGlobal, SHAPE(c.n_embd, c.conv_kernel* c.n_head_kv)},
-    {"attn_v_conv_proj.weight", &LayerWeights::attn_v_conv_proj, Kind::kMatrix,
-     Where::kGlobal, SHAPE(c.n_embd, c.conv_kernel* c.n_head_kv)},
-    {"attn_post_conv.weight", &LayerWeights::attn_post_conv, Kind::kF32,
+    {"attn_k_conv.weight", &LayerWeights::attn_k_conv, Role::kWidenBf16,
+     Where::kAll, SHAPE(c.conv_kernel, c.n_head_kv* c.head_dim)},
+    {"attn_v_conv.weight", &LayerWeights::attn_v_conv, Role::kWidenBf16,
+     Where::kAll, SHAPE(c.conv_kernel, c.n_head_kv* c.head_dim)},
+    {"attn_k_conv_proj.weight", &LayerWeights::attn_k_conv_proj,
+     Role::kDirectDense, Where::kGlobal,
+     SHAPE(c.n_embd, c.conv_kernel* c.n_head_kv)},
+    {"attn_v_conv_proj.weight", &LayerWeights::attn_v_conv_proj,
+     Role::kDirectDense, Where::kGlobal,
+     SHAPE(c.n_embd, c.conv_kernel* c.n_head_kv)},
+    {"attn_post_conv.weight", &LayerWeights::attn_post_conv, Role::kWidenBf16,
      Where::kAll, SHAPE(c.conv_kernel, c.n_embd)},
-    {"ffn_post_conv.weight", &LayerWeights::ffn_post_conv, Kind::kF32,
+    {"ffn_post_conv.weight", &LayerWeights::ffn_post_conv, Role::kWidenBf16,
      Where::kAll, SHAPE(c.conv_kernel, c.n_embd)},
     // Layer 0 reads the normalised embedding directly; global layers keep one
     // query per q/k/v input.
-    {"attn_res_query.weight", &LayerWeights::attn_res_query, Kind::kF32,
+    {"attn_res_query.weight", &LayerWeights::attn_res_query, Role::kWidenBf16,
      Where::kNotFirst,
      [](const Inkling2Config& c, bool is_global) -> Dims {
        return is_global ? Dims{c.n_embd, 3} : Dims{c.n_embd};
      }},
-    {"ffn_res_query.weight", &LayerWeights::ffn_res_query, Kind::kF32,
+    {"ffn_res_query.weight", &LayerWeights::ffn_res_query, Role::kWidenBf16,
      Where::kAll, SHAPE(c.n_embd)},
-    {"ffn_norm.weight", &LayerWeights::ffn_norm, Kind::kF32, Where::kAll,
+    {"ffn_norm.weight", &LayerWeights::ffn_norm, Role::kWidenBf16, Where::kAll,
      SHAPE(c.n_embd)},
-    {"ffn_gate_inp.weight", &LayerWeights::ffn_gate_inp, Kind::kF32,
+    {"ffn_gate_inp.weight", &LayerWeights::ffn_gate_inp, Role::kWidenBf16,
      Where::kAll, SHAPE(c.n_embd, c.n_expert)},
-    {"exp_probs_b.bias", &LayerWeights::exp_probs_b, Kind::kF32, Where::kAll,
-     SHAPE(c.n_expert)},
-    {"ffn_gate_up_exps.weight", &LayerWeights::ffn_gate_up_exps, Kind::kExpert,
-     Where::kAll, SHAPE(c.n_embd, 2 * c.n_ff_expert, c.n_expert)},
-    {"ffn_down_exps.weight", &LayerWeights::ffn_down_exps, Kind::kExpert,
-     Where::kAll, SHAPE(c.n_ff_expert, c.n_embd, c.n_expert)},
+    {"exp_probs_b.bias", &LayerWeights::exp_probs_b, Role::kWidenBf16,
+     Where::kAll, SHAPE(c.n_expert)},
+    {"ffn_gate_up_exps.weight", &LayerWeights::ffn_gate_up_exps,
+     Role::kBlockScaleExperts, Where::kAll,
+     SHAPE(c.n_embd, 2 * c.n_ff_expert, c.n_expert)},
+    {"ffn_down_exps.weight", &LayerWeights::ffn_down_exps,
+     Role::kBlockScaleExperts, Where::kAll,
+     SHAPE(c.n_ff_expert, c.n_embd, c.n_expert)},
+};
+struct GlobalField {
+  const char* name;
+  TensorRef Inkling2Weights::* member;
+  Role role;
+  Dims (*shape)(const Inkling2Config&, bool);
+};
+const GlobalField kGlobals[] = {
+    {"token_embd.weight", &Inkling2Weights::token_embd, Role::kDirectDense,
+     SHAPE(c.n_embd, c.n_vocab)},
+    {"token_embd_norm.weight", &Inkling2Weights::token_embd_norm,
+     Role::kWidenBf16, SHAPE(c.n_embd)},
+    {"output.weight", &Inkling2Weights::output, Role::kDirectDense,
+     SHAPE(c.n_embd, c.n_vocab)},
+    {"output_norm.weight", &Inkling2Weights::output_norm, Role::kWidenBf16,
+     SHAPE(c.n_embd)},
+    {"output_res_query.weight", &Inkling2Weights::output_res_query,
+     Role::kWidenBf16, SHAPE(c.n_embd)},
 };
 // Per-expert scales sit beside the expert tensors.
 const Field kScaleFields[] = {
-    {"ffn_gate_up_exps.scale", &LayerWeights::ffn_gate_up_scale, Kind::kF32,
-     Where::kAll, SHAPE(c.n_expert)},
-    {"ffn_down_exps.scale", &LayerWeights::ffn_down_scale, Kind::kF32,
+    {"ffn_gate_up_exps.scale", &LayerWeights::ffn_gate_up_scale,
+     Role::kWidenBf16, Where::kAll, SHAPE(c.n_expert)},
+    {"ffn_down_exps.scale", &LayerWeights::ffn_down_scale, Role::kWidenBf16,
      Where::kAll, SHAPE(c.n_expert)},
     // One UE8M0 exponent per 32 values of a row, beside MXFP8 experts.
-    {"ffn_gate_up_exps.mx_scale", &LayerWeights::ffn_gate_up_mx, Kind::kMxScale,
-     Where::kAll, SHAPE(c.n_embd / kMxfp8Block, 2 * c.n_ff_expert, c.n_expert)},
-    {"ffn_down_exps.mx_scale", &LayerWeights::ffn_down_mx, Kind::kMxScale,
+    {"ffn_gate_up_exps.mx_scale", &LayerWeights::ffn_gate_up_mx,
+     Role::kMxExponent, Where::kAll,
+     SHAPE(c.n_embd / kMxfp8Block, 2 * c.n_ff_expert, c.n_expert)},
+    {"ffn_down_exps.mx_scale", &LayerWeights::ffn_down_mx, Role::kMxExponent,
      Where::kAll, SHAPE(c.n_ff_expert / kMxfp8Block, c.n_embd, c.n_expert)},
 };
 #undef SHAPE
 
 constexpr std::string_view kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
-constexpr std::string_view kLoopParts[] = {"down", "gain", "forget"};
-
-TensorRef LoopController::* PartMember(std::size_t part) {
-  constexpr TensorRef LoopController::* members[] = {
-      &LoopController::down, &LoopController::gain, &LoopController::forget};
-  return members[part];
-}
+struct ControllerField {
+  std::string_view name;
+  TensorRef LoopController::* member;
+};
+constexpr ControllerField kLoopParts[] = {{"down", &LoopController::down},
+                                          {"gain", &LoopController::gain},
+                                          {"forget", &LoopController::forget}};
 
 std::string TypeLabel(GgmlType type) {
   const auto name = TypeName(type);
@@ -130,49 +153,20 @@ std::string TypeLabel(GgmlType type) {
              : std::string(name);
 }
 
-std::string ShapeText(std::span<const std::uint64_t> ne) {
-  std::string text = "[";
-  for (const auto d : ne) {
-    text += (text.size() > 1 ? ", " : "") + std::to_string(d);
-  }
-  return text + "]";
-}
-
-class Binder {
+class Binder : public core::weights::GgufMatrixBinder {
 public:
-  explicit Binder(const core::GgufReader& reader) : reader_(reader) {}
-
-  [[nodiscard]] const std::string& why() const { return why_; }
+  using GgufMatrixBinder::GgufMatrixBinder;
 
   /// Finds `name`, checks shape and type, fills `out`. A missing tensor is an
   /// error unless `optional`.
-  bool Take(TensorRef& out, const std::string& name, Kind kind, const Dims& ne,
+  bool Take(TensorRef& out, const std::string& name, Role role, const Dims& ne,
             bool optional = false) {
-    const auto* info = reader_.FindTensor(name);
-    if (info == nullptr) {
-      return optional || Fail("missing tensor " + name);
-    }
+    const auto* info = Find(
+        name, ne, [role](GgmlType type) { return UploadAccepts(role, type); },
+        !optional);
+    if (!info)
+      return ok();
     const auto type = info->type;
-    const bool allowed =
-        kind == Kind::kF32 ? type == GgmlType::kF32 || type == GgmlType::kBF16
-        : kind == Kind::kMxScale ? type == kUe8m0
-        : kind == Kind::kMatrix
-            ? IsSupportedType(type) && type != kNvfp4 && type != kMxfp8E4m3
-            : IsSupportedType(type);
-    if (!allowed) {
-      return Fail(
-          name + " is " + TypeLabel(type) + ", " +
-          (kind == Kind::kF32 ? std::string("expected F32")
-           : kind == Kind::kMxScale
-               ? std::string("expected UE8M0")
-               : "not an allowed " +
-                     std::string(kind == Kind::kExpert ? "expert" : "weight") +
-                     " type"));
-    }
-    if (info->dimensions != ne) {
-      return Fail(name + " has shape " + ShapeText(info->dimensions) +
-                  ", expected " + ShapeText(ne));
-    }
     out.type = type;
     out.data = info->data;
     out.size_bytes = info->size_bytes;
@@ -190,36 +184,22 @@ public:
       }
       out.size_bytes = static_cast<std::size_t>(bytes);
     }
-    if (kind == Kind::kF32 && type == GgmlType::kBF16) {
+    if (UploadEncodingFor(role, type) == UploadEncoding::kF32) {
       // Small tensors are used as F32 everywhere: widen a BF16 copy once.
       const auto count = static_cast<std::size_t>(info->ElementCount());
       if (info->size_bytes < count * 2)
         return Fail(name + " is smaller than its shape");
-      auto f = std::make_shared<std::vector<float>>(count);
-      const auto* src = static_cast<const std::uint8_t*>(info->data);
-      for (std::size_t i = 0; i < count; ++i) {
-        const std::uint32_t bits =
-            static_cast<std::uint32_t>(src[2 * i]) << 16 |
-            static_cast<std::uint32_t>(src[2 * i + 1]) << 24;
-        std::memcpy(&(*f)[i], &bits, 4);
-      }
+      out.data = Widen(type, info->data, count);
       out.type = GgmlType::kF32;
-      out.data = f->data();
-      out.size_bytes = count * 4;
-      widened_.push_back(std::move(f));
+      out.size_bytes = count * sizeof(float);
     }
     claimed_.insert(info->name);
     return true;
   }
 
-  [[nodiscard]] std::vector<std::shared_ptr<const std::vector<float>>>
-  TakeWidened() {
-    return std::move(widened_);
-  }
-
   /// Reports the first tensor of the file that nothing claimed.
   bool CheckAllClaimed() {
-    for (const auto& tensor : reader_.GetTensors()) {
+    for (const auto& tensor : reader().GetTensors()) {
       if (!claimed_.contains(tensor.name)) {
         return Fail("unexpected tensor " + std::string(tensor.name));
       }
@@ -227,18 +207,8 @@ public:
     return true;
   }
 
-  bool Fail(std::string message) {
-    if (why_.empty()) {
-      why_ = std::move(message);
-    }
-    return false;
-  }
-
 private:
-  const core::GgufReader& reader_;
   std::unordered_set<std::string_view> claimed_;
-  std::vector<std::shared_ptr<const std::vector<float>>> widened_;
-  std::string why_;
 };
 
 std::string Blk(std::uint32_t il, std::string_view suffix) {
@@ -274,7 +244,7 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
     return false;
   };
   for (const auto& f : kFields) {
-    if (wanted(f.where) && !b.Take(layer.*f.member, Blk(il, f.suffix), f.kind,
+    if (wanted(f.where) && !b.Take(layer.*f.member, Blk(il, f.suffix), f.role,
                                    f.shape(c, layer.is_global))) {
       return false;
     }
@@ -293,12 +263,12 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
     // its exponents (a stray exponent tensor stays unclaimed and fails).
     const bool nvfp4 = experts[i]->type == kNvfp4;
     const auto& f = kScaleFields[i];
-    if (!b.Take(layer.*f.member, Blk(il, f.suffix), f.kind, f.shape(c, false),
+    if (!b.Take(layer.*f.member, Blk(il, f.suffix), f.role, f.shape(c, false),
                 !nvfp4)) {
       return false;
     }
     const auto& m = kScaleFields[2 + i];
-    if (mxfp8 && !b.Take(layer.*m.member, Blk(il, m.suffix), m.kind,
+    if (mxfp8 && !b.Take(layer.*m.member, Blk(il, m.suffix), m.role,
                          m.shape(c, false))) {
       return false;
     }
@@ -315,18 +285,18 @@ bool BindLoop(Binder& b, const Inkling2Config& c,
   for (auto il = c.core_start; il < c.core_end; ++il) {
     auto& layer = layers[il];
     for (std::size_t s = 0; s < kStreams; ++s) {
-      for (std::size_t part = 0; part < 3; ++part) {
+      for (std::size_t part = 0; part < std::size(kLoopParts); ++part) {
         const auto name = std::string(kStreamNames[s]) + "_ctrl_" +
-                          std::string(kLoopParts[part]);
-        if (!b.Take(layer.loop[s].*PartMember(part),
-                    Blk(il, "loop_" + name + ".weight"), Kind::kF32,
+                          std::string(kLoopParts[part].name);
+        if (!b.Take(layer.loop[s].*kLoopParts[part].member,
+                    Blk(il, "loop_" + name + ".weight"), Role::kWidenBf16,
                     shapes[part])) {
           return false;
         }
       }
     }
     TensorRef packed;
-    if (!b.Take(packed, Blk(il, "loop_msg_query.weight"), Kind::kF32,
+    if (!b.Take(packed, Blk(il, "loop_msg_query.weight"), Role::kWidenBf16,
                 {c.n_embd, kStreams})) {
       return false;
     }
@@ -342,56 +312,29 @@ bool BindLoop(Binder& b, const Inkling2Config& c,
 std::optional<Inkling2Weights> Inkling2Weights::Bind(
     const core::GgufReader& reader, std::string* why) {
   Inkling2Weights w;
-  Binder b(reader);
-  const auto report = [&]() -> std::optional<Inkling2Weights> {
-    if (why != nullptr) {
-      *why = b.why();
-    }
+  Binder b(reader, why);
+  if (!ParseConfig(reader, &w.config, why))
     return std::nullopt;
-  };
-  std::string config_why;
-  if (!ParseConfig(reader, &w.config, &config_why)) {
-    b.Fail(config_why);
-    return report();
-  }
   const auto& c = w.config;
-  const bool ok =
-      b.Take(w.token_embd, "token_embd.weight", Kind::kMatrix,
-             {c.n_embd, c.n_vocab}) &&
-      b.Take(w.token_embd_norm, "token_embd_norm.weight", Kind::kF32,
-             {c.n_embd}) &&
-      b.Take(w.output, "output.weight", Kind::kMatrix, {c.n_embd, c.n_vocab}) &&
-      b.Take(w.output_norm, "output_norm.weight", Kind::kF32, {c.n_embd}) &&
-      b.Take(w.output_res_query, "output_res_query.weight", Kind::kF32,
-             {c.n_embd}) &&
-      [&] {
-        for (std::uint32_t il = 0; il < c.n_phys; ++il) {
-          if (!BindLayer(b, c, il, w.layers[il])) {
-            return false;
-          }
-        }
-        return true;
-      }() &&
-      BindLoop(b, c, w.layers) && b.CheckAllClaimed();
-  if (!ok) {
-    return report();
+  for (const auto& field : kGlobals) {
+    if (!b.Take(w.*field.member, field.name, field.role, field.shape(c, false)))
+      return std::nullopt;
   }
-  w.widened = b.TakeWidened();
+  for (std::uint32_t il = 0; il < c.n_phys; ++il) {
+    if (!BindLayer(b, c, il, w.layers[il]))
+      return std::nullopt;
+  }
+  if (!BindLoop(b, c, w.layers) || !b.CheckAllClaimed())
+    return std::nullopt;
+  w.widened = std::move(b.converted);
   return w;
 }
 
 void ForEachTensor(
     const Inkling2Weights& w,
     const std::function<void(const std::string&, const TensorRef&)>& fn) {
-  const std::pair<const char*, const TensorRef*> globals[] = {
-      {"token_embd.weight", &w.token_embd},
-      {"token_embd_norm.weight", &w.token_embd_norm},
-      {"output.weight", &w.output},
-      {"output_norm.weight", &w.output_norm},
-      {"output_res_query.weight", &w.output_res_query}};
-  for (const auto& [name, tensor] : globals) {
-    fn(name, *tensor);
-  }
+  for (const auto& field : kGlobals)
+    fn(field.name, w.*field.member);
   for (std::uint32_t il = 0; il < w.layers.size(); ++il) {
     const auto& layer = w.layers[il];
     for (const auto fields : {std::span<const Field>(kFields),
@@ -405,10 +348,10 @@ void ForEachTensor(
     for (std::size_t s = 0; s < kStreams && layer.is_core; ++s) {
       fn(Blk(il, "msg_query." + std::string(kStreamNames[s])),
          layer.msg_query[s]);
-      for (std::size_t part = 0; part < 3; ++part) {
+      for (std::size_t part = 0; part < std::size(kLoopParts); ++part) {
         fn(Blk(il, "loop." + std::string(kStreamNames[s]) + "." +
-                       std::string(kLoopParts[part])),
-           layer.loop[s].*PartMember(part));
+                       std::string(kLoopParts[part].name)),
+           layer.loop[s].*kLoopParts[part].member);
       }
     }
   }
@@ -417,18 +360,10 @@ void ForEachTensor(
 void ForEachDenseMatrix(
     Inkling2Weights& w,
     const std::function<void(const std::string&, TensorRef&)>& fn) {
-  constexpr std::pair<std::string_view, TensorRef LayerWeights::*> kDense[] = {
-      {"attn_q.weight", &LayerWeights::attn_q},
-      {"attn_k.weight", &LayerWeights::attn_k},
-      {"attn_v.weight", &LayerWeights::attn_v},
-      {"attn_gate.weight", &LayerWeights::attn_gate},
-      {"attn_rel.weight", &LayerWeights::attn_rel},
-      {"attn_output.weight", &LayerWeights::attn_output},
-  };
   for (std::uint32_t il = 0; il < w.layers.size(); ++il) {
-    for (const auto& [suffix, member] : kDense) {
-      fn(Blk(il, suffix), w.layers[il].*member);
-    }
+    for (const auto& f : kFields)
+      if (f.requantize)
+        fn(Blk(il, f.suffix), w.layers[il].*f.member);
   }
   fn("output.weight", w.output);
 }
@@ -437,11 +372,14 @@ std::size_t RetypeDenseToQ8_0(Inkling2Weights& w) {
   std::size_t retyped = 0;
   ForEachDenseMatrix(w, [&](const std::string&, TensorRef& t) {
     // Q8_0 blocks run along ne[0] (2304 or 3072, whole blocks).
-    if (!t || t.type != GgmlType::kBF16 || t.ne[0] % 32 != 0) {
+    if (!t ||
+        UploadEncodingFor(Role::kRequantizeBf16, t.type) !=
+            UploadEncoding::kQ8_0 ||
+        !core::weights::UploadedRowBytes(GgmlType::kQ8_0, t.ne[0])) {
       return;
     }
     t.type = GgmlType::kQ8_0;
-    t.size_bytes = static_cast<std::size_t>(t.Elements() / 32 * 34);
+    t.size_bytes = core::weights::Q8_0Bytes(t.ne[1] * t.ne[2], t.ne[0]);
     t.q8_from_bf16 = true;
     ++retyped;
   });

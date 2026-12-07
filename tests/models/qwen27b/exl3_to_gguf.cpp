@@ -48,19 +48,19 @@ using gufo::core::GgmlType;
 using gufo::core::GgufReader;
 namespace qe = gufo::models::qwen_exl3;
 
-using qe::RawKv;
-using qe::ReadRawMetadata;
-
 struct Template {
   std::vector<std::unique_ptr<GgufReader>> shards;
   std::vector<const gufo::core::GgufTensorInfo*> tensors;
 };
 
-Template OpenTemplate(const std::vector<std::string>& paths) {
+Template OpenTemplate(const std::vector<std::string>& paths,
+                      bool keep_metadata = false) {
   Template t;
   for (const auto& p : paths) {
     std::string error;
-    auto reader = GgufReader::OpenFile(p, &error);
+    auto reader = GgufReader::OpenFile(
+        p, &error,
+        {.retain_encoded_metadata = keep_metadata && t.shards.empty()});
     if (!reader)
       throw std::runtime_error("cannot open " + p + ": " + error);
     for (const auto& info : reader->GetTensors())
@@ -181,17 +181,16 @@ void WriteU64(std::ofstream& o, std::uint64_t v) {
 int Write(const std::string& exl3_dir, const std::string& out_path,
           const std::vector<std::string>& shards, int threads) {
   const auto checkpoint = gufo::quant::exl3::Checkpoint::Open(exl3_dir);
-  const auto tmpl = OpenTemplate(shards);
+  const auto tmpl = OpenTemplate(shards, true);
   std::string error;
   const auto geometry = qe::GeometryFromGguf(*tmpl.shards[0], &error);
   if (!geometry)
     throw std::runtime_error(error);
   const qe::Source source(checkpoint, *geometry);
-  std::vector<RawKv> kvs;
-  for (auto& kv : ReadRawMetadata(shards[0])) {
-    if (!kv.key.starts_with("split."))
-      kvs.push_back(std::move(kv));
-  }
+  std::vector<std::span<const std::uint8_t>> kvs;
+  for (const auto& [key, bytes] : tmpl.shards.front()->EncodedMetadata())
+    if (!key.starts_with("split."))
+      kvs.push_back(bytes);
   std::vector<qe::TensorPlan> plans;
   for (const auto* info : tmpl.tensors) {
     error.clear();
@@ -214,8 +213,8 @@ int Write(const std::string& exl3_dir, const std::string& out_path,
   WriteU64(out, plans.size());
   WriteU64(out, kvs.size());
   for (const auto& kv : kvs) {
-    out.write(reinterpret_cast<const char*>(kv.bytes.data()),
-              static_cast<std::streamsize>(kv.bytes.size()));
+    out.write(reinterpret_cast<const char*>(kv.data()),
+              static_cast<std::streamsize>(kv.size()));
   }
   std::uint64_t offset = 0;
   for (const auto& plan : plans) {

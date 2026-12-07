@@ -26,6 +26,7 @@
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
+#include "src/models/minimax_h3/weight_upload.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -157,108 +158,10 @@ SharedWorkspaceLayout MakeSharedWorkspaceLayout(std::size_t rows,
   return layout;
 }
 
-bool HasShape(const TensorDescriptor& descriptor,
-              std::initializer_list<std::uint64_t> shape) {
-  return descriptor.dtype == DType::kBFloat16 &&
-         descriptor.shape ==
-             std::vector<std::uint64_t>(shape.begin(), shape.end());
-}
-
-const TensorDescriptor* RequireTensor(
-    const ModelInventory& inventory, std::string_view name,
-    std::initializer_list<std::uint64_t> shape, std::string* error) {
-  const TensorDescriptor* descriptor = inventory.FindTensor(name);
-  if (descriptor == nullptr) {
-    SetError(error, "MiniMax H3 DiT tensor is missing: " + std::string(name));
-    return nullptr;
-  }
-  if (descriptor->phase != Phase::kDitCore || !HasShape(*descriptor, shape)) {
-    SetError(error,
-             "MiniMax H3 DiT tensor contract differs: " + std::string(name));
-    return nullptr;
-  }
-  return descriptor;
-}
-
 struct LoadedWeight {
   const TensorDescriptor* descriptor{nullptr};
   DeviceBuffer storage;
 };
-
-bool LoadWeight(const ModelInventory& inventory,
-                const TensorDescriptor& descriptor, int device,
-                hipStream_t stream, void* staging, std::size_t staging_bytes,
-                const CancellationToken* cancellation, LoadedWeight* output,
-                std::string* error) {
-  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max()) {
-    SetError(error, "MiniMax H3 DiT weight exceeds addressable memory");
-    return false;
-  }
-  const auto bytes = static_cast<std::size_t>(descriptor.payload_bytes);
-  if (!output->storage.Allocate(bytes, error)) {
-    return false;
-  }
-  const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  std::string open_error;
-  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
-  if (!platform::FileValid(file)) {
-    SetError(error, "cannot open MiniMax H3 DiT shard " + path.string() + ": " +
-                        open_error);
-    return false;
-  }
-  std::size_t copied = 0;
-  bool success = true;
-  while (copied < bytes) {
-    if (IsCancelled(cancellation)) {
-      SetError(error, "MiniMax H3 DiT weight load cancelled");
-      success = false;
-      break;
-    }
-    const std::size_t chunk = std::min(staging_bytes, bytes - copied);
-    std::size_t read_bytes = 0;
-    while (read_bytes < chunk) {
-      std::error_code read_error;
-      const std::size_t result =
-          platform::ReadAt(file, descriptor.file_offset + copied + read_bytes,
-                           static_cast<std::byte*>(staging) + read_bytes,
-                           chunk - read_bytes, read_error);
-      if (read_error == std::errc::interrupted)
-        continue;
-      if (result == 0) {
-        SetError(error,
-                 "short read loading MiniMax H3 DiT tensor " + descriptor.name);
-        success = false;
-        break;
-      }
-      read_bytes += result;
-    }
-    if (!success) {
-      break;
-    }
-    hipError_t status = hipSetDevice(device);
-    if (status == hipSuccess) {
-      status = hipMemcpyAsync(
-          static_cast<std::byte*>(output->storage.data()) + copied, staging,
-          chunk, hipMemcpyHostToDevice, stream);
-    }
-    if (status == hipSuccess) {
-      status = hipStreamSynchronize(stream);
-    }
-    if (status != hipSuccess) {
-      SetError(error, HipError("copy MiniMax H3 DiT weight", status));
-      success = false;
-      break;
-    }
-    copied += chunk;
-  }
-  platform::CloseFile(file);
-  if (!success) {
-    output->storage.Reset();
-    return false;
-  }
-  output->descriptor = &descriptor;
-  return true;
-}
 
 class Bf16Gemm {
 private:
@@ -712,26 +615,30 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
 
   const std::string prefix =
       "blocks." + std::to_string(options.block_index) + ".";
-  const TensorDescriptor* norm1 = RequireTensor(
-      inventory, prefix + "norm1.weight", {kDitHiddenSize}, error);
-  const TensorDescriptor* norm2 = RequireTensor(
-      inventory, prefix + "norm2.weight", {kDitHiddenSize}, error);
-  const TensorDescriptor* qkv_weight =
-      RequireTensor(inventory, prefix + "attn.qkv_proj.weight",
-                    {kDitAttentionWidth * 3U, kDitHiddenSize}, error);
-  const TensorDescriptor* query_norm = RequireTensor(
-      inventory, prefix + "attn.q_norm.weight", {kDitHeadDimension}, error);
-  const TensorDescriptor* key_norm = RequireTensor(
-      inventory, prefix + "attn.k_norm.weight", {kDitHeadDimension}, error);
-  const TensorDescriptor* output_weight =
-      RequireTensor(inventory, prefix + "attn.out_proj.weight",
-                    {kDitHiddenSize, kDitAttentionWidth}, error);
-  const TensorDescriptor* fc1_weight =
-      RequireTensor(inventory, prefix + "mlp.fc1.weight",
-                    {kDitFeedForwardSize * 2U, kDitHiddenSize}, error);
-  const TensorDescriptor* fc2_weight =
-      RequireTensor(inventory, prefix + "mlp.fc2.weight",
-                    {kDitHiddenSize, kDitFeedForwardSize}, error);
+  const TensorDescriptor* norm1 =
+      inventory.RequireTensor(prefix + "norm1.weight", DType::kBFloat16,
+                              {kDitHiddenSize}, error, Phase::kDitCore);
+  const TensorDescriptor* norm2 =
+      inventory.RequireTensor(prefix + "norm2.weight", DType::kBFloat16,
+                              {kDitHiddenSize}, error, Phase::kDitCore);
+  const TensorDescriptor* qkv_weight = inventory.RequireTensor(
+      prefix + "attn.qkv_proj.weight", DType::kBFloat16,
+      {kDitAttentionWidth * 3U, kDitHiddenSize}, error, Phase::kDitCore);
+  const TensorDescriptor* query_norm =
+      inventory.RequireTensor(prefix + "attn.q_norm.weight", DType::kBFloat16,
+                              {kDitHeadDimension}, error, Phase::kDitCore);
+  const TensorDescriptor* key_norm =
+      inventory.RequireTensor(prefix + "attn.k_norm.weight", DType::kBFloat16,
+                              {kDitHeadDimension}, error, Phase::kDitCore);
+  const TensorDescriptor* output_weight = inventory.RequireTensor(
+      prefix + "attn.out_proj.weight", DType::kBFloat16,
+      {kDitHiddenSize, kDitAttentionWidth}, error, Phase::kDitCore);
+  const TensorDescriptor* fc1_weight = inventory.RequireTensor(
+      prefix + "mlp.fc1.weight", DType::kBFloat16,
+      {kDitFeedForwardSize * 2U, kDitHiddenSize}, error, Phase::kDitCore);
+  const TensorDescriptor* fc2_weight = inventory.RequireTensor(
+      prefix + "mlp.fc2.weight", DType::kBFloat16,
+      {kDitHiddenSize, kDitFeedForwardSize}, error, Phase::kDitCore);
   if (norm1 == nullptr || norm2 == nullptr || qkv_weight == nullptr ||
       query_norm == nullptr || key_norm == nullptr ||
       output_weight == nullptr || fc1_weight == nullptr ||
@@ -752,11 +659,12 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
           {fc2_weight, &impl->fc2_weight},
       }};
   for (const auto& [descriptor, weight] : weights) {
-    if (!LoadWeight(inventory, *descriptor, impl->device, impl->stream,
-                    impl->staging, kWeightStagingBytes, cancellation, weight,
-                    error)) {
+    if (!LoadTensor(inventory, *descriptor, impl->device, impl->stream,
+                    impl->staging, kWeightStagingBytes, cancellation,
+                    &weight->storage, error)) {
       return nullptr;
     }
+    weight->descriptor = descriptor;
     impl->weight_bytes += descriptor->payload_bytes;
   }
   (void)hipHostFree(impl->staging);

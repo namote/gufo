@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "src/core/hip/weight_upload.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 
 namespace gufo::minimax_h3 {
@@ -85,16 +86,10 @@ public:
   bool RegisterReadOnlyMapped(void* host, std::size_t bytes,
                               void** device_alias,
                               std::string* error) override {
-    const unsigned int flags = hipHostRegisterMapped | hipHostRegisterReadOnly;
-    hipError_t status = hipHostRegister(host, bytes, flags);
+    const auto status =
+        gufo::hip::WeightUpload::RegisterReadOnly(host, bytes, device_alias);
     if (status != hipSuccess) {
-      SetHipError(error, "hipHostRegister(mapped|readonly)", status);
-      return false;
-    }
-    status = hipHostGetDevicePointer(device_alias, host, 0);
-    if (status != hipSuccess) {
-      (void)hipHostUnregister(host);
-      SetHipError(error, "hipHostGetDevicePointer", status);
+      SetHipError(error, "registering read-only weights", status);
       return false;
     }
     return true;
@@ -108,9 +103,8 @@ public:
 
   bool CopyToDevice(void* device, const void* host, std::size_t bytes,
                     void* stream, std::string* error) override {
-    const hipError_t status =
-        hipMemcpyAsync(device, host, bytes, hipMemcpyHostToDevice,
-                       static_cast<hipStream_t>(stream));
+    const hipError_t status = gufo::hip::WeightUpload::CopyHost(
+        device, host, bytes, static_cast<hipStream_t>(stream));
     if (status != hipSuccess) {
       SetHipError(error, "hipMemcpyAsync", status);
       return false;

@@ -671,6 +671,7 @@ public:
                    std::string* error);
   /// The uploaded adapters; null without any.
   [[nodiscard]] const adapt::LoraRegistry* Loras() const noexcept;
+  [[nodiscard]] std::size_t LoraWeightBytes() const noexcept;
   /// `session`'s output-head LoRA delta on `rows` full-vocabulary logit
   /// rows ([rows][vocab]) from their head input rows x ([rows][hidden]) on
   /// stream(): the DFlash-2 drafter scores with this model's head. Nothing

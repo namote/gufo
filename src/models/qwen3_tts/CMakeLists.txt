@@ -11,7 +11,6 @@ add_library(gufo_qwen3_tts STATIC
   loader.cpp
   prompt.cpp
   sampling.cpp
-  tensor.cpp
   tokenizer.cpp
   hip/encoder_support.cpp
   hip/speaker_encoder_runtime.cpp

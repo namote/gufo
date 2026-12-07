@@ -46,6 +46,9 @@ public:
       Allocate allocate = hipMalloc, std::uint32_t experts_per_token = 1,
       std::size_t pass_spans = 1);
 
+  [[nodiscard]] std::size_t WeightBytes() const noexcept {
+    return capacities_.weights.bytes;
+  }
   [[nodiscard]] const auto& registry() const noexcept { return registry_; }
   [[nodiscard]] std::size_t MatrixCount() const noexcept {
     return matrices_.size();

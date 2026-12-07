@@ -19,10 +19,12 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/device_buffer.hpp"
-#include "src/core/hip/host_allocations.hpp"
+#include "src/core/hip/exl3_upload.hpp"
 #include "src/core/hip/managed_alloc.hpp"
+#include "src/core/hip/pinned_upload.hpp"
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/reference.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/families/qwen/vision/config.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
@@ -67,39 +69,8 @@ Allocation AllocateWeight(std::size_t bytes) {
   return Allocation::Adopt(data, bytes);
 }
 
-// Pageable async copies leave the source ranges registered in ROCr's SVM
-// cache. Moving those file/heap pages can then evict unrelated text queues
-// long after upload. Copy through one bounded, explicitly owned host buffer.
-class PinnedUpload {
-public:
-  explicit PinnedUpload(hipStream_t stream, std::size_t bytes = kBytes)
-      : capacity_(std::min(bytes, kBytes)), stream_(stream) {
-    Check(allocations_.Allocate(&data_, capacity_));
-  }
-  PinnedUpload(const PinnedUpload&) = delete;
-  PinnedUpload& operator=(const PinnedUpload&) = delete;
-
-  void Copy(void* destination, const void* source, std::size_t bytes) {
-    auto* out = static_cast<std::byte*>(destination);
-    const auto* in = static_cast<const std::byte*>(source);
-    for (std::size_t offset = 0; offset < bytes;) {
-      const auto count = std::min(capacity_, bytes - offset);
-      std::memcpy(data_, in + offset, count);
-      Check(hipMemcpyAsync(out + offset, data_, count, hipMemcpyHostToDevice,
-                           stream_));
-      // The next CPU copy must not overwrite a buffer still read by the GPU.
-      Check(hipStreamSynchronize(stream_));
-      offset += count;
-    }
-  }
-
-private:
-  static constexpr std::size_t kBytes = 16ULL << 20;
-  gufo::hip::HostAllocations allocations_;
-  void* data_{nullptr};
-  std::size_t capacity_;
-  hipStream_t stream_;
-};
+using gufo::hip::PinnedUpload;
+constexpr std::size_t kUploadChunk = 16ULL << 20;
 
 template<class T = Bf16>
 __device__ __forceinline__ float Round(float x) {
@@ -377,7 +348,7 @@ struct Encoder::Impl {
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
 
-    PinnedUpload upload(stream);
+    PinnedUpload upload(stream, kUploadChunk);
     if (exl3) {
       UploadExl3(upload);
       uploaded = true;
@@ -431,15 +402,13 @@ struct Encoder::Impl {
   void UploadExl3(PinnedUpload& upload) {
     linears.clear();
     max_inner_elements = 0;
-    std::size_t bytes_uploaded = 0;
+    core::WeightBudget budget;
     const auto put = [&](const std::string& name, const void* data,
-                         std::size_t bytes) -> void* {
+                         std::size_t bytes) {
       auto buffer = AllocateWeight(bytes);
       upload.Copy(buffer.data(), data, bytes);
-      auto* pointer = buffer.data();
+      budget.Add(buffer.bytes());
       weights.emplace(name, std::move(buffer));
-      bytes_uploaded += bytes;
-      return pointer;
     };
     for (const auto& [name, tensor] : exl3->tensors()) {
       auto values = Exl3Weights::FloatValues(*tensor);
@@ -459,17 +428,22 @@ struct Encoder::Impl {
         continue;
       }
       const auto& source = *matrix.quantized;
-      quant::exl3::DeviceLinear device{
-          .k = static_cast<std::uint32_t>(source.in_features),
-          .n = static_cast<std::uint32_t>(source.out_features),
-          .rate = source.rate,
-          .codebook = source.codebook};
-      device.trellis = static_cast<const std::uint16_t*>(
-          put(name + ".trellis", source.trellis, device.TrellisBytes()));
-      device.suh = static_cast<const std::uint16_t*>(
-          put(name + ".suh", source.suh, device.k * sizeof(std::uint16_t)));
-      device.svh = static_cast<const std::uint16_t*>(
-          put(name + ".svh", source.svh, device.n * sizeof(std::uint16_t)));
+      core::weights::Exl3HostLinear host;
+      host.view = {.trellis = source.trellis,
+                   .suh = source.suh,
+                   .svh = source.svh,
+                   .k = static_cast<std::uint32_t>(source.in_features),
+                   .n = static_cast<std::uint32_t>(source.out_features),
+                   .rate = source.rate,
+                   .codebook = source.codebook};
+      auto slab = AllocateWeight(gufo::hip::Exl3LinearBytes(host.view));
+      quant::exl3::DeviceLinear device;
+      std::string error;
+      if (!gufo::hip::PutExl3Linear(host, nullptr, 0, slab.get(), device,
+                                    &error, &upload))
+        throw std::runtime_error(error);
+      budget.Add(slab.bytes());
+      weights.emplace(name, std::move(slab));
       if (!gufo::hip::Exl3PrefillSupported(device))
         max_inner_elements =
             std::max(max_inner_elements, std::size_t{device.k} * device.n);
@@ -493,7 +467,7 @@ struct Encoder::Impl {
       put(prefix + "qkv.bias", bias.data(), bias.size() * sizeof(float));
     }
     Check(hipStreamSynchronize(stream));
-    resident_bytes.store(bytes_uploaded);
+    resident_bytes.store(budget.bytes);
   }
 
   struct ProjectionScratch {
@@ -702,7 +676,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     {
       // The input image can outlive encoding as part of a cached prompt.
       // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
-      PinnedUpload upload(stream, image.pixels.size());
+      PinnedUpload upload(stream, std::min(kUploadChunk, image.pixels.size()));
       upload.Copy(pixels.data(), image.pixels.data(), image.pixels.size());
     }
     float* const residual = hidden.As<float>();

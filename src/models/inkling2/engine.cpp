@@ -12,7 +12,6 @@
 #include <cstring>
 #include <functional>
 #include <gufo/ext/experimental/state_memory.hpp>
-#include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/platform/prefault.hpp>
 #include <limits>
 #include <map>
@@ -24,6 +23,7 @@
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
+#include "src/core/hip/resident_weights.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
@@ -77,111 +77,25 @@ void Check(hipError_t e, const char* what) {
 
 using DeviceStorage = core::hip::DeviceBuffer<>;
 
-/// Device copies of every tensor of the GGUF, found again from the host pointer
-/// of a bound TensorRef.
-class DeviceWeights {
+class DeviceWeights : public ::gufo::hip::ResidentWeights {
 public:
-  /// Reads the file through hip::WeightUpload, which streams it to the device
-  /// without faulting the mapping: a copy through the mapping keeps the whole
-  /// file resident in the process (on Windows in its working set), which the
-  /// RAM prompt cache, sized from free host memory, then lacks.
   void Upload(const core::GgufReader& reader, const Inkling2Weights& weights,
               std::size_t* total) {
-    std::size_t sum = 0;
-    for (const auto& v : weights.widened) {  // F32 copies of BF16 small tensors
-                                             // (not in the file mapping)
-      const std::size_t bytes = v->size() * sizeof(float);
-      void* dev = Add(v->data(), bytes);
-      Check(hipMemcpy(dev, v->data(), bytes, hipMemcpyHostToDevice),
-            "weight upload");
-      sum += bytes;
-    }
-    // BF16 matrices retyped to Q8_0 (DensePrecision::kQ8_0): quantized here
-    // from the mapping in slices (no whole host copy) and never uploaded as
-    // BF16; the streamed upload below skips their file bytes. The mapping
-    // pages this reads stay faulted in until Engine::Create releases them.
-    std::set<std::uintptr_t> quantized;
-    {
-      std::vector<const TensorRef*> retyped;
-      ForEachTensor(weights, [&](const std::string&, const TensorRef& t) {
-        if (t.q8_from_bf16)
-          retyped.push_back(&t);
-      });
-      constexpr std::uint64_t kSliceBlocks = 1u << 20;  // 34 MiB of Q8_0
-      std::vector<std::uint8_t> stage;
-      for (const TensorRef* t : retyped) {
-        const auto a = reinterpret_cast<std::uintptr_t>(t->data);
-        const std::uint64_t blocks = t->Elements() / 32;
-        if (t->size_bytes != blocks * 34 || !quantized.insert(a).second)
-          throw std::runtime_error("inkling2: bad Q8_0 dense retyping");
-        void* dev = Add(t->data, t->size_bytes);
-        stage.resize(std::min(blocks, kSliceBlocks) * 34);
-        const auto* src = static_cast<const std::uint16_t*>(t->data);
-        for (std::uint64_t b0 = 0; b0 < blocks; b0 += kSliceBlocks) {
-          const std::uint64_t nb = std::min(kSliceBlocks, blocks - b0);
-          QuantizeBf16ToQ8_0Parallel(src + b0 * 32, nb * 32, stage.data());
-          Check(hipMemcpy(static_cast<char*>(dev) + b0 * 34, stage.data(),
-                          nb * 34, hipMemcpyHostToDevice),
-                "weight upload");
-        }
-        sum += t->size_bytes;
-      }
-    }
-    std::string error;
-    auto upload =
-        ::gufo::hip::WeightUpload::Create(reader.GetMappedRegions(), &error);
-    if (!upload)
-      throw std::runtime_error("inkling2: weight upload: " + error);
-    bool ok = true;
-    for (const auto& t : reader.GetTensors()) {
-      if (t.size_bytes == 0 ||
-          quantized.contains(reinterpret_cast<std::uintptr_t>(t.data)))
-        continue;
-      void* dev = nullptr;
-      try {
-        dev = Add(t.data, t.size_bytes);
-      } catch (...) {
-        (void)upload->Finish(&error);  // queued copies still target regions_
-        throw;
-      }
-      sum += t.size_bytes;
-      if (!upload->CopyMapped(t.data, t.size_bytes, dev, &error)) {
-        ok = false;
-        break;
-      }
-    }
-    // Finish waits for every queued copy, also after a failed one.
-    if (!upload->Finish(&error) || !ok)
-      throw std::runtime_error("inkling2: weight upload: " + error);
-    std::sort(regions_.begin(), regions_.end(),
-              [](const Region& a, const Region& b) { return a.base < b.base; });
-    *total = sum;
+    std::vector<Prepared> prepared;
+    for (const auto& v : *weights.widened)
+      prepared.push_back(
+          {v.data(), GgmlType::kF32, GgmlType::kF32, 1, v.size()});
+    ForEachTensor(weights, [&](const std::string&, const TensorRef& t) {
+      if (t.q8_from_bf16)
+        prepared.push_back({t.data, GgmlType::kBF16, t.type, t.ne[1], t.ne[0]});
+    });
+    UploadTensors(reader, prepared);
+    *total = bytes();
   }
-  [[nodiscard]] const void* Ptr(const TensorRef& t) const {
-    const auto a = reinterpret_cast<std::uintptr_t>(t.data);
-    auto it = std::upper_bound(
-        regions_.begin(), regions_.end(), a,
-        [](std::uintptr_t v, const Region& r) { return v < r.base; });
-    if (it == regions_.begin())
-      throw std::runtime_error("inkling2: tensor not uploaded");
-    --it;
-    const auto offset = a - it->base;
-    if (offset > it->data.bytes() || t.size_bytes > it->data.bytes() - offset)
-      throw std::runtime_error("inkling2: tensor not uploaded");
-    return it->data.get() + offset;
-  }
-
-private:
-  struct Region {
-    std::uintptr_t base;
-    DeviceStorage data;
-  };
-  std::vector<Region> regions_;
-  void* Add(const void* source, size_t bytes) {
-    return regions_
-        .emplace_back(
-            Region{reinterpret_cast<uintptr_t>(source), DeviceStorage(bytes)})
-        .data.get();
+  const void* Ptr(const TensorRef& t) const {
+    if (const auto* ptr = Resolve(t.data, t.size_bytes))
+      return ptr;
+    throw std::runtime_error("inkling2: tensor not uploaded");
   }
 };
 
@@ -615,6 +529,9 @@ struct Engine::Impl {
               {{x, y, cols, cols, map}});
     });
   }
+  families::decoder::binding::MessageRows MessageRows() const {
+    return {cfg->core_start, cfg->CoreLen(), kStreams, cfg->n_embd};
+  }
   std::map<const void*, void*> half_of;
   const void* HW(const TensorRef& t) const {
     if (!ctl_half)
@@ -949,17 +866,18 @@ struct Engine::Impl {
                cfg->n_vocab_text);
     // message queries of the core layers, [4][2304] each, one core layer after
     // the other (a decode pass mixes all of them in one launch)
-    msgq_all = NewBuf(static_cast<std::size_t>(cfg->CoreLen()) * 4 * kEmbd);
+    const auto messages = MessageRows();
+    msgq_all = NewBuf(messages.stride());
     if (IsKvarn(e->kv_))
       kvarn_staging = static_cast<__half*>(
           NewRaw(fs::kKvarnStagingHalves * sizeof(__half)));
     for (std::uint32_t il = cfg->core_start; il < cfg->core_end; ++il) {
-      float* q =
-          msgq_all + static_cast<std::size_t>(il - cfg->core_start) * 4 * kEmbd;
+      float* q = messages.Layer(msgq_all, il);
       msgq[il] = q;
       for (int st = 0; st < kStreams; ++st)
-        Check(hipMemcpy(q + st * kEmbd, dw.Ptr(w->layers[il].msg_query[st]),
-                        kEmbd * 4, hipMemcpyDeviceToDevice),
+        Check(hipMemcpy(messages.Stream(q, st),
+                        dw.Ptr(w->layers[il].msg_query[st]), kEmbd * 4,
+                        hipMemcpyDeviceToDevice),
               "msg query copy");
     }
     InitDecode();
@@ -1089,7 +1007,7 @@ struct Engine::Impl {
     d_cur = NewBuf(B * kEmbd);
     d_prelude = NewBuf(B * kEmbd);
     d_bankout = NewBuf(B * kEmbd);
-    d_msgs = NewBuf(B * kSCtl * cfg->CoreLen());
+    d_msgs = NewBuf(B * MessageRows().stride());
     d_mixed = NewBuf(B * kSIn);
     d_ctl = NewBuf(B * kSCtl);
     d_in = NewBuf(B * kSIn);
@@ -1286,8 +1204,8 @@ struct Engine::Impl {
   };
   struct PrefillLayer {
     Impl& e;
-    Session& session;
-    unsigned ip, slot;
+    Session::Slot& cache;
+    unsigned slot;
     const LayerWeights& L;
     const LayerFast& F;
     const VisitOperands& visit;
@@ -1295,7 +1213,7 @@ struct Engine::Impl {
     bool keep_kv, half_output;
     const LoraSpan table;
 
-    float* history() const { return session.slots_[slot].conv; }
+    float* history() const { return cache.conv; }
     unsigned input_index(unsigned j) const { return visit.ni == 3 ? j : 0; }
     const float* input(unsigned j) const { return e.in[input_index(j)]; }
     void* half_input(unsigned j) const {
@@ -1335,7 +1253,7 @@ struct Engine::Impl {
         auto& job = cj.j[j];
         if (!job.x)
           job.x = e.cur;
-        job.msg = msg + stream * kEmbd;
+        job.msg = e.MessageRows().Stream(msg, stream);
         job.minv = e.msg_inv
                        ? e.msg_inv + static_cast<std::size_t>(stream) * e.T
                        : nullptr;
@@ -1399,13 +1317,11 @@ struct Engine::Impl {
                  {input(2), e.Vb, kKV}});
     }
     void kv_pack() {
-      auto& cache = session.slots_[slot];
       e.EnsureKvarnWorkspace(e.pos0 + e.T);
       fs::KvarnPack(e.s, cache.k, cache.v, cache.rec, e.KvarnWsK(),
                     e.KvarnWsV(), e.pos0, e.eng->kvarn_);
     }
     void attention() {
-      auto& cache = session.slots_[slot];
       const bool compressed = L.is_global && IsKvarn(e.eng->kv_);
       auto pa = visit.prompt;
       pa.n = e.T;
@@ -1423,13 +1339,11 @@ struct Engine::Impl {
       const unsigned end =
           static_cast<unsigned>(KvarnRecordRows(e.pos0 + e.T)) + 1;
       for (; first < end; first += fs::kKvarnMaxJobs)
-        fs::KvarnQuantizeGroups(e.s, e.KvarnWsK(), e.KvarnWsV(),
-                                session.slots_[slot].rec, first,
-                                std::min(fs::kKvarnMaxJobs, end - first),
+        fs::KvarnQuantizeGroups(e.s, e.KvarnWsK(), e.KvarnWsV(), cache.rec,
+                                first, std::min(fs::kKvarnMaxJobs, end - first),
                                 e.eng->kvarn_, e.kvarn_staging);
     }
     void store() {
-      auto& cache = session.slots_[slot];
       fs::KvarnStoreChunk(e.s, e.KvarnWsK(), e.KvarnWsV(), cache.k, cache.v,
                           e.pos0, e.pos0 + e.T);
     }
@@ -1651,10 +1565,11 @@ struct Engine::Impl {
   }
   VisitOperands MakeVisitOperands(unsigned visit) {
     VisitOperands v{};
-    const auto ip = cfg->PhysOfVisit(visit);
-    const auto slot = v.slot = cfg->VisitSlot(visit, ip);
-    v.loop = slot != ip;
-    const auto& l = w->layers[ip];
+    const auto position = cfg->Visit(visit);
+    const auto [ip, slot] = position;
+    const auto [l, history] = position.Bind(w->layers, d_tbl);
+    v.slot = slot;
+    v.loop = position.repeated();
     const auto& f = lf[ip];
     v.global = l.is_global;
     v.ni = v.global || v.loop ? 3 : 1;
@@ -1707,6 +1622,8 @@ struct Engine::Impl {
                             : DF(j == 0   ? l.attn_q_inp_norm
                                  : j == 1 ? l.attn_k_inp_norm
                                           : l.attn_v_inp_norm);
+    const auto messages = MessageRows();
+    const auto* layer_messages = v.loop ? messages.Layer(d_msgs, ip) : nullptr;
     for (int side = 0; side < 2; ++side) {
       auto& nj = v.norms[side];
       nj.n = side ? 1 : v.ni;
@@ -1739,8 +1656,7 @@ struct Engine::Impl {
             side ? d_mixf
                  : ((l.attn_res_query) ? d_mixed + (v.global ? j : 0) * kEmbd
                                        : d_cur);
-        cj.msg[j] =
-            d_msgs + std::size_t{ip - cfg->core_start} * kSCtl + stream * kEmbd;
+        cj.msg[j] = messages.Stream(layer_messages, stream);
         cj.down[j] = job.down = HW(c.down);
         cj.gain[j] = job.gain4 = ctl_half ? HW4(c.gain) : job.gain;
         cj.forget[j] = job.forget4 = ctl_half ? HW4(c.forget) : job.forget;
@@ -1748,7 +1664,7 @@ struct Engine::Impl {
         cj.g64[j] = d_g64 + j * 64;
         cj.out[j] = d_ctl + j * kEmbd;
         cj.xs[j] = side ? kEmbd : kSIn;
-        cj.ms[j] = kSCtl * static_cast<int>(cfg->CoreLen());
+        cj.ms[j] = messages.stride();
         cj.gs[j] = 4 * 64;
         cj.os[j] = kSCtl;
       }
@@ -1772,7 +1688,7 @@ struct Engine::Impl {
     ka.dv = v.global ? d_dyn + 32 : nullptr;
     ka.wk = pa.kw = DF(l.attn_k_conv);
     ka.wv = pa.vw = DF(l.attn_v_conv);
-    ka.slot = d_tbl + slot;
+    ka.slot = history;
     ka.conv_off_k = kConvOffK;
     ka.conv_off_v = kConvOffV;
     ka.pos = d_step + decode_rows;
@@ -1813,10 +1729,10 @@ struct Engine::Impl {
                                      l.ffn_gate_inp.size_bytes / 2);
     }
     if (visit + 1 < cfg->n_visits) {
-      const auto ip2 = cfg->PhysOfVisit(visit + 1);
-      const auto& n = w->layers[ip2];
+      const auto next = cfg->Visit(visit + 1);
+      const auto& n = w->layers[next.layer];
       v.prefetch[NextWeight].Add(D(n.attn_q), n.attn_q.size_bytes);
-      if (ctl_half && cfg->VisitSlot(visit + 1, ip2) != ip2)
+      if (ctl_half && next.repeated())
         for (int j = 0; j < 3; ++j) {
           const auto& c = n.loop[kStreamQ + j];
           v.prefetch[NextWeight].Add(HW(c.down), c.down.size_bytes / 2);
@@ -2759,16 +2675,17 @@ struct Engine::Impl {
                        op.writes.size() == 2);
     }
     void capture(const core::plan::BoundLaunch& op) {
-      const auto ip = e.cfg->PhysOfVisit(op.layer);
-      e.CaptureFeature(e.s, e.cur, e.T,
-                       DraftTap(e.cfg->VisitSlot(op.layer, ip)),
+      e.CaptureFeature(e.s, e.cur, e.T, DraftTap(e.cfg->Visit(op.layer).slot),
                        inputs.features.get());
     }
     void layer(const core::plan::BoundLaunch& op) {
-      const auto v = op.layer, ip = e.cfg->PhysOfVisit(v),
-                 idx = e.cfg->VisitSlot(v, ip);
+      const auto v = op.layer;
+      const auto position = e.cfg->Visit(v);
+      const auto [ip, idx] = position;
+      const auto [layer, history] =
+          position.Bind(e.w->layers, ss.slots_.data());
       const float* msg = nullptr;
-      if (idx != ip) {
+      if (position.repeated()) {
         const auto b = (ip - e.cfg->core_start) & 1;
         e.msg_inv = e.T >= kMsgInvTokens ? e.minv[b] : nullptr;
         msg = b ? e.msgs_next : e.msgs;
@@ -2779,8 +2696,8 @@ struct Engine::Impl {
                            (terms.output ? PlainOutput : 0U) |
                            (terms.experts ? ExpertDelta : 0U);
       const auto& f = e.lf[ip];
-      frame.emplace(e, ss, ip, idx, e.w->layers[ip], f, programs.visits[idx],
-                    msg, terms.kv, f.oproj && !terms.output, inputs.table());
+      frame.emplace(e, *history, idx, layer, f, programs.visits[idx], msg,
+                    terms.kv, f.oproj && !terms.output, inputs.table());
       const auto& program = (*programs.layers[v])[key].launches;
       auto ops = std::span(program.ops);
       const auto cut = std::min(program.expert_start, ops.size());
@@ -2792,9 +2709,10 @@ struct Engine::Impl {
     void experts() { core::plan::ExecutePlan(tail, &frame.value()); }
     void end(const core::plan::BoundLaunch& op) {
       e.Tap(op.layer, "l_out");
-      const auto ip = e.cfg->PhysOfVisit(op.layer);
+      const auto position = e.cfg->Visit(op.layer);
+      const auto ip = position.layer;
       if (op.layer + 1 < e.cfg->n_visits && e.MaybeYield(e.run, true) &&
-          e.cfg->VisitSlot(op.layer, ip) != ip && ip + 1 < e.cfg->core_end) {
+          position.repeated() && ip + 1 < e.cfg->core_end) {
         fork();
         e.PrefillMessage(ip + 1, bank_size, e.T >= kMsgInvTokens);
       }
@@ -2948,9 +2866,10 @@ struct Engine::Impl {
     }
     decltype(PrefillPrograms::layers) layers;
     for (unsigned v = 0; v < cfg->n_visits; ++v) {
-      const auto ip = cfg->PhysOfVisit(v);
+      const auto position = cfg->Visit(v);
+      const auto ip = position.layer;
       const auto& f = lf[ip];
-      const bool loop = cfg->VisitSlot(v, ip) != ip;
+      const bool loop = position.repeated();
       const unsigned mask =
           (ctl_half && loop && (f.proj || f.moe >= 0) ? WideCtl : 0U) |
           (loop && f.proj && !w->layers[ip].is_global && !f.inputs.empty()
@@ -3151,16 +3070,18 @@ std::unique_ptr<Engine> Engine::Create(
     e->impl_->s = nullptr;
     {
       const auto start = std::chrono::steady_clock::now();
-      e->impl_->dw.Upload(*e->reader_, e->weights_, &e->weight_bytes_);
+      e->impl_->dw.Upload(*e->reader_, e->weights_,
+                          &e->capacities_.weights.bytes);
       if (e->dense_q8_tensors_ != 0) {
         const std::chrono::duration<double> took =
             std::chrono::steady_clock::now() - start;
-        std::fprintf(stderr,
-                     "inkling2: %zu dense matrices quantized from BF16 to "
-                     "Q8_0 at load; weights %.2f GiB, upload %.1f s\n",
-                     e->dense_q8_tensors_,
-                     static_cast<double>(e->weight_bytes_) / (1ull << 30),
-                     took.count());
+        std::fprintf(
+            stderr,
+            "inkling2: %zu dense matrices quantized from BF16 to "
+            "Q8_0 at load; weights %.2f GiB, upload %.1f s\n",
+            e->dense_q8_tensors_,
+            static_cast<double>(e->capacities_.weights.bytes) / (1ull << 30),
+            took.count());
       }
     }
     e->impl_->Init(e.get());
@@ -3625,8 +3546,8 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   capacities_.batch =
       std::min<std::size_t>(capacities_.batch, dsp::kHeadSessions);
   if (old_drafter)
-    weight_bytes_ -= old_drafter->weight_bytes();
-  weight_bytes_ += I.dsp->weight_bytes();
+    capacities_.weights.bytes -= old_drafter->weight_bytes();
+  capacities_.weights.Add(I.dsp->weight_bytes());
   return true;
 }
 
@@ -3680,6 +3601,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
       throw;
     }
     I.lora->DescribeCapacity(capacities_);
+    capacities_.weights.Add(I.lora->WeightBytes());
     I.DropGraphs();
     return true;
   } catch (const std::exception& e) {

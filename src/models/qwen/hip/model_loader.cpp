@@ -11,12 +11,13 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
+#include "src/core/hip/exl3_upload.hpp"
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/platform/pages.hpp"
 #include "src/core/platform/prefault.hpp"
 #include "src/core/quant/exl3/coverage.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/text/capacities.hpp"
 #include "src/families/qwen/chat_template.hpp"
 #include "src/families/qwen/native_pack.hpp"
 #include "src/models/qwen/adaptation.hpp"
@@ -24,238 +25,10 @@
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/sampling_preset.hpp"
+#include "src/models/qwen/weight_map.hpp"
 
 namespace gufo::hip {
 namespace {
-
-void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
-  for (auto& region : regions) {
-    if (region.owns_device_allocation && region.device_data != nullptr) {
-      (void)hipFree(region.device_data);
-    } else if (region.host_copy != nullptr) {
-      (void)hipHostUnregister(region.host_copy);
-      platform::ReleaseCommittedPages(region.host_copy, region.size);
-    }
-    region = {};
-  }
-}
-
-[[nodiscard]] hipError_t MapRegisteredRegion(
-    const core::GgufMappedRegion& source, QwenGpuWeightRegion& destination,
-    bool& source_was_read) {
-  source_was_read = false;
-  void* host_copy =
-      platform::CloneMappedWeightsToAnonymousPages(source.data, source.size);
-  if (host_copy == nullptr)
-    return hipErrorOutOfMemory;
-  source_was_read = true;
-  const auto unmap = [&](void* pointer) {
-    platform::ReleaseCommittedPages(pointer, source.size);
-  };
-  std::unique_ptr<void, decltype(unmap)> owned_copy(host_copy, unmap);
-  const auto register_error = hipHostRegister(
-      host_copy, source.size, hipHostRegisterMapped | hipHostRegisterReadOnly);
-  if (register_error != hipSuccess)
-    return register_error;
-
-  void* device_data = nullptr;
-  const auto pointer_error =
-      hipHostGetDevicePointer(&device_data, host_copy, 0);
-  if (pointer_error != hipSuccess) {
-    (void)hipHostUnregister(host_copy);
-    return pointer_error;
-  }
-
-  destination = {.host_data = source.data,
-                 .device_data = device_data,
-                 .host_copy = owned_copy.release(),
-                 .size = source.size};
-  return hipSuccess;
-}
-
-/// Device-resident placement: one hipMalloc copy in (on this APU target)
-/// carve-out memory, filled from the cached mapping or by FillDeviceRegions.
-[[nodiscard]] hipError_t AllocateDeviceRegion(
-    const core::GgufMappedRegion& source, QwenGpuWeightRegion& destination) {
-  void* device_data = nullptr;
-  const auto status = hipMalloc(&device_data, source.size);
-  if (status != hipSuccess)
-    return status;
-  destination = {.host_data = source.data,
-                 .device_data = device_data,
-                 .host_copy = nullptr,
-                 .size = source.size,
-                 .owns_device_allocation = true};
-  return hipSuccess;
-}
-
-/// Streams one region from the read-only mapping through a pinned staging
-/// buffer. Fallback for sources WeightUpload cannot read, such as in-memory
-/// images without a file.
-[[nodiscard]] hipError_t CopyMappedRegion(const core::GgufMappedRegion& source,
-                                          void* device_data) {
-  platform::PrefaultMappedRange(source.data, source.size);
-
-  constexpr std::size_t kChunkBytes = 16ULL << 20;
-  void* staging = nullptr;
-  hipError_t status = hipHostMalloc(&staging, kChunkBytes);
-  if (status != hipSuccess)
-    return status;
-  const auto free_staging = [&](void* pointer) { (void)hipHostFree(pointer); };
-  std::unique_ptr<void, decltype(free_staging)> owned_staging(staging,
-                                                              free_staging);
-
-  const auto chunks =
-      source.size / kChunkBytes + (source.size % kChunkBytes != 0);
-  for (std::size_t index = 0; index < chunks; ++index) {
-    const auto offset = index * kChunkBytes;
-    const auto bytes = std::min(kChunkBytes, source.size - offset);
-    std::memcpy(staging, static_cast<const std::uint8_t*>(source.data) + offset,
-                bytes);
-    status = hipMemcpy(static_cast<std::uint8_t*>(device_data) + offset,
-                       staging, bytes, hipMemcpyHostToDevice);
-    if (status != hipSuccess)
-      return status;
-  }
-  return hipSuccess;
-}
-
-/// Fills device-resident regions from their shard files without touching the
-/// mappings. Copying through a mapping faults the whole shard into host memory
-/// first; on Windows those pages also stay in the process working set, so a
-/// 16 GiB target needs as much free RAM beside the GPU carve-out. WeightUpload
-/// keeps host residency at its staging buffers.
-[[nodiscard]] bool FillDeviceRegions(
-    std::span<const core::GgufMappedRegion> sources,
-    std::span<QwenGpuWeightRegion> destinations,
-    std::span<const std::size_t> indices, std::string* error_msg) {
-  std::string upload_error;
-  if (auto uploader = WeightUpload::Create(sources, &upload_error)) {
-    for (const auto index : indices) {
-      if (!uploader->Copy(static_cast<std::uint32_t>(index), 0,
-                          sources[index].size, destinations[index].device_data,
-                          error_msg))
-        break;
-    }
-    // Finish waits for every queued copy, also after a failed Copy, so the
-    // destinations stay valid until the uploader is gone.
-    return uploader->Finish(error_msg);
-  }
-  for (const auto index : indices) {
-    const auto status =
-        CopyMappedRegion(sources[index], destinations[index].device_data);
-    if (status != hipSuccess) {
-      if (error_msg != nullptr) {
-        *error_msg = "Failed to upload GGUF shard " + std::to_string(index) +
-                     ": " + hipGetErrorString(status);
-      }
-      return false;
-    }
-  }
-  return true;
-}
-
-[[nodiscard]] bool CreateWeightRegions(
-    const core::GgufReader& reader,
-    std::vector<QwenGpuWeightRegion>& weight_regions, std::string* error_msg) {
-  const auto source_regions = reader.GetMappedRegions();
-  if (source_regions.empty()) {
-    if (error_msg != nullptr) {
-      *error_msg = "GGUF reader has no mapped weight regions";
-    }
-    return false;
-  }
-
-  weight_regions.resize(source_regions.size());
-  std::vector<std::size_t> device_regions;
-  for (std::size_t i = 0; i < source_regions.size(); ++i) {
-    const auto& source = source_regions[i];
-    auto& destination = weight_regions[i];
-    hipError_t map_error;
-    try {
-      if (source.file_descriptor == platform::kInvalidFile) {
-        // A memory image (a native EXL3 pack's GGUF image) lives on the heap:
-        // it is neither page aligned nor a mapping that may be dropped, so
-        // it is copied to device memory instead of cloned and registered.
-        map_error = AllocateDeviceRegion(source, destination);
-        if (map_error == hipSuccess)
-          map_error = CopyMappedRegion(source, destination.device_data);
-        if (map_error != hipSuccess) {
-          ReleaseWeightRegions(weight_regions);
-          if (error_msg != nullptr)
-            *error_msg = std::string("Failed to upload a GGUF memory image: ") +
-                         hipGetErrorString(map_error);
-          return false;
-        }
-        continue;
-      }
-      bool source_was_read = false;
-      map_error = MapRegisteredRegion(source, destination, source_was_read);
-      if (map_error != hipSuccess) {
-        // Mapped registration is the Linux fast path; the device-resident
-        // upload preserves single-copy residency wherever it is refused.
-        destination = {};
-        map_error = AllocateDeviceRegion(source, destination);
-        if (map_error == hipSuccess) {
-          if (source_was_read) {
-            // A successful clone has already read the mapping. Reuse those
-            // cached bytes if registration fails instead of rereading the
-            // shard with direct I/O. When cloning is unavailable (Windows),
-            // keep the bounded file pipeline without touching the mapping.
-            map_error = CopyMappedRegion(source, destination.device_data);
-          } else {
-            device_regions.push_back(i);
-          }
-        }
-      }
-    } catch (const std::exception& e) {
-      ReleaseWeightRegions(weight_regions);
-      if (error_msg)
-        *error_msg = e.what();
-      return false;
-    }
-    if (map_error != hipSuccess || destination.device_data == nullptr) {
-      ReleaseWeightRegions(weight_regions);
-      if (error_msg != nullptr) {
-        *error_msg = "Failed to make GGUF shard " + std::to_string(i) +
-                     " GPU-visible: " + hipGetErrorString(map_error);
-      }
-      return false;
-    }
-  }
-  if (!device_regions.empty() &&
-      !FillDeviceRegions(source_regions, weight_regions, device_regions,
-                         error_msg)) {
-    ReleaseWeightRegions(weight_regions);
-    return false;
-  }
-  return true;
-}
-
-[[nodiscard]] bool RemapTensor(
-    models::QwenTensorRef& tensor,
-    std::span<const QwenGpuWeightRegion> regions) noexcept {
-  if (tensor.empty()) {
-    return true;
-  }
-  const auto tensor_address = reinterpret_cast<std::uintptr_t>(tensor.data);
-  for (const auto& region : regions) {
-    const auto region_address =
-        reinterpret_cast<std::uintptr_t>(region.host_data);
-    if (tensor_address >= region_address) {
-      const auto offset = tensor_address - region_address;
-      const std::size_t encoded_bytes = tensor.EncodedSizeBytes();
-      if (offset < region.size && encoded_bytes != 0 &&
-          encoded_bytes <= region.size - offset) {
-        tensor.data =
-            static_cast<const std::uint8_t*>(region.device_data) + offset;
-        tensor.available_bytes = region.size - offset;
-        return true;
-      }
-    }
-  }
-  return false;
-}
 
 // True when `tensor` is one of the alpha/beta copies folded at load.
 bool IsFolded(const models::QwenModelWeights& weights,
@@ -272,9 +45,9 @@ bool IsFolded(const models::QwenModelWeights& weights,
 // load to device memory once and rebinds every pointer to the copy. Graph
 // capture then sees fixed device pointers and no allocation happens during
 // decode.
-bool UploadRotationSigns(models::QwenModelWeights& weights, void** device,
+bool UploadRotationSigns(models::QwenModelWeights& weights,
+                         core::hip::DeviceBuffer<>& device,
                          std::string* error_msg) {
-  *device = nullptr;
   if (!weights.IsRotated() || weights.rotation_signs == nullptr) {
     return true;
   }
@@ -285,29 +58,20 @@ bool UploadRotationSigns(models::QwenModelWeights& weights, void** device,
   const std::size_t folded_offset = (sign_bytes + 255) / 256 * 256;
   const std::size_t folded_bytes =
       weights.folded_weights != nullptr ? weights.folded_weights->size() : 0;
-  const std::size_t bytes = folded_offset + folded_bytes;
-  void* buffer = nullptr;
-  hipError_t status = hipMalloc(&buffer, bytes);
-  if (status == hipSuccess) {
-    status = hipMemcpy(buffer, host.data(), sign_bytes, hipMemcpyHostToDevice);
-  }
-  if (status == hipSuccess && folded_bytes != 0) {
-    status = hipMemcpy(static_cast<std::uint8_t*>(buffer) + folded_offset,
-                       weights.folded_weights->data(), folded_bytes,
-                       hipMemcpyHostToDevice);
-  }
-  if (status != hipSuccess) {
-    if (buffer != nullptr) {
-      (void)hipFree(buffer);
-    }
-    if (error_msg != nullptr) {
-      *error_msg = std::string("Failed to upload rotation signs: ") +
-                   hipGetErrorString(status);
-    }
+  if (folded_bytes > SIZE_MAX - folded_offset) {
+    if (error_msg)
+      *error_msg = "rotation weight size overflow";
     return false;
   }
+  if (!device.Allocate(folded_offset + folded_bytes, error_msg,
+                       "rotation weights") ||
+      !WeightUpload::Put({host.data()}, sign_bytes, device.get(), error_msg) ||
+      (folded_bytes &&
+       !WeightUpload::Put({weights.folded_weights->data()}, folded_bytes,
+                          device.get() + folded_offset, error_msg)))
+    return false;
   const auto* base = host.data();
-  auto* device_base = static_cast<const std::uint32_t*>(buffer);
+  auto* device_base = device.As<std::uint32_t>();
   const auto rebind = [&](const std::uint32_t*& pointer) {
     if (pointer != nullptr) {
       pointer = device_base + (pointer - base);
@@ -323,7 +87,7 @@ bool UploadRotationSigns(models::QwenModelWeights& weights, void** device,
   rebind(weights.head_in_rotation);
   if (folded_bytes != 0) {
     const auto* folded_base = weights.folded_weights->data();
-    auto* device_folded = static_cast<std::uint8_t*>(buffer) + folded_offset;
+    auto* device_folded = device.As<std::uint8_t>() + folded_offset;
     for (auto& layer : weights.layers) {
       for (auto* tensor : {&layer.ssm_alpha, &layer.ssm_beta}) {
         if (IsFolded(weights, *tensor)) {
@@ -335,7 +99,6 @@ bool UploadRotationSigns(models::QwenModelWeights& weights, void** device,
       }
     }
   }
-  *device = buffer;
   return true;
 }
 
@@ -347,10 +110,9 @@ std::vector<models::QwenTensorRef*> Exl3Refs(models::QwenModelWeights& w) {
   };
   add(w.output);
   for (auto& l : w.layers)
-    for (auto* t : {&l.attn_q, &l.attn_k, &l.attn_v, &l.attn_output,
-                    &l.attn_qkv, &l.attn_gate, &l.ssm_out, &l.ssm_alpha,
-                    &l.ssm_beta, &l.ffn_gate, &l.ffn_up, &l.ffn_down})
-      add(*t);
+    models::qwen::VisitLayerWeights(
+        w.config, l.is_full_attention,
+        [&](const auto& field) { add(l.*field.member); });
   return refs;
 }
 
@@ -359,12 +121,9 @@ std::vector<models::QwenTensorRef*> Exl3Refs(models::QwenModelWeights& w) {
 // and drops the host copies. Returns the device bytes, or 0 on failure.
 std::size_t UploadExl3(models::QwenModelWeights& weights,
                        std::string* error_msg) {
-  constexpr std::size_t kAlign = 256;
-  const auto align = [](std::size_t v) {
-    return (v + kAlign - 1) / kAlign * kAlign;
-  };
   const auto refs = Exl3Refs(weights);
   auto storage = std::make_shared<models::QwenExl3Storage>();
+  core::WeightBudget budget;
   for (const auto* ref : refs) {
     const auto& h = *ref->exl3;
     if (!quant::exl3::FastKernelsSupport(h.codebook, h.rate, h.k, h.n)) {
@@ -372,35 +131,24 @@ std::size_t UploadExl3(models::QwenModelWeights& weights,
         *error_msg = "unsupported EXL3 projection dimensions or trellis format";
       return 0;
     }
-    storage->device_bytes +=
-        align(h.TrellisBytes()) + align(h.k * 2U) + align(h.n * 2U);
+    budget.Add(Exl3LinearBytes(h));
   }
-  void* buffer = nullptr;
-  if (const auto status = hipMalloc(&buffer, storage->device_bytes);
-      status != hipSuccess) {
-    if (error_msg != nullptr)
-      *error_msg =
-          std::string("EXL3 projection upload: ") + hipGetErrorString(status);
+  auto buffer = std::make_shared<core::hip::DeviceBuffer<>>();
+  if (!buffer->Allocate(budget.bytes, error_msg, "EXL3 projections"))
     return 0;
-  }
-  storage->device_buffer.reset(buffer, [](void* p) { (void)hipFree(p); });
+  auto* base = buffer->get();
+  storage->device_bytes = buffer->bytes();
+  storage->device_buffer = std::shared_ptr<void>(std::move(buffer), base);
   storage->device.reserve(refs.size());  // views must not move
-  auto* base = static_cast<std::uint8_t*>(buffer);
   std::size_t offset = 0;
-  const auto copy = [&](const void* src, std::size_t bytes) {
-    auto* dst = base + offset;
-    offset += align(bytes);
-    if (hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice) != hipSuccess)
-      throw std::runtime_error("EXL3 projection upload copy failed");
-    return reinterpret_cast<const std::uint16_t*>(dst);
-  };
   try {
     for (auto* ref : refs) {
-      auto view = *ref->exl3;
-      view.BindFormat();
-      view.trellis = copy(view.trellis, view.TrellisBytes());
-      view.suh = copy(view.suh, view.k * 2U);
-      view.svh = copy(view.svh, view.n * 2U);
+      quant::exl3::DeviceLinear view;
+      core::weights::Exl3HostLinear host;
+      host.view = *ref->exl3;
+      if (!PutExl3Linear(host, nullptr, 0, base + offset, view, error_msg))
+        return 0;
+      offset += Exl3LinearBytes(view);
       storage->device.push_back(view);
       ref->exl3 = &storage->device.back();
       ref->data = view.trellis;
@@ -426,22 +174,22 @@ QwenGpuModel::QwenGpuModel(
     std::shared_ptr<const core::GgufReader> reader,
     models::QwenModelWeights weights,
     std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-    std::vector<QwenGpuWeightRegion> weight_regions,
-    std::shared_ptr<models::qwen::vision::Encoder> vision, void* rotation_signs,
-    std::size_t exl3_bytes,
+    ResidentWeights weight_regions,
+    std::shared_ptr<models::qwen::vision::Encoder> vision,
+    core::hip::DeviceBuffer<> rotation_signs,
     std::shared_ptr<const models::qwen::AbliterationProfile> abliteration,
-    float* abliteration_directions, sampling::TextModelPreset sampling_preset,
+    core::hip::DeviceBuffer<float> abliteration_directions,
+    sampling::TextModelPreset sampling_preset,
     std::unique_ptr<const QwenLoraDevice> lora)
     : reader_(std::move(reader)),
       weights_(std::move(weights)),
       tokenizer_(std::move(tokenizer)),
       weight_regions_(std::move(weight_regions)),
       vision_(std::move(vision)),
-      rotation_signs_(rotation_signs),
-      exl3_bytes_(exl3_bytes),
+      rotation_signs_(std::move(rotation_signs)),
       abliteration_(std::move(abliteration)),
-      abliteration_directions_(abliteration_directions),
-      row_terms_(abliteration_directions, weights_.config.num_layers,
+      abliteration_directions_(std::move(abliteration_directions)),
+      row_terms_(abliteration_directions_.get(), weights_.config.num_layers,
                  weights_.config.hidden_size),
       lora_(std::move(lora)),
       terms_(weights_, lora_.get()),
@@ -457,24 +205,17 @@ std::shared_ptr<const adapt::SessionLoras> QwenGpuModel::AllLoras() const {
   return std::make_shared<const adapt::SessionLoras>(registry->Select(all));
 }
 
-QwenGpuModel::~QwenGpuModel() {
-  if (rotation_signs_ != nullptr) {
-    (void)hipFree(rotation_signs_);
-  }
-  if (abliteration_directions_ != nullptr)
-    (void)hipFree(abliteration_directions_);
-  ReleaseWeightRegions(weight_regions_);
-}
-
 std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
-  std::size_t total = (vision_ ? vision_->ResidentBytes() : 0) + exl3_bytes_;
-  for (const auto& region : weight_regions_) {
-    if (region.size > std::numeric_limits<std::size_t>::max() - total) {
-      return std::numeric_limits<std::size_t>::max();
-    }
-    total += region.size;
-  }
-  return total;
+  core::WeightBudget total{weight_regions_.bytes()};
+  total.Add(rotation_signs_.bytes());
+  total.Add(abliteration_directions_.bytes());
+  if (weights_.exl3_storage)
+    total.Add(weights_.exl3_storage->device_bytes);
+  if (vision_)
+    total.Add(vision_->ResidentBytes());
+  if (lora_)
+    total.Add(lora_->WeightBytes());
+  return total.bytes;
 }
 
 std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
@@ -498,8 +239,8 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
 
   std::optional<models::QwenModelWeights> weights_opt;
   if (reader->GetMetadataBool(quant::exl3::kNativeKey).value_or(false)) {
-    // A native EXL3 pack directory: the projections stay EXL3, the rest
-    // becomes an in-memory GGUF image carrying the native metadata.
+    // The projections retain EXL3 storage. Other tensors share one packed
+    // region with the original typed metadata.
     auto loaded = models::qwen_exl3::LoadFromDirectory(*reader, error_msg);
     if (!loaded)
       return nullptr;
@@ -546,47 +287,40 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   if (!tokenizer)
     return nullptr;
 
-  std::vector<QwenGpuWeightRegion> weight_regions;
-  if (!CreateWeightRegions(*reader, weight_regions, error_msg)) {
+  ResidentWeights weight_regions;
+  if (!weight_regions.MapShards(*reader, error_msg)) {
     return nullptr;
   }
 
   const auto remap = [&](models::QwenTensorRef& tensor) {
     // Folded alpha/beta live in host memory until UploadRotationSigns; EXL3
     // projections are uploaded by UploadExl3.
-    return tensor.exl3 != nullptr || IsFolded(*weights_opt, tensor) ||
-           RemapTensor(tensor, weight_regions);
+    if (tensor.empty() || tensor.exl3 || IsFolded(*weights_opt, tensor))
+      return true;
+    const auto bytes = tensor.EncodedSizeBytes();
+    if (!bytes)
+      return false;
+    tensor.data =
+        weight_regions.Resolve(tensor.data, bytes, &tensor.available_bytes);
+    return tensor.data != nullptr;
   };
   bool remapped = remap(weights_opt->token_embd) &&
                   remap(weights_opt->output_norm) && remap(weights_opt->output);
   for (auto& layer : weights_opt->layers) {
-    remapped = remapped && remap(layer.attn_norm) && remap(layer.attn_q) &&
-               remap(layer.attn_k) && remap(layer.attn_v) &&
-               remap(layer.attn_output) && remap(layer.attn_q_norm) &&
-               remap(layer.attn_k_norm) && remap(layer.attn_qkv) &&
-               remap(layer.attn_gate) && remap(layer.ssm_out) &&
-               remap(layer.ssm_conv1d) && remap(layer.ssm_alpha) &&
-               remap(layer.ssm_beta) && remap(layer.ssm_a) &&
-               remap(layer.ssm_dt) && remap(layer.ssm_norm) &&
-               remap(layer.ffn_norm) && remap(layer.ffn_gate) &&
-               remap(layer.ffn_up) && remap(layer.ffn_down);
+    models::qwen::VisitLayerWeights(
+        weights_opt->config, layer.is_full_attention, [&](const auto& field) {
+          remapped = remapped && remap(layer.*field.member);
+        });
   }
   if (!remapped) {
-    ReleaseWeightRegions(weight_regions);
     if (error_msg != nullptr) {
       *error_msg = "A Qwen tensor does not belong to any mapped GGUF shard";
     }
     return nullptr;
   }
 
-  std::size_t exl3_bytes = 0;
-  if (weights_opt->exl3_storage != nullptr) {
-    exl3_bytes = UploadExl3(*weights_opt, error_msg);
-    if (exl3_bytes == 0) {
-      ReleaseWeightRegions(weight_regions);
-      return nullptr;
-    }
-  }
+  if (weights_opt->exl3_storage && !UploadExl3(*weights_opt, error_msg))
+    return nullptr;
 
   // Before UploadRotationSigns: a rotated input group's A is folded with
   // the host sign vectors.
@@ -602,49 +336,31 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
       lora_error = e.what();
     }
     if (!lora_device) {
-      ReleaseWeightRegions(weight_regions);
       if (error_msg != nullptr)
         *error_msg = lora_error.empty() ? "LoRA upload failed" : lora_error;
       return nullptr;
     }
   }
 
-  void* rotation_signs = nullptr;
-  if (!UploadRotationSigns(*weights_opt, &rotation_signs, error_msg)) {
-    ReleaseWeightRegions(weight_regions);
+  core::hip::DeviceBuffer<> rotation_signs;
+  if (!UploadRotationSigns(*weights_opt, rotation_signs, error_msg))
     return nullptr;
-  }
-
-  float* abliteration_directions = nullptr;
-  if (abliteration != nullptr) {
-    // Every direction row at once (64 x 5120 floats for a v2 27B profile),
-    // so a request switches direction without an upload.
-    const auto bytes = abliteration->directions.size() * sizeof(float);
-    void* direction = nullptr;
-    hipError_t status = hipMalloc(&direction, bytes);
-    if (status == hipSuccess)
-      status = hipMemcpy(direction, abliteration->directions.data(), bytes,
-                         hipMemcpyHostToDevice);
-    if (status != hipSuccess) {
-      if (direction != nullptr)
-        (void)hipFree(direction);
-      if (rotation_signs != nullptr)
-        (void)hipFree(rotation_signs);
-      ReleaseWeightRegions(weight_regions);
-      if (error_msg != nullptr)
-        *error_msg = std::string("abliteration directions upload failed: ") +
-                     hipGetErrorString(status);
+  core::hip::DeviceBuffer<float> abliteration_directions;
+  if (abliteration) {
+    const std::span rows(abliteration->directions);
+    if (!abliteration_directions.Allocate(rows.size_bytes(), error_msg,
+                                          "abliteration directions") ||
+        !WeightUpload::Put({rows.data()}, rows.size_bytes(),
+                           abliteration_directions.get(), error_msg))
       return nullptr;
-    }
-    abliteration_directions = static_cast<float*>(direction);
   }
 
   std::shared_ptr<const tokenization::QwenTokenizer> shared_tokenizer(
       std::move(tokenizer));
   return std::make_shared<const QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
-      std::move(weight_regions), std::move(vision), rotation_signs, exl3_bytes,
-      std::move(abliteration), abliteration_directions,
+      std::move(weight_regions), std::move(vision), std::move(rotation_signs),
+      std::move(abliteration), std::move(abliteration_directions),
       models::qwen::SamplingPresetOf(*artifact), std::move(lora_device));
 }
 

@@ -34,8 +34,10 @@
 #include <hipblas/hipblas.h>
 
 #include "src/core/hip/detail/hip_graph_decode_executor.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
+#include "src/core/hip/resident_weights.hpp"
 #include "src/kernels/rocm/attention/kvarn.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/kvarn_layout.hpp"
@@ -77,19 +79,6 @@ struct QwenGpuVerificationItem {
   bool capture_logits{false};
 };
 
-struct QwenGpuWeightRegion {
-  // Original reader address for tensor offsets; host_copy owns GPU-visible
-  // immutable bytes, backed by transparent huge pages when available.
-  const void* host_data{nullptr};
-  void* device_data{nullptr};
-  void* host_copy{nullptr};
-  std::size_t size{0};
-  // Windows placement: device_data is a hipMalloc allocation uploaded from the
-  // mapping, and host_copy stays null. Mapped registration remains the Linux
-  // default; the loader probes support at runtime.
-  bool owns_device_allocation{false};
-};
-
 struct QwenGpuMemoryUsage {
   std::size_t request_state_bytes{0};
   std::size_t temporary_scratch_bytes{0};
@@ -105,16 +94,15 @@ public:
   QwenGpuModel(std::shared_ptr<const core::GgufReader> reader,
                models::QwenModelWeights weights,
                std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
-               std::vector<QwenGpuWeightRegion> weight_regions,
+               ResidentWeights weight_regions,
                std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-               void* rotation_signs = nullptr, std::size_t exl3_bytes = 0,
+               core::hip::DeviceBuffer<> rotation_signs = {},
                std::shared_ptr<const models::qwen::AbliterationProfile>
                    abliteration = {},
-               float* abliteration_directions = nullptr,
+               core::hip::DeviceBuffer<float> abliteration_directions = {},
                sampling::TextModelPreset sampling_preset =
                    sampling::TextModelPreset::kUnspecified,
                std::unique_ptr<const QwenLoraDevice> lora = nullptr);
-  ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
   QwenGpuModel& operator=(const QwenGpuModel&) = delete;
@@ -190,14 +178,12 @@ private:
   std::shared_ptr<const core::GgufReader> reader_;
   models::QwenModelWeights weights_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
-  std::vector<QwenGpuWeightRegion> weight_regions_;
+  ResidentWeights weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   // Device copy of the packed rotation signs the weight layers point at.
-  void* rotation_signs_{nullptr};
-  // Device bytes of the EXL3 projections (QwenModelWeights::exl3_storage).
-  std::size_t exl3_bytes_{0};
+  core::hip::DeviceBuffer<> rotation_signs_;
   std::shared_ptr<const models::qwen::AbliterationProfile> abliteration_;
-  float* abliteration_directions_{nullptr};
+  core::hip::DeviceBuffer<float> abliteration_directions_;
   QwenAbliterationPlan row_terms_;
   std::unique_ptr<const QwenLoraDevice> lora_;
   QwenTermPlans terms_;

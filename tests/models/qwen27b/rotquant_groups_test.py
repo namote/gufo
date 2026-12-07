@@ -89,20 +89,18 @@ class GroupTableTest(unittest.TestCase):
                 GROUPS.for_model(kv)
 
     def test_supported_types_follow_the_loader(self):
-        source = (ROOT / "src/models/qwen/weights.cpp").read_text()
-        body = source[source.index("constexpr bool SupportsTensorType"):]
-        body = body[:body.index("\n}\n")]
-
-        def case(role):
-            start = body.index(f"case TensorRole::{role}:")
-            ret = body.index("return", start)
-            return {m for m in re.findall(r"GgmlType::k(\w+)", body[ret:body.index(";", ret)])}
-
-        projection = case("kProjection")
-        self.assertEqual(GROUPS.supported["projection"], projection - {"Q8_K"})
-        self.assertIn("Q8_K", projection)
-        self.assertEqual(GROUPS.supported["embedding"], case("kEmbedding"))
-        self.assertEqual(GROUPS.supported["norm"], case("kSsmParameter"))
+        source = (ROOT / "src/core/weights/encoding.hpp").read_text()
+        block_dot = (ROOT / "src/core/quant/ggml_gemm.hpp").read_text()
+        packed = set(re.findall(r"case core::GgmlType::k(\w+):", block_dot))
+        native = re.search(r"case UploadRole::kBlockDot:\s*return (.*?);", source, re.S).group(1)
+        self.assertIn("quant::SupportsBlockDot(type)", native)
+        formats = packed | set(re.findall(r"GgmlType::k(\w+)", native))
+        # Rotation recipes cover the production quantization formats. The
+        # shared kernels additionally read the Q5 legacy and Q8_K layouts.
+        for role in ("embedding", "projection"):
+            self.assertEqual(formats, GROUPS.supported[role] | {"Q5_0", "Q5_1", "Q8_K"})
+        vector = re.search(r"case UploadRole::kFloatVector:\s*return (.*?);", source, re.S).group(1)
+        self.assertEqual(set(re.findall(r"GgmlType::k(\w+)", vector)), GROUPS.supported["norm"])
         self.assertEqual(GROUPS.supported["ssm_parameter"], {"F32"})
 
 

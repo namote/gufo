@@ -22,9 +22,8 @@ inline core::plan::LaunchList PrefillVisitList(
     std::size_t* expert_start = nullptr) {
   using namespace core::plan;
   const auto& c = w.config;
-  const auto ip = c.PhysOfVisit(visit);
+  const auto [ip, slot] = c.Visit(visit);
   const auto& l = w.layers[ip];
-  const auto slot = c.VisitSlot(visit, ip);
   const bool loop = slot != ip, global = l.is_global;
   const bool three = global || loop;
   const Buffer x{"hidden"}, msg{"message"}, mixed{"mixed"}, in{"normed"},
@@ -188,7 +187,7 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
       op.writes.push_back({"inverse_rms", b});
   };
   for (unsigned v = 0; v < c.n_visits; ++v) {
-    const auto ip = c.PhysOfVisit(v);
+    const auto [ip, slot] = c.Visit(v);
     if (v == c.core_start)
       list.Unary("SavePrelude", x, pre);
     else if (ip == c.core_start && v != ip) {
@@ -197,7 +196,6 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
       list.launches.back().writes.push_back(x);
       message("FirstMessage", v);
     }
-    const auto slot = c.VisitSlot(v, ip);
     if (draft && DraftTap(slot) >= 0)
       list.Unary("DraftFeature", x, x, v);
     list.Unary("Layer", x, x, v);

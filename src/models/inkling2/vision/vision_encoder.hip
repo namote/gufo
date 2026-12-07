@@ -12,12 +12,14 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <thread>
 #include <vector>
 
 #include "src/core/gguf_config_schema.hpp"
+#include "src/core/hip/weight_upload.hpp"
 #include "src/core/media/image_resize.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/weights/encoding.hpp"
+#include "src/core/weights/reencode.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/dense_rows.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
@@ -289,16 +291,9 @@ struct DevLayer {
   DevLinear qkv;  // fast mode: Wq | Wk | Wv (q, k, v stay empty)
 };
 
-bool DenseType(GgmlType type) {
-  return type == GgmlType::kF32 || type == GgmlType::kBF16 ||
-         type == GgmlType::kF16;
-}
-
-size_t RowBytesOf(GgmlType type, size_t width) {
-  return DenseType(type) || type == GgmlType::kQ8_0
-             ? quant::EncodedSizeBytes(type, width)
-             : 0;
-}
+using core::weights::KernelsRead;
+using core::weights::UploadedRowBytes;
+using core::weights::UploadRole;
 
 }  // namespace
 
@@ -362,13 +357,19 @@ struct VisionEncoder::Impl {
       hipFree(d_img);
   }
 
+  bool Allocate(size_t bytes, void** dev, std::string* err) {
+    allocs.emplace_back(nullptr);
+    HIPOK(hipMalloc(&allocs.back(), std::max<size_t>(bytes, 16)));
+    *dev = allocs.back();
+    return true;
+  }
   bool Upload(const void* host, size_t bytes, const void** dev,
               std::string* err) {
-    void* d = nullptr;
-    HIPOK(hipMalloc(&d, std::max<size_t>(bytes, 16)));
-    allocs.push_back(d);
-    HIPOK(hipMemcpy(d, host, bytes, hipMemcpyHostToDevice));
-    *dev = d;
+    void* target = nullptr;
+    if (!Allocate(bytes, &target, err) ||
+        !gufo::hip::WeightUpload::Put({host}, bytes, target, err))
+      return false;
+    *dev = target;
     return true;
   }
   // small tensor -> F32 device array (F32/F16/BF16 sources)
@@ -384,19 +385,18 @@ struct VisionEncoder::Impl {
         *err = "bad shape: " + std::string(t->name);
       return false;
     }
-    if (!DenseType(t->type)) {
+    if (!core::weights::IsFloatWeight(t->type)) {
       if (err)
         *err = "unsupported small tensor type: " + std::string(t->name);
       return false;
     }
-    if (t->type == GgmlType::kF32)
-      return Upload(t->data, expect * sizeof(float),
-                    reinterpret_cast<const void**>(dev), err);
-    std::vector<float> f(expect);
-    quant::DecodeRowsF32(t->type, static_cast<const uint8_t*>(t->data),
-                         t->size_bytes, 1, expect, f.data());
-    return Upload(f.data(), expect * 4, reinterpret_cast<const void**>(dev),
-                  err);
+    void* target = nullptr;
+    if (!Allocate(expect * sizeof(float), &target, err) ||
+        !gufo::hip::WeightUpload::PutRows({t->data}, t->type, GgmlType::kF32, 1,
+                                          expect, target, err))
+      return false;
+    *dev = static_cast<const float*>(target);
+    return true;
   }
   bool UploadLinear(const core::GgufTensorInfo* t, int n, int k, DevLinear* out,
                     std::string* err) {
@@ -411,86 +411,48 @@ struct VisionEncoder::Impl {
         *err = "bad shape: " + std::string(t->name);
       return false;
     }
-    if (!RowBytesOf(t->type, k) || (t->type == GgmlType::kQ8_0 && k % 32) ||
-        k % 16) {
+    if (!KernelsRead(UploadRole::kDenseMatrix, t->type) ||
+        !UploadedRowBytes(t->type, k) || k % 16) {
       if (err)
         *err = "unsupported type/shape: " + std::string(t->name);
       return false;
     }
-    const void* d;
-    if (exact) {
-      if (!Upload(t->data, t->size_bytes, &d, err))
-        return false;
-      out->w = static_cast<const uint8_t*>(d);
-      out->type = t->type;
-      out->n = n;
-      out->k = k;
-      out->rowbytes = RowBytesOf(t->type, k);
-      return true;
-    }
-    // fast mode: dequantise once to f16 (Q8_0 -> f16 rounds each d*q to 11
-    // bits)
-    const int ldh = k + 16;
-    const size_t count = size_t(n) * ldh;
-    const auto h = std::make_unique_for_overwrite<_Float16[]>(count);
-    DequantF16(t, n, k, h.get(), ldh);
-    if (!Upload(h.get(), count * 2, &d, err))
+    const auto type = exact ? t->type : GgmlType::kF16;
+    const size_t stride =
+        exact ? UploadedRowBytes(type, k) : (size_t(k) + 16) * sizeof(_Float16);
+    void* target = nullptr;
+    if (!Allocate(size_t(n) * stride, &target, err) ||
+        !gufo::hip::WeightUpload::PutRows({t->data}, t->type, type, n, k,
+                                          target, err, stride))
       return false;
-    out->w = static_cast<const uint8_t*>(d);
-    out->type = GgmlType::kF16;
-    out->n = n;
-    out->k = k;
-    out->rowbytes = size_t(ldh) * 2;
+    *out = {static_cast<const uint8_t*>(target), type, n, k, stride};
     return true;
-  }
-  // Rows of t -> f16 rows of h (stride ldh; the ldh - k pad halves are
-  // zeroed), split across host threads.
-  static void DequantF16(const core::GgufTensorInfo* t, int n, int k,
-                         _Float16* h, int ldh) {
-    auto rows = [&](int r0, int r1) {
-      const auto stride = RowBytesOf(t->type, k);
-      const auto* data = static_cast<const uint8_t*>(t->data);
-      std::vector<float> decoded(k);
-      for (int r = r0; r < r1; r++) {
-        quant::DecodeRowsF32(t->type, data + size_t(r) * stride, stride, 1, k,
-                             decoded.data());
-        std::copy(decoded.begin(), decoded.end(), h + size_t(r) * ldh);
-        std::fill(h + size_t(r) * ldh + k, h + size_t(r + 1) * ldh,
-                  (_Float16)0);
-      }
-    };
-    const int nt =
-        int(std::clamp(std::thread::hardware_concurrency(), 1u, 16u));
-    const int per = (n + nt - 1) / nt;
-    std::vector<std::thread> pool;
-    for (int i = 1; i < nt && i * per < n; i++)
-      pool.emplace_back(rows, i * per, std::min(n, (i + 1) * per));
-    rows(0, std::min(n, per));
-    for (std::thread& th : pool)
-      th.join();
   }
   // fast mode: Wq | Wk | Wv as one f16 [3 * 1024][1024 + 16] linear
   bool UploadQkv(const core::GgufTensorInfo* const (&t)[3], DevLinear* out,
                  std::string* err) {
     constexpr int ldh = kEmbd + 16;
     const size_t count = size_t(3) * kEmbd * ldh;
-    const auto h = std::make_unique_for_overwrite<_Float16[]>(count);
+    void* target = nullptr;
+    if (!Allocate(count * sizeof(_Float16), &target, err))
+      return false;
     for (int i = 0; i < 3; i++) {
       if (!t[i] || t[i]->dimensions.size() != 2 ||
           t[i]->dimensions[0] != uint64_t(kEmbd) ||
           t[i]->dimensions[1] != uint64_t(kEmbd) ||
-          !RowBytesOf(t[i]->type, kEmbd)) {
+          !KernelsRead(UploadRole::kDenseMatrix, t[i]->type)) {
         if (err)
           *err = "bad or missing attention q/k/v weight";
         return false;
       }
-      DequantF16(t[i], kEmbd, kEmbd, h.get() + size_t(i) * kEmbd * ldh, ldh);
+      auto* dest = static_cast<_Float16*>(target) + size_t(i) * kEmbd * ldh;
+      if (!gufo::hip::WeightUpload::PutRows({t[i]->data}, t[i]->type,
+                                            GgmlType::kF16, kEmbd, kEmbd, dest,
+                                            err, size_t(ldh) * 2))
+        return false;
     }
-    const void* d;
-    if (!Upload(h.get(), count * 2, &d, err))
-      return false;
-    *out = {static_cast<const uint8_t*>(d), GgmlType::kF16, 3 * kEmbd, kEmbd,
-            size_t(ldh) * 2};
+    *out = {static_cast<const uint8_t*>(target), GgmlType::kF16, 3 * kEmbd,
+            kEmbd, size_t(ldh) * 2};
     return true;
   }
   bool Grow(Buf& b, size_t n, std::string* err) {
