@@ -278,6 +278,11 @@ is created when its first kernel moves in:
 | `epilogue/` | The add-term (section 5) |
 | `sampling/` | Argmax, penalties, candidate ranking, categorical and speculative sampling |
 
+Tiled WMMA projections share a launch raster that groups weight rows by
+operand bytes and maps logical row and token tiles before each tile's reads
+and epilogue. Projection plan entries and add-term handling are independent
+of the raster.
+
 - **One kernel per piece of math.** Head count, hidden size, rank and channel
   count are run-time arguments by default. A compile-time instance is one
   line in a shape-keyed table of the family, added only with a measured gain

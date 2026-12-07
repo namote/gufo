@@ -66,13 +66,13 @@ struct SpatialTile {
   bool packed;
   unsigned rotate, first_k;
   static constexpr bool kContinuous = true;
-  __device__ SpatialTile Get(unsigned block, unsigned tile_rows) const {
+  __device__ SpatialTile Get(unsigned row, unsigned token) const {
     auto tile = *this;
-    tile.first_row = block * tile_rows;
+    tile.first_row = row;
     tile.input +=
         size_t(blockIdx.z) * shape.height * shape.width * shape.channels;
     tile.output += size_t(blockIdx.z) * tokens * rows;
-    tile.first_k = rotate ? (blockIdx.y * 32 / rotate) * rotate : 0;
+    tile.first_k = rotate ? (token / rotate) * rotate : 0;
     return tile;
   }
   __device__ unsigned Reduction(unsigned k) const {
@@ -122,8 +122,9 @@ void Convolve3(const void* input, const void* weights, const void* bias,
                            packed,
                            rotate,
                            0};
-  gemm::TiledGemm<true, 128, 32, 4, 2>
-      <<<dim3((out_channels + 127) / 128, (pixels + 31) / 32, batch), 256, 0,
-         stream>>>(tile, shape.channels * 9);
+  const unsigned k = shape.channels * 9;
+  gemm::LaunchTileGemm<true, 128, 32, 4, 2>(tile, k, sizeof(hip_bfloat16) * k,
+                                            sizeof(hip_bfloat16) * k, stream,
+                                            batch);
 }
 }  // namespace gufo::hip::convolution

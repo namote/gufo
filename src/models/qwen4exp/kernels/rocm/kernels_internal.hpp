@@ -114,35 +114,6 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
-/// Tile order of the wide prefill GEMMs (grid.x token tiles, grid.y row
-/// tiles; upstream #933): token tiles go in groups of kRasterTokens rows,
-/// and each group sweeps every row tile in launch order before the next
-/// group starts. A group's activations stay in the caches while the weights
-/// stream past, as in a 4,096-row pass; one sweep over a 14K-row pass would
-/// re-read them from memory for every row tile. Grids of at most 4,096
-/// rows keep their order; a narrow pass of 4,097-4,224 rows gets a second
-/// group one token tile wide. Only the block-to-tile assignment changes, so
-/// every output tile is computed by the same code from the same operands.
-constexpr unsigned kRasterTokens = 4096;
-struct RasterTile {
-  unsigned token_tile;  // absolute token tile
-  unsigned group_tile;  // token tile within its group
-  unsigned row_tile;
-  unsigned group_width;  // token tiles in this group
-};
-template<int BN>
-__device__ __forceinline__ RasterTile GroupedRasterTile() {
-  static_assert(kRasterTokens % BN == 0);
-  constexpr unsigned kGroupTiles = kRasterTokens / BN;
-  const unsigned per_group = kGroupTiles * gridDim.y;
-  const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
-  const unsigned group = linear / per_group;
-  const unsigned first = group * kGroupTiles;
-  const unsigned width = min(kGroupTiles, gridDim.x - first);
-  const unsigned rem = linear - (group * per_group);
-  return {first + (rem % width), rem % width, rem / width, width};
-}
-
 using hip::attention::DenseWeight;
 using hip::attention::ProjectRow;
 

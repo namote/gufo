@@ -11,9 +11,9 @@ struct Q8HalfTile : Output {
   const __half* x;
   unsigned rows, tokens, blocks, first_row;
   std::size_t ldx;
-  __device__ Q8HalfTile Get(unsigned index, unsigned tile_rows) const {
+  __device__ Q8HalfTile Get(unsigned row, unsigned) const {
     auto tile = *this;
-    tile.first_row += index * tile_rows;
+    tile.first_row = row;
     return tile;
   }
   __device__ const Q8_0Block& Block(unsigned row, unsigned c) const {
@@ -40,9 +40,9 @@ void LaunchQ8Half(const void* w, const __half* x, unsigned tokens, unsigned m,
                   unsigned k, std::size_t ldx, Output out, hipStream_t stream) {
   const Q8HalfTile<Output, Interleave> tile{
       out, static_cast<const Q8_0Block*>(w), x, m, tokens, k / 32, 0, ldx};
-  TiledGemm<false, Rows, Tokens, RowWaves, TokenWaves>
-      <<<dim3((m + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
-         32 * RowWaves * TokenWaves, 0, stream>>>(tile, k);
+  LaunchTileGemm<false, Rows, Tokens, RowWaves, TokenWaves>(
+      tile, k, std::size_t{tile.blocks} * sizeof(Q8_0Block),
+      std::size_t{k} * sizeof(__half), stream);
 }
 
 template<class Output>

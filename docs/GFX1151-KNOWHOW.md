@@ -6513,3 +6513,22 @@ zero scratch and spills. Q/K boundary work is repeated for each value head
 sharing that key head. The old boundary kernel computed each channel once.
 At 16 key heads and 48 value heads, the boundary convolution work is 1.8×
 the global boundary pass, and this change saves the separate launch.
+
+### Dense tiled GEMM weight reuse (10e)
+
+The supplied serial Flash-Next GGUF pp2048 trace excludes host stalls.
+TiledGemm totals about 960 ms, against 738 ms for the `1700ab736`
+DenseF16GEMMKernel. Attention with one token tile takes 374 vs 366 µs;
+with 16 token tiles it takes 6.4 vs 3.8 ms. This supports a weight reuse
+bottleneck. The trace has no DRAM counters to establish the number of
+reloads. A direct swap of the two grid axes was tried without a speedup.
+
+One linear raster sweeps all token tiles per group of weight tiles. It
+uses a budget of 2016 KiB from gfx1151's 2048 KiB L2, with 32 KiB reserved
+for result traffic (one 32 × 256 F32 slab). The capacity is reported by
+[AMD](https://rocm.docs.amd.com/en/docs-7.14.1/reference/gpu-specs.html)
+and by the host's KFD topology. The rule subtracts one full activation
+tile and fits as many complete weight tiles as possible, with a minimum
+group of one. At K2560 with 256 × 128 Q8_0/F16 tiles, two weight tiles and
+one activation tile occupy 2,048,000 bytes. The reserve is a capacity
+heuristic. Candidate speed and cache hit rates remain unmeasured.

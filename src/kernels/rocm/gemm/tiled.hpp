@@ -4,11 +4,30 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 namespace gufo::hip::gemm {
+// Leave 32 KiB of the 2 MiB gfx1151 L2 for results and other traffic.
+inline constexpr std::size_t kGfx1151L2Budget = (2048 - 32) * 1024;
+
+struct TileRaster {
+  unsigned rows, tokens, group_rows;
+
+  __host__ __device__ constexpr uint2 Get(unsigned index) const {
+    if (tokens == 1)
+      return {index, 0};
+    const unsigned span = group_rows * tokens;
+    const unsigned group = index / span;
+    const unsigned first = group * group_rows;
+    const unsigned width = std::min(group_rows, rows - first);
+    const unsigned offset = index - group * span;
+    return {first + offset % width, offset / width};
+  }
+};
+
 using Fragment = float __attribute__((ext_vector_type(8)));
 using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
 using Bf16Fragment = short __attribute__((ext_vector_type(16)));
@@ -80,23 +99,17 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
 template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
          int Terms = 1, class Map>
 __global__ __launch_bounds__(32 * RowWaves *
-                             TokenWaves) void TiledGemm(Map map, unsigned k) {
+                             TokenWaves) void TiledGemm(Map map, unsigned k,
+                                                        TileRaster raster) {
   constexpr int lanes = 32 * RowWaves * TokenWaves;
   constexpr int nr = Rows / (16 * RowWaves), nt = Tokens / (16 * TokenWaves);
   static_assert(nr > 0 && nt > 0 && Rows % (16 * RowWaves) == 0 &&
                 Tokens % (16 * TokenWaves) == 0);
-  const auto tile = map.Get(blockIdx.x, Rows);
+  const auto coords = raster.Get(blockIdx.x);
+  const unsigned t0 = coords.y * Tokens;
+  const auto tile = map.Get(coords.x * Rows, t0);
   using Tile = std::remove_cv_t<decltype(tile)>;
-  if (!tile.tokens)
-    return;
-  const unsigned t0 =
-                     [&] {
-                       if constexpr (requires { Tile::kGrouped; })
-                         return 0u;
-                       else
-                         return unsigned(blockIdx.y * Tokens);
-                     }(),
-                 r0 = tile.first_row;
+  const unsigned r0 = tile.first_row;
   constexpr unsigned pitch = 32;
   constexpr unsigned stage = [] {
     if constexpr (requires { Tile::kStoreTokens; })
@@ -250,6 +263,27 @@ __global__ __launch_bounds__(32 * RowWaves *
   }
 }
 
+template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
+         int Terms = 1, class Map>
+void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
+                    std::size_t activation_row_bytes, hipStream_t stream,
+                    unsigned batches = 1) {
+  if (!map.rows || !map.tokens || !batches)
+    return;
+  const unsigned rows = (map.rows - 1) / Rows + 1;
+  const unsigned tokens = (map.tokens - 1) / Tokens + 1;
+  const std::size_t activation = Tokens * Terms * activation_row_bytes;
+  const std::size_t weights = Rows * weight_row_bytes;
+  const auto fit = weights && activation < kGfx1151L2Budget
+                       ? (kGfx1151L2Budget - activation) / weights
+                       : 0;
+  const TileRaster raster{rows, tokens,
+                          unsigned(std::clamp<std::size_t>(fit, 1, rows))};
+  TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms>
+      <<<dim3(rows * tokens, 1, batches), 32 * RowWaves * TokenWaves, 0,
+         stream>>>(map, k, raster);
+}
+
 struct FloatOutput {
   float* y;
   size_t ldy;
@@ -274,9 +308,9 @@ struct LinearTile {
   size_t ldw, ldx, plane_stride;
   unsigned tokens, rows, first_row;
   Output output;
-  __device__ LinearTile Get(unsigned index, unsigned tile_rows) const {
+  __device__ LinearTile Get(unsigned row, unsigned) const {
     auto tile = *this;
-    tile.first_row = index * tile_rows;
+    tile.first_row = row;
     return tile;
   }
   __device__ auto Weight(unsigned row, unsigned c) const {
@@ -330,14 +364,11 @@ template<bool BF16, class W, class X>
 void LaunchTiled(const W* w, const X* x, float* y, unsigned tokens,
                  unsigned rows, unsigned k, size_t ldw, size_t ldx, size_t ldy,
                  hipStream_t stream) {
-  if (!rows || !tokens)
-    return;
   LinearTile<BF16, W, X> map{w, x, ldw, ldx, 0, tokens, rows, 0, {y, ldy}};
   const auto launch =
       [&]<int Rows, int Tokens, int RowWaves, int TokenWaves>() {
-        TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves>
-            <<<dim3((rows + Rows - 1) / Rows, (tokens + Tokens - 1) / Tokens),
-               32 * RowWaves * TokenWaves, 0, stream>>>(map, k);
+        LaunchTileGemm<BF16, Rows, Tokens, RowWaves, TokenWaves>(
+            map, k, sizeof(W) * k, sizeof(X) * k, stream);
       };
   if constexpr (!BF16) {
     DispatchHalfPrefill(tokens, rows, launch);

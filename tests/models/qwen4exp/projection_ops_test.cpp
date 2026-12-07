@@ -1663,8 +1663,7 @@ void CheckHcUpHalfGate() {
   std::cout << "HC up F16 gate and mix against F32 CPU\n";
 }
 
-// The grouped raster order (GroupedRasterTile, upstream #933) of a pass over
-// 4,096 rows changes only which block computes which tile: every row of a
+// Changing the launch raster only assigns blocks to tiles: every row of a
 // wide W8A8 or F16 projection must equal the same row of a 1,031- or
 // 4,096-row pass (the narrow pass widths, which keep the wide pass's tile
 // plan), including rows on either side of a launch-group edge.
