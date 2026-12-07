@@ -82,17 +82,10 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
       weights, [&](unsigned t) { return input + t * stride; }, k, count, sums);
 }
 
-template<class W, class X>
-__device__ __forceinline__ float RowDot(const W* w, const X* x, unsigned k) {
-  float sum[1];
-  RowDots(w, x, k, 0, 1, sum);
-  return sum[0];
-}
-
 template<class Map>
 __host__ __device__ constexpr unsigned RowChannels() {
-  if constexpr (requires { Map::kCooperativeChannels; })
-    return Map::kCooperativeChannels;
+  if constexpr (requires { Map::kChannels; })
+    return Map::kChannels;
   return 8;
 }
 
@@ -116,6 +109,7 @@ struct Identity {
 
 template<class W, class X, class Output = Identity, class Y = float>
 struct LinearRows {
+  static constexpr unsigned kChannels = 4;
   const W* w;
   const X* x;
   Y* y;
@@ -142,11 +136,13 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
                   hipStream_t stream) {
   if (!tokens || !rows)
     return;
-  const unsigned blocks = 1 + (rows - 1) / RowChannels<Map>();
+  constexpr unsigned channels = RowChannels<Map>();
+  constexpr unsigned threads = 32 * (channels < 8 ? channels : 8);
+  const unsigned blocks = 1 + (rows - 1) / channels;
   if (tokens == 1)
-    RowGemm<1><<<blocks, 256, 0, stream>>>(map, tokens, rows, k);
+    RowGemm<1><<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
   else
-    RowGemm<4><<<dim3(blocks, 1 + (tokens - 1) / 4), 256, 0, stream>>>(
+    RowGemm<4><<<dim3(blocks, 1 + (tokens - 1) / 4), threads, 0, stream>>>(
         map, tokens, rows, k);
 }
 

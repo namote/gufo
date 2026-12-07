@@ -89,7 +89,7 @@ enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
 // Every wave finishes one row. A Q8 output block gathers 32 finished rows.
 template<PackedOutput Output>
 struct PackedProjection {
-  static constexpr unsigned kCooperativeChannels =
+  static constexpr unsigned kChannels =
       Output == PackedOutput::kSiluQ8 ? 32 : 8;
   const Q8_0Block *weights, *gate;
   PackedInput input;

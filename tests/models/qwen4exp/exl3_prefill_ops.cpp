@@ -350,8 +350,8 @@ void PlainPrefillHalf() {
   std::mt19937 rng(0xF316A11U);
   std::uniform_real_distribution<float> random(-0.125F, 0.125F);
   for (const auto [k, n] :
-       {std::pair{67U, 33U}, std::pair{128U, 33U}, std::pair{320U, 128U},
-        std::pair{10240U, 320U}, std::pair{320U, 10240U}})
+       {std::pair{128U, 33U}, std::pair{320U, 128U}, std::pair{10240U, 320U},
+        std::pair{320U, 10240U}, std::pair{67U, 33U}})
     for (auto type : {GgmlType::kF16, GgmlType::kBF16, GgmlType::kF32}) {
       if (type != GgmlType::kF16 && (k == 10240 || n == 10240))
         continue;
@@ -437,7 +437,7 @@ void PlainPrefillHalf() {
 }
 
 void PlainPrefillStable() {
-  BeginCase("tiled plain prefill and SmallGemmStable vs CPU");
+  BeginCase("tiled plain prefill and SmallGemm vs CPU");
   using gufo::core::GgmlType;
   using Access = gpu::ExecutorTestAccess;
   constexpr unsigned rows = 65, n = 33;
@@ -475,8 +475,7 @@ void PlainPrefillStable() {
       auto* baseline = buffers.Make<float>(rows * n);
       auto* y = buffers.Make<float>(rows * n + 8);
       for (unsigned r = 0; r < rows; ++r)
-        gpu::SmallGemmStable(w, wt, x + r * k, baseline + r * n, 1, n, k,
-                             nullptr);
+        gpu::SmallGemm(w, wt, x + r * k, baseline + r * n, 1, n, k, nullptr);
       const auto scalar = Access::Read<float>(baseline, rows * n);
       std::vector<float> oracle(rows * n);
       for (unsigned r = 0; r < rows; ++r)
@@ -491,8 +490,8 @@ void PlainPrefillStable() {
         Check(hipMemset(y, 0xA5, (rows * n + 8) * sizeof(float)));
         for (unsigned first = 0; first < rows; first += chunk) {
           const auto count = std::min(chunk, rows - first);
-          gpu::SmallGemmStable(w, wt, x + first * k, baseline + first * n,
-                               count, n, k, nullptr);
+          gpu::SmallGemm(w, wt, x + first * k, baseline + first * n, count, n,
+                         k, nullptr);
           gufo::hip::gemm::ProjectFp32(type, w, x + first * k, y + first * n,
                                        count, n, k, nullptr);
         }
@@ -514,8 +513,7 @@ void PlainPrefillStable() {
   auto* x = buffers.Copy(std::vector<float>(rows * k, 0x1p-100F));
   auto* baseline = buffers.Make<float>(rows * n);
   auto* y = buffers.Make<float>(rows * n);
-  gpu::SmallGemmStable(w, gpu::WeightType::kF32, x, baseline, rows, n, k,
-                       nullptr);
+  gpu::SmallGemm(w, gpu::WeightType::kF32, x, baseline, rows, n, k, nullptr);
   gufo::hip::gemm::ProjectFp32(GgmlType::kF32, w, x, y, rows, n, k, nullptr);
   for (const auto* device : {baseline, y})
     Require(std::ranges::all_of(Access::Read<float>(device, rows * n),
@@ -577,8 +575,8 @@ void PlainPrefillStable() {
                           special_rows * special_n * sizeof(float)));
           Check(
               hipMemset(tiled, 0xA5, special_rows * special_n * sizeof(float)));
-          gpu::SmallGemmStable(sw, wt, sx, reference, width, special_n,
-                               special_k, nullptr);
+          gpu::SmallGemm(sw, wt, sx, reference, width, special_n, special_k,
+                         nullptr);
           gufo::hip::gemm::ProjectFp32(type, sw, sx, tiled, width, special_n,
                                        special_k, nullptr);
           const auto actual = Access::Read<float>(tiled, width * special_n);

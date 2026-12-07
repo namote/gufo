@@ -26,7 +26,7 @@ inline void Exl3Projection(const DeviceTensor& w, const float* x, float* out,
       default:
         throw std::invalid_argument("unsupported EXL3 plain operand");
     }
-    SmallGemmStable(w.data, type, x, out, rows, w.rows, w.cols, stream);
+    SmallGemm(w.data, type, x, out, rows, w.rows, w.cols, stream);
     if (auto status = hipGetLastError(); status != hipSuccess)
       throw std::runtime_error(hipGetErrorString(status));
     return;

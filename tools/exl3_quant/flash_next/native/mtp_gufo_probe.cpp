@@ -9,8 +9,8 @@
 #include <span>
 #include <stdexcept>
 
-#include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/cpu_projection.hpp"
+#include "src/core/quant/exl3/gemv.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 
 namespace q = gufo::models::qwen4exp;
@@ -18,12 +18,16 @@ namespace ex = gufo::quant::exl3;
 namespace {
 thread_local char error_text[1024] = {};
 void Require(bool ok, const char* message) {
-  if (!ok) throw std::invalid_argument(message);
+  if (!ok)
+    throw std::invalid_argument(message);
 }
-template<class F> int Guard(F&& fn) noexcept {
+template<class F>
+int Guard(F&& fn) noexcept {
   error_text[0] = 0;
-  try { fn(); return 0; }
-  catch (const std::exception& error) {
+  try {
+    fn();
+    return 0;
+  } catch (const std::exception& error) {
     std::snprintf(error_text, sizeof(error_text), "%s", error.what());
   } catch (...) {
     std::snprintf(error_text, sizeof(error_text), "unknown native exception");
@@ -32,29 +36,40 @@ template<class F> int Guard(F&& fn) noexcept {
 }
 void CheckLaunch() {
   const auto result = hipPeekAtLastError();
-  if (result != hipSuccess) throw std::runtime_error(hipGetErrorString(result));
+  if (result != hipSuccess)
+    throw std::runtime_error(hipGetErrorString(result));
 }
-ex::DeviceLinear Linear(const std::uint16_t* trellis,
-                        const std::uint16_t* suh, const std::uint16_t* svh,
-                        std::uint32_t k, std::uint32_t n, int bits, int codebook) {
+ex::DeviceLinear Linear(const std::uint16_t* trellis, const std::uint16_t* suh,
+                        const std::uint16_t* svh, std::uint32_t k,
+                        std::uint32_t n, int bits, int codebook) {
   Require(trellis && suh && svh, "missing packed operand");
   Require(k && n && k % 128 == 0 && n % 128 == 0, "invalid packed geometry");
   Require(bits >= 1 && bits <= 8 && codebook >= 0 && codebook <= 2,
           "invalid packed format");
-  ex::DeviceLinear linear{trellis, suh, svh, k, n, {bits, false},
+  ex::DeviceLinear linear{trellis,
+                          suh,
+                          svh,
+                          k,
+                          n,
+                          {bits, false},
                           static_cast<ex::Codebook>(codebook)};
-  Require(ex::Supports(linear.codebook, linear.rate), "unsupported codebook/rate");
+  Require(ex::Supports(linear.codebook, linear.rate),
+          "unsupported codebook/rate");
   return linear;
 }
 }  // namespace
 
 extern "C" {
-const char* mtpg_error() noexcept { return error_text; }
-int mtpg_abi_version() noexcept { return 2; }
+const char* mtpg_error() noexcept {
+  return error_text;
+}
+int mtpg_abi_version() noexcept {
+  return 2;
+}
 
 // gamma is already (original source gamma converted to F32) + 1.
-int mtpg_norm(const float* x, const float* gamma, float* y,
-              std::uint32_t rows, std::uint32_t dim, float eps, void* stream) {
+int mtpg_norm(const float* x, const float* gamma, float* y, std::uint32_t rows,
+              std::uint32_t dim, float eps, void* stream) {
   return Guard([&] {
     Require(x && gamma && y && rows && (dim == 2560 || dim == 10240) && eps > 0,
             "invalid full-row norm operands");
@@ -67,13 +82,13 @@ int mtpg_norm(const float* x, const float* gamma, float* y,
 // Weight matrix is contiguous [N,K], unlike Python inner.weight [K,N].
 // type: 0 = F32, 1 = F16, 30 = BF16 (Gufo WeightType identifiers).
 int mtpg_raw(const void* weight, int type, const float* x, float* y,
-             std::uint32_t rows, std::uint32_t k, std::uint32_t n, void* stream) {
+             std::uint32_t rows, std::uint32_t k, std::uint32_t n,
+             void* stream) {
   return Guard([&] {
     Require(weight && x && y && rows && k && n, "invalid raw operands");
     Require(type == 0 || type == 1 || type == 30, "unsupported raw dtype");
-    q::rocm::SmallGemmStable(weight, static_cast<q::rocm::WeightType>(type),
-                             x, y, rows, n, k,
-                             reinterpret_cast<hipStream_t>(stream));
+    q::rocm::SmallGemm(weight, static_cast<q::rocm::WeightType>(type), x, y,
+                       rows, n, k, reinterpret_cast<hipStream_t>(stream));
     CheckLaunch();
   });
 }
@@ -85,7 +100,7 @@ int mtpg_rotate(const float* x, const std::uint16_t* suh, std::uint16_t* out,
     Require(x && suh && out && rows && k && k % 128 == 0,
             "invalid rotation operands");
     gufo::hip::LaunchExl3RotateRows(x, k, rows, k, suh, out,
-                                   reinterpret_cast<hipStream_t>(stream));
+                                    reinterpret_cast<hipStream_t>(stream));
     CheckLaunch();
   });
 }
@@ -96,8 +111,8 @@ int mtpg_rotate(const float* x, const std::uint16_t* suh, std::uint16_t* out,
 // Only supported fast codebooks are accepted; no silent fallback.
 int mtpg_packed(const std::uint16_t* trellis, const std::uint16_t* suh,
                 const std::uint16_t* svh, const float* x, float* y,
-                std::uint32_t rows, std::uint32_t k, std::uint32_t n,
-                int bits, int codebook, std::uint16_t* workspace_input,
+                std::uint32_t rows, std::uint32_t k, std::uint32_t n, int bits,
+                int codebook, std::uint16_t* workspace_input,
                 std::uint64_t input_elements, std::uint32_t* counters,
                 std::uint64_t counter_count, void* stream) {
   return Guard([&] {
@@ -106,13 +121,14 @@ int mtpg_packed(const std::uint16_t* trellis, const std::uint16_t* suh,
                 rows <= gufo::hip::kExl3FastMaxRows,
             "invalid packed launch operands");
     const gufo::hip::Exl3FastWorkspace workspace{
-        workspace_input, static_cast<std::size_t>(input_elements), counters,
-        static_cast<std::size_t>(counter_count), nullptr, 0};
+        workspace_input, static_cast<std::size_t>(input_elements),
+        counters,        static_cast<std::size_t>(counter_count),
+        nullptr,         0};
     const gufo::hip::Exl3FastTarget target{&linear, y, n};
     Require(gufo::hip::Exl3FastGroupSupported({&target, 1}, workspace),
             "native fast projection unsupported; no fallback");
     gufo::hip::LaunchExl3FastProjection(linear, x, k, rows, y, n, workspace,
-                                       reinterpret_cast<hipStream_t>(stream));
+                                        reinterpret_cast<hipStream_t>(stream));
     CheckLaunch();
   });
 }
@@ -139,11 +155,12 @@ int mtpg_cpu_matvec(const std::uint16_t* trellis, const std::uint16_t* suh,
                     std::uint32_t rows, std::uint32_t k, std::uint32_t n,
                     int bits, int codebook) {
   return Guard([&] {
-    Require(x && y && rows && rows <= 8, "bounded CPU oracle requires 1..8 rows");
+    Require(x && y && rows && rows <= 8,
+            "bounded CPU oracle requires 1..8 rows");
     const auto linear = Linear(trellis, suh, svh, k, n, bits, codebook);
     for (std::uint32_t row = 0; row < rows; ++row)
       ex::GemvReferenceF32(linear, {}, {}, {x + std::size_t{row} * k, k},
-                    {y + std::size_t{row} * n, n}, true);
+                           {y + std::size_t{row} * n, n}, true);
   });
 }
 }  // extern "C"

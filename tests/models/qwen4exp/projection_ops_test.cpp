@@ -989,7 +989,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
 // Unquantized router, alpha/beta and indexer projections must keep the same
 // result when a token moves between decode and any verification batch width.
 void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols,
-                          bool stable = false, bool unaligned = false) {
+                          bool unaligned = false) {
   constexpr unsigned tokens = 64;
   const unsigned element_bytes = type == q::WeightType::kF32 ? 4 : 2;
   std::vector<std::uint8_t> weights(std::size_t(rows) * cols * element_bytes);
@@ -1032,10 +1032,7 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols,
                      hipMemcpyHostToDevice),
            "small input upload");
   const auto project = [&](const float* x, float* y, unsigned count) {
-    if (stable)
-      q::SmallGemmStable(dw, type, x, y, count, rows, cols, nullptr);
-    else
-      q::SmallGemm(dw, type, x, y, count, rows, cols, nullptr);
+    q::SmallGemm(dw, type, x, y, count, rows, cols, nullptr);
   };
   for (unsigned token = 0; token < tokens; ++token)
     project(dx + token * cols, dy + token * rows, 1);
@@ -1095,7 +1092,7 @@ void CheckStableGroupedProjections() {
        {q::WeightType::kF16, q::WeightType::kBF16, q::WeightType::kF32})
     for (unsigned k : {131U, 320U, 512U, 2560U})
       for (bool unaligned : {false, true})
-        CheckSmallProjection(type, 7, k, true, unaligned);
+        CheckSmallProjection(type, 7, k, unaligned);
   std::cout << "Stable grouped projections: CPU dot products and guards "
                "passed\n";
 }
@@ -1416,8 +1413,8 @@ void CheckHcDownSilu() {
     // 66b2d89c's fixed plain-operand arithmetic is the baseline, independently
     // of the fused entry point and of the requested batch width.
     for (unsigned row = 0; row < total_rows; ++row)
-      q::SmallGemmStable(dw, q::WeightType::kF16, all_x + row * k,
-                         all_y + row * m, 1, m, k, nullptr);
+      q::SmallGemm(dw, q::WeightType::kF16, all_x + row * k, all_y + row * m, 1,
+                   m, k, nullptr);
     q::SiluScale(all_y, 0.25F, total_rows * m, nullptr);
     std::vector<float> scalar(total_rows * m);
     CheckHip(hipMemcpy(scalar.data(), all_y, scalar.size() * sizeof(float),
@@ -1437,8 +1434,7 @@ void CheckHcDownSilu() {
           hipMemcpy(dx, input.data(), std::size_t{rows} * k * sizeof(float),
                     hipMemcpyHostToDevice),
           "HC input upload");
-      q::SmallGemmStable(dw, q::WeightType::kF16, dx, reference, rows, m, k,
-                         nullptr);
+      q::SmallGemm(dw, q::WeightType::kF16, dx, reference, rows, m, k, nullptr);
       q::SiluScale(reference, 0.25F, count, nullptr);
       std::vector<float> expected(count), actual(count + 8);
       CheckHip(hipMemcpy(expected.data(), reference, count * sizeof(float),

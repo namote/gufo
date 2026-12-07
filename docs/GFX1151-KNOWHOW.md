@@ -6884,3 +6884,16 @@ and zero scratch on both builds. The host convolution check covered 42
 padded-input and history cases against the independent formula, with
 maximum absolute error 3.57627869e-7. Projected saving is 10 ms of the
 serial trace. Model quality and timing await a matched GPU run.
+
+### 10l Plain row projection workgroups
+
+Claude's matched c03 trace counted 8,966 launches. The `1700ab736`
+SmallGemm used four-wave workgroups and took 268 ms. The shared eight-wave
+RowGemm took 395 ms after the two-strip experiment was reverted. That
+experiment measured 376 → 395 ms. This change gives contiguous rows four
+waves per block. It keeps the single eight-value strip, FMA and XOR
+reduction order, and one launch per projection. Mapped, packed and
+compound inputs keep their existing geometry. Four-wave blocks expose
+twice as many independent blocks for aligned output counts. The locked
+linear singleton remains at 26 VGPRs and 22 SGPRs with no scratch. The
+projected saving is 20 ms of the serial trace. Timing awaits a GPU run.

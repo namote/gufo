@@ -36,12 +36,6 @@ void SmallGemm(const void* w, WeightType type, const float* x, float* out,
   ResolveSmallGemm(type)(w, x, out, tokens, m, k, stream);
 }
 
-void SmallGemmStable(const void* w, WeightType type, const float* x, float* out,
-                     unsigned tokens, unsigned m, unsigned k,
-                     hipStream_t stream) {
-  SmallGemm(w, type, x, out, tokens, m, k, stream);
-}
-
 void HcDownSiluF16(const void* w, const float* x, float* out, unsigned tokens,
                    hipStream_t stream, unsigned m, unsigned k) {
   if (!tokens)
