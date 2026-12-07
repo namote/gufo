@@ -447,9 +447,8 @@ __device__ __forceinline__ void RestoreGdnStateElement(
 /// Every layer's RestoreGdnState and convolution history copy in one launch:
 /// grid row y is layer y; its threads cover the state, then the history.
 template<typename StateT, class Layers>
-__global__ void RestoreGdnLayersKernel(Layers layers,
-                                       std::uint32_t keep, std::uint32_t n,
-                                       std::uint32_t k_heads,
+__global__ void RestoreGdnLayersKernel(Layers layers, std::uint32_t keep,
+                                       std::uint32_t n, std::uint32_t k_heads,
                                        std::uint32_t v_heads,
                                        std::size_t conv_elems) {
   const std::size_t states = std::size_t{v_heads} * kGdnDim * kGdnDim;
@@ -462,8 +461,8 @@ __global__ void RestoreGdnLayersKernel(Layers layers,
   }();
   if (i < states) {
     RestoreGdnStateElement(static_cast<StateT*>(layer.state),
-                           static_cast<const StateT*>(layer.src),
-                           layer.rows, keep, n, k_heads, v_heads, i);
+                           static_cast<const StateT*>(layer.src), layer.rows,
+                           keep, n, k_heads, v_heads, i);
     return;
   }
   const std::size_t c = i - states;
@@ -814,11 +813,11 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
   const GdnRestoreLayer layer{state, src, snapshots};
   const auto blocks = Blocks(std::size_t{v_heads} * kGdnDim * kGdnDim);
   if (format == GdnStateFormat::kFp16)
-    RestoreGdnLayersKernel<__half><<<blocks, 256, 0, stream>>>(
-        layer, keep, n, k_heads, v_heads, 0);
+    RestoreGdnLayersKernel<__half>
+        <<<blocks, 256, 0, stream>>>(layer, keep, n, k_heads, v_heads, 0);
   else
-    RestoreGdnLayersKernel<float><<<blocks, 256, 0, stream>>>(
-        layer, keep, n, k_heads, v_heads, 0);
+    RestoreGdnLayersKernel<float>
+        <<<blocks, 256, 0, stream>>>(layer, keep, n, k_heads, v_heads, 0);
 }
 
 void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,
@@ -1059,13 +1058,32 @@ bool GatedDeltaNet(
     return true;
   }
   if (prefill_route) {
+    void* const output = out_half ? static_cast<void*>(out_half)
+                         : out_q8 ? out_q8
+                                  : out;
+    const bool fuse = output && !rotate && FusedDeltaRowsShape(n_tokens);
+    if (fuse && !wait_z())
+      return false;
+    const auto format = out_half ? HeadOutput::kHalf
+                        : out_q8 ? HeadOutput::kTiledQ8
+                                 : HeadOutput::kFloat;
     ::gufo::hip::LaunchDeltaRows(
         conv_scratch, qn, alpha_beta,
         ::gufo::hip::RecurrentStateIo::InPlace(nullptr, state), raw, 0,
         n_tokens, k_heads, v_heads,
         half_state ? ::gufo::hip::RecurrentStateStorage::kFp16
                    : ::gufo::hip::RecurrentStateStorage::kFp32,
-        stream, eps, a, dt, checkpoint.state, checkpoint.tokens);
+        stream, eps, a, dt, checkpoint.state, checkpoint.tokens, 0,
+        fuse ? DeltaRowsOutput{output,
+                               out_q8_1_rows,
+                               norm_w,
+                               z,
+                               {GateActivation::kSigmoid, eps, z_stride,
+                                out_half ? out_half_stride : 0},
+                               format}
+             : DeltaRowsOutput{});
+    if (fuse)
+      return true;
   } else {
     hipLaunchKernelGGL(GdnPrepKernel<false>,
                        dim3((n_tokens * k_heads + waves - 1) / waves),

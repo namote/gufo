@@ -9,6 +9,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
+#include "src/kernels/rocm/recurrent/epilogue.hpp"
 #include "src/kernels/rocm/recurrent/replay.hpp"
 namespace gufo::hip {
 inline constexpr std::size_t kDefaultSsmReplayRows = 16;
@@ -144,6 +145,18 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     RecurrentStateStorage state_storage = RecurrentStateStorage::kFp32,
     void* fp16_out = nullptr, const std::uint32_t* out_signs = nullptr);
 
+namespace recurrent {
+struct DeltaRowsOutput {
+  void* rows{};
+  void* packed{};
+  const float* weight{};
+  const float* gate{};
+  HeadGate math;
+  HeadOutput format{};
+  bool tiled_sums{};
+};
+}  // namespace recurrent
+
 /// Register-tiled gated delta rule, using three Q/K scale floats per key
 /// head and token as scratch. With decay weights, gates holds raw projected
 /// [token, 2, heads] alpha/beta; otherwise [token, heads, 2] activated gates.
@@ -156,6 +169,7 @@ void LaunchDeltaRows(const float* conv_out, float* kq_scales,
                      const float* decay_weights = nullptr,
                      const float* time_bias = nullptr,
                      void* checkpoint = nullptr, unsigned checkpoint_rows = 0,
-                     std::size_t conv_stride = 0);
+                     std::size_t conv_stride = 0,
+                     recurrent::DeltaRowsOutput output = {});
 }  // namespace gufo::hip
 #endif

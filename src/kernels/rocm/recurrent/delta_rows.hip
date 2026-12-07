@@ -16,11 +16,13 @@
 #include "src/kernels/rocm/recurrent/conv.hpp"
 #include "src/kernels/rocm/recurrent/epilogue.hpp"
 #include "src/kernels/rocm/recurrent/gates.hpp"
+#include "src/kernels/rocm/recurrent/head_gate.hpp"
 #include "src/kernels/rocm/recurrent/history.hpp"
 #include "src/kernels/rocm/recurrent/rule.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/kernels/rocm/recurrent/ssm.hpp"
 #include "src/kernels/rocm/recurrent/state.hpp"
+#include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip {
 
@@ -28,6 +30,23 @@ constexpr int kRowSplitDim = recurrent::kDeltaHeadTile;
 
 // Measured prefill crossover between one and two state rows per lane.
 constexpr std::size_t kRowSplitSmallBatch = 2048;
+
+__device__ __forceinline__ float3 DeltaKqScales(float4 q4, float4 k4,
+                                                float eps) {
+  float k_sq = (k4.x * k4.x) + (k4.y * k4.y) + (k4.z * k4.z) + (k4.w * k4.w);
+  float q_sq = (q4.x * q4.x) + (q4.y * q4.y) + (q4.z * q4.z) + (q4.w * q4.w);
+  float kq = (k4.x * q4.x) + (k4.y * q4.y) + (k4.z * q4.z) + (k4.w * q4.w);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    k_sq += __shfl_xor(k_sq, offset);
+    q_sq += __shfl_xor(q_sq, offset);
+    kq += __shfl_xor(kq, offset);
+  }
+  return {1.0F / sqrtf(k_sq + eps),
+          (1.0F / sqrtf(static_cast<float>(kRowSplitDim))) *
+              (1.0F / sqrtf(q_sq + eps)),
+          kq};
+}
 
 // One wave per (token, key head). 128 keys is exactly four values per lane, so
 // the three reductions are a single butterfly with no LDS and no barrier.
@@ -49,21 +68,12 @@ __launch_bounds__(32) __global__
   const float4 q4 = qp[lane];
   const float4 k4 = kp[lane];
 
-  float k_sq = (k4.x * k4.x) + (k4.y * k4.y) + (k4.z * k4.z) + (k4.w * k4.w);
-  float q_sq = (q4.x * q4.x) + (q4.y * q4.y) + (q4.z * q4.z) + (q4.w * q4.w);
-  float kq = (k4.x * q4.x) + (k4.y * q4.y) + (k4.z * q4.z) + (k4.w * q4.w);
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    k_sq += __shfl_xor(k_sq, offset);
-    q_sq += __shfl_xor(q_sq, offset);
-    kq += __shfl_xor(kq, offset);
-  }
+  const float3 scales = DeltaKqScales(q4, k4, eps);
   if (lane == 0) {
     float* out = kq_scales + (((t * num_key_heads) + kh) * 3);
-    out[0] = 1.0F / sqrtf(k_sq + eps);
-    out[1] = (1.0F / sqrtf(static_cast<float>(kRowSplitDim))) *
-             (1.0F / sqrtf(q_sq + eps));
-    out[2] = kq;
+    out[0] = scales.x;
+    out[1] = scales.y;
+    out[2] = scales.z;
   }
 }
 
@@ -141,7 +151,7 @@ __device__ __forceinline__ void RowReduce2(float& u, float& p) {
 // rollback) and stores to `deltanet_state`; in place, `deltanet_in` is unused
 // and the single restrict pointer keeps today's aliasing contract and code.
 template<detail::RecurrentStateElement StateT, int kKeysPerLane,
-         int kRowsPerLane, bool kPrefetch, bool kDiverge>
+         int kRowsPerLane, bool kPrefetch, bool kDiverge, bool FuseHead>
 __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     const float* __restrict__ conv_out, const float* __restrict__ kq_scales,
     const float* __restrict__ ab, StateT* __restrict__ deltanet_state,
@@ -149,7 +159,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     std::size_t qkv_size, std::size_t inner_size, unsigned num_key_heads,
     unsigned num_heads, const StateT* __restrict__ deltanet_in,
     const float* decay_weights, const float* time_bias, StateT* checkpoint,
-    unsigned checkpoint_rows) {
+    unsigned checkpoint_rows, recurrent::DeltaRowsOutput output, float eps) {
   constexpr int kLanesPerRow = kRowSplitDim / kKeysPerLane;
   constexpr int kRowGroups = 32 / kLanesPerRow;
   constexpr int kRowsPerWave = kRowGroups * kRowsPerLane;
@@ -157,6 +167,17 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   constexpr int kVec = kKeysPerLane / 4;
   static_assert(kKeysPerLane % 4 == 0, "float4 state and k/q loads");
   static_assert(kLanesPerRow <= 32, "a row group must fit in one wave");
+
+  constexpr unsigned window = recurrent::kRecurrentTileRows;
+  static_assert(!FuseHead || (kRowsPerBlock == kRowSplitDim && window <= 8));
+  // Pad each key stripe so the four segments of a row read distinct banks.
+  constexpr unsigned stripe = kVec + 1;
+  constexpr unsigned columns = kLanesPerRow * stripe;
+  __shared__ float4 staged_q[FuseHead ? window : 1][FuseHead ? columns : 1];
+  __shared__ float4 staged_k[FuseHead ? window : 1][FuseHead ? columns : 1];
+  __shared__ float3 staged_scales[FuseHead ? window : 1];
+  __shared__ float staged_out[FuseHead ? window : 1]
+                             [FuseHead ? kRowSplitDim : 1];
 
   const int h = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -193,9 +214,12 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   const float* k_base = conv_out + ((num_key_heads + kh) * kRowSplitDim);
   const float* v_base =
       conv_out + ((2 * num_key_heads * kRowSplitDim) + (h * kRowSplitDim));
-  const float* kq_base = kq_scales + (kh * 3);
+  const float* kq_base = FuseHead ? nullptr : kq_scales + (kh * 3);
   const float* ab_base = ab + (decay_weights ? h : h * 2);
-  float* o_base = raw_out + (h * kRowSplitDim);
+  // The F32 in-place form stores the final gated row over the raw row.
+  // Separate destinations still expose the raw values to their caller.
+  const bool expose_raw = raw_out && (!FuseHead || output.rows != raw_out);
+  float* o_base = expose_raw ? raw_out + (h * kRowSplitDim) : nullptr;
 
   float4 k_next[kVec];
   float4 q_next[kVec];
@@ -212,7 +236,29 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   for (unsigned t = 0; t < batch_size; ++t) {
     float4 kv[kVec];
     float4 qv[kVec];
-    if (kPrefetch) {
+    const unsigned frame = t % window;
+    if constexpr (FuseHead) {
+      if (frame == 0) {
+        if (t + unsigned(wave) < batch_size) {
+          const auto offset = wave * qkv_size + lane * 4;
+          const float4 q = *reinterpret_cast<const float4*>(q_base + offset);
+          const float4 k = *reinterpret_cast<const float4*>(k_base + offset);
+          const unsigned slot = (lane / kVec) * stripe + lane % kVec;
+          staged_q[wave][slot] = q;
+          staged_k[wave][slot] = k;
+          const float3 scales = DeltaKqScales(q, k, eps);
+          if (lane == 0)
+            staged_scales[wave] = scales;
+        }
+        __syncthreads();
+      }
+#pragma unroll
+      for (int vi = 0; vi < kVec; ++vi) {
+        const auto slot = seg * stripe + vi;
+        kv[vi] = staged_k[frame][slot];
+        qv[vi] = staged_q[frame][slot];
+      }
+    } else if (kPrefetch) {
 #pragma unroll
       for (int vi = 0; vi < kVec; ++vi) {
         kv[vi] = k_next[vi];
@@ -237,9 +283,11 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       }
     }
 
-    const float inv_k_norm = kq_base[0];
-    const float q_scale = kq_base[1];
-    const float kq_dot = inv_k_norm * q_scale * kq_base[2];
+    const auto scales = FuseHead ? staged_scales[frame]
+                                 : float3{kq_base[0], kq_base[1], kq_base[2]};
+    const float inv_k_norm = scales.x;
+    const float q_scale = scales.y;
+    const float kq_dot = inv_k_norm * q_scale * scales.z;
     const float alpha_h =
         decay_weights
             ? recurrent::Decay(ab_base[0], decay_weights[h], time_bias[h])
@@ -263,7 +311,11 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       const int row = row0 + (r * kRowGroups);
       const float d = rule.Gain(rule.Error(v_base[row], u * inv_k_norm));
       if (seg == 0) {
-        o_base[row] = rule.Correct(p * q_scale, kq_dot, d);
+        const float value = rule.Correct(p * q_scale, kq_dot, d);
+        if constexpr (FuseHead)
+          staged_out[frame][row] = value;
+        if (o_base)
+          o_base[row] = value;
       }
       const float dk = d * inv_k_norm;
 #pragma unroll
@@ -282,12 +334,54 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
           detail::StoreRecurrentState4(dst, kq_idx + vi, s_reg[r][vi]);
       }
     }
+    if constexpr (FuseHead) {
+      if (frame + 1 == window || t + 1 == batch_size) {
+        __syncthreads();
+        if (unsigned(wave) <= frame) {
+          const std::size_t token = t - frame + wave;
+          const auto head = h * kRowSplitDim;
+          const auto* gate =
+              output.gate ? output.gate + token * output.math.gate_stride + head
+                          : nullptr;
+          float values[kRowSplitDim / 32];
+          recurrent::GatedHeadValues(
+              values, staged_out[wave], output.weight, gate, kRowSplitDim, lane,
+              output.math.epsilon, output.math.activation);
+          const auto dest = token * output.math.output_stride + head + lane;
+#pragma unroll
+          for (unsigned j = 0; j < kRowSplitDim / 32; ++j) {
+            const auto i = dest + j * 32;
+            const float v = values[j];
+            if (output.format == recurrent::HeadOutput::kTiledQ8) {
+              const auto sample = QuantizeQ8WaveLane(v);
+              const unsigned block = head / 32 + j;
+              if (output.tiled_sums)
+                StoreQ8ActLane<true>(output.rows, batch_size, inner_size / 32,
+                                     token, block, lane, sample.scale,
+                                     sample.code);
+              else
+                StoreQ8PayloadLane(output.rows, inner_size / 32, token, block,
+                                   lane, sample);
+            } else if (output.format == recurrent::HeadOutput::kHalf) {
+              static_cast<__half*>(output.rows)[i] = __float2half_rn(v);
+            } else {
+              static_cast<float*>(output.rows)[i] = v;
+              if (output.packed)
+                w8a8::QuantizeQ8_1Lane(v, output.packed, i);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
     q_base += qkv_size;
     k_base += qkv_size;
     v_base += qkv_size;
-    kq_base += num_key_heads * 3;
     ab_base += num_heads * 2;
-    o_base += inner_size;
+    if constexpr (!FuseHead)
+      kq_base += num_key_heads * 3;
+    if (o_base)
+      o_base += inner_size;
   }
 
 #pragma unroll
@@ -320,7 +414,8 @@ void LaunchDeltaRows(const float* conv_out, float* kq_scales,
                      RecurrentStateStorage state_storage, hipStream_t stream,
                      float eps, const float* decay_weights,
                      const float* time_bias, void* checkpoint,
-                     unsigned checkpoint_rows, std::size_t conv_stride) {
+                     unsigned checkpoint_rows, std::size_t conv_stride,
+                     recurrent::DeltaRowsOutput output) {
   if (!batch_size)
     return;
   constexpr unsigned val_dim = kRowSplitDim;
@@ -328,43 +423,58 @@ void LaunchDeltaRows(const float* conv_out, float* kq_scales,
       conv_stride ? conv_stride
                   : (2 * num_key_heads + num_heads) * std::size_t{kRowSplitDim};
   const auto inner_size = num_heads * std::size_t{kRowSplitDim};
-  BatchedDeltaNetPrepKqKernel<<<dim3(num_key_heads, batch_size), 32, 0,
-                                stream>>>(conv_out, kq_scales, qkv_size,
-                                          num_key_heads, eps);
+  if (!output.rows)
+    BatchedDeltaNetPrepKqKernel<<<dim3(num_key_heads, batch_size), 32, 0,
+                                  stream>>>(conv_out, kq_scales, qkv_size,
+                                            num_key_heads, eps);
+  if (!output.math.output_stride)
+    output.math.output_stride = inner_size;
   const auto launch = [&]<typename StateT, int kRowsPerLane, bool kPrefetch,
-                          bool kDiverge>() {
+                          bool kDiverge, bool FuseHead>() {
     const dim3 grid(val_dim / RowSplitRowsPerBlock<32, kRowsPerLane>(),
                     num_heads);
-    BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, kDiverge>
-        <<<grid, 256, 0, stream>>>(
-            conv_out, kq_scales, alpha_beta,
-            static_cast<StateT*>(state.recurrent_out), out_buf, layer_idx,
-            batch_size, qkv_size, inner_size, num_key_heads, num_heads,
-            static_cast<const StateT*>(state.recurrent_in), decay_weights,
-            time_bias, static_cast<StateT*>(checkpoint), checkpoint_rows);
+    BatchedDeltaNetRowSplitKernel<StateT, 32, kRowsPerLane, kPrefetch, kDiverge,
+                                  FuseHead><<<grid, 256, 0, stream>>>(
+        conv_out, kq_scales, alpha_beta,
+        static_cast<StateT*>(state.recurrent_out), out_buf, layer_idx,
+        batch_size, qkv_size, inner_size, num_key_heads, num_heads,
+        static_cast<const StateT*>(state.recurrent_in), decay_weights,
+        time_bias, static_cast<StateT*>(checkpoint), checkpoint_rows, output,
+        eps);
   };
-  const auto launch_diverge =
-      [&]<typename StateT, int kRowsPerLane, bool kPrefetch>() {
-        if (state.Diverges())
-          launch.template operator()<StateT, kRowsPerLane, kPrefetch, true>();
-        else
-          launch.template operator()<StateT, kRowsPerLane, kPrefetch, false>();
-      };
-  const auto launch_tile = [&]<int kRowsPerLane, bool kPrefetch>() {
-    if (state_storage == RecurrentStateStorage::kBf16)
-      launch_diverge
-          .template operator()<hip_bfloat16, kRowsPerLane, kPrefetch>();
-    else if (state_storage == RecurrentStateStorage::kFp16)
-      launch_diverge.template operator()<__half, kRowsPerLane, kPrefetch>();
+  const auto launch_diverge = [&]<typename StateT, int kRowsPerLane,
+                                  bool kPrefetch, bool FuseHead = false>() {
+    if (state.Diverges())
+      launch.template
+      operator()<StateT, kRowsPerLane, kPrefetch, true, FuseHead>();
     else
-      launch_diverge.template operator()<float, kRowsPerLane, kPrefetch>();
+      launch.template
+      operator()<StateT, kRowsPerLane, kPrefetch, false, FuseHead>();
   };
+  const auto launch_tile =
+      [&]<int kRowsPerLane, bool kPrefetch, bool FuseHead = false>() {
+        if (state_storage == RecurrentStateStorage::kBf16)
+          launch_diverge.template
+          operator()<hip_bfloat16, kRowsPerLane, kPrefetch, FuseHead>();
+        else if (state_storage == RecurrentStateStorage::kFp16)
+          launch_diverge
+              .template operator()<__half, kRowsPerLane, kPrefetch, FuseHead>();
+        else
+          launch_diverge
+              .template operator()<float, kRowsPerLane, kPrefetch, FuseHead>();
+      };
 
   // Two register tiles cover the useful range. The 32-key / one-row tile keeps
   // the shortest reduction and wins while the live k/q working set still fits
   // the vector caches; past a few thousand tokens the blocks drift far enough
   // apart in the token index that halving the k/q traffic with a second row
   // matters more than the extra registers.
+  if (output.rows) {
+    launch_tile.template operator()<2, false, true>();
+    if (output.tiled_sums)
+      LaunchZeroQ8ActTail<true>(output.rows, batch_size, inner_size, stream);
+    return;
+  }
   if (batch_size <= kRowSplitSmallBatch) {
     launch_tile.template operator()<1, false>();
   } else {
@@ -410,18 +520,30 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
       qkv_in, conv_layer_in, conv_layer_state, batch_size, qkv_size);
 
   const std::size_t inner_size = static_cast<std::size_t>(num_heads) * val_dim;
-  LaunchDeltaRows(conv_out, kq_scales, alpha_beta, state, out_buf, layer_idx,
-                  batch_size, num_key_heads, num_heads, state_storage, stream,
-                  1e-6F, nullptr, nullptr, nullptr, 0, qkv_size);
   const auto format = fp16_out ? recurrent::HeadOutput::kHalf
                       : q8_out ? recurrent::HeadOutput::kTiledQ8
                                : recurrent::HeadOutput::kFloat;
-  recurrent::StoreGatedHeads(out_buf, ssm_norm, gate,
-                             fp16_out ? fp16_out
-                             : q8_out ? q8_out
-                                      : out_buf,
-                             batch_size, inner_size, num_heads, val_dim, format,
-                             out_signs, stream);
+  void* const output = fp16_out ? fp16_out : q8_out ? q8_out : out_buf;
+  const bool fuse = !out_signs && recurrent::FusedDeltaRowsShape(batch_size);
+  LaunchDeltaRows(
+      conv_out, kq_scales, alpha_beta, state, out_buf, layer_idx, batch_size,
+      num_key_heads, num_heads, state_storage, stream, 1e-6F, nullptr, nullptr,
+      nullptr, 0, qkv_size,
+      fuse ? recurrent::DeltaRowsOutput{output,
+                                        nullptr,
+                                        ssm_norm,
+                                        gate,
+                                        {recurrent::GateActivation::kSilu,
+                                         1e-6F, inner_size, inner_size},
+                                        format,
+                                        format ==
+                                            recurrent::HeadOutput::kTiledQ8}
+           : recurrent::DeltaRowsOutput{});
+  if (fuse)
+    return;
+  recurrent::StoreGatedHeads(out_buf, ssm_norm, gate, output, batch_size,
+                             inner_size, num_heads, val_dim, format, out_signs,
+                             stream);
 }
 
 namespace recurrent {

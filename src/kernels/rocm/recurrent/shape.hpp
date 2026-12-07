@@ -12,6 +12,10 @@ inline constexpr unsigned kSsmConvTaps = 4;
 // chooses work per tile; the number of tiles follows the pass length.
 inline constexpr unsigned kRecurrentTileRows = 2 * kSsmConvTaps;
 inline constexpr unsigned kTileDrafts = kRecurrentTileRows - 1;
+// One warp prepares each token in a complete recurrence window.
+constexpr bool FusedDeltaRowsShape(unsigned rows) {
+  return rows >= kRecurrentTileRows;
+}
 constexpr unsigned RecurrentTiles(unsigned rows) {
   return rows / kRecurrentTileRows + (rows % kRecurrentTileRows != 0);
 }
