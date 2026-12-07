@@ -7608,3 +7608,8 @@ accounting for the later shared-expert start. The CPU plan tests pass.
   3,249 → 3,266 ms, HcMix 668 → 671 ms. Reverted. HcMix still trails
   1700ab736 by ~0.68 ms/token; deeper prefetch in the shared packed dot
   did not recover it.
+- Full-strip tiles in the shared RowDots (row_dot.hpp half of e655bc80b):
+  GGUF RouterFused 141 → 101 ms, but EXL3 F16 RowGemm 1,168 → 1,201 ms.
+  Reverted; the router select-CTA half stays. Normal tg128 after 10w:
+  GGUF 30.02 → 30.60 (base 31.78), EXL3 29.39 → 29.20 (base 29.76) before
+  this revert.
