@@ -624,8 +624,9 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     const float* a, const float* dt, const float* norm_w, float* conv_state,
     float* conv_out, float* qn, float* kn, float* raw, StateT* state,
     float* out, void* out_q8_1, RollbackRows state_snapshots,
-    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    RollbackRows conv_snapshots, std::uint32_t tokens, std::uint32_t k_heads,
     std::uint32_t v_heads, float eps, GdnFusedState* st, GdnChain chain) {
+  const auto n_tokens = ab_tokens == 1 ? 1u : tokens;
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t kWaves = kThreads / 32;
   constexpr std::uint32_t kGdnBlocksPerHead = d * kGdnLanes / kThreads;
@@ -653,15 +654,14 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   }
 
   if (block < conv_blocks) {
-    const auto count = ab_tokens == 1 ? 1u : n_tokens;
     const ConvRows rows{
         qkv,        conv_state,
         conv_out,   conv_state,
-        count,      channels,
+        n_tokens,   channels,
         qkv_stride, channels,
         false,      conv_snapshots.At(0) ? conv_snapshots.device : nullptr};
     ConvolveChannel<false>(rows, conv_w, block * kThreads + threadIdx.x, 0,
-                           count);
+                           n_tokens);
     FusedDone(&st->done[0]);
     return;
   }

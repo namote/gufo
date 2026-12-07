@@ -7096,3 +7096,21 @@ The host routed check matched the independently dequantized F32
 sums with half-rounded operands exactly and passed the cancellation
 case. The format control and correctness still need the matched GPU
 pass. Projected saving is 8 ms in the serial pp2048 trace.
+
+### 10n Fused GDN singleton recurrence and epilogue
+
+The GGUF P16/N64 serial trace reports 66 → 89 ms for the fused
+decode kernel against `1700ab736`. The launcher already guarantees
+one token for the singleton alpha/beta projection. The convolution,
+preparation, recurrence and epilogue now share that constant. The
+singleton recurrence loses its outer token loop and wide-snapshot
+branch. Fused calls without a projection and wider calls use their
+runtime count. The host grid, publication counters, state and
+arithmetic stay the same.
+
+The pinned F16 projection with F32 state uses 120 → 99 VGPRs,
+79 → 60 SGPRs and 14,904 → 13,892 code bytes with no scratch.
+Only the six singleton projection instances change their resource
+reports. The CPU F32 GDN reference and route-policy checks pass.
+Projected serial saving is 5 ms. Device correctness and speed are
+pending, with the descriptor build as the regression control.
