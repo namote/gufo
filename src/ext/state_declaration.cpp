@@ -1,105 +1,77 @@
-// Copied from upstream Gufo src/mem/state_declaration.cpp and
-// src/mem/account.cpp (RegionShape arithmetic), MIT, gufo-org/gufo 71440da3.
 #include "src/ext/state_declaration.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace gufo::mem {
-
 namespace {
 
-void CheckShape(const RegionShape& shape) {
-  if (shape.row_bytes == 0 || shape.rows == 0 || shape.segments == 0)
-    throw std::invalid_argument("state buffer without rows");
-  // Compare in rows to avoid overflowing rows * row_bytes.
-  if (shape.segment_stride != 0 &&
-      shape.rows > shape.segment_stride / shape.row_bytes)
-    throw std::invalid_argument("state buffer segments overlap");
+constexpr auto limit = std::numeric_limits<std::size_t>::max();
+
+std::size_t CheckedTotal(std::size_t previous, std::size_t amount) {
+  if (amount > limit - previous)
+    throw std::overflow_error("session state byte count exceeds address space");
+  return previous + amount;
 }
 
 }  // namespace
 
-std::size_t SegmentStride(const RegionShape& shape) noexcept {
-  return shape.segment_stride ? shape.segment_stride
-                              : shape.rows * shape.row_bytes;
+std::size_t SegmentStride(const RegionShape& s) noexcept {
+  return s.segment_stride ? s.segment_stride : s.row_bytes * s.rows;
 }
 
-std::size_t RegionPageBytes(const RegionShape& shape,
-                            std::size_t rows) noexcept {
-  rows = std::min(rows, shape.rows);
-  if (rows == 0 || shape.row_bytes == 0)
+std::size_t RegionSpanBytes(const RegionShape& s) noexcept {
+  return s.segments ? (s.segments - 1) * SegmentStride(s) + s.rows * s.row_bytes
+                    : 0;
+}
+
+std::size_t RegionPageBytes(const RegionShape& s, std::size_t rows) noexcept {
+  const auto bytes = std::min(s.rows, rows) * s.row_bytes;
+  if (!bytes || !s.segments)
     return 0;
-  const std::size_t stride = SegmentStride(shape);
-  const std::size_t run = rows * shape.row_bytes;
-  std::size_t pages = 0, previous_end = 0;
-  for (std::size_t s = 0; s < shape.segments; ++s) {
-    const std::size_t first = std::max(s * stride / kPageBytes, previous_end);
-    const std::size_t end = (s * stride + run + kPageBytes - 1) / kPageBytes;
-    pages += end > first ? end - first : 0;
-    previous_end = std::max(previous_end, end);
+  // The page intervals start and end in order. Charge only the suffix
+  // beyond the preceding interval, including when segments share pages.
+  const auto stride = SegmentStride(s);
+  std::size_t pages = 0, covered_end = 0;
+  for (std::size_t i = 0; i < s.segments; ++i) {
+    const auto offset = i * stride;
+    const auto end = (offset + (bytes - 1)) / kPageBytes + 1;
+    pages += end - std::max(offset / kPageBytes, covered_end);
+    covered_end = end;
   }
   return pages * kPageBytes;
 }
 
-std::size_t RegionSpanBytes(const RegionShape& shape) noexcept {
-  if (shape.segments == 0)
-    return 0;
-  return (shape.segments - 1) * SegmentStride(shape) +
-         shape.rows * shape.row_bytes;
-}
+StateBufferId StateDeclaration::Append(StateBuffer b) {
+  const auto& s = b.shape;
+  if (!s.rows || !s.row_bytes || !s.segments)
+    throw std::invalid_argument("session state needs nonempty rows");
+  if (s.rows > limit / s.row_bytes)
+    throw std::overflow_error("session state row extent exceeds address space");
+  const auto run = s.rows * s.row_bytes, stride = SegmentStride(s);
+  if (stride < run)
+    throw std::invalid_argument("session state segments overlap");
+  if (s.segments - 1 > (limit - run) / stride)
+    throw std::overflow_error("session state span exceeds address space");
 
-StateBufferId StateDeclaration::Context(const RegionShape& shape,
-                                        std::size_t tokens_per_row) {
-  CheckShape(shape);
-  buffers_.push_back(
-      {.kind = StateKind::kContext,
-       .shape = shape,
-       .tokens_per_row = std::max<std::size_t>(tokens_per_row, 1)});
-  return buffers_.size() - 1;
-}
-
-StateBufferId StateDeclaration::Whole(const RegionShape& shape) {
-  CheckShape(shape);
-  buffers_.push_back({.kind = StateKind::kWhole, .shape = shape});
-  return buffers_.size() - 1;
-}
-
-StateBufferId StateDeclaration::Fixed(std::size_t bytes) {
-  buffers_.push_back(
-      {.kind = StateKind::kFixed,
-       .shape = {.row_bytes = std::max<std::size_t>(bytes, 1), .rows = 1}});
-  return buffers_.size() - 1;
-}
-
-bool StateDeclaration::has_context() const noexcept {
-  return std::any_of(buffers_.begin(), buffers_.end(), [](const auto& b) {
-    return b.kind == StateKind::kContext;
-  });
-}
-
-std::size_t StateDeclaration::Bytes(StateBufferId id, StateBytes count) const {
-  const StateBuffer& b = buffers_.at(id);
-  if (b.kind == StateKind::kFixed)
-    return b.shape.row_bytes;
-  return count == StateBytes::kPages ? RegionPageBytes(b.shape, b.shape.rows)
-                                     : RegionSpanBytes(b.shape);
-}
-
-std::size_t StateDeclaration::Bytes(StateBytes count) const noexcept {
-  std::size_t bytes = 0;
-  for (StateBufferId id = 0; id < buffers_.size(); ++id)
-    bytes += Bytes(id, count);
-  return bytes;
-}
-
-std::size_t StateDeclaration::ContextBytes(StateBytes count) const noexcept {
-  std::size_t bytes = 0;
-  for (StateBufferId id = 0; id < buffers_.size(); ++id) {
-    if (buffers_[id].kind == StateKind::kContext)
-      bytes += Bytes(id, count);
+  b.bytes = RegionSpanBytes(s);
+  if (b.kind != StateKind::kFixed && b.bytes > limit - (kPageBytes - 1))
+    throw std::overflow_error(
+        "session state page extent exceeds address space");
+  b.page_bytes =
+      b.kind == StateKind::kFixed ? b.bytes : RegionPageBytes(s, s.rows);
+  const auto bytes = CheckedTotal(size_, b.bytes);
+  const auto pages = CheckedTotal(page_bytes_, b.page_bytes);
+  buffers_.push_back(b);
+  size_ = bytes;
+  page_bytes_ = pages;
+  if (b.kind == StateKind::kContext) {
+    ++context_regions_;
+    context_size_ += b.bytes;
+    context_pages_ += b.page_bytes;
   }
-  return bytes;
+  return buffers_.size() - 1;
 }
 
 }  // namespace gufo::mem

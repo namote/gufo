@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "src/models/inkling2/config.hpp"
+#include "src/models/inkling2/dspark_shape.hpp"
 #include "src/models/inkling2/kvarn_layout.hpp"
 
 namespace gufo::mem {
@@ -49,9 +50,6 @@ class Engine;
 class SessionHooks;
 
 inline constexpr std::size_t kVisits = 48;
-inline constexpr std::size_t kKvRowBytes = 1024 * 2;  // one K or V row, f16
-inline constexpr std::size_t kConvBytesPerVisit =
-    6656 * 3 * 4;  // F32 [6656][3]
 inline constexpr std::size_t kConvBytes = kVisits * kConvBytesPerVisit;
 inline constexpr cache::Rows kRowsPerChunk = 256;
 inline constexpr cache::Rows kWindowRows = 1024;
@@ -83,8 +81,6 @@ void ForEachRowPiece(cache::Rows first, cache::Rows end, std::size_t rows,
   return kind == cache::ComponentKind::kAppendRows;
 }
 /// Drafter layers after the 48 target visits: visit kVisits + l.
-inline constexpr std::uint32_t kDraftLayers = 3;
-inline constexpr std::size_t kDraftFBytes = 2304 * 4;  // Markov vector, F32
 
 enum class Part : std::uint8_t {
   kMeta,
@@ -201,7 +197,6 @@ public:
   [[nodiscard]] static std::size_t Position(const Session&);
   [[nodiscard]] static bool Global(const Session&, std::uint32_t visit);
   [[nodiscard]] static bool HasLogits(const Session&);
-  static void LogitsOut(const Session&, std::byte* dst, std::size_t bytes);
   static void RowsOut(const Session&, std::uint32_t visit, bool value,
                       cache::Rows first, cache::Rows end, std::byte* dst);
   static void RowsIn(Session&, std::uint32_t visit, bool value,
@@ -218,8 +213,8 @@ public:
   static void SetHooks(Session&, SessionHooks*);
   /// The KVarN tail of the global visits (session_rows.cpp); the reset tail
   /// for an fp16 session.
-  [[nodiscard]] static hip::KvarnTail KvarnTailOf(const Session&);
-  static void SetKvarnTail(Session&, const hip::KvarnTail& tail);
+  [[nodiscard]] static ::gufo::hip::KvarnTail KvarnTailOf(const Session&);
+  static void SetKvarnTail(Session&, const ::gufo::hip::KvarnTail& tail);
   /// Record rows [first, end) of a global visit through its region (park
   /// addresses), `end - first` groups of KvarnFormat::group_bytes.
   static void KvarnRecordsOut(const Session&, std::uint32_t visit,

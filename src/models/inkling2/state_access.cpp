@@ -38,16 +38,6 @@ void Settle(hipError_t submitted, const char* what) {
 }
 }  // namespace
 
-void SessionStateAccess::LogitsOut(const Session& s, std::byte* dst,
-                                   std::size_t bytes) {
-  (void)s.logits();  // copies device-held logits
-  if (s.logits_.size() * 4 != bytes) {
-    std::memset(dst, 0, bytes);
-    return;
-  }
-  std::memcpy(dst, s.logits_.data(), bytes);
-}
-
 void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
                                  bool value, cache::Rows first, cache::Rows end,
                                  std::byte* dst) {

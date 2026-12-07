@@ -21,6 +21,8 @@
 #include <string>
 
 #include "src/core/adapt/projection_terms.hpp"
+#include "src/core/hip/detail/hip_graph_decode_executor.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
@@ -73,30 +75,12 @@ void Check(hipError_t e, const char* what) {
                              hipGetErrorString(e));
 }
 
-/// Device memory only: weights and scratch are read by every step, and a
-/// managed fallback would put them in host RAM on Windows (separate from the
-/// GPU's carve-out) without saying so.
-void* AllocDevice(std::size_t bytes, const char* what) {
-  void* p = nullptr;
-  const hipError_t e = hipMalloc(&p, std::max<std::size_t>(bytes, 1));
-  if (e != hipSuccess || p == nullptr) {
-    (void)hipGetLastError();
-    throw std::runtime_error(
-        std::string("inkling2: cannot allocate ") + what + " (" +
-        std::to_string(bytes) +
-        " bytes of device memory): " + hipGetErrorString(e));
-  }
-  return p;
-}
+using DeviceStorage = core::hip::DeviceBuffer<>;
 
 /// Device copies of every tensor of the GGUF, found again from the host pointer
 /// of a bound TensorRef.
 class DeviceWeights {
 public:
-  ~DeviceWeights() {
-    for (auto& r : regions_)
-      (void)hipFree(r.dev);
-  }
   /// Reads the file through hip::WeightUpload, which streams it to the device
   /// without faulting the mapping: a copy through the mapping keeps the whole
   /// file resident in the process (on Windows in its working set), which the
@@ -107,9 +91,7 @@ public:
     for (const auto& v : weights.widened) {  // F32 copies of BF16 small tensors
                                              // (not in the file mapping)
       const std::size_t bytes = v->size() * sizeof(float);
-      void* dev = AllocDevice(bytes, "widened weights");
-      regions_.push_back(
-          {reinterpret_cast<std::uintptr_t>(v->data()), bytes, dev});
+      void* dev = Add(v->data(), bytes);
       Check(hipMemcpy(dev, v->data(), bytes, hipMemcpyHostToDevice),
             "weight upload");
       sum += bytes;
@@ -132,8 +114,7 @@ public:
         const std::uint64_t blocks = t->Elements() / 32;
         if (t->size_bytes != blocks * 34 || !quantized.insert(a).second)
           throw std::runtime_error("inkling2: bad Q8_0 dense retyping");
-        void* dev = AllocDevice(t->size_bytes, "Q8_0 dense weights");
-        regions_.push_back({a, t->size_bytes, dev});
+        void* dev = Add(t->data, t->size_bytes);
         stage.resize(std::min(blocks, kSliceBlocks) * 34);
         const auto* src = static_cast<const std::uint16_t*>(t->data);
         for (std::uint64_t b0 = 0; b0 < blocks; b0 += kSliceBlocks) {
@@ -158,13 +139,11 @@ public:
         continue;
       void* dev = nullptr;
       try {
-        dev = AllocDevice(t.size_bytes, std::string(t.name).c_str());
+        dev = Add(t.data, t.size_bytes);
       } catch (...) {
         (void)upload->Finish(&error);  // queued copies still target regions_
         throw;
       }
-      regions_.push_back(
-          {reinterpret_cast<std::uintptr_t>(t.data), t.size_bytes, dev});
       sum += t.size_bytes;
       if (!upload->CopyMapped(t.data, t.size_bytes, dev, &error)) {
         ok = false;
@@ -186,18 +165,24 @@ public:
     if (it == regions_.begin())
       throw std::runtime_error("inkling2: tensor not uploaded");
     --it;
-    if (a + t.size_bytes > it->base + it->size)
+    const auto offset = a - it->base;
+    if (offset > it->data.bytes() || t.size_bytes > it->data.bytes() - offset)
       throw std::runtime_error("inkling2: tensor not uploaded");
-    return static_cast<const char*>(it->dev) + (a - it->base);
+    return it->data.get() + offset;
   }
 
 private:
   struct Region {
     std::uintptr_t base;
-    std::size_t size;
-    void* dev;
+    DeviceStorage data;
   };
   std::vector<Region> regions_;
+  void* Add(const void* source, size_t bytes) {
+    return regions_
+        .emplace_back(
+            Region{reinterpret_cast<uintptr_t>(source), DeviceStorage(bytes)})
+        .data.get();
+  }
 };
 
 }  // namespace
@@ -247,9 +232,8 @@ struct Engine::Impl {
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
     const auto bytes =
         static_cast<std::size_t>(U) * Drafter::kFeatureFloats * sizeof(float);
-    auto* p = static_cast<float*>(AllocDevice(bytes, "prefill draft features"));
-    return prefill_features.emplace_back(
-        std::shared_ptr<float>(p, [](float* q) { (void)hipFree(q); }));
+    auto buffer = std::make_shared<DeviceStorage>(bytes);
+    return prefill_features.emplace_back(buffer, buffer->As<float>());
   }
   struct UbatchCheckpoint {
     std::size_t index = 0;
@@ -277,11 +261,11 @@ struct Engine::Impl {
   __half* kvarn_staging = nullptr;
   // The FP16 K and V of one visit's prefix while a prompt chunk attends to
   // it: [rows][1024] each, grown on demand.
-  void* kvarn_ws = nullptr;
+  DeviceStorage kvarn_ws;
   std::size_t kvarn_ws_rows = 0;
-  __half* KvarnWsK() const { return static_cast<__half*>(kvarn_ws); }
+  __half* KvarnWsK() const { return kvarn_ws.As<__half>(); }
   __half* KvarnWsV() const {
-    return static_cast<__half*>(kvarn_ws) + kvarn_ws_rows * kKV;
+    return kvarn_ws.As<__half>() + kvarn_ws_rows * kKV;
   }
   void EnsureKvarnWorkspace(std::size_t rows) {
     if (rows <= kvarn_ws_rows)
@@ -289,13 +273,10 @@ struct Engine::Impl {
     // Whole ubatches, so a growing prompt reallocates once per ubatch.
     const std::size_t grown = (rows + static_cast<std::size_t>(U) - 1) / U * U;
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    if (kvarn_ws != nullptr) {
+    if (kvarn_ws.get())
       Check(hipStreamSynchronize(s), "kvarn workspace sync");
-      Check(hipFree(kvarn_ws), "kvarn workspace free");
-      kvarn_ws = nullptr;
-      kvarn_ws_rows = 0;
-    }
-    kvarn_ws = AllocDevice(grown * kKV * 2 * sizeof(__half), "KVarN workspace");
+    kvarn_ws_rows = 0;
+    kvarn_ws.Reset(grown * kKV * 2 * sizeof(__half));
     kvarn_ws_rows = grown;
   }
 
@@ -309,7 +290,7 @@ struct Engine::Impl {
   }
   const float* msg_inv = nullptr;  // [4][T] inverse RMS of the visit's msgs
   DeviceWeights dw;
-  std::vector<void*> scratch_allocs;
+  std::vector<DeviceStorage> scratch_allocs;
   std::array<float*, 24> msgq{};
   float* msgq_all = nullptr;
 
@@ -647,8 +628,7 @@ struct Engine::Impl {
   void MakeK4(const TensorRef& t) {
     if (t.size_bytes == 0 || k4_of.count(t.data))
       return;
-    void* d = AllocDevice(t.size_bytes / 2, "ctl k4 weights");
-    scratch_allocs.push_back(d);
+    void* d = NewRaw(t.size_bytes / 2);
     fs::CtlWeightsK4(s, DF(t), d, static_cast<int>(t.ne[1]));
     k4_of[t.data] = d;
   }
@@ -658,8 +638,7 @@ struct Engine::Impl {
     if (t.size_bytes == 0 || half_of.count(t.data))
       return;
     const std::size_t n = t.size_bytes / 4;
-    void* d = AllocDevice(n * 2, "f16 weights");
-    scratch_allocs.push_back(d);
+    void* d = NewRaw(n * 2);
     fs::F32ToBf16(s, DF(t), d, n);
     half_of[t.data] = d;
   }
@@ -667,11 +646,13 @@ struct Engine::Impl {
     int context, rows;
     bool verify, multiple, prefetch;
     auto operator<=>(const GraphKey&) const = default;
+    ::gufo::hip::detail::HipGraphCaptureKey Identity() const {
+      const auto modes = (unsigned(verify) << 2) | (unsigned(multiple) << 1) |
+                         unsigned(prefetch);
+      return {unsigned(context), (uint64_t(rows) << 3) | modes};
+    }
   };
-  std::map<GraphKey, hipGraphExec_t> graphs;
-  // Verification steps (one session, consecutive positions): keyed like
-  // `graphs`; the conv kernels read in-step history and capture their inputs.
-  std::map<GraphKey, hipGraphExec_t> vgraphs;
+  std::map<GraphKey, ::gufo::hip::detail::HipGraphDecodeExecutor> graphs;
   bool verify_mode = false;
   // all rows of the verification are one session's (else several sessions'
   // rows, each run through the per-row attention kernel)
@@ -707,8 +688,6 @@ struct Engine::Impl {
   const int* VRows() const {
     return verify_mode ? d_step + 2 * decode_rows : nullptr;
   }
-  std::set<GraphKey> failed_graphs;  // keys whose capture failed: those steps
-                                     // run eagerly, no retry
   float *d_cur, *d_prelude, *d_bankout, *d_msgs, *d_mixed, *d_ctl, *d_in,
       *d_g64, *d_proj, *d_sink, *d_dyn, *d_ob, *d_ao, *d_h, *d_mixf, *d_hn,
       *d_moe, *d_rlog, *d_wts8, *d_act8, *d_ws_o, *d_ws_m, *d_ws_l;
@@ -875,39 +854,22 @@ struct Engine::Impl {
   }
   // ---- end layered prefill ----
 
-  float* NewBuf(std::size_t floats) {
-    auto* p = static_cast<float*>(AllocDevice(floats * 4, "scratch"));
-    scratch_allocs.push_back(p);
-    return p;
+  void* NewRaw(size_t bytes) {
+    return scratch_allocs.emplace_back(std::max<size_t>(bytes, 1)).data();
   }
-  void* NewRaw(std::size_t bytes) {
-    void* p = AllocDevice(bytes, "scratch");
-    scratch_allocs.push_back(p);
-    return p;
+  float* NewBuf(size_t count) {
+    return static_cast<float*>(NewRaw(count * sizeof(float)));
   }
-  int* NewInts(std::size_t n) {
-    auto* p = static_cast<int*>(AllocDevice(n * 4, "scratch"));
-    scratch_allocs.push_back(p);
-    return p;
+  int* NewInts(size_t count) {
+    return static_cast<int*>(NewRaw(count * sizeof(int)));
   }
 
   /// Destroys every captured decode and verification graph; later steps
   /// capture them again.
-  void DropGraphs() {
-    for (auto& g : graphs)
-      (void)hipGraphExecDestroy(g.second);
-    graphs.clear();
-    for (auto& g : vgraphs)
-      (void)hipGraphExecDestroy(g.second);
-    vgraphs.clear();
-    failed_graphs.clear();
-  }
+  void DropGraphs() { graphs.clear(); }
 
   ~Impl() {
-    for (auto& g : graphs)
-      (void)hipGraphExecDestroy(g.second);
-    for (auto& g : vgraphs)
-      (void)hipGraphExecDestroy(g.second);
+    DropGraphs();
     // drain copies into the pinned buffers (a step that threw before its
     // sync) before host_pinned releases them below
     for (hipStream_t st : {ds, ps, dps})
@@ -930,10 +892,6 @@ struct Engine::Impl {
     for (hipEvent_t e : {ev_visit[0], ev_visit[1]})
       if (e)
         (void)hipEventDestroy(e);
-    for (void* p : scratch_allocs)
-      (void)hipFree(p);
-    if (kvarn_ws != nullptr)
-      (void)hipFree(kvarn_ws);
   }
 
   void Init(Engine* e) {
@@ -1177,11 +1135,8 @@ struct Engine::Impl {
           "pinned");
     d_ls_temp = NewBuf(B);
     d_ls_minp = NewBuf(B);
-    d_ls_u = static_cast<double*>(AllocDevice(B * sizeof(double), "ls u"));
-    scratch_allocs.push_back(d_ls_u);
-    d_ls_ws =
-        static_cast<double*>(AllocDevice(B * 129 * sizeof(double), "ls ws"));
-    scratch_allocs.push_back(d_ls_ws);
+    d_ls_u = static_cast<double*>(NewRaw(B * sizeof(double)));
+    d_ls_ws = static_cast<double*>(NewRaw(B * 129 * sizeof(double)));
     d_ls_out = NewInts(B);
     Check(host_pinned.Allocate(&h_ls_temp, B * sizeof(float)), "pinned");
     Check(host_pinned.Allocate(&h_ls_minp, B * sizeof(float)), "pinned");
@@ -1189,9 +1144,7 @@ struct Engine::Impl {
     Check(host_pinned.Allocate(&h_ls_out, B * sizeof(int)), "pinned");
     d_counter = reinterpret_cast<unsigned*>(NewInts(B));
     Check(hipMemset(d_counter, 0, B * 4), "counter");
-    d_tbl = static_cast<fs::SlotEntry*>(
-        AllocDevice(B * 48 * sizeof(fs::SlotEntry), "slot table"));
-    scratch_allocs.push_back(d_tbl);
+    d_tbl = static_cast<fs::SlotEntry*>(NewRaw(B * 48 * sizeof(fs::SlotEntry)));
     const int ff = static_cast<int>(cfg->n_ff_expert);
     const fs::DecodePlan plan = PlanOf(*w);
     for (std::uint32_t il = 0; il < 24; ++il) {
@@ -1207,8 +1160,7 @@ struct Engine::Impl {
         if (*matrices[j])
           f.dense[j].Bind(*matrices[j], D(*matrices[j]));
       // relative bias table: F32 [1024][16] -> f16 on device
-      f.bt = AllocDevice(1024 * 16 * 2, "bias table");
-      scratch_allocs.push_back(f.bt);
+      f.bt = NewRaw(1024 * 16 * 2);
       fs::CvtF16(s, DF(L.attn_rel_bias), f.bt, 1024 * 16);
     }
     {
@@ -1243,9 +1195,7 @@ struct Engine::Impl {
       if (!f.tiny)
         continue;
       auto make = [&](const TensorRef& t, int rows) {
-        auto* d = static_cast<float*>(
-            AllocDevice(64 * 2304 * sizeof(float), "padded weights"));
-        scratch_allocs.push_back(d);
+        auto* d = static_cast<float*>(NewRaw(64 * 2304 * sizeof(float)));
         fs::PadRowsToF32(s, D(t), static_cast<int>(t.type), rows, 64, 2304, d);
         return d;
       };
@@ -2437,59 +2387,43 @@ struct Engine::Impl {
           "inkling2: decode family rejected its prepared geometry");
   }
 
-  static int BucketCtx(int pos) {
-    int c = 2048;
+  template<class Size>
+  static Size BucketCtx(Size pos) {
+    Size c = 2048;
     while (c < pos + 1)
       c *= 2;
     return c;
   }
 
   /// Captures the decode step of the current `nb` and `ctx` into a graph.
-  /// Returns graphs.end() when the capture was invalidated: the cache adapter
-  /// issues hipMemcpy on the legacy stream from other threads without the
-  /// engine mutex, and the runtime can refuse such a copy while a capture is
-  /// open even in thread-local mode.
-  std::map<GraphKey, hipGraphExec_t>::iterator CaptureGraph(int ctx,
-                                                            GraphKey key) {
-    auto& map = verify_mode ? vgraphs : graphs;
-    // Exclusive: no cache or vision thread may issue a device call while the
-    // capture is open.
-    const std::unique_lock<std::shared_mutex> gate(CaptureGate());
-    if (hipStreamBeginCapture(ds, hipStreamCaptureModeThreadLocal) !=
-        hipSuccess) {
-      (void)hipGetLastError();
-      if (failed_graphs.insert(key).second)
-        std::fprintf(
-            stderr,
-            "inkling2: decode graph capture could not start for context bucket "
-            "%d, width %d; those steps run without a graph\n",
-            ctx, key.rows);
-      return map.end();
+  void RunDecodeGraph(GraphKey key) {
+    if (decode_sessions.empty()) {
+      auto [it, inserted] = graphs.try_emplace(key);
+      auto& graph = it->second;
+      if (inserted) {
+        // Checkpoint and vision copies must wait during capture. The cached
+        // empty entry makes failed captures use the eager plan thereafter.
+        const std::unique_lock gate(CaptureGate());
+        try {
+          (void)graph.TryCapture(ds, key.Identity(),
+                                 [&] { RunDecodePlan(key.context); });
+        } catch (const std::exception&) {
+          // A capture can reject a launch which is legal on the eager stream.
+        }
+        (void)hipGetLastError();
+        if (!graph.IsCaptured())
+          std::fprintf(stderr,
+                       "inkling2: decode graph capture failed for context "
+                       "bucket %d, width %d; those steps run without a graph\n",
+                       key.context, key.rows);
+      }
+      if (graph.IsCaptured()) {
+        if (!graph.Launch(ds, key.Identity()))
+          throw std::runtime_error("inkling2: graph launch failed");
+        return;
+      }
     }
-    bool ok = true;
-    try {
-      RunDecodePlan(ctx);
-    } catch (const std::exception&) {
-      ok = false;
-    }
-    hipGraph_t g = nullptr;
-    if (hipStreamEndCapture(ds, &g) != hipSuccess || g == nullptr)
-      ok = false;
-    hipGraphExec_t ex = nullptr;
-    if (ok && hipGraphInstantiateWithFlags(&ex, g, 0) != hipSuccess)
-      ok = false;
-    if (g)
-      (void)hipGraphDestroy(g);
-    (void)hipGetLastError();
-    if (!ok) {
-      if (failed_graphs.insert(key).second)
-        std::fprintf(stderr,
-                     "inkling2: decode graph capture failed for context bucket "
-                     "%d, width %d; those steps run without a graph\n",
-                     ctx, key.rows);
-      return map.end();
-    }
-    return map.emplace(key, ex).first;
+    RunDecodePlan(key.context);
   }
 
   /// All 48 visits can run through the batched fast kernels (needed for nb >
@@ -2606,17 +2540,7 @@ struct Engine::Impl {
     const auto ctx = BucketCtx(maxpos);
     const GraphKey key{ctx, n, verifying, verifying && groups > 1,
                        decode_prefetch};
-    auto& cache = verifying ? vgraphs : graphs;
-    auto it = cache.end();
-    if (decode_sessions.empty()) {
-      it = cache.find(key);
-      if (it == cache.end() && !failed_graphs.contains(key))
-        it = CaptureGraph(ctx, key);
-    }
-    if (it == cache.end())
-      RunDecodePlan(ctx);
-    else
-      Check(hipGraphLaunch(it->second, ds), "graph launch");
+    RunDecodeGraph(key);
     return n;
   }
   struct RowOutput {
@@ -3282,10 +3206,7 @@ void Engine::CalibrateDecodePrefetch() {
   // winning short-context graph stays ready.
   I.decode_prefetch = best[1] < best[0];
   const Impl::GraphKey lose_key{2048, 1, false, false, !I.decode_prefetch};
-  if (auto it = I.graphs.find(lose_key); it != I.graphs.end()) {
-    (void)hipGraphExecDestroy(it->second);
-    I.graphs.erase(it);
-  }
+  I.graphs.erase(lose_key);
   std::fprintf(stderr,
                "inkling2: decode weight prefetch %s (step %.2f ms with it, "
                "%.2f ms without)\n",
@@ -3295,48 +3216,33 @@ void Engine::CalibrateDecodePrefetch() {
 Engine::StateLayout Engine::DeclareState() const {
   StateLayout layout;
   auto& state = layout.state;
-  const std::size_t kv_row = static_cast<std::size_t>(kKV) * 2;  // f16
-  const std::size_t ring = 1024 + ubatch_;
-  for (int i = 0; i < 48; ++i) {
-    const int phys = i < 24 ? i : 6 + (i - 24) % 12;
-    if (weights_.config.global_layer[phys] && IsKvarn(kv_)) {
-      // KVarN: the FP16 planes (sink and tail ring) and the records, backed
-      // in 1 KiB sub-rows as groups end (kvarn_layout.hpp).
-      layout.k[i] = state.Fixed(kKvarnPlaneBytes);
-      layout.v[i] = state.Fixed(kKvarnPlaneBytes);
-      layout.rec[i] = state.Context(
-          {.row_bytes = kKvarnSubRowBytes,
-           .rows = KvarnRegionSubRows(kvarn_, capacities_.context)});
-    } else if (weights_.config.global_layer[phys]) {
-      // Global visits keep every position: rows backed as they are written.
-      layout.k[i] =
-          state.Context({.row_bytes = kv_row, .rows = capacities_.context});
-      layout.v[i] =
-          state.Context({.row_bytes = kv_row, .rows = capacities_.context});
+  const mem::RegionShape kv_rows{kKvRowBytes, capacities_.context};
+  auto kv_buffer = [&](bool global) {
+    return global ? state.Context(kv_rows)
+                  : state.Fixed(kKvRowBytes * ring_rows());
+  };
+  for (unsigned v = 0; v < layout.k.size(); ++v) {
+    const bool global = config().global_layer[config().PhysOfSlot(v)];
+    if (global && IsKvarn(kv_)) {
+      layout.k[v] = state.Fixed(kKvarnPlaneBytes);
+      layout.v[v] = state.Fixed(kKvarnPlaneBytes);
+      layout.rec[v] = state.Context(
+          {kKvarnSubRowBytes, KvarnRegionSubRows(kvarn_, capacities_.context)});
     } else {
-      // Window visits keep a ring of window + one ubatch rows.
-      layout.k[i] = state.Fixed(kv_row * ring);
-      layout.v[i] = state.Fixed(kv_row * ring);
+      layout.k[v] = kv_buffer(global);
+      layout.v[v] = kv_buffer(global);
     }
-    layout.conv[i] =
-        state.Fixed(static_cast<std::size_t>(kConvChannels) * 3 * 4);
+    layout.conv[v] = state.Fixed(kConvBytesPerVisit);
   }
-  layout.table = state.Fixed(48 * sizeof(fs::SlotEntry));
-  layout.logits =
-      state.Fixed(static_cast<std::size_t>(weights_.config.n_vocab_text) * 4);
-  if (impl_ != nullptr && impl_->dsp) {
-    for (int l = 0; l < 3; ++l) {
-      if (Drafter::WindowLayer(l)) {
-        layout.dk[l] = state.Fixed(kv_row * ring);
-        layout.dv[l] = state.Fixed(kv_row * ring);
-      } else {
-        layout.dk[l] =
-            state.Context({.row_bytes = kv_row, .rows = capacities_.context});
-        layout.dv[l] =
-            state.Context({.row_bytes = kv_row, .rows = capacities_.context});
-      }
+  layout.table = state.Fixed(layout.k.size() * sizeof(fs::SlotEntry));
+  layout.logits = state.Fixed(size_t(config().n_vocab_text) * sizeof(float));
+  if (impl_ && has_drafter()) {
+    for (unsigned l = 0; l < layout.dk.size(); ++l) {
+      const bool global = !Drafter::WindowLayer(l);
+      layout.dk[l] = kv_buffer(global);
+      layout.dv[l] = kv_buffer(global);
     }
-    layout.df = state.Fixed(2304 * 4);
+    layout.df = state.Fixed(kDraftFBytes);
   }
   return layout;
 }
@@ -3356,10 +3262,7 @@ bool Engine::demand_mapped() const {
 }
 
 std::size_t Engine::context_regions() const {
-  std::size_t n = 0;
-  for (const auto& b : DeclareState().state.buffers())
-    n += b.kind == mem::StateKind::kContext ? 1 : 0;
-  return n;
+  return DeclareState().state.context_regions();
 }
 
 std::size_t Engine::context_pages() const {
@@ -3378,7 +3281,7 @@ std::size_t Engine::pages_per_block() const {
   // layer) take a page per 1,024 rows of the block.
   std::size_t records = 0, rows = 0;
   for (int i = 0; i < 48; ++i) {
-    const int phys = i < 24 ? i : 6 + (i - 24) % 12;
+    const auto phys = config().PhysOfSlot(i);
     records += weights_.config.global_layer[phys] ? 1 : 0;
   }
   rows = context_regions() - records;
@@ -3395,12 +3298,12 @@ std::unique_ptr<Session> Engine::NewSession() {
     throw std::runtime_error("inkling2: session state: " + error);
   const auto& state = *s->state_;
   s->bytes_ = state.allocated_bytes();
-  const std::size_t ring = 1024 + ubatch_;
+  const std::size_t ring = ring_rows();
   fs::SlotEntry host[48];
   s->kv_ = kv_;
   s->kvarn_ = kvarn_;
   for (int i = 0; i < 48; ++i) {
-    const int phys = i < 24 ? i : 6 + (i - 24) % 12;
+    const auto phys = config().PhysOfSlot(i);
     auto& sl = s->slots_[i];
     sl.global = weights_.config.global_layer[phys];
     sl.rows = sl.global ? capacities_.context : ring;
@@ -3469,28 +3372,41 @@ bool Engine::batch_capable() const {
   return impl_->BatchCapable();
 }
 
-void Engine::DecodeBatch(std::span<Session* const> sessions,
-                         std::span<const std::int32_t> tokens) {
+void Session::PrepareAppend(std::size_t count, bool prefill) {
+  const auto end = pos_ + count;
+  if (hooks_)
+    hooks_->BeforeWrite(pos_, end);
+  BackRows(pos_, end, prefill);
+}
+
+void Engine::CheckTokens(std::span<const std::int32_t> tokens) const {
+  for (const auto token : tokens)
+    if (token < 0 ||
+        static_cast<std::uint32_t>(token) >= weights_.config.n_vocab_text)
+      throw std::runtime_error("inkling2: token id out of range");
+}
+
+void Engine::PrepareDecode(std::span<Session* const> sessions,
+                           std::span<const std::int32_t> tokens) {
   if (sessions.size() != tokens.size() || sessions.size() > capacities_.batch)
     throw std::runtime_error("inkling2: bad decode batch");
-  const std::lock_guard lock(mutex_);
-  for (std::size_t i = 0; i < sessions.size(); ++i) {
-    Session& s = *sessions[i];
-    for (std::size_t j = 0; j < i; ++j)
-      if (sessions[j] == &s)
-        throw std::runtime_error("inkling2: duplicate session in decode batch");
-    if (s.pos_ + 1 > capacities_.context)
+  CheckTokens(tokens);
+  for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+    if (!*it)
+      throw std::runtime_error("inkling2: missing session in decode batch");
+    if (std::find(sessions.begin(), it, *it) != it)
+      throw std::runtime_error("inkling2: duplicate session in decode batch");
+    if ((*it)->pos_ >= capacities_.context)
       throw std::runtime_error("inkling2: context exhausted");
-    if (tokens[i] < 0 ||
-        static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
-      throw std::runtime_error("inkling2: token id out of range");
   }
-  for (std::size_t i = 0; i < sessions.size(); ++i) {
-    Session& s = *sessions[i];
-    if (s.hooks_ != nullptr)
-      s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-    s.BackRows(s.pos_, s.pos_ + 1, false);
-  }
+  for (Session* session : sessions)
+    session->PrepareAppend(1);
+}
+
+void Engine::DecodeBatch(std::span<Session* const> sessions,
+                         std::span<const std::int32_t> tokens) {
+  const std::lock_guard lock(mutex_);
+  PrepareDecode(sessions, tokens);
   if (sessions.size() >= 2 && batch_capable()) {
     std::vector<std::vector<float>*> outs(sessions.size());
     for (std::size_t i = 0; i < sessions.size(); ++i)
@@ -3509,29 +3425,11 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
                              std::span<const float>* rows, std::int32_t* argmax,
                              std::span<const LinearSample> linear,
                              std::int32_t* sampled) {
-  if (!batch_capable() || sessions.empty() ||
-      sessions.size() != tokens.size() || host.size() != sessions.size() ||
-      sessions.size() > capacities_.batch ||
+  if (!batch_capable() || sessions.empty() || host.size() != sessions.size() ||
       (!linear.empty() && linear.size() != sessions.size()))
     throw std::runtime_error("inkling2: bad decode batch");
   const std::lock_guard lock(mutex_);
-  for (std::size_t i = 0; i < sessions.size(); ++i) {
-    Session& s = *sessions[i];
-    for (std::size_t j = 0; j < i; ++j)
-      if (sessions[j] == &s)
-        throw std::runtime_error("inkling2: duplicate session in decode batch");
-    if (s.pos_ + 1 > capacities_.context)
-      throw std::runtime_error("inkling2: context exhausted");
-    if (tokens[i] < 0 ||
-        static_cast<std::uint32_t>(tokens[i]) >= weights_.config.n_vocab_text)
-      throw std::runtime_error("inkling2: token id out of range");
-  }
-  for (std::size_t i = 0; i < sessions.size(); ++i) {
-    Session& s = *sessions[i];
-    if (s.hooks_ != nullptr)
-      s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-    s.BackRows(s.pos_, s.pos_ + 1, false);
-  }
+  PrepareDecode(sessions, tokens);
   std::vector<std::vector<float>*> outs(sessions.size());
   impl_->DecodeN(sessions.data(), tokens.data(), outs.data(),
                  static_cast<int>(sessions.size()), argmax, host.data(), linear,
@@ -3543,15 +3441,9 @@ void Engine::DecodeBatchRows(std::span<Session* const> sessions,
 std::size_t Engine::VerifyRows(const Session& s) const {
   if (!batch_capable())
     return 1;
-  const auto bucket = [](std::size_t pos) {
-    std::size_t c = 2048;
-    while (c < pos + 1)
-      c *= 2;
-    return c;
-  };
   std::size_t n = 1;
   while (n < kMaxVerifyRows && s.pos_ + n < capacities_.context &&
-         bucket(s.pos_ + n) == bucket(s.pos_))
+         Impl::BucketCtx(s.pos_ + n) == Impl::BucketCtx(s.pos_))
     ++n;
   return n;
 }
@@ -3590,16 +3482,12 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
       total > (sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows) ||
       (!linear.empty() && linear.size() != total))
     throw std::runtime_error("inkling2: bad verification width");
-  for (auto t : tokens)
-    if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)
-      throw std::runtime_error("inkling2: token id out of range");
+  CheckTokens(tokens);
   int cnt[kMaxVerifyRows] = {};
   std::size_t row0 = 0;
   for (std::size_t g = 0; g < sessions.size(); ++g) {
     Session& s = *sessions[g];
-    if (s.hooks_ != nullptr)
-      s.hooks_->BeforeWrite(s.pos_, s.pos_ + counts[g]);
-    s.BackRows(s.pos_, s.pos_ + counts[g], false);
+    s.PrepareAppend(counts[g]);
     cnt[g] = static_cast<int>(counts[g]);
     s.verify_rows_ = counts[g];
     s.verify_row0_ = row0;
@@ -3788,10 +3676,7 @@ bool Engine::AttachLoras(std::span<const adapt::LoraSpec> specs,
       I.main_terms = {};
       I.decode_terms = {};
       I.lora.reset();
-      while (I.scratch_allocs.size() > scratch_begin) {
-        (void)hipFree(I.scratch_allocs.back());
-        I.scratch_allocs.pop_back();
-      }
+      I.scratch_allocs.resize(scratch_begin);
       throw;
     }
     I.lora->DescribeCapacity(capacities_);
@@ -3871,16 +3756,16 @@ bool Engine::DraftReady(const Session& s) const {
 int Engine::Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
                     float* confidence, const Drafter::More& more,
                     const Drafter::Coupled* coupled) {
-  const std::lock_guard lock(mutex_);
-  if (!DraftReady(s))
-    throw std::runtime_error("inkling2: no draft context at this position");
-  if (anchor < 0 ||
-      static_cast<std::uint32_t>(anchor) >= weights_.config.n_vocab_text)
-    throw std::runtime_error("inkling2: token id out of range");
-  const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-  impl_->draft_sessions[0] = &s;
-  return impl_->dsp->Propose(impl_->ds, s.draft_, anchor, s.pos_, n, out,
-                             confidence, more, coupled);
+  ProposeRequest request{
+      .session = &s,
+      .anchor = anchor,
+      .n = n,
+      .out = out,
+      .confidence = confidence,
+      .more = more ? Drafter::More(std::cref(more)) : Drafter::More{},
+      .coupled = coupled};
+  ProposeBatch({&request, 1});
+  return request.done;
 }
 
 void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
@@ -3917,30 +3802,15 @@ void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
 
 void Engine::Step(Session& s, std::int32_t token, std::int32_t* argmax) {
   const std::lock_guard lock(mutex_);
-  if (s.pos_ + 1 > capacities_.context)
-    throw std::runtime_error("inkling2: context exhausted");
-  if (token < 0 ||
-      static_cast<std::uint32_t>(token) >= weights_.config.n_vocab_text)
-    throw std::runtime_error("inkling2: token id out of range");
-  if (s.hooks_ != nullptr)
-    s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-  s.BackRows(s.pos_, s.pos_ + 1, false);
   Session* sp = &s;
+  PrepareDecode({&sp, 1}, {&token, 1});
   std::vector<float>* none = nullptr;
   impl_->DecodeN(&sp, &token, &none, 1, argmax);
 }
 
 void Engine::Decode(Session& s, std::int32_t token) {
-  const std::lock_guard lock(mutex_);
-  if (s.pos_ + 1 > capacities_.context)
-    throw std::runtime_error("inkling2: context exhausted");
-  if (token < 0 ||
-      static_cast<std::uint32_t>(token) >= weights_.config.n_vocab_text)
-    throw std::runtime_error("inkling2: token id out of range");
-  if (s.hooks_ != nullptr)
-    s.hooks_->BeforeWrite(s.pos_, s.pos_ + 1);
-  s.BackRows(s.pos_, s.pos_ + 1, false);
-  impl_->Decode(s, token, &s.logits_);
+  Session* session = &s;
+  DecodeBatch({&session, 1}, {&token, 1});
 }
 
 void Engine::ReserveYieldSpill() {
@@ -3987,9 +3857,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   std::unique_lock<std::mutex> lock(mutex_);
   if (s.pos_ + tokens.size() > capacities_.context)
     throw std::runtime_error("inkling2: context exhausted");
-  for (auto t : tokens)
-    if (t < 0 || static_cast<std::uint32_t>(t) >= weights_.config.n_vocab_text)
-      throw std::runtime_error("inkling2: token id out of range");
+  CheckTokens(tokens);
   if (!checkpoints.empty()) {
     if (!on_checkpoint || checkpoints.size() > kMaxPassCheckpoints)
       throw std::invalid_argument("inkling2: invalid in-pass checkpoints");
@@ -4095,16 +3963,10 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
         }
       }
     }
-    if (s.hooks_ != nullptr)
-      s.hooks_->BeforeWrite(s.pos_, s.pos_ + n);
-    s.BackRows(s.pos_, s.pos_ + n, true);
+    s.PrepareAppend(n, true);
     // Record drafter first position after gap-restart check for this ubatch.
     const std::size_t draft_first =
-        programs->drafter
-            ? ((u_start > s.draft_.valid || u_start < s.draft_.first)
-                   ? u_start
-                   : s.draft_.first)
-            : 0;
+        programs->drafter ? s.draft_.PrefixAt(u_start) : 0;
     impl_->ubatch_cps = u_cps.empty() ? nullptr : &u_cps;
     impl_->Ubatch(*programs, inputs, s, tokens.subspan(done, n),
                   static_cast<int>(done), done + n == tokens.size(), sink, yr);

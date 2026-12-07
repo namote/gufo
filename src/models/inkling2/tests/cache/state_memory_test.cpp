@@ -11,8 +11,10 @@
 //   row-block and default-context arithmetic (state_budget.hpp).
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -400,6 +402,27 @@ void WholeAllocation() {
   std::puts("whole allocation: no pages, no retention");
 }
 
+void DeclarationFootprint() {
+  const auto page = mem::kPageBytes;
+  mem::StateDeclaration plan;
+  CHECK(mem::RegionPageBytes({page, 3, 2, page}, 3) == 4 * page);
+  // The first two segments occupy one page. The third starts on the next.
+  const auto id = plan.Context({1, page / 3, 3, page / 2});
+  CHECK(plan.Bytes(id, mem::StateBytes::kSize) == page + page / 3);
+  CHECK(plan.ContextBytes(mem::StateBytes::kPages) == 2 * page);
+  (void)plan.Whole({4, 1, 2, 2 * page});
+  (void)plan.Fixed(17);
+  CHECK(plan.context_regions() == 1);
+  CHECK(plan.Bytes(mem::StateBytes::kPages) == 4 * page + 17);
+  CHECK(plan.Bytes(mem::StateBytes::kSize) == 3 * page + page / 3 + 21);
+  try {
+    (void)plan.Context({2, std::numeric_limits<std::size_t>::max()});
+    CHECK(false);
+  } catch (const std::overflow_error&) {
+    CHECK(plan.buffers().size() == 3);
+  }
+}
+
 void Arithmetic() {
   // Blocks of 16 pages (Inkling's 16 global streams).
   const auto b = ink::RowBlocksOf(1024 * 16, 100 * 16 + 5, 16);
@@ -480,6 +503,7 @@ int main() {
   RestoreStaging();
   BarrierAndReusedAddresses();
   WholeAllocation();
+  DeclarationFootprint();
   Arithmetic();
   std::puts(g_failed == 0 ? "inkling2 state memory test: OK"
                           : "inkling2 state memory test: FAILED");

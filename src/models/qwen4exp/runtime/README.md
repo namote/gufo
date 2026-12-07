@@ -6,7 +6,7 @@ model) and its `Session`s. The implementation is split by stage:
 | File | Contents |
 | --- | --- |
 | `device_model.{hpp,cpp}` | Uploads GGUF or EXL3 weights to the GPU |
-| `blaslt.{hpp,cpp}` | hipBLASLt plans for dense 16-bit projections |
+| [Shared BLASLt cache](../../../core/hip/blaslt_cache.hpp) | hipBLASLt plans for dense 16-bit projections |
 | `executor.cpp` | Executor and session lifetime, sizing, K/V rows, rollback depth, KVarN planning, side stream, diagnostics |
 | `executor_forward.cpp` | The forward pass: graph capture/replay, per-layer body, speculative commit and rollback |
 | `executor_dense.cpp` | Dense projections: Q8 inputs, GGUF/F16/EXL3 routes, rotated-input slabs |

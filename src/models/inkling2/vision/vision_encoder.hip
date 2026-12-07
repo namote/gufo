@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,8 @@
 #include <thread>
 #include <vector>
 
-#include "mmproj_gguf.hpp"
+#include "src/core/media/image_resize.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/dense_rows.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
@@ -27,7 +29,7 @@
 namespace gufo::models::inkling2::vision {
 namespace {
 
-constexpr int kT_F32 = 0, kT_F16 = 1, kT_Q8 = 8, kT_BF16 = 30;
+using core::GgmlType;
 constexpr int kEmbd = 1024, kHeads = 16, kHeadDim = 64, kFfn = 4096,
               kLayers = 23;
 constexpr int kPosGrid = 32;  // learned position table is 32 x 32
@@ -272,7 +274,8 @@ void RotateTable(hipStream_t s, float2* table, unsigned rows, float theta) {
 
 struct DevLinear {
   const uint8_t* w = nullptr;
-  int type = 0, n = 0, k = 0;
+  GgmlType type{GgmlType::kF32};
+  int n = 0, k = 0;
   size_t rowbytes = 0;
 };
 
@@ -284,29 +287,15 @@ struct DevLayer {
   DevLinear qkv;  // fast mode: Wq | Wk | Wv (q, k, v stay empty)
 };
 
-size_t RowBytesOf(int type, size_t k) {
-  switch (type) {
-    case kT_F32:
-      return k * 4;
-    case kT_F16:
-    case kT_BF16:
-      return k * 2;
-    case kT_Q8:
-      return k / 32 * 34;
-  }
-  return 0;
+bool DenseType(GgmlType type) {
+  return type == GgmlType::kF32 || type == GgmlType::kBF16 ||
+         type == GgmlType::kF16;
 }
 
-float HalfToF(uint16_t h) {
-  const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
-  float v;
-  if (e == 0)
-    v = std::ldexp(float(m), -24);
-  else if (e == 31)
-    v = m ? NAN : INFINITY;
-  else
-    v = std::ldexp(float(m | 1024), int(e) - 25);
-  return s ? -v : v;
+size_t RowBytesOf(GgmlType type, size_t width) {
+  return DenseType(type) || type == GgmlType::kQ8_0
+             ? quant::EncodedSizeBytes(type, width)
+             : 0;
 }
 
 }  // namespace
@@ -381,61 +370,54 @@ struct VisionEncoder::Impl {
     return true;
   }
   // small tensor -> F32 device array (F32/F16/BF16 sources)
-  bool UploadF32(const MmprojTensor* t, uint64_t expect, const float** dev,
-                 std::string* err) {
+  bool UploadF32(const core::GgufTensorInfo* t, uint64_t expect,
+                 const float** dev, std::string* err) {
     if (!t) {
       if (err)
         *err = "missing tensor";
       return false;
     }
-    if (t->nelem() != expect) {
+    if (t->ElementCount() != expect) {
       if (err)
-        *err = "bad shape: " + t->name;
+        *err = "bad shape: " + std::string(t->name);
       return false;
     }
-    std::vector<float> f(expect);
-    for (uint64_t i = 0; i < expect; i++) {
-      if (t->type == kT_F32)
-        std::memcpy(&f[i], t->data + i * 4, 4);
-      else if (t->type == kT_F16) {
-        uint16_t h;
-        std::memcpy(&h, t->data + i * 2, 2);
-        f[i] = HalfToF(h);
-      } else if (t->type == kT_BF16) {
-        uint16_t h;
-        std::memcpy(&h, t->data + i * 2, 2);
-        uint32_t u = uint32_t(h) << 16;
-        std::memcpy(&f[i], &u, 4);
-      } else {
-        if (err)
-          *err = "unsupported small tensor type: " + t->name;
-        return false;
-      }
+    if (!DenseType(t->type)) {
+      if (err)
+        *err = "unsupported small tensor type: " + std::string(t->name);
+      return false;
     }
+    if (t->type == GgmlType::kF32)
+      return Upload(t->data, expect * sizeof(float),
+                    reinterpret_cast<const void**>(dev), err);
+    std::vector<float> f(expect);
+    quant::DecodeRowsF32(t->type, static_cast<const uint8_t*>(t->data),
+                         t->size_bytes, 1, expect, f.data());
     return Upload(f.data(), expect * 4, reinterpret_cast<const void**>(dev),
                   err);
   }
-  bool UploadLinear(const MmprojTensor* t, int n, int k, DevLinear* out,
+  bool UploadLinear(const core::GgufTensorInfo* t, int n, int k, DevLinear* out,
                     std::string* err) {
     if (!t) {
       if (err)
         *err = "missing linear tensor";
       return false;
     }
-    if (t->ne.size() != 2 || t->ne[0] != uint64_t(k) ||
-        t->ne[1] != uint64_t(n)) {
+    if (t->dimensions.size() != 2 || t->dimensions[0] != uint64_t(k) ||
+        t->dimensions[1] != uint64_t(n)) {
       if (err)
-        *err = "bad shape: " + t->name;
+        *err = "bad shape: " + std::string(t->name);
       return false;
     }
-    if (!RowBytesOf(t->type, k) || (t->type == kT_Q8 && k % 32) || k % 16) {
+    if (!RowBytesOf(t->type, k) || (t->type == GgmlType::kQ8_0 && k % 32) ||
+        k % 16) {
       if (err)
-        *err = "unsupported type/shape: " + t->name;
+        *err = "unsupported type/shape: " + std::string(t->name);
       return false;
     }
     const void* d;
     if (exact) {
-      if (!Upload(t->data, t->nbytes, &d, err))
+      if (!Upload(t->data, t->size_bytes, &d, err))
         return false;
       out->w = static_cast<const uint8_t*>(d);
       out->type = t->type;
@@ -453,7 +435,7 @@ struct VisionEncoder::Impl {
     if (!Upload(h.get(), count * 2, &d, err))
       return false;
     out->w = static_cast<const uint8_t*>(d);
-    out->type = kT_F16;
+    out->type = GgmlType::kF16;
     out->n = n;
     out->k = k;
     out->rowbytes = size_t(ldh) * 2;
@@ -461,12 +443,16 @@ struct VisionEncoder::Impl {
   }
   // Rows of t -> f16 rows of h (stride ldh; the ldh - k pad halves are
   // zeroed), split across host threads.
-  static void DequantF16(const MmprojTensor* t, int n, int k, _Float16* h,
-                         int ldh) {
+  static void DequantF16(const core::GgufTensorInfo* t, int n, int k,
+                         _Float16* h, int ldh) {
     auto rows = [&](int r0, int r1) {
+      const auto stride = RowBytesOf(t->type, k);
+      const auto* data = static_cast<const uint8_t*>(t->data);
+      std::vector<float> decoded(k);
       for (int r = r0; r < r1; r++) {
-        DequantRow(t->type, t->data + size_t(r) * RowBytesOf(t->type, k), k,
-                   h + size_t(r) * ldh);
+        quant::DecodeRowsF32(t->type, data + size_t(r) * stride, stride, 1, k,
+                             decoded.data());
+        std::copy(decoded.begin(), decoded.end(), h + size_t(r) * ldh);
         std::fill(h + size_t(r) * ldh + k, h + size_t(r + 1) * ldh,
                   (_Float16)0);
       }
@@ -481,38 +467,17 @@ struct VisionEncoder::Impl {
     for (std::thread& th : pool)
       th.join();
   }
-  static void DequantRow(int type, const uint8_t* row, int k, _Float16* out) {
-    for (int c = 0; c < k; c++) {
-      float v;
-      if (type == kT_F32)
-        std::memcpy(&v, row + size_t(c) * 4, 4);
-      else if (type == kT_F16) {
-        uint16_t u;
-        std::memcpy(&u, row + size_t(c) * 2, 2);
-        v = HalfToF(u);
-      } else if (type == kT_BF16) {
-        uint16_t u;
-        std::memcpy(&u, row + size_t(c) * 2, 2);
-        uint32_t x = uint32_t(u) << 16;
-        std::memcpy(&v, &x, 4);
-      } else {
-        const uint8_t* b = row + size_t(c / 32) * 34;
-        uint16_t u;
-        std::memcpy(&u, b, 2);
-        v = HalfToF(u) * float(int8_t(b[2 + c % 32]));
-      }
-      out[c] = (_Float16)v;
-    }
-  }
   // fast mode: Wq | Wk | Wv as one f16 [3 * 1024][1024 + 16] linear
-  bool UploadQkv(const MmprojTensor* const (&t)[3], DevLinear* out,
+  bool UploadQkv(const core::GgufTensorInfo* const (&t)[3], DevLinear* out,
                  std::string* err) {
     constexpr int ldh = kEmbd + 16;
     const size_t count = size_t(3) * kEmbd * ldh;
     const auto h = std::make_unique_for_overwrite<_Float16[]>(count);
     for (int i = 0; i < 3; i++) {
-      if (!t[i] || t[i]->ne.size() != 2 || t[i]->ne[0] != uint64_t(kEmbd) ||
-          t[i]->ne[1] != uint64_t(kEmbd) || !RowBytesOf(t[i]->type, kEmbd)) {
+      if (!t[i] || t[i]->dimensions.size() != 2 ||
+          t[i]->dimensions[0] != uint64_t(kEmbd) ||
+          t[i]->dimensions[1] != uint64_t(kEmbd) ||
+          !RowBytesOf(t[i]->type, kEmbd)) {
         if (err)
           *err = "bad or missing attention q/k/v weight";
         return false;
@@ -522,7 +487,7 @@ struct VisionEncoder::Impl {
     const void* d;
     if (!Upload(h.get(), count * 2, &d, err))
       return false;
-    *out = {static_cast<const uint8_t*>(d), kT_F16, 3 * kEmbd, kEmbd,
+    *out = {static_cast<const uint8_t*>(d), GgmlType::kF16, 3 * kEmbd, kEmbd,
             size_t(ldh) * 2};
     return true;
   }
@@ -544,7 +509,7 @@ struct VisionEncoder::Impl {
   // Exact mode: C = epi(A W^T + bias) with the file's weight types, FP32.
   void Gemm(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
             float* C, int ldc, const float* bias, const float* ls, int epi) {
-    if (opt.emulate_q8_acts && L.type == kT_Q8 && lda == L.k) {
+    if (opt.emulate_q8_acts && L.type == GgmlType::kQ8_0 && lda == L.k) {
       const size_t nb = size_t(M) * L.k / 32;
       auto* out = QA.p;
       ::gufo::hip::elementwise::Transform(nb, s, [=] __device__(size_t b) {
@@ -567,13 +532,13 @@ struct VisionEncoder::Impl {
           M, L.n, L.k, s);
     };
     switch (L.type) {
-      case kT_F32:
+      case GgmlType::kF32:
         dense(reinterpret_cast<const float*>(L.w));
         break;
-      case kT_F16:
+      case GgmlType::kF16:
         dense(reinterpret_cast<const __half*>(L.w));
         break;
-      case kT_BF16:
+      case GgmlType::kBF16:
         dense(reinterpret_cast<const hip_bfloat16*>(L.w));
         break;
       default:
@@ -613,20 +578,18 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
                          bool exact_reference) {
   Impl& m = *impl_;
   m.exact = exact_reference;
-  MmprojGguf g;
-  if (!g.Open(path, err))
+  auto g = core::GgufReader::OpenFile(path, err);
+  if (!g)
     return false;
   auto fail = [&](const std::string& s) {
     if (err)
       *err = s;
     return false;
   };
-  std::string proj;
-  if (!g.GetStr("clip.vision.projector_type", &proj) || proj != "inkling2v")
+  if (g->GetMetadataString("clip.vision.projector_type") != "inkling2v")
     return fail("projector_type is not inkling2v");
-  uint32_t u;
   auto need = [&](const char* key, uint32_t want) {
-    return g.GetU32(key, &u) && u == want;
+    return g->GetMetadataUint32(key) == want;
   };
   if (!need("clip.vision.block_count", kLayers) ||
       !need("clip.vision.embedding_length", kEmbd) ||
@@ -637,22 +600,26 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
     return fail(
         "unexpected clip.vision hyper-parameters (want 23 layers, 1024, 16 "
         "heads, 4096, patch 20, merge 2)");
-  if (!g.GetU32("clip.vision.projection_dim", &u))
+  const auto projection = g->GetMetadataUint32("clip.vision.projection_dim");
+  if (!projection)
     return fail("missing projection_dim");
-  m.proj_dim = int(u);
+  m.proj_dim = int(*projection);
   if (!exact_reference && (m.proj_dim <= 0 || m.proj_dim % 128))
     return fail("projection_dim must be a positive multiple of 128");
-  if (!g.GetF32("clip.vision.attention.layer_norm_epsilon", &m.eps))
-    m.eps = 1e-5f;
-  std::vector<float> mean, stdv;
-  if (!g.GetF32Array("clip.vision.image_mean", &mean) ||
-      !g.GetF32Array("clip.vision.image_std", &stdv) || mean.size() != 3 ||
-      stdv.size() != 3)
+  m.eps = g->GetMetadataFloat32("clip.vision.attention.layer_norm_epsilon")
+              .value_or(1e-5f);
+  auto rgb = [&](const char* key, std::array<float, 3>& out) {
+    const auto values = g->GetMetadataFloatArray(key);
+    if (values.size() != out.size())
+      return false;
+    std::transform(values.begin(), values.end(), out.begin(),
+                   [](double v) { return static_cast<float>(v) * 255.f; });
+    return true;
+  };
+  std::array<float, 3> mean, stdv;
+  if (!rgb("clip.vision.image_mean", mean) ||
+      !rgb("clip.vision.image_std", stdv))
     return fail("missing image_mean/image_std");
-  for (int c = 0; c < 3; c++) {
-    mean[c] *= 255.f;
-    stdv[c] *= 255.f;
-  }
   if (!m.Upload(mean.data(), 12, reinterpret_cast<const void**>(&m.d_mean255),
                 err))
     return false;
@@ -660,49 +627,29 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
                 err))
     return false;
 
-  if (!m.UploadF32(g.Find("v.class_embd"), kEmbd, &m.d_cls, err))
+  if (!m.UploadF32(g->FindTensor("v.class_embd"), kEmbd, &m.d_cls, err))
     return false;
-  if (!m.UploadF32(g.Find("v.class_position_embd.weight"), kEmbd, &m.d_cls_pos,
-                   err))
+  if (!m.UploadF32(g->FindTensor("v.class_position_embd.weight"), kEmbd,
+                   &m.d_cls_pos, err))
     return false;
-  if (!m.UploadF32(g.Find("v.position_embd.weight"),
+  if (!m.UploadF32(g->FindTensor("v.position_embd.weight"),
                    uint64_t(kPosGrid) * kPosGrid * kEmbd, &m.d_pos, err))
     return false;
-  if (!m.UploadF32(g.Find("v.pre_ln.weight"), kEmbd, &m.d_pre_w, err))
+  if (!m.UploadF32(g->FindTensor("v.pre_ln.weight"), kEmbd, &m.d_pre_w, err))
     return false;
-  if (!m.UploadF32(g.Find("v.pre_ln.bias"), kEmbd, &m.d_pre_b, err))
+  if (!m.UploadF32(g->FindTensor("v.pre_ln.bias"), kEmbd, &m.d_pre_b, err))
     return false;
-  {  // patch embedding: kept F32 (K = 1200 is not a multiple of 32)
-    const MmprojTensor* t = g.Find("v.patch_embd.weight");
-    if (!t || t->nelem() != uint64_t(kEmbd) * kPatchElems)
-      return fail("bad v.patch_embd.weight");
-    std::vector<float> f(t->nelem());
-    for (uint64_t i = 0; i < f.size(); i++) {
-      if (t->type == kT_F32)
-        std::memcpy(&f[i], t->data + i * 4, 4);
-      else if (t->type == kT_F16) {
-        uint16_t h;
-        std::memcpy(&h, t->data + i * 2, 2);
-        f[i] = HalfToF(h);
-      } else if (t->type == kT_BF16) {
-        uint16_t h;
-        std::memcpy(&h, t->data + i * 2, 2);
-        uint32_t x = uint32_t(h) << 16;
-        std::memcpy(&f[i], &x, 4);
-      } else
-        return fail("unsupported patch_embd type");
-    }
-    const void* d;
-    if (!m.Upload(f.data(), f.size() * 4, &d, err))
-      return false;
-    m.patch = {static_cast<const uint8_t*>(d), kT_F32, kEmbd, kPatchElems,
-               size_t(kPatchElems) * 4};
-  }
+  const float* patch_weight;
+  if (!m.UploadF32(g->FindTensor("v.patch_embd.weight"),
+                   size_t(kEmbd) * kPatchElems, &patch_weight, err))
+    return false;
+  m.patch = {reinterpret_cast<const uint8_t*>(patch_weight), GgmlType::kF32,
+             kEmbd, kPatchElems, size_t(kPatchElems) * sizeof(float)};
   for (int i = 0; i < kLayers; i++) {
     DevLayer& L = m.layers[i];
     const std::string p = "v.blk." + std::to_string(i) + ".";
     auto f1 = [&](const char* n, const float** d, uint64_t cnt) {
-      return m.UploadF32(g.Find(p + n), cnt, d, err);
+      return m.UploadF32(g->FindTensor(p + n), cnt, d, err);
     };
     if (!f1("ln1.weight", &L.ln1_w, kEmbd) ||
         !f1("ln1.bias", &L.ln1_b, kEmbd) ||
@@ -715,16 +662,18 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
         !f1("ffn_down.bias", &L.b_down, kEmbd))
       return false;
     if (m.exact) {
-      if (!m.UploadLinear(g.Find(p + "attn_q.weight"), kEmbd, kEmbd, &L.q,
-                          err) ||
-          !m.UploadLinear(g.Find(p + "attn_k.weight"), kEmbd, kEmbd, &L.k,
-                          err) ||
-          !m.UploadLinear(g.Find(p + "attn_v.weight"), kEmbd, kEmbd, &L.v, err))
+      if (!m.UploadLinear(g->FindTensor(p + "attn_q.weight"), kEmbd, kEmbd,
+                          &L.q, err) ||
+          !m.UploadLinear(g->FindTensor(p + "attn_k.weight"), kEmbd, kEmbd,
+                          &L.k, err) ||
+          !m.UploadLinear(g->FindTensor(p + "attn_v.weight"), kEmbd, kEmbd,
+                          &L.v, err))
         return false;
     } else {
-      const MmprojTensor* const qkv[3] = {g.Find(p + "attn_q.weight"),
-                                          g.Find(p + "attn_k.weight"),
-                                          g.Find(p + "attn_v.weight")};
+      const core::GgufTensorInfo* const qkv[3] = {
+          g->FindTensor(p + "attn_q.weight"),
+          g->FindTensor(p + "attn_k.weight"),
+          g->FindTensor(p + "attn_v.weight")};
       if (!m.UploadQkv(qkv, &L.qkv, err))
         return false;
       void* d = nullptr;
@@ -741,23 +690,27 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
         return fail("q/k/v bias copy failed");
       L.bqkv = b;
     }
-    if (!m.UploadLinear(g.Find(p + "attn_out.weight"), kEmbd, kEmbd, &L.o,
+    if (!m.UploadLinear(g->FindTensor(p + "attn_out.weight"), kEmbd, kEmbd,
+                        &L.o, err) ||
+        !m.UploadLinear(g->FindTensor(p + "ffn_up.weight"), kFfn, kEmbd, &L.up,
                         err) ||
-        !m.UploadLinear(g.Find(p + "ffn_up.weight"), kFfn, kEmbd, &L.up, err) ||
-        !m.UploadLinear(g.Find(p + "ffn_down.weight"), kEmbd, kFfn, &L.down,
-                        err))
+        !m.UploadLinear(g->FindTensor(p + "ffn_down.weight"), kEmbd, kFfn,
+                        &L.down, err))
       return false;
   }
   const int merged = 4 * kEmbd;
-  if (!m.UploadLinear(g.Find("mm.1.weight"), merged, merged, &m.proj1, err) ||
-      !m.UploadLinear(g.Find("mm.2.weight"), m.proj_dim, merged, &m.proj2, err))
+  if (!m.UploadLinear(g->FindTensor("mm.1.weight"), merged, merged, &m.proj1,
+                      err) ||
+      !m.UploadLinear(g->FindTensor("mm.2.weight"), m.proj_dim, merged,
+                      &m.proj2, err))
     return false;
   // optional projector biases (absent in the shipped file)
-  if (g.Find("mm.1.bias") &&
-      !m.UploadF32(g.Find("mm.1.bias"), merged, &m.b_proj1, err))
+  if (g->FindTensor("mm.1.bias") &&
+      !m.UploadF32(g->FindTensor("mm.1.bias"), merged, &m.b_proj1, err))
     return false;
-  if (g.Find("mm.2.bias") &&
-      !m.UploadF32(g.Find("mm.2.bias"), uint64_t(m.proj_dim), &m.b_proj2, err))
+  if (g->FindTensor("mm.2.bias") &&
+      !m.UploadF32(g->FindTensor("mm.2.bias"), uint64_t(m.proj_dim), &m.b_proj2,
+                   err))
     return false;
   m.loaded = true;
   return true;
@@ -794,18 +747,13 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
     return false;
   }
   const ImagePlan plan = PlanImage(w, h);
-  ImageU8 scratch;
+  const int iw = plan.src_w, ih = plan.src_h;
+  std::vector<uint8_t> scratch;
   const uint8_t* px = rgb;
-  int iw = w, ih = h;
   if (plan.downscaled) {
-    ImageU8 src;
-    src.w = w;
-    src.h = h;
-    src.rgb.assign(rgb, rgb + size_t(w) * h * 3);
-    const ImageU8& r = ApplyPlan(src, plan, &scratch);
-    iw = r.w;
-    ih = r.h;
-    px = r.rgb.data();
+    scratch = core::ResizeRgb({rgb, size_t(w) * h * 3}, w, h, iw, ih,
+                              core::ImageFilter::Triangle);
+    px = scratch.data();
   }
   const int gw = plan.grid_w, gh = plan.grid_h, np = gw * gh, n_pos = np + 1,
             nt = plan.n_tokens;

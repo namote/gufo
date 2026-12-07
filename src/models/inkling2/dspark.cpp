@@ -4,26 +4,26 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <gufo/ext/experimental/weight_upload.hpp>
-#include <gufo/ext/gguf_reader.hpp>
-#include <gufo/ext/platform/prefault.hpp>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
+#include "src/core/hip/weight_upload.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
-#include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/hip/fast_bf16.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2 {
 namespace fs = fast;
-namespace kk = hip;
 namespace {
 
 void Check(hipError_t e, const char* what) {
@@ -38,19 +38,56 @@ using core::GgufTensorInfo;
 
 constexpr int kE = dsp::kEmbd;
 
+const GgufTensorInfo& RequireDraftTensor(const GgufReader& file,
+                                         std::string_view name, GgmlType type,
+                                         uint64_t count, uint64_t columns = 0) {
+  const auto* tensor = file.FindTensor(name);
+  if (!tensor || tensor->type != type || tensor->ElementCount() != count)
+    throw std::runtime_error("invalid drafter tensor " + std::string(name));
+  if (columns &&
+      (tensor->dimensions.size() != 2 || tensor->dimensions.front() != columns))
+    throw std::runtime_error("invalid drafter matrix shape " +
+                             std::string(name));
+  return *tensor;
+}
+void ValidateDraftShape(const GgufReader& file) {
+  using namespace dsp;
+  if (file.GetMetadataString("general.architecture") != "dflash")
+    throw std::runtime_error("invalid draft architecture");
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, unsigned>>{
+           {"block_count", kLayers},
+           {"embedding_length", kEmbd},
+           {"feed_forward_length", kFf},
+           {"attention.head_count", kHeads},
+           {"attention.head_count_kv", kKvHeads},
+           {"block_size", kBlock},
+           {"attention.sliding_window", Drafter::kWindow + 1}}) {
+    if (file.GetMetadataUint32(std::string("dflash.") + key) != value)
+      throw std::runtime_error(std::string("unsupported drafter ") + key);
+  }
+  const auto* entry = file.FindMetadata("dflash.target_layers");
+  constexpr std::array<unsigned, 4> visits{5, 23, 41, 48};
+  const auto matches = [&](const auto* ids) {
+    return ids && std::ranges::equal(*ids, visits);
+  };
+  if (!entry || !(matches(std::get_if<std::vector<int64_t>>(&entry->value)) ||
+                  matches(std::get_if<std::vector<uint64_t>>(&entry->value))))
+    throw std::runtime_error("unsupported drafter feature visits");
+}
 }  // namespace
 
 struct Drafter::Impl {
-  std::unique_ptr<GgufReader> reader;
+  using Buffer = core::hip::DeviceBuffer<>;
+  std::vector<Buffer> storage;
   Target target{};
-  std::vector<void*> allocs;
-  float theta = 1e6f, eps = 1e-6f;
-
+  float theta{}, eps{};
+  int head_rows{};
   struct Layer {
     const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *k_ctx_norm, *ctx_norm;
     const void *wq, *wk, *wv, *wo, *wg, *wu, *wd, *wk_ctx, *wv_ctx;
   };
-  std::array<Layer, 3> layer{};
+  std::array<Layer, kDraftLayers> layer{};
   const float *mask = nullptr, *out_norm = nullptr, *markov_norm = nullptr,
               *bj = nullptr;
   const uint16_t *w1 = nullptr, *wj = nullptr;
@@ -60,21 +97,13 @@ struct Drafter::Impl {
   // rather than Q8_0 (gathered into `head`).
   bool bf16 = false;
   bool head_bf16 = false;
-  std::uint16_t* ptb = nullptr;  // BF16 (W_U W_o)^T [256][kHeadRows]
-  float* o32 = nullptr;          // BF16 layers: attention output [rows][3072]
-  float* a32 = nullptr;          // BF16 layers: SwiGLU output [rows][9216]
-
-  // scratch
-  float *x, *h, *q, *k, *v, *y, *g, *u, *logits, *state, *joint, *ws, *wsa,
-      *mix, *d_conf;
-  // Low-rank Markov correction of the proposal head: pt = (W_U W_o)^T
-  // [256][kHeadRows] int8, cb = W_U b_o, base = W_U h_i [8][kHeadRows].
-  std::int8_t* pt = nullptr;  // int8, one scale per row (ps)
-  float* ps = nullptr;
-  float *cb = nullptr, *base = nullptr;
-  // Proposal head: the target LM head's rows of the kHeadRows tokens with the
-  // largest markov_w1 norms (the Loom package's choice), as a Q8_0 copy.
-  static constexpr int kHeadRows = 65536;
+  // Vocabulary rows of (W_U W_o), in either BF16 or signed per-row Q8.
+  uint16_t* score_bf16{};
+  int8_t* score_q8{};
+  float *score_scale{}, *score_bias{}, *base{};
+  float *o32{}, *a32{};
+  float *x{}, *h{}, *q{}, *k{}, *v{}, *y{}, *g{}, *u{}, *logits{}, *state{},
+      *joint{}, *ws{}, *wsa{}, *mix{}, *d_conf{};
   void* head = nullptr;
   int* head_ids = nullptr;
   _Float16 *h16, *o16, *a16, *mix16;
@@ -90,57 +119,25 @@ struct Drafter::Impl {
   int proposal_capacity = 0;
   int* h_tokens = nullptr;
   float* h_conf = nullptr;
-  // work items of n = 1 .. 8 rows (one item each) for injections
-  int* small_items = nullptr;
-  int *it_n, *it_e, *it_s, *it_c;  // GEMM work items (n rows)
   static constexpr int kMaxInject = 2048;
 
   template<class T>
-  T* Alloc(std::size_t n) {
-    void* p = nullptr;
-    Check(hipMalloc(&p, n * sizeof(T)), "scratch");
-    allocs.push_back(p);
-    return static_cast<T*>(p);
+  T* Reserve(size_t elements) {
+    if (elements > SIZE_MAX / sizeof(T))
+      throw std::overflow_error("DSpark allocation size");
+    return storage.emplace_back(elements * sizeof(T)).template As<T>();
   }
-  /// Streams the drafter's weights to the device without faulting the
-  /// mapping (see DeviceWeights::Upload in engine.cpp).
-  std::unique_ptr<::gufo::hip::WeightUpload> upload;
+  template<class T>
+  T* Copy(std::span<const T> host) {
+    T* dst = Reserve<T>(host.size());
+    Check(hipMemcpy(dst, host.data(), host.size_bytes(), hipMemcpyHostToDevice),
+          "upload");
+    return dst;
+  }
   ~Impl() {
-    if (upload) {
-      std::string ignored;
-      (void)upload->Finish(&ignored);  // queued copies target `allocs`
-    }
-    for (void* p : allocs)
-      (void)hipFree(p);
-    // the staging copies run on the engine's streams: drain them first
+    // Proposal readbacks and injection passes may still use session buffers.
     (void)hipDeviceSynchronize();
-    host_pinned.Reset();
   }
-
-  const GgufTensorInfo& Need(std::string_view name, GgmlType type,
-                             std::uint64_t elements) const {
-    const GgufTensorInfo* t = reader->FindTensor(name);
-    if (t == nullptr)
-      throw std::runtime_error("missing tensor " + std::string(name));
-    if (t->type != type || t->ElementCount() != elements)
-      throw std::runtime_error("unexpected tensor " + std::string(name));
-    return *t;
-  }
-  const void* Upload(const GgufTensorInfo& t, std::size_t* total) {
-    void* p = Alloc<char>(t.size_bytes);
-    std::string error;
-    if (!upload)
-      upload =
-          ::gufo::hip::WeightUpload::Create(reader->GetMappedRegions(), &error);
-    if (!upload || !upload->CopyMapped(t.data, t.size_bytes, p, &error))
-      throw std::runtime_error("weight upload: " + error);
-    *total += t.size_bytes;
-    return p;
-  }
-  const float* F32(std::string_view n, std::uint64_t e, std::size_t* tot) {
-    return static_cast<const float*>(Upload(Need(n, GgmlType::kF32, e), tot));
-  }
-
   // QKV has three destinations, gate/up two, and each writer one. The same
   // resident bindings feed the BF16 and Q8_0 group kernels.
   struct ProjectionGroup {
@@ -161,10 +158,11 @@ struct Drafter::Impl {
     std::span<Request> req;
     const HeadDelta& delta;
     const int S = static_cast<int>(req.size()), nrows = B * S;
-    static constexpr int B = dsp::kBlock, R = kHeadRows;
-    std::array<bool, dsp::kHeadSessions> live{};
+    static constexpr int B = dsp::kBlock;
+    const int R = I.head_rows;
+    std::array<int, dsp::kHeadSessions> last_depth{};
     dsp::LrBatch lr{};
-    int i = 0, lane = 0;
+    int depth = 0;
     using Op = core::plan::BoundLaunch;
     void embed() {
       for (int g = 0; g < S; ++g) {
@@ -216,11 +214,11 @@ struct Drafter::Impl {
         a.out = ports.out;
       else
         a.out16 = I.o16 + row * 3072;
-      const int pos = static_cast<int>(req[g].pos),
-                lo = std::max(a.first,
-                              a.window ? std::max(0, pos - a.window) : 0);
-      a.nsplits = std::clamp((std::max(0, pos - lo) + B + 127) / 128, 2,
-                             dsp::kAttnSplits);
+      const int pos = static_cast<int>(req[g].pos);
+      const int begin = std::max<int>(
+          a.first, ::gufo::hip::attention::WindowBegin(pos, a.window));
+      const int keys = std::max(0, pos - begin) + B;
+      a.nsplits = std::clamp((keys + 127) / 128, 2, dsp::kAttnSplits);
       dsp::Attn(s, a);
     }
     template<bool Next>
@@ -261,58 +259,58 @@ struct Drafter::Impl {
             delta(s, g, I.h + std::size_t(g) * B * kE,
                   I.base + std::size_t(g) * B * R, B, R, I.head_ids);
     }
-    using Draw = void (Proposal::*)();
+    using Draw = void (Proposal::*)(int);
     std::array<Draw, dsp::kHeadSessions> draws{};
     void reset_state() {
-      Check(hipMemsetAsync(I.state, 0, std::size_t(S) * 256 * sizeof(float), s),
+      Check(hipMemsetAsync(I.state, 0,
+                           std::size_t(S) * dsp::kRank * sizeof(float), s),
             "rnn state");
     }
     void select() {
-      bool any_more = false;
+      bool feedback = false;
       for (int g = 0; g < S; ++g) {
-        if (!live[g])
+        if (depth > last_depth[g])
           continue;
-        auto& rq = req[g];
-        lane = g;
-        (this->*draws[g])();
-        rq.done = i;
-        if (i >= rq.n)
-          live[g] = false;
-        else if (rq.more != nullptr)
-          any_more = true;
+        (this->*draws[g])(g);
+        auto& request = req[g];
+        request.done = depth;
+        if (request.more && depth < last_depth[g]) {
+          // Earlier confidence values are already in this lane's pinned row.
+          const size_t offset = size_t(g) * I.proposal_capacity + depth - 1;
+          Check(hipMemcpyAsync(I.h_conf + offset, I.d_conf + offset,
+                               sizeof(float), hipMemcpyDeviceToHost, s),
+                "proposal probability");
+          feedback = true;
+        }
       }
-      if (any_more) {  // read this step's probabilities to decide on the next
-        for (int g = 0; g < S; ++g)
-          if (live[g] && req[g].more != nullptr)
-            Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
-                                 I.d_conf + g * I.proposal_capacity,
-                                 static_cast<std::size_t>(i) * 4,
-                                 hipMemcpyDeviceToHost, s),
-                  "confidence");
-        Check(hipStreamSynchronize(s), "propose step");
-        for (int g = 0; g < S; ++g)
-          if (live[g] && req[g].more != nullptr &&
-              (I.h_conf[g * I.proposal_capacity + i - 1] == 0.f ||
-               !(*req[g].more)(i, I.h_conf + g * I.proposal_capacity)))
-            live[g] = false;
+      if (!feedback)
+        return;
+      Check(hipStreamSynchronize(s), "proposal feedback");
+      for (int g = 0; g < S; ++g) {
+        if (!req[g].more || depth >= last_depth[g])
+          continue;
+        const float* probabilities = I.h_conf + size_t(g) * I.proposal_capacity;
+        if (probabilities[depth - 1] == 0.F ||
+            !(*req[g].more)(depth, probabilities))
+          last_depth[g] = depth;
       }
     }
     void markov(const Op& op) {
-      i = static_cast<int>(op.layer);
+      depth = static_cast<int>(op.layer);
       lr.count = 0;
       for (int g = 0; g < S; ++g)
-        if (live[g]) {
+        if (depth <= last_depth[g]) {
           dsp::MarkovArgs ma{.w1 = I.w1,
                              .wj = I.wj,
                              .bj = I.bj,
                              .h = I.h + std::size_t(g) * B * kE,
                              .f = req[g].st->f,
-                             .state = I.state + g * 256,
-                             .joint = I.joint + g * 1024,
+                             .state = I.state + g * dsp::kRank,
+                             .joint = I.joint + g * 4 * dsp::kRank,
                              .prev = I.d_prev + g,
-                             .row = i};
+                             .row = depth};
           dsp::MarkovStep(s, ma);
-          lr.base[lr.count] = I.base + (std::size_t(g) * B + i) * R;
+          lr.base[lr.count] = I.base + (std::size_t(g) * B + depth) * R;
           lr.lat[lr.count] = ma.joint + 3 * dsp::kRank;
           lr.out[lr.count++] = I.logits + std::size_t(g) * R;
         }
@@ -322,24 +320,24 @@ struct Drafter::Impl {
       if (!lr.count)
         return;
       if constexpr (Bf)
-        dsp::LrLogitsBf16Batch(s, I.ptb, I.cb, lr, R);
+        dsp::LrLogitsBf16Batch(s, I.score_bf16, I.score_bias, lr, R);
       else
-        dsp::LrLogits8Batch(s, I.pt, I.ps, I.cb, lr, R);
+        dsp::LrLogits8Batch(s, I.score_q8, I.score_scale, I.score_bias, lr, R);
     }
     template<bool Coupled>
-    void draw() {
-      const auto g = lane, offset = g * I.proposal_capacity;
+    void draw(int g) {
+      const auto offset = g * I.proposal_capacity;
       float* logits = I.logits + std::size_t(g) * R;
       float* ws = I.ws + g * (3 * 128 + 1);
       if constexpr (Coupled) {
         const auto& p = *req[g].coupled;
         dsp::CoupledSample(s, logits, R, I.head_ids, I.target.softcap,
-                           p.temperature, p.min_p, p.u[i - 1], ws,
-                           I.d_tokens + offset, i - 1, I.d_prev + g,
+                           p.temperature, p.min_p, p.u[depth - 1], ws,
+                           I.d_tokens + offset, depth - 1, I.d_prev + g,
                            I.d_conf + offset);
       } else
-        dsp::Argmax(s, logits, R, I.head_ids, ws, I.d_tokens + offset, i - 1,
-                    I.d_prev + g, I.d_conf + offset);
+        dsp::Argmax(s, logits, R, I.head_ids, ws, I.d_tokens + offset,
+                    depth - 1, I.d_prev + g, I.d_conf + offset);
     }
   };
   using ProposalPass = std::vector<core::plan::BoundLaunch>;
@@ -388,28 +386,6 @@ struct Drafter::Impl {
                             kernels);
   }
 
-  /// A BF16 drafter quantized to Q8_0 at load (DraftPrecision::kQ8_0).
-  bool q8_at_load = false;
-  /// A layer matrix in the drafter's matrix type.
-  const void* Mat(std::string_view n, std::uint64_t e, std::size_t* tot) {
-    if (!q8_at_load)
-      return Upload(Need(n, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, e), tot);
-    // llama.cpp's Q8_0 rule on the BF16 values (QuantizeBf16ToQ8_0; the
-    // same bytes as Unsloth's Q8_0 drafter), in parallel slices of blocks.
-    // (This reads the BF16 matrices through the mapping, about 0.5 GB of
-    // page cache that the streamed upload of the other tensors avoids.)
-    const auto& t = Need(n, GgmlType::kBF16, e);
-    if (e % 32)
-      throw std::runtime_error("drafter matrix not whole Q8_0 blocks");
-    const auto* src = static_cast<const std::uint16_t*>(t.data);
-    std::vector<std::uint8_t> q(Q8_0Bytes(e));
-    QuantizeBf16ToQ8_0Parallel(src, e, q.data());
-    void* p = Alloc<char>(q.size());
-    Check(hipMemcpy(p, q.data(), q.size(), hipMemcpyHostToDevice),
-          "weight upload");
-    *tot += q.size();
-    return p;
-  }
   /// y_i = W_i x for the BF16 layer matrices (rows of k values), `rows`
   /// tokens of x (token stride ldx); y_i token stride = its row count.
   void Bf16(hipStream_t s, int n, const void* const* w, const int* m,
@@ -423,22 +399,6 @@ struct Drafter::Impl {
       g.m[g.n++] = {.w = w[i], .rows = m[i], .in = 0, .y = y[i], .ys = m[i]};
     fs::GemvBf16(s, g);
   }
-  const uint16_t* BF16(std::string_view n, std::uint64_t e, std::size_t* tot) {
-    return static_cast<const uint16_t*>(
-        Upload(Need(n, GgmlType::kBF16, e), tot));
-  }
-
-  fs::GemmItems Items(int* n_items, int* e, int* s, int* c, int rows,
-                      int tile = 64) {
-    fs::GemmItems it{};
-    it.nitems = n_items;
-    it.item_e = e;
-    it.item_start = s;
-    it.item_n = c;
-    it.max_items = (rows + tile - 1) / tile;
-    it.tile = tile;
-    return it;
-  }
   struct Injection {
     Impl& e;
     hipStream_t s;
@@ -446,7 +406,6 @@ struct Drafter::Impl {
     int m;
     std::span<const InjectCapture> captures{};
     int done{};
-    fs::GemmItems it{};
     template<class F>
     void each(F visit) {
       int off = 0;
@@ -455,32 +414,6 @@ struct Drafter::Impl {
           continue;
         visit(r, off);
         off += r.n;
-      }
-    }
-    void items() {
-      if (m <= 8) {
-        int* b = e.small_items + (m - 1) * 4;
-        it = e.Items(b, b + 1, b + 2, b + 3, m, 64);
-      } else {
-        const int tile = m >= 256 ? 128 : 64;
-        const int ni = (m + tile - 1) / tile;
-        // Pageable stack buffer: hipMemcpyAsync stages it before returning, so
-        // back-to-back ubatches never overwrite each other's item lists.
-        int items[1 + 2 * (Impl::kMaxInject / 64)];
-        items[0] = ni;
-        for (int i = 0; i < ni; ++i) {
-          items[1 + i] = i * tile;
-          items[1 + ni + i] = std::min(tile, m - i * tile);
-        }
-        Check(hipMemcpyAsync(e.it_n, items, 4, hipMemcpyHostToDevice, s),
-              "items");
-        Check(
-            hipMemcpyAsync(e.it_s, items + 1, ni * 4, hipMemcpyHostToDevice, s),
-            "items");
-        Check(hipMemcpyAsync(e.it_c, items + 1 + ni, ni * 4,
-                             hipMemcpyHostToDevice, s),
-              "items");
-        it = e.Items(e.it_n, e.it_e, e.it_s, e.it_c, m, tile);
       }
     }
     void mix() {
@@ -499,15 +432,16 @@ struct Drafter::Impl {
         dsp::Mix(s, ma);
       });
     }
+    void SaveMarkovFeature(float* destination, size_t row) const {
+      const size_t mix_row = row * dsp::kFeat + dsp::kLayers;
+      Check(hipMemcpyAsync(destination, e.mix + mix_row * kE,
+                           kE * sizeof(float), hipMemcpyDeviceToDevice, s),
+            "save draft feature");
+    }
     void checkpoint() {
       for (const auto& cap : captures)
         if (cap.dst && cap.row >= done && cap.row < done + m)
-          Check(hipMemcpyAsync(
-                    cap.dst,
-                    e.mix +
-                        (static_cast<std::size_t>(cap.row - done) * 4 + 3) * kE,
-                    kE * 4, hipMemcpyDeviceToDevice, s),
-                "markov checkpoint");
+          SaveMarkovFeature(cap.dst, cap.row - done);
     }
     template<bool Bf>
     void kv(const core::plan::BoundLaunch& op) {
@@ -525,10 +459,9 @@ struct Drafter::Impl {
     template<bool Value>
     void dense(const core::plan::BoundLaunch& op) {
       const auto& layer = e.layer[op.layer];
-      fs::GemmDense(s, Value ? layer.wv_ctx : layer.wk_ctx, 1024, kE,
-                    e.mix16 + static_cast<std::size_t>(op.layer) * m * kE,
-                    e.ikv + (Value ? static_cast<std::size_t>(m) * 1024 : 0),
-                    it);
+      dsp::ProjectContext(s, Value ? layer.wv_ctx : layer.wk_ctx,
+                          e.mix16 + size_t(op.layer) * m * kE,
+                          e.ikv + (Value ? size_t(m) * dsp::kKV : 0), m);
     }
     void store(const core::plan::BoundLaunch& op) {
       const auto l = op.layer;
@@ -553,17 +486,10 @@ struct Drafter::Impl {
     void finish() {
       each([&](const Rows& r, int off) {
         State& st = *r.st;
-        if (r.pos0 > st.valid || r.pos0 < st.first)
-          st.first = r.pos0;  // a gap: the context before pos0 is missing
-        // the Markov context of the request's last row
-        Check(
-            hipMemcpyAsync(
-                st.f,
-                e.mix + (static_cast<std::size_t>(off + r.n - 1) * 4 + 3) * kE,
-                kE * 4, hipMemcpyDeviceToDevice, s),
-            "markov context");
-        st.f_pos = r.pos0 + static_cast<std::size_t>(r.n) - 1;
-        st.valid = r.pos0 + static_cast<std::size_t>(r.n);
+        SaveMarkovFeature(st.f, size_t(off) + r.n - 1);
+        st.first = st.PrefixAt(r.pos0);
+        st.valid = r.pos0 + r.n;
+        st.f_pos = st.valid - 1;
       });
     }
   };
@@ -572,7 +498,6 @@ struct Drafter::Impl {
     using namespace core::plan;
     using F = Injection;
     static const KernelTable kernels{
-        {"Items", FamilyKernel<&F::items>},
         {"Mix", FamilyKernel<&F::mix>},
         {"Checkpoint", FamilyKernel<&F::checkpoint>},
         {"KVbf16", FamilyKernel<&F::kv<true>>},
@@ -584,311 +509,247 @@ struct Drafter::Impl {
     for (unsigned batched = 0; batched < injection.size(); ++batched)
       injection[batched] = BuildPlan(InjectionList(bf16, batched), kernels);
   }
+  void AllocateScratch() {
+    using namespace dsp;
+    const size_t lanes = kHeadSessions, rows = lanes * kBlock;
+    x = Reserve<float>(rows * kE);
+    h = Reserve<float>(rows * kE);
+    h16 = Reserve<_Float16>(rows * kE);
+    q = Reserve<float>(rows * kQ);
+    k = Reserve<float>(rows * kKV);
+    v = Reserve<float>(rows * kKV);
+    y = Reserve<float>(rows * kE);
+    g = Reserve<float>(rows * kFf);
+    u = Reserve<float>(rows * kFf);
+    o16 = Reserve<_Float16>(rows * kQ);
+    a16 = Reserve<_Float16>(rows * kFf);
+    if (bf16) {
+      o32 = Reserve<float>(rows * kQ);
+      a32 = Reserve<float>(rows * kFf);
+    }
+    base = Reserve<float>(rows * head_rows);
+    logits = Reserve<float>(lanes * head_rows);
+    state = Reserve<float>(lanes * kRank);
+    joint = Reserve<float>(lanes * 4 * kRank);
+    ws = Reserve<float>(lanes * (3 * 128 + 1));
+    wsa = Reserve<float>(size_t(kHeads) * kAttnSplits * kBlock * (kHead + 2));
+    qa = Reserve<int8_t>(rows * kFf);
+    qs = Reserve<float>(rows * (kFf / 32));
+    mix = Reserve<float>(size_t(kMaxInject) * kFeat * kE);
+    mix16 = Reserve<_Float16>(size_t(kMaxInject) * kLayers * kE);
+    ikv = Reserve<float>(size_t(kMaxInject) * 2 * kKV);
+    d_anchor = Reserve<int>(lanes);
+    d_prev = Reserve<int>(lanes);
+    d_pos = Reserve<int>(lanes);
+    Check(host_pinned.Allocate(&h_in, 2 * lanes * sizeof(int)),
+          "pinned anchor positions");
+    const size_t slots = lanes * proposal_capacity;
+    if (slots) {
+      d_tokens = Reserve<int>(slots);
+      d_conf = Reserve<float>(slots);
+      Check(host_pinned.Allocate(&h_tokens, slots * sizeof(int)),
+            "pinned proposal tokens");
+      Check(host_pinned.Allocate(&h_conf, slots * sizeof(float)),
+            "pinned proposal confidence");
+    }
+  }
+
+  // Keep the published vocabulary subset sorted by token ID for the coupled
+  // categorical draw. At equal dictionary norm the smaller token ID wins.
+  size_t LoadHead(const GgufReader& file) {
+    using namespace dsp;
+    const int vocab = target.vocab;
+    head_rows = std::min(vocab, 65536);
+    std::vector<int> ids(vocab);
+    std::iota(ids.begin(), ids.end(), 0);
+    if (head_rows < vocab) {
+      core::hip::DeviceBuffer<float> norms(vocab);
+      RowNormSqBf16(nullptr, w1, vocab, norms.get());
+      std::vector<float> energy(vocab);
+      Check(hipMemcpy(energy.data(), norms.get(), norms.bytes(),
+                      hipMemcpyDeviceToHost),
+            "proposal dictionary energy");
+      if (!std::all_of(energy.begin(), energy.end(),
+                       [](float e) { return std::isfinite(e); }))
+        throw std::runtime_error("nonfinite proposal dictionary row");
+      std::nth_element(
+          ids.begin(), ids.begin() + head_rows, ids.end(), [&](int a, int b) {
+            return energy[a] == energy[b] ? a < b : energy[a] > energy[b];
+          });
+      ids.resize(head_rows);
+      std::sort(ids.begin(), ids.end());
+    }
+    head_ids = Copy<int>(ids);
+    size_t bytes = ids.size() * sizeof(int);
+    if (!head_bf16) {
+      const size_t weight_bytes = ids.size() * Q8_0Bytes(kE);
+      head = Reserve<uint8_t>(weight_bytes);
+      GatherQ8Rows(nullptr, target.output, head_ids, head_rows, head);
+      bytes += weight_bytes;
+    }
+    const auto& dictionary =
+        RequireDraftTensor(file, "markov_w2.weight", GgmlType::kBF16,
+                           size_t(vocab) * kRank, kRank);
+    const auto& bias =
+        RequireDraftTensor(file, "markov_w2.bias", GgmlType::kF32, vocab);
+    const auto* weight = static_cast<const uint16_t*>(dictionary.data);
+    const auto* offset = static_cast<const float*>(bias.data);
+    std::vector<uint16_t> selected(ids.size() * kRank);
+    std::vector<float> offsets(ids.size());
+    for (size_t row = 0; row < ids.size(); ++row) {
+      std::copy_n(weight + size_t(ids[row]) * kRank, kRank,
+                  selected.data() + row * kRank);
+      offsets[row] = offset[ids[row]];
+    }
+    score_bias = Copy<float>(offsets);
+    bytes += offsets.size() * sizeof(float);
+    core::hip::DeviceBuffer<uint16_t> staging;
+    if (bf16) {
+      score_bf16 = Copy<uint16_t>(selected);
+      bytes += selected.size() * sizeof(uint16_t);
+    } else {
+      staging.Reset(selected.size());
+      Check(hipMemcpy(staging.get(), selected.data(), staging.bytes(),
+                      hipMemcpyHostToDevice),
+            "stage proposal dictionary");
+      score_q8 = Reserve<int8_t>(selected.size());
+      score_scale = Reserve<float>(ids.size());
+      QuantizeScoreRows(nullptr, staging.get(), head_rows, score_q8,
+                        score_scale);
+      bytes += selected.size() + ids.size() * sizeof(float);
+    }
+    Check(hipStreamSynchronize(nullptr), "prepare proposal head");
+    return bytes;
+  }
+
+  size_t Load(const GgufReader& file, DraftPrecision precision) {
+    using namespace dsp;
+    std::string error;
+    ValidateDraftShape(file);
+    if (target.vocab <= 0 || !target.token_embd || !target.output ||
+        !target.token_embd_norm)
+      throw std::invalid_argument("empty drafter target");
+    if (!DraftTargetSupported(static_cast<GgmlType>(target.token_embd_type),
+                              static_cast<GgmlType>(target.output_type),
+                              &error))
+      throw std::runtime_error(error);
+    const auto format = ClassifyDraftMatrices(file, &error);
+    if (!format)
+      throw std::runtime_error(error);
+    const bool convert = (*format == DraftMatrixType::kBF16 &&
+                          precision == DraftPrecision::kQ8_0);
+    bf16 = *format == DraftMatrixType::kBF16 && !convert;
+    head_bf16 = static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
+    theta = file.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e6F);
+    eps = file.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
+              .value_or(1e-6F);
+    auto upload =
+        ::gufo::hip::WeightUpload::Create(file.GetMappedRegions(), &error);
+    if (!upload)
+      throw std::runtime_error(error);
+    size_t total = 0;
+    const auto tensor = [&](std::string_view name, GgmlType type,
+                            size_t elements, size_t columns = 0) {
+      const auto& source =
+          RequireDraftTensor(file, name, type, elements, columns);
+      uint8_t* dest = Reserve<uint8_t>(source.size_bytes);
+      if (!upload->CopyMapped(source.data, source.size_bytes, dest, &error))
+        throw std::runtime_error(error);
+      total += source.size_bytes;
+      return static_cast<const void*>(dest);
+    };
+    const auto f32 = [&](std::string_view name, size_t n) {
+      return static_cast<const float*>(tensor(name, GgmlType::kF32, n));
+    };
+    const auto bf = [&](std::string_view name, size_t rows, size_t columns) {
+      return static_cast<const uint16_t*>(
+          tensor(name, GgmlType::kBF16, rows * columns, columns));
+    };
+    constexpr const void* Layer::* matrices[] = {
+        &Layer::wq, &Layer::wk, &Layer::wv,     &Layer::wo,    &Layer::wg,
+        &Layer::wu, &Layer::wd, &Layer::wk_ctx, &Layer::wv_ctx};
+    static_assert(std::size(matrices) == std::size(kDraftMatrices));
+    for (size_t l = 0; l < layer.size(); ++l) {
+      const auto prefix = "blk." + std::to_string(l) + ".";
+      auto& dest = layer[l];
+      dest.attn_norm = f32(prefix + "attn_norm.weight", kE);
+      dest.ffn_norm = f32(prefix + "ffn_norm.weight", kE);
+      dest.ctx_norm = f32(prefix + "ctx_norm.weight", kE);
+      dest.q_norm = f32(prefix + "attn_q_norm.weight", kHead);
+      dest.k_norm = f32(prefix + "attn_k_norm.weight", kHead);
+      dest.k_ctx_norm = f32(prefix + "attn_k_ctx_norm.weight", kHead);
+      for (size_t index = 0; index < std::size(matrices); ++index) {
+        const auto& spec = kDraftMatrices[index];
+        const std::string name = prefix + std::string(spec.suffix);
+        if (convert) {
+          const auto& source =
+              RequireDraftTensor(file, name, GgmlType::kBF16, spec.elements);
+          std::vector<uint8_t> encoded(Q8_0Bytes(spec.elements));
+          QuantizeBf16ToQ8_0Parallel(static_cast<const uint16_t*>(source.data),
+                                     spec.elements, encoded.data());
+          dest.*matrices[index] = Copy<uint8_t>(encoded);
+          total += encoded.size();
+        } else
+          dest.*matrices[index] = tensor(
+              name, bf16 ? GgmlType::kBF16 : GgmlType::kQ8_0, spec.elements);
+      }
+    }
+    // The checkpoint has one mask vector; the container repeats it per slot.
+    const auto& masks = RequireDraftTensor(
+        file, "mask_embd.weight", GgmlType::kF32, size_t(kBlock - 1) * kE, kE);
+    const auto* mask_rows = static_cast<const uint32_t*>(masks.data);
+    if (!std::equal(mask_rows + kE, mask_rows + masks.ElementCount(),
+                    mask_rows))
+      throw std::runtime_error("inconsistent repeated draft mask");
+    auto* resident_mask = Reserve<float>(kE);
+    if (!upload->CopyMapped(masks.data, kE * sizeof(float), resident_mask,
+                            &error))
+      throw std::runtime_error(error);
+    mask = resident_mask;
+    total += kE * sizeof(float);
+    out_norm = f32("output_norm.weight", kE);
+    markov_norm = f32("markov_ctx_norm.weight", kE);
+    bj = f32("joint_proj.bias", 3 * kRank);
+    wj = bf("joint_proj.weight", 3 * kRank, kJoint);
+    w1 = bf("markov_w1.weight", target.vocab, kRank);
+    for (unsigned j = 0; j < kFeat; ++j) {
+      const auto name = j < kLayers
+                            ? "blk." + std::to_string(j) + ".ctx_mix.weight"
+                            : "markov_ctx_mix.weight";
+      const auto& mix_weight =
+          RequireDraftTensor(file, name, GgmlType::kF32, kFeat);
+      std::copy_n(static_cast<const float*>(mix_weight.data), kFeat, alpha[j]);
+    }
+    if (!upload->Finish(&error))
+      throw std::runtime_error(error);
+    return total + LoadHead(file);
+  }
 };
 
 std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
                                        const Target& target, std::string* error,
                                        DraftPrecision precision,
-                                       std::uint32_t requested) {
-  std::unique_ptr<Drafter> d(new Drafter());
+                                       uint32_t requested) {
   try {
-    auto impl = std::make_unique<Impl>();
-    impl->proposal_capacity = dsp::ProposalCapacity(requested);
-    std::string err;
-    impl->reader = GgufReader::OpenFile(path, &err);
-    if (!impl->reader)
-      throw std::runtime_error(err);
-    const GgufReader& r = *impl->reader;
-    if (r.GetMetadataString("general.architecture").value_or("") != "dflash")
-      throw std::runtime_error("not a DFlash/DSpark GGUF");
-    // llama.cpp's layout (#32218): per-layer ctx_mix (already softmaxed),
-    // ctx_norm, markov_w1 over the tokenizer rows, and markov_w2 plus bias,
-    // the Markov output folded through the BF16 unembedding.
-    auto u32 = [&](const char* k) { return r.GetMetadataUint32(k); };
-    if (u32("dflash.block_count") != 3u ||
-        u32("dflash.embedding_length") != 2304u ||
-        u32("dflash.feed_forward_length") != 9216u ||
-        u32("dflash.attention.head_count") != 24u ||
-        u32("dflash.attention.head_count_kv") != 8u ||
-        u32("dflash.block_size") != dsp::kBlock ||
-        // llama.cpp's n_swa: the block's 1024 previous positions plus 1
-        u32("dflash.attention.sliding_window") != 1025u)
-      throw std::runtime_error("unsupported DSpark hyperparameters");
-    {
-      const auto* m = r.FindMetadata("dflash.target_layers");
-      const auto* v =
-          m ? std::get_if<std::vector<std::uint64_t>>(&m->value) : nullptr;
-      const auto* vi =
-          m ? std::get_if<std::vector<std::int64_t>>(&m->value) : nullptr;
-      std::vector<std::int64_t> ids;
-      if (v)
-        ids.assign(v->begin(), v->end());
-      else if (vi)
-        ids = *vi;
-      if (ids != std::vector<std::int64_t>{5, 23, 41, 48})
-        throw std::runtime_error("unsupported DSpark target layers");
-    }
-    impl->theta = r.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e6f);
-    impl->eps = r.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
-                    .value_or(1e-6f);
-    impl->target = target;
-    std::size_t tot = 0;
-    Impl& I = *impl;
-    {
-      std::string why;
-      if (!DraftTargetSupported(static_cast<GgmlType>(target.token_embd_type),
-                                static_cast<GgmlType>(target.output_type),
-                                &why))
-        throw std::runtime_error(why);
-      const auto type = ClassifyDraftMatrices(r, &why);
-      if (!type)
-        throw std::runtime_error(why);
-      I.q8_at_load =
-          *type == DraftMatrixType::kBF16 && precision == DraftPrecision::kQ8_0;
-      I.bf16 = *type == DraftMatrixType::kBF16 && !I.q8_at_load;
-      I.head_bf16 =
-          static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
-    }
-    for (int l = 0; l < 3; ++l) {
-      const std::string b = "blk." + std::to_string(l) + ".";
-      auto& L = I.layer[l];
-      L.attn_norm = I.F32(b + "attn_norm.weight", kE, &tot);
-      L.ffn_norm = I.F32(b + "ffn_norm.weight", kE, &tot);
-      L.q_norm = I.F32(b + "attn_q_norm.weight", 128, &tot);
-      L.k_norm = I.F32(b + "attn_k_norm.weight", 128, &tot);
-      L.k_ctx_norm = I.F32(b + "attn_k_ctx_norm.weight", 128, &tot);
-      L.ctx_norm = I.F32(b + "ctx_norm.weight", kE, &tot);
-      L.wq = I.Mat(b + "attn_q.weight", 2304ull * 3072, &tot);
-      L.wk = I.Mat(b + "attn_k.weight", 2304ull * 1024, &tot);
-      L.wv = I.Mat(b + "attn_v.weight", 2304ull * 1024, &tot);
-      L.wo = I.Mat(b + "attn_output.weight", 3072ull * 2304, &tot);
-      L.wg = I.Mat(b + "ffn_gate.weight", 2304ull * 9216, &tot);
-      L.wu = I.Mat(b + "ffn_up.weight", 2304ull * 9216, &tot);
-      L.wd = I.Mat(b + "ffn_down.weight", 9216ull * 2304, &tot);
-      L.wk_ctx = I.Mat(b + "attn_k_ctx.weight", 2304ull * 1024, &tot);
-      L.wv_ctx = I.Mat(b + "attn_v_ctx.weight", 2304ull * 1024, &tot);
-    }
-    {
-      // one mask row per draft slot, all copies of the checkpoint's one row
-      constexpr int kSlots = dsp::kBlock - 1;
-      const auto& m = I.Need("mask_embd.weight", GgmlType::kF32,
-                             static_cast<std::uint64_t>(kE) * kSlots);
-      const auto* row = static_cast<const char*>(m.data);
-      for (int i = 1; i < kSlots; ++i)
-        if (std::memcmp(row, row + static_cast<std::size_t>(i) * kE * 4,
-                        static_cast<std::size_t>(kE) * 4) != 0)
-          throw std::runtime_error("per-slot DSpark mask embeddings");
-      void* p = I.Alloc<float>(kE);
-      Check(hipMemcpy(p, row, static_cast<std::size_t>(kE) * 4,
-                      hipMemcpyHostToDevice),
-            "weight upload");
-      tot += static_cast<std::size_t>(kE) * 4;
-      I.mask = static_cast<const float*>(p);
-    }
-    I.out_norm = I.F32("output_norm.weight", kE, &tot);
-    I.markov_norm = I.F32("markov_ctx_norm.weight", kE, &tot);
-    I.bj = I.F32("joint_proj.bias", 768, &tot);
-    I.wj = I.BF16("joint_proj.weight", 768ull * 5120, &tot);
-    // markov_w1: one row per tokenizer token
-    const auto w1_rows = static_cast<std::uint64_t>(target.vocab);
-    I.w1 = I.BF16("markov_w1.weight", 256ull * w1_rows, &tot);
-    // The kernels below read these weights.
-    if (I.upload) {
-      std::string upload_error;
-      const bool uploaded = I.upload->Finish(&upload_error);
-      I.upload.reset();
-      if (!uploaded)
-        throw std::runtime_error("weight upload: " + upload_error);
-    }
-    // the converter's softmax of each fuse row: layers 0-2, then the head
-    for (int j = 0; j < 4; ++j) {
-      const std::string n = j < 3
-                                ? "blk." + std::to_string(j) + ".ctx_mix.weight"
-                                : std::string("markov_ctx_mix.weight");
-      std::memcpy(I.alpha[j], I.Need(n, GgmlType::kF32, 4).data,
-                  sizeof(I.alpha[j]));
-    }
-    d->weight_bytes_ = tot;
-    constexpr int B = dsp::kBlock;
-    constexpr int S = dsp::kHeadSessions;  // ProposeBatch: a slice per session
-    I.x = I.Alloc<float>(S * B * kE);
-    I.h = I.Alloc<float>(S * B * kE);
-    I.h16 = I.Alloc<_Float16>(S * B * kE);
-    I.q = I.Alloc<float>(S * B * 3072);
-    I.k = I.Alloc<float>(S * B * 1024);
-    I.v = I.Alloc<float>(S * B * 1024);
-    I.o16 = I.Alloc<_Float16>(S * B * 3072);
-    I.y = I.Alloc<float>(S * B * kE);
-    I.g = I.Alloc<float>(S * B * 9216);
-    I.u = I.Alloc<float>(S * B * 9216);
-    I.a16 = I.Alloc<_Float16>(S * B * 9216);
-    I.qa = I.Alloc<char>(static_cast<std::size_t>(S) * B * 9216);
-    I.qs = I.Alloc<float>(static_cast<std::size_t>(S) * B * (9216 / 32));
-    I.logits = I.Alloc<float>(static_cast<std::size_t>(S) * Impl::kHeadRows);
-    I.state = I.Alloc<float>(S * 256);
-    I.joint = I.Alloc<float>(S * 1024);
-    I.ws = I.Alloc<float>(S * (3 * 128 + 1));
-    if (I.bf16) {
-      I.o32 = I.Alloc<float>(S * B * 3072);
-      I.a32 = I.Alloc<float>(S * B * 9216);
-    }
-    {
-      // the kHeadRows text tokens with the largest markov_w1 rows (computed on
-      // the device from the already-uploaded I.w1 so the host mapping is not
-      // scanned)
-      const int V = target.vocab;
-      float* d_norms = nullptr;
-      Check(hipMalloc(reinterpret_cast<void**>(&d_norms),
-                      static_cast<std::size_t>(V) * sizeof(float)),
-            "w1 norms");
-      dsp::RowNormSqBf16(nullptr, I.w1, V, d_norms);
-      std::vector<float> h_norms(static_cast<std::size_t>(V));
-      Check(hipMemcpy(h_norms.data(), d_norms,
-                      static_cast<std::size_t>(V) * sizeof(float),
-                      hipMemcpyDeviceToHost),
-            "w1 norms");
-      (void)hipFree(d_norms);
-      std::vector<std::pair<float, int>> norm(static_cast<std::size_t>(V));
-      for (int t = 0; t < V; ++t)
-        norm[static_cast<std::size_t>(t)] = {
-            h_norms[static_cast<std::size_t>(t)], t};
-      const int keep = std::min(Impl::kHeadRows, V);
-      std::partial_sort(norm.begin(), norm.begin() + keep, norm.end(),
-                        [](const auto& a, const auto& b) {
-                          return a.first > b.first ||
-                                 (a.first == b.first && a.second < b.second);
-                        });
-      std::vector<int> ids(static_cast<std::size_t>(keep));
-      for (int i = 0; i < keep; ++i)
-        ids[static_cast<std::size_t>(i)] =
-            norm[static_cast<std::size_t>(i)].second;
-      std::sort(ids.begin(), ids.end());
-      I.head_ids = I.Alloc<int>(ids.size());
-      Check(hipMemcpy(I.head_ids, ids.data(), ids.size() * 4,
-                      hipMemcpyHostToDevice),
-            "head ids");
-      if (!I.head_bf16) {
-        I.head = I.Alloc<char>(ids.size() * (2304 / 32) * 34);
-        dsp::GatherQ8Rows(nullptr, target.output, I.head_ids,
-                          static_cast<int>(ids.size()), I.head);
-        tot += ids.size() * (2304 / 32) * 34;
-      }
-      // A BF16 head is read in place: its rows head_ids[r] (GemvBf16 row map).
-
-      // (W_U W_o)^T and W_U b_o as [256][R] int8 + [R] bias: gather the
-      // selected BF16 rows in row-major order and transpose+quantize on device.
-      const int R = static_cast<int>(ids.size());
-      const auto& w2t = I.Need("markov_w2.weight", GgmlType::kBF16,
-                               256ull * static_cast<std::uint64_t>(V));
-      const auto& b2t = I.Need("markov_w2.bias", GgmlType::kF32,
-                               static_cast<std::uint64_t>(V));
-      const auto* w2h = static_cast<const std::uint16_t*>(w2t.data);
-      const auto* b2h = static_cast<const float*>(b2t.data);
-      std::vector<std::uint16_t> w2_sel(static_cast<std::size_t>(R) * 256);
-      std::vector<float> cb_sel(static_cast<std::size_t>(R));
-      for (int i = 0; i < R; ++i) {
-        const auto t =
-            static_cast<std::size_t>(ids[static_cast<std::size_t>(i)]);
-        std::memcpy(&w2_sel[static_cast<std::size_t>(i) * 256], w2h + t * 256,
-                    256 * sizeof(std::uint16_t));
-        cb_sel[static_cast<std::size_t>(i)] = b2h[t];
-      }
-      I.cb = I.Alloc<float>(static_cast<std::size_t>(R));
-      I.base = I.Alloc<float>(static_cast<std::size_t>(dsp::kHeadSessions) *
-                              dsp::kBlock * R);
-      if (I.bf16) {
-        // the BF16 rows as they are, transposed to [256][R] (the logits
-        // kernel reads four consecutive rows per thread and rank)
-        std::vector<std::uint16_t> t(static_cast<std::size_t>(R) * 256);
-        for (int i = 0; i < R; ++i)
-          for (int j = 0; j < 256; ++j)
-            t[static_cast<std::size_t>(j) * R + i] =
-                w2_sel[static_cast<std::size_t>(i) * 256 + j];
-        I.ptb = I.Alloc<std::uint16_t>(t.size());
-        Check(hipMemcpy(I.ptb, t.data(), t.size() * sizeof(std::uint16_t),
-                        hipMemcpyHostToDevice),
-              "lr tables");
-        tot += t.size() * sizeof(std::uint16_t);
-      } else {
-        std::uint16_t* dw2 = nullptr;
-        Check(hipMalloc(reinterpret_cast<void**>(&dw2),
-                        w2_sel.size() * sizeof(std::uint16_t)),
-              "lr out");
-        Check(
-            hipMemcpy(dw2, w2_sel.data(), w2_sel.size() * sizeof(std::uint16_t),
-                      hipMemcpyHostToDevice),
-            "lr tables");
-        I.pt = I.Alloc<std::int8_t>(static_cast<std::size_t>(256) * R);
-        I.ps = I.Alloc<float>(static_cast<std::size_t>(R));
-        dsp::QuantPtBf16(nullptr, dw2, R, I.pt, I.ps);
-        Check(hipDeviceSynchronize(), "lr tables");
-        (void)hipFree(dw2);
-        tot +=
-            static_cast<std::size_t>(256) * R + static_cast<std::size_t>(R) * 4;
-      }
-      Check(hipMemcpy(I.cb, cb_sel.data(),
-                      static_cast<std::size_t>(R) * sizeof(float),
-                      hipMemcpyHostToDevice),
-            "lr bias");
-      Check(hipDeviceSynchronize(), "lr tables");
-      tot += static_cast<std::size_t>(R) * 4;
-    }
-    I.wsa = I.Alloc<float>(static_cast<std::size_t>(dsp::kHeads) *
-                           dsp::kAttnSplits * B * (128 + 2));
-    I.mix = I.Alloc<float>(static_cast<std::size_t>(Impl::kMaxInject) * 4 * kE);
-    I.mix16 =
-        I.Alloc<_Float16>(static_cast<std::size_t>(Impl::kMaxInject) * 3 * kE);
-    I.ikv = I.Alloc<float>(static_cast<std::size_t>(Impl::kMaxInject) * 2048);
-    I.d_anchor = I.Alloc<int>(dsp::kHeadSessions);
-    I.d_pos = I.Alloc<int>(dsp::kHeadSessions);
-    I.d_prev = I.Alloc<int>(dsp::kHeadSessions);
-    I.it_n = I.Alloc<int>(1);
-    I.it_e = I.Alloc<int>(Impl::kMaxInject / 64);
-    I.it_s = I.Alloc<int>(Impl::kMaxInject / 64);
-    I.it_c = I.Alloc<int>(Impl::kMaxInject / 64);
-    Check(I.host_pinned.Allocate(&I.h_in, 2 * dsp::kHeadSessions * sizeof(int)),
-          "pinned");
-    const auto slots = S * I.proposal_capacity;
-    if (slots > 0) {
-      I.d_tokens = I.Alloc<int>(slots);
-      I.d_conf = I.Alloc<float>(slots);
-      static_assert(alignof(int) == alignof(float));
-      Check(I.host_pinned.Allocate(&I.h_tokens,
-                                   slots * (sizeof(int) + sizeof(float))),
-            "pinned proposals");
-      I.h_conf = reinterpret_cast<float*>(I.h_tokens + slots);
-    }
-    I.small_items = I.Alloc<int>(8 * 4);
-    {
-      int host[8 * 4];
-      for (int r = 0; r < 8; ++r) {
-        host[r * 4] = 1;
-        host[r * 4 + 1] = 0;
-        host[r * 4 + 2] = 0;
-        host[r * 4 + 3] = r + 1;
-      }
-      Check(hipMemcpy(I.small_items, host, sizeof host, hipMemcpyHostToDevice),
-            "items");
-    }
-    {
-      std::vector<int> zeros(Impl::kMaxInject / 64, 0);
-      Check(hipMemcpy(I.it_e, zeros.data(), zeros.size() * 4,
-                      hipMemcpyHostToDevice),
-            "items");
-    }
-    // The host reads (mask row, alpha, markov tables) are done: drop the
-    // mapping's pages from the process.
-    for (const auto& region : I.reader->GetMappedRegions())
-      ::gufo::platform::ReleaseMappedPages(region.data, region.size);
-    impl->PrepareInjection();
-    I.PrepareProposal();
-    d->impl_ = std::move(impl);
-  } catch (const std::exception& e) {
+    auto drafter = std::unique_ptr<Drafter>(new Drafter);
+    drafter->impl_ = std::make_unique<Impl>();
+    auto& state = *drafter->impl_;
+    state.target = target;
+    state.proposal_capacity = dsp::ProposalCapacity(requested);
+    std::string why;
+    auto file = GgufReader::OpenFile(path, &why);
+    if (!file)
+      throw std::runtime_error(why);
+    drafter->weight_bytes_ = state.Load(*file, precision);
+    state.AllocateScratch();
+    state.PrepareInjection();
+    state.PrepareProposal();
+    return drafter;
+  } catch (const std::exception& ex) {
     if (error)
-      *error = std::string("DSpark draft ") + path + ": " + e.what();
+      *error = "DSpark draft " + path + ": " + ex.what();
     return nullptr;
   }
-  return d;
 }
 
 Drafter::~Drafter() = default;
@@ -909,35 +770,30 @@ void Drafter::Inject(hipStream_t s, State& st, const float* feats,
   }
 }
 void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
-  Impl& I = *impl_;
-  int m = 0;
-  for (const auto& r : rows)
-    m += std::max(r.n, 0);
-  if (m == 0)
-    return;
-  if (m > kMaxRows) {
-    for (const auto& r : rows)
-      Inject(s, *r.st, r.feats, r.pos0, r.n);
-    return;
+  while (!rows.empty()) {
+    // A long session has its own tiled prefill plan. Consecutive smaller
+    // sessions share the context-weight reads up to the batch row capacity.
+    if (rows.front().n > kMaxRows) {
+      const auto& row = rows.front();
+      Inject(s, *row.st, row.feats, row.pos0, row.n);
+      rows = rows.subspan(1);
+      continue;
+    }
+    int count = 0;
+    size_t lanes = 0;
+    while (lanes < rows.size()) {
+      const int add = std::max(rows[lanes].n, 0);
+      if (add > kMaxRows - count)
+        break;
+      count += add;
+      ++lanes;
+    }
+    if (count) {
+      Impl::Injection frame{*impl_, s, rows.first(lanes), count};
+      core::plan::ExecutePlan(impl_->injection[1], &frame);
+    }
+    rows = rows.subspan(lanes);
   }
-  Impl::Injection frame{I, s, rows, m};
-  core::plan::ExecutePlan(I.injection[1], &frame);
-}
-
-int Drafter::Propose(hipStream_t s, State& st, std::int32_t anchor,
-                     std::size_t pos, int n, std::int32_t* out,
-                     float* confidence, const More& more,
-                     const Coupled* coupled) {
-  Request r{.st = &st,
-            .anchor = anchor,
-            .pos = pos,
-            .n = n,
-            .out = out,
-            .confidence = confidence,
-            .more = more ? &more : nullptr,
-            .coupled = coupled};
-  ProposeBatch(s, std::span<Request>(&r, 1));
-  return r.done;
 }
 
 void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
@@ -949,7 +805,7 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   dsp::ProposeDspark(
       req, I.proposal_capacity,
       [&](unsigned g, auto& lane) {
-        pass.live[g] = lane.n > 0;
+        pass.last_depth[g] = lane.n;
         pass.draws[g] = lane.coupled ? &Impl::Proposal::draw<true>
                                      : &Impl::Proposal::draw<false>;
         I.h_in[g] = lane.anchor;

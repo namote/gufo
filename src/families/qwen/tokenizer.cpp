@@ -23,6 +23,8 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/text/byte_alphabet.hpp"
+#include "src/core/text/special_spans.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 
 namespace gufo::tokenization {
@@ -48,98 +50,8 @@ constexpr int HexCharToInt(char c) noexcept {
   return -1;
 }
 
-std::string ByteToGpt2Utf8(std::uint8_t b) {
-  static const auto b2u_map = []() {
-    std::array<std::string, 256> table;
-    for (int i = '!'; i <= '~'; ++i) {
-      table[i] = std::string(1, static_cast<char>(i));
-    }
-    for (int i = 161; i <= 172; ++i) {
-      char buf[3] = {static_cast<char>(0xC0 | (i >> 6)),
-                     static_cast<char>(0x80 | (i & 0x3F)), 0};
-      table[i] = buf;
-    }
-    for (int i = 174; i <= 255; ++i) {
-      char buf[3] = {static_cast<char>(0xC0 | (i >> 6)),
-                     static_cast<char>(0x80 | (i & 0x3F)), 0};
-      table[i] = buf;
-    }
-    int n = 0;
-    for (int i = 0; i < 256; ++i) {
-      if ((i < '!' || i > '~') && (i < 161 || i > 172) &&
-          (i < 174 || i > 255)) {
-        const int cp = 256 + n;
-        char buf[3] = {static_cast<char>(0xC0 | (cp >> 6)),
-                       static_cast<char>(0x80 | (cp & 0x3F)), 0};
-        table[i] = buf;
-        ++n;
-      }
-    }
-    return table;
-  }();
-  return b2u_map[b];
-}
-
-std::string UnescapeGpt2Bytes(std::string_view text) {
-  static const auto u2b_map = []() {
-    std::unordered_map<char32_t, std::uint8_t> m;
-    for (int b = '!'; b <= '~'; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    for (int b = 161; b <= 172; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    for (int b = 174; b <= 255; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    int n = 0;
-    for (int b = 0; b < 256; ++b) {
-      if ((b < '!' || b > '~') && (b < 161 || b > 172) &&
-          (b < 174 || b > 255)) {
-        m[static_cast<char32_t>(256 + n)] = static_cast<std::uint8_t>(b);
-        ++n;
-      }
-    }
-    return m;
-  }();
-
-  std::string result;
-  result.reserve(text.size());
-
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    char32_t cp = b0;
-    std::size_t len = 1;
-
-    if ((b0 & 0xE0) == 0xC0 && i + 1 < text.size()) {
-      cp =
-          ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
-      len = 2;
-    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < text.size()) {
-      cp = ((b0 & 0x0F) << 12) |
-           ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6) |
-           (static_cast<unsigned char>(text[i + 2]) & 0x3F);
-      len = 3;
-    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < text.size()) {
-      cp = ((b0 & 0x07) << 18) |
-           ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 12) |
-           ((static_cast<unsigned char>(text[i + 2]) & 0x3F) << 6) |
-           (static_cast<unsigned char>(text[i + 3]) & 0x3F);
-      len = 4;
-    }
-
-    auto it = u2b_map.find(cp);
-    if (it != u2b_map.end()) {
-      result.push_back(static_cast<char>(it->second));
-    } else {
-      result.append(text.substr(i, len));
-    }
-    i += len;
-  }
-
-  return result;
-}
+using ::gufo::tokenization::ByteToGpt2Utf8;
+using ::gufo::tokenization::UnescapeGpt2Bytes;
 
 struct Utf8CodePoint {
   UChar32 value{0};
@@ -484,6 +396,8 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromVocabulary(
     }
   }
 
+  tokenizer->special_initials_ =
+      ::gufo::tokenization::SpecialInitials(tokenizer->special_token_list_);
   tokenizer->endoftext_token_id_ =
       tokenizer->FindSpecialToken(kEndOfText).value_or(kInvalidTokenId);
   tokenizer->eos_token_id_ = tokenizer->FindSpecialToken(kImEnd).value_or(
@@ -559,89 +473,12 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
     }
   }
 
-  if (word_tokens.size() <= 1) {
-    return word_tokens;
-  }
-
-  // Merge the lowest-ranked adjacent pair repeatedly, leftmost first on a
-  // tie. Rescanning the whole word per merge is quadratic in the piece, and
-  // pre-tokenizer pieces are unbounded (a run of letters or of spaces is one
-  // piece), so hold the symbols in a linked list and the candidate pairs in a
-  // heap. Stale entries are discarded when popped.
-  constexpr std::size_t kNoSymbol = std::numeric_limits<std::size_t>::max();
-  const std::size_t count = word_tokens.size();
-  std::vector<std::size_t> previous(count);
-  std::vector<std::size_t> following(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    previous[i] = i == 0 ? kNoSymbol : i - 1;
-    following[i] = i + 1 < count ? i + 1 : kNoSymbol;
-  }
-
-  struct Candidate {
-    std::uint32_t rank;
-    std::size_t index;  ///< Left symbol; also the left-to-right tie-break.
-    TokenId left;
-    TokenId right;
-  };
-  const auto later = [](const Candidate& a, const Candidate& b) {
-    return a.rank != b.rank ? a.rank > b.rank : a.index > b.index;
-  };
-  std::priority_queue<Candidate, std::vector<Candidate>, decltype(later)>
-      candidates(later);
-
-  const auto offer = [&](std::size_t index, std::size_t right) {
-    const auto merge =
-        merge_ranks_.find({word_tokens[index], word_tokens[right]});
-    if (merge != merge_ranks_.end()) {
-      candidates.push({
-          .rank = merge->second.rank,
-          .index = index,
-          .left = word_tokens[index],
-          .right = word_tokens[right],
+  return ::gufo::tokenization::MergeRanked(
+      std::move(word_tokens), kInvalidTokenId,
+      [&](TokenId left, TokenId right) -> const Merge* {
+        auto it = merge_ranks_.find({left, right});
+        return it == merge_ranks_.end() ? nullptr : &it->second;
       });
-    }
-  };
-
-  for (std::size_t i = 0; i + 1 < count; ++i) {
-    offer(i, i + 1);
-  }
-
-  while (!candidates.empty()) {
-    const Candidate best = candidates.top();
-    candidates.pop();
-    const std::size_t right = following[best.index];
-    if (word_tokens[best.index] != best.left || right == kNoSymbol ||
-        word_tokens[right] != best.right) {
-      continue;  // A neighbouring merge already replaced this pair.
-    }
-
-    const auto merge = merge_ranks_.find({best.left, best.right});
-    if (merge == merge_ranks_.end() || merge->second.token == kInvalidTokenId) {
-      break;  // Ranked pair with no vocabulary entry: stop merging.
-    }
-
-    word_tokens[best.index] = merge->second.token;
-    const std::size_t after = following[right];
-    following[best.index] = after;
-    if (after != kNoSymbol) {
-      previous[after] = best.index;
-    }
-    word_tokens[right] = kInvalidTokenId;
-
-    if (previous[best.index] != kNoSymbol) {
-      offer(previous[best.index], best.index);
-    }
-    if (after != kNoSymbol) {
-      offer(best.index, after);
-    }
-  }
-
-  std::vector<TokenId> merged;
-  merged.reserve(count);
-  for (std::size_t i = 0; i != kNoSymbol; i = following[i]) {
-    merged.push_back(word_tokens[i]);
-  }
-  return merged;
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
@@ -697,79 +534,17 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
 std::vector<TokenId> QwenTokenizer::Encode(
     std::string_view text, const TokenizerOptions& options) const {
   std::vector<TokenId> tokens;
-  if (text.empty()) {
-    if (options.add_bos && bos_token_id_ != kInvalidTokenId) {
-      tokens.push_back(bos_token_id_);
-    }
-    if (options.add_eos && eos_token_id_ != kInvalidTokenId) {
-      tokens.push_back(eos_token_id_);
-    }
-    return tokens;
-  }
-
-  if (options.add_bos && bos_token_id_ != kInvalidTokenId) {
+  if (options.add_bos && bos_token_id_ != kInvalidTokenId)
     tokens.push_back(bos_token_id_);
-  }
-
-  if (!options.parse_special_tokens || special_token_to_id_.empty()) {
-    const auto chunk_tokens = BpeEncodeText(text);
-    tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
-  } else {
-    // Scan text for special token delimiters. Searching every special from
-    // the cursor on each turn costs a full pass per delimiter, so a long
-    // conversation pays for its own length once per turn. Each special keeps
-    // its next occurrence instead and only re-searches once the cursor has
-    // passed it, which walks the text once overall.
-    std::vector<std::size_t> occurrence(special_token_list_.size());
-    for (std::size_t i = 0; i < special_token_list_.size(); ++i) {
-      occurrence[i] = text.find(special_token_list_[i].first);
-    }
-
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-      std::size_t next_special_pos = std::string_view::npos;
-      std::string_view matched_special;
-      TokenId matched_id = kInvalidTokenId;
-
-      for (std::size_t i = 0; i < special_token_list_.size(); ++i) {
-        const auto& [special_str, id] = special_token_list_[i];
-        if (occurrence[i] != std::string_view::npos && occurrence[i] < pos) {
-          occurrence[i] = text.find(special_str, pos);
-        }
-        const auto found = occurrence[i];
-        if (found == std::string_view::npos) {
-          continue;
-        }
-        // Prefer the earliest match, and the longest where two specials
-        // start together.
-        if (next_special_pos == std::string_view::npos ||
-            found < next_special_pos ||
-            (found == next_special_pos &&
-             special_str.size() > matched_special.size())) {
-          next_special_pos = found;
-          matched_special = special_str;
-          matched_id = id;
-        }
-      }
-
-      if (next_special_pos == std::string_view::npos) {
-        // No more special tokens; encode remainder
-        const auto chunk = text.substr(pos);
-        const auto chunk_tokens = BpeEncodeText(chunk);
-        tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
-        break;
-      }
-
-      if (next_special_pos > pos) {
-        const auto chunk = text.substr(pos, next_special_pos - pos);
-        const auto chunk_tokens = BpeEncodeText(chunk);
-        tokens.insert(tokens.end(), chunk_tokens.begin(), chunk_tokens.end());
-      }
-
-      tokens.push_back(matched_id);
-      pos = next_special_pos + matched_special.size();
-    }
-  }
+  ::gufo::tokenization::VisitSpecialSpans(
+      text, special_token_list_,
+      options.parse_special_tokens ? std::string_view(special_initials_)
+                                   : std::string_view{},
+      [&](std::string_view chunk) {
+        const auto ids = BpeEncodeText(chunk);
+        tokens.insert(tokens.end(), ids.begin(), ids.end());
+      },
+      [&](TokenId id) { tokens.push_back(id); });
 
   if (options.add_eos && eos_token_id_ != kInvalidTokenId) {
     tokens.push_back(eos_token_id_);

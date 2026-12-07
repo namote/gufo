@@ -28,15 +28,6 @@ static __global__ void PleGateKernel(const float* key_n, const float* query_n,
   }
 }
 
-static __global__ void PleInjectKernel(float* res, const float* gated,
-                                       const float* conv, std::size_t count) {
-  const std::size_t i =
-      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
-  if (i < count) {
-    res[i] += gated[i] + conv[i];
-  }
-}
-
 static __launch_bounds__(256) __global__
     void SigmoidMulRotateKernel(float* __restrict__ x,
                                 const float* __restrict__ g, std::uint32_t rows,
@@ -70,17 +61,6 @@ static __global__ void Apply(float* x, const float* gate, float scale,
   x[i] = y;
   if constexpr (Q8)
     w8a8::QuantizeQ8_1Lane(y, packed, (i / width) * stride + i % width);
-}
-
-static __global__ void Bf16ToF16Kernel(std::uint16_t* data, std::size_t count) {
-  const std::size_t i =
-      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
-  if (i >= count)
-    return;
-  const std::uint32_t wide = static_cast<std::uint32_t>(data[i]) << 16;
-  const float value = __uint_as_float(wide);
-  const __half half = __float2half(value);
-  data[i] = __half_as_ushort(half);
 }
 
 }  // namespace gufo::hip::activation

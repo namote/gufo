@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/sampling/candidates.hpp"
 #include "src/kernels/rocm/sampling/linear.hpp"
 #include "src/kernels/rocm/sampling/penalty.hpp"
@@ -87,24 +88,6 @@ __global__ void PrepareSamplingKernel(const float* __restrict__ logits,
   }
   adjusted_logits[index] = isfinite(logits[index]) ? logits[index] : -INFINITY;
   token_ids[index] = static_cast<std::uint32_t>(index);
-}
-
-__global__ void TokenSetBiasKernel(float* __restrict__ logits,
-                                   const std::uint32_t* __restrict__ tokens,
-                                   float bias, std::size_t vocab_size) {
-  const std::size_t index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < vocab_size && ((tokens[index / 32U] >> (index % 32U)) & 1U))
-    logits[index] += bias;
-}
-
-__global__ void DenseLogitBiasKernel(float* __restrict__ logits,
-                                     const float* __restrict__ bias,
-                                     std::size_t vocab_size) {
-  const std::size_t index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < vocab_size)
-    logits[index] += bias[index];
 }
 
 __global__ void ApplySparsePenaltiesKernel(
@@ -1013,11 +996,10 @@ void LaunchTokenSetBias(float* logits, const std::uint32_t* tokens, float bias,
                         std::size_t vocab_size, hipStream_t stream) {
   if (logits == nullptr || tokens == nullptr || vocab_size == 0)
     throw std::invalid_argument("invalid token set bias launch");
-  TokenSetBiasKernel<<<static_cast<unsigned int>(
-                           (vocab_size + kSamplingThreads - 1U) /
-                           kSamplingThreads),
-                       kSamplingThreads, 0, stream>>>(logits, tokens, bias,
-                                                      vocab_size);
+  elementwise::Transform(vocab_size,stream,[=] __device__(size_t i) {
+    if ((tokens[i / 32U] >> (i % 32U)) & 1U)
+      logits[i] += bias;
+  });
 }
 
 DeviceLogitBias::~DeviceLogitBias() {
@@ -1090,11 +1072,7 @@ void LaunchDenseLogitBias(float* logits, const float* bias,
                           std::size_t vocab_size, hipStream_t stream) {
   if (logits == nullptr || bias == nullptr || vocab_size == 0)
     throw std::invalid_argument("invalid dense logit bias launch");
-  DenseLogitBiasKernel<<<static_cast<unsigned int>(
-                             (vocab_size + kSamplingThreads - 1U) /
-                             kSamplingThreads),
-                         kSamplingThreads, 0, stream>>>(logits, bias,
-                                                        vocab_size);
+  elementwise::Add(logits,bias,logits,vocab_size,stream);
 }
 
 namespace {

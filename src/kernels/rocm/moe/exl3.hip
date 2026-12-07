@@ -1,3 +1,4 @@
+#include "src/kernels/rocm/embedding/gather.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -19,17 +20,6 @@ void Check() {
   const auto status = hipGetLastError();
   if (status != hipSuccess)
     throw std::runtime_error(std::string("EXL3: ") + hipGetErrorString(status));
-}
-
-__global__ void ScatterRows(const float* x, const std::int32_t* map, float* y,
-                            unsigned rows, unsigned width) {
-  const auto i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i < std::size_t{rows} * width) {
-    const auto r = i / width;
-    const auto mapped =
-        std::size_t{static_cast<unsigned>(map[r])} * width + i % width;
-    y[mapped] = x[i];
-  }
 }
 
 // The same input rotation feeds one bank or a paired gate/up projection.
@@ -569,14 +559,6 @@ __global__ void GatherHead(const float* values, float* logits, unsigned prefix,
 
 }  // namespace
 
-void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
-                 std::uint32_t count, std::uint32_t width, hipStream_t stream) {
-  hipLaunchKernelGGL(ScatterRows,
-                     dim3((std::size_t{count} * width + 255) / 256), dim3(256),
-                     0, stream, x, slots, out, count, width);
-  Check();
-}
-
 namespace {
 // Blocks in y of a routed decode launch over `assignments` route tiles or
 // assignment rows; its blocks stride the rest.
@@ -794,8 +776,11 @@ void Exl3RotateExpertBuckets(const ex::DeviceLinear* bank, const float* input,
 void Exl3ScatterExpertBuckets(const float* packed, const std::int32_t* slots,
                               float* out, std::uint32_t assignments,
                               std::uint32_t width, hipStream_t stream) {
-  if (assignments != 0)
-    Exl3Scatter(packed, slots, out, assignments, width, stream);
+  if (assignments != 0 && width != 0) {
+    hip::embedding::CopyIndexedRows<float, std::int32_t, true>
+        <<<assignments, 256, 0, stream>>>(packed, slots, out, width, assignments);
+    Check();
+  }
 }
 
 namespace {

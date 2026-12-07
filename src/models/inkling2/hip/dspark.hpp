@@ -12,7 +12,7 @@ namespace gufo::models::inkling2::dsp {
 inline constexpr int kEmbd = 2304, kQ = 3072, kKV = 1024, kHead = 128,
                      kHeads = 24, kKvHeads = 8, kFf = 9216, kRank = 256,
                      kJoint = 2 * kRank + 2 * kEmbd,  // 5120
-    kFeat = 4, kLayers = 3;
+    kFeat = 4, kLayers = kDraftLayers;
 
 /// mix[n][j] (j < 4: the three layers' context inputs, then the Markov head's)
 /// = rms_norm(sum_i alpha[j][i] * feat[n][i]) * w[j]; out16 gets F16 copies of
@@ -88,25 +88,21 @@ void Swiglu(hipStream_t s, const float* g, const float* u, _Float16* out16,
 /// joint = W_j [state, w1[prev], h_i, f] + b; state = cand + sig(gate) (state -
 /// cand) with cand = tanh; lat = tanh, at joint + 3 * 256 (LrLogits8).
 struct MarkovArgs {
-  const uint16_t* w1;  // BF16 [201024][256]
+  const uint16_t* w1;  // BF16 [vocabulary][rank]
   const uint16_t* wj;  // BF16 [768][5120]
   const float* bj;     // [768]
   const float* h;      // [8][2304] block rows (output-normed)
   const float* f;      // [2304] Markov context of the token before the block
   float* state;        // [256]
-  float* joint;        // [768] scratch
+  float* joint;        // [4 * rank]: three projection outputs then the latent
   const int* prev;     // device: previous token
   int row;
 };
 void MarkovStep(hipStream_t s, const MarkovArgs& a);
 
-/// The proposal logits of one Markov step without a head pass: W_U (h_i + W_o
-/// lat + b_o) = base + (W_U W_o) lat + W_U b_o, with base = W_U h_i (Gemv8 of
-/// the block, once per draft), pt = (W_U W_o)^T [256][n] as an int8 table with
-/// one scale per row (n % 4 == 0, as QuantPt makes from the F32 table) and
-/// cb = W_U b_o precomputed.
-/// Batched LrLogits8 for `count` (1..8) sessions sharing one read of `pt`,
-/// `ps` and `cb`.
+/// Scores for an active lane: base[v] + scale[v]*dot(weight[v,:],latent) +
+/// bias[v]. The BF16 variant uses unit scale. All lanes borrow the same
+/// row-major matrix.
 struct LrBatch {
   const float* base[kHeadSessions];
   const float* lat[kHeadSessions];
@@ -115,16 +111,13 @@ struct LrBatch {
 };
 void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
                     const float* cb, const LrBatch& batch, int n);
-/// LrLogits8Batch from the exact BF16 table pt = (W_U W_o)^T [256][n]
-/// (n % 4 == 0): out = base + pt^T lat + cb.
 void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
                        const LrBatch& batch, int n);
 /// Row-wise squared L2 norms of BF16 [rows][256] into `out` [rows].
 void RowNormSqBf16(hipStream_t s, const uint16_t* src, int rows, float* out);
-/// Quantizes and transposes row-major BF16 [n][256] into int8 [256][n] + [n]
-/// scales.
-void QuantPtBf16(hipStream_t s, const uint16_t* src, int n, int8_t* q,
-                 float* scale);
+/// Quantize BF16 [vocabulary,rank] to signed codes with one F32 scale per row.
+void QuantizeScoreRows(hipStream_t s, const uint16_t* src, int n, int8_t* q,
+                       float* scale);
 
 /// tokens[row] = map[argmax(logits[0, n))] (first maximum; map null: the
 /// index itself), also *prev; conf[row] = the softmax probability of that
@@ -138,6 +131,9 @@ void Argmax(hipStream_t s, const float* logits, int n, const int* map,
 /// and `qs` ([ntiles][K/32][16] float) are device quantization scratch.
 void Gemv8(hipStream_t s, const void* w, int m, int k, const _Float16* x,
            float* y, int nrows, void* qa, float* qs);
+/// Project contiguous F16 context features through a Q8_0 dictionary.
+void ProjectContext(hipStream_t stream, const void* weights,
+                    const _Float16* inputs, float* output, unsigned rows);
 /// Gemv8 of n (<= 3) matrices of the same input in one launch.
 void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
             const _Float16* x, float* const* y, int nrows, void* qa, float* qs);

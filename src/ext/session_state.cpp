@@ -570,11 +570,6 @@ bool Region::PrepareWrite(std::size_t first, std::size_t end, std::size_t kept,
   return true;
 }
 
-std::vector<bool> Region::Restore(
-    std::span<const std::shared_ptr<SharedPage>> plan, std::size_t) const {
-  return std::vector<bool>(plan.size(), false);
-}
-
 bool Region::SettleRemaps(std::string* error) const {
   return pages_->SettleIfPending(error);
 }
@@ -836,7 +831,7 @@ std::unique_ptr<SessionState> SessionState::Create(
   state->regions_.reserve(buffers.size());
   for (StateBufferId id = 0; id < buffers.size(); ++id) {
     const StateBuffer& b = buffers[id];
-    const std::size_t bytes = declaration.Bytes(id, StateBytes::kSize);
+    const std::size_t bytes = b.bytes;
     const bool demand = b.kind == StateKind::kContext && pages->demand() &&
                         b.shape.segments == 1 &&
                         kPageBytes % b.shape.row_bytes == 0;

@@ -25,7 +25,6 @@
 namespace gufo::mem {
 class Region;
 class SessionState;
-class StateAccount;
 class StatePages;
 }  // namespace gufo::mem
 
@@ -117,9 +116,6 @@ public:
     return logits_stale_ || !logits_.empty();
   }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
-  /// Charges the global-attention K/V pages (mem::SessionState); null when
-  /// the session has no demand-mapped state.
-  [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;
   /// Before the model writes rows [first, end): backs rows [0, end) (plus a key
   /// tile) of every growing K/V region and makes the pages of the written rows
   /// private where a checkpoint shares them. Throws when that fails.
@@ -157,6 +153,7 @@ public:
   static constexpr std::size_t kKvMarginRows = 64;
 
 private:
+  void PrepareAppend(std::size_t count, bool prefill = false);
   friend class Engine;
   friend class SessionStateAccess;  // export/import of the per-visit
                                     // state
@@ -469,6 +466,9 @@ public:
 
 private:
   Engine() = default;
+  void PrepareDecode(std::span<Session* const> sessions,
+                     std::span<const std::int32_t> tokens);
+  void CheckTokens(std::span<const std::int32_t> tokens) const;
   /// The buffers of one session: per visit K and V (global visits grow with
   /// the context, window visits are rings) and the convolution history.
   struct StateLayout {

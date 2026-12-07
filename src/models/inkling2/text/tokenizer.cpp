@@ -2,64 +2,12 @@
 
 #include <algorithm>
 #include <array>
-#include <queue>
 
+#include "src/core/text/byte_alphabet.hpp"
+#include "src/core/text/special_spans.hpp"
 #include "src/models/inkling2/text/pretokenizer.hpp"
 
 namespace inkling2::text {
-
-namespace {
-
-// GPT-2 byte <-> unicode mapping.
-struct ByteMap {
-  std::array<char32_t, 256> to_cp{};
-  std::unordered_map<char32_t, std::uint8_t> from_cp;
-  ByteMap() {
-    int n = 0;
-    for (int b = 0; b < 256; ++b) {
-      const bool direct = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) ||
-                          (b >= 0xAE && b <= 0xFF);
-      to_cp[b] =
-          direct ? static_cast<char32_t>(b) : static_cast<char32_t>(256 + n++);
-      from_cp[to_cp[b]] = static_cast<std::uint8_t>(b);
-    }
-  }
-};
-const ByteMap& Bytes() {
-  static const ByteMap m;
-  return m;
-}
-
-// Decodes a GPT-2 byte-unicode string to raw bytes; false on a foreign
-// character.
-bool UnmapBytes(std::string_view s, std::string* out) {
-  out->clear();
-  const auto& m = Bytes();
-  for (std::size_t i = 0; i < s.size();) {
-    char32_t cp;
-    const auto c = static_cast<unsigned char>(s[i]);
-    std::size_t len;
-    if (c < 0x80) {
-      cp = c;
-      len = 1;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-      cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F);
-      len = 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-      cp = ((c & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
-      len = 3;
-    } else
-      return false;
-    const auto it = m.from_cp.find(cp);
-    if (it == m.from_cp.end())
-      return false;
-    out->push_back(static_cast<char>(it->second));
-    i += len;
-  }
-  return true;
-}
-
-}  // namespace
 
 std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
                                              std::string* error) {
@@ -87,11 +35,10 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
       t->bytes_[i] = d.tokens[i];
       t->is_special_[i] = 1;
       t->specials_.emplace_back(d.tokens[i], static_cast<TokenId>(i));
-      t->special_first_byte_[static_cast<unsigned char>(
-          d.tokens[i].empty() ? 0 : d.tokens[i][0])] = true;
       continue;
     }
-    if (!UnmapBytes(d.tokens[i], &t->bytes_[i]))
+    if (!::gufo::tokenization::DecodeByteSpelling(d.tokens[i], t->bytes_[i],
+                                                  false))
       return fail("token " + std::to_string(i) +
                   " is not in byte-unicode spelling");
     t->token_to_id_.emplace(t->bytes_[i], static_cast<TokenId>(i));
@@ -107,6 +54,7 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
                      return a.first.size() > b.first.size();
                    });
 
+  t->special_initials_ = ::gufo::tokenization::SpecialInitials(t->specials_);
   t->merges_.reserve(d.merges.size() * 2);
   std::string l, r;
   for (std::size_t i = 0; i < d.merges.size(); ++i) {
@@ -115,8 +63,10 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
         ' ', 1);  // a token may not start with a space; 'Ġ' stands for it
     if (sp == std::string::npos)
       return fail("malformed merge " + std::to_string(i));
-    if (!UnmapBytes(std::string_view(m).substr(0, sp), &l) ||
-        !UnmapBytes(std::string_view(m).substr(sp + 1), &r))
+    if (!::gufo::tokenization::DecodeByteSpelling(
+            std::string_view(m).substr(0, sp), l, false) ||
+        !::gufo::tokenization::DecodeByteSpelling(
+            std::string_view(m).substr(sp + 1), r, false))
       return fail("malformed merge " + std::to_string(i));
     const auto a = t->token_to_id_.find(l);
     const auto b = t->token_to_id_.find(r);
@@ -184,62 +134,17 @@ void Tokenizer::BpePiece(std::string_view piece,
       return;
     }
   }
-  const std::size_t n = piece.size();
-  thread_local std::vector<TokenId> sym;
-  thread_local std::vector<std::int32_t> prev, next;
-  sym.resize(n);
-  prev.resize(n);
-  next.resize(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    sym[i] = byte_token_[static_cast<unsigned char>(piece[i])];
-    prev[i] = static_cast<std::int32_t>(i) - 1;
-    next[i] = i + 1 < n ? static_cast<std::int32_t>(i + 1) : -1;
-  }
-  struct Cand {
-    std::uint32_t rank;
-    std::int32_t left;
-    TokenId lsym, rsym;
-    bool operator>(const Cand& o) const {
-      return rank != o.rank ? rank > o.rank : left > o.left;
-    }
-  };
-  std::priority_queue<Cand, std::vector<Cand>, std::greater<>> heap;
-  const auto push = [&](std::int32_t left) {
-    if (left < 0)
-      return;
-    const auto right = next[left];
-    if (right < 0)
-      return;
-    const auto it = merges_.find((static_cast<std::uint64_t>(sym[left]) << 32) |
-                                 sym[right]);
-    if (it != merges_.end())
-      heap.push({it->second.rank, left, sym[left], sym[right]});
-  };
-  for (std::size_t i = 0; i + 1 < n; ++i)
-    push(static_cast<std::int32_t>(i));
-  thread_local std::vector<char> dead;
-  dead.assign(n, 0);
-  while (!heap.empty()) {
-    const Cand c = heap.top();
-    heap.pop();
-    if (dead[c.left])
-      continue;
-    const auto right = next[c.left];
-    if (right < 0 || sym[c.left] != c.lsym || sym[right] != c.rsym)
-      continue;  // stale
-    const auto it =
-        merges_.find((static_cast<std::uint64_t>(c.lsym) << 32) | c.rsym);
-    sym[c.left] = it->second.result;
-    dead[right] = 1;
-    next[c.left] = next[right];
-    if (next[right] >= 0)
-      prev[next[right]] = c.left;
-    if (prev[c.left] >= 0)
-      push(prev[c.left]);
-    push(c.left);
-  }
-  for (std::int32_t i = 0; i >= 0; i = next[i])
-    out->push_back(sym[i]);
+  std::vector<TokenId> bytes;
+  bytes.reserve(piece.size());
+  for (const unsigned char b : piece)
+    bytes.push_back(byte_token_[b]);
+  const auto merged = ::gufo::tokenization::MergeRanked(
+      std::move(bytes), kInvalidToken,
+      [&](TokenId left, TokenId right) -> const Merge* {
+        auto it = merges_.find((uint64_t(left) << 32) | right);
+        return it == merges_.end() ? nullptr : &it->second;
+      });
+  out->insert(out->end(), merged.begin(), merged.end());
 }
 
 void Tokenizer::EncodeOrdinary(std::string_view text,
@@ -253,35 +158,11 @@ void Tokenizer::EncodeOrdinary(std::string_view text,
 
 void Tokenizer::Encode(std::string_view text, bool parse_special,
                        std::vector<TokenId>* out) const {
-  if (!parse_special || specials_.empty()) {
-    EncodeOrdinary(text, out);
-    return;
-  }
-  std::size_t seg = 0, i = 0;
-  while (i < text.size()) {
-    if (!special_first_byte_[static_cast<unsigned char>(text[i])]) {
-      ++i;
-      continue;
-    }
-    const std::pair<std::string, TokenId>* hit = nullptr;
-    for (const auto& s : specials_) {  // longest first: leftmost-longest
-      if (text.compare(i, s.first.size(), s.first) == 0) {
-        hit = &s;
-        break;
-      }
-    }
-    if (hit == nullptr) {
-      ++i;
-      continue;
-    }
-    if (i > seg)
-      EncodeOrdinary(text.substr(seg, i - seg), out);
-    out->push_back(hit->second);
-    i += hit->first.size();
-    seg = i;
-  }
-  if (seg < text.size())
-    EncodeOrdinary(text.substr(seg), out);
+  ::gufo::tokenization::VisitSpecialSpans(
+      text, specials_,
+      parse_special ? std::string_view(special_initials_) : std::string_view{},
+      [&](std::string_view part) { EncodeOrdinary(part, out); },
+      [&](TokenId id) { out->push_back(id); });
 }
 
 std::vector<TokenId> Tokenizer::Encode(std::string_view text,

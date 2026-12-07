@@ -16,13 +16,16 @@
 // content hash of every image.
 #include "src/models/inkling2/runner.hpp"
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/image.hpp>
@@ -46,6 +49,7 @@
 #include "src/core/adapt/abliteration.hpp"
 #include "src/core/logging.hpp"
 #include "src/core/speculative/verification_loop.hpp"
+#include "src/core/text/hip_text_runner.hpp"
 #include "src/ext/session_state.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
@@ -155,180 +159,6 @@ private:
   cache::Adapter* adapter_;
 };
 
-/// The device-loss probe (as HipTextModelRunner's in inference_backend.cpp):
-/// a four-byte device buffer and a private stream from load, so probing a
-/// lost context needs no allocation. HIP context loss is sticky: after a GPU
-/// reset even this memset fails with a hard error. Only such an error marks
-/// the device lost; a memset still pending at the deadline may be queued
-/// behind long kernels on the shared hardware queues, so it counts as usable.
-/// Used by the scheduler thread only.
-class DeviceProbe {
-public:
-  using Status = g::TextModelRunner::DeviceProbeStatus;
-  DeviceProbe() {
-    if (const auto e = hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking);
-        e != hipSuccess)
-      throw std::runtime_error(std::string("inkling2: device probe stream: ") +
-                               hipGetErrorString(e));
-    if (const auto e = hipMalloc(&buffer_, sizeof(std::uint32_t));
-        e != hipSuccess) {
-      (void)hipStreamDestroy(stream_);
-      throw std::runtime_error(
-          std::string("inkling2: device probe allocation: ") +
-          hipGetErrorString(e));
-    }
-  }
-  ~DeviceProbe() {
-    (void)hipFree(buffer_);
-    (void)hipStreamDestroy(stream_);
-  }
-  DeviceProbe(const DeviceProbe&) = delete;
-  DeviceProbe& operator=(const DeviceProbe&) = delete;
-
-  [[nodiscard]] Status Poll() {
-    // (the memset is a device call outside the engine mutex)
-    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    if (!pending_) {
-      // Clear the failed work unit's thread-local error before probing.
-      (void)hipGetLastError();
-      if (hipMemsetAsync(buffer_, 0, sizeof(std::uint32_t), stream_) !=
-              hipSuccess ||
-          hipGetLastError() != hipSuccess)
-        return Status::kLost;
-      pending_ = true;
-    }
-    const auto status = hipStreamQuery(stream_);
-    if (status == hipErrorNotReady)
-      return Status::kPending;
-    pending_ = false;
-    return status == hipSuccess ? Status::kUsable : Status::kLost;
-  }
-  [[nodiscard]] bool Usable() {
-    constexpr auto kTimeout = std::chrono::seconds(5);
-    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    for (;;) {
-      const auto status = Poll();
-      if (status == Status::kUsable)
-        return true;
-      if (status == Status::kLost)
-        return false;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        g::Logger::Warn("scheduler", "event=device_probe_timeout timeout_s=" +
-                                         std::to_string(kTimeout.count()));
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-  }
-
-private:
-  hipStream_t stream_ = nullptr;
-  void* buffer_ = nullptr;
-  bool pending_ = false;
-};
-
-/// Threads that stay up between decode steps for the requests' token
-/// selections (a host sampler pass over the vocabulary per sampled row).
-/// Run(n, f) calls f(0 .. n - 1) once each: the caller starts at once and the
-/// workers take the indices left as they wake, so short work never waits for
-/// a thread. One Run at a time; a second caller runs its indices alone.
-class LanePool {
-public:
-  explicit LanePool(unsigned threads) {
-    for (unsigned i = 0; i < threads; ++i)
-      threads_.emplace_back([this] { Work(); });
-  }
-  ~LanePool() {
-    {
-      const std::lock_guard lock(mutex_);
-      stop_ = true;
-    }
-    wake_.notify_all();
-    for (auto& t : threads_)
-      t.join();
-  }
-  LanePool(const LanePool&) = delete;
-  LanePool& operator=(const LanePool&) = delete;
-
-  template<class F>
-  void Run(std::size_t n, F&& f) {
-    std::unique_lock owner(owner_, std::try_to_lock);
-    if (n < 2 || !owner.owns_lock() || threads_.empty()) {
-      for (std::size_t k = 0; k < n; ++k)
-        f(k);
-      return;
-    }
-    struct alignas(128) Cursor {
-      std::atomic<std::size_t> next{0};
-    } cursor;
-    std::exception_ptr failure;
-    std::mutex failure_mutex;
-    const auto share = [&] {
-      for (;;) {
-        const std::size_t k = cursor.next.fetch_add(1);
-        if (k >= n)
-          return;
-        try {
-          f(k);
-        } catch (...) {
-          const std::lock_guard lock(failure_mutex);
-          if (!failure)
-            failure = std::current_exception();
-        }
-      }
-    };
-    using Share = decltype(share);
-    {
-      const std::lock_guard lock(mutex_);
-      invoke_ = [](const void* self) { (*static_cast<const Share*>(self))(); };
-      argument_ = &share;
-      open_ = true;
-      ++generation_;
-    }
-    wake_.notify_all();
-    share();
-    {
-      // workers that wake from here on find the run closed
-      std::unique_lock lock(mutex_);
-      open_ = false;
-      done_.wait(lock, [&] { return active_ == 0; });
-    }
-    if (failure)
-      std::rethrow_exception(failure);
-  }
-
-private:
-  void Work() {
-    std::uint64_t seen = 0;
-    std::unique_lock lock(mutex_);
-    for (;;) {
-      wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-      if (stop_)
-        return;
-      seen = generation_;
-      if (!open_)
-        continue;
-      const auto invoke = invoke_;
-      const void* argument = argument_;
-      ++active_;
-      lock.unlock();
-      invoke(argument);
-      lock.lock();
-      if (--active_ == 0)
-        done_.notify_one();
-    }
-  }
-
-  std::mutex owner_, mutex_;
-  std::condition_variable wake_, done_;
-  std::vector<std::thread> threads_;
-  void (*invoke_)(const void*){nullptr};
-  const void* argument_{nullptr};
-  std::size_t active_{0};
-  std::uint64_t generation_{0};
-  bool open_{false}, stop_{false};
-};
-
 Inkling2State& Require(g::TextRunnerState& s) {
   auto* p = dynamic_cast<Inkling2State*>(&s);
   if (p == nullptr)
@@ -379,7 +209,7 @@ std::vector<std::int32_t> ToIds(std::span<const g::TextRunnerToken> t) {
   return {t.begin(), t.end()};
 }
 
-class Inkling2Runner final : public g::TextModelRunner {
+class Inkling2Runner final : public g::HipTextModelRunner {
 public:
   using MakeResources = decltype(Inkling2RunnerOptions::make_cache_resources);
   Inkling2Runner(std::shared_ptr<Engine> engine,
@@ -672,30 +502,27 @@ public:
           // Gufo's decoder (PNG, JPEG, WebP; display orientation, RGB8), the
           // one that validated the upload.
           try {
-            const core::Image decoded = core::DecodeImage(*part.bytes);
-            out->pixels.w = static_cast<int>(decoded.width);
-            out->pixels.h = static_cast<int>(decoded.height);
-            out->pixels.rgb = decoded.pixels;
+            out->image = core::DecodeImage(*part.bytes);
             // detail: low caps the longer side at 512 pixels (at most 13 x 13
             // = 169 rows), as Gufo's Qwen path does.
             if (low)
-              vision::ShrinkToFit(&out->pixels, kLowDetailMaxSide);
+              vision::ShrinkToFit(&out->image, kLowDetailMaxSide);
           } catch (const std::exception& e) {
             throw std::invalid_argument(std::string("image decode failed: ") +
                                         e.what());
           }
           crypto::Sha256Hasher h;
           const std::uint64_t dims[2] = {
-              static_cast<std::uint64_t>(out->pixels.w),
-              static_cast<std::uint64_t>(out->pixels.h)};
+              static_cast<std::uint64_t>(out->image.width),
+              static_cast<std::uint64_t>(out->image.height)};
           h.Update({reinterpret_cast<const std::uint8_t*>(dims), sizeof dims});
-          h.Update(out->pixels.rgb);
+          h.Update(out->image.pixels);
           out->digest = h.Finish();
           return std::shared_ptr<const DecodedImage>(std::move(out));
         });
         entry->count =
             static_cast<std::size_t>(vision::VisionEncoder::CountTokens(
-                entry->image->pixels.w, entry->image->pixels.h));
+                entry->image->image.width, entry->image->image.height));
         images.push_back(std::move(entry));
       }
     }
@@ -880,54 +707,7 @@ public:
   [[nodiscard]] g::TextPrefillStep Prefill(
       g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
-    auto& st = Require(state);
-    if (offset != st.session().position())
-      throw std::logic_error(
-          "Inkling 2 Mini prefill offset does not match the session position");
-    if (offset >= prompt.size())
-      throw std::logic_error("Inkling 2 Mini prefill has no input");
-    const std::size_t consumed = std::min<std::size_t>(
-        {prompt.size() - offset, std::max<std::size_t>(max_input_tokens, 1),
-         kMaxStepTokens});
-    const auto ids = ToIds(prompt.subspan(offset, consumed));
-    // This fork's scheduler runs unsplit passes (one layer group). A
-    // cancelled request stops the pass at the next visit (tens of
-    // milliseconds) instead of finishing it.
-    PrefillYield yield{1, {}, st.cancelled};
-    // Image rows inside this chunk replace the placeholders' embeddings
-    // (encoded on first use).
-    std::vector<InputRows> rows;
-    if (st.prompt) {
-      for (const auto& e : st.prompt->images) {
-        const std::size_t lo = std::max(e->first, offset),
-                          hi = std::min(e->first + e->count, offset + consumed);
-        if (lo >= hi)
-          continue;
-        EnsureRows(*e);
-        rows.push_back({lo - offset, hi - lo,
-                        e->rows->device + (lo - e->first) * kVisionDim});
-      }
-    }
-    engine_->Forward(st.session(), ids, {},
-                     yield.groups >= 2 || yield.cancelled ? &yield : nullptr,
-                     rows);
-    // The prompt may end inside the assistant's block (reasoning off: header +
-    // text token).
-    st.block = Block::kIdle;
-    const auto done = offset + consumed;
-    if (done == prompt.size() && capacities_.draft > 0) {
-      st.history.assign(prompt.begin(), prompt.end());
-      st.history_ok = true;
-    }
-    if (done == prompt.size()) {
-      if (done >= 1 && prompt[done - 1] == t_header_)
-        st.block = Block::kAfterHeader;
-      if (done >= 2 && prompt[done - 2] == t_header_ &&
-          prompt[done - 1] == t_text_)
-        st.block = Block::kText;
-    }
-    return {.consumed_tokens = consumed,
-            .decode_ready = offset + consumed == prompt.size()};
+    return RunPrefill(state, prompt, offset, max_input_tokens, {}, {});
   }
 
   [[nodiscard]] Block BlockAt(std::span<const g::TextRunnerToken> prompt,
@@ -966,29 +746,30 @@ public:
       throw std::logic_error(
           "invalid Inkling 2 Mini in-pass checkpoint request");
     const std::size_t boundaries[] = {boundary};
-    return PrefillThroughAll(state, prompt, offset, max_input_tokens,
-                             boundaries, [&](std::size_t) {
-                               try {
-                                 *checkpoint = capture();
-                               } catch (...) {
-                                 // Optional retention may refuse; the live
-                                 // prefill stays valid.
-                                 checkpoint->reset();
-                               }
-                             });
+    return RunPrefill(state, prompt, offset, max_input_tokens, boundaries,
+                      [&](std::size_t) {
+                        try {
+                          *checkpoint = capture();
+                        } catch (...) {
+                          // Optional retention may refuse; the live
+                          // prefill stays valid.
+                          checkpoint->reset();
+                        }
+                      });
   }
   /// Prefills one chunk like Prefill, capturing each of the ascending
   /// `boundaries` the chunk covers without ending a pass there. `consume`
   /// runs with each boundary's index while that boundary is readable.
-  [[nodiscard]] g::TextPrefillStep PrefillThroughAll(
+  [[nodiscard]] g::TextPrefillStep RunPrefill(
       g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens,
       std::span<const std::size_t> boundaries,
       const std::function<void(std::size_t)>& consume) const {
     auto& st = Require(state);
-    if (!consume || boundaries.empty() ||
-        boundaries.size() > Engine::kMaxPassCheckpoints ||
-        offset != st.session().position() || offset >= prompt.size())
+    if (offset != st.session().position() || offset >= prompt.size())
+      throw std::logic_error("invalid Inkling 2 Mini prefill range");
+    if (!boundaries.empty() &&
+        (!consume || boundaries.size() > Engine::kMaxPassCheckpoints))
       throw std::logic_error(
           "invalid Inkling 2 Mini in-pass checkpoint request");
     const std::size_t consumed = std::min<std::size_t>(
@@ -1014,21 +795,26 @@ public:
                         e->rows->device + (lo - e->first) * kVisionDim});
       }
     }
-    std::vector<Block> blocks;
-    blocks.reserve(boundaries.size());
-    for (const std::size_t b : boundaries)
-      blocks.push_back(BlockAt(prompt, b));
-    double capture_ms = 0.0;
-    st.adapter().PrefillThrough(
-        st.slot(), ids, boundaries, blocks,
-        [&](std::size_t index) {
-          const auto t0 = std::chrono::steady_clock::now();
-          consume(index);
-          capture_ms += std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-        },
-        yield.groups >= 2 || yield.cancelled ? &yield : nullptr, rows);
+    const auto* cancel = yield.cancelled ? &yield : nullptr;
+    double capture_ms = 0;
+    if (boundaries.empty()) {
+      engine_->Forward(st.session(), ids, {}, cancel, rows);
+    } else {
+      std::vector<Block> blocks;
+      blocks.reserve(boundaries.size());
+      for (const std::size_t b : boundaries)
+        blocks.push_back(BlockAt(prompt, b));
+      st.adapter().PrefillThrough(
+          st.slot(), ids, boundaries, blocks,
+          [&](std::size_t index) {
+            const auto t0 = std::chrono::steady_clock::now();
+            consume(index);
+            capture_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          },
+          cancel, rows);
+    }
     st.block = Block::kIdle;
     const auto done = offset + consumed;
     if (done == prompt.size() && capacities_.draft > 0) {
@@ -1207,12 +993,43 @@ public:
   static constexpr int kNarrowRows = dsp::kBlock;
   template<class F>
   void ForEachLane(std::size_t n, std::size_t sampled, F&& f) const {
-    if (sampled <= kSerialRows) {
-      for (std::size_t k = 0; k < n; ++k)
-        f(k);
+    std::unique_lock owner(selection_mutex_, std::defer_lock);
+    if (sampled > kSerialRows && n > 1 && owner.try_lock()) {
+      // The service budgets up to seven sampler workers plus the caller.
+      size_t threads = std::min<size_t>(
+          {n, 8, std::max(1U, std::thread::hardware_concurrency())});
+      std::vector<std::exception_ptr> failures(n);
+      const auto visit = [&](size_t i) {
+        try {
+          f(i);
+        } catch (...) {
+          failures[i] = std::current_exception();
+        }
+      };
+#if defined(_OPENMP)
+      threads = std::min<size_t>(threads, omp_get_max_threads());
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+      for (size_t i = 0; i < n; ++i)
+        visit(i);
+#else
+      const auto stripe = [&](size_t lane) {
+        for (size_t i = lane; i < n; i += threads)
+          visit(i);
+      };
+      {
+        std::vector<std::jthread> workers;
+        for (size_t i = 1; i < threads; ++i)
+          workers.emplace_back(stripe, i);
+        stripe(0);
+      }
+#endif
+      for (const auto& failure : failures)
+        if (failure)
+          std::rethrow_exception(failure);
       return;
     }
-    lane_pool_.Run(n, f);
+    for (size_t i = 0; i < n; ++i)
+      f(i);
   }
 
   /// How a request's verified rows are selected and its drafts proposed.
@@ -2273,12 +2090,10 @@ public:
       const g::TextRunnerState& state) const override {
     return Require(state).session().position();
   }
-  /// The scheduler's device-loss checks (idle probe, and after a failed work
-  /// unit): see DeviceProbe.
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
-    return probe_.Poll();
+    const std::shared_lock gate(CaptureGate());
+    return HipTextModelRunner::PollDevice();
   }
-  [[nodiscard]] bool DeviceUsable() const override { return probe_.Usable(); }
 
 private:
   static constexpr std::size_t kMaxStepTokens = 4096;
@@ -2306,8 +2121,9 @@ private:
     if (vision_stream_ == nullptr &&
         hipStreamCreate(&vision_stream_) != hipSuccess)
       throw std::runtime_error("inkling2: cannot create the vision stream");
-    const auto& px = e.image->pixels;
-    if (!vision_->Encode(px.rgb.data(), px.w, px.h, vision_stream_, &r, &why))
+    const auto& px = e.image->image;
+    if (!vision_->Encode(px.pixels.data(), px.width, px.height, vision_stream_,
+                         &r, &why))
       throw std::runtime_error("inkling2: image encoding failed: " + why);
     if (static_cast<std::size_t>(r.n_tokens) != e.count ||
         r.dim != static_cast<int>(kVisionDim))
@@ -2340,12 +2156,9 @@ private:
   std::string vision_identity_;
   const core::Capacities capacities_;
   const core::speculative::WidthMode width_mode_;
-  // threads for the requests' selections (up to eight rows a step)
-  mutable LanePool lane_pool_{
-      std::min(7U, std::max(1U, std::thread::hardware_concurrency()) - 1)};
+  mutable std::mutex selection_mutex_;
   mutable std::mutex vision_mutex_;
   mutable ImageCache image_cache_;
-  mutable DeviceProbe probe_;
   mutable hipStream_t vision_stream_ = nullptr;
   g::TextRunnerToken t_header_{}, t_text_{}, t_thinking_{}, t_end_message_{},
       t_invoke_{};

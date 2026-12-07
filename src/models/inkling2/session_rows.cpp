@@ -32,10 +32,6 @@ std::uint32_t Position32(std::size_t position) {
 
 }  // namespace
 
-std::shared_ptr<mem::StateAccount> Session::account() const {
-  return state_ ? state_->account() : nullptr;
-}
-
 void Session::EnsureRows(std::size_t end) {
   std::string error;
   for (const auto& region : regions_) {
@@ -204,11 +200,12 @@ void SessionStateAccess::ReleaseRows(Session& s) noexcept {
 // ---- SessionStateAccess: KVarN records
 // ---------------------------------------
 
-hip::KvarnTail SessionStateAccess::KvarnTailOf(const Session& s) {
+::gufo::hip::KvarnTail SessionStateAccess::KvarnTailOf(const Session& s) {
   return s.kvarn_tail_;
 }
 
-void SessionStateAccess::SetKvarnTail(Session& s, const hip::KvarnTail& tail) {
+void SessionStateAccess::SetKvarnTail(Session& s,
+                                      const ::gufo::hip::KvarnTail& tail) {
   s.kvarn_tail_ = tail;
 }
 

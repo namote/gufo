@@ -53,12 +53,15 @@ public:
   /// starts again at the restored position, and drafts attend to what there
   /// is); `f` is the Markov context of position f_pos.
   struct State {
-    void* k[3] = {};
-    void* v[3] = {};
-    std::size_t cap[3] = {};  // rows (window layers: rings)
-    float* f = nullptr;       // [2304]
+    void* k[kDraftLayers] = {};
+    void* v[kDraftLayers] = {};
+    std::size_t cap[kDraftLayers] = {};  // rows (window layers: rings)
+    float* f = nullptr;                  // [2304]
     std::size_t first = 0, valid = 0;
     std::size_t f_pos = static_cast<std::size_t>(-1);
+    [[nodiscard]] std::size_t PrefixAt(std::size_t position) const {
+      return first <= position && position <= valid ? first : position;
+    }
   };
   static constexpr std::size_t kWindow = 1024;
   /// Feature row of one token: [4][2304] floats.
@@ -115,14 +118,8 @@ public:
     float temperature = 1.f, min_p = 0.f;
     float u[dsp::kBlock - 1] = {};
   };
-  /// Up to `n` (within the configured proposal capacity) greedy proposals after
-  /// `anchor` at `pos`, and optionally each one's draft probability (the
-  /// softmax maximum over the proposal head). Returns how many were drafted.
-  int Propose(hipStream_t s, State& st, std::int32_t anchor, std::size_t pos,
-              int n, std::int32_t* out, float* confidence = nullptr,
-              const More& more = {}, const Coupled* coupled = nullptr);
   /// Proposals of several sessions at once (up to dsp::kHeadSessions): each
-  /// request's drafts are those a lone Propose gives, and every weight row is
+  /// request uses its own context and every projection weight row is
   /// read once for all of them.
 
   struct Request {

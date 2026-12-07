@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/media/image_cache.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/vision/vision_image.hpp"
 
@@ -28,7 +29,7 @@ using ImageDigest = std::array<std::uint8_t, 32>;
 /// An uploaded image after decoding (and the low-detail shrink): its RGB
 /// pixels and the SHA-256 of its size and pixels.
 struct DecodedImage {
-  vision::ImageU8 pixels;
+  core::Image image;
   ImageDigest digest{};
 };
 
@@ -65,77 +66,28 @@ public:
   [[nodiscard]] std::shared_ptr<const DecodedImage> Decoded(
       const std::shared_ptr<const std::vector<std::uint8_t>>& bytes, bool low,
       const std::function<std::shared_ptr<const DecodedImage>()>& decode) {
-    const std::size_t key =
-        std::hash<std::string_view>{}(std::string_view(
-            reinterpret_cast<const char*>(bytes->data()), bytes->size())) ^
-        (low ? 0x9e3779b97f4a7c15ULL : 0);
-    {
-      const std::lock_guard<std::mutex> lock(mutex_);
-      for (auto it = decoded_.begin(); it != decoded_.end(); ++it) {
-        if (it->key != key || it->low != low ||
-            (it->bytes != bytes && *it->bytes != *bytes))
-          continue;
-        decoded_.splice(decoded_.begin(), decoded_, it);
-        return decoded_.front().image;
-      }
-    }
+    const core::EncodedImageKey key(bytes, low);
+    if (auto cached = decoded_.Find(key))
+      return cached;
     auto image = decode();
-    const std::size_t cost = bytes->size() + image->pixels.rgb.size();
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (cost <= kDecodedBytes) {
-      decoded_.push_front({key, low, bytes, image, cost});
-      decoded_bytes_ += cost;
-      while (decoded_bytes_ > kDecodedBytes) {
-        decoded_bytes_ -= decoded_.back().cost;
-        decoded_.pop_back();
-      }
-    }
-    return image;
+    return decoded_.Insert(key, image, image->image.pixels.size(),
+                           bytes->size());
   }
 
   [[nodiscard]] std::shared_ptr<const ImageRows> FindRows(
       const ImageDigest& digest) {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = rows_.begin(); it != rows_.end(); ++it) {
-      if (it->digest != digest)
-        continue;
-      rows_.splice(rows_.begin(), rows_, it);
-      return rows_.front().rows;
-    }
-    return nullptr;
+    return rows_.Find(digest);
   }
+
   void PutRows(const ImageDigest& digest,
                std::shared_ptr<const ImageRows> rows) {
-    const std::size_t cost = rows->bytes();
-    if (cost > kRowsBytes)
-      return;
-    std::list<RowsEntry> evicted;  // freed outside the lock
-    const std::lock_guard<std::mutex> lock(mutex_);
-    rows_.push_front({digest, std::move(rows)});
-    rows_bytes_ += cost;
-    while (rows_bytes_ > kRowsBytes) {
-      rows_bytes_ -= rows_.back().rows->bytes();
-      evicted.splice(evicted.begin(), rows_, std::prev(rows_.end()));
-    }
+    rows_.Insert(digest, rows, rows->bytes());
   }
 
 private:
-  struct DecodedEntry {
-    std::size_t key;
-    bool low;
-    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
-    std::shared_ptr<const DecodedImage> image;
-    std::size_t cost;
-  };
-  struct RowsEntry {
-    ImageDigest digest;
-    std::shared_ptr<const ImageRows> rows;
-  };
-  std::mutex mutex_;
-  std::list<DecodedEntry> decoded_;  // most recently used first
-  std::list<RowsEntry> rows_;
-  std::size_t decoded_bytes_ = 0;
-  std::size_t rows_bytes_ = 0;
+  core::ImageResultCache<core::EncodedImageKey, DecodedImage> decoded_{
+      kDecodedBytes};
+  core::ImageResultCache<ImageDigest, ImageRows> rows_{kRowsBytes};
 };
 
 }  // namespace gufo::models::inkling2

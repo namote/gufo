@@ -45,6 +45,7 @@ private:
     const Engine::PrefillCheckpoint* cp = nullptr;
     Block block = Block::kIdle;
   };
+  [[nodiscard]] cache::Rows CapturePosition() const;
   void GuardAll();  // BeforeOverwrite for every row component, whole context
   void ReleaseAll() noexcept;  // BeforeRelease likewise
   /// Drops everything a restore staged (under restore_mutex).

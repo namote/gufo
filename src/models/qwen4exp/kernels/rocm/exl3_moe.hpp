@@ -28,7 +28,6 @@ using quant::exl3::Exl3RoutedMlp;
 using quant::exl3::Exl3RoutedTrace;
 using quant::exl3::Exl3RouteTile;
 using quant::exl3::Exl3RouteTileRows;
-using quant::exl3::Exl3Scatter;
 using quant::exl3::Exl3ScatterExpertBuckets;
 using quant::exl3::Exl3Scratch;
 using quant::exl3::kExl3FusedTileAssignments;

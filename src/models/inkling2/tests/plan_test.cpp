@@ -514,7 +514,7 @@ std::map<std::string, DraftTensorMeta> DraftFile(
   for (int l = 0; l < kDraftLayers; ++l)
     for (const auto& m : kDraftMatrices)
       f["blk." + std::to_string(l) + "." + std::string(m.suffix)] = {
-          type, m.elements};
+          type, m.input_columns, m.output_rows};
   for (const auto& [name, meta] : edit) {
     if (meta)
       f[name] = *meta;
@@ -548,29 +548,32 @@ void TestDraftLayout() {
   CHECK(Classify(DraftFile(GgmlType::kBF16), &why) == DraftMatrixType::kBF16);
   // one BF16 matrix among Q8_0 ones (and the reverse) is refused
   why.clear();
-  CHECK(
-      !Classify(DraftFile(GgmlType::kQ8_0,
-                          {{"blk.2.ffn_down.weight",
-                            DraftTensorMeta{GgmlType::kBF16, 9216ull * 2304}}}),
-                &why));
+  CHECK(!Classify(DraftFile(GgmlType::kQ8_0,
+                            {{"blk.2.ffn_down.weight",
+                              DraftTensorMeta{GgmlType::kBF16, 9216, 2304}}}),
+                  &why));
   CHECK(Has(why, "blk.2.ffn_down.weight is BF16") && Has(why, "Q8_0"));
   why.clear();
-  CHECK(
-      !Classify(DraftFile(GgmlType::kBF16,
-                          {{"blk.0.attn_k_ctx.weight",
-                            DraftTensorMeta{GgmlType::kQ8_0, 2304ull * 1024}}}),
-                &why));
+  CHECK(!Classify(DraftFile(GgmlType::kBF16,
+                            {{"blk.0.attn_k_ctx.weight",
+                              DraftTensorMeta{GgmlType::kQ8_0, 2304, 1024}}}),
+                  &why));
   CHECK(Has(why, "blk.0.attn_k_ctx.weight is Q8_0"));
+  why.clear();
+  CHECK(!Classify(DraftFile(GgmlType::kBF16,
+                            {{"blk.0.attn_q.weight",
+                              DraftTensorMeta{GgmlType::kBF16, 3072, 2304}}}),
+                  &why));
+  CHECK(Has(why, "unexpected tensor blk.0.attn_q.weight"));
   // other types, sizes, a missing matrix
   why.clear();
   CHECK(!Classify(DraftFile(GgmlType::kF16), &why));
   CHECK(Has(why, "expected Q8_0 or BF16"));
   why.clear();
-  CHECK(
-      !Classify(DraftFile(GgmlType::kBF16,
-                          {{"blk.1.attn_q.weight",
-                            DraftTensorMeta{GgmlType::kBF16, 2304ull * 2048}}}),
-                &why));
+  CHECK(!Classify(DraftFile(GgmlType::kBF16,
+                            {{"blk.1.attn_q.weight",
+                              DraftTensorMeta{GgmlType::kBF16, 2304, 2048}}}),
+                  &why));
   CHECK(Has(why, "unexpected tensor blk.1.attn_q.weight"));
   why.clear();
   CHECK(!Classify(DraftFile(GgmlType::kBF16, {{"blk.1.ffn_up.weight", {}}}),

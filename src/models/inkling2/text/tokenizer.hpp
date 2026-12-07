@@ -1,11 +1,10 @@
 // Inkling 2 byte-level BPE tokenizer (tiktoken-compatible; HF "ignore_merges").
 //
 // Built from the GGUF tokenizer metadata (tokens in GPT-2 byte-unicode
-// spelling, merges, token types). Pre-tokenization is the hand-written scanner
-// in pretokenizer.hpp. Encode matches
-// tokenizers.Tokenizer.encode(add_special_tokens =False) of the official
-// tokenizer.json for text with special-token parsing, and tiktoken's
-// encode_ordinary for parse_special=false.
+// spelling, merges, token types). Pre-tokenization applies the official split
+// expression. Encode matches tokenizers.Tokenizer.encode(add_special_tokens
+// =False) of the official tokenizer.json for text with special-token parsing,
+// and tiktoken's encode_ordinary for parse_special=false.
 #pragma once
 
 #include <cstdint>
@@ -17,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/text/ranked_bpe.hpp"
 #include "src/models/inkling2/text/gguf_meta.hpp"
 
 namespace inkling2::text {
@@ -79,13 +79,10 @@ private:
       return static_cast<std::size_t>(k * 0x9E3779B97F4A7C15ull >> 20);
     }
   };
-  struct Merge {
-    std::uint32_t rank;
-    TokenId result;
-  };
+  using Merge = ::gufo::tokenization::MergeRule;
   std::unordered_map<std::uint64_t, Merge, PairHash> merges_;
   std::vector<std::pair<std::string, TokenId>> specials_;
-  bool special_first_byte_[256]{};
+  std::string special_initials_;
   TokenId byte_token_[256]{};
   TokenId eos_{kInvalidToken};
   TokenId pad_{kInvalidToken};

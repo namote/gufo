@@ -222,6 +222,8 @@ public:
       std::string_view key) const noexcept;
   [[nodiscard]] std::optional<bool> GetMetadataBool(
       std::string_view key) const noexcept;
+  [[nodiscard]] std::span<const double> GetMetadataFloatArray(
+      std::string_view key) const noexcept;
   [[nodiscard]] std::vector<std::string_view> GetMetadataStringArray(
       std::string_view key) const;
   /// Every metadata key, sorted.

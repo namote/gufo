@@ -263,13 +263,6 @@ __global__ void ScoreLogprobsKernel(const float* logits,
           : 0.0;
 }
 
-__global__ void MaskDraftLogitsKernel(float* logits, const std::int32_t* table,
-                                      std::uint32_t n) {
-  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n && table[i] < 0)
-    logits[i] = -INFINITY;
-}
-
 __global__ void GatherDraftLogitsKernel(float* logits,
                                         const std::int32_t* table,
                                         std::uint32_t prefix, std::uint32_t n) {
@@ -282,19 +275,6 @@ __global__ void GatherDraftLogitsKernel(float* logits,
   __syncthreads();
   if (i < n)
     logits[prefix + i] = value;
-}
-
-__global__ void RemapDraftIdsKernel(std::uint32_t* ids, std::uint32_t n,
-                                    std::uint32_t prefix,
-                                    const std::int32_t* table,
-                                    std::uint32_t table_rows) {
-  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n || ids[i] < prefix)
-    return;
-  // A row past the table reads as an empty slot (-1), not past the table.
-  const std::uint32_t row = ids[i] - prefix;
-  ids[i] =
-      row < table_rows ? static_cast<std::uint32_t>(table[row]) : UINT32_MAX;
 }
 
 }  // namespace gufo::hip::verification

@@ -598,8 +598,8 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
                   int padded_rows, int cols, float* dst) {
   const size_t total = (size_t)padded_rows * cols;
   const auto launch = [&](const auto* typed) {
-    ::gufo::hip::elementwise::PadToFloat<<<(total + 255) / 256, 256, 0, s>>>(
-        typed, dst, size_t(rows) * cols, total);
+    ::gufo::hip::elementwise::Convert<true>(typed, dst, total, s,
+                                            size_t(rows) * cols);
   };
   if (type == 0)
     launch(static_cast<const float*>(src));

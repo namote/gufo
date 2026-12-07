@@ -534,10 +534,6 @@ float Iq3sValue(const block_iq3_s& block, std::size_t index) noexcept {
 
 }  // namespace
 
-const std::uint32_t* Iq3sGrid() noexcept {
-  return kIq3sGrid.data();
-}
-
 void DequantizeIQ4_NL(const void* src, float* dst, std::size_t k) {
   const auto* blocks = static_cast<const block_iq4_nl*>(src);
   const std::size_t nb = k / 32;
@@ -608,6 +604,47 @@ float DotProductIQ3_S(const void* row_data, std::span<const float> vec,
     }
   }
   return sum;
+}
+
+void DecodeRowsF32(core::GgmlType type, const std::uint8_t* src,
+                   std::size_t src_row_bytes, std::size_t rows,
+                   std::size_t cols, float* dst) {
+  for (std::size_t r = 0; r < rows; ++r) {
+    const std::uint8_t* in = src + r * src_row_bytes;
+    float* out = dst + r * cols;
+    switch (type) {
+      case core::GgmlType::kF32:
+        std::memcpy(out, in, cols * sizeof(float));
+        break;
+      case core::GgmlType::kQ8_0:
+        DequantizeQ8_0(in, out, cols);
+        break;
+      case core::GgmlType::kQ5_K:
+        DequantizeQ5_K(in, out, cols);
+        break;
+      case core::GgmlType::kQ6_K:
+        DequantizeQ6_K(in, out, cols);
+        break;
+      case core::GgmlType::kBF16:
+        for (std::size_t i = 0; i < cols; ++i) {
+          std::uint16_t h = 0;
+          std::memcpy(&h, in + 2 * i, 2);
+          const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+          std::memcpy(out + i, &bits, 4);
+        }
+        break;
+      case core::GgmlType::kF16:
+        for (std::size_t i = 0; i < cols; ++i) {
+          std::uint16_t h = 0;
+          std::memcpy(&h, in + 2 * i, 2);
+          out[i] = Fp16ToFloat(h);
+        }
+        break;
+      default:
+        std::fill_n(out, cols, 0.0F);
+        break;
+    }
+  }
 }
 
 }  // namespace gufo::quant

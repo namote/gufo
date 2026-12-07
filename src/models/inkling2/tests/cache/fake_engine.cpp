@@ -422,15 +422,6 @@ void Engine::Decode(Session& s, std::int32_t token) {
 
 // ---- SessionStateAccess copies (state_access.cpp on the GPU) ----
 
-void SessionStateAccess::LogitsOut(const Session& s, std::byte* dst,
-                                   std::size_t bytes) {
-  if (s.logits().size() * 4 != bytes) {
-    std::memset(dst, 0, bytes);
-    return;
-  }
-  std::memcpy(dst, s.logits().data(), bytes);
-}
-
 void SessionStateAccess::RowsOut(const Session& s, std::uint32_t visit,
                                  bool value, cache::Rows first, cache::Rows end,
                                  std::byte* dst) {

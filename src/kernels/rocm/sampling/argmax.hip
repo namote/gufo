@@ -9,6 +9,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/kernels/rocm/sampling/argmax.hpp"
+#include "src/kernels/rocm/sampling/row_argmax.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -19,75 +20,64 @@ constexpr std::size_t kArgmaxTile = 4096;
 
 template<bool Partial = false, bool MapIndices = false, bool MaxElement = false,
          bool RejectNonFinite = false>
-__global__ void BatchedArgmaxKernel(
-    const float* __restrict__ logits, std::uint32_t* __restrict__ out_tokens,
-    std::size_t vocab_size, std::size_t row_stride,
-    float* partial_values = nullptr, std::uint32_t* partial_tokens = nullptr,
-    const float* first_logits = nullptr, std::size_t first_stride = 0) {
-  const std::size_t row = Partial ? blockIdx.y : blockIdx.x;
-  const std::size_t tid = threadIdx.x;
-  const float* row_logits = logits + (row * row_stride);
-  const std::size_t begin = Partial ? blockIdx.x * kArgmaxTile : 0;
-  const std::size_t end = Partial && begin + kArgmaxTile < vocab_size
-                              ? begin + kArgmaxTile
-                              : vocab_size;
+struct LogitRows {
+  const float* logits;
+  std::uint32_t* out_tokens;
+  std::size_t vocab_size, row_stride;
+  float* partial_values{};
+  std::uint32_t* partial_tokens{};
+  const float* first_logits{};
+  std::size_t first_stride{};
 
-  float max_val = -INFINITY;
-  std::uint32_t max_idx = kInvalidSampleToken;
-  for (std::size_t index = begin + tid; index < end; index += blockDim.x) {
-    const float value = row_logits[index];
-    const auto candidate = MapIndices ? partial_tokens[row * vocab_size + index]
-                                      : static_cast<std::uint32_t>(index);
-    if constexpr (RejectNonFinite) {
-      if (!isfinite(value)) {
-        max_val = INFINITY;
-        max_idx = kInvalidSampleToken;
-        break;
+  __device__ IndexedScore Scan() const {
+    const std::size_t row = Partial ? blockIdx.y : blockIdx.x;
+    const float* row_logits = logits + (row * row_stride);
+    const std::size_t begin = Partial ? blockIdx.x * kArgmaxTile : 0;
+    const std::size_t end = Partial && begin + kArgmaxTile < vocab_size
+                                ? begin + kArgmaxTile
+                                : vocab_size;
+
+    IndexedScore best{-INFINITY, kInvalidSampleToken};
+    for (std::size_t index = begin + threadIdx.x; index < end;
+         index += blockDim.x) {
+      const float value = row_logits[index];
+      const auto candidate = MapIndices
+                                 ? partial_tokens[row * vocab_size + index]
+                                 : static_cast<std::uint32_t>(index);
+      if constexpr (RejectNonFinite) {
+        if (!isfinite(value)) {
+          return {INFINITY, kInvalidSampleToken};
+        }
       }
+      if (MaxElement ? !isnan(value) : isfinite(value))
+        best.Include({value, candidate});
     }
-    if ((MaxElement ? !isnan(value) : isfinite(value)) &&
-        (value > max_val || (value == max_val && candidate < max_idx))) {
-      max_val = value;
-      max_idx = candidate;
-    }
+    return best;
   }
 
-  __shared__ float shared_max[256];
-  __shared__ std::uint32_t shared_index[256];
-  shared_max[tid] = max_val;
-  shared_index[tid] = max_idx;
-  __syncthreads();
-
-  for (std::size_t stride = blockDim.x / 2; stride > 0; stride /= 2) {
-    if (tid < stride && (shared_max[tid + stride] > shared_max[tid] ||
-                         (shared_max[tid + stride] == shared_max[tid] &&
-                          shared_index[tid + stride] < shared_index[tid]))) {
-      shared_max[tid] = shared_max[tid + stride];
-      shared_index[tid] = shared_index[tid + stride];
-    }
-    __syncthreads();
-  }
-
-  if (tid == 0) {
+  __device__ void Store(IndexedScore winner) const {
+    if (threadIdx.x != 0)
+      return;
+    const std::size_t row = Partial ? blockIdx.y : blockIdx.x;
     if constexpr (Partial) {
       const auto offset = row * gridDim.x + blockIdx.x;
-      partial_values[offset] = shared_max[0];
-      partial_tokens[offset] = shared_index[0];
+      partial_values[offset] = winner.score;
+      partial_tokens[offset] = winner.index;
     } else {
       if constexpr (MaxElement)
         out_tokens[row] =
-            isnan(first_logits[row * first_stride]) ? 0 : shared_index[0];
+            isnan(first_logits[row * first_stride]) ? 0 : winner.index;
       else
-        out_tokens[row] = shared_index[0];
+        out_tokens[row] = winner.index;
     }
   }
-}
+};
 
 hipError_t PrepareBatchedGPUArgmax() {
   for (const void* kernel :
-       {reinterpret_cast<const void*>(BatchedArgmaxKernel<true>),
-        reinterpret_cast<const void*>(BatchedArgmaxKernel<false, true>),
-        reinterpret_cast<const void*>(BatchedArgmaxKernel<>)}) {
+       {reinterpret_cast<const void*>(RowArgmaxKernel<LogitRows<true>>),
+        reinterpret_cast<const void*>(RowArgmaxKernel<LogitRows<false, true>>),
+        reinterpret_cast<const void*>(RowArgmaxKernel<LogitRows<>>)}) {
     hipFuncAttributes attributes{};
     const auto status = hipFuncGetAttributes(&attributes, kernel);
     if (status != hipSuccess)
@@ -114,27 +104,30 @@ void ReduceRows(const float* logits, std::uint32_t* out_tokens,
     // tiles keep large rows from serializing their reads in one workgroup.
     auto* const indices = reinterpret_cast<std::uint32_t*>(
         scratch.data() + batch_size * partials);
-    BatchedArgmaxKernel<true, false, MaxElement, RejectNonFinite>
-        <<<dim3(static_cast<unsigned>(partials),
-                static_cast<unsigned>(batch_size)),
-           256, 0, stream>>>(logits, out_tokens, vocab_size, row_stride,
-                             scratch.data(), indices);
-    BatchedArgmaxKernel<false, true, MaxElement, RejectNonFinite>
-        <<<static_cast<unsigned>(batch_size), 256, 0, stream>>>(
+    RowArgmaxKernel<<<dim3(static_cast<unsigned>(partials),
+                           static_cast<unsigned>(batch_size)),
+                      kRowArgmaxThreads, 0, stream>>>(
+        LogitRows<true, false, MaxElement, RejectNonFinite>{
+            logits, out_tokens, vocab_size, row_stride, scratch.data(),
+            indices});
+    RowArgmaxKernel<<<static_cast<unsigned>(batch_size), kRowArgmaxThreads, 0,
+                      stream>>>(
+        LogitRows<false, true, MaxElement, RejectNonFinite>{
             scratch.data(), out_tokens, partials, partials, nullptr, indices,
-            logits, row_stride);
+            logits, row_stride});
   } else {
-    BatchedArgmaxKernel<false, false, MaxElement, RejectNonFinite>
-        <<<static_cast<unsigned int>(batch_size), 256, 0, stream>>>(
+    RowArgmaxKernel<<<static_cast<unsigned>(batch_size), kRowArgmaxThreads, 0,
+                      stream>>>(
+        LogitRows<false, false, MaxElement, RejectNonFinite>{
             logits, out_tokens, vocab_size, row_stride, nullptr, nullptr,
-            logits, row_stride);
+            logits, row_stride});
   }
 }
 
 void LaunchGPUArgmax(const float* logits, std::uint32_t* out_token,
                      std::size_t vocab_size, hipStream_t stream) {
-  BatchedArgmaxKernel<>
-      <<<1, 256, 0, stream>>>(logits, out_token, vocab_size, vocab_size);
+  RowArgmaxKernel<<<1, kRowArgmaxThreads, 0, stream>>>(
+      LogitRows<>{logits, out_token, vocab_size, vocab_size});
 }
 
 void LaunchBatchedGPUArgmax(const float* logits, std::uint32_t* out_tokens,

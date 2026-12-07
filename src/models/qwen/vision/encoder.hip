@@ -322,10 +322,8 @@ struct Encoder::Impl {
           "vision sidecar does not match the Qwen3.8 model");
     }
     for (const auto key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
-      const auto* value = reader->FindMetadata(key);
-      const auto* array =
-          value ? std::get_if<std::vector<double>>(&value->value) : nullptr;
-      if (!array || *array != std::vector<double>{0.5, 0.5, 0.5}) {
+      const auto values = reader->GetMetadataFloatArray(key);
+      if (values.size() != 3 || !std::all_of(values.begin(), values.end(), [](double v) { return v == 0.5; })) {
         throw std::invalid_argument("unsupported Qwen image normalization");
       }
     }

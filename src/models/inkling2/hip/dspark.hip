@@ -3,10 +3,11 @@
 #include "src/kernels/rocm/embedding/gather.hpp"
 #include "src/kernels/rocm/embedding/lookup.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/moe/half_product.hpp"
 #include "src/kernels/rocm/norm/mapped.hpp"
 #include "src/kernels/rocm/norm/squared.hpp"
 #include "src/kernels/rocm/sampling/linear.hpp"
-#include "src/kernels/rocm/w8a8/transposed.hpp"
+#include "src/kernels/rocm/w8a8/row_scale.hpp"
 // Kernels of the Inkling 2 Mini DSpark drafter. The drafter only proposes
 // tokens: the target verifies every one of them exactly, so these kernels are
 // written for speed and plain F32 arithmetic, not for a fixed rounding order.
@@ -79,14 +80,6 @@ struct JointRows {
   }
 };
 
-__global__ void UpdateMarkovState(MarkovArgs a, float* lat) {
-  const int i = threadIdx.x;
-  const float g = ::gufo::hip::activation::SigmoidF(a.joint[i]),
-              c = tanhf(a.joint[kRank + i]);
-  a.state[i] = c + g * (a.state[i] - c);
-  lat[i] = tanhf(a.joint[2 * kRank + i]);
-}
-
 // The joint, feature and hidden projections share an activation tile.
 struct Gemv8Set {
   ::gufo::hip::w8a8::Projection<float> matrices[3];
@@ -103,57 +96,32 @@ struct Gemv8Set {
     return matrices[index].Slice(tile, k_blocks);
   }
 };
-// base and bias are per vocabulary row; every active session shares one
-// read of the transposed low-rank head.
-template<int Sessions, class T>
-__global__ void __launch_bounds__(256)
-    LowRankScores(const T* table, const float* scale, const float* bias,
-                  LrBatch batch, int vocab) {
-  __shared__ float latent[Sessions][kRank];
-  for (int s = 0; s < Sessions; ++s)
-    if (s < batch.count)
-      latent[s][threadIdx.x] = batch.lat[s][threadIdx.x];
-  __syncthreads();
-  const unsigned r = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-  if (r >= unsigned(vocab))
-    return;
-  float sums[Sessions][4]{};
-#pragma unroll 8
-  for (int j = 0; j < kRank; ++j) {
-    T values[4];
-    __builtin_memcpy(values, table + size_t(j) * vocab + r, sizeof(values));
-    for (int s = 0; s < Sessions; ++s)
-      if (s < batch.count) {
-#pragma unroll
-        for (unsigned i = 0; i < 4; ++i)
-          sums[s][i] += float(values[i]) * latent[s][j];
+// The score dictionary is a regular [vocabulary,rank] matrix. Its vectors
+// and residuals belong to separate active lanes of the proposal pass.
+template<class W>
+struct ScoreRows {
+  const W* weights;
+  const float* scale;
+  const float* bias;
+  LrBatch lanes;
+  template<unsigned Tokens>
+  __device__ void Project(unsigned row, unsigned first, unsigned count,
+                          unsigned width) const {
+    float products[Tokens];
+    ::gufo::hip::gemm::RowDotsFrom(
+        weights + size_t(row) * width,
+        [&](unsigned t) { return lanes.lat[first + t]; }, width, count,
+        products);
+    if (threadIdx.x % 32 == 0) {
+      for (unsigned j = 0; j < count; ++j) {
+        const unsigned t = first + j;
+        const float dot = scale ? scale[row] * products[j] : products[j];
+        lanes.out[t][row] = lanes.base[t][row] + dot + bias[row];
       }
+    }
   }
-  for (int s = 0; s < Sessions; ++s)
-    if (s < batch.count)
-      for (unsigned i = 0; i < 4; ++i) {
-        const float v = sums[s][i] * (scale ? scale[r + i] : 1.F);
-        batch.out[s][r + i] = batch.base[s][r + i] + v + bias[r + i];
-      }
-}
-template<class T>
-void ProjectLowRank(hipStream_t s, const T* pt, const float* scale,
-                    const float* bias, const LrBatch& batch, int n) {
-  if (n % 4)
-    throw std::runtime_error("inkling2 dspark: lr logits shape");
-  const unsigned blocks = (n / 4 + 255) / 256;
-  const auto launch = [&]<int Sessions>() {
-    LowRankScores<Sessions><<<blocks, 256, 0, s>>>(pt, scale, bias, batch, n);
-  };
-  if (batch.count <= 1)
-    launch.template operator()<1>();
-  else if (batch.count <= 2)
-    launch.template operator()<2>();
-  else if (batch.count <= 4)
-    launch.template operator()<4>();
-  else
-    launch.template operator()<kHeadSessions>();
-}
+};
+
 }  // namespace
 
 void Mix(hipStream_t s, const MixArgs& a) {
@@ -178,8 +146,8 @@ void Embed(hipStream_t s, const void* token_embd, int type,
   ::gufo::hip::embedding::Lookup(token_embd, static_cast<core::GgmlType>(type),
                                  anchor, 0, x, kEmbd, 1, kEmbd, 1, s);
   ::gufo::hip::norm::RmsRows(x, kEmbd, tok_norm, x, kEmbd, kEmbd, 1, eps, s);
-  ::gufo::hip::embedding::GatherRows<<<kBlock - 1, 256, 0, s>>>(
-      mask, nullptr, x + kEmbd, size_t(kEmbd));
+  ::gufo::hip::embedding::CopyIndexedRows<<<kBlock - 1, 256, 0, s>>>(
+      mask, nullptr, x + kEmbd, kEmbd);
   ::gufo::hip::norm::RmsRows(x, kEmbd, w, h, kEmbd, kEmbd, kBlock, eps, s, h16);
   Chk("embed");
 }
@@ -211,7 +179,12 @@ void MarkovStep(hipStream_t s, const MarkovArgs& a) {
   // lat lives right after the joint rows
   float* lat = a.joint + 3 * kRank;
   ::gufo::hip::gemm::LaunchRowMap(JointRows{a}, 1, 3 * kRank, kJoint, s);
-  UpdateMarkovState<<<1, 256, 0, s>>>(a, lat);
+  ::gufo::hip::elementwise::Transform(kRank, s, [=] __device__(size_t i) {
+    const float gate = ::gufo::hip::activation::SigmoidF(a.joint[i]);
+    const float candidate = tanhf(a.joint[kRank + i]);
+    a.state[i] = candidate + gate * (a.state[i] - candidate);
+    lat[i] = tanhf(a.joint[2 * kRank + i]);
+  });
   Chk("markov");
 }
 void RowNormSqBf16(hipStream_t s, const uint16_t* src, int rows, float* out) {
@@ -219,21 +192,24 @@ void RowNormSqBf16(hipStream_t s, const uint16_t* src, int rows, float* out) {
       reinterpret_cast<const hip_bfloat16*>(src), rows, kRank, out);
   Chk("row norm");
 }
-void QuantPtBf16(hipStream_t s, const uint16_t* src, int n, int8_t* q,
-                 float* scale) {
-  ::gufo::hip::w8a8::QuantizeTransposedRows<<<(n + 255) / 256, 256, 0, s>>>(
+void QuantizeScoreRows(hipStream_t s, const uint16_t* src, int n, int8_t* q,
+                       float* scale) {
+  ::gufo::hip::w8a8::QuantizeRowScale<<<(n + 7) / 8, 256, 0, s>>>(
       reinterpret_cast<const hip_bfloat16*>(src), n, kRank, q, scale);
   Chk("quant pt bf16");
 }
 void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
                     const float* cb, const LrBatch& batch, int n) {
-  ProjectLowRank(s, pt, ps, cb, batch, n);
+  ::gufo::hip::gemm::LaunchRowMap(ScoreRows<int8_t>{pt, ps, cb, batch},
+                                  batch.count, n, kRank, s);
   Chk("lr logits");
 }
 void LrLogitsBf16Batch(hipStream_t s, const uint16_t* pt, const float* cb,
                        const LrBatch& batch, int n) {
-  ProjectLowRank(s, reinterpret_cast<const hip_bfloat16*>(pt), nullptr, cb,
-                 batch, n);
+  ::gufo::hip::gemm::LaunchRowMap(
+      ScoreRows<hip_bfloat16>{reinterpret_cast<const hip_bfloat16*>(pt),
+                              nullptr, cb, batch},
+      batch.count, n, kRank, s);
   Chk("lr logits bf16");
 }
 void Argmax(hipStream_t s, const float* logits, int n, const int* map,
@@ -272,6 +248,16 @@ void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
       set, activations, nrows, k);
   Chk("gemv8");
 }
+void ProjectContext(hipStream_t stream, const void* weights,
+                    const _Float16* inputs, float* output, unsigned rows) {
+  namespace moe = ::gufo::hip::moe;
+  if (!rows)
+    return;
+  moe::RegularHalfItems items{weights, inputs, rows, rows >= 256 ? 128U : 64U};
+  moe::IndexedHalfGemm<<<items.Size() * ((kKV + 63) / 64), 256, 0, stream>>>(
+      items, moe::DenseRows{output, kKV}, kKV, kEmbd, moe::IndexedQ8Weights{});
+  Chk("context projection");
+}
 void Gemv8(hipStream_t s, const void* w, int m, int k, const _Float16* x,
            float* y, int nrows, void* qa, float* qs) {
   Gemv8N(s, 1, &w, &m, k, x, &y, nrows, qa, qs);
@@ -300,7 +286,7 @@ void ToHalf(hipStream_t s, const float* src, std::size_t n, _Float16* dst) {
 }
 void GatherQ8Rows(hipStream_t s, const void* src, const int* ids, int n,
                   void* dst) {
-  ::gufo::hip::embedding::GatherRows<<<n, 256, 0, s>>>(
+  ::gufo::hip::embedding::CopyIndexedRows<<<n, 256, 0, s>>>(
       static_cast<const uint8_t*>(src), ids, static_cast<uint8_t*>(dst),
       (kEmbd / 32) * sizeof(::gufo::hip::Q8_0Block));
   Chk("gather");

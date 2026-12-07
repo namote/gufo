@@ -24,7 +24,7 @@ inline void LaunchEmbedding(const std::uint16_t* weight,
                             std::uint32_t vocabulary, std::uint32_t width,
                             hipStream_t stream) {
   if (tokens && width)
-    ::gufo::hip::embedding::GatherRows<std::uint16_t, std::uint32_t>
+    ::gufo::hip::embedding::CopyIndexedRows<std::uint16_t, std::uint32_t>
         <<<tokens, 256, 0, stream>>>(weight, token_ids, output, width,
                                      vocabulary);
 }

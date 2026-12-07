@@ -220,7 +220,9 @@ void MoeCombine(hipStream_t s, const float* y, const float* wts, float* out,
   Check(hipGetLastError(), "expert combine");
 }
 void Softcap(hipStream_t s, float* x, std::int64_t n, float cap) {
-  ::gufo::hip::logits::CapRows<<<(n + 255) / 256, 256, 0, s>>>(x, n, cap);
+  ::gufo::hip::elementwise::Transform(n,s,[=] __device__(size_t i) {
+    x[i]=::gufo::hip::logits::Softcap(x[i],cap);
+  });
   Check(hipGetLastError(), "softcap");
 }
 

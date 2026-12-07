@@ -23,8 +23,6 @@ add_library(gufo_inkling2 STATIC
   text/gguf_meta.cpp
   text/pretokenizer.cpp
   text/tokenizer.cpp
-  text/unicode.cpp
-  text/unicode_tables.cpp
   # The host logic of the extension session-state memory (demand-mapped
   # pages, ledger, park); its HIP backend is in gufo_inkling2_hip.
   ${PROJECT_SOURCE_DIR}/src/ext/state_declaration.cpp
@@ -42,7 +40,6 @@ if (ENGINE_ENABLE_HIP)
     cache_adapter.cpp
     dspark.cpp
     vision/vision_image.cpp
-    vision/mmproj_gguf.cpp
     hip/kernels.hip
     hip/fast.hip
     hip/fast_bf16.hip

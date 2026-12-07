@@ -9,6 +9,10 @@
 
 namespace gufo::cache {
 
+// End row of each fixed-capacity pass over [first, end).
+[[nodiscard]] std::vector<Rows> PrefillChunks(Rows first, Rows end,
+                                              Rows capacity);
+
 class RestoreSlot : public Slot {
 public:
   explicit RestoreSlot(MutationGuard& guard) : guard(guard) {}

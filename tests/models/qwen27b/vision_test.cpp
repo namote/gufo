@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "src/core/media/image_resize.hpp"
 #include "src/core/platform/net.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
@@ -87,6 +88,15 @@ void TestPositionLayout() {
 }
 
 void TestPreprocessing() {
+  // Downsample the red ramp by two on both axes. The horizontal triangle
+  // at the left edge has weights 3:3:1, and the vertical weights are equal.
+  constexpr std::array<std::uint8_t, 24> ramp{
+      0,  0, 250, 7,  0, 250, 14, 0, 250, 21, 0, 250,
+      28, 0, 250, 35, 0, 250, 42, 0, 250, 49, 0, 250};
+  assert((gufo::core::ResizeRgb(ramp, 4, 2, 2, 1,
+                                gufo::core::ImageFilter::Triangle) ==
+          std::vector<std::uint8_t>{19, 0, 250, 30, 0, 250}));
+
   gufo::core::Image input{48, 32, std::vector<std::uint8_t>(48 * 32 * 3, 123)};
   using Detail = gufo::tokenization::ChatMessage::ImageDetail;
   const auto result = ResizeImage(input, Detail::kAuto);

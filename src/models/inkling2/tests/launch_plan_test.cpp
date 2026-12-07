@@ -269,8 +269,6 @@ int main() {
       Proposal(bf, head);
     for (bool batch : {false, true}) {
       Names expected;
-      if (!batch && !bf)
-        expected.emplace_back("Items"_op);
       expected.emplace_back("Mix"_op);
       if (!batch)
         expected.emplace_back("Checkpoint"_op);

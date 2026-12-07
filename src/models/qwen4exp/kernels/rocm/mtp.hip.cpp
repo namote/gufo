@@ -79,8 +79,10 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
 
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
                      hipStream_t stream) {
-  hipLaunchKernelGGL(MaskDraftLogitsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
-                     stream, logits, table, n);
+  hip::elementwise::Transform(n, stream, [=] __device__(size_t i) {
+    if (table[i] < 0)
+      logits[i] = -INFINITY;
+  });
 }
 
 void GatherDraftLogits(float* logits, const std::int32_t* table,
@@ -93,8 +95,13 @@ void GatherDraftLogits(float* logits, const std::int32_t* table,
 void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
                    const std::int32_t* table, std::uint32_t table_rows,
                    hipStream_t stream) {
-  hipLaunchKernelGGL(RemapDraftIdsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
-                     stream, ids, n, prefix, table, table_rows);
+  hip::elementwise::Transform(n, stream, [=] __device__(size_t i) {
+    if (ids[i] >= prefix) {
+      const auto row = ids[i] - prefix;
+      ids[i] = row < table_rows ? static_cast<std::uint32_t>(table[row])
+                                : UINT32_MAX;
+    }
+  });
 }
 
 void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,

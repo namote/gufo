@@ -21,6 +21,8 @@ struct HipGraphCaptureKey {
 class HipGraphDecodeExecutor {
 public:
   HipGraphDecodeExecutor() = default;
+  HipGraphDecodeExecutor(const HipGraphDecodeExecutor&) = delete;
+  HipGraphDecodeExecutor& operator=(const HipGraphDecodeExecutor&) = delete;
 
   ~HipGraphDecodeExecutor() { Reset(); }
 
@@ -112,6 +114,10 @@ public:
       return false;
     }
 
+    // Launch only needs the executable. Release the potentially large graph
+    // description before keeping this entry in a shape-keyed cache.
+    (void)hipGraphDestroy(graph_);
+    graph_ = nullptr;
     capture_key_ = key;
     is_captured_ = true;
     EmitGraphDispatch("miss_captured", key.execution_identity,

@@ -868,6 +868,15 @@ std::optional<bool> GgufReader::GetMetadataBool(
   return std::nullopt;
 }
 
+std::span<const double> GgufReader::GetMetadataFloatArray(
+    std::string_view key) const noexcept {
+  const auto* entry = FindMetadata(key);
+  if (entry)
+    if (const auto* values = std::get_if<std::vector<double>>(&entry->value))
+      return *values;
+  return {};
+}
+
 std::vector<std::string_view> GgufReader::GetMetadataStringArray(
     std::string_view key) const {
   const auto* meta = FindMetadata(key);

@@ -1,5 +1,6 @@
 #include <cassert>
 #include <limits>
+#include <type_traits>
 
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/recurrent/conv.hpp"
@@ -415,7 +416,7 @@ __launch_bounds__(kGdnRowsPerBlock* kGdnLanes) __global__
       [] {});
 }
 
-/// RestoreGdnStateKernel's commit of state element `i`: read from `src`
+/// Commit of state element `i`: read from `src`
 /// (or `state` when null), replay `keep` records, store to `state`.
 template<typename StateT>
 __device__ __forceinline__ void RestoreGdnStateElement(
@@ -443,38 +444,31 @@ __device__ __forceinline__ void RestoreGdnStateElement(
   GdnStoreState(state, i, value);
 }
 
-template<typename StateT>
-__global__ void RestoreGdnStateKernel(StateT* state, const StateT* src,
-                                      RollbackRows snapshots,
-                                      std::uint32_t keep, std::uint32_t n,
-                                      std::uint32_t k_heads,
-                                      std::uint32_t v_heads) {
-  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i >= std::size_t{v_heads} * kGdnDim * kGdnDim)
-    return;
-  RestoreGdnStateElement(state, src, snapshots, keep, n, k_heads, v_heads, i);
-}
-
 /// Every layer's RestoreGdnState and convolution history copy in one launch:
 /// grid row y is layer y; its threads cover the state, then the history.
-template<typename StateT>
-__global__ void RestoreGdnLayersKernel(const GdnRestoreLayer* layers,
+template<typename StateT, class Layers>
+__global__ void RestoreGdnLayersKernel(Layers layers,
                                        std::uint32_t keep, std::uint32_t n,
                                        std::uint32_t k_heads,
                                        std::uint32_t v_heads,
                                        std::size_t conv_elems) {
   const std::size_t states = std::size_t{v_heads} * kGdnDim * kGdnDim;
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  const std::uint32_t l = blockIdx.y;
+  const auto& layer = [&]() -> const GdnRestoreLayer& {
+    if constexpr (std::is_pointer_v<Layers>)
+      return layers[blockIdx.y];
+    else
+      return layers;
+  }();
   if (i < states) {
-    RestoreGdnStateElement(static_cast<StateT*>(layers[l].state),
-                           static_cast<const StateT*>(layers[l].src),
-                           layers[l].rows, keep, n, k_heads, v_heads, i);
+    RestoreGdnStateElement(static_cast<StateT*>(layer.state),
+                           static_cast<const StateT*>(layer.src),
+                           layer.rows, keep, n, k_heads, v_heads, i);
     return;
   }
   const std::size_t c = i - states;
-  if (layers[l].conv_src != nullptr && c < conv_elems)
-    layers[l].conv[c] = layers[l].conv_src[c];
+  if (layer.conv_src != nullptr && c < conv_elems)
+    layer.conv[c] = layer.conv_src[c];
 }
 
 /// Per-head RMSNorm of the raw attention rows and the sigmoid output gate,
@@ -817,16 +811,14 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
                      std::uint32_t keep, std::uint32_t n, std::uint32_t k_heads,
                      std::uint32_t v_heads, hipStream_t stream,
                      const void* src) {
-  const auto count = std::size_t{v_heads} * kGdnDim * kGdnDim;
-  const auto blocks = static_cast<unsigned>((count + 255) / 256);
+  const GdnRestoreLayer layer{state, src, snapshots};
+  const auto blocks = Blocks(std::size_t{v_heads} * kGdnDim * kGdnDim);
   if (format == GdnStateFormat::kFp16)
-    RestoreGdnStateKernel<<<blocks, 256, 0, stream>>>(
-        static_cast<__half*>(state), static_cast<const __half*>(src), snapshots,
-        keep, n, k_heads, v_heads);
+    RestoreGdnLayersKernel<__half><<<blocks, 256, 0, stream>>>(
+        layer, keep, n, k_heads, v_heads, 0);
   else
-    RestoreGdnStateKernel<<<blocks, 256, 0, stream>>>(
-        static_cast<float*>(state), static_cast<const float*>(src), snapshots,
-        keep, n, k_heads, v_heads);
+    RestoreGdnLayersKernel<float><<<blocks, 256, 0, stream>>>(
+        layer, keep, n, k_heads, v_heads, 0);
 }
 
 void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,

@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/text/byte_alphabet.hpp"
 #include "src/models/qwen/qwen2_bpe.hpp"
 
 namespace gufo::models::qwen3_asr::tokenization {
@@ -39,98 +40,8 @@ constexpr int HexCharToInt(char c) noexcept {
   return -1;
 }
 
-std::string ByteToGpt2Utf8(std::uint8_t b) {
-  static const auto b2u_map = []() {
-    std::array<std::string, 256> table;
-    for (int i = '!'; i <= '~'; ++i) {
-      table[i] = std::string(1, static_cast<char>(i));
-    }
-    for (int i = 161; i <= 172; ++i) {
-      char buf[3] = {static_cast<char>(0xC0 | (i >> 6)),
-                     static_cast<char>(0x80 | (i & 0x3F)), 0};
-      table[i] = buf;
-    }
-    for (int i = 174; i <= 255; ++i) {
-      char buf[3] = {static_cast<char>(0xC0 | (i >> 6)),
-                     static_cast<char>(0x80 | (i & 0x3F)), 0};
-      table[i] = buf;
-    }
-    int n = 0;
-    for (int i = 0; i < 256; ++i) {
-      if ((i < '!' || i > '~') && (i < 161 || i > 172) &&
-          (i < 174 || i > 255)) {
-        const int cp = 256 + n;
-        char buf[3] = {static_cast<char>(0xC0 | (cp >> 6)),
-                       static_cast<char>(0x80 | (cp & 0x3F)), 0};
-        table[i] = buf;
-        ++n;
-      }
-    }
-    return table;
-  }();
-  return b2u_map[b];
-}
-
-std::string UnescapeGpt2Bytes(std::string_view text) {
-  static const auto u2b_map = []() {
-    std::unordered_map<char32_t, std::uint8_t> m;
-    for (int b = '!'; b <= '~'; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    for (int b = 161; b <= 172; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    for (int b = 174; b <= 255; ++b) {
-      m[static_cast<char32_t>(b)] = static_cast<std::uint8_t>(b);
-    }
-    int n = 0;
-    for (int b = 0; b < 256; ++b) {
-      if ((b < '!' || b > '~') && (b < 161 || b > 172) &&
-          (b < 174 || b > 255)) {
-        m[static_cast<char32_t>(256 + n)] = static_cast<std::uint8_t>(b);
-        ++n;
-      }
-    }
-    return m;
-  }();
-
-  std::string result;
-  result.reserve(text.size());
-
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const auto b0 = static_cast<unsigned char>(text[i]);
-    char32_t cp = b0;
-    std::size_t len = 1;
-
-    if ((b0 & 0xE0) == 0xC0 && i + 1 < text.size()) {
-      cp =
-          ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
-      len = 2;
-    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < text.size()) {
-      cp = ((b0 & 0x0F) << 12) |
-           ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6) |
-           (static_cast<unsigned char>(text[i + 2]) & 0x3F);
-      len = 3;
-    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < text.size()) {
-      cp = ((b0 & 0x07) << 18) |
-           ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 12) |
-           ((static_cast<unsigned char>(text[i + 2]) & 0x3F) << 6) |
-           (static_cast<unsigned char>(text[i + 3]) & 0x3F);
-      len = 4;
-    }
-
-    auto it = u2b_map.find(cp);
-    if (it != u2b_map.end()) {
-      result.push_back(static_cast<char>(it->second));
-    } else {
-      result.append(text.substr(i, len));
-    }
-    i += len;
-  }
-
-  return result;
-}
+using ::gufo::tokenization::ByteToGpt2Utf8;
+using ::gufo::tokenization::UnescapeGpt2Bytes;
 
 }  // namespace
 

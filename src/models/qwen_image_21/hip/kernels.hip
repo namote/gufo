@@ -214,7 +214,7 @@ void Position(hipStream_t stream, const B* x, const B* table, B* y, int height,
 }
 void Embedding(hipStream_t stream, const B* w, B* y, const unsigned* ids,
                int rows, int cols) {
-  ::gufo::hip::embedding::GatherRows<B, unsigned>
+  ::gufo::hip::embedding::CopyIndexedRows<B, unsigned>
       <<<rows, 256, 0, stream>>>(w, ids, y, cols);
 }
 void BlasCheck(hipblasStatus_t status) {

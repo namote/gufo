@@ -115,8 +115,6 @@ Runs and rejected attempts are recorded in
     [MoE kernels](src/kernels/rocm/moe).
   - [`runtime/`](src/models/qwen4exp/runtime/README.md) holds the
     executor.
-  - After the split, all 7,059 device symbols were identical to the build
-    before it.
 
 This fork's results are not upstream claims. Nothing here is proposed back
 upstream.
@@ -147,7 +145,7 @@ Each model guide lists the required files and complete benchmark settings.
 - We would like this to be the one-stop shop for Strix Halo Local AI enthusiasts: batteries included for text, audio, image, and video models.
 - Build and optimize specifically for the Strix Halo 128 GiB hardware. Smaller memory configurations should still work and preserve the speed benefits for models that can fit on memory.
 - Support only the best available models for their size that can run on this hardware: less code to maintain, more focused optimization and testing work.
-- Preserve quality when optimizing. Each model's quality report records independent numerical checks, execution consistency and unresolved gaps. Don't reuse kernels across different models to limit blast radius of a code change.
+- Preserve quality when optimizing. Each model's quality report records independent numerical checks, execution consistency and unresolved gaps. Models with the same operator share its implementation in [the ROCm kernel library](src/kernels/rocm/).
 - Treat concurrent requests, cancellation and conversation caching as first-class workloads.
 - Keep production dependencies small and development tools separate.
 

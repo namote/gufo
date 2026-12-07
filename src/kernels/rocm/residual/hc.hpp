@@ -734,30 +734,6 @@ __global__ void HcCombineVec4Kernel(
   }
 }
 
-__global__ void HcNormFromResKernel(const float* res, const float* gamma,
-                                    const float* xn_scale, float* xn,
-                                    std::uint32_t hidden,
-                                    DeferredResidual prior) {
-  constexpr std::uint32_t kStreams = 4;
-  const std::uint32_t t = blockIdx.x;
-  const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
-  const std::size_t row = static_cast<std::size_t>(t) * hc_dim;
-  for (std::uint32_t e = threadIdx.x * 4; e < hc_dim; e += kThreads * 4) {
-    const std::uint32_t s = e / hidden;
-    float4 r = *reinterpret_cast<const float4*>(res + row + e);
-    if (prior.block_out != nullptr)
-      r = CombineAdd(
-          r,
-          *reinterpret_cast<const float4*>(
-              prior.block_out + (static_cast<std::size_t>(t) * hidden) +
-              (e - s * hidden)),
-          prior.w[(static_cast<std::size_t>(t) * kStreams) + s]);
-    *reinterpret_cast<float4*>(xn + row + e) =
-        HcNorm4(r, xn_scale[(static_cast<std::size_t>(t) * kStreams) + s],
-                *reinterpret_cast<const float4*>(gamma + e));
-  }
-}
-
 /// res[t][s][i] += block_out[t][i] * w[t][s], the update a deferring
 /// HcCombineVec4Kernel left out, in the same expression.
 __global__ void HcApplyDeferredKernel(float* res, const float* block_out,

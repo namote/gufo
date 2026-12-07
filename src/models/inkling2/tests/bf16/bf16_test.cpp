@@ -399,48 +399,128 @@ void TestMoe() {
 }
 
 void TestLrLogits() {
-  constexpr int R = 1024, kRank = dsp::kRank;
-  const auto pt = RandomBf16(static_cast<std::size_t>(kRank) * R, 0.1f);
-  const auto cb = RandomF32(R, 0.5f);
-  const std::uint16_t* dpt = Up(pt);
-  const float* dcb = Up(cb);
-  for (const int count : {1, 3, 8}) {
-    dsp::LrBatch b{};
-    b.count = count;
-    std::vector<std::vector<float>> base(count), lat(count);
-    std::vector<float*> outs;
+  constexpr int rows = 1025, rank = dsp::kRank;
+  auto weights = RandomBf16(std::size_t(rank) * rows, 0.1F);
+  std::fill_n(weights.begin(), rank, Bf16Bits(0.F));
+  const auto bias = RandomF32(rows, 0.5F);
+  auto* dw = Up(weights);
+  auto* db = Up(bias);
+  auto* codes = Up(std::vector<int8_t>(weights.size()));
+  auto* scales = Zeros(rows);
+  dsp::QuantizeScoreRows(nullptr, dw, rows, codes, scales);
+  for (int count : {1, 3, 8}) {
+    dsp::LrBatch lanes{.count = count};
+    std::vector<std::vector<float>> base(count), latent(count);
     for (int s = 0; s < count; ++s) {
-      base[s] = RandomF32(R, 2.f);
-      lat[s] = RandomF32(kRank, 1.f);
-      b.base[s] = Up(base[s]);
-      b.lat[s] = Up(lat[s]);
-      b.out[s] = Zeros(R);
-      outs.push_back(b.out[s]);
+      base[s] = RandomF32(rows, 2.F);
+      latent[s] = RandomF32(rank, 1.F);
+      lanes.base[s] = Up(base[s]);
+      lanes.lat[s] = Up(latent[s]);
+      lanes.out[s] = Zeros(rows);
     }
-    dsp::LrLogitsBf16Batch(nullptr, dpt, dcb, b, R);
-    for (int s = 0; s < count; ++s) {
-      const auto got = Down(outs[s], R);
-      for (int r = 0; r < R; ++r) {
-        double a = 0;
-        for (int j = 0; j < kRank; ++j)
-          a += static_cast<double>(
-                   Bf16Value(pt[static_cast<std::size_t>(j) * R + r])) *
-               lat[s][j];
-        const double want = base[s][r] + a + cb[r];
-        if (!(std::fabs(got[r] - want) <= 1e-5 * (1.0 + std::fabs(want)))) {
-          std::fprintf(stderr, "lr logits session %d row %d: %.9g vs %.9g\n", s,
-                       r, got[r], want);
-          ++g_failures;
-          break;
+    for (bool quantized : {false, true}) {
+      if (quantized)
+        dsp::LrLogits8Batch(nullptr, codes, scales, db, lanes, rows);
+      else
+        dsp::LrLogitsBf16Batch(nullptr, dw, db, lanes, rows);
+      for (int s = 0; s < count; ++s) {
+        auto result = Down(lanes.out[s], rows);
+        for (int r = 0; r < rows; ++r) {
+          const auto* weight = weights.data() + std::size_t(r) * rank;
+          float scale = 1.F;
+          if (quantized) {
+            float max_abs = 0.F;
+            for (int j = 0; j < rank; ++j)
+              max_abs = std::max(max_abs, std::abs(Bf16Value(weight[j])));
+            scale = max_abs == 0.F ? 1.F : max_abs / 127.F;
+          }
+          const float inverse = 1.F / scale;
+          float dot = 0;
+          for (int j = 0; j < rank; ++j) {
+            float w = Bf16Value(weight[j]);
+            if (quantized)
+              w = std::nearbyint(w * inverse);
+            dot = std::fma(w, latent[s][j], dot);
+          }
+          const float expected = base[s][r] + dot * scale + bias[r];
+          if (!(std::abs(result[r] - expected) <=
+                1e-5F * (1.F + std::abs(expected)))) {
+            std::fprintf(stderr,
+                         "rank score Q8=%d stream %d row %d: %.9g vs %.9g\n",
+                         quantized, s, r, result[r], expected);
+            ++g_failures;
+            break;
+          }
         }
       }
-      (void)hipFree(const_cast<float*>(b.base[s]));
-      (void)hipFree(const_cast<float*>(b.lat[s]));
-      (void)hipFree(outs[s]);
+    }
+    for (int s = 0; s < count; ++s) {
+      (void)hipFree(const_cast<float*>(lanes.base[s]));
+      (void)hipFree(const_cast<float*>(lanes.lat[s]));
+      (void)hipFree(lanes.out[s]);
     }
   }
-  (void)hipFree(const_cast<std::uint16_t*>(dpt));
-  (void)hipFree(const_cast<float*>(dcb));
+  (void)hipFree(dw);
+  (void)hipFree(db);
+  (void)hipFree(codes);
+  (void)hipFree(scales);
+}
+
+void TestMarkovStep() {
+  constexpr int rank = dsp::kRank, width = dsp::kEmbd, block = dsp::kBlock;
+  const auto embeddings = RandomBf16(3 * rank, 0.4F);
+  const auto bias = RandomF32(3 * rank, 0.8F);
+  const auto hidden = RandomF32(block * width, 0.8F);
+  const auto feature = RandomF32(width, 0.8F);
+  auto state = RandomF32(rank, 1.F);
+  const auto weights = RandomBf16(3 * rank * dsp::kJoint, 0.015F);
+  auto* dw = Up(weights);
+  auto* de = Up(embeddings);
+  auto* db = Up(bias);
+  auto* dh = Up(hidden);
+  auto* df = Up(feature);
+  auto* ds = Up(state);
+  auto* dj = Zeros(4 * rank);
+  auto* previous = Up(std::vector<int>{2, 1});
+  for (int step = 0; step < 2; ++step) {
+    const int row = 1 + 5 * step, prev = 2 - step;
+    dsp::MarkovStep(nullptr,
+                    {de, dw, db, dh, df, ds, dj, previous + step, row});
+    std::vector<float> joint(3 * rank);
+    std::vector<float> input(state);
+    for (int j = 0; j < rank; ++j)
+      input.push_back(Bf16Value(embeddings[prev * rank + j]));
+    input.insert(input.end(), hidden.begin() + row * width,
+                 hidden.begin() + (row + 1) * width);
+    input.insert(input.end(), feature.begin(), feature.end());
+    for (int r = 0; r < 3 * rank; ++r) {
+      float dot = 0;
+      for (int j = 0; j < dsp::kJoint; ++j)
+        dot = std::fma(Bf16Value(weights[std::size_t(r) * dsp::kJoint + j]),
+                       input[j], dot);
+      joint[r] = bias[r] + dot;
+    }
+    auto actual_state = Down(ds, rank);
+    auto actual_latent = Down(dj + 3 * rank, rank);
+    for (int j = 0; j < rank; ++j) {
+      const float gate = 1.F / (1.F + std::exp(-joint[j]));
+      const float candidate = std::tanh(joint[rank + j]);
+      state[j] = (1.F - gate) * candidate + gate * state[j];
+      const float latent = std::tanh(joint[2 * rank + j]);
+      if (!(std::abs(state[j] - actual_state[j]) <= 2e-5F &&
+            std::abs(latent - actual_latent[j]) <= 2e-5F)) {
+        std::fprintf(stderr,
+                     "Markov step %d channel %d: state %.9g vs %.9g, latent "
+                     "%.9g vs %.9g\n",
+                     step, j, actual_state[j], state[j], actual_latent[j],
+                     latent);
+        ++g_failures;
+      }
+    }
+  }
+  for (void* p :
+       std::initializer_list<void*>{dw, de, db, dh, df, ds, dj, previous})
+    (void)hipFree(p);
 }
 
 // Random MXFP8 experts: codes (no NaN; some zeros, -0 and subnormals) and
@@ -897,6 +977,7 @@ int main(int argc, char** argv) {
   TestSoftcapAndRowmap();
   TestMoe();
   TestLrLogits();
+  TestMarkovStep();
   TestMoeMx();
   TestWmmaDense(quick);
   TestWmmaMulti();

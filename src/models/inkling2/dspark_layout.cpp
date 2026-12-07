@@ -32,10 +32,10 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
         Fail(why, "missing tensor " + name);
         return std::nullopt;
       }
-      if (t->elements != m.elements) {
-        Fail(why, "unexpected tensor " + name + " (" +
-                      std::to_string(t->elements) + " values, expected " +
-                      std::to_string(m.elements) + ")");
+      if (t->columns != m.input_columns || t->rows != m.output_rows) {
+        Fail(why, "unexpected tensor " + name + " (expected " +
+                      std::to_string(m.output_rows) + " rows of " +
+                      std::to_string(m.input_columns) + " values)");
         return std::nullopt;
       }
       if (t->type != core::GgmlType::kQ8_0 &&
@@ -64,7 +64,9 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
         const auto* t = reader.FindTensor(name);
         if (t == nullptr)
           return std::nullopt;
-        return DraftTensorMeta{t->type, t->ElementCount()};
+        if (t->dimensions.size() != 2)
+          return DraftTensorMeta{t->type};
+        return DraftTensorMeta{t->type, t->dimensions[0], t->dimensions[1]};
       },
       why);
 }

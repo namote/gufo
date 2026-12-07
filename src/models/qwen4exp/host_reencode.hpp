@@ -31,7 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -81,13 +81,7 @@ void EncodeRowsQ8_0Parallel(core::GgmlType type, const std::uint8_t* src,
          type == core::GgmlType::kF16;
 }
 
-/// Decodes `rows` consecutive rows of `cols` elements, each `src_row_bytes`
-/// apart, into rows * cols floats at `dst`: the exact values the format
-/// stores (the GGML dequantization; BF16 and F16 widen exactly), with no
-/// further rounding.
-void DecodeRowsF32(core::GgmlType type, const std::uint8_t* src,
-                   std::size_t src_row_bytes, std::size_t rows,
-                   std::size_t cols, float* dst);
+using quant::DecodeRowsF32;
 
 }  // namespace gufo::models::qwen4exp
 

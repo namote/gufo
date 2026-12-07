@@ -13,64 +13,49 @@
 #include "src/kernels/rocm/activation/rounded.hpp"
 #include "src/kernels/rocm/convolution/time.hpp"
 #include "src/kernels/rocm/norm/columns.hpp"
+#include "src/kernels/rocm/sampling/row_argmax.hpp"
 
 namespace gufo::models::qwen3_tts::hip {
 namespace g = ::gufo::hip;
 namespace {
 
-constexpr std::size_t kThreads = 256;
+struct CodebookRows {
+  float* residual;
+  const float* embedding;
+  std::uint32_t* codes;
+  std::size_t dimension, codebook_size, code_groups, group_index;
+  bool update_residual;
 
-__global__ void QuantizeCodebookKernel(
-    float* residual, const float* embedding, std::uint32_t* codes,
-    std::size_t dimension, std::size_t codebook_size, std::size_t code_groups,
-    std::size_t group_index, bool update_residual) {
-  const std::size_t frame = blockIdx.x;
-  extern __shared__ unsigned char storage[];
-  auto* distances = reinterpret_cast<float*>(storage);
-  auto* indices = reinterpret_cast<std::uint32_t*>(distances + blockDim.x);
-  float best_distance = std::numeric_limits<float>::infinity();
-  std::uint32_t best_code = 0;
-  for (std::size_t code = threadIdx.x; code < codebook_size;
-       code += blockDim.x) {
-    float distance = 0.0F;
-    for (std::size_t dim = 0; dim < dimension; ++dim) {
-      const float centroid = embedding[dim * codebook_size + code];
-      const float difference = residual[frame * dimension + dim] - centroid;
-      distance = fmaf(difference, difference, distance);
+  __device__ g::IndexedScore Scan() const {
+    const std::size_t frame = blockIdx.x;
+    g::IndexedScore best{-std::numeric_limits<float>::infinity(), 0};
+    for (std::size_t code = threadIdx.x; code < codebook_size;
+         code += blockDim.x) {
+      float distance = 0.0F;
+      for (std::size_t dim = 0; dim < dimension; ++dim) {
+        const float centroid = embedding[dim * codebook_size + code];
+        const float difference = residual[frame * dimension + dim] - centroid;
+        distance = fmaf(difference, difference, distance);
+      }
+      best.Include({-distance, static_cast<std::uint32_t>(code)});
     }
-    if (distance < best_distance) {
-      best_distance = distance;
-      best_code = static_cast<std::uint32_t>(code);
-    }
+    return best;
   }
-  distances[threadIdx.x] = best_distance;
-  indices[threadIdx.x] = best_code;
-  __syncthreads();
-  for (std::size_t stride = blockDim.x / 2; stride != 0; stride >>= 1U) {
-    if (threadIdx.x < stride) {
-      const float candidate = distances[threadIdx.x + stride];
-      const std::uint32_t candidate_index = indices[threadIdx.x + stride];
-      if (candidate < distances[threadIdx.x] ||
-          (candidate == distances[threadIdx.x] &&
-           candidate_index < indices[threadIdx.x])) {
-        distances[threadIdx.x] = candidate;
-        indices[threadIdx.x] = candidate_index;
+  __device__ void Store(g::IndexedScore winner) const {
+    const std::size_t frame = blockIdx.x;
+    const auto code = winner.index;
+    if (threadIdx.x == 0) {
+      codes[frame * code_groups + group_index] = code;
+    }
+    if (update_residual) {
+      for (std::size_t dim = threadIdx.x; dim < dimension; dim += blockDim.x) {
+        const std::size_t index = frame * dimension + dim;
+        residual[index] = g::activation::RoundBF(
+            residual[index] - embedding[dim * codebook_size + code]);
       }
     }
-    __syncthreads();
   }
-  const std::uint32_t code = indices[0];
-  if (threadIdx.x == 0) {
-    codes[frame * code_groups + group_index] = code;
-  }
-  if (update_residual) {
-    for (std::size_t dim = threadIdx.x; dim < dimension; dim += blockDim.x) {
-      const std::size_t index = frame * dimension + dim;
-      residual[index] = g::activation::RoundBF(
-          residual[index] - embedding[dim * codebook_size + code]);
-    }
-  }
-}
+};
 
 }  // namespace
 
@@ -194,10 +179,9 @@ void LaunchQuantizeCodebook(float* residual, const float* embedding,
                             std::size_t dimension, std::size_t codebook_size,
                             std::size_t code_groups, std::size_t group_index,
                             bool update_residual, hipStream_t stream) {
-  const std::size_t shared = kThreads * (sizeof(float) + sizeof(std::uint32_t));
-  hipLaunchKernelGGL(QuantizeCodebookKernel, dim3(frames), dim3(kThreads),
-                     shared, stream, residual, embedding, codes, dimension,
-                     codebook_size, code_groups, group_index, update_residual);
+  g::RowArgmaxKernel<<<dim3(frames), g::kRowArgmaxThreads, 0, stream>>>(
+      CodebookRows{residual, embedding, codes, dimension, codebook_size,
+                   code_groups, group_index, update_residual});
 }
 
 }  // namespace gufo::models::qwen3_tts::hip

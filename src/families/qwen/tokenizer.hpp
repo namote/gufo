@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/text/ranked_bpe.hpp"
+
 namespace gufo::core {
 class GgufReader;
 }
@@ -110,10 +112,7 @@ private:
 
   /// Merge table entry: the rank that orders merges, and the token the pair
   /// merges into (kInvalidTokenId when the vocabulary has no such token).
-  struct Merge {
-    std::uint32_t rank;
-    TokenId token;
-  };
+  using Merge = ::gufo::tokenization::MergeRule;
 
   QwenTokenizer() = default;
 
@@ -128,6 +127,7 @@ private:
   std::unordered_map<std::string, TokenId> special_token_to_id_;
   /// Special tokens in one contiguous list, scanned per Encode call.
   std::vector<std::pair<std::string, TokenId>> special_token_list_;
+  std::string special_initials_;
   std::unordered_map<TokenId, bool> is_special_token_;
 
   std::array<TokenId, 256> byte_tokens_{};

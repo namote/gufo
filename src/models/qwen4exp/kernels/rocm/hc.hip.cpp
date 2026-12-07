@@ -1,5 +1,6 @@
 #include <stdexcept>
 
+#include "src/kernels/rocm/elementwise/transform.hpp"
 #include "src/kernels/rocm/residual/fused_q8.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
@@ -99,8 +100,22 @@ void HcMixEpilogueVec4FromRes(const float* res, const float* gamma,
 void HcNormFromRes(const float* res, const float* gamma, const float* xn_scale,
                    float* xn, std::uint32_t n_tokens, std::uint32_t hidden,
                    hipStream_t stream, DeferredResidual prior) {
-  hipLaunchKernelGGL(HcNormFromResKernel, dim3(n_tokens), dim3(kThreads), 0,
-                     stream, res, gamma, xn_scale, xn, hidden, prior);
+  // Four residual streams of width hidden give hidden float4 vectors per token.
+  hip::elementwise::Transform(
+      std::size_t{n_tokens} * hidden, stream, [=] __device__(size_t i) {
+        const size_t token = i / hidden, column = (i % hidden) * 4;
+        const auto scale = token * 4 + column / hidden;
+        float4 value = reinterpret_cast<const float4*>(res)[i];
+        if (prior.block_out) {
+          const auto* update =
+              prior.block_out + token * hidden + column % hidden;
+          value = CombineAdd(value, *reinterpret_cast<const float4*>(update),
+                             prior.w[scale]);
+        }
+        reinterpret_cast<float4*>(xn)[i] =
+            HcNorm4(value, xn_scale[scale],
+                    *reinterpret_cast<const float4*>(gamma + column));
+      });
 }
 
 void HcMixInjectF16(const __half* xn, const float* inject_w, float* inject,

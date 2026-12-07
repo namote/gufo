@@ -1,12 +1,6 @@
-// Session state declarations for extensions: a model lists the buffers one
-// session holds (growing with the context, backed whole, or fixed) and the
-// core allocates them (mem::SessionState, session_state.hpp) and derives the
-// runner's state claim from the same list.
-//
-// Copied from upstream Gufo src/mem/state_declaration.{hpp,cpp} and the
-// RegionShape part of src/mem/account.{hpp,cpp} (MIT, gufo-org/gufo 71440da3).
-// Without demand mapping (src/ext/session_state.hpp) our fork allocates
-// these buffers whole: one zeroed allocation per declared buffer.
+// Extension state declarations. Shape and buffer IDs follow the Gufo
+// extension interface (MIT, gufo-org/gufo 71440da3). Each declaration
+// records the memory that its allocator and capacity planner will use.
 #ifndef GUFO_EXT_STATE_DECLARATION_HPP_
 #define GUFO_EXT_STATE_DECLARATION_HPP_
 
@@ -52,6 +46,7 @@ struct StateBuffer {
   /// kFixed: one row of the buffer's bytes.
   RegionShape shape{};
   std::size_t tokens_per_row{1};
+  std::size_t bytes{}, page_bytes{};
 };
 
 /// Index of a buffer in its declaration, in the order it was declared.
@@ -76,11 +71,18 @@ public:
 
   /// A kContext buffer of `shape.rows` rows of `tokens_per_row` tokens.
   StateBufferId Context(const RegionShape& shape,
-                        std::size_t tokens_per_row = 1);
+                        std::size_t tokens_per_row = 1) {
+    return Append(
+        {StateKind::kContext, shape, tokens_per_row ? tokens_per_row : 1});
+  }
   /// A kWhole buffer.
-  StateBufferId Whole(const RegionShape& shape);
+  StateBufferId Whole(const RegionShape& shape) {
+    return Append({StateKind::kWhole, shape});
+  }
   /// A kFixed buffer of `bytes`.
-  StateBufferId Fixed(std::size_t bytes);
+  StateBufferId Fixed(std::size_t bytes) {
+    return Append({StateKind::kFixed, {bytes ? bytes : 1, 1}});
+  }
 
   [[nodiscard]] const std::vector<StateBuffer>& buffers() const noexcept {
     return buffers_;
@@ -92,16 +94,31 @@ public:
     return margin_tokens_;
   }
   /// Whether any buffer grows with the context.
-  [[nodiscard]] bool has_context() const noexcept;
+  [[nodiscard]] bool has_context() const noexcept {
+    return context_regions_ != 0;
+  }
+  [[nodiscard]] std::size_t context_regions() const noexcept {
+    return context_regions_;
+  }
 
   /// Bytes of buffer `id`.
-  [[nodiscard]] std::size_t Bytes(StateBufferId id, StateBytes count) const;
+  [[nodiscard]] std::size_t Bytes(StateBufferId id, StateBytes count) const {
+    const auto& b = buffer(id);
+    return count == StateBytes::kSize ? b.bytes : b.page_bytes;
+  }
   /// Bytes of every buffer.
-  [[nodiscard]] std::size_t Bytes(StateBytes count) const noexcept;
+  [[nodiscard]] std::size_t Bytes(StateBytes count) const noexcept {
+    return count == StateBytes::kSize ? size_ : page_bytes_;
+  }
   /// Bytes of the kContext buffers.
-  [[nodiscard]] std::size_t ContextBytes(StateBytes count) const noexcept;
+  [[nodiscard]] std::size_t ContextBytes(StateBytes count) const noexcept {
+    return count == StateBytes::kSize ? context_size_ : context_pages_;
+  }
 
 private:
+  StateBufferId Append(StateBuffer buffer);
+  std::size_t size_{}, page_bytes_{}, context_size_{}, context_pages_{},
+      context_regions_{};
   std::size_t margin_tokens_{0};
   std::vector<StateBuffer> buffers_;
 };

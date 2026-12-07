@@ -183,7 +183,7 @@ static_assert(
 }
 
 /// The tail of a reset session: nothing written, the sink not flushed.
-[[nodiscard]] constexpr hip::KvarnTail KvarnResetTail() {
+[[nodiscard]] constexpr ::gufo::hip::KvarnTail KvarnResetTail() {
   return {.flushed_end = hip::kKvarnSinkTokens, .written_end = 0};
 }
 
@@ -199,14 +199,15 @@ static_assert(
 struct KvarnWrites {
   std::size_t first_record{0};
   std::size_t end_record{0};
-  hip::KvarnTail tail{KvarnResetTail()};
+  ::gufo::hip::KvarnTail tail{KvarnResetTail()};
   std::string_view error;
 };
 
 /// The record rows a pass over [first, end) can write, from the tail before
 /// it (no validation): every group that completes inside the pass.
 [[nodiscard]] constexpr KvarnWrites KvarnWrittenRecords(
-    const hip::KvarnTail& tail, std::uint32_t first, std::uint32_t end) {
+    const ::gufo::hip::KvarnTail& tail, std::uint32_t first,
+    std::uint32_t end) {
   KvarnWrites w;
   const std::uint32_t target =
       std::max(hip::kKvarnSinkTokens,
@@ -225,10 +226,9 @@ struct KvarnWrites {
 
 /// KvarnWrittenRecords with the shared rules' checks: PlanKvarnPrefill for a
 /// prompt chunk, PlanKvarnPass for decode and verification rows.
-[[nodiscard]] constexpr KvarnWrites PlanKvarnWrites(const hip::KvarnTail& tail,
-                                                    std::uint32_t first,
-                                                    std::uint32_t end,
-                                                    bool prefill) {
+[[nodiscard]] constexpr KvarnWrites PlanKvarnWrites(
+    const ::gufo::hip::KvarnTail& tail, std::uint32_t first, std::uint32_t end,
+    bool prefill) {
   KvarnWrites w;
   if (end <= first) {
     w.error = "KVarN passes write at least one row";
@@ -255,7 +255,7 @@ struct KvarnWrites {
 
 /// The tail of a session restored at `position`: records of every complete
 /// group, the sink, and the FP16 tail [floor128(position), position).
-[[nodiscard]] constexpr hip::KvarnTail KvarnRestoredTailAt(
+[[nodiscard]] constexpr ::gufo::hip::KvarnTail KvarnRestoredTailAt(
     std::uint64_t position) {
   const auto tail =
       hip::KvarnRestoredTail(position, hip::KvarnRowsAt(position, position));

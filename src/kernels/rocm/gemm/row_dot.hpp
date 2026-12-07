@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <type_traits>
 
 namespace gufo::hip::gemm {
 
@@ -19,10 +20,11 @@ __device__ __forceinline__ float Dot8(const W* w, const X* x) {
 
 // Consecutive eight-element strips provide 16-byte half-weight reads. For
 // grouped inputs each wave loads a weight strip once for all of its tokens.
-template<unsigned Tokens, class W, class X>
-__device__ __forceinline__ void RowDots(const W* weights, const X* input,
-                                        unsigned k, size_t stride,
-                                        unsigned count, float (&sums)[Tokens]) {
+template<unsigned Tokens, class W, class Inputs>
+__device__ __forceinline__ void RowDotsFrom(const W* weights, Inputs input,
+                                            unsigned k, unsigned count,
+                                            float (&sums)[Tokens]) {
+  using X = std::remove_cvref_t<decltype(*input(0))>;
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
@@ -36,7 +38,7 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
     for (unsigned tok = 0; tok < Tokens; ++tok) {
       if (tok >= count)
         break;
-      const X* x = input + tok * stride + col;
+      const X* x = input(tok) + col;
       X values[8];
       if (col + 8 <= k)
         __builtin_memcpy(values, x, sizeof(values));
@@ -50,6 +52,14 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
 #pragma unroll
     for (int off = 16; off; off /= 2)
       sums[t] += __shfl_xor(sums[t], off, 32);
+}
+
+template<unsigned Tokens, class W, class X>
+__device__ __forceinline__ void RowDots(const W* weights, const X* input,
+                                        unsigned k, size_t stride,
+                                        unsigned count, float (&sums)[Tokens]) {
+  RowDotsFrom(
+      weights, [&](unsigned t) { return input + t * stride; }, k, count, sums);
 }
 
 template<class W, class X>

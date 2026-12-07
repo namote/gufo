@@ -53,11 +53,6 @@
 
 namespace gufo::mem {
 
-/// Never constructed here: sessions charge the StatePages ledger instead.
-class StateAccount;
-/// Never constructed here: restore plans are staged by Region::Load.
-class SharedPage;
-
 /// Device memory for session state. All copies and clears are synchronous.
 class PageBackend {
 public:
@@ -302,11 +297,6 @@ public:
   [[nodiscard]] bool PrepareWrite(std::size_t first, std::size_t end,
                                   std::size_t kept,
                                   std::string* error = nullptr);
-  /// Upstream's restore by plan: this fork stages restores with Load, so
-  /// nothing is planned here (one false per planned page).
-  [[nodiscard]] std::vector<bool> Restore(
-      std::span<const std::shared_ptr<SharedPage>> plan,
-      std::size_t rows) const;
   /// The remap barrier when any region mapped at a dirty address.
   [[nodiscard]] bool SettleRemaps(std::string* error = nullptr) const;
 
@@ -397,10 +387,6 @@ public:
   [[nodiscard]] const std::shared_ptr<Region>& region(StateBufferId id) const {
     return regions_.at(id);
   }
-  /// Always null: sessions charge the StatePages ledger.
-  [[nodiscard]] const std::shared_ptr<StateAccount>& account() const noexcept {
-    return account_;
-  }
   [[nodiscard]] const std::shared_ptr<StatePages>& pages() const noexcept {
     return pages_;
   }
@@ -424,7 +410,6 @@ private:
   SessionState() = default;
 
   std::shared_ptr<StatePages> pages_;
-  std::shared_ptr<StateAccount> account_;
   std::vector<void*> data_;
   std::vector<std::shared_ptr<Region>> regions_;
   struct Allocation {

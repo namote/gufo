@@ -379,7 +379,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (engine, `hip/` kernels, DSpark, runner, cache adapter) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark after llama.cpp PR #32218 | Stage 5 (kernels, executor), stage 6 (DSpark as a draft provider), stage 7 (cache adapter) |
+| `src/models/inkling2/` (host execution and checkpoint control in `engine.cpp`, DSpark cache, attention split and shortlist policies, runner scheduling and framing, cache and vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | The model kernels now use the shared library, and DSpark uses the shared proposal plan. Replacing in-pass checkpoints and per-session partial commits requires the executor and cache contracts in §§3 and 7. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived

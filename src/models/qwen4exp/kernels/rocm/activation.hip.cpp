@@ -75,8 +75,11 @@ bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
 
 void ConvertBf16ToF16InPlace(void* data, std::size_t count,
                              hipStream_t stream) {
-  hipLaunchKernelGGL(act::Bf16ToF16Kernel, dim3(Blocks(count)), dim3(kThreads),
-                     0, stream, static_cast<std::uint16_t*>(data), count);
+  auto* words = static_cast<std::uint16_t*>(data);
+  hip::elementwise::Transform(count, stream, [=] __device__(size_t i) {
+    words[i] =
+        __half_as_ushort(__float2half(hip::elementwise::Bf16ToFloat(words[i])));
+  });
 }
 
 void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
@@ -98,8 +101,7 @@ void PleGate(const float* key_n, const float* query_n, const float* value,
 
 void PleInject(float* res, const float* gated, const float* conv,
                std::size_t count, hipStream_t stream) {
-  hipLaunchKernelGGL(act::PleInjectKernel, dim3(Blocks(count)), dim3(kThreads),
-                     0, stream, res, gated, conv, count);
+  hip::elementwise::Add<true>(gated, conv, res, count, stream);
 }
 
 // Loaded at executor creation (code_objects.hpp).

@@ -8,6 +8,8 @@
 //
 // Goldens (goldens/*.json) come from the official tokenizer and chat template
 // via tools/gen_goldens.py.
+#include <unicode/utf8.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +24,6 @@
 #include "src/models/inkling2/text/pretokenizer.hpp"
 #include "src/models/inkling2/text/tokenizer.hpp"
 #include "src/models/inkling2/text/tool_dialect.hpp"
-#include "src/models/inkling2/text/unicode.hpp"
 
 using namespace inkling2::text;
 
@@ -95,10 +96,10 @@ std::string Ids(const std::vector<TokenId>& v, std::size_t n = 24) {
 
 bool ValidUtf8(std::string_view s) {
   for (std::size_t i = 0; i < s.size();) {
-    const auto d = unicode::DecodeUtf8(s, i);
-    if (d.cp >= 0x110000)
+    UChar32 cp;
+    U8_NEXT(s.data(), i, s.size(), cp);
+    if (cp < 0)
       return false;
-    i += d.len;
   }
   return true;
 }
@@ -164,6 +165,72 @@ void BenchMain(const Tokenizer& tok, const std::string& file) {
           .count();
   std::printf("pre-tokenizer alone: %.2f MB/s (%zu pieces)\n",
               text.size() / 1e6 / ps, pieces.size());
+}
+
+void TestPieces() {
+  const auto pieces = [](std::string_view text) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    SplitPieces(text, &ranges);
+    std::vector<std::string> result;
+    for (auto [begin, end] : ranges)
+      result.emplace_back(text.substr(begin, end - begin));
+    return result;
+  };
+  CHECK(
+      (pieces("NASA'S café 12345!/\r\n  x") ==
+       std::vector<std::string>{"NASA'S", " café", " ", "123", "45", "!/\r\n",
+                                " ", " x"}),
+      "model split expression at contractions, spaces and three-digit numbers");
+  CHECK((pieces("aBʕCde") == std::vector<std::string>{"a", "Bʕ", "Cde"}),
+        "Unicode 16 lowercase U+0295 determines case boundaries");
+  const std::string invalid("\xe4\xb8", 2);
+  CHECK((pieces(invalid + " x") == std::vector<std::string>{invalid, " x"}),
+        "original bytes survive malformed UTF-8");
+}
+
+// Construct the complete byte vocabulary in byte order, with overlapping
+// special spellings and two ranked merges. No model artifact is needed.
+void TestByteVocabulary() {
+  TokenizerData data;
+  data.model = "gpt2";
+  unsigned escaped = 256;
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    const bool visible = (byte >= '!' && byte <= '~') ||
+                         (byte >= 161 && byte <= 172) || byte >= 174;
+    const unsigned point = visible ? byte : escaped++;
+    std::string spelling;
+    if (point < 128)
+      spelling += static_cast<char>(point);
+    else {
+      spelling += static_cast<char>(0xc0 | (point >> 6));
+      spelling += static_cast<char>(0x80 | (point & 63));
+    }
+    data.tokens.push_back(spelling);
+    data.token_types.push_back(1);
+  }
+  for (const char* extra : {"aa", "aaba", "<t", "<tool>"})
+    data.tokens.emplace_back(extra);
+  data.token_types.insert(data.token_types.end(), {1, 1, 3, 4});
+  data.merges = {"a a"};
+  std::string error;
+  const auto tok = Tokenizer::Create(data, &error);
+  CHECK(tok != nullptr, "byte vocabulary: %s", error.c_str());
+  if (!tok)
+    return;
+  CHECK((tok->Encode("aaab") == std::vector<TokenId>{256, 'a', 'b'}),
+        "equal-ranked overlapping merge chooses left pair");
+  CHECK((tok->Encode("aaba") == std::vector<TokenId>{257}),
+        "vocabulary piece bypasses merges under ignore_merges");
+  CHECK((tok->Encode("x<tool><t") == std::vector<TokenId>{'x', 259, 258}),
+        "longest special wins at same offset, next special remains visible");
+  CHECK((tok->Encode("<tool>", false) ==
+         std::vector<TokenId>{'<', 't', 'o', 'o', 'l', '>'}),
+        "ordinary text preserves literal special spelling");
+  std::string bytes;
+  for (unsigned byte = 0; byte < 256; ++byte)
+    bytes += static_cast<char>(byte);
+  CHECK(tok->Decode(tok->Encode(bytes, false)) == bytes,
+        "all bytes, including ill-formed UTF-8, round-trip");
 }
 
 // ---- tokenizer ----
@@ -869,6 +936,8 @@ int main(int argc, char** argv) {
     std::ofstream(argv[3]) << out << "]";
     return 0;
   }
+  TestPieces();
+  TestByteVocabulary();
   if (tok)
     TestTokenizer(*tok);
   TestRender(tok.get());

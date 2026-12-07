@@ -16,6 +16,17 @@ bool Covered(RestoreSlot::Coverage& ranges, std::size_t end) {
 }
 }  // namespace
 
+std::vector<Rows> PrefillChunks(Rows first, Rows end, Rows capacity) {
+  if (capacity == 0)
+    throw std::invalid_argument("zero prefill capacity");
+  std::vector<Rows> ends;
+  while (first < end) {
+    first += std::min(end - first, capacity);
+    ends.push_back(first);
+  }
+  return ends;
+}
+
 struct AsyncRestoreSlot::Job {
   AsyncRestoreSlot* owner;
   bool load;

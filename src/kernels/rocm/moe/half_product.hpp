@@ -32,6 +32,22 @@ struct HalfItems {
   }
 };
 
+// Dense tokens form regular tiles and need no uploaded routing table.
+struct RegularHalfItems {
+  const void* weights;
+  const _Float16* input;
+  unsigned tokens, tile;
+  static constexpr size_t expert_stride = 0;
+  static constexpr const int* input_index = nullptr;
+  __host__ __device__ unsigned Size() const {
+    return (tokens + tile - 1) / tile;
+  }
+  __device__ HalfItem operator()(unsigned i) const {
+    const unsigned first = i * tile;
+    return {0, int(first), min(tile, tokens - first)};
+  }
+};
+
 struct DenseRows {
   static constexpr int kProducts = 1;
   float* y;

@@ -56,8 +56,6 @@ constexpr std::uint32_t kExl3RoutedGridRows = 160;
 constexpr std::uint32_t kExl3FusedTileAssignments =
     hip::moe::kWaveTileAssignments;
 
-void Exl3Scatter(const float* x, const std::int32_t* slots, float* out,
-                 std::uint32_t count, std::uint32_t width, hipStream_t stream);
 /// Optional device destinations for operator qualification. Copies occur
 /// between launches; kernels and their arithmetic do not depend on tracing.
 struct Exl3RoutedTrace {

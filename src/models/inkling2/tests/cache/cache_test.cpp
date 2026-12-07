@@ -43,36 +43,6 @@
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/engine.hpp"
 
-// An external extension target may not link gufo_cache (the `gufo` binary has
-// it), so this tool carries its own copy of the 40 lines of
-// cache/completion.cpp (gufo v0.35.0, same behaviour).
-namespace gufo::cache {
-Completion::Completion(std::unique_ptr<CompletionSignal> signal)
-    : signal_(std::move(signal)) {}
-Completion::~Completion() {
-  (void)Wait();
-}
-Completion::Completion(Completion&& other) noexcept
-    : signal_(std::move(other.signal_)),
-      result_(std::exchange(other.result_, {})) {}
-Completion& Completion::operator=(Completion&& other) noexcept {
-  if (this != &other) {
-    (void)Wait();
-    signal_ = std::move(other.signal_);
-    result_ = std::exchange(other.result_, {});
-  }
-  return *this;
-}
-bool Completion::Ready() const noexcept {
-  return result_.has_value() || !signal_ || signal_->Ready();
-}
-TransferResult Completion::Wait() noexcept {
-  if (!result_)
-    result_ = signal_ ? signal_->Wait() : TransferResult::kFailed;
-  return *result_;
-}
-}  // namespace gufo::cache
-
 namespace i2 = gufo::models::inkling2;
 namespace gc = gufo::cache;
 

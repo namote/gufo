@@ -11,10 +11,12 @@
 
 #include <cstdint>
 #include <functional>
-#include <gufo/ext/gguf_reader.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include "src/core/gguf_reader.hpp"
+#include "src/models/inkling2/dspark_shape.hpp"
 
 namespace gufo::models::inkling2 {
 
@@ -23,25 +25,21 @@ enum class DraftMatrixType { kQ8_0, kBF16 };
 /// One layer matrix of the drafter: `blk.N.<suffix>`, `elements` values.
 struct DraftMatrix {
   std::string_view suffix;
-  std::uint64_t elements;
+  std::uint64_t input_columns, output_rows;
+  std::uint64_t elements = input_columns * output_rows;
 };
 inline constexpr DraftMatrix kDraftMatrices[] = {
-    {"attn_q.weight", 2304ull * 3072},
-    {"attn_k.weight", 2304ull * 1024},
-    {"attn_v.weight", 2304ull * 1024},
-    {"attn_output.weight", 3072ull * 2304},
-    {"ffn_gate.weight", 2304ull * 9216},
-    {"ffn_up.weight", 2304ull * 9216},
-    {"ffn_down.weight", 9216ull * 2304},
-    {"attn_k_ctx.weight", 2304ull * 1024},
-    {"attn_v_ctx.weight", 2304ull * 1024},
+    {"attn_q.weight", 2304, 3072},     {"attn_k.weight", 2304, 1024},
+    {"attn_v.weight", 2304, 1024},     {"attn_output.weight", 3072, 2304},
+    {"ffn_gate.weight", 2304, 9216},   {"ffn_up.weight", 2304, 9216},
+    {"ffn_down.weight", 9216, 2304},   {"attn_k_ctx.weight", 2304, 1024},
+    {"attn_v_ctx.weight", 2304, 1024},
 };
-inline constexpr int kDraftLayers = 3;
 
 /// What the loader knows about a tensor of the file.
 struct DraftTensorMeta {
   core::GgmlType type = core::GgmlType::kF32;
-  std::uint64_t elements = 0;
+  std::uint64_t columns = 0, rows = 0;
 };
 /// The tensor named so, or nullopt when the file has none.
 using DraftTensorLookup =

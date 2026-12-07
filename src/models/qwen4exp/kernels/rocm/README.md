@@ -1,27 +1,17 @@
-# qwen4exp HIP kernels
+# qwen4exp ROCm launchers
 
-**Start with [`kernels.hpp`](kernels.hpp)**: every launcher the runtime calls,
-grouped by stage, with its layout and rounding contract. The files here are
-shared by every profile (most were written for the Flash-Next dimensions;
-`../../route_policy.hpp` decides when another profile takes them). Each
-translation unit holds one stage:
+[`kernels.hpp`](kernels.hpp) declares the launchers used by the executor.
+The adapters bind model tensors and epilogues to [shared ROCm kernels](../../../../kernels/rocm/).
 
-| File | Stage |
+| Model adapter | Shared operators |
 | --- | --- |
-| `embed_norm.hip.cpp` | Token embedding, RMSNorm rows |
-| `hc.hip.cpp` | Hyper-connection mix epilogues, combines, deferred residual |
-| `activation.hip.cpp` | SiLU, SwiGLU, sigmoid gates, F32 to F16/BF16 narrowing |
-| `small_gemm.hip.cpp` | Small-batch GGUF GEMMs and the stable HC down route |
-| `w8a8.hip.cpp`, `w8a8_wave64.hip.cpp` | Q8_0 x Q8 activation GEMMs (wave32 and the wave64 variant), activation tiling |
-| `dense_gemm.hip.cpp` (shared GEMM with model epilogues in `dense_gemm.hpp`) | Dense F16/BF16 WMMA GEMM and its fused epilogues (QKV + norm + RoPE, HC up/mix, SSM projection, EXL3 plain prefill) |
-| `exl3_moe.cpp` | Host adapter for tensor slices and selection of the shared EXL3 decode launch at load |
-| `recurrent.hip.cpp` | Gated DeltaNet, SSM convolution, PLE gate/conv/inject, rolling history |
-| `mtp.hip.cpp` | MTP head glue, argmax, draft logits, candidate selection, scoring log-softmax |
-| `kernels_internal.hpp` | Private device helpers shared by the TUs above |
-| [Shared attention](../../../../kernels/rocm/attention/) | Dense and selected attention, indexer, input preparation and row rotation |
-| `code_objects.hpp` | Kernel module registration and preload |
-| [Shared GGML projections](../../../../kernels/rocm/ggml/) | Block-quantized matrix products and the Q6_K output head |
+| [`embed_norm.hip.cpp`](embed_norm.hip.cpp) | [Embedding](../../../../kernels/rocm/embedding/) and [normalization](../../../../kernels/rocm/norm/) |
+| [`hc.hip.cpp`](hc.hip.cpp) | [Hyper-connection mixes and residuals](../../../../kernels/rocm/residual/) |
+| [`activation.hip.cpp`](activation.hip.cpp) | [Activation and gating](../../../../kernels/rocm/activation/) |
+| [`small_gemm.hip.cpp`](small_gemm.hip.cpp), [`w8a8.hip.cpp`](w8a8.hip.cpp) | [GGML projections](../../../../kernels/rocm/ggml/) and [W8A8 products](../../../../kernels/rocm/w8a8/) |
+| [`dense_gemm.hip.cpp`](dense_gemm.hip.cpp) | [Dense GEMM](../../../../kernels/rocm/gemm/) with [model epilogues](dense_gemm.hpp) |
+| [`exl3_moe.cpp`](exl3_moe.cpp) | [EXL3](../../../../kernels/rocm/exl3/) and [expert routing](../../../../kernels/rocm/moe/) |
+| [`attention_launch.hpp`](attention_launch.hpp) | [Dense and selected attention](../../../../kernels/rocm/attention/) |
+| [`mtp.hip.cpp`](mtp.hip.cpp), [`draft_head.hip.cpp`](draft_head.hip.cpp) | [Candidate selection, log probabilities and verification](../../../../kernels/rocm/sampling/) |
 
-These kernels move to the shared library by op family
-([docs/ARCHITECTURE.md](../../../../../docs/ARCHITECTURE.md), section 4). Moves
-may change device code; quality and speed decide.
+The [runtime](../../runtime/README.md) also launches [recurrent operators](../../../../kernels/rocm/recurrent/) directly.

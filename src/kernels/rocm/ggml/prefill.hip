@@ -4,6 +4,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/kernels/rocm/ggml/dispatch.hpp"
+#include "src/kernels/rocm/elementwise/transform.hpp"
 #include "src/kernels/rocm/ggml/prefill.hpp"
 #include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
@@ -83,20 +84,6 @@ void PrefillTiled(core::GgmlType type, const void* w, const void* x, float* y,
 }  // namespace gufo::hip::ggml
 
 namespace gufo::hip {
-namespace {
-__global__ void DecodeBf16(core::GgmlType type, const void* weights,
-                           hip_bfloat16* out, std::size_t count) {
-  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i >= count / 16)
-    return;
-  QuantSub16 sub;
-  DecodeQuantSub16(type, weights, i, sub);
-#pragma unroll
-  for (unsigned j = 0; j < 16; ++j)
-    out[i * 16 + j] = hip_bfloat16(sub.scale * sub.q[j] - sub.offset);
-}
-}  // namespace
-
 void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
                             hip_bfloat16* out, std::size_t elements,
                             hipStream_t stream) {
@@ -105,8 +92,13 @@ void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
   const auto block = QuantBlockQK(type);
   if (!block || elements % block)
     throw std::invalid_argument("GGML unpack requires whole weight blocks");
-  DecodeBf16<<<(elements / 16 + 127) / 128, 128, 0, stream>>>(type, w, out,
-                                                              elements);
+  elementwise::Transform(elements / 16, stream, [=] __device__(size_t i) {
+    QuantSub16 sub;
+    DecodeQuantSub16(type, w, i, sub);
+#pragma unroll
+    for (unsigned j = 0; j < 16; ++j)
+      out[i * 16 + j] = hip_bfloat16(sub.scale * sub.q[j] - sub.offset);
+  });
   HIP_CHECK(hipGetLastError());
 }
 }  // namespace gufo::hip

@@ -304,6 +304,7 @@ add_library(gufo_core STATIC
   src/core/adapt/schema.cpp
   src/core/adapt/session_adaptation.cpp
   src/core/image.cpp
+  src/core/media/image_resize.cpp
   src/core/crypto/sha256.cpp
   src/core/device_code_identity.cpp
   src/core/gguf_reader.cpp

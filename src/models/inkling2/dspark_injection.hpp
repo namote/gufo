@@ -9,8 +9,6 @@ inline core::plan::LaunchList InjectionList(bool bf16, bool batched) {
       value{"value"}, cache{"context"};
   LaunchList graph{{features}, {cache}, {}};
 
-  if (!batched && !bf16)
-    graph.Add("Items", {}, {});
   graph.Add("Mix", {features}, {mix});
   if (!batched)
     graph.Add("Checkpoint", {mix}, {});

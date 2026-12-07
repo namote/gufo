@@ -215,13 +215,17 @@ float DotProductIQ4_XS(const void* row_data, std::span<const float> vec,
 float DotProductIQ3_S(const void* row_data, std::span<const float> vec,
                       std::size_t k);
 
-/// Returns the 512-entry IQ3_S grid table (each entry packs four uint8
-/// magnitudes).
-[[nodiscard]] const std::uint32_t* Iq3sGrid() noexcept;
-
 // Compute dot product of Q8_0 quantized row with FP32 vector
 float DotProductQ8_0(const void* row_data, std::span<const float> vec,
                      std::size_t k);
+
+/// Decodes `rows` consecutive rows of `cols` elements, each `src_row_bytes`
+/// apart, into rows * cols floats at `dst`: the exact values the format
+/// stores (the GGML dequantization; BF16 and F16 widen exactly), with no
+/// further rounding.
+void DecodeRowsF32(core::GgmlType type, const std::uint8_t* src,
+                   std::size_t src_row_bytes, std::size_t rows,
+                   std::size_t cols, float* dst);
 
 }  // namespace gufo::quant
 

@@ -150,6 +150,10 @@ void TestConfig() {
     CHECK(config.PhysOfVisit(17) == 17 && config.PhysOfVisit(18) == 6);
     CHECK(config.PhysOfVisit(41) == 17 && config.PhysOfVisit(42) == 18);
     CHECK(config.PhysOfVisit(47) == 23);
+    for (unsigned visit = 0; visit < config.n_visits; ++visit) {
+      const auto physical = config.PhysOfVisit(visit);
+      CHECK(config.PhysOfSlot(config.VisitSlot(visit, physical)) == physical);
+    }
     // With no tensors the probe stops at the first missing one.
     CHECK(Has(Probe(ValidMeta()), "missing tensor token_embd.weight"));
   }

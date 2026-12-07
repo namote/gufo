@@ -51,11 +51,6 @@ class Cancelled : public std::runtime_error {
 public:
   Cancelled() : std::runtime_error("cache transfer cancelled") {}
 };
-class SettledSignal final : public CompletionSignal {
-public:
-  bool Ready() const noexcept override { return true; }
-  TransferResult Wait() noexcept override { return TransferResult::kSucceeded; }
-};
 class PinnedRowSignal final : public CompletionSignal {
 public:
   PinnedRowSignal(RowPin pin, Completion completion)
@@ -327,7 +322,7 @@ PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
       const auto source = pin.Bytes().subspan(offset, destination.size());
       if (!pin.Location()) {
         std::memcpy(destination.data(), source.data(), destination.size());
-        return Completion(std::make_unique<SettledSignal>());
+        return Completion(TransferResult::kSucceeded);
       }
       auto completion = copy(source, destination, stream);
       return Completion(std::make_unique<PinnedRowSignal>(
@@ -345,7 +340,7 @@ PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
     std::memcpy(destination.data(),
                 static_cast<const std::byte*>(owner.get()) + offset,
                 destination.size());
-    return Completion(std::make_unique<SettledSignal>());
+    return Completion(TransferResult::kSucceeded);
   };
 }
 PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
@@ -369,7 +364,7 @@ PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
     // Rows a slot snapshot copied to host before the slot was reset.
     auto read = rows->PinOrCopyHosted(first_byte + offset, destination);
     if (!read)
-      return Completion(std::make_unique<SettledSignal>());
+      return Completion(TransferResult::kSucceeded);
     auto pin = std::move(*read);
     const auto source =
         pin.Bytes().subspan(first_byte + offset, destination.size());

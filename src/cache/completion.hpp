@@ -34,6 +34,7 @@ public:
 class Completion {
 public:
   explicit Completion(std::unique_ptr<CompletionSignal>);
+  explicit Completion(TransferResult settled) noexcept : result_(settled) {}
   ~Completion();
   Completion(Completion&&) noexcept;
   Completion& operator=(Completion&&) noexcept;

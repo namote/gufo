@@ -23,8 +23,7 @@ Everything here is in `gufo::models::qwen4exp`; the GPU code is in its
 | `reference.*`, `cpu_ops.*` | Scalar F32 reference model (`gufo_qwen4exp_reference`, built only by validation targets) |
 | [`kernels/rocm/`](kernels/rocm/) | Model stages and their fused epilogues. The host adapter binds compressed tensor views to the shared [EXL3 kernels](../../core/quant/exl3/). |
 | [Shared GGML projections](../../kernels/rocm/ggml/) | Block-quantized decode, prefill and expert projections |
-| [`kernels/rocm/qwen4/`](kernels/rocm/qwen4/README.md) | Profile-specific kernels imported from upstream gufo, each with its `path@commit` provenance |
-| [`runtime/`](runtime/) | Host runtime. `device_model.*` uploads the model and `blaslt.*` wraps hipBLASLt. `executor.hpp` is the executor. Its stages are split into `executor.cpp` (lifetime, sessions, K/V rows), `executor_snapshot.cpp`, `executor_dense.cpp`, `executor_moe.cpp`, `executor_hc.cpp`, `executor_ple.cpp`, `executor_gdn.cpp`, `executor_attention.cpp`, `executor_forward.cpp`, `executor_mtp.cpp` and `executor_batch.cpp` (batched multi-session decode). They share the private `executor_internal.hpp` and `executor_snapshot.hpp` |
+| [`runtime/`](runtime/) | Host runtime. `device_model.*` uploads the model and the [shared BLASLt cache](../../core/hip/blaslt_cache.hpp) supplies projection plans. `executor.hpp` is the executor. Its stages are split into `executor.cpp` (lifetime, sessions, K/V rows), `executor_snapshot.cpp`, `executor_dense.cpp`, `executor_moe.cpp`, `executor_hc.cpp`, `executor_ple.cpp`, `executor_gdn.cpp`, `executor_attention.cpp`, `executor_forward.cpp`, `executor_mtp.cpp` and `executor_batch.cpp` (batched multi-session decode). They share the private `executor_internal.hpp` and `executor_snapshot.hpp` |
 
 Tests are in [tests/models/qwen4exp/](../../../tests/models/qwen4exp/README.md).
 Benchmarks and model tools are in

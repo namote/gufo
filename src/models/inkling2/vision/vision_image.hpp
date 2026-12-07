@@ -1,13 +1,10 @@
-// CPU-side image handling for the Inkling 2 vision encoder: decode (stb_image),
-// grid planning and the (rare) over-limit downscale. Pad + normalise run on the
-// GPU inside VisionEncoder. MIT. Grid/limit rules follow llama.cpp
-// tools/mtmd/mtmd-image.cpp (e412c6f), see THIRD_PARTY.md.
+// Patch grid and low-detail sizing for the Inkling vision encoder.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
-#include <vector>
+
+#include "src/core/image.hpp"
 
 namespace gufo::models::inkling2::vision {
 
@@ -18,11 +15,6 @@ inline constexpr int kAlign =
 inline constexpr int kMaxTokens = 4096;  // image tokens per image
 inline constexpr int64_t kMaxPixels =
     int64_t(kMaxTokens) * kAlign * kAlign;  // 4096 * 1600 = 6,553,600
-
-struct ImageU8 {
-  int w = 0, h = 0;
-  std::vector<uint8_t> rgb;  // w*h*3, interleaved RGB
-};
 
 struct ImagePlan {
   int src_w = 0,
@@ -42,12 +34,6 @@ ImagePlan PlanImage(int w, int h);
 /// Scales `img` down (aspect kept, triangle filter) so its longer side is at
 /// most `max_side`; never enlarges. Returns whether it changed the image. Used
 /// for `detail: low` (512 pixels).
-bool ShrinkToFit(ImageU8* img, int max_side);
-
-/// Returns img itself when no downscale is needed; otherwise resizes to the
-/// plan size (separable triangle filter; not bit-identical to mtmd's bicubic,
-/// which only matters for images larger than ~2560 x 2560).
-const ImageU8& ApplyPlan(const ImageU8& img, const ImagePlan& plan,
-                         ImageU8* scratch);
+bool ShrinkToFit(core::Image* img, unsigned max_side);
 
 }  // namespace gufo::models::inkling2::vision

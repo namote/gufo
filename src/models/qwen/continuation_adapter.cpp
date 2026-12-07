@@ -501,12 +501,7 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   const auto& state = As(slot);
   if (!state.IsValid() || first > end || end > context_)
     throw std::invalid_argument("invalid Qwen prefill plan");
-  std::vector<Rows> result;
-  while (first < end) {
-    first += std::min<Rows>(end - first, state.executor->GetMaxPromptBatch());
-    result.push_back(first);
-  }
-  return result;
+  return cache::PrefillChunks(first, end, state.executor->GetMaxPromptBatch());
 }
 const ContinuationComponent& ContinuationAdapter::Component(
     cache::ComponentId id) const {

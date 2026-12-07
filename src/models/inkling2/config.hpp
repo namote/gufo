@@ -1,11 +1,17 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
 
 namespace gufo::models::inkling2 {
+
+inline constexpr std::size_t kKvRowBytes = 1024 * 2;  // one K or V row, f16
+inline constexpr std::size_t kConvBytesPerVisit =
+    6656 * 3 * 4;                                      // F32 [6656][3]
+inline constexpr std::size_t kDraftFBytes = 2304 * 4;  // Markov vector, F32
 
 /// The one hyper-parameter set the extension serves. Defaults are the exact
 /// values of Inkling 2 Mini; `ParseConfig` refuses a file that differs.
@@ -59,6 +65,11 @@ struct Inkling2Config {
   }
   /// Physical layer applied at visit `v` (0 <= v < n_visits).
   [[nodiscard]] std::uint32_t PhysOfVisit(std::uint32_t v) const;
+  /// Session tables put the first visit to each physical layer first, then
+  /// one extra span of core layers per repetition.
+  [[nodiscard]] std::uint32_t PhysOfSlot(std::uint32_t slot) const {
+    return slot < n_phys ? slot : core_start + (slot - n_phys) % CoreLen();
+  }
   /// Repeated core visits own independent KV and convolution history.
   [[nodiscard]] std::uint32_t VisitSlot(std::uint32_t v,
                                         std::uint32_t physical) const {
