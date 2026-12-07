@@ -87,16 +87,7 @@ struct PrefillCancelled : std::runtime_error {
 
 // ---- image rows
 // --------------------------------------------------------------------------
-/// Input rows that replace the embedding (token_embd + token_embd_norm) of
-/// tokens [first, first+count) of one Forward call: `device` points to
-/// [count][2304] floats on the device, used as they are (the image projector's
-/// output is not normed). The ids at those positions are placeholders and only
-/// need to be valid. Rows must stay valid until Forward returns.
-struct InputRows {
-  std::size_t first = 0;
-  std::size_t count = 0;
-  const float* device = nullptr;
-};
+using core::plan::InputRows;
 // ---- end image rows
 // -------------------------------------------------------------------------------
 

@@ -31,6 +31,11 @@ void CheckBatchRows() {
     throw std::runtime_error("invalid packed session geometry");
 }
 
+static_assert(JoinInputRows(8, 5, 4, 6).destination == 4);
+static_assert(JoinInputRows(8, 5, 10, 8).source == 2);
+static_assert(JoinInputRows(8, 5, 10, 8).count == 3);
+static_assert(JoinInputRows(8, 5, 13, 2).count == 0);
+
 void CheckSubmission() {
   struct Session : DecoderFrontier {
     unsigned position() const { return position_; }

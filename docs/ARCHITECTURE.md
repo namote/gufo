@@ -188,6 +188,8 @@ rows while the receipt is open. The state plan retains convolution history
 and injects draft feature rows before publishing an accepted frontier.
 Prefill leases its convolution and draft checkpoints with the pass and
 validates ring coverage against the completed ubatch.
+Embedding patches bind to the overlap of the request's input rows and the
+current pass. Their device views travel with the pass across visit yields.
 
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the
@@ -504,7 +506,7 @@ deleted; nothing new is added to it.
 
 | Code | Origin | Replaced in |
 | --- | --- | --- |
-| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, runner scheduling and framing, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, registered draft attention shape and vocabulary selection, packed verification receipts, in-pass checkpoint leases, and component cache codecs are in use. |
+| `src/models/inkling2/` (remaining host execution in `engine.cpp`, DSpark execution and cache, vision bindings, model loaders) | `headbouyJB/inkling2-gufo` at `8bb6cd5` through upstream gufo `71440da3`; DSpark checkpoint and proposal conventions after llama.cpp PR #32218 | Shared kernels, proposal plan, registered draft attention and vocabulary rules, packed receipts, component cache codecs, host selection, and bound token framing and input rows are in use. |
 
 Found by provenance notes (`VENDOR.md`, `THIRD_PARTY.md`, `path@commit`
 headers). Code without such a note was not traced; no strix-llama.cpp-derived

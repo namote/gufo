@@ -16,10 +16,6 @@
 // content hash of every image.
 #include "src/models/inkling2/runner.hpp"
 
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -42,7 +38,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include "src/cache/persistence_identity.hpp"
@@ -69,10 +64,6 @@ namespace {
 
 namespace g = ::gufo::server;
 namespace ga = ::inkling2::text::gufo_adapter;
-
-/// Layer groups one pass may be split into (48 visits; the host caps it by pass
-/// length).
-constexpr std::size_t kMaxLayerGroups = 16;
 
 struct Inkling2PromptContext;
 
@@ -234,6 +225,28 @@ public:
            .thinking = t_thinking_,
            .end_message = t_end_message_,
            .invoke = t_invoke_};
+    const auto bytes = [this](g::TextRunnerToken token) {
+      return tok_->TokenBytes(token);
+    };
+    BindTokenDialect({
+        .piece =
+            [this, bytes](const g::TextRunnerState& state, auto token) {
+              return inkling2::Piece(ft_, state.As<Inkling2State>(), token,
+                                     bytes);
+            },
+        .advance =
+            [this](g::TextRunnerState& state, auto token) {
+              CommitFraming(ft_, state.As<Inkling2State>(), token);
+            },
+        .held =
+            [this, bytes](const g::TextRunnerState& state, auto token) {
+              return inkling2::HeldText(ft_, state.As<Inkling2State>(), token,
+                                        bytes);
+            },
+        .reasoning =
+            [this](auto generated) { return ThoughtTokens(ft_, generated); },
+    });
+    BindHostSelection(3, 8);
   }
 
   /// The loaded `--lora` adapters (Inkling2Loras); null without any.
@@ -351,29 +364,6 @@ public:
     return out.str();
   }
 
-  // ---- block framing ----
-  // See framing.hpp. A grammar sees each token's own bytes, so it never
-  // allows <|content_text|>: under a response format the model writes its
-  // answer right after the header (unless a thought came first). Decode()
-  // stays literal.
-  // Block framing (framing.hpp).
-  [[nodiscard]] std::string Piece(const Inkling2State& st,
-                                  g::TextRunnerToken token) const {
-    return inkling2::Piece(ft_, st, token, [this](std::uint32_t id) {
-      return tok_->TokenBytes(id);
-    });
-  }
-  /// Header text held back at the end of generation (upstream #1451): a
-  /// header the model wrote last, or a selected token that continued it and
-  /// was not advanced, is the block's text after all.
-  [[nodiscard]] std::string HeldText(
-      const g::TextRunnerState& state,
-      std::optional<g::TextRunnerToken> unadvanced) const override {
-    return inkling2::HeldText(
-        ft_, state.As<Inkling2State>(),
-        unadvanced ? std::optional<std::uint32_t>(*unadvanced) : std::nullopt,
-        [this](std::uint32_t id) { return tok_->TokenBytes(id); });
-  }
   // ---- text front-end (src/text) ----
   /// Grammars see each token's own bytes (control tokens spelled out), as
   /// upstream's runner.
@@ -385,12 +375,6 @@ public:
           return sampling::ConstraintVocabulary::Piece{
               std::string(tok_->TokenBytes(id)), tok_->IsStop(id)};
         });
-  }
-  /// The turn's first thought (framing.hpp ThoughtTokens); the prompt never
-  /// opens one, so the host's </think> count does not apply.
-  [[nodiscard]] std::optional<std::size_t> CountReasoningTokens(
-      std::span<const g::TextRunnerToken> generated) const override {
-    return ThoughtTokens(ft_, generated);
   }
   [[nodiscard]] bool IsControlToken(g::TextRunnerToken token) const override {
     return tok_->IsSpecial(token);
@@ -671,13 +655,13 @@ public:
     std::vector<InputRows> rows;
     if (st.prompt) {
       for (const auto& e : st.prompt->images) {
-        const std::size_t lo = std::max(e->first, offset),
-                          hi = std::min(e->first + e->count, offset + consumed);
-        if (lo >= hi)
+        const auto join =
+            core::plan::JoinInputRows(e->first, e->count, offset, consumed);
+        if (!join.count)
           continue;
         EnsureRows(*e);
-        rows.push_back({lo - offset, hi - lo,
-                        e->rows->device + (lo - e->first) * kVisionDim});
+        rows.push_back({join.destination, join.count,
+                        e->rows->device + join.source * kVisionDim});
       }
     }
     const auto* cancel = yield.cancelled ? &yield : nullptr;
@@ -805,7 +789,7 @@ public:
     const std::span<const float> logits = ApplyRunnerMasks(st, raw, masked);
     return SampleLogits(
         st, sampler, logits, raw, 0, [&](auto id) { return tok_->IsStop(id); },
-        [&](auto id) { return Piece(st, id); });
+        [&](auto id) { return TokenPiece(st, id); });
   }
   void Advance(g::TextRunnerState& state,
                g::TextRunnerToken token) const override {
@@ -817,7 +801,7 @@ public:
   void CommitToken(Inkling2State& st, g::TextRunnerToken token) const {
     if (st.history_ok)
       st.history.push_back(static_cast<std::int32_t>(token));
-    CommitFraming(ft_, st, token);
+    AdvanceTokenDialect(st, token);
   }
   /// One token for each of several sessions in a single weight pass
   /// (Engine::DecodeBatch).
@@ -842,54 +826,7 @@ public:
           CommitToken(lane.state.get().As<Inkling2State>(), lane.token);
         });
   }
-  /// Runs f(0 .. n - 1), of which `sampled` make a host sampler pass over
-  /// the vocabulary. Up to kSerialRows of those run one after another on this
-  /// thread, which is warm and has the sampler's own threads to itself (0.4
-  /// ms a row; a selection thread woken for one row takes about 1 ms);
-  /// more are spread over the selection threads.
-  static constexpr std::size_t kSerialRows = 3;
-  /// Rows of an ordinary DSpark verification (the anchor and seven drafts).
   static constexpr int kNarrowRows = dsp::kBlock;
-  template<class F>
-  void ForEachLane(std::size_t n, std::size_t sampled, F&& f) const {
-    std::unique_lock owner(selection_mutex_, std::defer_lock);
-    if (sampled > kSerialRows && n > 1 && owner.try_lock()) {
-      // The service budgets up to seven sampler workers plus the caller.
-      size_t threads = std::min<size_t>(
-          {n, 8, std::max(1U, std::thread::hardware_concurrency())});
-      std::vector<std::exception_ptr> failures(n);
-      const auto visit = [&](size_t i) {
-        try {
-          f(i);
-        } catch (...) {
-          failures[i] = std::current_exception();
-        }
-      };
-#if defined(_OPENMP)
-      threads = std::min<size_t>(threads, omp_get_max_threads());
-#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
-      for (size_t i = 0; i < n; ++i)
-        visit(i);
-#else
-      const auto stripe = [&](size_t lane) {
-        for (size_t i = lane; i < n; i += threads)
-          visit(i);
-      };
-      {
-        std::vector<std::jthread> workers;
-        for (size_t i = 1; i < threads; ++i)
-          workers.emplace_back(stripe, i);
-        stripe(0);
-      }
-#endif
-      for (const auto& failure : failures)
-        if (failure)
-          std::rethrow_exception(failure);
-      return;
-    }
-    for (size_t i = 0; i < n; ++i)
-      f(i);
-  }
 
   /// How a request's verified rows are selected and its drafts proposed.
   /// Plain greedy requests take each row's argmax from the device (the token
@@ -1032,7 +969,7 @@ public:
         at >= capacities_.context || (st.stop_at_eos() && tok_->IsStop(token));
     return {.stop = stop,
             .token = token,
-            .piece = stop ? std::string{} : Piece(st, token)};
+            .piece = stop ? std::string{} : TokenPiece(st, token)};
   }
 
   /// The anchor of a cycle: the pending token, or a selection from the
@@ -1096,12 +1033,12 @@ public:
         return static_cast<g::TextRunnerToken>(
             s.Sample(out.subspan(static_cast<std::size_t>(j) * V, V)));
       };
-      // (rows of a request that is itself one of ForEachLane's lanes run
+      // (rows of a request that is itself one of the batch's lanes run
       // here, one after another: the pool takes one Run at a time)
-      ForEachLane(static_cast<std::size_t>(width) + 1,
-                  static_cast<std::size_t>(width) + 1, [&](std::size_t j) {
-                    sampled[j] = sample_row(static_cast<int>(j));
-                  });
+      SelectHostRows(static_cast<std::size_t>(width) + 1,
+                     static_cast<std::size_t>(width) + 1, [&](std::size_t j) {
+                       sampled[j] = sample_row(static_cast<int>(j));
+                     });
     }
     int used = 0;  // rows whose selection drew (parallel / gpu_sampled)
     const auto select_row = [&](int j) {
@@ -1116,7 +1053,7 @@ public:
         const bool stop = st.stop_at_eos() && tok_->IsStop(tk);
         sel = {.stop = stop,
                .token = tk,
-               .piece = stop ? std::string{} : Piece(st, tk),
+               .piece = stop ? std::string{} : TokenPiece(st, tk),
                .logprobs = sampling::CollectLogprobs(row, tk, cfg.logprobs)};
         used = j + 1;
       } else if (greedy) {
@@ -1157,7 +1094,7 @@ public:
             // the proposal replaces the row's selection; its draw is spent
             sel = {.stop = false,
                    .token = draft,
-                   .piece = Piece(st, draft),
+                   .piece = TokenPiece(st, draft),
                    .logprobs =
                        sampling::CollectLogprobs(raw, draft, cfg.logprobs)};
           }
@@ -1669,7 +1606,7 @@ public:
         std::size_t host_rows = 0;
         for (std::size_t k = 0; k < lanes.size(); ++k)
           host_rows += host[k] ? 1 : 0;
-        ForEachLane(lanes.size(), host_rows, [&](std::size_t k) {
+        SelectHostRows(lanes.size(), host_rows, [&](std::size_t k) {
           const auto& l = lanes[k];
           try {
             const std::size_t at = l.ss->position();
@@ -1775,7 +1712,7 @@ public:
               (lanes[k].mode.greedy || use_gpu_lin[k]) ? 0 : layout.Count(k);
         core::speculative::VerificationLoop::CommitBatch(
             keeps,
-            [&](auto visit) { ForEachLane(lanes.size(), host_rows, visit); },
+            [&](auto visit) { SelectHostRows(lanes.size(), host_rows, visit); },
             [&](std::size_t k) {
               auto& l = lanes[k];
               if (l.st->cancelled && l.st->cancelled())
@@ -1924,17 +1861,6 @@ public:
       decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
   }
 
-  /// The encoder's workspace grows to the largest image seen (up to ~1 GiB)
-  /// and is needed only while one is encoded. Upstream releases it when the
-  /// scheduler goes idle; this fork's scheduler has no idle hook yet, so it
-  /// is kept (unused).
-  void Idle() const {
-    if (!vision_)
-      return;
-    std::lock_guard<std::mutex> lock(vision_mutex_);
-    const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    vision_->ReleaseWorkspace();
-  }
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
     const std::shared_lock gate(CaptureGate());
     return HipTextModelRunner::PollDevice();
@@ -2000,7 +1926,6 @@ private:
   std::string vision_identity_;
   const core::Capacities capacities_;
   const core::speculative::WidthMode width_mode_;
-  mutable std::mutex selection_mutex_;
   mutable std::mutex vision_mutex_;
   mutable ImageCache image_cache_;
   mutable hipStream_t vision_stream_ = nullptr;

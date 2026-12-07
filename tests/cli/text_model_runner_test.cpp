@@ -1441,9 +1441,42 @@ void TestReasoningBudgetIncludesAssistantPrefix() {
          "the runner leaves only the unused reasoning budget");
 }
 
+void TestHostSelectionPreservesNestedRowsAndErrors() {
+  class SelectionRunner final : public FakeRunner {
+  public:
+    SelectionRunner() : FakeRunner(std::make_shared<FakeStats>()) {
+      BindHostSelection(0, 4);
+    }
+    using TextModelRunner::SelectHostRows;
+  } runner;
+
+  std::array<int, 4> visits{};
+  runner.SelectHostRows(visits.size(), visits.size(), [&](std::size_t row) {
+    runner.SelectHostRows(2, 2, [&](std::size_t) { ++visits[row]; });
+  });
+  Expect(visits == std::array{2, 2, 2, 2},
+         "nested host selection keeps all rows");
+
+  std::string failure;
+  try {
+    runner.SelectHostRows(4, 4, [](std::size_t row) {
+      if (row % 2)
+        throw std::runtime_error(std::to_string(row));
+    });
+  } catch (const std::runtime_error& error) {
+    failure = error.what();
+  }
+  Expect(failure == "1", "host selection reports the first failed row");
+  runner.SelectHostRows(visits.size(), visits.size(),
+                        [&](std::size_t row) { ++visits[row]; });
+  Expect(visits == std::array{3, 3, 3, 3},
+         "host selection can retry after failure");
+}
+
 }  // namespace
 
 int main() {
+  TestHostSelectionPreservesNestedRowsAndErrors();
   TestReasoningBudgetIncludesAssistantPrefix();
   TestPromptCountingValidatesCapabilitiesBeforeInference();
   TestServerInstructionsAreFraming();

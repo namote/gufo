@@ -10,6 +10,30 @@
 
 namespace gufo::core::plan {
 
+// An embedding patch lives in the input token coordinate system. A pass
+// binds its overlapping rows before copying them into its own row storage.
+struct InputRows {
+  std::size_t first{}, count{};
+  const float* device{};
+};
+
+struct InputOverlap {
+  std::size_t source, destination, count;
+};
+
+[[nodiscard]] constexpr InputOverlap JoinInputRows(std::size_t first,
+                                                   std::size_t count,
+                                                   std::size_t pass_first,
+                                                   std::size_t pass_rows) {
+  const auto start = std::max(first, pass_first);
+  const auto source = start - first;
+  const auto destination = start - pass_first;
+  return {source, destination,
+          source < count && destination < pass_rows
+              ? std::min(count - source, pass_rows - destination)
+              : 0};
+}
+
 // A target selects a contiguous tail of input rows. The result buffer is
 // compact across lanes, even when an intervening lane has no output.
 template<class Session>

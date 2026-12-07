@@ -2,6 +2,7 @@
 #define GUFO_CORE_TEXT_MODEL_RUNNER_HPP_
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -583,8 +584,9 @@ public:
   /// If empty, the host counts up to the template's </think>
   /// when the prompt opened reasoning, else reports none.
   [[nodiscard]] virtual std::optional<std::size_t> CountReasoningTokens(
-      std::span<const TextRunnerToken>) const {
-    return std::nullopt;
+      std::span<const TextRunnerToken> tokens) const {
+    return token_dialect_.reasoning ? token_dialect_.reasoning(tokens)
+                                    : std::nullopt;
   }
   /// Called before cache restoration, prefill or selection, including
   /// a complete prefix hit. Must replace, never inherit, the previous request.
@@ -676,9 +678,10 @@ public:
   /// not advanced yet. Generation that ends on a stop token or the token
   /// limit publishes it as the reply's last text (upstream #1451).
   [[nodiscard]] virtual std::string HeldText(
-      const TextRunnerState&, std::optional<TextRunnerToken> unadvanced) const {
-    (void)unadvanced;
-    return {};
+      const TextRunnerState& state,
+      std::optional<TextRunnerToken> unadvanced) const {
+    return token_dialect_.held ? token_dialect_.held(state, unadvanced)
+                               : std::string{};
   }
 
   /// Optional first-token preview without advancing model state. The caller
@@ -815,6 +818,35 @@ public:
   }
 
 protected:
+  struct TokenDialect {
+    std::function<std::string(const TextRunnerState&, TextRunnerToken)> piece;
+    std::function<void(TextRunnerState&, TextRunnerToken)> advance;
+    std::function<std::string(const TextRunnerState&,
+                              std::optional<TextRunnerToken>)>
+        held;
+    std::function<std::optional<std::size_t>(std::span<const TextRunnerToken>)>
+        reasoning;
+  };
+  void BindTokenDialect(TokenDialect dialect) {
+    token_dialect_ = std::move(dialect);
+  }
+  [[nodiscard]] std::string TokenPiece(const TextRunnerState& state,
+                                       TextRunnerToken token) const {
+    return token_dialect_.piece ? token_dialect_.piece(state, token)
+                                : Decode({&token, 1});
+  }
+  void AdvanceTokenDialect(TextRunnerState& state,
+                           TextRunnerToken token) const {
+    if (token_dialect_.advance)
+      token_dialect_.advance(state, token);
+  }
+  void BindHostSelection(std::size_t serial_rows, std::size_t workers) {
+    serial_host_rows_ = serial_rows;
+    host_workers_ = workers;
+  }
+  void SelectHostRows(std::size_t rows, std::size_t sampled,
+                      const std::function<void(std::size_t)>& select) const;
+
   // Interior pass ends respect the model's selection-block alignment,
   // including a suffix that starts at an unaligned cached position.
   static std::size_t PrefillRows(std::size_t offset, std::size_t remaining,
@@ -909,6 +941,9 @@ protected:
       preview_first_token_{};
 
 private:
+  TokenDialect token_dialect_;
+  std::size_t serial_host_rows_{}, host_workers_{};
+  mutable std::atomic_flag host_selection_active_{};
   mutable std::mutex constraint_mutex_;
   mutable std::shared_ptr<const sampling::ConstraintVocabulary>
       constraint_vocabulary_;

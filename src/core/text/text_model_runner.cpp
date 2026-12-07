@@ -2,12 +2,75 @@
 
 #include <fstream>
 #include <sstream>
+#include <thread>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include "src/cache/component_resources.hpp"
 #include "src/cache/slot.hpp"
 #include "src/core/platform/os_info.hpp"
 
 namespace gufo::server {
+
+void TextModelRunner::SelectHostRows(
+    std::size_t rows, std::size_t sampled,
+    const std::function<void(std::size_t)>& select) const {
+  const auto serial = [&] {
+    for (std::size_t i = 0; i < rows; ++i)
+      select(i);
+  };
+  if (sampled <= serial_host_rows_ || rows < 2 || host_workers_ < 2) {
+    serial();
+    return;
+  }
+  auto workers = std::min<std::size_t>(
+      {rows, host_workers_, std::thread::hardware_concurrency()});
+#if defined(_OPENMP)
+  workers = std::min<std::size_t>(workers, omp_get_max_threads());
+#endif
+  if (workers < 2 ||
+      host_selection_active_.test_and_set(std::memory_order_acquire)) {
+    serial();
+    return;
+  }
+  struct Release {
+    std::atomic_flag& active;
+    ~Release() { active.clear(std::memory_order_release); }
+  } release{host_selection_active_};
+
+  std::vector<std::exception_ptr> errors(rows);
+  const auto visit = [&](std::size_t row) {
+    try {
+      select(row);
+    } catch (...) {
+      errors[row] = std::current_exception();
+    }
+  };
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+  for (std::size_t i = 0; i < rows; ++i)
+    visit(i);
+#else
+  std::atomic<std::size_t> next{};
+  const auto consume = [&] {
+    for (auto row = next.fetch_add(1, std::memory_order_relaxed); row < rows;
+         row = next.fetch_add(1, std::memory_order_relaxed))
+      visit(row);
+  };
+  {
+    std::vector<std::jthread> threads;
+    threads.reserve(workers - 1);
+    for (std::size_t i = 1; i < workers; ++i)
+      threads.emplace_back(consume);
+    consume();
+  }
+#endif
+  for (const auto& error : errors)
+    if (error)
+      std::rethrow_exception(error);
+}
 
 std::optional<std::uint64_t> MeminfoAvailableBytes(std::string_view meminfo) {
   const auto sample = MeminfoSample(meminfo);

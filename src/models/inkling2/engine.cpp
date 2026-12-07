@@ -651,8 +651,6 @@ struct Engine::Impl {
   int d_ns = 0;
   // ---- layered prefill (spill/restore of the transient activations
   // around a yield) ----
-  std::span<const InputRows>
-      input_rows;  // set by Forward (under the engine mutex)
   struct YieldRun {
     const PrefillYield* spec = nullptr;
     std::unique_lock<std::mutex>* lock = nullptr;
@@ -2560,6 +2558,7 @@ struct Engine::Impl {
     std::shared_ptr<void> words;
     std::shared_ptr<float> features;
     std::vector<Session::TermLayout> layout;
+    std::span<const InputRows> rows;
     LoraSpan table() const {
       return {~0U, static_cast<const LoraWord*>(words.get())};
     }
@@ -2593,13 +2592,13 @@ struct Engine::Impl {
                   kEmbd, e.T, e.cfg->rms_eps);
     }
     void images() {
-      for (const InputRows& r : e.input_rows) {
-        const auto lo = std::max<std::size_t>(r.first, first);
-        const auto hi = std::min<std::size_t>(r.first + r.count, first + e.T);
-        if (lo < hi)
-          Check(hipMemcpyAsync(e.cur + (lo - first) * kEmbd,
-                               r.device + (lo - r.first) * kEmbd,
-                               (hi - lo) * kEmbd * sizeof(float),
+      for (const auto& source : inputs.rows) {
+        const auto join =
+            core::plan::JoinInputRows(source.first, source.count, first, e.T);
+        if (join.count)
+          Check(hipMemcpyAsync(e.cur + join.destination * kEmbd,
+                               source.device + join.source * kEmbd,
+                               join.count * kEmbd * sizeof(float),
                                hipMemcpyDeviceToDevice, e.s),
                 "input rows copy");
       }
@@ -3852,15 +3851,9 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
     yr = &run;
   }
   for (const auto& r : rows)
-    if (r.device == nullptr || r.first + r.count > tokens.size())
+    if (!r.device ||
+        !core::BatchRows::FitsContext(r.first, r.count, tokens.size()))
       throw std::runtime_error("inkling2: input rows outside the batch");
-  struct RowsScope {  // the yield callback may run other sessions: rows belong
-                      // to this call only
-    Impl* i;
-    std::span<const InputRows> saved;
-    ~RowsScope() { i->input_rows = saved; }
-  } rows_scope{impl_.get(), impl_->input_rows};
-  impl_->input_rows = rows;
   // A yielded pass may resume after another thread attaches adapters or a
   // drafter.
   const auto programs = impl_->prefill.load();
@@ -3870,6 +3863,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
                                                         Drafter::kFeatureFloats)
                          : nullptr};
   inputs.layout = s.term_layout_;
+  inputs.rows = rows;
   std::size_t done = 0;
   std::size_t next_cp = 0;
   bool wrote = false;
