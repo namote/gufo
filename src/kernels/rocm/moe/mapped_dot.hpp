@@ -55,12 +55,17 @@ struct MappedProjection {
   unsigned m;
   Rows map;
   Weight format{};
-  template<unsigned Tokens>
-  __device__ void Project(unsigned r, unsigned job, unsigned,
-                          unsigned k) const {
-    static_assert(Tokens == 1);
-    const auto pair = Locate(map, job);
-    if (pair.output >= map.pairs || pair.input >= map.source_rows)
+  unsigned Channels(unsigned k) const {
+    return other && map.ids && !map.offsets && k / 4 >= m ? 2 : 8;
+  }
+  __device__ void ProjectIndexed(unsigned base, unsigned job,
+                                 unsigned k) const {
+    __shared__ Pair pair;
+    if (threadIdx.x == 0)
+      pair = Locate(map, job);
+    __syncthreads();
+    const unsigned r = base + threadIdx.x / 32;
+    if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
     if (!valid && (map.offsets || !map.zero_invalid))

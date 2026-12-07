@@ -325,29 +325,21 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         launch(moe::ScalarWeight<hip_bfloat16>{}, input);
       return hipGetLastError() == hipSuccess;
     }
-    switch (format) {
-      case Input::kTiledQ8:
-        return Tiled(type, w, other, x, out, second, m, k, map, stream);
-      case Input::kF32:
-        if (!VisitFormat(type, [&]<Type Format>() {
-              launch(WeightFormat<Format>{},
-                     DirectRows<float>{static_cast<const float*>(x)});
-            }))
-          return false;
-        break;
-      case Input::kPackedQ8:
-        if (map.ldx % 32)
-          return false;
-        if (!VisitFormat(type, [&]<Type Format>() {
-              launch(WeightFormat<Format>{},
-                     PackedRows{static_cast<const w8a8::Q8_1Block*>(x)});
-            }))
-          return false;
-        break;
-      default:
-        return false;
-    }
-    return hipGetLastError() == hipSuccess;
+    if (format == Input::kTiledQ8)
+      return Tiled(type, w, other, x, out, second, m, k, map, stream);
+    if (format != Input::kF32 && (format != Input::kPackedQ8 || map.ldx % 32))
+      return false;
+    return VisitFormat(
+               type,
+               [&]<Type Format>() {
+                 if (format == Input::kF32)
+                   launch(WeightFormat<Format>{},
+                          DirectRows<float>{static_cast<const float*>(x)});
+                 else
+                   launch(WeightFormat<Format>{},
+                          PackedRows{static_cast<const w8a8::Q8_1Block*>(x)});
+               }) &&
+           hipGetLastError() == hipSuccess;
   });
 }
 }  // namespace gufo::hip::ggml

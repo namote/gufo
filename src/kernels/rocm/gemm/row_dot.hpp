@@ -89,12 +89,12 @@ __host__ __device__ constexpr unsigned RowChannels() {
 template<unsigned Tokens, class Map, bool SplitK = false>
 __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
-  constexpr bool indexed = requires { Map::kIndexed; };
   constexpr unsigned channels = RowChannels<Map>() / (SplitK ? 2 : 1);
-  const unsigned row = (indexed ? blockIdx.y : blockIdx.x) * channels;
-  const unsigned t = (indexed ? blockIdx.x : blockIdx.y) * Tokens;
+  const unsigned row = blockIdx.x * channels, t = blockIdx.y * Tokens;
   const auto count = min(Tokens, tokens - t);
-  if constexpr (SplitK) {
+  if constexpr (requires { Map::kIndexed; }) {
+    map.ProjectIndexed(blockIdx.y * (blockDim.x / 32), blockIdx.x, k);
+  } else if constexpr (SplitK) {
     __shared__ float other[channels];
     map.template Project<Tokens, true>(row + threadIdx.x / 64, t, count, k,
                                        rows, other);
@@ -151,8 +151,10 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
                   hipStream_t stream) {
   if (!tokens || !rows)
     return;
-  constexpr unsigned channels = RowChannels<Map>();
-  constexpr unsigned threads = 32 * (channels < 8 ? channels : 8);
+  unsigned channels = RowChannels<Map>();
+  if constexpr (requires { Map::kIndexed; })
+    channels = map.Channels(k);
+  const unsigned threads = 32 * (channels < 8 ? channels : 8);
   const unsigned blocks = 1 + (rows - 1) / channels;
   if constexpr (requires { Map::kIndexed; })
     RowGemm<1>
