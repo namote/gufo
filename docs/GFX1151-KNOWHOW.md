@@ -7447,3 +7447,16 @@ K32 where the half tile uses two per K64. Enabling its prefetch
 leaves immediate vector waits after b128 loads in the hot loop,
 including 0x4419c → 0x441ac and 0x442b8 → 0x442c8. This offsets
 the evidence for a 5 ms gain, so the native half launch remains.
+
+### 10s and routed panel-order trial, measured
+
+Serial Flash-Next GGUF pp2048 (after preflight):
+- Prefill delta dot FMA chain (ad9fd2e6b): BatchedDeltaNetRowSplit
+  215 → 202 ms. Kept.
+- Dense attention prefetch across LDS barriers (895522953): 88.3 → 87.8 ms,
+  neutral, one line shorter. Kept.
+- Routed half product panel-outer loop (four LDS reads, both K16 WMMAs per
+  panel, one live test per panel; ISA had half the LDS waits and ~70 fewer
+  scalar/branch instructions per K32): Q4_K pair 486 → 521 ms, Q5_1 down
+  324 → 320 ms, total 910 → 945 ms. Rejected; the half-outer order stays.
+  Instruction count is not this kernel's limit.
