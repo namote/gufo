@@ -12,10 +12,12 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <span>
 #include <tuple>
 #include <vector>
 
 #include "src/core/gguf_config_schema.hpp"
+#include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/weight_upload.hpp"
 #include "src/core/media/image_resize.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
@@ -24,6 +26,7 @@
 #include "src/core/weights/reencode.hpp"
 #include "src/families/decoder/definition.hpp"
 #include "src/families/decoder/projection.hpp"
+#include "src/families/vision/block.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/dense_rows.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
@@ -86,17 +89,17 @@ __device__ __forceinline__ void epilogue(float v, int m, int n, int ldc,
 enum FastEpi { kFStore = 0, kFResScale = 1, kFGeluH = 2, kFQkv = 3 };
 
 struct FastEpiArgs {
-  const float* bias;  // [N] or null
-  const float* ls;    // kFResScale
-  float* C;           // kFStore / kFResScale (f32, row stride ldc)
-  int ldc;
-  _Float16* H;  // kFGeluH: f16 rows (stride ldc); kFQkv: Q rows (stride 1024)
+  const float* bias{};  // [N] or null
+  const float* ls{};    // kFResScale
+  float* C{};           // kFStore / kFResScale (f32, row stride ldc)
+  int ldc{};
+  _Float16* H{};  // kFGeluH: f16 rows (stride ldc); kFQkv: Q rows (stride 1024)
   // kFQkv: Q (scaled by qscale), K and V^T (per column, keys contiguous,
   // stride ldvt), 2-D RoPE on Q and K from rope[pos][16] = (cos, sin).
-  _Float16 *K16, *VT;
-  int ldvt, gw;
-  float qscale;
-  const float2* rope;
+  _Float16 *K16{}, *VT{};
+  int ldvt{}, gw{};
+  float qscale{};
+  const float2* rope{};
 };
 
 // kFQkv epilogue for one 16-row tile of the wave: columns 0..1023 -> Q,
@@ -232,16 +235,6 @@ void AddPosition(hipStream_t stream, const float* emb, const float* cls,
                                    kPosGrid, false, [](float v) { return v; });
       });
 }
-template<class T>
-void LayerNorm(unsigned rows, hipStream_t s, const float* x, const float* w,
-               const float* b, T* y, int ldy, float eps) {
-  ::gufo::hip::norm::AffineRows(
-      rows, kEmbd, eps, true, s,
-      [=] __device__(size_t r, size_t c) { return x[r * kEmbd + c]; },
-      [=] __device__(size_t r, size_t c, float normalized) {
-        y[r * ldy + c] = T(normalized * w[c] + b[c]);
-      });
-}
 void Rotate(hipStream_t s, float* q, float* k, int gw, int rows, float theta) {
   ::gufo::hip::elementwise::Transform(
       size_t(rows) * kEmbd / 2, s, [=] __device__(size_t i) {
@@ -313,7 +306,8 @@ struct VisionEncoder::Impl {
   float eps = 1e-5f;
   float theta = 10000.f;
   int proj_dim = 0;
-  std::vector<void*> allocs;
+  using Buffer = core::hip::DeviceBuffer<>;
+  std::vector<Buffer> weights;
   const float *d_cls = nullptr, *d_cls_pos = nullptr, *d_pos = nullptr,
               *d_pre_w = nullptr, *d_pre_b = nullptr;
   const float *d_mean255 = nullptr, *d_std255 = nullptr;
@@ -322,17 +316,48 @@ struct VisionEncoder::Impl {
   VisionGraph trunk{{kLayers, 1}};
   std::vector<DevLayer> layers = std::vector<DevLayer>(trunk.layers);
 
-  // workspace (grown on demand)
-  struct Buf {
-    float* p = nullptr;
-    size_t cap = 0;
+  enum Slot {
+    X,
+    XN,
+    Q,
+    K,
+    V,
+    O,
+    H,
+    OUT,
+    QA,
+    XH,
+    Q16,
+    K16,
+    VT,
+    HH,
+    PF,
+    EF,
+    RP,
+    SlotCount
   };
-  // exact mode: f32 activations
-  Buf X, XN, Q, K, V, O, H, OUT, QA;
-  // fast mode: X f32 residual, f16 rows XH (LN output, attention output,
-  // merged tokens), Q16/K16, VT (V^T), HH (FFN hidden, projector hidden), PF
-  // (patches), EF (patch embeddings), RP (RoPE table)
-  Buf XH, Q16, K16, VT, HH, PF, EF, RP;
+  std::array<Buffer, SlotCount> scratch;
+  Buffer image;
+
+  template<class T = float>
+  T* At(Slot slot) const {
+    return scratch[slot].As<T>();
+  }
+
+  bool Ensure(std::initializer_list<std::pair<Slot, std::size_t>> slots,
+              std::string* error) {
+    for (auto [slot, bytes] : slots)
+      if (scratch[slot].bytes() < bytes &&
+          !scratch[slot].Allocate(bytes, error, "vision workspace"))
+        return false;
+    return true;
+  }
+  std::size_t ScratchBytes() const {
+    std::size_t used = 0;
+    for (const auto& slot : scratch)
+      used += slot.bytes();
+    return used;
+  }
   bool exact = false;  // exact reference mode: original weight types, FP32 FMA
                        // GEMMs, FP32 attention
   const char* tap_dir =
@@ -353,25 +378,13 @@ struct VisionEncoder::Impl {
     std::fwrite(h.data(), 4, h.size(), f);
     std::fclose(f);
   }
-  uint8_t* d_img = nullptr;
-  size_t img_cap = 0;
-  size_t ws_bytes = 0;
-
-  ~Impl() {
-    for (void* p : allocs)
-      hipFree(p);
-    for (Buf* b : {&X, &XN, &Q, &K, &V, &O, &H, &OUT, &QA, &XH, &Q16, &K16, &VT,
-                   &HH, &PF, &EF, &RP})
-      if (b->p)
-        hipFree(b->p);
-    if (d_img)
-      hipFree(d_img);
-  }
-
   bool Allocate(size_t bytes, void** dev, std::string* err) {
-    allocs.emplace_back(nullptr);
-    HIPOK(hipMalloc(&allocs.back(), std::max<size_t>(bytes, 16)));
-    *dev = allocs.back();
+    Buffer storage;
+    if (!storage.Allocate(std::max<std::size_t>(bytes, 16), err,
+                          "vision weight"))
+      return false;
+    *dev = storage.data();
+    weights.push_back(std::move(storage));
     return true;
   }
   bool Upload(const void* host, size_t bytes, const void** dev,
@@ -435,27 +448,12 @@ struct VisionEncoder::Impl {
             stride};
     return true;
   }
-  bool Grow(Buf& b, size_t n, std::string* err) {
-    if (b.cap >= n)
-      return true;
-    if (b.p) {
-      hipFree(b.p);
-      ws_bytes -= b.cap * 4;
-      b.p = nullptr;
-      b.cap = 0;
-    }
-    HIPOK(hipMalloc(reinterpret_cast<void**>(&b.p), n * 4));
-    b.cap = n;
-    ws_bytes += n * 4;
-    return true;
-  }
-
   // Exact mode: C = epi(A W^T + bias) with the file's weight types, FP32.
   void Gemm(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
             float* C, int ldc, const float* bias, const float* ls, int epi) {
     if (L.emulate_packed_activation && lda == L.k) {
       const size_t nb = size_t(M) * L.k / 32;
-      auto* out = QA.p;
+      auto* out = At(QA);
       ::gufo::hip::elementwise::Transform(nb, s, [=] __device__(size_t b) {
         const auto* x = A + 32 * b;
         float maximum = 0;
@@ -466,7 +464,7 @@ struct VisionEncoder::Impl {
           out[32 * b + i] = float(q.code) * float(__float2half(q.scale));
         }
       });
-      A = QA.p;
+      A = At(QA);
     }
     const auto dense = [&](const auto* weights) {
       using W = std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
@@ -493,8 +491,10 @@ struct VisionEncoder::Impl {
     ::gufo::hip::gemm::TiledGemm<false, 128, 128, 4, 2>
         <<<dim3((L.n + 127) / 128, (M + 127) / 128), 256, 0, s>>>(tile, L.k);
   }
-  bool EncodeFast(hipStream_t s, int iw, int ih, const ImagePlan& plan,
-                  std::string* err);
+  void Embed(hipStream_t stream, const ImagePlan& plan, Slot patches,
+             Slot projected, bool observe);
+  bool EncodeExact(hipStream_t stream, const ImagePlan& plan, std::string* err);
+  bool EncodeFast(hipStream_t stream, const ImagePlan& plan, std::string* err);
 };
 
 VisionEncoder::VisionEncoder() : impl_(new Impl) {}
@@ -502,10 +502,8 @@ VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::embedding_dim() const {
   return impl_->proj_dim;
 }
-size_t VisionEncoder::device_bytes() const {
-  size_t b = impl_->ws_bytes;
-  return b;  // weights tracked separately by the caller via hipMemGetInfo if
-             // needed
+std::size_t VisionEncoder::device_bytes() const {
+  return impl_->ScratchBytes();
 }
 
 bool VisionEncoder::Load(const std::string& path, std::string* err,
@@ -671,134 +669,138 @@ bool VisionEncoder::Load(const std::string& path, std::string* err,
 }
 
 void VisionEncoder::ReleaseWorkspace() {
-  Impl& m = *impl_;
-  for (Impl::Buf* b :
-       {&m.X, &m.XN, &m.Q, &m.K, &m.V, &m.O, &m.H, &m.OUT, &m.QA, &m.XH, &m.Q16,
-        &m.K16, &m.VT, &m.HH, &m.PF, &m.EF, &m.RP}) {
-    if (b->p)
-      hipFree(b->p);
-    b->p = nullptr;
-    b->cap = 0;
-  }
-  if (m.d_img)
-    hipFree(m.d_img);
-  m.d_img = nullptr;
-  m.img_cap = 0;
-  m.ws_bytes = 0;
+  for (auto& slot : impl_->scratch)
+    slot.Reset();
+  impl_->image.Reset();
 }
 
 bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
                            Result* out, std::string* err) {
-  Impl& m = *impl_;
-  if (!m.loaded) {
+  auto& m = *impl_;
+  if (!m.loaded || !rgb || w <= 0 || h <= 0) {
     if (err)
-      *err = "encoder not loaded";
+      *err = m.loaded ? "empty image" : "encoder not loaded";
     return false;
   }
-  if (w <= 0 || h <= 0) {
-    if (err)
-      *err = "empty image";
-    return false;
-  }
-  const ImagePlan plan = PlanImage(w, h);
-  const int iw = plan.src_w, ih = plan.src_h;
-  std::vector<uint8_t> scratch;
-  const uint8_t* px = rgb;
+
+  const auto plan = PlanImage(w, h);
+  auto pixels = std::span(rgb, static_cast<std::size_t>(w) * h * 3);
+  std::vector<uint8_t> resized;
   if (plan.downscaled) {
-    scratch = core::ResizeRgb({rgb, size_t(w) * h * 3}, w, h, iw, ih,
+    resized = core::ResizeRgb(pixels, w, h, plan.src_w, plan.src_h,
                               core::ImageFilter::Triangle);
-    px = scratch.data();
+    pixels = resized;
   }
-  const int gw = plan.grid_w, gh = plan.grid_h, np = gw * gh, n_pos = np + 1,
-            nt = plan.n_tokens;
-  const size_t img_bytes = size_t(iw) * ih * 3;
-  if (m.img_cap < img_bytes) {
-    if (m.d_img)
-      hipFree(m.d_img);
-    m.d_img = nullptr;
-    HIPOK(hipMalloc(reinterpret_cast<void**>(&m.d_img), img_bytes));
-    m.img_cap = img_bytes;
-  }
-  const size_t sz_pos = size_t(n_pos) * kEmbd;
-  if (m.exact) {
-    if (!m.Grow(m.X, sz_pos, err) || !m.Grow(m.XN, sz_pos, err) ||
-        !m.Grow(m.Q, sz_pos, err) || !m.Grow(m.K, sz_pos, err) ||
-        !m.Grow(m.V, sz_pos, err) || !m.Grow(m.O, sz_pos, err) ||
-        !m.Grow(m.H, std::max(size_t(n_pos) * kFfn, size_t(np) * kPatchElems),
-                err) ||
-        !m.Grow(m.OUT, size_t(nt) * m.proj_dim, err) ||
-        (m.opt.emulate_q8_acts && !m.Grow(m.QA, size_t(n_pos) * kFfn, err)))
-      return false;
-  }
-  // The upload is synchronous w.r.t. the host buffer so the caller may reuse
-  // `rgb` right away.
-  HIPOK(hipMemcpyAsync(m.d_img, px, img_bytes, hipMemcpyHostToDevice, s));
+  if (m.image.bytes() < pixels.size() &&
+      !m.image.Allocate(pixels.size(), err, "vision input"))
+    return false;
+  HIPOK(hipMemcpyAsync(m.image.data(), pixels.data(), pixels.size(),
+                       hipMemcpyHostToDevice, s));
+  // Pixel ownership can end once the upload is complete.
   HIPOK(hipStreamSynchronize(s));
-  if (!m.exact) {
-    if (!m.EncodeFast(s, iw, ih, plan, err))
-      return false;
-    out->embd = m.OUT.p;
-    out->n_tokens = nt;
-    out->tok_w = plan.tok_w;
-    out->tok_h = plan.tok_h;
-    out->dim = m.proj_dim;
-    out->plan = plan;
-    return true;
-  }
 
-  PatchInput(s, m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.H.p);
-  m.Gemm(s, m.patch, m.H.p, kPatchElems, np, m.Q.p, kEmbd, nullptr, nullptr,
-         kEpiStore);  // E -> Q
-  AddPosition(s, m.Q.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
-  m.Tap(s, "embeddings", m.X.p, n_pos, kEmbd);
-  LayerNorm(n_pos, s, m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd, m.eps);
-  m.Tap(s, "pre_ln", m.X.p, n_pos, kEmbd);
+  const bool encoded =
+      m.exact ? m.EncodeExact(s, plan, err) : m.EncodeFast(s, plan, err);
+  if (encoded)
+    *out = {m.At(Impl::OUT), plan.n_tokens, plan.tok_w,
+            plan.tok_h,      m.proj_dim,    plan};
+  return encoded;
+}
 
+void VisionEncoder::Impl::Embed(hipStream_t s, const ImagePlan& plan,
+                                Slot patches, Slot projected, bool observe) {
+  const int gw = plan.grid_w, gh = plan.grid_h, count = gw * gh;
+  PatchInput(s, image.As<uint8_t>(), plan.src_w, plan.src_h, gw, gh, d_mean255,
+             d_std255, At(patches));
+  Gemm(s, patch, At(patches), kPatchElems, count, At(projected), kEmbd, nullptr,
+       nullptr, kEpiStore);
+  auto* residual = At(X);
+  AddPosition(s, At(projected), d_cls, d_cls_pos, d_pos, gw, gh, residual);
+  if (observe)
+    Tap(s, "embeddings", residual, count + 1, kEmbd);
+  gufo::hip::norm::AffineLayerNorm(residual, d_pre_w, d_pre_b, residual,
+                                   count + 1, kEmbd, kEmbd, eps, s);
+  if (observe)
+    Tap(s, "pre_ln", residual, count + 1, kEmbd);
+}
+
+bool VisionEncoder::Impl::EncodeExact(hipStream_t s, const ImagePlan& plan,
+                                      std::string* err) {
+  const unsigned gw = plan.grid_w, patches = gw * plan.grid_h;
+  const unsigned rows = patches + 1, tokens = plan.n_tokens;
+  const auto hidden_bytes = std::size_t(rows) * kEmbd * sizeof(float);
+  const auto ffn_bytes = std::size_t(rows) * kFfn * sizeof(float);
+  const auto patch_bytes = std::size_t(patches) * kPatchElems * sizeof(float);
+  const auto output_bytes = std::size_t(tokens) * proj_dim * sizeof(float);
+  if (!Ensure({{X, hidden_bytes},
+               {XN, hidden_bytes},
+               {Q, hidden_bytes},
+               {K, hidden_bytes},
+               {V, hidden_bytes},
+               {O, hidden_bytes},
+               {H, std::max(ffn_bytes, patch_bytes)},
+               {OUT, output_bytes}},
+              err) ||
+      (opt.emulate_q8_acts && !Ensure({{QA, ffn_bytes}}, err)))
+    return false;
+  Embed(s, plan, H, Q, true);
+
+  auto* hidden = At(X);
+  const auto one_chunk = [&](auto run) { run(0U, rows); };
   const float scale = 1.0f / std::sqrt(float(kHeadDim));
-  for (const auto visit : m.trunk.Layers()) {
-    const auto il = visit.ordinal;
-    const auto& L = m.layers[visit.position.slot];
-    LayerNorm(n_pos, s, m.X.p, L.ln1_w, L.ln1_b, m.XN.p, kEmbd, m.eps);
-    m.Gemm(s, L.q, m.XN.p, kEmbd, n_pos, m.Q.p, kEmbd, L.bq, nullptr,
-           kEpiStore);
-    m.Gemm(s, L.k, m.XN.p, kEmbd, n_pos, m.K.p, kEmbd, L.bk, nullptr,
-           kEpiStore);
-    m.Gemm(s, L.v, m.XN.p, kEmbd, n_pos, m.V.p, kEmbd, L.bv, nullptr,
-           kEpiStore);
-    Rotate(s, m.Q.p, m.K.p, gw, n_pos, m.theta);
-    gufo::hip::attention::LaunchPerQuery<kHeadDim>(
-        gufo::hip::attention::DenseRows<float>{
-            m.Q.p, m.K.p, m.V.p, m.O.p, unsigned(n_pos), kHeadDim, 1, kEmbd,
-            kEmbd, kEmbd, 1, kHeadDim, kEmbd, scale},
-        n_pos, kHeads, 1, s);
-    if (m.tap_dir && il == 0)
-      m.Tap(s, "attnO-0", m.O.p, n_pos, kEmbd);
-    m.Gemm(s, L.o, m.O.p, kEmbd, n_pos, m.X.p, kEmbd, L.bo, L.ls1,
-           kEpiResScale);
-    LayerNorm(n_pos, s, m.X.p, L.ln2_w, L.ln2_b, m.XN.p, kEmbd, m.eps);
-    m.Gemm(s, L.up, m.XN.p, kEmbd, n_pos, m.H.p, kFfn, L.b_up, nullptr,
-           kEpiGelu);
-    m.Gemm(s, L.down, m.H.p, kFfn, n_pos, m.X.p, kEmbd, L.b_down, L.ls2,
-           kEpiResScale);
-    if (m.tap_dir)
-      m.Tap(s, ("layer_out-" + std::to_string(il)).c_str(), m.X.p, n_pos,
-            kEmbd);
+  for (const auto visit : trunk.Layers()) {
+    const auto& layer = layers[visit.position.slot];
+    const auto norm = [&](families::vision::Sublayer stage, unsigned,
+                          unsigned n) {
+      const bool attn = stage == families::vision::Sublayer::Attention;
+      gufo::hip::norm::AffineLayerNorm(hidden, attn ? layer.ln1_w : layer.ln2_w,
+                                       attn ? layer.ln1_b : layer.ln2_b, At(XN),
+                                       n, kEmbd, kEmbd, eps, s);
+    };
+    families::vision::RunPreNormBlock(
+        one_chunk, norm,
+        [&](unsigned, unsigned n) {
+          const DevLinear* matrices[]{&layer.q, &layer.k, &layer.v};
+          const float* bias[]{layer.bq, layer.bk, layer.bv};
+          const Slot slots[]{Q, K, V};
+          for (unsigned i = 0; i < std::size(slots); ++i)
+            Gemm(s, *matrices[i], At(XN), kEmbd, n, At(slots[i]), kEmbd,
+                 bias[i], nullptr, kEpiStore);
+          Rotate(s, At(Q), At(K), gw, n, theta);
+        },
+        [&] {
+          gufo::hip::attention::LaunchPerQuery<kHeadDim>(
+              gufo::hip::attention::DenseRows<float>{
+                  At(Q), At(K), At(V), At(O), rows, kHeadDim, 1, kEmbd, kEmbd,
+                  kEmbd, 1, kHeadDim, kEmbd, scale},
+              rows, kHeads, 1, s);
+          if (tap_dir && visit.ordinal == 0)
+            Tap(s, "attnO-0", At(O), rows, kEmbd);
+        },
+        [&](unsigned, unsigned n) {
+          Gemm(s, layer.o, At(O), kEmbd, n, hidden, kEmbd, layer.bo, layer.ls1,
+               kEpiResScale);
+        },
+        [&](unsigned, unsigned n) {
+          Gemm(s, layer.up, At(XN), kEmbd, n, At(H), kFfn, layer.b_up, nullptr,
+               kEpiGelu);
+          Gemm(s, layer.down, At(H), kFfn, n, hidden, kEmbd, layer.b_down,
+               layer.ls2, kEpiResScale);
+        });
+    if (tap_dir)
+      Tap(s, ("layer_out-" + std::to_string(visit.ordinal)).c_str(), hidden,
+          rows, kEmbd);
   }
-  const size_t total = size_t(nt) * 4 * kEmbd;
-  patch::MergePatches(m.X.p, m.Q.p, gw, kEmbd, 2, 1, 4 * kEmbd, total, s);
-  m.Gemm(s, m.proj1, m.Q.p, 4 * kEmbd, nt, m.K.p, 4 * kEmbd, m.b_proj1, nullptr,
-         kEpiGelu);
-  m.Gemm(s, m.proj2, m.K.p, 4 * kEmbd, nt, m.OUT.p, m.proj_dim, m.b_proj2,
-         nullptr, kEpiStore);
-  HIPOK(hipGetLastError());
-  m.Tap(s, "projected", m.OUT.p, nt, m.proj_dim);
 
-  out->embd = m.OUT.p;
-  out->n_tokens = nt;
-  out->tok_w = plan.tok_w;
-  out->tok_h = plan.tok_h;
-  out->dim = m.proj_dim;
-  out->plan = plan;
+  constexpr int merged_width = kMerge * kMerge * kEmbd;
+  patch::MergePatches(hidden, At(Q), gw, kEmbd, kMerge, 1, merged_width,
+                      std::size_t(tokens) * merged_width, s);
+  Gemm(s, proj1, At(Q), merged_width, tokens, At(K), merged_width, b_proj1,
+       nullptr, kEpiGelu);
+  Gemm(s, proj2, At(K), merged_width, tokens, At(OUT), proj_dim, b_proj2,
+       nullptr, kEpiStore);
+  HIPOK(hipGetLastError());
+  Tap(s, "projected", At(OUT), tokens, proj_dim);
   return true;
 }
 
@@ -806,93 +808,96 @@ bool VisionEncoder::Encode(const uint8_t* rgb, int w, int h, hipStream_t s,
 // V^T in the epilogue), attention (f16 out), O GEMM (+= ls1 * ...), LN2 ->
 // f16, up GEMM (GELU -> f16), down GEMM (+= ls2 * ...). Every output is the
 // same WMMA sequence on the same f16 operands as the unfused kernels.
-bool VisionEncoder::Impl::EncodeFast(hipStream_t s, int iw, int ih,
-                                     const ImagePlan& plan, std::string* err) {
-  Impl& m = *this;
-  const int gw = plan.grid_w, gh = plan.grid_h, np = gw * gh, n_pos = np + 1,
-            nt = plan.n_tokens;
-  constexpr int ldx = kEmbd + 16, ldf = kFfn + 16, ldm = 4 * kEmbd + 16;
-  const int ldvt = (n_pos + 127) / 128 * 128;
-  const int pos_max = std::max(gw, gh) + 1;
-  auto halves = [](size_t n) { return (n + 1) / 2 + 8; };
-  if (!m.Grow(m.X, size_t(n_pos) * kEmbd, err) ||
-      !m.Grow(m.XH, halves(std::max(size_t(n_pos) * ldx, size_t(nt) * ldm)),
-              err) ||
-      !m.Grow(m.Q16, halves(size_t(n_pos) * kEmbd), err) ||
-      !m.Grow(m.K16, halves(size_t(n_pos) * kEmbd), err) ||
-      !m.Grow(m.VT, halves(size_t(kEmbd) * ldvt), err) ||
-      !m.Grow(m.HH, halves(std::max(size_t(n_pos) * ldf, size_t(nt) * ldm)),
-              err) ||
-      !m.Grow(m.PF, size_t(np) * kPatchElems, err) ||
-      !m.Grow(m.EF, size_t(np) * kEmbd, err) ||
-      !m.Grow(m.RP, size_t(pos_max) * 16 * 2, err) ||
-      !m.Grow(m.OUT, size_t(nt) * m.proj_dim, err))
+bool VisionEncoder::Impl::EncodeFast(hipStream_t s, const ImagePlan& plan,
+                                     std::string* err) {
+  const unsigned gw = plan.grid_w, gh = plan.grid_h, patches = gw * gh;
+  const unsigned rows = patches + 1, tokens = plan.n_tokens;
+  constexpr int merged_width = kMerge * kMerge * kEmbd;
+  constexpr int ldx = kEmbd + 16, ldf = kFfn + 16, ldm = merged_width + 16;
+  const unsigned ldvt = (rows + 127) / 128 * 128;
+  const unsigned positions = std::max(gw, gh) + 1;
+  // Preserve the lane padding on half operands.
+  const auto half = [](std::size_t cells) {
+    return ((cells + 1) / 2 + 8) * sizeof(float);
+  };
+  const auto fp32 = [](std::size_t cells) { return cells * sizeof(float); };
+  if (!Ensure(
+          {{X, fp32(std::size_t(rows) * kEmbd)},
+           {XH,
+            half(std::max(std::size_t(rows) * ldx, std::size_t(tokens) * ldm))},
+           {Q16, half(std::size_t(rows) * kEmbd)},
+           {K16, half(std::size_t(rows) * kEmbd)},
+           {VT, half(std::size_t(kEmbd) * ldvt)},
+           {HH,
+            half(std::max(std::size_t(rows) * ldf, std::size_t(tokens) * ldm))},
+           {PF, fp32(std::size_t(patches) * kPatchElems)},
+           {EF, fp32(std::size_t(patches) * kEmbd)},
+           {RP, fp32(std::size_t(positions) * (kHeadDim / 2))},
+           {OUT, fp32(std::size_t(tokens) * proj_dim)}},
+          err))
     return false;
-  _Float16* XH = reinterpret_cast<_Float16*>(m.XH.p);
-  _Float16* HH = reinterpret_cast<_Float16*>(m.HH.p);
-  _Float16* Q16 = reinterpret_cast<_Float16*>(m.Q16.p);
-  _Float16* K16 = reinterpret_cast<_Float16*>(m.K16.p);
-  _Float16* VT = reinterpret_cast<_Float16*>(m.VT.p);
-  float2* rope = reinterpret_cast<float2*>(m.RP.p);
 
-  PatchInput(s, m.d_img, iw, ih, gw, gh, m.d_mean255, m.d_std255, m.PF.p);
-  Gemm(s, m.patch, m.PF.p, kPatchElems, np, m.EF.p, kEmbd, nullptr, nullptr,
-       kEpiStore);
-  AddPosition(s, m.EF.p, m.d_cls, m.d_cls_pos, m.d_pos, gw, gh, m.X.p);
-  LayerNorm(n_pos, s, m.X.p, m.d_pre_w, m.d_pre_b, m.X.p, kEmbd, m.eps);
-  RotateTable(s, rope, pos_max, m.theta);
+  auto* hidden = At(X);
+  auto* norm_rows = At<_Float16>(XH);
+  auto* ff = At<_Float16>(HH);
+  auto* rope = At<float2>(RP);
+  Embed(s, plan, PF, EF, false);
+  RotateTable(s, rope, positions, theta);
 
-  const float scale = 1.0f / std::sqrt(float(kHeadDim));
-  FastEpiArgs qkv{};
-  qkv.H = Q16;
-  qkv.K16 = K16;
-  qkv.VT = VT;
-  qkv.ldvt = ldvt;
-  qkv.gw = gw;
-  qkv.qscale = scale * 1.4426950408889634f;
-  qkv.rope = rope;
-  for (const auto visit : m.trunk.Layers()) {
-    const auto& L = m.layers[visit.position.slot];
-    LayerNorm(n_pos, s, m.X.p, L.ln1_w, L.ln1_b, XH, ldx, m.eps);
-    qkv.bias = L.bqkv;
-    m.FastGemm<kFQkv>(s, L.qkv, XH, ldx, n_pos, qkv);
-    gufo::hip::attention::LaunchWmmaRows<kHeadDim>(
-        gufo::hip::attention::DenseRows<_Float16>{
-            Q16, K16, VT, XH, unsigned(n_pos), kHeadDim, 1, kEmbd, kEmbd, 1,
-            unsigned(ldvt), unsigned(kHeadDim * ldvt), unsigned(ldx),
-            0.6931471805599453F},
-        n_pos, kHeads, s);
-    FastEpiArgs o{};
-    o.bias = L.bo;
-    o.ls = L.ls1;
-    o.C = m.X.p;
-    o.ldc = kEmbd;
-    m.FastGemm<kFResScale>(s, L.o, XH, ldx, n_pos, o);
-    LayerNorm(n_pos, s, m.X.p, L.ln2_w, L.ln2_b, XH, ldx, m.eps);
-    FastEpiArgs up{};
-    up.bias = L.b_up;
-    up.H = HH;
-    up.ldc = ldf;
-    m.FastGemm<kFGeluH>(s, L.up, XH, ldx, n_pos, up);
-    FastEpiArgs down{};
-    down.bias = L.b_down;
-    down.ls = L.ls2;
-    down.C = m.X.p;
-    down.ldc = kEmbd;
-    m.FastGemm<kFResScale>(s, L.down, HH, ldf, n_pos, down);
+  const FastEpiArgs qkv{
+      .H = At<_Float16>(Q16),
+      .K16 = At<_Float16>(K16),
+      .VT = At<_Float16>(VT),
+      .ldvt = int(ldvt),
+      .gw = int(gw),
+      .qscale = (1.0f / std::sqrt(float(kHeadDim))) * 1.4426950408889634f,
+      .rope = rope};
+  const auto one_chunk = [&](auto run) { run(0U, rows); };
+  for (const auto visit : trunk.Layers()) {
+    const auto& layer = layers[visit.position.slot];
+    families::vision::RunPreNormBlock(
+        one_chunk,
+        [&](families::vision::Sublayer stage, unsigned, unsigned n) {
+          const bool attn = stage == families::vision::Sublayer::Attention;
+          gufo::hip::norm::AffineLayerNorm(hidden,
+                                           attn ? layer.ln1_w : layer.ln2_w,
+                                           attn ? layer.ln1_b : layer.ln2_b,
+                                           norm_rows, n, kEmbd, ldx, eps, s);
+        },
+        [&](unsigned, unsigned n) {
+          auto output = qkv;
+          output.bias = layer.bqkv;
+          FastGemm<kFQkv>(s, layer.qkv, norm_rows, ldx, n, output);
+        },
+        [&] {
+          gufo::hip::attention::LaunchWmmaRows<kHeadDim>(
+              gufo::hip::attention::DenseRows<_Float16>{
+                  qkv.H, qkv.K16, qkv.VT, norm_rows, rows, kHeadDim, 1, kEmbd,
+                  kEmbd, 1, ldvt, kHeadDim * ldvt, ldx, 0.6931471805599453F},
+              rows, kHeads, s);
+        },
+        [&](unsigned, unsigned n) {
+          FastGemm<kFResScale>(
+              s, layer.o, norm_rows, ldx, n,
+              {.bias = layer.bo, .ls = layer.ls1, .C = hidden, .ldc = kEmbd});
+        },
+        [&](unsigned, unsigned n) {
+          FastGemm<kFGeluH>(s, layer.up, norm_rows, ldx, n,
+                            {.bias = layer.b_up, .ldc = ldf, .H = ff});
+          FastGemm<kFResScale>(s, layer.down, ff, ldf, n,
+                               {.bias = layer.b_down,
+                                .ls = layer.ls2,
+                                .C = hidden,
+                                .ldc = kEmbd});
+        });
   }
-  const size_t total = size_t(nt) * 4 * kEmbd;
-  patch::MergePatches(m.X.p, XH, gw, kEmbd, 2, 1, ldm, total, s);
-  FastEpiArgs p1{};
-  p1.bias = m.b_proj1;
-  p1.H = HH;
-  p1.ldc = ldm;
-  m.FastGemm<kFGeluH>(s, m.proj1, XH, ldm, nt, p1);
-  FastEpiArgs p2{};
-  p2.bias = m.b_proj2;
-  p2.C = m.OUT.p;
-  p2.ldc = m.proj_dim;
-  m.FastGemm<kFStore>(s, m.proj2, HH, ldm, nt, p2);
+
+  patch::MergePatches(hidden, norm_rows, gw, kEmbd, kMerge, 1, ldm,
+                      std::size_t(tokens) * merged_width, s);
+  FastGemm<kFGeluH>(s, proj1, norm_rows, ldm, tokens,
+                    {.bias = b_proj1, .ldc = ldm, .H = ff});
+  FastGemm<kFStore>(s, proj2, ff, ldm, tokens,
+                    {.bias = b_proj2, .C = At(OUT), .ldc = proj_dim});
   HIPOK(hipGetLastError());
   return true;
 }

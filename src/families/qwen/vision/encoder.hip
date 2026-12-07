@@ -29,6 +29,7 @@
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/memory.hpp"
 #include "src/families/qwen/vision/native_weights.hpp"
+#include "src/families/vision/block.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/attention/strided_blas.hpp"
@@ -95,16 +96,6 @@ __device__ __forceinline__ float PositionRound(float x, unsigned dtype) {
 }
 
 namespace patch = ::gufo::hip::vision;
-template<class T>
-void LayerNorm(unsigned rows, hipStream_t stream, const float* x, T* y,
-               const float* w, const float* b, unsigned width) {
-  ::gufo::hip::norm::AffineRows(
-      rows, width, 1.e-6F, true, stream,
-      [=] __device__(size_t row, size_t c) { return x[row * width + c]; },
-      [=] __device__(size_t row, size_t c, float value) {
-        y[row * width + c] = T(value * w[c] + b[c]);
-      });
-}
 template<class T>
 void PatchPosition(hipStream_t stream, float* hidden, const float* bias,
                    const float* table, unsigned gh, unsigned gw, unsigned rows,
@@ -723,47 +714,59 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       auto* q = qkv.As<T>();
       auto* k = q + count * kHidden;
       auto* v = k + count * kHidden;
-      for_chunks([&](unsigned begin, unsigned rows) {
-        LayerNorm(rows, stream, residual + begin * kHidden, normalized.As<T>(),
-                  impl_->FloatWeight(prefix + "ln1.weight"),
-                  impl_->FloatWeight(prefix + "ln1.bias"), kHidden);
-        gemm(prefix + "attn_qkv.weight", normalized.As<T>(), work.As<float>(),
-             rows, 3 * kHidden, kHidden);
-        QkvRope(stream, work.As<float>(),
-                impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v, count,
-                image.width / 16, begin, rows);
-      });
-      for (unsigned begin = 0; begin < count; begin += tile) {
-        check_cancelled();
-        const unsigned rows = std::min(tile, count - begin);
-        CheckBlas(gufo::hip::attention::StridedBlas(
-            impl_->blas, stream, q, k, v, attention.As<T>(), scores.As<float>(),
-            probabilities.As<T>(), output_tile.As<float>(), count, kHeads,
-            kHeadDim, begin, rows, 1.F / std::sqrt(float(kHeadDim))));
-      }
-      // Every token's attention is complete; the rest of the layer is
-      // row-local.
-      for_chunks([&](unsigned begin, unsigned rows) {
-        float* const row = residual + begin * kHidden;
-        gemm(prefix + "attn_out.weight", attention.As<T>() + begin * kHidden,
-             work.As<float>(), rows, kHidden, kHidden);
-        BiasResidual<T>(stream, row, work.As<float>(),
-                        impl_->FloatWeight(prefix + "attn_out.bias"),
-                        rows * kHidden, kHidden);
-        LayerNorm(rows, stream, row, normalized.As<T>(),
-                  impl_->FloatWeight(prefix + "ln2.weight"),
-                  impl_->FloatWeight(prefix + "ln2.bias"), kHidden);
-        gemm(prefix + "ffn_up.weight", normalized.As<T>(), work.As<float>(),
-             rows, ffn, kHidden);
-        Activate(stream, work.As<float>(),
-                 impl_->FloatWeight(prefix + "ffn_up.bias"), normalized.As<T>(),
-                 rows * ffn, ffn, true);
-        gemm(prefix + "ffn_down.weight", normalized.As<T>(), work.As<float>(),
-             rows, kHidden, ffn);
-        BiasResidual<T>(stream, row, work.As<float>(),
-                        impl_->FloatWeight(prefix + "ffn_down.bias"),
-                        rows * kHidden, kHidden);
-      });
+      using families::vision::Sublayer;
+      const float* norm_weights[]{impl_->FloatWeight(prefix + "ln1.weight"),
+                                  impl_->FloatWeight(prefix + "ln2.weight")};
+      const float* norm_bias[]{impl_->FloatWeight(prefix + "ln1.bias"),
+                               impl_->FloatWeight(prefix + "ln2.bias")};
+      families::vision::RunPreNormBlock(
+          for_chunks,
+          [&](Sublayer sublayer, unsigned begin, unsigned rows) {
+            const auto norm = static_cast<unsigned>(sublayer);
+            gufo::hip::norm::AffineLayerNorm(
+                residual + begin * kHidden, norm_weights[norm], norm_bias[norm],
+                normalized.As<T>(), rows, kHidden, kHidden, 1.e-6F, stream);
+          },
+          [&](unsigned begin, unsigned rows) {
+            gemm(prefix + "attn_qkv.weight", normalized.As<T>(),
+                 work.As<float>(), rows, 3 * kHidden, kHidden);
+            QkvRope(stream, work.As<float>(),
+                    impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
+                    count, image.width / 16, begin, rows);
+          },
+          [&] {
+            for (unsigned begin = 0; begin < count; begin += tile) {
+              check_cancelled();
+              const unsigned rows = std::min(tile, count - begin);
+              CheckBlas(gufo::hip::attention::StridedBlas(
+                  impl_->blas, stream, q, k, v, attention.As<T>(),
+                  scores.As<float>(), probabilities.As<T>(),
+                  output_tile.As<float>(), count, kHeads, kHeadDim, begin, rows,
+                  1.F / std::sqrt(float(kHeadDim))));
+            }
+          },
+          [&](unsigned begin, unsigned rows) {
+            gemm(prefix + "attn_out.weight",
+                 attention.As<T>() + begin * kHidden, work.As<float>(), rows,
+                 kHidden, kHidden);
+            BiasResidual<T>(stream, residual + begin * kHidden,
+                            work.As<float>(),
+                            impl_->FloatWeight(prefix + "attn_out.bias"),
+                            rows * kHidden, kHidden);
+          },
+          [&](unsigned begin, unsigned rows) {
+            gemm(prefix + "ffn_up.weight", normalized.As<T>(), work.As<float>(),
+                 rows, ffn, kHidden);
+            Activate(stream, work.As<float>(),
+                     impl_->FloatWeight(prefix + "ffn_up.bias"),
+                     normalized.As<T>(), rows * ffn, ffn, true);
+            gemm(prefix + "ffn_down.weight", normalized.As<T>(),
+                 work.As<float>(), rows, kHidden, ffn);
+            BiasResidual<T>(stream, residual + begin * kHidden,
+                            work.As<float>(),
+                            impl_->FloatWeight(prefix + "ffn_down.bias"),
+                            rows * kHidden, kHidden);
+          });
       observe("layer" + std::to_string(layer), residual,
               std::size_t{count} * kHidden);
     }
@@ -776,9 +779,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     // merged rows of kMergeHidden.
     for_chunks([&](unsigned begin, unsigned rows) {
       const unsigned group = rows / 4;
-      LayerNorm(rows, stream, residual + begin * kHidden, normalized.As<T>(),
-                impl_->FloatWeight("v.post_ln.weight"),
-                impl_->FloatWeight("v.post_ln.bias"), kHidden);
+      gufo::hip::norm::AffineLayerNorm(
+          residual + begin * kHidden, impl_->FloatWeight("v.post_ln.weight"),
+          impl_->FloatWeight("v.post_ln.bias"), normalized.As<T>(), rows,
+          kHidden, kHidden, 1.e-6F, stream);
       gemm("mm.0.weight", normalized.As<T>(), work.As<float>(), group,
            kMergeHidden, kMergeHidden);
       Activate(stream, work.As<float>(), impl_->FloatWeight("mm.0.bias"),

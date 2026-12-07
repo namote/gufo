@@ -7,6 +7,8 @@
 #include "src/core/text/decoder_submission.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
+#include "src/families/vision/block.hpp"
+#include "src/families/vision/image_grid.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
 #include "tests/support/launch_plan.hpp"
 
@@ -14,6 +16,26 @@ using namespace gufo::core;
 using namespace gufo::core::plan;
 
 namespace {
+void CheckVisionBlock() {
+  using namespace gufo::families::vision;
+  std::string trace;
+  RunPreNormBlock(
+      [](auto chunk) {
+        chunk(0, 4);
+        chunk(4, 2);
+      },
+      [&](Sublayer stage, int first, int) {
+        trace += stage == Sublayer::Attention ? 'N' : 'F';
+        trace += char('0' + first);
+      },
+      [&](int, int) { trace += 'Q'; }, [&] { trace += 'A'; },
+      [&](int, int) { trace += 'P'; }, [&](int, int) { trace += 'M'; });
+  if (trace != "N0QN4QAPF0MPF4M" ||
+      FitPatchBudget<double>(1000U, 2000U, 32U, 524288) !=
+          std::pair{512U, 1024U})
+    throw std::runtime_error("invalid vision attention schedule or patch grid");
+}
+
 void CheckBatchRows() {
   std::array<int, 2> slots{};
   std::array<std::uint32_t, 2> offsets{};
@@ -497,6 +519,7 @@ void CheckTermOperands() {
 }  // namespace
 
 int main() {
+  CheckVisionBlock();
   CheckBatchRows();
   CheckSubmission();
   CheckRaggedPrefixes();

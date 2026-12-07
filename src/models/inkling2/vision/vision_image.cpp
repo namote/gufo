@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "src/core/media/image_resize.hpp"
+#include "src/families/vision/image_grid.hpp"
 
 namespace gufo::models::inkling2::vision {
 
@@ -16,16 +17,14 @@ ImagePlan PlanImage(int w, int h) {
   p.src_w = w;
   p.src_h = h;
   if (int64_t(AlignUp(w)) * AlignUp(h) > kMaxPixels) {
-    // mtmd img_tool::calc_size_preserved_ratio with align 40, max_pixels, no
-    // min
     auto round_f = [](float x) { return int(std::round(x / kAlign)) * kAlign; };
-    auto floor_f = [](float x) { return int(std::floor(x / kAlign)) * kAlign; };
     int wb = std::max(kAlign, round_f(float(w)));
     int hb = std::max(kAlign, round_f(float(h)));
     if (int64_t(hb) * wb > kMaxPixels) {
-      const float beta = std::sqrt(float(h) * float(w) / float(kMaxPixels));
-      hb = std::max(kAlign, floor_f(float(h) / beta));
-      wb = std::max(kAlign, floor_f(float(w) / beta));
+      const auto [width, height] =
+          families::vision::FitPatchBudget<float>(w, h, kAlign, kMaxPixels);
+      wb = width;
+      hb = height;
     }
     p.src_w = wb;
     p.src_h = hb;

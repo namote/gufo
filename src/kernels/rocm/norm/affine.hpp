@@ -30,6 +30,19 @@ void AffineRows(size_t rows, size_t width, float epsilon, bool centered,
                                               store, l2_floor);
 }
 template<class T>
+void AffineLayerNorm(const float* input, const float* weight, const float* bias,
+                     T* output, size_t rows, size_t width, size_t stride,
+                     float epsilon, hipStream_t stream) {
+  AffineRows(
+      rows, width, epsilon, true, stream,
+      [=] __device__(size_t row, size_t col) {
+        return input[row * width + col];
+      },
+      [=] __device__(size_t row, size_t col, float normalized) {
+        output[row * stride + col] = T(normalized * weight[col] + bias[col]);
+      });
+}
+template<class T>
 void WeightedRms(const T* x, const T* weight, T* y, size_t rows, size_t width,
                  float eps, hipStream_t stream) {
   AffineRows(

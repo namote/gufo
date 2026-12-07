@@ -5,11 +5,13 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/media/image_resize.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/image_cache.hpp"
+#include "src/families/vision/image_grid.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {
@@ -131,14 +133,8 @@ core::Image ResizeImage(const core::Image& image,
   };
   const auto rounded_pixels = std::uint64_t{height} * width;
   if (rounded_pixels > kMaxPixels) {
-    const double beta =
-        std::sqrt(static_cast<double>(image.width) * image.height / kMaxPixels);
-    height = std::max(kResizeFactor, static_cast<std::uint32_t>(std::floor(
-                                         image.height / beta / kResizeFactor)) *
-                                         kResizeFactor);
-    width = std::max(kResizeFactor, static_cast<std::uint32_t>(std::floor(
-                                        image.width / beta / kResizeFactor)) *
-                                        kResizeFactor);
+    std::tie(width, height) = families::vision::FitPatchBudget<double>(
+        image.width, image.height, kResizeFactor, kMaxPixels);
   } else if (rounded_pixels < kMinPixels) {
     raise_to_minimum();
   }
