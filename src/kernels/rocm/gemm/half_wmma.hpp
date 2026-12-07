@@ -137,16 +137,9 @@ __device__ __forceinline__ HalfWeights LoadIqHalf(const void* row,
 
 enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
 
-// Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
-// TrellisBits > 0 (EXL3) replaces the GGUF
-// weight producer by the trellis decode (TrellisBits the trellis code
-// exl3::TrellisCode: codebook and rate, the rate K or kHalfRate + K for
-// K + 0.5; a mul1 code is its rate code): w is the trellis
-// [k/16][m/16][TileDwords], each 16 x 16 tile one weight sub-tile of s_a,
-// decoded bit for bit as src/core/quant/exl3 DequantTile. The activations,
-// the WMMA loop and the K16 order are unchanged; the epilogue then rotates
-// every 128-channel segment, y = svh * H(acc) (kStore or kResidual), staged
-// through the dead s_a tile. Type is unused then.
+// FP32 accumulation over FP16 operands in K16 order. EXL3 replaces the GGUF
+// producer with trellis [k/16][m/16][TileDwords], one weight subtile per entry.
+// Its epilogue applies svh * H(acc) by 128-channel segment in the dead LDS.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
          gufo::core::GgmlType UpType = Type, int TrellisBits = 0,
@@ -214,8 +207,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   const int wr = wave / WN;
   const int wt = wave % WN;
 
-  unsigned row_tile = blockIdx.y, token_tile = blockIdx.x;
-  {
+  unsigned row_tile = blockIdx.y, token_tile = 0;
+  if constexpr (Batching == 0 || Batching == 1 || Batching == 4) {
     // Wider row groups improve input reuse for these large projections.
     // Long Q5 reductions and mixed gate/up decoders retain smaller groups.
     if constexpr (BM == 256 && BN == 256 && !Mixed) {
@@ -450,25 +443,21 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   };
   const auto commit = [&]() {
     if constexpr (Trellis) {
-      const unsigned r0 = (lane % 4) * 2, c0 = lane / 4;
+      const unsigned pair_row = lane % 4, col = lane / 4;
 #pragma unroll
       for (int i = 0; i < TPW; ++i) {
         const int t = wave * TPW + i, ks = t / RS, rt = t % RS;
-        exl3::Half2 weights[4];
-        exl3::DecodeLaneDwords<kTrellisK, true>(traw[i].d0, traw[i].d1,
-                                                traw[i].d2, lw.shift, weights);
-        // Column c of the tile is weight row rt * 16 + c; rows r0, r0 + 1
-        // (16-byte group 0) and r0 + 8, r0 + 9 (group 1) are k positions.
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-          const unsigned row = rt * 16 + c0 + 8 * half;
-          const unsigned placed = row ^ (ks & 3);
-          const unsigned shift = (row ^ (row >> 2)) & 1;
-          auto* pairs = reinterpret_cast<exl3::Half2*>(
-              &s_a[ks][placed / 16][placed % 16][0]);
-          pairs[((0 ^ shift) * 8 + r0) / 2] = weights[2 * half];
-          pairs[((1 ^ shift) * 8 + r0) / 2] = weights[2 * half + 1];
-        }
+        // Publish each decoded K pair directly to its swizzled LDS cell.
+        exl3::DecodeLanePairs<kTrellisK, true>(
+            traw[i].d0, traw[i].d1, traw[i].d2, lw.shift,
+            [&](unsigned pair, exl3::Half2 value) {
+              const unsigned row = rt * 16 + col + 8 * (pair / 2);
+              const unsigned placed = row ^ (ks & 3);
+              const unsigned group = (pair ^ row ^ (row >> 2)) & 1;
+              auto* dst = reinterpret_cast<exl3::Half2*>(
+                  &s_a[ks][placed / 16][placed % 16][0]);
+              dst[group * 4 + pair_row] = value;
+            });
       }
     } else {
 #pragma unroll

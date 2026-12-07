@@ -269,27 +269,33 @@ __device__ __forceinline__ void LaneStates(std::uint32_t d0, std::uint32_t d1,
 /// d0..d2 of a tile of trellis code `Code` (any codebook): w[0] rows (r0,
 /// r0+1) and w[1] rows (r0+8, r0+9) of column L / 4; w[2], w[3] the same rows
 /// of column L / 4 + 8. WMMA uses the packed multiply for the same hash.
-template<int Code, bool Packed = false>
+template<int Code, bool Packed = false, class Store>
+__device__ __forceinline__ void DecodeLanePairs(std::uint32_t d0,
+                                                std::uint32_t d1,
+                                                std::uint32_t d2,
+                                                unsigned shift, Store store) {
+  constexpr int kCb = CodeCodebook(Code);
+  std::uint32_t state[8];
+  LaneStates<Code>(d0, d1, d2, shift, state);
+  const auto hash = [](std::uint32_t word) {
+    if constexpr (Packed)
+      return HashStatePacked<kCb>(word);
+    else
+      return HashState<kCb>(word);
+  };
+#pragma unroll
+  for (unsigned i = 0; i < 4; ++i)
+    store(i, DecodePair<kCb>(hash(state[2 * i]), hash(state[2 * i + 1])));
+}
+
+template<int Code>
 __device__ __forceinline__ void DecodeLaneDwords(std::uint32_t d0,
                                                  std::uint32_t d1,
                                                  std::uint32_t d2,
                                                  unsigned shift,
                                                  Half2 (&w)[4]) {
-  constexpr int kCb = CodeCodebook(Code);
-  std::uint32_t state[8];
-  LaneStates<Code>(d0, d1, d2, shift, state);
-  std::uint32_t p[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    if constexpr (Packed)
-      p[j] = HashStatePacked<kCb>(state[j]);
-    else
-      p[j] = HashState<kCb>(state[j]);
-  }
-#pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    w[q] = DecodePair<kCb>(p[2 * q], p[2 * q + 1]);
-  }
+  DecodeLanePairs<Code>(d0, d1, d2, shift,
+                        [&](unsigned i, Half2 value) { w[i] = value; });
 }
 
 /// DecodeLaneDwords from the lane's dwords of `tile`.

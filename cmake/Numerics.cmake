@@ -27,8 +27,16 @@ function(gufo_apply_ieee_sources)
   gufo_ieee_sources(gufo_core src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
   # Offline HC feedback rounds its FP64 product before subtracting it.
   gufo_ieee_sources(hc_feedback tools/exl3_quant/hc/gptq_gpu.hip.cpp)
+  # On gfx1151, -O3 doubles vector registers for the 128x64 trellis bucket.
+  set(exl3_prefill src/core/quant/exl3/prefill.hip)
   if(CMAKE_SCRIPT_MODE_FILE)
+    if(GUFO_HIP_SOURCE STREQUAL exl3_prefill)
+      list(APPEND standalone_flags -O2)
+    endif()
     set(standalone_flags "${standalone_flags}" PARENT_SCOPE)
+  elseif(ENGINE_ENABLE_HIP AND TARGET gufo_core)
+    set_property(SOURCE "${PROJECT_SOURCE_DIR}/${exl3_prefill}" TARGET_DIRECTORY gufo_core
+      APPEND PROPERTY COMPILE_OPTIONS -O2)
   endif()
 endfunction()
 

@@ -6919,3 +6919,28 @@ operands. Maximum absolute differences were zero, including Q5_1 at
 K32, K96 and K128 and a padded tail tile. The 40 ms projection assumes
 30 ms from shorter-lived Q4_K codes and 10 ms from Q5_1 coalescing.
 Both estimates require matched timing and model quality measurements.
+
+### 10l EXL3 128×64 expert bucket compiler schedule
+
+Claude's matched c03 pp2048 serial traces show 1,924 → 2,199 ms over
+2,197 HalfPrefillGemm launches. Two matched K4 128×64 expert-bucket
+groups contribute 246.01 ms of the difference. The K4 128×128 buckets
+are a control. Both bucket classes launch one CTA per weight tile and
+selected expert bucket. The CTA calculates a zero token-tile offset
+directly and publishes decoded trellis pairs into their existing LDS
+cells without a local array of decoded pairs.
+
+| Code object and effective optimization | K4 128×64 VGPR / text bytes | K4 128×128 VGPR / text bytes |
+| --- | ---: | ---: |
+| `1700ab736`, O2 | 95 / 10,396 | 140 / 17,668 |
+| Shared control, O3 | 215 / 17,336 | 141 / 18,292 |
+| Raster and direct stores, O3 | 215 / 16,508 | 140 / 16,316 |
+| Same source, O2 | 95 / 9,696 | 140 / 15,860 |
+
+These are pinned ROCm 10.1 compile measurements with zero scratch
+and unchanged LDS. The O3 source simplification alone did not recover
+register occupancy. O2 is applied to the common EXL3 prefill source in
+both CMake and standalone compilation. The 150 ms projected saving
+allows for other work in the trace and awaits matched runtime timing
+and model quality. The baseline and candidate retain the same K16
+accumulation order, one launch per projection, and the same tile classes.
