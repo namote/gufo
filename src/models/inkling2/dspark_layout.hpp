@@ -20,7 +20,7 @@
 
 namespace gufo::models::inkling2 {
 
-enum class DraftMatrixType { kQ8_0, kBF16 };
+using DraftMatrixType = core::GgmlType;
 
 struct DraftLayerWeights {
   const float *attn_norm{}, *ffn_norm{}, *q_norm{}, *k_norm{}, *k_ctx_norm{},

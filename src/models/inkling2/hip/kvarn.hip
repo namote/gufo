@@ -44,12 +44,12 @@ auto PageMap(const KvarnFormat& f) {
 }
 
 void Flush(const kv::PairedGroupSource<SlotEntry>& source, const KvarnFormat& f,
-           unsigned jobs, hipStream_t s) {
+           unsigned jobs, hipStream_t s, unsigned slot_stride = 0) {
   const dim3 grid(kKvarnPairs, jobs, 2);
   VisitRecord(f, [&]<int K, int V, KvarnValueOrder O>() {
     auto layout = PageMap<K, V, O>(f);
     const kv::PairedGroups<kKvarnPairWidth, SlotEntry, decltype(layout)> map{
-        source, layout, kKvarnPairs, 48};
+        source, layout, kKvarnPairs, slot_stride};
     kv::QuantizeGroupsKernel<V, O, K, kKvarnPairWidth>
         <<<grid, 512, 0, s>>>(map);
   });
@@ -58,10 +58,12 @@ void Flush(const kv::PairedGroupSource<SlotEntry>& source, const KvarnFormat& f,
 }  // namespace
 
 void KvarnFlushRows(hipStream_t s, const SlotEntry* slot, const int* pos,
-                    int nb, const KvarnFormat& f, __half* staging) {
+                    int nb, unsigned slot_stride, const KvarnFormat& f,
+                    __half* staging) {
   if (nb <= 0 || nb > static_cast<int>(kKvarnMaxJobs))
     throw std::invalid_argument("inkling2 kvarn: flush rows out of range");
-  Flush({slot, pos, nullptr, nullptr, nullptr, 0, staging}, f, unsigned(nb), s);
+  Flush({slot, pos, nullptr, nullptr, nullptr, 0, staging}, f, unsigned(nb), s,
+        slot_stride);
 }
 void KvarnQuantizeGroups(hipStream_t s, const void* k, const void* v, void* rec,
                          unsigned first, unsigned groups, const KvarnFormat& f,
@@ -105,7 +107,7 @@ void KvarnAttnDecode(hipStream_t s, const AttnArgs& a, const KvarnFormat& f,
                      int nb) {
   namespace att = ::gufo::hip::attention;
   const att::RelativeMap<kHd, kRd, AttnArgs, false> rows{
-      a, {kNkv * kNr, kNkv, kWin, 48, 12}};
+      a, {kNkv * kNr, kNkv, kWin, a.slot_stride, 12}};
   VisitRecord(f, [&]<int K, int V, KvarnValueOrder O>() {
     att::LaunchPerQuery<kKvarnPairWidth>(
         att::PairedKvarn{rows, PageMap<K, V, O>(f)}, nb, kNkv * kNr, a.nsplit,

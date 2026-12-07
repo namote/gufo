@@ -50,6 +50,7 @@
 #include "src/core/logging.hpp"
 #include "src/core/speculative/verification_loop.hpp"
 #include "src/core/text/hip_text_runner.hpp"
+#include "src/core/text/tokenizer_metadata.hpp"
 #include "src/ext/session_state.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
@@ -59,7 +60,6 @@
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/framing.hpp"
 #include "src/models/inkling2/image_cache.hpp"
-#include "src/models/inkling2/text/gguf_meta.hpp"
 #include "src/models/inkling2/text/gufo_adapter.hpp"
 #include "src/models/inkling2/typical.hpp"
 #include "src/models/inkling2/vision/vision_encoder.hpp"
@@ -2031,9 +2031,9 @@ private:
 /// merges in order.
 std::string TokenizerFingerprint(const core::GgufReader& reader,
                                  std::string* error) {
-  ::inkling2::text::TokenizerData tokenizer;
+  core::text::TokenizerData tokenizer;
   std::string why;
-  if (!::inkling2::text::ReadTokenizerData(reader, &tokenizer, &why)) {
+  if (!core::text::ReadTokenizerData(reader, &tokenizer, &why)) {
     if (error)
       *error = "inkling2: tokenizer metadata: " + why;
     return {};

@@ -17,6 +17,7 @@
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/gguf_binder.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/attention/row_geometry.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
@@ -76,8 +77,8 @@ void ReadDraftShape(const GgufReader& file, float target_softcap, float& theta,
       throw std::runtime_error("unsupported drafter " + draft.Key(field));
   if (draft.Has(gufo::config::max_position_embeddings))
     draft.UInt(gufo::config::max_position_embeddings);
-  constexpr std::array<unsigned, kFeat> visits{5, 23, 41, 48};
-  if (!std::ranges::equal(draft.Array(gg::target_layers), visits))
+  static_assert(kTargetFeatureVisits.size() == kFeat);
+  if (!std::ranges::equal(draft.Array(gg::target_layers), kTargetFeatureVisits))
     throw std::runtime_error("unsupported drafter feature visits");
   if (draft.Has(gg::sliding_pattern)) {
     const auto flags = draft.Array(gg::sliding_pattern);
@@ -658,15 +659,13 @@ struct Drafter::Impl {
     const auto format = ClassifyDraftMatrices(file, &error);
     if (!format)
       throw std::runtime_error(error);
-    const auto stored =
-        *format == DraftMatrixType::kBF16 ? GgmlType::kBF16 : GgmlType::kQ8_0;
-    const bool convert = precision == DraftPrecision::kQ8_0 &&
-                         core::weights::UploadEncodingFor(
-                             core::weights::UploadRole::kRequantizeBf16,
-                             stored) == core::weights::UploadEncoding::kQ8_0;
-    const auto resident = convert ? GgmlType::kQ8_0 : stored;
-    bf16 = resident == GgmlType::kBF16;
-    head_bf16 = static_cast<GgmlType>(target.output_type) == GgmlType::kBF16;
+    const auto stored = *format;
+    const auto resident = core::weights::RequantizedBfloatRows(
+        stored, precision != DraftPrecision::kAsStored);
+    bf16 = families::decoder::BindResidentProjection(resident, 1, kE).widened;
+    head_bf16 = families::decoder::BindResidentProjection(
+                    static_cast<GgmlType>(target.output_type), 1, kE)
+                    .widened;
     auto upload =
         ::gufo::hip::WeightUpload::Create(file.GetMappedRegions(), &error);
     if (!upload)

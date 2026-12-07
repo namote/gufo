@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <ranges>
 #include <span>
 #include <type_traits>
@@ -100,7 +101,7 @@ struct Layer {
 template<Residual residual, Block feed_forward>
 struct Definition : HybridLayers {
   Repetitions repeat{};
-  std::span<const bool> global_attention{};
+  std::span<const std::uint8_t> global_attention{};
   unsigned residual_group{};
 
   constexpr unsigned Visits() const {

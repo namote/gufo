@@ -233,7 +233,7 @@ void Quantizer(i2::KvType type) {
     Dev<std::uint16_t>* pv[3] = {&pv0, &pv1, &pv2};
     Dev<std::uint8_t> rec0(region), rec1(region), rec2(region);
     Dev<std::uint8_t>* rec[3] = {&rec0, &rec1, &rec2};
-    std::vector<fs::SlotEntry> table(3 * 48);
+    std::vector<fs::SlotEntry> table(3 * 54);
     for (int r = 0; r < 3; ++r) {
       std::vector<std::uint16_t> hk(i2::kKvarnPlaneRows * kRow, 0),
           hv(i2::kKvarnPlaneRows * kRow, 0);
@@ -244,13 +244,13 @@ void Quantizer(i2::KvType type) {
       }
       pk[r]->Put(hk);
       pv[r]->Put(hv);
-      table[r * 48] = {pk[r]->p, pv[r]->p, nullptr, 384, 1, rec[r]->p};
+      table[r * 54] = {pk[r]->p, pv[r]->p, nullptr, 384, 1, rec[r]->p};
     }
     Dev<fs::SlotEntry> dtable(table.size());
     dtable.Put(table);
     Dev<int> dpos(3);
     dpos.Put(std::vector<int>(positions, positions + 3));
-    fs::KvarnFlushRows(nullptr, dtable.p, dpos.p, 3, f, staging.p);
+    fs::KvarnFlushRows(nullptr, dtable.p, dpos.p, 3, 54, f, staging.p);
     for (int r = 0; r < 3; ++r) {
       const unsigned group = (positions[r] + 1) / 128;
       const bool complete = (positions[r] + 1) % 128 == 0 && group > 1;
@@ -519,9 +519,9 @@ std::vector<float> RunAttention(const Stored& s, const i2::KvarnFormat& f,
   pv.Put(s.plane_v);
   Dev<std::uint8_t> rec(s.records.size());
   rec.Put(s.records);
-  std::vector<fs::SlotEntry> table(static_cast<std::size_t>(nb) * 48);
+  std::vector<fs::SlotEntry> table(static_cast<std::size_t>(nb) * 54);
   for (int b = 0; b < nb; ++b)
-    table[b * 48] = {pk.p, pv.p, nullptr, 384, 1, rec.p};
+    table[b * 54] = {pk.p, pv.p, nullptr, 384, 1, rec.p};
   Dev<fs::SlotEntry> dtable(table.size());
   dtable.Put(table);
   Dev<int> dpos(positions.size());
@@ -541,6 +541,7 @@ std::vector<float> RunAttention(const Stored& s, const i2::KvarnFormat& f,
   Dev<float> ws_o(nb * ws_tok * 128), ws_m(nb * ws_tok), ws_l(nb * ws_tok);
   fs::AttnArgs a{};
   a.slot = dtable.p;
+  a.slot_stride = 54;
   a.pos = dpos.p;
   a.q = q.p;
   a.r = r.p;

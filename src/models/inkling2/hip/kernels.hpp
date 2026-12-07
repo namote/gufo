@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kernels/rocm/residual/shape.hpp"
+
 namespace gufo::models::inkling2::hip {
 
 // ggml tensor type ids (the values stored in a GGUF).
@@ -59,7 +61,7 @@ void RmsNorm(hipStream_t s, const float* x, int ldx, const float* w, float* out,
 /// are RMS-normalised per token; for every query row q: p = softmax_j(query[q]
 /// . S_j / sqrt(dim)), out[t][q] = sum_j p_j S_j. out has row stride nq*dim.
 struct MixStates {
-  const float* ptr[8];
+  const float* ptr[::gufo::hip::residual::kAttentionMixStateSlots];
   int n;
 };
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,

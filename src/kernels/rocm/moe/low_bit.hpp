@@ -1,9 +1,24 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#include <stdexcept>
+
+#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/moe/rows.hpp"
 namespace gufo::hip::moe {
-enum class LowBit { Q8, NVFP4 };
+enum class LowBit {
+  Q8 = kPacked8Experts.integer_mode,
+  NVFP4 = kPacked4Experts.integer_mode
+};
+inline LowBit RequireLowBit(int mode) {
+  if (mode == kPacked8Experts.integer_mode ||
+      mode == kPacked4Experts.integer_mode)
+    return static_cast<LowBit>(mode);
+  throw std::invalid_argument("unsupported expert type");
+}
+inline unsigned ActivationBlock(LowBit format) {
+  return format == LowBit::NVFP4 ? kNvfp4Experts.ff : kQ8Experts.ff;
+}
 struct CompactRows {
   int *sorted, *ue, *ub, *un, *nd;
   void* qx;

@@ -101,10 +101,4 @@ void MoeGemvBf16(hipStream_t s, const void* w, int rows, int k,
                  const Bf16MoeGroups& g, int experts, int pairs, float* out,
                  int ldo, const void* mx_exp = nullptr);
 
-/// ORs into `*bad` (device): 1 when one of the `n` E4M3 codes is NaN, 2 when
-/// one of the `ne` UE8M0 exponents is outside the exact range of mxfp8.hpp.
-/// The engine refuses such MXFP8 experts at load.
-void CheckMx8(hipStream_t s, const void* codes, std::size_t n, const void* exps,
-              std::size_t ne, unsigned* bad);
-
 }  // namespace gufo::models::inkling2::fast

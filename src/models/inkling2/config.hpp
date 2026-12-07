@@ -1,10 +1,10 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
+#include <vector>
 
 #include "src/families/decoder/definition.hpp"
 
@@ -15,13 +15,11 @@ inline constexpr std::size_t kConvBytesPerVisit =
     6656 * 3 * 4;                                      // F32 [6656][3]
 inline constexpr std::size_t kDraftFBytes = 2304 * 4;  // Markov vector, F32
 
-/// The one hyper-parameter set the extension serves. Defaults are the exact
-/// values of Inkling 2 Mini; `ParseConfig` refuses a file that differs.
+/// Default checkpoint geometry. The reader binds the physical layer count
+/// and checks the per-layer topology and supported kernel dimensions.
 struct Inkling2Config {
-  static constexpr std::uint32_t kPhysLayers = 24;
-
   // Trunk.
-  std::uint32_t n_phys = kPhysLayers;
+  std::uint32_t n_phys = 24;
   std::uint32_t n_embd = 2304;
   std::uint32_t n_head = 24;
   std::uint32_t n_head_kv = 8;
@@ -58,7 +56,7 @@ struct Inkling2Config {
   std::uint32_t gate_rank = 64;
 
   /// True for the full-attention layers (5, 11, 17, 23).
-  std::array<bool, kPhysLayers> global_layer{};
+  std::vector<std::uint8_t> global_layer = std::vector<std::uint8_t>(n_phys);
 
   [[nodiscard]] constexpr auto Decoder() const noexcept {
     using namespace families::decoder;
@@ -85,7 +83,7 @@ struct Inkling2Config {
 };
 
 /// Reads and validates the metadata of `reader`. Returns false and sets
-/// `*why` (when given) to the first difference from Inkling 2 Mini.
+/// `*why` (when given) to the first invalid or unsupported field.
 [[nodiscard]] bool ParseConfig(const core::GgufReader& reader,
                                Inkling2Config* out, std::string* why);
 

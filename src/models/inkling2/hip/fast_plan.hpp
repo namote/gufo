@@ -11,8 +11,10 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
-#include "src/kernels/rocm/moe/shape.hpp"
+#include "src/families/decoder/projection.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 
 namespace gufo::models::inkling2::fast {
 
@@ -52,7 +54,7 @@ struct LayerPlan {
 };
 
 struct DecodePlan {
-  std::array<LayerPlan, 24> layer{};
+  std::vector<LayerPlan> layer;
   bool head_fast = false;  // Q8_0 LM head
   bool head_bf16 = false;  // BF16 LM head
   /// Every visit and the head have batched kernels: DecodeBatch runs
@@ -60,48 +62,60 @@ struct DecodePlan {
   bool batch_capable = false;
 };
 
-[[nodiscard]] constexpr bool PlanSmallType(int t) {
-  return t == kPlanF32 || t == kPlanF16 || t == kPlanBF16;
-}
-
-/// The plan of `layers` (24 entries) with LM head type `output`. `n_embd`
+/// The plan of `layers` with LM head type `output`. `n_embd`
 /// and `n_ff` are the input and activation widths of an expert.
 [[nodiscard]] constexpr DecodePlan PlanDecode(
-    std::span<const LayerTypes> layers, int output, int n_embd, int n_ff) {
+    std::span<const LayerTypes> layers, int output, int n_embd, int n_ff,
+    unsigned physical_layers) {
   DecodePlan p{};
+  p.layer.resize(layers.size());
   namespace moe = ::gufo::hip::moe;
   // The batched attention/controller layout still uses the model's hidden
   // stride.
   const bool batch_hidden = n_embd == 2304;
-  bool all = batch_hidden && layers.size() == p.layer.size();
-  for (std::size_t il = 0; il < layers.size() && il < p.layer.size(); ++il) {
+  bool all =
+      batch_hidden && !layers.empty() && layers.size() == physical_layers;
+  for (std::size_t il = 0; il < layers.size(); ++il) {
     const LayerTypes& t = layers[il];
     LayerPlan& f = p.layer[il];
-    const auto five = [&](int ty) {
-      return t.q == ty && t.k == ty && t.v == ty && t.gate == ty && t.rel == ty;
+    using core::GgmlType;
+    using core::weights::IsFloatWeight;
+    const auto input = unsigned(n_embd);
+    const auto dense = [&](int type) {
+      return families::decoder::BindResidentProjection(
+          static_cast<GgmlType>(type), 1, input);
     };
-    f.proj = five(kPlanQ8_0);
-    f.bproj = !f.proj && batch_hidden && five(kPlanBF16);
-    f.oproj = t.out == kPlanQ8_0;
-    f.boproj = !f.oproj && t.out == kPlanBF16;
-    f.tiny = PlanSmallType(t.sink) &&
-             (!t.global || (PlanSmallType(t.kconv) && PlanSmallType(t.vconv)));
-    f.btiny = f.bproj && t.sink == kPlanBF16 &&
-              (!t.global || (t.kconv == kPlanBF16 && t.vconv == kPlanBF16));
-    if (t.gate_up == t.down) {
-      if (t.gate_up == kPlanQ8_0 && moe::kQ8Experts.Supports(n_embd, n_ff))
-        f.moe = kPlanMoeQ8;
-      if (t.gate_up == kPlanNvfp4 && moe::kNvfp4Experts.Supports(n_embd, n_ff))
-        f.moe = kPlanMoeNvfp4;
-      f.bmx = t.gate_up == kPlanMxfp8 && moe::kMxExperts.Supports(n_embd, n_ff);
-      f.bmoe = f.bmx || (t.gate_up == kPlanBF16 &&
-                         moe::kBf16Experts.Supports(n_embd, n_ff));
-    }
+    const std::array projections{dense(t.q), dense(t.k), dense(t.v),
+                                 dense(t.gate), dense(t.rel)};
+    f.proj = std::ranges::all_of(
+        projections, &families::decoder::ResidentProjectionRows::packed);
+    f.bproj =
+        batch_hidden &&
+        std::ranges::all_of(
+            projections, &families::decoder::ResidentProjectionRows::widened);
+    const auto writer = dense(t.out);
+    f.oproj = writer.packed;
+    f.boproj = writer.widened;
+    f.tiny = IsFloatWeight(static_cast<GgmlType>(t.sink)) &&
+             (!t.global || (IsFloatWeight(static_cast<GgmlType>(t.kconv)) &&
+                            IsFloatWeight(static_cast<GgmlType>(t.vconv))));
+    f.btiny = f.bproj && dense(t.sink).widened &&
+              (!t.global || (dense(t.kconv).widened && dense(t.vconv).widened));
+
+    const auto gate = static_cast<GgmlType>(t.gate_up);
+    const auto recipe = moe::BindExpertPair(gate, static_cast<GgmlType>(t.down),
+                                            {n_embd, n_ff});
+    f.moe = recipe.integer_mode;
+    f.bmoe = recipe.exact;
+    f.bmx =
+        f.bmoe && core::weights::DescribeExpertStorage(gate).exponents_required;
     all = all && (f.proj || f.bproj) && (f.oproj || f.boproj) && f.tiny &&
           (f.moe != kPlanMoeNone || f.bmoe);
   }
-  p.head_fast = output == kPlanQ8_0;
-  p.head_bf16 = output == kPlanBF16 && batch_hidden;
+  const auto head = families::decoder::BindResidentProjection(
+      static_cast<core::GgmlType>(output), 1, n_embd);
+  p.head_fast = head.packed;
+  p.head_bf16 = head.widened && batch_hidden;
   p.batch_capable = all && (p.head_fast || p.head_bf16);
   return p;
 }

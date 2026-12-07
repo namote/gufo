@@ -41,7 +41,8 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
       }
       if (!DraftFormat(t->type)) {
         Fail(why, name + " is " + std::string(core::ToString(t->type)) +
-                      ", expected Q8_0 or BF16");
+                      ", expected " +
+                      std::string(core::weights::kBfloatRequantizationFormats));
         return std::nullopt;
       }
       if (common && *common != t->type) {
@@ -53,8 +54,7 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
       common = t->type;
     }
   }
-  return *common == core::GgmlType::kQ8_0 ? DraftMatrixType::kQ8_0
-                                          : DraftMatrixType::kBF16;
+  return common;
 }
 
 std::optional<DraftMatrixType> ClassifyDraftMatrices(
@@ -89,11 +89,16 @@ void QuantizeBf16ToQ8_0Parallel(const std::uint16_t* src, std::uint64_t n,
 bool DraftTargetSupported(core::GgmlType token_embd, core::GgmlType output,
                           std::string* why) {
   if (!DraftFormat(token_embd))
-    return Fail(why, "DSpark needs a Q8_0 or BF16 token embedding, not " +
-                         std::string(core::ToString(token_embd)));
+    return Fail(why,
+                "DSpark needs a " +
+                    std::string(core::weights::kBfloatRequantizationFormats) +
+                    " token embedding, not " +
+                    std::string(core::ToString(token_embd)));
   if (!DraftFormat(output))
-    return Fail(why, "DSpark needs a Q8_0 or BF16 LM head, not " +
-                         std::string(core::ToString(output)));
+    return Fail(why,
+                "DSpark needs a " +
+                    std::string(core::weights::kBfloatRequantizationFormats) +
+                    " LM head, not " + std::string(core::ToString(output)));
   return true;
 }
 

@@ -1,3 +1,4 @@
+#include "src/core/weights/encoding.hpp"
 #include "src/kernels/rocm/activation/swiglu.hpp"
 #include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/embedding/gather.hpp"
@@ -140,8 +141,8 @@ void KvStore(hipStream_t s, const KvStoreArgs& a) {
 void Embed(hipStream_t s, const void* token_embd, int type,
            const float* tok_norm, const int* anchor, const float* mask,
            const float* w, float* x, float* h, _Float16* h16, float eps) {
-  constexpr int kQ8_0 = 8, kBF16 = 30;
-  if (type != kQ8_0 && type != kBF16)
+  if (!core::weights::UploadAccepts(core::weights::UploadRole::kRequantizeBf16,
+                                    static_cast<core::GgmlType>(type)))
     throw std::runtime_error("inkling2 dspark: embedding type");
   ::gufo::hip::embedding::Lookup(token_embd, static_cast<core::GgmlType>(type),
                                  anchor, 0, x, kEmbd, 1, kEmbd, 1, s);

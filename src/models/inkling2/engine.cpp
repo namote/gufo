@@ -33,6 +33,7 @@
 #include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
 #include "src/kernels/rocm/moe/group_types.hpp"
+#include "src/kernels/rocm/moe/half.hpp"
 #include "src/models/inkling2/adaptation.hpp"
 #include "src/models/inkling2/decode_plan.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
@@ -203,7 +204,7 @@ struct Engine::Impl {
   const float* msg_inv = nullptr;  // [4][T] inverse RMS of the visit's msgs
   DeviceWeights dw;
   std::vector<DeviceStorage> scratch_allocs;
-  std::array<float*, 24> msgq{};
+  std::vector<float*> msgq;
   float* msgq_all = nullptr;
 
   int U = 512;
@@ -212,7 +213,7 @@ struct Engine::Impl {
 
   // activations (all [U][dim] F32 unless noted)
   float *cur, *prelude, *bankout;
-  float* blocks[6];
+  std::vector<float*> blocks;
   float* bank[4];
   float *mixed, *ctl[3], *in[3], *msgs, *msgs_next, *minv[2], *xinv, *gate64;
   float *Qb, *Kb, *Vb, *Rb, *Gb, *Sb, *Ob, *AOp, *AO, *h, *hn, *mixf, *rlog,
@@ -246,7 +247,9 @@ struct Engine::Impl {
       rows = static_cast<int>(t.ne[1]);
       cols = static_cast<int>(t.ne[0]);
       // Inputs are aligned device rows with stride kEmbd or kQ.
-      if (type == kk::kTBF16 && fs::Bf16SupportedK(cols))
+      if (families::decoder::BindResidentProjection(t.type, rows, cols)
+              .widened &&
+          fs::Bf16SupportedK(cols))
         launch = [](const DenseMatrix& m, hipStream_t st, const float* x,
                     int ldx, float* y, int ldy, int n, int count) {
           fs::Bf16Gemv g{};
@@ -278,7 +281,7 @@ struct Engine::Impl {
                             // projections exist
     float *sink_f = nullptr, *kconv_f = nullptr, *vconv_f = nullptr;
   };
-  std::array<LayerFast, 24> lf{};
+  std::vector<LayerFast> lf;
   bool batch_ok = false;  // fs::DecodePlan::batch_capable
   hipStream_t& ds = runtime.stream;
   // prefill scratch (f16 activations, expert grouping, dense work items)
@@ -629,7 +632,7 @@ struct Engine::Impl {
   static constexpr int kSProj = 8576;      // d_proj
   static constexpr std::size_t kMaxSplit = 256;
   int nb = 1;  // tokens of the decode step being built
-  float* d_blk[16];
+  std::vector<float*> d_blk;
   int nblk_alloc = 0;
   int* d_ids8;
   fs::MoeGroups d_groups{};  // wide steps: pairs grouped by expert
@@ -638,7 +641,7 @@ struct Engine::Impl {
   int* d_step;  // {token, position, row within its session}
   unsigned* d_counter;
   fs::SlotEntry* d_tbl;
-  const float* d_states[16];
+  const float* d_states[gufo::hip::residual::kAttentionMixStateSlots];
   int d_ns = 0;
   // ---- layered prefill (spill/restore of the transient activations
   // around a yield) ----
@@ -680,46 +683,46 @@ struct Engine::Impl {
       throw PrefillCancelled();
     }
   }
-  // Live between two visits of a ubatch: cur, prelude, bankout, blocks[6],
-  // bank[4]. Only a yield to another session spills them, so the area exists
-  // from the first one (Engine::ReserveYieldSpill makes it at load).
-  float* spill_buf[13] = {};
+  // Spill the live residual blocks and message bank if another session gets
+  // the prefill workspace while this pass yields.
+  std::vector<float*> spill_buf;
+  template<class Use>
+  void ForEachLiveBuffer(Use use) {
+    std::size_t index = 0;
+    for (auto* b : {cur, prelude, bankout})
+      use(index++, b);
+    for (auto* b : blocks)
+      use(index++, b);
+    for (auto* b : bank)
+      use(index++, b);
+  }
   void EnsureSpill() {
-    if (spill_buf[0] != nullptr)
+    if (!spill_buf.empty())
       return;
     const std::shared_lock<std::shared_mutex> gate(CaptureGate());
-    for (auto& b : spill_buf)
+    std::vector<float*> next(3 + blocks.size() + std::size(bank));
+    for (auto& b : next)
       b = NewBuf(static_cast<std::size_t>(U) * kEmbd);
-  }
-  float** LiveBufs(float** out) {
-    int n = 0;
-    out[n++] = cur;
-    out[n++] = prelude;
-    out[n++] = bankout;
-    for (auto* b : blocks)
-      out[n++] = b;
-    for (auto* b : bank)
-      out[n++] = b;
-    return out;
+    spill_buf = std::move(next);
   }
   void Spill() {
     EnsureSpill();
-    float* live[13];
-    LiveBufs(live);
-    const std::size_t rows = static_cast<std::size_t>(T) * kEmbd * 4;
-    for (int i = 0; i < 13; ++i)
-      Check(hipMemcpyAsync(spill_buf[i], live[i], rows, hipMemcpyDeviceToDevice,
+    const auto bytes =
+        std::size_t{static_cast<unsigned>(T)} * kEmbd * sizeof(float);
+    ForEachLiveBuffer([&](std::size_t i, float* buffer) {
+      Check(hipMemcpyAsync(spill_buf[i], buffer, bytes, hipMemcpyDeviceToDevice,
                            s),
             "spill");
+    });
   }
   void Unspill() {
-    float* live[13];
-    LiveBufs(live);
-    const std::size_t rows = static_cast<std::size_t>(T) * kEmbd * 4;
-    for (int i = 0; i < 13; ++i)
-      Check(hipMemcpyAsync(live[i], spill_buf[i], rows, hipMemcpyDeviceToDevice,
+    const auto bytes =
+        std::size_t{static_cast<unsigned>(T)} * kEmbd * sizeof(float);
+    ForEachLiveBuffer([&](std::size_t i, float* buffer) {
+      Check(hipMemcpyAsync(buffer, spill_buf[i], bytes, hipMemcpyDeviceToDevice,
                            s),
             "unspill");
+    });
   }
   /// Called after every visit unit; yields at the group boundaries. `mid`:
   /// transient activations are live (inside a ubatch), so they are spilled
@@ -803,6 +806,8 @@ struct Engine::Impl {
     eng = e;
     cfg = &e->weights_.config;
     w = &e->weights_;
+    blocks.resize(cfg->n_phys / cfg->attn_res_block);
+    d_blk.resize(cfg->Decoder().Visits() / cfg->attn_res_block);
     U = static_cast<int>(e->ubatch_);
     decode_rows = static_cast<int>(
         std::max(e->capacities_.batch, Engine::kMaxVerifyRows));
@@ -866,6 +871,7 @@ struct Engine::Impl {
     if (IsKvarn(e->kv_))
       kvarn_staging = static_cast<__half*>(
           NewRaw(fs::kKvarnStagingHalves * sizeof(__half)));
+    msgq.resize(cfg->n_phys);
     for (std::uint32_t il = cfg->core_start; il < cfg->core_end; ++il) {
       float* q = messages.Layer(msgq_all, il);
       msgq[il] = q;
@@ -888,13 +894,13 @@ struct Engine::Impl {
                 fs::kPlanF16 == kk::kTF16);
   /// The decode kernels of every layer, from the bound tensor types.
   static fs::DecodePlan PlanOf(const Inkling2Weights& wt) {
-    std::array<fs::LayerTypes, 24> t{};
+    std::vector<fs::LayerTypes> t(wt.layers.size());
     const auto ty = [](const TensorRef& r) {
       return r ? static_cast<int>(r.type) : fs::kPlanNone;
     };
     for (std::size_t il = 0; il < t.size(); ++il) {
       const LayerWeights& L = wt.layers[il];
-      t[il] = {.global = wt.config.global_layer[il],
+      t[il] = {.global = wt.config.global_layer[il] != 0,
                .q = ty(L.attn_q),
                .k = ty(L.attn_k),
                .v = ty(L.attn_v),
@@ -908,7 +914,8 @@ struct Engine::Impl {
                .down = ty(L.ffn_down_exps)};
     }
     return fs::PlanDecode(t, ty(wt.output), static_cast<int>(wt.config.n_embd),
-                          static_cast<int>(wt.config.n_ff_expert));
+                          static_cast<int>(wt.config.n_ff_expert),
+                          wt.config.n_phys);
   }
 
   void InitDecode() {
@@ -1015,6 +1022,7 @@ struct Engine::Impl {
     Check(hipMemset(d_counter, 0, B * 4), "counter");
     const int ff = static_cast<int>(cfg->n_ff_expert);
     const fs::DecodePlan plan = PlanOf(*w);
+    lf.resize(cfg->n_phys);
     for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
       const LayerWeights& L = w->layers[il];
       LayerFast& f = lf[il];
@@ -1032,30 +1040,20 @@ struct Engine::Impl {
       fs::CvtF16(s, DF(L.attn_rel_bias), f.bt, 1024 * 16);
     }
     {
-      // The MXFP8 kernels are exact only for non-NaN codes and exponents in
-      // mxfp8.hpp's range (the converter guarantees both; another writer
-      // might not).
-      unsigned* d_bad = reinterpret_cast<unsigned*>(NewInts(1));
-      Check(hipMemsetAsync(d_bad, 0, 4, s), "mxfp8 check");
+      std::vector<gufo::hip::moe::BlockScaledRows> matrices;
       for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
-        if (!lf[il].bmx)
-          continue;
-        const LayerWeights& L = w->layers[il];
-        fs::CheckMx8(s, D(L.ffn_gate_up_exps), L.ffn_gate_up_exps.size_bytes,
-                     D(L.ffn_gate_up_mx), L.ffn_gate_up_mx.size_bytes, d_bad);
-        fs::CheckMx8(s, D(L.ffn_down_exps), L.ffn_down_exps.size_bytes,
-                     D(L.ffn_down_mx), L.ffn_down_mx.size_bytes, d_bad);
+        const auto& L = w->layers[il];
+        if (lf[il].bmx) {
+          matrices.push_back(
+              {D(L.ffn_gate_up_exps), L.ffn_gate_up_exps.size_bytes,
+               D(L.ffn_gate_up_mx), L.ffn_gate_up_mx.size_bytes});
+          matrices.push_back({D(L.ffn_down_exps), L.ffn_down_exps.size_bytes,
+                              D(L.ffn_down_mx), L.ffn_down_mx.size_bytes});
+        }
       }
-      unsigned bad = 0;
-      Check(hipMemcpyAsync(&bad, d_bad, 4, hipMemcpyDeviceToHost, s),
-            "mxfp8 check");
-      Check(hipStreamSynchronize(s), "mxfp8 check");
-      if (bad)
-        throw std::runtime_error(
-            std::string("inkling2: MXFP8 experts with ") +
-            ((bad & 1u) ? "NaN codes" : "") +
-            ((bad & 3u) == 3u ? " and " : "") +
-            ((bad & 2u) ? "exponents outside 10..246" : ""));
+      if (!matrices.empty())
+        gufo::hip::moe::ValidateBlockScaledRows(
+            s, matrices, reinterpret_cast<unsigned*>(NewInts(1)));
     }
     for (std::uint32_t il = 0; il < cfg->n_phys; ++il) {
       const LayerWeights& L = w->layers[il];
@@ -1642,6 +1640,7 @@ struct Engine::Impl {
     ka.wk = pa.kw = DF(l.attn_k_conv);
     ka.wv = pa.vw = DF(l.attn_v_conv);
     ka.slot = history;
+    ka.slot_stride = cfg->Decoder().Visits();
     ka.conv_off_k = kConvOffK;
     ka.conv_off_v = kConvOffV;
     ka.pos = d_step + decode_rows;
@@ -1652,6 +1651,7 @@ struct Engine::Impl {
     ka.ldd = 64;
     auto& aa = v.attn;
     aa.slot = ka.slot;
+    aa.slot_stride = ka.slot_stride;
     aa.pos = ka.pos;
     aa.q = v.y[0];
     aa.r = v.y[2];
@@ -1862,8 +1862,8 @@ struct Engine::Impl {
     void PrepareKv(const Op& op) { fs::KvPrep(stream(), kv(V(op)), e.nb); }
     void FlushKv(const Op& op) {
       const auto& k = V(op).kv;
-      fs::KvarnFlushRows(stream(), k.slot, k.pos, e.nb, e.eng->kvarn_,
-                         e.kvarn_staging);
+      fs::KvarnFlushRows(stream(), k.slot, k.pos, e.nb, k.slot_stride,
+                         e.eng->kvarn_, e.kvarn_staging);
     }
     void KvAttention(const Op& op) {
       const auto& v = V(op);
@@ -1917,6 +1917,7 @@ struct Engine::Impl {
       deferred.nsum = ffn && partials ? e.cfg->n_expert_used : 0;
       deferred.w = e.DF(ffn ? l.ffn_post_conv : l.attn_post_conv);
       deferred.slot = v.kv.slot;
+      deferred.slot_stride = v.kv.slot_stride;
       deferred.conv_off = ffn ? kConvOffFfn : kConvOffAttn;
       deferred.scale = 1.f / std::sqrt(5.f);
       deferred.cur = e.d_cur;
@@ -2433,7 +2434,7 @@ struct Engine::Impl {
       for (int g = 0; g < n; ++g)
         fs::CommitVerifyConv(
             e.ds, static_cast<const fs::SlotEntry*>(sessions[g]->tbl_),
-            e.d_vcap, keep[g], first[g]);
+            e.d_vcap, e.cfg->Decoder().Visits(), keep[g], first[g]);
     }
     void inject() {
       auto rows = std::span(e.draft_rows).first(n);
@@ -2567,7 +2568,7 @@ struct Engine::Impl {
   struct PrefillInputs {
     std::shared_ptr<void> words;
     std::shared_ptr<float> features;
-    std::array<Session::TermLayout, Inkling2Config::kPhysLayers> layout{};
+    std::vector<Session::TermLayout> layout;
     LoraSpan table() const {
       return {~0U, static_cast<const LoraWord*>(words.get())};
     }
@@ -2644,7 +2645,8 @@ struct Engine::Impl {
         e.msg_inv = e.T >= kMsgInvTokens ? e.minv[b] : nullptr;
         msg = b ? e.msgs_next : e.msgs;
       }
-      const auto terms = inputs.layout[ip];
+      const auto terms =
+          inputs.layout.empty() ? Session::TermLayout{} : inputs.layout[ip];
       const unsigned key = (e.T >= kFusedCtlNormTokens ? WideCtl : 0U) |
                            (terms.kv ? PlainKv : 0U) |
                            (terms.output ? PlainOutput : 0U) |
@@ -3054,7 +3056,7 @@ std::unique_ptr<Engine> Engine::Create(
       throw std::invalid_argument("unsupported paired KVarN record width");
     e->kvarn_ = KvarnFormatOf(kv);
     e->weights_ = std::move(*bound);
-    if (dense == DensePrecision::kQ8_0)
+    if (dense != DensePrecision::kAsStored)
       e->dense_q8_tensors_ = RetypeDenseToQ8_0(e->weights_);
     e->reader_ = std::move(reader);
     int dev = 0;
@@ -3084,9 +3086,9 @@ std::unique_ptr<Engine> Engine::Create(
             std::chrono::steady_clock::now() - start;
         std::fprintf(
             stderr,
-            "inkling2: %zu dense matrices quantized from BF16 to "
-            "Q8_0 at load; weights %.2f GiB, upload %.1f s\n",
-            e->dense_q8_tensors_,
+            "inkling2: %zu dense matrices quantized from BF16 to %s at "
+            "load; weights %.2f GiB, upload %.1f s\n",
+            e->dense_q8_tensors_, DensePrecisionName(dense).data(),
             static_cast<double>(e->capacities_.weights.bytes) / (1ull << 30),
             took.count());
       }
@@ -3481,6 +3483,11 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
   const std::lock_guard lock(mutex_);
   Impl& I = *impl_;
   const auto& w = weights_;
+  if (w.config.Decoder().Visits() != dsp::kTargetFeatureVisits.back()) {
+    if (error)
+      *error = "DSpark target topology does not match the draft feature visits";
+    return false;
+  }
   // The drafter reads the anchor's embedding row and its proposal head from
   // the target (Q8_0 or BF16 each); its proposals are verified by batched
   // verification steps, which need batch_capable().
@@ -3490,7 +3497,8 @@ bool Engine::AttachDrafter(const std::string& path, std::string* error,
     if (error)
       *error =
           "DSpark needs batched verification: every layer and the LM head "
-          "need Q8_0/NVFP4 or BF16 kernels";
+          "need " +
+          std::string(core::weights::kBatchedExpertFormats) + " kernels";
     return false;
   }
   if (configured_batch_ && capacities_.batch > dsp::kHeadSessions) {
@@ -3808,7 +3816,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   const auto programs = impl_->prefill.load();
   Impl::PrefillInputs inputs{
       s.lora_words_, programs->drafter ? impl_->AcquireFeatures() : nullptr};
-  std::ranges::copy(s.term_layout_, inputs.layout.begin());
+  inputs.layout = s.term_layout_;
   std::size_t done = 0;
   std::size_t next_cp = 0;
   while (done < tokens.size()) {

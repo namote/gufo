@@ -20,10 +20,12 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/reencode.hpp"
+#include "src/families/decoder/projection.hpp"
 #include "src/kernels/rocm/activation/functions.hpp"
 #include "src/kernels/rocm/attention/dense_rows.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/gemm/row_projection.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/norm/affine.hpp"
 #include "src/kernels/rocm/vision/patch.hpp"
@@ -281,6 +283,7 @@ struct DevLinear {
   GgmlType type{GgmlType::kF32};
   int n = 0, k = 0;
   size_t rowbytes = 0;
+  bool emulate_packed_activation{};
 };
 
 struct DevLayer {
@@ -425,7 +428,13 @@ struct VisionEncoder::Impl {
         !gufo::hip::WeightUpload::PutRows({t->data}, t->type, type, n, k,
                                           target, err, stride))
       return false;
-    *out = {static_cast<const uint8_t*>(target), type, n, k, stride};
+    *out = {static_cast<const uint8_t*>(target),
+            type,
+            n,
+            k,
+            stride,
+            opt.emulate_q8_acts &&
+                families::decoder::BindResidentProjection(type, n, k).packed};
     return true;
   }
   // fast mode: Wq | Wk | Wv as one f16 [3 * 1024][1024 + 16] linear
@@ -473,7 +482,7 @@ struct VisionEncoder::Impl {
   // Exact mode: C = epi(A W^T + bias) with the file's weight types, FP32.
   void Gemm(hipStream_t s, const DevLinear& L, const float* A, int lda, int M,
             float* C, int ldc, const float* bias, const float* ls, int epi) {
-    if (opt.emulate_q8_acts && L.type == GgmlType::kQ8_0 && lda == L.k) {
+    if (L.emulate_packed_activation && lda == L.k) {
       const size_t nb = size_t(M) * L.k / 32;
       auto* out = QA.p;
       ::gufo::hip::elementwise::Transform(nb, s, [=] __device__(size_t b) {
@@ -495,19 +504,9 @@ struct VisionEncoder::Impl {
                            lda, ldc, epi},
           M, L.n, L.k, s);
     };
-    switch (L.type) {
-      case GgmlType::kF32:
-        dense(reinterpret_cast<const float*>(L.w));
-        break;
-      case GgmlType::kF16:
-        dense(reinterpret_cast<const __half*>(L.w));
-        break;
-      case GgmlType::kBF16:
-        dense(reinterpret_cast<const hip_bfloat16*>(L.w));
-        break;
-      default:
-        dense(reinterpret_cast<const ::gufo::hip::Q8_0Block*>(L.w));
-    }
+    if (!::gufo::hip::gemm::VisitPlainWeightRows(
+            L.type, [&]<class W> { dense(reinterpret_cast<const W*>(L.w)); }))
+      dense(reinterpret_cast<const ::gufo::hip::Q8_0Block*>(L.w));
   }
 
   // Fast mode: f16 A rows (stride lda) times the f16 linear L.

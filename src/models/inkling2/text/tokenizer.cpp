@@ -91,7 +91,7 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
 std::unique_ptr<Tokenizer> Tokenizer::CreateFromGguf(const std::string& path,
                                                      std::string* error) {
   TokenizerData data;
-  if (!ReadTokenizerDataFromGguf(path, &data, error))
+  if (!gufo::core::text::ReadTokenizerDataFromGguf(path, &data, error))
     return nullptr;
   return Create(data, error);
 }
@@ -99,7 +99,7 @@ std::unique_ptr<Tokenizer> Tokenizer::CreateFromGguf(const std::string& path,
 std::unique_ptr<Tokenizer> Tokenizer::CreateFromGguf(
     const gufo::core::GgufReader& reader, std::string* error) {
   TokenizerData data;
-  if (!ReadTokenizerData(reader, &data, error))
+  if (!gufo::core::text::ReadTokenizerData(reader, &data, error))
     return nullptr;
   return Create(data, error);
 }

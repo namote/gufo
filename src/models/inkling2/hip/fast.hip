@@ -21,7 +21,7 @@
 #include <type_traits>
 
 #include "src/kernels/rocm/attention/relative.hpp"
-#include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/gemm/row_projection.hpp"
 #include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "src/kernels/rocm/kv/normalized_store.hpp"
 #include "src/kernels/rocm/moe/combine.hpp"
@@ -145,7 +145,8 @@ __device__ float CombinedInput(const ConvResidArgs& a, int row, int c) {
 __device__ __forceinline__ void conv_resid_elem(const ConvResidArgs& a, int c,
                                                 int tok = 0) {
   const size_t to = (size_t)tok * 2304;
-  float* st = a.slot[tok * 48].conv + (size_t)a.conv_off * 3 + (size_t)c * 3;
+  float* st = a.slot[std::size_t(tok) * a.slot_stride].conv +
+              (size_t)a.conv_off * 3 + (size_t)c * 3;
   auto input = [&](int lag) { return CombinedInput(a, tok - lag, c); };
   const int lookback = a.cap ? (a.ri ? a.ri[tok] : tok) : 0;
   if (a.cap)
@@ -240,8 +241,13 @@ struct TinyBanks {
 
 namespace ia {
 constexpr int HD = 128, NH = 24, NKV = 8, RD = 16;
-constexpr gufo::hip::kv::ConvCacheShape cache_shape{NKV, HD, 48, 6656};
-constexpr gufo::hip::attention::RelativeShape shape{NH, NKV, 1024, 48, 12};
+constexpr gufo::hip::kv::ConvCacheShape CacheShape(int slot_stride = 0) {
+  return {NKV, HD, slot_stride, 6656};
+}
+constexpr gufo::hip::attention::RelativeShape AttentionShape(
+    unsigned slot_stride = 0) {
+  return {NH, NKV, 1024, slot_stride, 12};
+}
 }  // namespace ia
 
 void Chk(const char* what) {
@@ -329,13 +335,6 @@ void Router(hipStream_t s, const void* w, const float* bias, const float* x,
 }
 
 namespace {
-moe::LowBit ExpertType(int fmt) {
-  if (fmt == kFmtQ8)
-    return moe::LowBit::Q8;
-  if (fmt == kFmtNvfp4)
-    return moe::LowBit::NVFP4;
-  throw std::invalid_argument("unsupported expert type");
-}
 moe::PackedRows Packed(const MoeWs& ws) {
   return {ws.nitems, ws.item_e, ws.item_start, ws.item_n,
           ws.postok, ws.pair,   ws.posw};
@@ -348,8 +347,8 @@ void CheckRoute(hipError_t status) {
 void MoeGu(hipStream_t s, int fmt, const void* w, const float* escale,
            const float* x, ExpertMap map, float* a, int ff, int k, float beta,
            float lb) {
-  moe::ResidualExperts(s, ExpertType(fmt), true, w, escale, map, {}, nullptr, a,
-                       ff, k, x, beta, lb);
+  moe::ResidualExperts(s, moe::RequireLowBit(fmt), true, w, escale, map, {},
+                       nullptr, a, ff, k, x, beta, lb);
   Chk("expert gate/up");
 }
 
@@ -390,13 +389,13 @@ void MoeRouteGroup(hipStream_t s, ExpertMap map, MoeGroups g) {
 void MoeGuGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
                   MoeGroups g, ExpertMap map, float* a, int ff, int k,
                   float beta, float lb) {
-  moe::ResidualExperts(s, ExpertType(fmt), true, w, escale, map, g, nullptr, a,
-                       ff, k, nullptr, beta, lb);
+  moe::ResidualExperts(s, moe::RequireLowBit(fmt), true, w, escale, map, g,
+                       nullptr, a, ff, k, nullptr, beta, lb);
   Chk("grouped expert gate/up");
 }
 void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
                      MoeGroups g) {
-  const unsigned block_size = fmt == kFmtNvfp4 ? 64 : 32;
+  const unsigned block_size = moe::ActivationBlock(moe::RequireLowBit(fmt));
   if (k <= 0 || k % block_size)
     throw std::invalid_argument("Invalid grouped activation width");
   if (nv > 0)
@@ -407,16 +406,16 @@ void MoeQuantGrouped(hipStream_t s, int fmt, const float* x, int nv, int k,
 void MoeDownGrouped(hipStream_t s, int fmt, const void* w, const float* escale,
                     MoeGroups g, ExpertMap map, const float* wts, float* yp,
                     int d, int k) {
-  moe::ResidualExperts(s, ExpertType(fmt), false, w, escale, map, g, wts, yp, d,
-                       k, nullptr, 0, 0);
+  moe::ResidualExperts(s, moe::RequireLowBit(fmt), false, w, escale, map, g,
+                       wts, yp, d, k, nullptr, 0, 0);
   Chk("grouped expert down");
 }
 
 void MoeDownE(hipStream_t s, int fmt, const void* w, const float* escale,
               const float* a, ExpertMap map, const float* wts, float* yp, int d,
               int k) {
-  moe::ResidualExperts(s, ExpertType(fmt), false, w, escale, map, {}, wts, yp,
-                       d, k, a, 0, 0);
+  moe::ResidualExperts(s, moe::RequireLowBit(fmt), false, w, escale, map, {},
+                       wts, yp, d, k, a, 0, 0);
   Chk("expert down");
 }
 
@@ -431,6 +430,8 @@ void TouchN(hipStream_t s, const TouchList& l, int blocks) {
 }
 
 void Mix(hipStream_t s, const MixJob& j, float eps) {
+  if (!::gufo::hip::residual::AttentionMixStateShape(j.n))
+    throw std::invalid_argument("unsupported residual mix state shape");
   auto inputs = j;
   if (inputs.has_cr && inputs.nq > 1) {
     // Several query blocks consume the same residual row. Publish its history
@@ -504,17 +505,18 @@ void Tiny(hipStream_t s, const TinyJobs& j, int nb) {
   Chk("tiny");
 }
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb) {
-  gufo::hip::kv::WriteNormalizedRows<ia::HD, false, true>(a, nb,
-                                                          ia::cache_shape, s);
+  gufo::hip::kv::WriteNormalizedRows<ia::HD, false, true>(
+      a, nb, ia::CacheShape(a.slot_stride), s);
   Chk("kvprep");
 }
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb) {
-  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(a, ia::shape, nb, s);
+  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(
+      a, ia::AttentionShape(a.slot_stride), nb, s);
   Chk("attention");
 }
 void AttnReduce(hipStream_t s, const AttnArgs& a, int nb) {
-  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(a, ia::shape, nb, s,
-                                                       true);
+  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(
+      a, ia::AttentionShape(a.slot_stride), nb, s, true);
   Chk("attention merge");
 }
 void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
@@ -523,9 +525,8 @@ void KvAttnDecode(hipStream_t s, const KvPrepArgs& kv, const AttnArgs& a,
   AttnDecode(s, a, nb);
 }
 void AttnDecodeRows(hipStream_t s, const AttnArgs& a, int nb) {
-  auto shape = ia::shape;
-  shape.slot_stride = 0;
-  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(a, shape, nb, s);
+  gufo::hip::attention::RelativeDecode<ia::HD, ia::RD>(a, ia::AttentionShape(),
+                                                       nb, s);
   Chk("attention rows");
 }
 void ConvResid(hipStream_t s, const ConvResidArgs& a, int nb) {
@@ -551,8 +552,8 @@ void RowsLinearSample(hipStream_t s, const LinearSampleArgs& a) {
   Chk("rows_linear_sample");
 }
 void CommitVerifyConv(hipStream_t s, const SlotEntry* tbl, const float* cap,
-                      int keep, int row0) {
-  ::gufo::hip::recurrent::CommitHistory<<<dim3(26, 48), 256, 0, s>>>(
+                      unsigned visits, int keep, int row0) {
+  ::gufo::hip::recurrent::CommitHistory<<<dim3(26, visits), 256, 0, s>>>(
       tbl, cap, keep, row0, 6656, kVerifyRows);
   Chk("conv_commit");
 }
@@ -601,12 +602,10 @@ void PadRowsToF32(hipStream_t s, const void* src, int type, int rows,
     ::gufo::hip::elementwise::Convert<true>(typed, dst, total, s,
                                             size_t(rows) * cols);
   };
-  if (type == 0)
-    launch(static_cast<const float*>(src));
-  else if (type == 1)
-    launch(static_cast<const __half*>(src));
-  else
-    launch(static_cast<const hip_bfloat16*>(src));
+  if (!::gufo::hip::gemm::VisitPlainWeightRows(
+          static_cast<core::GgmlType>(type),
+          [&]<class W> { launch(static_cast<const W*>(src)); }))
+    throw std::invalid_argument("invalid padded-row weight format");
   Chk("pad_rows_to_f32");
 }
 
@@ -649,15 +648,15 @@ void MoeRoute(hipStream_t s, ExpertMap map, const float* wts, int tile,
 void MoeGuPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
                   const void* ah, void* act16, const MoeWs& ws, ExpertMap map,
                   int max_items, float beta, float lb, int ff, int k) {
-  moe::HalfExperts(s, ExpertType(fmt), true, w, escale, ah, act16, Packed(ws),
-                   map, max_items, ff, k, beta, lb);
+  moe::HalfExperts(s, moe::RequireLowBit(fmt), true, w, escale, ah, act16,
+                   Packed(ws), map, max_items, ff, k, beta, lb);
   Chk("expert gate/up prefill");
 }
 
 void MoeDownPrefill(hipStream_t s, int fmt, const void* w, const float* escale,
                     const void* act16, float* pairs, const MoeWs& ws,
                     ExpertMap map, int max_items, int d, int k) {
-  moe::HalfExperts(s, ExpertType(fmt), false, w, escale, act16, pairs,
+  moe::HalfExperts(s, moe::RequireLowBit(fmt), false, w, escale, act16, pairs,
                    Packed(ws), map, max_items, d, k, 0, 0);
   Chk("expert down prefill");
 }
@@ -683,13 +682,14 @@ void ConvAdd(hipStream_t s, const float* x, float* state, const float* w,
 void AttnPrefill(hipStream_t s, const PrefillAttn& a) {
   if (a.kraw)
     gufo::hip::kv::WriteNormalizedRows<ia::HD, true, true>(a, a.n,
-                                                           ia::cache_shape, s);
+                                                           ia::CacheShape(), s);
   else
-    gufo::hip::kv::WriteNormalizedRows<ia::HD, true, false>(a, a.n,
-                                                            ia::cache_shape, s);
+    gufo::hip::kv::WriteNormalizedRows<ia::HD, true, false>(
+        a, a.n, ia::CacheShape(), s);
   gufo::hip::attention::PrepareRelativeRows<ia::HD, ia::RD>
       <<<(a.n * ia::NH + 3) / 4, 128, 0, s>>>(a, ia::NH);
-  gufo::hip::attention::RelativePrefill<ia::HD, ia::RD>(a, ia::shape, s);
+  gufo::hip::attention::RelativePrefill<ia::HD, ia::RD>(a, ia::AttentionShape(),
+                                                        s);
   Chk("attn_prefill");
 }
 

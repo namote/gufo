@@ -50,8 +50,6 @@ class Session;
 class Engine;
 class SessionHooks;
 
-inline constexpr std::size_t kVisits = 48;
-inline constexpr std::size_t kConvBytes = kVisits * kConvBytesPerVisit;
 inline constexpr cache::Rows kRowsPerChunk = 256;
 inline constexpr cache::Rows kWindowRows = 1024;
 inline constexpr std::size_t kMetaBytes = 64;
@@ -81,7 +79,6 @@ void ForEachRowPiece(cache::Rows first, cache::Rows end, std::size_t rows,
 [[nodiscard]] constexpr bool HasRows(cache::ComponentKind kind) {
   return kind == cache::ComponentKind::kAppendRows;
 }
-/// Drafter layers after the 48 target visits: visit kVisits + l.
 
 enum class Part : std::uint8_t {
   kMeta,
@@ -173,7 +170,7 @@ public:
 
 private:
   std::uint32_t ring_rows_;
-  std::size_t logits_bytes_, vocab_;
+  std::size_t logits_bytes_, vocab_, conv_bytes_;
   bool drafter_;
   KvType kv_;
   KvarnFormat kvarn_;
@@ -276,8 +273,8 @@ private:
   [[nodiscard]] static mem::Region* GlobalRegion(const Session&,
                                                  std::uint32_t visit,
                                                  bool value);
-  /// One K or V row stream: a target visit's slot, or (visit >= kVisits) a
-  /// drafter layer.
+  /// One K or V row stream: a target visit's slot, or (visit >= the number of
+  /// target visits) a drafter layer.
   struct Stream {
     void* base;
     std::size_t rows;

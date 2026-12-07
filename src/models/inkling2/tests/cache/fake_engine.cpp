@@ -17,6 +17,10 @@
 #include "src/models/inkling2/state_layout.hpp"
 
 namespace gufo::models::inkling2 {
+
+static constexpr std::size_t kVisits = 48;
+static constexpr std::size_t kConvBytes = kVisits * kConvBytesPerVisit;
+
 namespace {
 
 constexpr std::size_t kRowWords = kKvRowBytes / 8;

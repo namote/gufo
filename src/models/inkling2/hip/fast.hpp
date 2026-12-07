@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "src/kernels/rocm/moe/low_bit.hpp"
+#include "src/kernels/rocm/residual/shape.hpp"
 
 namespace gufo::models::inkling2::fast {
 using ExpertMap = ::gufo::hip::moe::Rows;
@@ -133,18 +134,20 @@ struct ConvResidArgs {
   float* cap = nullptr;
   // With `cap`: each row's index within its session's rows (a step may verify
   // several sessions, each one's rows consecutive); null: all rows one session.
+  int slot_stride = 0;
   const int* ri = nullptr;
 };
 /// Rows of one verification step (Engine::kMaxVerifyRows).
 inline constexpr int kVerifyRows = 64;
-/// Batched (nb tokens): x, cur, blk are [nb][2304]; token b uses slot[b * 48].
+/// Batched (nb tokens): x, cur, blk are [nb][2304]; token b uses slot[b *
+/// slot_stride].
 void ConvResid(hipStream_t s, const ConvResidArgs& a, int nb = 1);
-/// After a verification step: every history of the session's 48 slots
+/// After a verification step: every history of the session's slots
 /// becomes the last 3 inputs of (history, the first `keep` of its captured
 /// rows, which start at step row `row0`).
-/// `cap` is [48][kVerifyRows][6656].
+/// `cap` is [visits][kVerifyRows][6656].
 void CommitVerifyConv(hipStream_t s, const SlotEntry* tbl, const float* cap,
-                      int keep, int row0 = 0);
+                      unsigned visits, int keep, int row0 = 0);
 /// out[r] = the first maximum of the finite values of row r of x [rows][n]
 /// or -1 if none are finite (ws: rows * 64 * 2 floats).
 void RowsArgmax(hipStream_t s, const float* x, int rows, int n, float* ws,
@@ -168,7 +171,7 @@ void RowsLinearSample(hipStream_t s, const LinearSampleArgs& a);
 /// softmax of query . state / sqrt(2304), out[q] = sum_j p_j S_j / rms_j. One
 /// block per query row.
 struct MixJob {
-  const float* st[8];
+  const float* st[::gufo::hip::residual::kAttentionMixStateSlots];
   int n;
   const float* query;  // [nq][2304]
   float* out;          // [nq][2304]
@@ -258,9 +261,10 @@ struct KvPrepArgs {
   const int* pos;
   float scale, qk_thr, eps;
   int ld = 0, ldd = 0;      // token strides of k / v and of dk / dv (decode
-                            // batches); slot advances 48 entries per token
+                            // batches)
   float* cap = nullptr;     // verification capture (see ConvResidArgs::cap)
   const int* ri = nullptr;  // see ConvResidArgs::ri
+  int slot_stride = 0;
 };
 void KvPrep(hipStream_t s, const KvPrepArgs& a, int nb = 1);
 
@@ -281,8 +285,9 @@ struct AttnArgs {
   int swa;
   int chunk, nsplit;
   float qk_thr, r_thr, tau_floor, tau_alpha;
-  int ldp = 0;     // token stride of q / r / gate (decode batches); out is
-                   // [nb][3072], sink [nb][24]
+  int ldp = 0;  // token stride of q / r / gate (decode batches); out is
+                // [nb][3072], sink [nb][24]
+  unsigned slot_stride = 0;
   int ws_tok = 0;  // token stride of ws_m / ws_l (floats); ws_o is ws_tok * 128
 };
 void AttnDecode(hipStream_t s, const AttnArgs& a, int nb = 1);

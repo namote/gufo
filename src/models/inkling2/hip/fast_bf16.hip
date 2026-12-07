@@ -49,16 +49,6 @@ struct Bf16Banks {
 
 }  // namespace
 
-void CheckMx8(hipStream_t s, const void* codes, std::size_t n, const void* exps,
-              std::size_t ne, unsigned* bad) {
-  if (n % 4 || reinterpret_cast<std::uintptr_t>(codes) % 4)
-    throw std::runtime_error("inkling2: mxfp8 check shape");
-  ::gufo::hip::moe::CheckMxBytes<<<1024, 256, 0, s>>>(
-      static_cast<const uint32_t*>(codes), n / 4,
-      static_cast<const uint8_t*>(exps), ne, bad);
-  Chk("mxfp8 check");
-}
-
 void GemvBf16(hipStream_t s, const Bf16Gemv& g) {
   const Bf16Plan p = PlanBf16(g);
   if (!p.ok || g.x == nullptr)

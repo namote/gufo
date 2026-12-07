@@ -133,6 +133,12 @@ permutations to the compressed storage and upload helpers. The checkpoint's
 template supplies the framing protocol, and its vision projector matches
 the decoder by output width.
 
+Inkling binds physical depth and the attention mask from GGUF metadata.
+The decoder definition expands the loop into visits and sizes their cache
+components. The common dense and expert tables qualify resident projections
+and select the packed or exact expert recipes. The package supplies the
+layer's tensor roles, including the companions of block-scaled weights.
+
 ## 3. Plan and execute
 
 A model executor runs the shared planning and execution contract. A forward

@@ -20,7 +20,6 @@ add_library(gufo_inkling2 STATIC
   weights.cpp
   probe.cpp
   text/chat_template.cpp
-  text/gguf_meta.cpp
   text/pretokenizer.cpp
   text/tokenizer.cpp
   # The host logic of the extension session-state memory (demand-mapped

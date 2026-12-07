@@ -17,9 +17,11 @@
 #include <vector>
 
 #include "src/core/text/ranked_bpe.hpp"
-#include "src/models/inkling2/text/gguf_meta.hpp"
+#include "src/core/text/tokenizer_metadata.hpp"
 
 namespace inkling2::text {
+
+using gufo::core::text::TokenizerData;
 
 using TokenId = std::uint32_t;
 inline constexpr TokenId kInvalidToken = 0xFFFFFFFFu;

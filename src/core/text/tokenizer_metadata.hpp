@@ -11,11 +11,11 @@ namespace gufo::core {
 class GgufReader;
 }
 
-namespace inkling2::text {
+namespace gufo::core::text {
 
 struct TokenizerData {
-  std::string model;  // tokenizer.ggml.model ("gpt2")
-  std::string pre;    // tokenizer.ggml.pre ("inkling2")
+  std::string model;  // tokenizer.ggml.model
+  std::string pre;    // tokenizer.ggml.pre
   std::vector<std::string>
       tokens;  // GPT-2 byte-unicode spelling; specials literal
   std::vector<std::int32_t>
@@ -41,4 +41,4 @@ struct TokenizerData {
                                              TokenizerData* out,
                                              std::string* error);
 
-}  // namespace inkling2::text
+}  // namespace gufo::core::text

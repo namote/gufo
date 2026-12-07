@@ -17,9 +17,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "src/kernels/rocm/gemm/row_dot.hpp"
+#include "src/kernels/rocm/gemm/row_projection.hpp"
 #include "src/kernels/rocm/ggml/projection.hpp"
-#include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/models/inkling2/hip/kernels.hpp"
 
 namespace gufo::models::inkling2::hip {
@@ -56,32 +55,8 @@ struct ResidualInputs {
 
 // ---------------------------------------------------------------------------------------------
 std::size_t RowBytes(int type, std::size_t k) {
-  std::size_t bytes = 0;
-  switch (type) {
-    case kTF32:
-      return k % 4 ? 0 : k * 4;
-    case kTF16:
-    case kTBF16:
-      return k % 8 ? 0 : k * 2;
-    case kTQ8_0:
-      return k % 32 ? 0 : k / 32 * 34;
-    case kTNVFP4:
-      return k % 64 ? 0 : k / 64 * 36;
-    case kTQ5_0:
-      return k % 32 ? 0 : k / 32 * 22;
-    case kTIQ4_NL:
-      return k % 32 ? 0 : k / 32 * 18;
-    case kTIQ4_XS:
-      return k % 256 ? 0 : k / 256 * 136;
-    case kTQ4_K:
-      return k % 256 ? 0 : k / 256 * 144;
-    case kTQ5_K:
-      return k % 256 ? 0 : k / 256 * 176;
-    case kTQ6_K:
-      return k % 256 ? 0 : k / 256 * 210;
-    default:
-      return bytes;
-  }
+  return ::gufo::hip::gemm::DirectRowBytes(static_cast<core::GgmlType>(type),
+                                           k);
 }
 
 void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
@@ -90,28 +65,9 @@ void Gemm(hipStream_t s, int type, const void* w, int n, int k, const float* x,
   if (rb == 0)
     throw std::runtime_error("inkling2: bad gemm shape");
   const auto format = static_cast<core::GgmlType>(type);
-  if (type == kTQ8_0) {
-    ::gufo::hip::LaunchQ8BlockGemm(w, x, out, t_count, n, k, ldx, ldo, s);
-  } else if (type == kTF16) {
-    ::gufo::hip::gemm::LaunchRows(static_cast<const __half*>(w), x, out,
-                                  t_count, n, k, ldx, ldo, s);
-  } else if (type == kTBF16) {
-    ::gufo::hip::gemm::LaunchRows(static_cast<const hip_bfloat16*>(w), x, out,
-                                  t_count, n, k, ldx, ldo, s);
-  } else if (type == kTF32) {
-    ::gufo::hip::gemm::LaunchRows(static_cast<const float*>(w), x, out, t_count,
-                                  n, k, ldx, ldo, s);
-  } else if (type == kTNVFP4) {
-    if (!ggml::ProjectIndexed(format, w, nullptr, x, out, nullptr, n, k,
-                              {.pairs = unsigned(t_count),
-                               .ldx = size_t(ldx),
-                               .ldy = size_t(ldo)},
-                              ggml::Input::kF32, s))
-      throw std::runtime_error("inkling2: NVFP4 projection failed");
-  } else if (!ggml::ProjectRows(format, w, x, out, t_count, n, k, ldx, ldo,
-                                s)) {
-    throw std::runtime_error("inkling2: GGML projection failed");
-  }
+  if (!::gufo::hip::gemm::ProjectResidentRows(format, w, x, out, t_count, n, k,
+                                              ldx, ldo, s))
+    throw std::runtime_error("inkling2: projection failed");
   Check(hipGetLastError(), "gemm");
 }
 
@@ -171,7 +127,7 @@ void Conv(hipStream_t s, const float* x, const float* state, const float* w,
 
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,
          int dim, int t_count, float* out, float eps, float* inv_out) {
-  if (nq > 4 || states.n > 8)
+  if (nq > 4 || !::gufo::hip::residual::AttentionMixStateShape(states.n))
     throw std::runtime_error("inkling2: mix too large");
   ::gufo::hip::residual::AttentionMix<<<dim3(nq, t_count), 256,
                                         sizeof(float) * (2 * states.n), s>>>(
@@ -220,8 +176,8 @@ void MoeCombine(hipStream_t s, const float* y, const float* wts, float* out,
   Check(hipGetLastError(), "expert combine");
 }
 void Softcap(hipStream_t s, float* x, std::int64_t n, float cap) {
-  ::gufo::hip::elementwise::Transform(n,s,[=] __device__(size_t i) {
-    x[i]=::gufo::hip::logits::Softcap(x[i],cap);
+  ::gufo::hip::elementwise::Transform(n, s, [=] __device__(size_t i) {
+    x[i] = ::gufo::hip::logits::Softcap(x[i], cap);
   });
   Check(hipGetLastError(), "softcap");
 }

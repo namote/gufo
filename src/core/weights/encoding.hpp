@@ -21,6 +21,23 @@ constexpr std::uint64_t Nvfp4Bytes(std::uint64_t elements) {
              : 0;
 }
 
+struct ExpertStorage {
+  bool scale_required{}, exponents_required{};
+};
+constexpr ExpertStorage DescribeExpertStorage(GgmlType type) {
+  return {type == kNvfp4, type == kMxfp8E4m3};
+}
+constexpr std::uint64_t ExtendedTensorBytes(GgmlType type,
+                                            std::uint64_t elements) {
+  if (type == kNvfp4)
+    return Nvfp4Bytes(elements);
+  return type == kMxfp8E4m3 || type == kUe8m0 ? elements : 0;
+}
+inline constexpr std::string_view kExpertExponentPairError =
+    "MXFP8 gate/up and down must both be MXFP8";
+inline constexpr std::string_view kExpertExponentShapeError =
+    "MXFP8 gate/up and down require whole exponent blocks in every row";
+
 constexpr std::string_view WeightTypeName(GgmlType type) {
   if (type == kMxfp8E4m3)
     return "MXFP8_E4M3";
@@ -256,5 +273,15 @@ struct StackPlacement {
                                            core::GgmlType type) noexcept {
   return UploadEncodingFor(role, type) != UploadEncoding::kUnsupported;
 }
+
+constexpr GgmlType RequantizedBfloatRows(GgmlType stored,
+                                         bool prefer_packed = true) {
+  return prefer_packed && UploadEncodingFor(UploadRole::kRequantizeBf16,
+                                            stored) == UploadEncoding::kQ8_0
+             ? GgmlType::kQ8_0
+             : stored;
+}
+inline constexpr std::string_view kBfloatRequantizationFormats = "Q8_0 or BF16";
+inline constexpr std::string_view kBatchedExpertFormats = "Q8_0/NVFP4 or BF16";
 
 }  // namespace gufo::core::weights

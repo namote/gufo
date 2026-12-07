@@ -9,6 +9,9 @@
 #include <vector>
 
 #include "src/models/inkling2/config.hpp"
+#include "src/models/inkling2/hip/fast_plan.hpp"
+#include "src/models/inkling2/launch_plan.hpp"
+#include "src/models/inkling2/state_layout.hpp"
 #include "src/models/inkling2/tensor_ref.hpp"
 #include "src/models/inkling2/tests/gguf_builder.hpp"
 #include "src/models/inkling2/weights.hpp"
@@ -29,9 +32,8 @@ int g_failures = 0;
     }                                                                       \
   } while (false)
 
-std::vector<Kv> ValidMeta() {
+std::vector<Kv> ValidMeta(std::uint32_t n = 24) {
   const std::string p = "inkling2_loop";
-  const std::uint32_t n = 24;
   std::vector<bool> swa(n, true);
   for (std::uint32_t il = 0; il < n; ++il) {
     swa[il] = il % 6 != 5;  // layers 5, 11, 17, 23 are global
@@ -160,6 +162,47 @@ void TestConfig() {
   }
 }
 
+void TestSizeFromGguf() {
+  const auto image = BuildGguf(ValidMeta(30), {});
+  std::string why;
+  const auto reader = gufo::core::GgufReader::OpenMemory(
+      image.data(), image.size(), &why, {.tensor_headers_only = true});
+  Inkling2Config config;
+  const auto parsed = reader && ParseConfig(*reader, &config, &why);
+  CHECK(parsed);
+  if (!parsed)
+    return;
+  const auto decoder = config.Decoder();
+  CHECK(config.n_phys == 30 && decoder.Visits() == 54);
+  CHECK(config.global_layer.size() == 30 && config.global_layer.back());
+  CHECK(decoder.Visit(18).layer == 6 && decoder.Visit(18).slot == 30);
+  CHECK(decoder.Visit(53).layer == 29 && decoder.Visit(53).slot == 29);
+  const auto trunk = PrefillPassList(config, false);
+  CHECK(std::ranges::count(trunk.launches, "Layer",
+                           &gufo::core::plan::Launch::kernel) == 54);
+
+  const fast::LayerTypes layer{.q = fast::kPlanBF16,
+                               .k = fast::kPlanBF16,
+                               .v = fast::kPlanBF16,
+                               .gate = fast::kPlanBF16,
+                               .rel = fast::kPlanBF16,
+                               .out = fast::kPlanBF16,
+                               .sink = fast::kPlanF32,
+                               .gate_up = fast::kPlanMxfp8,
+                               .down = fast::kPlanMxfp8};
+  const std::vector<fast::LayerTypes> types(config.n_phys, layer);
+  const auto plan = fast::PlanDecode(types, fast::kPlanBF16, config.n_embd,
+                                     config.n_ff_expert, config.n_phys);
+  CHECK(plan.layer.size() == config.n_phys && plan.batch_capable);
+  CHECK(plan.layer.back().bproj && plan.layer.back().bmx);
+  const StateLayout state(config, kWindowRows + kRowsPerChunk - 1);
+  CHECK(state.components().size() == 3 + 2 * decoder.Visits());
+  const auto conv = state.components()[2];
+  CHECK(conv.part == Part::kConv);
+  CHECK(StateLayout::RestoreRange(conv.descriptor, 3).second ==
+        54 * kConvBytesPerVisit);
+}
+
 void TestRefusals() {
   const auto loop = ValidMeta();
   CHECK(Has(Probe(With(loop, "general.architecture", std::string("qwen4exp"))),
@@ -169,8 +212,9 @@ void TestRefusals() {
             "is not inkling2_loop"));
   CHECK(Has(Probe(Without(loop, "general.architecture")),
             "general.architecture is missing"));
-  CHECK(Has(Probe(With(loop, "inkling2_loop.block_count", 48U)),
-            "block_count is 48, expected 24"));
+  CHECK(Has(Probe(With(loop, "inkling2_loop.block_count", 30U)),
+            "has 24 entries, expected 30"));
+  CHECK(Has(Probe(ValidMeta(48)), "exceeds the residual mix state shape"));
   CHECK(Has(Probe(With(loop, "inkling2_loop.loop.count", 2U)),
             "loop.count is 2"));
   CHECK(Has(Probe(With(loop, "inkling2_loop.loop.end", 17U)), "end is 17"));
@@ -226,6 +270,7 @@ void TestTensorRefusals() {
 int main() {
   TestNvfp4Layout();
   TestConfig();
+  TestSizeFromGguf();
   TestRefusals();
   TestTensorRefusals();
   if (g_failures == 0) {

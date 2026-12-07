@@ -1,6 +1,7 @@
 #include "src/models/inkling2/config.hpp"
 
 #include "src/core/gguf_config_schema.hpp"
+#include "src/kernels/rocm/residual/shape.hpp"
 
 namespace gufo::models::inkling2 {
 
@@ -24,9 +25,9 @@ bool ParseConfig(const core::GgufReader& reader, Inkling2Config* out,
   if (c.Has("loop.varying") && c.Boolean("loop.varying"))
     throw std::runtime_error(
         "loop.varying is true; variable passes are not supported");
+  config.n_phys = c.UInt(cfg::num_hidden_layers);
   c.Expect<std::uint32_t>(
-      {{cfg::num_hidden_layers, config.n_phys},
-       {"loop.count", config.n_passes},
+      {{"loop.count", config.n_passes},
        {"loop.start", config.core_start},
        {"loop.end", config.core_end},
        {"loop.gate_rank", config.gate_rank},
@@ -58,6 +59,16 @@ bool ParseConfig(const core::GgufReader& reader, Inkling2Config* out,
        {{"activation.situ_beta", 0}, config.situ_beta},
        {{"activation.situ_linear_beta", 0}, config.situ_linear_beta},
        {{"final_logit_softcapping", 0}, config.logit_softcap}});
+  if (config.n_phys <= config.core_end ||
+      config.n_phys % config.attn_res_block ||
+      config.n_phys > UINT32_MAX - (config.n_passes - 1) * config.CoreLen())
+    throw std::runtime_error(
+        c.Key(cfg::num_hidden_layers) +
+        " is incompatible with the loop and residual groups");
+  if (!gufo::hip::residual::AttentionMixStateShape(
+          config.n_phys / config.attn_res_block + 1))
+    throw std::runtime_error(c.Key(cfg::num_hidden_layers) +
+                             " exceeds the residual mix state shape");
   // Per-layer arrays have one entry per physical block.
   const std::size_t entries = config.n_phys;
   constexpr auto pattern_field = gg::sliding_pattern;
@@ -77,6 +88,7 @@ bool ParseConfig(const core::GgufReader& reader, Inkling2Config* out,
         throw std::runtime_error(c.Key(field) + " holds " + std::to_string(n));
   const auto pattern = per_layer(pattern_field);
   c.CheckKeys();
+  config.global_layer.resize(entries);
   for (std::size_t il = 0; il < entries; ++il) {
     const bool global =
         families::decoder::HybridLayers{config.n_phys, config.attn_res_block}

@@ -99,7 +99,7 @@ struct Inkling2Weights {
   TensorRef output;            // (n_embd, n_vocab)
   TensorRef output_norm;       // (n_embd)
   TensorRef output_res_query;  // (n_embd)
-  std::array<LayerWeights, Inkling2Config::kPhysLayers> layers;
+  std::vector<LayerWeights> layers = std::vector<LayerWeights>(config.n_phys);
   /// F32 copies of small tensors that the file stores as BF16 (the loop
   /// controllers of the Unsloth Q8_K_XL files). The TensorRefs of those tensors
   /// point into these buffers instead of the mapped file; the engine uploads

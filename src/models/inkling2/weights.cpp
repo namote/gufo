@@ -11,7 +11,7 @@
 
 #include "src/core/weights/gguf_matrix_binder.hpp"
 #include "src/core/weights/reencode.hpp"
-#include "src/kernels/rocm/moe/shape.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 
 namespace gufo::models::inkling2 {
 namespace {
@@ -173,12 +173,8 @@ public:
     out.n_dims = static_cast<std::uint32_t>(ne.size());
     std::ranges::copy(ne, out.ne.begin());
     if (!info->sized) {
-      // Core could not size it; the extension sizes NVFP4 and the MXFP8
-      // value / exponent bytes (one per element) and nothing else.
-      const auto bytes = type == kNvfp4 ? Nvfp4Bytes(info->ElementCount())
-                         : type == kMxfp8E4m3 || type == kUe8m0
-                             ? info->ElementCount()
-                             : 0;
+      const auto bytes =
+          core::weights::ExtendedTensorBytes(type, info->ElementCount());
       if (bytes == 0 || bytes > info->size_bytes) {
         return Fail(name + " (" + TypeLabel(type) + ") cannot be sized");
       }
@@ -250,26 +246,31 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
     }
   }
   const TensorRef* experts[] = {&layer.ffn_gate_up_exps, &layer.ffn_down_exps};
-  const bool mxfp8 = experts[0]->type == kMxfp8E4m3;
-  if (mxfp8 != (experts[1]->type == kMxfp8E4m3))
-    return b.Fail(Blk(il, "ffn experts") +
-                  ": MXFP8 gate/up and down must both be MXFP8");
-  if (mxfp8 && !::gufo::hip::moe::kMxExperts.Supports(c.n_embd, c.n_ff_expert))
-    return b.Fail(
-        Blk(il, "ffn experts") +
-        ": MXFP8 gate/up and down require whole exponent blocks in every row");
+  using core::weights::DescribeExpertStorage;
+  const auto gate = DescribeExpertStorage(experts[0]->type);
+  const auto down = DescribeExpertStorage(experts[1]->type);
+  const auto fail_experts = [&](std::string_view error) {
+    return b.Fail(Blk(il, "ffn experts") + ": " + std::string(error));
+  };
+  if (gate.exponents_required != down.exponents_required)
+    return fail_experts(core::weights::kExpertExponentPairError);
+  if (gate.exponents_required &&
+      !::gufo::hip::moe::BindExpertPair(
+           experts[0]->type, experts[1]->type,
+           {static_cast<int>(c.n_embd), static_cast<int>(c.n_ff_expert)})
+           .exact)
+    return fail_experts(core::weights::kExpertExponentShapeError);
+  const core::weights::ExpertStorage formats[] = {gate, down};
   for (std::size_t i = 0; i < 2; ++i) {
-    // NVFP4 needs its per-expert F32 scale (optional for other types), MXFP8
-    // its exponents (a stray exponent tensor stays unclaimed and fails).
-    const bool nvfp4 = experts[i]->type == kNvfp4;
     const auto& f = kScaleFields[i];
     if (!b.Take(layer.*f.member, Blk(il, f.suffix), f.role, f.shape(c, false),
-                !nvfp4)) {
+                !formats[i].scale_required)) {
       return false;
     }
     const auto& m = kScaleFields[2 + i];
-    if (mxfp8 && !b.Take(layer.*m.member, Blk(il, m.suffix), m.role,
-                         m.shape(c, false))) {
+    if (formats[i].exponents_required &&
+        !b.Take(layer.*m.member, Blk(il, m.suffix), m.role,
+                m.shape(c, false))) {
       return false;
     }
   }
@@ -278,7 +279,7 @@ bool BindLayer(Binder& b, const Inkling2Config& c, std::uint32_t il,
 
 /// Loop controllers and message queries of every core layer.
 bool BindLoop(Binder& b, const Inkling2Config& c,
-              std::array<LayerWeights, Inkling2Config::kPhysLayers>& layers) {
+              std::span<LayerWeights> layers) {
   const Dims shapes[] = {{2 * c.n_embd, c.gate_rank},
                          {c.gate_rank, c.n_embd},
                          {c.gate_rank, c.n_embd}};
@@ -320,6 +321,7 @@ std::optional<Inkling2Weights> Inkling2Weights::Bind(
     if (!b.Take(w.*field.member, field.name, field.role, field.shape(c, false)))
       return std::nullopt;
   }
+  w.layers.resize(c.n_phys);
   for (std::uint32_t il = 0; il < c.n_phys; ++il) {
     if (!BindLayer(b, c, il, w.layers[il]))
       return std::nullopt;
@@ -371,15 +373,12 @@ void ForEachDenseMatrix(
 std::size_t RetypeDenseToQ8_0(Inkling2Weights& w) {
   std::size_t retyped = 0;
   ForEachDenseMatrix(w, [&](const std::string&, TensorRef& t) {
-    // Q8_0 blocks run along ne[0] (2304 or 3072, whole blocks).
-    if (!t ||
-        UploadEncodingFor(Role::kRequantizeBf16, t.type) !=
-            UploadEncoding::kQ8_0 ||
-        !core::weights::UploadedRowBytes(GgmlType::kQ8_0, t.ne[0])) {
+    const auto resident = core::weights::RequantizedBfloatRows(t.type);
+    const auto stride = core::weights::UploadedRowBytes(resident, t.ne[0]);
+    if (!t || resident == t.type || !stride)
       return;
-    }
-    t.type = GgmlType::kQ8_0;
-    t.size_bytes = core::weights::Q8_0Bytes(t.ne[1] * t.ne[2], t.ne[0]);
+    t.type = resident;
+    t.size_bytes = stride * t.ne[1] * t.ne[2];
     t.q8_from_bf16 = true;
     ++retyped;
   });
@@ -400,7 +399,8 @@ std::string Summarize(const Inkling2Weights& w) {
     ++tensors;
   });
   std::ostringstream out;
-  out << "layout inkling2_loop (24 blocks), " << tensors << " tensors\n";
+  out << "layout inkling2_loop (" << w.config.n_phys << " blocks), " << tensors
+      << " tensors\n";
   for (const auto& [type, total] : by_type) {
     out << "  " << type << ": " << total.count << " tensors, "
         << total.bytes / (1024.0 * 1024.0) << " MiB\n";

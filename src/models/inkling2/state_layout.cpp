@@ -13,6 +13,7 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
     : ring_rows_(ring_rows),
       logits_bytes_(std::size_t{c.n_vocab_text} * 4),
       vocab_(c.n_vocab_text),
+      conv_bytes_(std::size_t{c.Decoder().Visits()} * kConvBytesPerVisit),
       drafter_(drafter),
       kv_(kv),
       kvarn_(KvarnFormatOf(kv)) {
@@ -21,7 +22,7 @@ StateLayout::StateLayout(const Inkling2Config& c, std::uint32_t ring_rows,
         "inkling2: sliding-window ring smaller than a checkpoint keeps");
   AddSlot(Part::kMeta, 0, kMetaBytes, 0, kRowsPerChunk, 1, false);
   AddSlot(Part::kLogits, 0, logits_bytes_, 0, kRowsPerChunk, 1, false);
-  AddSlot(Part::kConv, 0, kConvBytes, 0, kRowsPerChunk, 1, false);
+  AddSlot(Part::kConv, 0, conv_bytes_, 0, kRowsPerChunk, 1, false);
   // Global visits: append rows. Window visits: private window state.
   const auto stream = [&](Part part, std::uint32_t visit, bool global) {
     AddSlot(part, global ? kKvRowBytes : 0, global ? 0 : kWindowStateBytes,
@@ -74,7 +75,7 @@ std::pair<cache::Rows, cache::Rows> StateLayout::RestoreRange(
 }
 
 std::size_t StateLayout::SessionBytes(std::uint32_t context) const {
-  std::size_t b = kConvBytes + (drafter_ ? kDraftFBytes : 0);
+  std::size_t b = conv_bytes_ + (drafter_ ? kDraftFBytes : 0);
   for (const auto& c : components_) {
     if (c.part == Part::kKey || c.part == Part::kValue)
       b += kKvRowBytes * (c.global ? context : ring_rows_);

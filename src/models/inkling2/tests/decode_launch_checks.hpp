@@ -23,7 +23,8 @@ inline void CheckDecodeLaunches() {
     w.gate_up = w.down = i < 20 ? fs::kPlanNvfp4 : fs::kPlanMxfp8;
     sites[i].query_mix = i != 0;
   }
-  const auto format = fs::PlanDecode(weights, fs::kPlanBF16, 2304, 1152);
+  const auto format =
+      fs::PlanDecode(weights, fs::kPlanBF16, 2304, 1152, weights.size());
   for (bool compressed : {false, true}) {
     std::set<ink::DecodeShape> layouts;
     for (int rows = 1; rows <= 17; ++rows)

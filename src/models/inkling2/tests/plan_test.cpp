@@ -58,7 +58,7 @@ std::array<fs::LayerTypes, 24> Layout(int dense, int small, int lo, int hi) {
 }
 
 fs::DecodePlan Plan(const std::array<fs::LayerTypes, 24>& t, int head) {
-  return fs::PlanDecode(t, head, 2304, 1152);
+  return fs::PlanDecode(t, head, 2304, 1152, 24);
 }
 
 // Our official conversion (and Unsloth's UD-Q8_K_XL, the same tensors): BF16
@@ -380,7 +380,7 @@ void TestNotBatchCapable() {
   }
   {  // Packed expert blocks and BF16 fragment pairs have different alignments.
     const auto plan = [&](int format, int hidden, int ff) {
-      return fs::PlanDecode(Layout(q8, bf, format, format), q8, hidden, ff);
+      return fs::PlanDecode(Layout(q8, bf, format, format), q8, hidden, ff, 24);
     };
     CHECK(plan(fs::kPlanNvfp4, 2304, 1984).batch_capable);
     CHECK(!plan(fs::kPlanNvfp4, 2304, 2016).batch_capable);
@@ -398,7 +398,7 @@ void TestNotBatchCapable() {
   }
   {  // a short layer list
     const auto t = Layout(bf, bf, fs::kPlanNvfp4, bf);
-    const auto p = fs::PlanDecode(std::span(t.data(), 23), bf, 2304, 1152);
+    const auto p = fs::PlanDecode(std::span(t.data(), 23), bf, 2304, 1152, 24);
     CHECK(!p.batch_capable);
   }
 }

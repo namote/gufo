@@ -135,6 +135,17 @@ inline constexpr DenseRegistry::Entry kDenseKernels[]{
 }  // namespace detail
 inline constexpr DenseRegistry kDenseRegistry(detail::kDenseKernels);
 
+struct ResidentProjectionRows {
+  bool packed{}, widened{};
+};
+constexpr ResidentProjectionRows BindResidentProjection(core::GgmlType format,
+                                                        unsigned out,
+                                                        unsigned in) {
+  const auto* weight = kDenseRegistry.Resolve("dense", format, {out, in});
+  return {weight && *weight == DenseWeight::kQ8,
+          weight && *weight == DenseWeight::kBfloat};
+}
+
 inline const DenseWeight* ResolveDenseWeight(
     const core::weights::TensorRef& tensor, unsigned out, unsigned in) {
   const auto format = tensor.exl3 ? std::nullopt : std::optional{tensor.type};

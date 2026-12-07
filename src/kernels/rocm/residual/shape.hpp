@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 namespace gufo::hip::residual {
+// The attention-mix launch argument carries these state pointers by value.
+inline constexpr unsigned kAttentionMixStateSlots = 8;
+constexpr bool AttentionMixStateShape(unsigned states) {
+  return states > 0 && states <= kAttentionMixStateSlots;
+}
 constexpr unsigned kBlockThreads = 256;
 constexpr unsigned kRegisterChunks = 10;
 constexpr bool HcFourLaneCombine(unsigned streams, unsigned hidden) {

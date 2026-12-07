@@ -1,11 +1,12 @@
-#include "src/models/inkling2/text/gguf_meta.hpp"
+#include "src/core/text/tokenizer_metadata.hpp"
 
-#include <gufo/ext/gguf_reader.hpp>
 #include <limits>
 #include <string_view>
 #include <variant>
 
-namespace inkling2::text {
+#include "src/core/gguf_reader.hpp"
+
+namespace gufo::core::text {
 
 namespace {
 
@@ -91,7 +92,7 @@ bool ReadTokenizerData(const gufo::core::GgufReader& reader, TokenizerData* out,
 bool ReadTokenizerDataFromGguf(const std::string& path, TokenizerData* out,
                                std::string* error) {
   std::string why;
-  // Unsized tensors (NVFP4 experts) do not matter for the metadata.
+  // The tokenizer uses header metadata and does not need tensor payloads.
   const auto reader = gufo::core::GgufReader::OpenFile(
       path, &why, {.allow_unsized_tensors = true});
   if (reader == nullptr) {
@@ -107,4 +108,4 @@ bool ReadTokenizerDataFromGguf(const std::string& path, TokenizerData* out,
   return true;
 }
 
-}  // namespace inkling2::text
+}  // namespace gufo::core::text
