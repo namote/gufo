@@ -510,6 +510,8 @@ void TestBf16Plan() {
   CHECK(fs::Bf16SupportedK(4608) && !fs::Bf16SupportedK(0));
 }
 
+constexpr DraftSpec kDraftFixture{3, 2304, 24, 8, 128, 9216, 8};
+
 /// A drafter's tensor table: every layer matrix of type `type`, then the
 /// overrides.
 std::map<std::string, DraftTensorMeta> DraftFile(
@@ -517,7 +519,7 @@ std::map<std::string, DraftTensorMeta> DraftFile(
     const std::map<std::string, std::optional<DraftTensorMeta>>& edit = {}) {
   std::map<std::string, DraftTensorMeta> f;
   for (int l = 0; l < kDraftLayers; ++l)
-    for (const auto& m : kDraftMatrices)
+    for (const auto& m : kDraftFixture.Matrices())
       f["blk." + std::to_string(l) + "." + std::string(m.suffix)] = {
           type, m.input_columns, m.output_rows};
   for (const auto& [name, meta] : edit) {
@@ -531,6 +533,7 @@ std::map<std::string, DraftTensorMeta> DraftFile(
 std::optional<DraftMatrixType> Classify(
     const std::map<std::string, DraftTensorMeta>& f, std::string* why) {
   return ClassifyDraftMatrices(
+      kDraftFixture,
       [&](std::string_view n) -> std::optional<DraftTensorMeta> {
         const auto it = f.find(std::string(n));
         if (it == f.end())
@@ -549,6 +552,34 @@ bool Has(const std::string& text, const std::string& part) {
 
 void TestDraftLayout() {
   std::string why;
+  const auto read_spec = [&](std::uint32_t width) {
+    using inkling2_test::U32Array;
+    const auto image = inkling2_test::BuildGguf(
+        {{"general.architecture", std::string("dflash")},
+         {"dflash.block_count", 3U},
+         {"dflash.embedding_length", width},
+         {"dflash.attention.head_count", 24U},
+         {"dflash.attention.head_count_kv", 8U},
+         {"dflash.feed_forward_length", 9216U},
+         {"dflash.block_size", 8U},
+         {"dflash.attention.sliding_window", 1025U},
+         {"dflash.target_layers", U32Array{{5, 23, 41, 48}}}},
+        {});
+    auto file = gufo::core::GgufReader::OpenMemory(
+        image.data(), image.size(), &why, {.allow_unsized_tensors = true});
+    if (!file)
+      throw std::runtime_error(why);
+    return ReadDraftSpec(*file, 30.0F);
+  };
+  CHECK(read_spec(2304).Matrices()[0].output_rows == 3072);
+  CHECK(read_spec(2304).Matrices()[6].input_columns == 9216);
+  try {
+    (void)read_spec(2048);
+    CHECK(false);
+  } catch (const std::runtime_error& error) {
+    CHECK(Has(error.what(), "dflash.embedding_length"));
+  }
+
   CHECK(Classify(DraftFile(GgmlType::kQ8_0), &why) == DraftMatrixType::kQ8_0);
   CHECK(Classify(DraftFile(GgmlType::kBF16), &why) == DraftMatrixType::kBF16);
   // one BF16 matrix among Q8_0 ones (and the reverse) is refused
@@ -594,7 +625,7 @@ void TestDraftLayout() {
     CHECK(reader != nullptr);
     if (reader) {
       why.clear();
-      CHECK(!ClassifyDraftMatrices(*reader, &why));
+      CHECK(!ClassifyDraftMatrices(kDraftFixture, *reader, &why));
       CHECK(Has(why, "missing tensor blk.0.attn_q.weight"));
     }
   }

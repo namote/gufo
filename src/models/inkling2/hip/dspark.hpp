@@ -9,12 +9,6 @@
 
 namespace gufo::models::inkling2::dsp {
 
-inline constexpr int kEmbd = 2304, kQ = 3072, kKV = 1024,
-                     kHead = kProposalHeadWidth, kHeads = kProposalHeads,
-                     kKvHeads = 8, kFf = 9216, kRank = 256,
-                     kJoint = 2 * kRank + 2 * kEmbd,  // 5120
-    kFeat = 4, kLayers = kDraftLayers;
-
 /// mix[n][j] (j < 4: the three layers' context inputs, then the Markov head's)
 /// = rms_norm(sum_i alpha[j][i] * feat[n][i]) * w[j]; out16 gets F16 copies of
 /// j < 3 for the projections.

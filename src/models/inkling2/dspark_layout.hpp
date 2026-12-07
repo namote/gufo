@@ -9,6 +9,7 @@
 // each Q8_0 or BF16, independently of its own matrices.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -35,17 +36,36 @@ struct DraftMatrix {
   std::uint64_t input_columns, output_rows;
   std::uint64_t elements = input_columns * output_rows;
 };
-inline constexpr DraftMatrix kDraftMatrices[] = {
-    {&DraftLayerWeights::wq, "attn_q.weight", 2304, 3072},
-    {&DraftLayerWeights::wk, "attn_k.weight", 2304, 1024},
-    {&DraftLayerWeights::wv, "attn_v.weight", 2304, 1024},
-    {&DraftLayerWeights::wo, "attn_output.weight", 3072, 2304},
-    {&DraftLayerWeights::wg, "ffn_gate.weight", 2304, 9216},
-    {&DraftLayerWeights::wu, "ffn_up.weight", 2304, 9216},
-    {&DraftLayerWeights::wd, "ffn_down.weight", 9216, 2304},
-    {&DraftLayerWeights::wk_ctx, "attn_k_ctx.weight", 2304, 1024},
-    {&DraftLayerWeights::wv_ctx, "attn_v_ctx.weight", 2304, 1024},
+struct DraftSpec {
+  unsigned layers, hidden, heads, kv_heads, head_dim, ff, block;
+  float theta{}, eps{};
+
+  [[nodiscard]] constexpr unsigned QueryWidth() const {
+    return heads * head_dim;
+  }
+  [[nodiscard]] constexpr unsigned KvWidth() const {
+    return kv_heads * head_dim;
+  }
+  [[nodiscard]] constexpr auto Matrices() const {
+    const auto q = QueryWidth(), kv = KvWidth();
+    return std::array{
+        DraftMatrix{&DraftLayerWeights::wq, "attn_q.weight", hidden, q},
+        DraftMatrix{&DraftLayerWeights::wk, "attn_k.weight", hidden, kv},
+        DraftMatrix{&DraftLayerWeights::wv, "attn_v.weight", hidden, kv},
+        DraftMatrix{&DraftLayerWeights::wo, "attn_output.weight", q, hidden},
+        DraftMatrix{&DraftLayerWeights::wg, "ffn_gate.weight", hidden, ff},
+        DraftMatrix{&DraftLayerWeights::wu, "ffn_up.weight", hidden, ff},
+        DraftMatrix{&DraftLayerWeights::wd, "ffn_down.weight", ff, hidden},
+        DraftMatrix{&DraftLayerWeights::wk_ctx, "attn_k_ctx.weight", hidden,
+                    kv},
+        DraftMatrix{&DraftLayerWeights::wv_ctx, "attn_v_ctx.weight", hidden,
+                    kv},
+    };
+  }
 };
+
+[[nodiscard]] DraftSpec ReadDraftSpec(const core::GgufReader& reader,
+                                      float target_softcap);
 
 /// What the loader knows about a tensor of the file.
 struct DraftTensorMeta {
@@ -60,9 +80,9 @@ using DraftTensorLookup =
 /// one is missing, has another size, is neither Q8_0 nor BF16, or differs
 /// from the others.
 [[nodiscard]] std::optional<DraftMatrixType> ClassifyDraftMatrices(
-    const DraftTensorLookup& find, std::string* why);
+    const DraftSpec& spec, const DraftTensorLookup& find, std::string* why);
 [[nodiscard]] std::optional<DraftMatrixType> ClassifyDraftMatrices(
-    const core::GgufReader& reader, std::string* why);
+    const DraftSpec& spec, const core::GgufReader& reader, std::string* why);
 
 /// Bytes of `n` values (n % 32 == 0) as Q8_0 blocks (2-byte scale + 32 int8).
 [[nodiscard]] constexpr std::uint64_t Q8_0Bytes(std::uint64_t n) {

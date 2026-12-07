@@ -159,9 +159,10 @@ int DraftQ8(const char* bf16_path, const char* q8_path) {
     std::fprintf(stderr, "cannot open: %s\n", error.c_str());
     return 1;
   }
+  constexpr DraftSpec spec{3, 2304, 24, 8, 128, 9216, 8};
   std::uint64_t blocks = 0, diff_blocks = 0, diff_scales = 0, max_q = 0;
-  for (int l = 0; l < kDraftLayers; ++l) {
-    for (const auto& m : kDraftMatrices) {
+  for (unsigned l = 0; l < spec.layers; ++l) {
+    for (const auto& m : spec.Matrices()) {
       const std::string name =
           "blk." + std::to_string(l) + "." + std::string(m.suffix);
       const auto* ta = a->FindTensor(name);

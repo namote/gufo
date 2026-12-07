@@ -63,9 +63,9 @@ public:
       return first <= position && position <= valid ? first : position;
     }
   };
-  static constexpr std::size_t kWindow = 1024;
+  static constexpr std::size_t kWindow = dsp::kWindow;
   /// Feature row of one token: [4][2304] floats.
-  static constexpr std::size_t kFeatureFloats = 4 * 2304;
+  static constexpr std::size_t kFeatureFloats = dsp::kFeat * dsp::kEmbd;
 
   /// `precision`: a BF16 drafter's layer matrices as stored or quantized to
   /// Q8_0 at load (draft_precision.hpp).
@@ -81,7 +81,7 @@ public:
   /// Whether the layer matrices are BF16 (the exact BF16 kernels).
   [[nodiscard]] bool bf16() const;
   /// Whether layer l keeps only a window (a ring of `ring` rows).
-  [[nodiscard]] static bool WindowLayer(int l) { return l != 1; }
+  [[nodiscard]] static bool WindowLayer(int l) { return dsp::WindowLayer(l); }
 
   /// Optional in-pass capture of a row's Markov context vector (`dst`: device
   /// [2304] floats) during Inject.

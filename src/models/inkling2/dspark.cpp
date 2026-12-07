@@ -8,17 +8,18 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/gguf_config_schema.hpp"
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/weight_upload.hpp"
 #include "src/core/speculative/draft_vocabulary.hpp"
+#include "src/core/text/block_program.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/gguf_binder.hpp"
 #include "src/families/decoder/definition.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/projection.hpp"
+#include "src/families/decoder/workspace.hpp"
 #include "src/models/inkling2/dspark_injection.hpp"
 #include "src/models/inkling2/dspark_layout.hpp"
 #include "src/models/inkling2/dspark_proposal_plan.hpp"
@@ -56,57 +57,13 @@ const GgufTensorInfo& RequireDraftTensor(core::weights::GgufBinder& binder,
                                            : error);
   return *tensor;
 }
-void ReadDraftShape(const GgufReader& file, float target_softcap, float& theta,
-                    float& eps) {
-  namespace gg = gufo::config::gguf;
-  using namespace dsp;
-  if (file.GetMetadataString("general.architecture") != "dflash")
-    throw std::runtime_error("invalid draft architecture");
-  gg::Reader draft(file, "dflash");
-  draft.Expect<unsigned>(
-      {{gufo::config::num_hidden_layers, kLayers},
-       {gufo::config::hidden_size, kEmbd},
-       {gufo::config::intermediate_size, kFf},
-       {gufo::config::num_attention_heads, kHeads},
-       {gufo::config::num_key_value_heads, kKvHeads},
-       {gg::block_size, kBlock},
-       {gufo::config::sliding_window, Drafter::kWindow + 1}});
-  for (auto field : {gufo::config::head_dim, gg::value_dim, gg::rotary_dim})
-    if (draft.Optional(field, unsigned{kHead}) != kHead)
-      throw std::runtime_error("unsupported drafter " + draft.Key(field));
-  if (draft.Has(gufo::config::max_position_embeddings))
-    draft.UInt(gufo::config::max_position_embeddings);
-  static_assert(kTargetFeatureVisits.size() == kFeat);
-  if (!std::ranges::equal(draft.Array(gg::target_layers), kTargetFeatureVisits))
-    throw std::runtime_error("unsupported drafter feature visits");
-  if (draft.Has(gg::sliding_pattern)) {
-    const auto flags = draft.Array(gg::sliding_pattern);
-    if (flags.size() != kLayers)
-      throw std::runtime_error("invalid drafter sliding window pattern");
-    for (int l = 0; l < kLayers; ++l)
-      if (flags[l] != Drafter::WindowLayer(l))
-        throw std::runtime_error("unsupported drafter sliding window pattern");
-  }
-  for (const auto [field, expected] :
-       {std::pair<gg::Field, bool>{"sample_from_anchor", false},
-        {"has_confidence_head", false},
-        {"has_markov_context", true}})
-    if (draft.Has(field) && draft.Boolean(field) != expected)
-      throw std::runtime_error("unsupported drafter " + draft.Key(field));
-  constexpr gg::Field softcap{"final_logit_softcapping", 0};
-  if (draft.Has(softcap))
-    draft.Expect<float>({{softcap, target_softcap}});
-  theta = draft.Optional(gufo::config::rope_theta, 1e6F);
-  eps = draft.Optional(gufo::config::rms_norm_eps, 1e-6F);
-  draft.CheckKeys();
-}
 }  // namespace
 
 struct Drafter::Impl {
   using Buffer = core::hip::DeviceBuffer<>;
   std::vector<Buffer> storage;
   Target target{};
-  float theta{}, eps{};
+  DraftSpec spec{};
   int head_rows{};
   std::array<DraftLayerWeights, kDraftLayers> layer{};
   const float *mask = nullptr, *out_norm = nullptr, *markov_norm = nullptr,
@@ -188,11 +145,11 @@ struct Drafter::Impl {
     using Op = core::plan::BoundLaunch;
     void embed() {
       for (int g = 0; g < S; ++g) {
-        auto offset = std::size_t(g) * B * kE;
+        const auto offset = std::size_t(g) * B * I.spec.hidden;
         dsp::Embed(s, I.target.token_embd, I.target.token_embd_type,
                    I.target.token_embd_norm, I.d_anchor + g, I.mask,
                    I.layer[0].attn_norm, I.x + offset, I.h + offset,
-                   I.h16 + offset, I.eps);
+                   I.h16 + offset, I.spec.eps);
       }
     }
     template<bool Bf>
@@ -206,13 +163,14 @@ struct Drafter::Impl {
     families::decoder::AttentionOperands attention_rows(const Op& op) const {
       const families::decoder::AttentionOperands ports{I.q, I.k, I.v, nullptr,
                                                        I.o32};
-      return ports.Rows(std::size_t(op.shape.range) * B, 3072, 1024, 0);
+      return ports.Rows(std::size_t(op.shape.range) * B, I.spec.QueryWidth(),
+                        I.spec.KvWidth(), 0);
     }
     void qk(const Op& op) {
       const auto row = attention_rows(op);
       const auto& L = I.layer[op.layer];
       dsp::QkNormRope(s, row.q, row.k, L.q_norm, L.k_norm,
-                      I.d_pos + op.shape.range, I.theta, I.eps);
+                      I.d_pos + op.shape.range, I.spec.theta, I.spec.eps);
     }
     template<bool Bf>
     void attention(const Op& op) {
@@ -235,7 +193,7 @@ struct Drafter::Impl {
       if constexpr (Bf)
         a.out = ports.out;
       else
-        a.out16 = I.o16 + row * 3072;
+        a.out16 = I.o16 + row * I.spec.QueryWidth();
       dsp::Attn(s, a, static_cast<unsigned>(req[g].pos));
     }
     template<bool Next>
@@ -245,11 +203,11 @@ struct Drafter::Impl {
           Next
               ? (l + 1 < I.layer.size() ? I.layer[l + 1].attn_norm : I.out_norm)
               : I.layer[l].ffn_norm;
-      dsp::AddNorm(s, I.x, I.y, gamma, I.h, I.h16, nrows, I.eps);
+      dsp::AddNorm(s, I.x, I.y, gamma, I.h, I.h16, nrows, I.spec.eps);
     }
     template<bool Bf>
     void swiglu() {
-      dsp::Swiglu(s, I.g, I.u, Bf ? nullptr : I.a16, nrows * 9216,
+      dsp::Swiglu(s, I.g, I.u, Bf ? nullptr : I.a16, nrows * I.spec.ff,
                   Bf ? I.a32 : nullptr);
     }
     void bf_head() {
@@ -357,13 +315,12 @@ struct Drafter::Impl {
                     depth - 1, I.d_prev + g, I.d_conf + offset);
     }
   };
-  using ProposalPass = std::vector<core::plan::BoundLaunch>;
-  std::array<ProposalPass, dsp::kHeadSessions> blocks;
+  std::array<core::plan::BlockProgram, dsp::kHeadSessions> blocks;
 
   void PrepareProposal() {
     using F = Proposal;
     using core::plan::FamilyKernel;
-    core::plan::KernelTable kernels{
+    core::plan::BlockTable kernels{
         {"embed", FamilyKernel<&F::embed>},
         {"qk_rope", FamilyKernel<&F::qk>},
         {"attn_f32", FamilyKernel<&F::attention<true>>},
@@ -384,23 +341,29 @@ struct Drafter::Impl {
       kernels.emplace(name, FamilyKernel<&F::project<true>>);
     for (auto name : {"qkv_q8", "out_q8", "gate_q8", "down_q8"})
       kernels.emplace(name, FamilyKernel<&F::project<false>>);
-    for (std::size_t i = 0; i < layer.size(); ++i) {
+    const int query = spec.QueryWidth(), kv = spec.KvWidth();
+    const int hidden = spec.hidden, intermediate = spec.ff;
+    for (unsigned i = 0; i < spec.layers; ++i) {
       const auto& l = layer[i];
-      auto bind = [&](dsp::Projection r, ProjectionGroup group) {
-        proposal_groups[i][static_cast<unsigned>(r)] = group;
-      };
-      bind(dsp::Projection::Qkv,
-           {{l.wq, l.wk, l.wv}, {3072, 1024, 1024}, {q, k, v}, 3, kE, h, h16});
-      bind(dsp::Projection::AttentionOut,
-           {{l.wo}, {kE}, {y}, 1, 3072, o32, o16});
-      bind(dsp::Projection::GateUp,
-           {{l.wg, l.wu}, {9216, 9216}, {g, u}, 2, kE, h, h16});
-      bind(dsp::Projection::Down, {{l.wd}, {kE}, {y}, 1, 9216, a32, a16});
+      proposal_groups[i] = {{
+          {{l.wq, l.wk, l.wv}, {query, kv, kv}, {q, k, v}, 3, hidden, h, h16},
+          {{l.wo}, {hidden}, {y}, 1, query, o32, o16},
+          {{l.wg, l.wu},
+           {intermediate, intermediate},
+           {g, u},
+           2,
+           hidden,
+           h,
+           h16},
+          {{l.wd}, {hidden}, {y}, 1, intermediate, a32, a16},
+      }};
     }
     for (unsigned n = 0; n < blocks.size(); ++n)
-      blocks[n] = BuildPlan(dsp::ProposalBlock(n + 1, layer.size(), bf16,
-                                               head_bf16, proposal_capacity),
-                            kernels);
+      blocks[n] = core::plan::BlockProgram(
+          {dsp::ProposalBlock(n + 1, spec.layers, bf16, head_bf16,
+                              proposal_capacity),
+           {}},
+          kernels);
   }
 
   /// y_i = W_i x for the BF16 layer matrices (rows of k values), `rows`
@@ -423,6 +386,8 @@ struct Drafter::Impl {
     int m;
     std::span<const InjectCapture> captures{};
     int done{};
+    unsigned Hidden() const { return e.spec.hidden; }
+    unsigned Features() const { return e.spec.layers + 1; }
     template<class F>
     void each(F visit) {
       int off = 0;
@@ -435,25 +400,25 @@ struct Drafter::Impl {
     }
     void mix() {
       each([&](const Rows& r, int off) {
-        dsp::MixArgs ma{};
-        ma.feat = r.feats;
+        dsp::MixArgs ma{.feat = r.feats,
+                        .out = e.mix + std::size_t(off) * Features() * Hidden(),
+                        .out16 = e.mix16 + std::size_t(off) * Hidden(),
+                        .n = r.n,
+                        .eps = e.spec.eps,
+                        .ld16 = m};
         std::memcpy(ma.alpha, e.alpha, sizeof ma.alpha);
-        for (int l = 0; l < 3; ++l)
+        for (unsigned l = 0; l < e.spec.layers; ++l)
           ma.w[l] = e.layer[l].ctx_norm;
-        ma.w[3] = e.markov_norm;
-        ma.out = e.mix + static_cast<std::size_t>(off) * 4 * kE;
-        ma.out16 = e.mix16 + static_cast<std::size_t>(off) * kE;
-        ma.n = r.n;
-        ma.ld16 = m;
-        ma.eps = e.eps;
+        ma.w[e.spec.layers] = e.markov_norm;
         dsp::Mix(s, ma);
       });
     }
     void SaveMarkovFeature(float* destination, size_t row) const {
-      const size_t mix_row = row * dsp::kFeat + dsp::kLayers;
-      Check(hipMemcpyAsync(destination, e.mix + mix_row * kE,
-                           kE * sizeof(float), hipMemcpyDeviceToDevice, s),
-            "save draft feature");
+      const auto offset = (row * Features() + e.spec.layers) * Hidden();
+      Check(
+          hipMemcpyAsync(destination, e.mix + offset, Hidden() * sizeof(float),
+                         hipMemcpyDeviceToDevice, s),
+          "save draft feature");
     }
     void checkpoint() {
       for (const auto& cap : captures)
@@ -464,40 +429,41 @@ struct Drafter::Impl {
     void kv(const core::plan::BoundLaunch& op) {
       const auto l = op.layer;
       const void* w[]{e.layer[l].wk_ctx, e.layer[l].wv_ctx};
-      const int sizes[]{1024, 1024};
-      float* y[]{e.ikv, e.ikv + static_cast<std::size_t>(m) * 1024};
+      const int width = e.spec.KvWidth();
+      const int sizes[]{width, width};
+      float* y[]{e.ikv, e.ikv + std::size_t(m) * width};
       if constexpr (Bf)
-        e.Bf16(s, 2, w, sizes, y, kE, e.mix + l * kE, 4 * kE, m);
+        e.Bf16(s, 2, w, sizes, y, Hidden(), e.mix + l * Hidden(),
+               Features() * Hidden(), m);
       else
-        dsp::Gemv8N(s, 2, w, sizes, kE,
-                    e.mix16 + static_cast<std::size_t>(l) * m * kE, y, m, e.qa,
-                    e.qs);
+        dsp::Gemv8N(s, 2, w, sizes, Hidden(),
+                    e.mix16 + std::size_t(l) * m * Hidden(), y, m, e.qa, e.qs);
     }
     template<bool Value>
     void dense(const core::plan::BoundLaunch& op) {
       const auto& layer = e.layer[op.layer];
-      dsp::ProjectContext(s, Value ? layer.wv_ctx : layer.wk_ctx,
-                          e.mix16 + size_t(op.layer) * m * kE,
-                          e.ikv + (Value ? size_t(m) * dsp::kKV : 0), m);
+      dsp::ProjectContext(
+          s, Value ? layer.wv_ctx : layer.wk_ctx,
+          e.mix16 + std::size_t(op.layer) * m * Hidden(),
+          e.ikv + (Value ? std::size_t(m) * e.spec.KvWidth() : 0), m);
     }
     void store(const core::plan::BoundLaunch& op) {
       const auto l = op.layer;
       each([&](const Rows& r, int off) {
-        State& st = *r.st;
-        dsp::KvStoreArgs ka{};
-        ka.k = e.ikv + static_cast<std::size_t>(off) * 1024;
-        ka.v = e.ikv + static_cast<std::size_t>(m) * 1024 +
-               static_cast<std::size_t>(off) * 1024;
-        ka.ldk = ka.ldv = 1024;
-        ka.knorm = e.layer[l].k_ctx_norm;
-        ka.kc = static_cast<_Float16*>(st.k[l]);
-        ka.vc = static_cast<_Float16*>(st.v[l]);
-        ka.cap = static_cast<int>(st.cap[l]);
-        ka.pos0 = static_cast<int>(r.pos0);
-        ka.n = r.n;
-        ka.theta = e.theta;
-        ka.eps = e.eps;
-        dsp::KvStore(s, ka);
+        const int width = e.spec.KvWidth();
+        const auto& state = *r.st;
+        dsp::KvStore(s, {.k = e.ikv + std::size_t(off) * width,
+                         .v = e.ikv + std::size_t(m + off) * width,
+                         .ldk = width,
+                         .ldv = width,
+                         .knorm = e.layer[l].k_ctx_norm,
+                         .kc = static_cast<_Float16*>(state.k[l]),
+                         .vc = static_cast<_Float16*>(state.v[l]),
+                         .cap = static_cast<int>(state.cap[l]),
+                         .pos0 = static_cast<int>(r.pos0),
+                         .n = r.n,
+                         .theta = e.spec.theta,
+                         .eps = e.spec.eps});
       });
     }
     void finish() {
@@ -510,11 +476,11 @@ struct Drafter::Impl {
       });
     }
   };
-  std::array<std::vector<core::plan::BoundLaunch>, 2> injection;
+  std::array<core::plan::BlockProgram, 2> injection;
   void PrepareInjection() {
     using namespace core::plan;
     using F = Injection;
-    static const KernelTable kernels{
+    static const BlockTable kernels{
         {"Mix", FamilyKernel<&F::mix>},
         {"Checkpoint", FamilyKernel<&F::checkpoint>},
         {"KVbf16", FamilyKernel<&F::kv<true>>},
@@ -524,40 +490,46 @@ struct Drafter::Impl {
         {"Store", FamilyKernel<&F::store>},
         {"Markov", FamilyKernel<&F::finish>}};
     for (unsigned batched = 0; batched < injection.size(); ++batched)
-      injection[batched] = BuildPlan(InjectionList(bf16, batched), kernels);
+      injection[batched] = BlockProgram(
+          {InjectionList(spec.layers, bf16, batched), {}}, kernels);
+  }
+  void SubmitContext(hipStream_t stream, std::span<const Rows> rows, int count,
+                     bool batched, std::span<const InjectCapture> captures = {},
+                     int first = 0) {
+    Injection context{*this, stream, rows, count, captures, first};
+    if (!core::plan::ExecutePlan(injection[batched].launches(), &context))
+      throw std::runtime_error("draft context submission failed");
   }
   void AllocateScratch() {
     using namespace dsp;
     const size_t lanes = kHeadSessions, rows = lanes * kBlock;
-    x = Reserve<float>(rows * kE);
-    h = Reserve<float>(rows * kE);
-    h16 = Reserve<_Float16>(rows * kE);
-    q = Reserve<float>(rows * kQ);
-    k = Reserve<float>(rows * kKV);
-    v = Reserve<float>(rows * kKV);
-    y = Reserve<float>(rows * kE);
-    g = Reserve<float>(rows * kFf);
-    u = Reserve<float>(rows * kFf);
-    o16 = Reserve<_Float16>(rows * kQ);
-    a16 = Reserve<_Float16>(rows * kFf);
+    using families::decoder::Workspace;
+    const auto allocate = [&](std::size_t bytes) {
+      return Reserve<std::byte>(bytes);
+    };
+    Workspace block(rows, allocate);
+    block.Rows(spec.hidden, x, h, h16, y);
+    block.Rows(spec.QueryWidth(), q, o16);
+    block.Rows(spec.KvWidth(), k, v);
+    block.Rows(spec.ff, g, u, a16);
     if (bf16) {
-      o32 = Reserve<float>(rows * kQ);
-      a32 = Reserve<float>(rows * kFf);
+      block(o32, spec.QueryWidth());
+      block(a32, spec.ff);
     }
-    base = Reserve<float>(rows * head_rows);
-    logits = Reserve<float>(lanes * head_rows);
-    state = Reserve<float>(lanes * kRank);
-    joint = Reserve<float>(lanes * 4 * kRank);
-    ws = Reserve<float>(lanes * (3 * 128 + 1));
-    wsa = Reserve<float>(kProposalAttention.ScratchFloats());
-    qa = Reserve<int8_t>(rows * kFf);
-    qs = Reserve<float>(rows * (kFf / 32));
-    mix = Reserve<float>(size_t(kMaxInject) * kFeat * kE);
-    mix16 = Reserve<_Float16>(size_t(kMaxInject) * kLayers * kE);
-    ikv = Reserve<float>(size_t(kMaxInject) * 2 * kKV);
-    d_anchor = Reserve<int>(lanes);
-    d_prev = Reserve<int>(lanes);
-    d_pos = Reserve<int>(lanes);
+    block(base, head_rows);
+    block(qa, spec.ff);
+    block(qs, spec.ff / 32);
+    block.Elements(wsa, kProposalAttention.ScratchFloats());
+    Workspace per_lane(lanes, allocate);
+    per_lane(logits, head_rows);
+    per_lane(state, kRank);
+    per_lane(joint, 4 * kRank);
+    per_lane(ws, 3 * 128 + 1);
+    per_lane.Rows(1, d_anchor, d_prev, d_pos);
+    Workspace context(kMaxInject, allocate);
+    context(mix, kFeat * spec.hidden);
+    context(mix16, spec.layers * spec.hidden);
+    context(ikv, 2 * spec.KvWidth());
     Check(host_pinned.Allocate(&h_in, 2 * lanes * sizeof(int)),
           "pinned anchor positions");
     const size_t slots = lanes * proposal_capacity;
@@ -630,7 +602,7 @@ struct Drafter::Impl {
   size_t Load(const GgufReader& file, DraftPrecision precision) {
     using namespace dsp;
     std::string error;
-    ReadDraftShape(file, target.softcap, theta, eps);
+    spec = ReadDraftSpec(file, target.softcap);
     if (target.vocab <= 0 || !target.token_embd || !target.output ||
         !target.token_embd_norm)
       throw std::invalid_argument("empty drafter target");
@@ -638,7 +610,7 @@ struct Drafter::Impl {
                               static_cast<GgmlType>(target.output_type),
                               &error))
       throw std::runtime_error(error);
-    const auto format = ClassifyDraftMatrices(file, &error);
+    const auto format = ClassifyDraftMatrices(spec, file, &error);
     if (!format)
       throw std::runtime_error(error);
     const auto stored = *format;
@@ -682,37 +654,37 @@ struct Drafter::Impl {
                                          rows * columns, columns);
       return static_cast<const uint16_t*>(place(t, t.type, rows, columns));
     };
-    constexpr families::decoder::Definition<families::decoder::Residual::Add,
-                                            families::decoder::Block::Dense>
-        graph{{kDraftLayers, 1}};
+    const families::decoder::Definition<families::decoder::Residual::Add,
+                                        families::decoder::Block::Dense>
+        graph{{spec.layers, 1}};
     for (const auto [physical, slot] : graph.Slots()) {
       const auto prefix = "blk." + std::to_string(physical) + ".";
       auto& dest = layer[slot];
-      dest.attn_norm = f32(prefix + "attn_norm.weight", kE);
-      dest.ffn_norm = f32(prefix + "ffn_norm.weight", kE);
-      dest.ctx_norm = f32(prefix + "ctx_norm.weight", kE);
-      dest.q_norm = f32(prefix + "attn_q_norm.weight", kHead);
-      dest.k_norm = f32(prefix + "attn_k_norm.weight", kHead);
-      dest.k_ctx_norm = f32(prefix + "attn_k_ctx_norm.weight", kHead);
-      for (const auto& spec : kDraftMatrices) {
-        const auto& t =
-            RequireDraftTensor(binder, error, prefix + std::string(spec.suffix),
-                               stored, spec.elements, spec.input_columns);
-        dest.*spec.member =
-            place(t, resident, spec.output_rows, spec.input_columns);
+      dest.attn_norm = f32(prefix + "attn_norm.weight", spec.hidden);
+      dest.ffn_norm = f32(prefix + "ffn_norm.weight", spec.hidden);
+      dest.ctx_norm = f32(prefix + "ctx_norm.weight", spec.hidden);
+      dest.q_norm = f32(prefix + "attn_q_norm.weight", spec.head_dim);
+      dest.k_norm = f32(prefix + "attn_k_norm.weight", spec.head_dim);
+      dest.k_ctx_norm = f32(prefix + "attn_k_ctx_norm.weight", spec.head_dim);
+      for (const auto& matrix : spec.Matrices()) {
+        const auto& t = RequireDraftTensor(
+            binder, error, prefix + std::string(matrix.suffix), stored,
+            matrix.elements, matrix.input_columns);
+        dest.*matrix.member =
+            place(t, resident, matrix.output_rows, matrix.input_columns);
       }
     }
     // The checkpoint has one mask vector; the container repeats it per slot.
     const auto& masks =
         RequireDraftTensor(binder, error, "mask_embd.weight", GgmlType::kF32,
-                           size_t(kBlock - 1) * kE, kE);
+                           size_t(spec.block - 1) * spec.hidden, spec.hidden);
     const auto* mask_rows = static_cast<const uint32_t*>(masks.data);
-    if (!std::equal(mask_rows + kE, mask_rows + masks.ElementCount(),
+    if (!std::equal(mask_rows + spec.hidden, mask_rows + masks.ElementCount(),
                     mask_rows))
       throw std::runtime_error("inconsistent repeated draft mask");
-    mask = static_cast<const float*>(place(masks, masks.type, 1, kE));
-    out_norm = f32("output_norm.weight", kE);
-    markov_norm = f32("markov_ctx_norm.weight", kE);
+    mask = static_cast<const float*>(place(masks, masks.type, 1, spec.hidden));
+    out_norm = f32("output_norm.weight", spec.hidden);
+    markov_norm = f32("markov_ctx_norm.weight", spec.hidden);
     bj = f32("joint_proj.bias", 3 * kRank);
     wj = bf("joint_proj.weight", 3 * kRank, kJoint);
     w1 = bf("markov_w1.weight", target.vocab, kRank);
@@ -775,8 +747,7 @@ void Drafter::Inject(hipStream_t s, State& st, const float* feats,
     const int m = std::min(n - done, Impl::kMaxInject);
     const Rows row{&st, feats + static_cast<std::size_t>(done) * kFeatureFloats,
                    pos0 + done, m};
-    Impl::Injection frame{*impl_, s, {&row, 1}, m, captures, done};
-    core::plan::ExecutePlan(impl_->injection[0], &frame);
+    impl_->SubmitContext(s, {&row, 1}, m, false, captures, done);
   }
 }
 void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
@@ -798,18 +769,15 @@ void Drafter::InjectRows(hipStream_t s, std::span<const Rows> rows) {
       count += add;
       ++lanes;
     }
-    if (count) {
-      Impl::Injection frame{*impl_, s, rows.first(lanes), count};
-      core::plan::ExecutePlan(impl_->injection[1], &frame);
-    }
+    if (count)
+      impl_->SubmitContext(s, rows.first(lanes), count, true);
     rows = rows.subspan(lanes);
   }
 }
 
 void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
   Impl& I = *impl_;
-  const int S = static_cast<int>(req.size());
-  if (S < 1 || S > dsp::kHeadSessions)
+  if (req.empty() || req.size() > I.blocks.size())
     throw std::runtime_error("inkling2 dspark: bad proposal batch");
   Impl::Proposal pass{I, s, req, head_delta_};
   dsp::ProposeDspark(
@@ -822,25 +790,23 @@ void Drafter::ProposeBatch(hipStream_t s, std::span<Request> req) {
         I.h_in[dsp::kHeadSessions + g] = static_cast<int>(lane.pos);
       },
       [&] {
-        Check(
-            hipMemcpyAsync(I.d_anchor, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
-            "anchor");
-        Check(hipMemcpyAsync(I.d_pos, I.h_in + dsp::kHeadSessions, 4 * S,
-                             hipMemcpyHostToDevice, s),
-              "pos");
-        Check(hipMemcpyAsync(I.d_prev, I.h_in, 4 * S, hipMemcpyHostToDevice, s),
-              "prev");
-        core::plan::ExecutePlan(I.blocks[S - 1], &pass);
+        const std::array inputs{I.d_anchor, I.d_pos, I.d_prev};
+        const int* src[]{I.h_in, I.h_in + I.blocks.size(), I.h_in};
+        for (std::size_t i = 0; i < inputs.size(); ++i)
+          Check(hipMemcpyAsync(inputs[i], src[i], req.size() * sizeof(int),
+                               hipMemcpyHostToDevice, s),
+                "stage proposal inputs");
+        core::plan::ExecutePlan(I.blocks[req.size() - 1].launches(), &pass);
       },
-      [&](unsigned g, std::size_t d) {
-        Check(hipMemcpyAsync(I.h_tokens + g * I.proposal_capacity,
-                             I.d_tokens + g * I.proposal_capacity, d * 4,
-                             hipMemcpyDeviceToHost, s),
-              "drafts");
-        Check(hipMemcpyAsync(I.h_conf + g * I.proposal_capacity,
-                             I.d_conf + g * I.proposal_capacity, d * 4,
-                             hipMemcpyDeviceToHost, s),
-              "confidence");
+      [&](unsigned lane, std::size_t count) {
+        const auto base = std::size_t(lane) * I.proposal_capacity;
+        const auto read = [&]<class T>(T* host, const T* device) {
+          Check(hipMemcpyAsync(host + base, device + base, count * sizeof(T),
+                               hipMemcpyDeviceToHost, s),
+                "read proposal results");
+        };
+        read(I.h_tokens, I.d_tokens);
+        read(I.h_conf, I.d_conf);
       },
       [&] { Check(hipStreamSynchronize(s), "propose sync"); }, I.h_tokens,
       I.h_conf);

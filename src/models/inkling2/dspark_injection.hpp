@@ -3,7 +3,8 @@
 #include "src/core/text/launch_plan.hpp"
 
 namespace gufo::models::inkling2 {
-inline core::plan::LaunchList InjectionList(bool bf16, bool batched) {
+inline core::plan::LaunchList InjectionList(unsigned layers, bool bf16,
+                                            bool batched) {
   using namespace core::plan;
   const Buffer features{"target_features"}, mix{"mix"}, key{"key"},
       value{"value"}, cache{"context"};
@@ -12,7 +13,7 @@ inline core::plan::LaunchList InjectionList(bool bf16, bool batched) {
   graph.Add("Mix", {features}, {mix});
   if (!batched)
     graph.Add("Checkpoint", {mix}, {});
-  for (unsigned l = 0; l < 3; ++l) {
+  for (unsigned l = 0; l < layers; ++l) {
     if (bf16 || batched)
       graph.Add(bf16 ? "KVbf16" : "KVq8", {mix}, {key, value}, l);
     else {

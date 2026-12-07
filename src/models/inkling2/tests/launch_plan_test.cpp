@@ -283,7 +283,7 @@ int main() {
         expected.emplace_back("Store"_op);
       }
       expected.emplace_back("Markov"_op);
-      CheckOrder(ink::InjectionList(bf, batch), expected);
+      CheckOrder(ink::InjectionList(3, bf, batch), expected);
     }
     CheckOrder(ink::AdaptedExpertList(bf, true, true),
                {bf ? "Group"_op : "Sort"_op, bf ? "BfGate"_op : "Gate"_op,

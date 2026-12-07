@@ -45,9 +45,19 @@ void ProposeDspark(std::span<Lane> lanes, int capacity, Prepare prepare,
   }
   if (!active)
     return;
-  submit();
-  for (unsigned g = 0; g < lanes.size(); ++g)
-    read(g, lanes[g].done);
+  try {
+    submit();
+    for (unsigned g = 0; g < lanes.size(); ++g)
+      read(g, lanes[g].done);
+  } catch (...) {
+    // The submitter may have queued reads or writes into this request's
+    // staging before reporting a failure.
+    try {
+      finish();
+    } catch (...) {
+    }
+    throw;
+  }
   finish();
   for (unsigned g = 0; g < lanes.size(); ++g) {
     auto& lane = lanes[g];

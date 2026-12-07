@@ -141,6 +141,9 @@ layer's tensor roles, including the companions of block-scaled weights.
 The draft loader and vision sidecar use the same tensor binder and visit
 definition. The vision projector binds its output width to the target
 embedding rows before publishing the loaded sidecar.
+The draft manifest binds the native checkpoint axes to its matrix roles and
+qualifies the resident kernel shapes. Context injection and proposal blocks
+bind their row workspaces and launches from that layout.
 
 ## 3. Plan and execute
 

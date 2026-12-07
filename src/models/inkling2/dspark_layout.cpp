@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <thread>
 
+#include "src/core/gguf_config_schema.hpp"
 #include "src/core/weights/encoding.hpp"
 
 namespace gufo::models::inkling2 {
@@ -21,11 +22,65 @@ bool Fail(std::string* why, std::string message) {
 
 }  // namespace
 
+DraftSpec ReadDraftSpec(const core::GgufReader& file, float target_softcap) {
+  namespace gg = gufo::config::gguf;
+  namespace fields = gufo::config;
+  using namespace dsp;
+  if (file.GetMetadataString("general.architecture") != "dflash")
+    throw std::runtime_error("invalid draft architecture");
+  gg::Reader cfg(file, "dflash");
+  const auto dimension = [&](gg::Field field, unsigned supported) {
+    const unsigned value = cfg.UInt(field);
+    if (value != supported)
+      throw std::runtime_error("unsupported kernel shape for " +
+                               cfg.Key(field));
+    return value;
+  };
+  DraftSpec spec{dimension(fields::num_hidden_layers, kLayers),
+                 dimension(fields::hidden_size, kEmbd),
+                 dimension(fields::num_attention_heads, kHeads),
+                 dimension(fields::num_key_value_heads, kKvHeads),
+                 cfg.Optional(fields::head_dim, unsigned(kHead)),
+                 dimension(fields::intermediate_size, kFf),
+                 dimension(gg::block_size, kBlock)};
+  if (spec.head_dim != kHead ||
+      cfg.Optional(gg::value_dim, unsigned(kHead)) != kHead ||
+      cfg.Optional(gg::rotary_dim, unsigned(kHead)) != kHead)
+    throw std::runtime_error("unsupported drafter head shape");
+  dimension(fields::sliding_window, kWindow + 1);
+  if (cfg.Has(fields::max_position_embeddings))
+    cfg.UInt(fields::max_position_embeddings);
+  if (!std::ranges::equal(cfg.Array(gg::target_layers), kTargetFeatureVisits))
+    throw std::runtime_error("unsupported drafter feature visits");
+  const auto pattern = cfg.Array(gg::sliding_pattern, false);
+  if (cfg.Has(gg::sliding_pattern)) {
+    if (pattern.size() != spec.layers)
+      throw std::runtime_error("invalid drafter sliding window pattern");
+    for (unsigned layer = 0; layer < spec.layers; ++layer)
+      if (pattern[layer] != WindowLayer(layer))
+        throw std::runtime_error("unsupported drafter sliding window pattern");
+  }
+  for (const auto [field, expected] :
+       {std::pair<gg::Field, bool>{"sample_from_anchor", false},
+        {"has_confidence_head", false},
+        {"has_markov_context", true}})
+    if (cfg.Has(field) && cfg.Boolean(field) != expected)
+      throw std::runtime_error("unsupported drafter " + cfg.Key(field));
+  constexpr gg::Field softcap{"final_logit_softcapping", 0};
+  if (cfg.Has(softcap))
+    cfg.Expect<float>({{softcap, target_softcap}});
+  spec.theta = cfg.Optional(fields::rope_theta, 1e6F);
+  spec.eps = cfg.Optional(fields::rms_norm_eps, 1e-6F);
+  cfg.CheckKeys();
+  return spec;
+}
+
 std::optional<DraftMatrixType> ClassifyDraftMatrices(
-    const DraftTensorLookup& find, std::string* why) {
+    const DraftSpec& spec, const DraftTensorLookup& find, std::string* why) {
   std::optional<core::GgmlType> common;
-  for (int l = 0; l < kDraftLayers; ++l) {
-    for (const auto& m : kDraftMatrices) {
+  const auto matrices = spec.Matrices();
+  for (unsigned l = 0; l < spec.layers; ++l) {
+    for (const auto& m : matrices) {
       const std::string name =
           "blk." + std::to_string(l) + "." + std::string(m.suffix);
       const auto t = find(name);
@@ -58,8 +113,9 @@ std::optional<DraftMatrixType> ClassifyDraftMatrices(
 }
 
 std::optional<DraftMatrixType> ClassifyDraftMatrices(
-    const core::GgufReader& reader, std::string* why) {
+    const DraftSpec& spec, const core::GgufReader& reader, std::string* why) {
   return ClassifyDraftMatrices(
+      spec,
       [&](std::string_view name) -> std::optional<DraftTensorMeta> {
         const auto* t = reader.FindTensor(name);
         if (t == nullptr)
