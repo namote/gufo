@@ -127,6 +127,26 @@ double Cosine(std::span<const float> left, std::span<const float> right) {
   return dot / std::sqrt(left_norm * right_norm);
 }
 
+void TestWidePcm() {
+  // Two mono PCM24 samples, −0.5 and +0.5, at 16 kHz.
+  static constexpr char wav[] =
+      "RIFF\x2a\0\0\0WAVEfmt \x10\0\0\0\1\0\1\0"
+      "\x80\x3e\0\0\x80\xbb\0\0\3\0\x18\0"
+      "data\6\0\0\0\0\0\xc0\0\0\x40";
+  const auto bytes = std::as_bytes(std::span(wav).first(sizeof(wav) - 1));
+  qwen3_asr::AudioBuffer decoded;
+  std::string error;
+  Check(qwen3_asr::DecodeWav(bytes, &decoded, &error), "ASR accepts PCM24 WAV");
+  Check(decoded.sample_rate == 16000 && decoded.channels == 1 &&
+            decoded.samples == std::vector{-0.5F, 0.5F},
+        "ASR preserves PCM24 sign and scale");
+  Check(
+      !gufo::media::DecodeReferenceWav(bytes, &decoded, &error) &&
+          decoded.samples.empty() &&
+          error == "speech synthesis supports PCM16 or float32 interleaved WAV",
+      "speech reference input retains its narrower PCM contract");
+}
+
 void TestImpulse() {
   using namespace qwen3_asr;
   std::vector<float> waveform(320);
@@ -158,6 +178,7 @@ void TestImpulse() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "--impulse") {
+    TestWidePcm();
     TestImpulse();
     std::cout << "PASS qwen3_asr_audio_impulse_test\n";
     return 0;

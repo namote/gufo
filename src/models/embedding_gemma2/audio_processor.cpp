@@ -7,7 +7,7 @@
 #include <numbers>
 #include <stdexcept>
 
-#include "src/kernels/rocm/audio/spectrum.hpp"
+#include "src/families/audio/spectrum.hpp"
 
 namespace gufo::models::embedding_gemma2 {
 

@@ -5,7 +5,7 @@
 #include <complex>
 #include <stdexcept>
 
-#include "src/kernels/rocm/audio/spectrum.hpp"
+#include "src/families/audio/spectrum.hpp"
 
 namespace gufo::models::qwen3_tts {
 namespace {
@@ -44,11 +44,9 @@ SpeakerFeatures ComputeSpeakerFeatures(const AudioBuffer& audio) {
   result.values.resize(frames * kSpeakerMelBins);
   for (std::size_t frame = 0; frame < frames; ++frame) {
     for (std::size_t mel = 0; mel < kSpeakerMelBins; ++mel) {
-      long double sum = 0.0;
-      for (std::size_t bin = 0; bin < kFrequencyBins; ++bin) {
-        sum += static_cast<long double>(filter[bin * kSpeakerMelBins + mel]) *
-               magnitude[bin * frames + frame];
-      }
+      const auto sum = audio::ProjectMelBand<long double>(
+          filter.data() + mel, kSpeakerMelBins, magnitude.data() + frame,
+          frames, kFrequencyBins);
       result.values[frame * kSpeakerMelBins + mel] =
           std::log(std::max(static_cast<float>(sum), 1.0e-5F));
     }

@@ -17,6 +17,23 @@ struct AudioBuffer {
   std::vector<float> samples;
 };
 
+struct WavInput {
+  std::uint32_t maximum_seconds;
+  bool allow_wide_pcm;
+  const char* null_output;
+  const char* invalid_header;
+  const char* truncated;
+  const char* invalid_format_chunk;
+  const char* unsupported_format;
+  const char* unsupported_samples;
+  const char* too_long;
+  const char* nonfinite_samples;
+};
+
+[[nodiscard]] bool DecodeWav(std::span<const std::byte> bytes,
+                             const WavInput& input, AudioBuffer* output,
+                             std::string* error = nullptr);
+
 [[nodiscard]] bool DecodeBase64Wav(std::string_view encoded,
                                    AudioBuffer* output,
                                    std::string* error = nullptr);

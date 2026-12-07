@@ -128,4 +128,16 @@ std::vector<Stored> MelFilters(std::size_t bins, std::size_t bands,
   }
   return result;
 }
+
+// Project a single frame into one band in ascending frequency order.
+template<class Sum, class Weight, class Value>
+Sum ProjectMelBand(const Weight* filter, std::size_t filter_stride,
+                   const Value* spectrum, std::size_t spectrum_stride,
+                   std::size_t bins) {
+  Sum sum{};
+  for (std::size_t bin = 0; bin < bins; ++bin)
+    sum += static_cast<Sum>(filter[bin * filter_stride]) *
+           spectrum[bin * spectrum_stride];
+  return sum;
+}
 }  // namespace gufo::audio

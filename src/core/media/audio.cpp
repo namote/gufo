@@ -21,10 +21,23 @@ namespace {
 constexpr std::size_t kMaximumEncodedBytes = 12U << 20U;
 constexpr std::uint32_t kMaximumChannels = 8;
 constexpr std::uint32_t kMaximumSampleRate = 192000;
-constexpr std::uint64_t kMaximumFrames = 30ULL * kMaximumSampleRate;
 constexpr std::int64_t kResamplerRadius = 24;
 constexpr std::size_t kResamplerTaps =
     2U * static_cast<std::size_t>(kResamplerRadius);
+
+constexpr WavInput kReferenceWav{
+    .maximum_seconds = 30,
+    .allow_wide_pcm = false,
+    .null_output = "speech reference audio output must not be null",
+    .invalid_header = "speech reference audio must be a RIFF WAV",
+    .truncated = "speech reference WAV is truncated",
+    .invalid_format_chunk = "speech reference WAV fmt is invalid",
+    .unsupported_format = "speech reference WAV format is unsupported",
+    .unsupported_samples =
+        "speech synthesis supports PCM16 or float32 interleaved WAV",
+    .too_long = "speech reference WAV must be at most 30 seconds",
+    .nonfinite_samples = "speech reference WAV contains non-finite samples",
+};
 
 struct ResamplerPhase {
   std::array<double, kResamplerTaps> weights{};
@@ -132,11 +145,13 @@ std::vector<std::byte> DecodeBase64(std::string_view encoded) {
   return output;
 }
 
-AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
-  if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes,
+                           const WavInput& input) {
+  if (bytes.size() < 44U || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
       std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-    throw std::invalid_argument("speech reference audio must be a RIFF WAV");
+    throw std::invalid_argument(input.invalid_header);
   }
+
   std::uint16_t format = 0;
   std::uint16_t channels = 0;
   std::uint32_t sample_rate = 0;
@@ -147,11 +162,11 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
     const std::uint32_t chunk_size = ReadU32(bytes, offset + 4);
     const std::size_t data_offset = offset + 8;
     if (chunk_size > bytes.size() - data_offset) {
-      throw std::invalid_argument("speech reference WAV is truncated");
+      throw std::invalid_argument(input.truncated);
     }
     if (std::memcmp(bytes.data() + offset, "fmt ", 4) == 0) {
-      if (chunk_size < 16) {
-        throw std::invalid_argument("speech reference WAV fmt is invalid");
+      if (chunk_size < 16U) {
+        throw std::invalid_argument(input.invalid_format_chunk);
       }
       format = ReadU16(bytes, data_offset);
       channels = ReadU16(bytes, data_offset + 2);
@@ -161,29 +176,33 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
     } else if (std::memcmp(bytes.data() + offset, "data", 4) == 0) {
       data = bytes.subspan(data_offset, chunk_size);
     }
-    const std::size_t padded = chunk_size + (chunk_size & 1U);
-    if (padded > bytes.size() - data_offset) {
+    const std::size_t padded_size = chunk_size + (chunk_size & 1U);
+    if (padded_size > bytes.size() - data_offset) {
       break;
     }
-    offset = data_offset + padded;
+    offset = data_offset + padded_size;
   }
-  if ((format != 1 && format != 3) || channels == 0 ||
-      channels > kMaximumChannels || sample_rate == 0 ||
+
+  if ((format != 1U && format != 3U) || channels == 0U ||
+      channels > kMaximumChannels || sample_rate == 0U ||
       sample_rate > kMaximumSampleRate || data.empty()) {
-    throw std::invalid_argument("speech reference WAV format is unsupported");
+    throw std::invalid_argument(input.unsupported_format);
   }
   const std::size_t bytes_per_sample = bits_per_sample / 8U;
-  if ((format == 1 && bits_per_sample != 16) ||
-      (format == 3 && bits_per_sample != 32) ||
+  if ((format == 1U && bits_per_sample != 16U &&
+       !(input.allow_wide_pcm &&
+         (bits_per_sample == 24U || bits_per_sample == 32U))) ||
+      (format == 3U && bits_per_sample != 32U) ||
       block_align != channels * bytes_per_sample ||
-      data.size() % block_align != 0) {
-    throw std::invalid_argument(
-        "speech synthesis supports PCM16 or float32 interleaved WAV");
+      data.size() % block_align != 0U) {
+    throw std::invalid_argument(input.unsupported_samples);
   }
   const std::uint64_t frames = data.size() / block_align;
-  if (frames == 0 || frames > kMaximumFrames || frames > 30ULL * sample_rate) {
-    throw std::length_error("speech reference WAV must be at most 30 seconds");
+  if (frames == 0U ||
+      frames > std::uint64_t{input.maximum_seconds} * sample_rate) {
+    throw std::length_error(input.too_long);
   }
+
   AudioBuffer output{
       .sample_rate = sample_rate,
       .channels = channels,
@@ -191,18 +210,35 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   output.samples.resize(static_cast<std::size_t>(frames) * channels);
   for (std::size_t index = 0; index < output.samples.size(); ++index) {
     const std::size_t offset = index * bytes_per_sample;
-    if (format == 1) {
-      const std::uint16_t raw = ReadU16(data, offset);
-      const auto pcm = static_cast<std::int16_t>(raw);
-      output.samples[index] =
-          static_cast<float>(pcm) / static_cast<float>(32768);
+    if (format == 1U) {
+      if (bits_per_sample == 16U) {
+        const auto pcm = static_cast<std::int16_t>(ReadU16(data, offset));
+        output.samples[index] =
+            static_cast<float>(pcm) / static_cast<float>(32768);
+      } else if (bits_per_sample == 24U) {
+        std::int32_t pcm =
+            static_cast<std::int32_t>(
+                std::to_integer<unsigned char>(data[offset])) |
+            (static_cast<std::int32_t>(
+                 std::to_integer<unsigned char>(data[offset + 1U]))
+             << 8U) |
+            (static_cast<std::int32_t>(
+                 std::to_integer<unsigned char>(data[offset + 2U]))
+             << 16U);
+        if ((pcm & 0x00800000) != 0) {
+          pcm |= static_cast<std::int32_t>(0xFF000000U);
+        }
+        output.samples[index] =
+            static_cast<float>(pcm) / static_cast<float>(8388608);
+      } else {
+        const auto pcm = static_cast<std::int32_t>(ReadU32(data, offset));
+        output.samples[index] =
+            static_cast<float>(pcm) / static_cast<float>(2147483648.0);
+      }
     } else {
-      std::uint32_t raw = ReadU32(data, offset);
-      float value = 0.0F;
-      std::memcpy(&value, &raw, sizeof(value));
+      const float value = std::bit_cast<float>(ReadU32(data, offset));
       if (!std::isfinite(value)) {
-        throw std::invalid_argument(
-            "speech reference WAV contains non-finite samples");
+        throw std::invalid_argument(input.nonfinite_samples);
       }
       output.samples[index] = std::clamp(value, -1.0F, 1.0F);
     }
@@ -215,13 +251,13 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
 bool DecodeBase64Wav(std::string_view encoded, AudioBuffer* output,
                      std::string* error) {
   if (output == nullptr) {
-    SetError(error, "speech reference audio output must not be null");
+    SetError(error, kReferenceWav.null_output);
     return false;
   }
   *output = {};
   try {
     const std::vector<std::byte> bytes = DecodeBase64(encoded);
-    *output = DecodeWavBytes(bytes);
+    *output = DecodeWavBytes(bytes, kReferenceWav);
     return true;
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
@@ -231,13 +267,18 @@ bool DecodeBase64Wav(std::string_view encoded, AudioBuffer* output,
 
 bool DecodeReferenceWav(std::span<const std::byte> bytes, AudioBuffer* output,
                         std::string* error) {
+  return DecodeWav(bytes, kReferenceWav, output, error);
+}
+
+bool DecodeWav(std::span<const std::byte> bytes, const WavInput& input,
+               AudioBuffer* output, std::string* error) {
   if (output == nullptr) {
-    SetError(error, "speech reference audio output must not be null");
+    SetError(error, input.null_output);
     return false;
   }
   *output = {};
   try {
-    *output = DecodeWavBytes(bytes);
+    *output = DecodeWavBytes(bytes, input);
     return true;
   } catch (const std::exception& exception) {
     SetError(error, exception.what());

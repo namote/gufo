@@ -57,6 +57,11 @@ drafting and vision input. Model code binds target tensors and session hooks.
 Shared GPU launchers live with their operator implementations, and models
 use the abliteration types in `src/core/adapt` directly.
 
+The audio family owns windowed spectra and mel projection. Models set the
+window and filter geometry, spectral transform, accumulation precision and
+log scaling. Runtime media code decodes RIFF/WAV with input-specific PCM and
+duration policies.
+
 The runtime text layer owns ranked BPE and the byte alphabet. Vocabulary
 binding supplies the initial symbols, merge rules and special-token policy.
 ByteLevel vocabularies can resolve IDs after merging when intermediate
@@ -289,7 +294,7 @@ is created when its first kernel moves in:
 | `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
 | `norm/` | Row RMSNorm, centered affine normalization, group statistics and pooled L2, with residual, conversion, signed rotation and tiled Q8 epilogues |
 | `convolution/` | Time-domain direct/transposed and depthwise convolution, spatial windows, resampling and packed projections |
-| `audio/`, `vision/` | CPU filterbank and spectral features, and patch layout transforms |
+| `vision/` | Patch layout transforms |
 | `attention/` (rotary preparation) | Shared half-split pair transform, mRoPE axis selection and YaRN phase in standalone and fused Q/K preparation |
 | `embedding/` | Strided lookup from floating-point or GGML tables, with optional stream broadcast |
 | `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
