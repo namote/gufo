@@ -4,11 +4,11 @@
 
 namespace gufo::hip::recurrent {
 // One wave owns one value head; lane i holds channels i, i+32, ... .
-template<unsigned Values>
+template<bool Preloaded = false, unsigned Values>
 __device__ __forceinline__ void GatedHeadValues(
     float (&values)[Values], const float* raw, const float* weight,
     const float* gate, unsigned width, unsigned lane, float eps,
-    GateActivation activation) {
+    GateActivation activation, bool use_gate = true) {
   float squared = 0.0F;
 #pragma unroll
   for (unsigned j = 0; j < Values; ++j) {
@@ -24,9 +24,10 @@ __device__ __forceinline__ void GatedHeadValues(
   for (unsigned j = 0; j < Values; ++j) {
     const auto c = 32 * j + lane;
     if (c < width) {
-      float v = values[j] * inv * (weight ? weight[c] : 1.0F);
-      if (gate) {
-        const float g = gate[c], sigmoid = Beta(g);
+      const auto i = Preloaded ? j : c;
+      float v = values[j] * inv * (weight ? weight[i] : 1.0F);
+      if (gate && use_gate) {
+        const float g = gate[i], sigmoid = Beta(g);
         v *= activation == GateActivation::kSilu ? g * sigmoid : sigmoid;
       }
       values[j] = v;

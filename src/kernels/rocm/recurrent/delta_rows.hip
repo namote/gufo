@@ -216,9 +216,19 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
                              ? raw_out + h * kRowSplitDim
                              : nullptr;
 
+  using HeadStrip = std::array<float, kRowSplitDim / 32>;
+  const auto load_strip = [&](const float* src, float fallback) {
+    HeadStrip strip;
+#pragma unroll
+    for (unsigned j = 0; j < strip.size(); ++j)
+      strip[j] = src ? src[j * 32 + lane] : fallback;
+    return strip;
+  };
+  const auto* gate = output.gate ? output.gate + h * kRowSplitDim : nullptr;
   struct HeadInput {
     float4 q, k, v;
-    float gate;
+    float ab;
+    HeadStrip gate;
   };
   const auto fetch = [&](unsigned token, const float* q, const float* k,
                          const float* v, const float* gates) -> HeadInput {
@@ -267,7 +277,9 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     const auto* ab = gates + std::size_t(wave) * num_heads * 2;
     return {load(q, kh, owns_key), load(k, num_key_heads + kh, owns_key),
             load(v, 2 * num_key_heads + h, true),
-            lane < 2 ? ab[lane ? (decay_weights ? num_heads : 1) : 0] : 0.F};
+            lane < 2 ? ab[lane ? (decay_weights ? num_heads : 1) : 0] : 0.F,
+            load_strip(gate ? gate + pos * output.math.gate_stride : nullptr,
+                       0.F)};
   };
   const auto stage = [&](unsigned token, unsigned slot, HeadInput in) {
     if (unsigned(wave) >= batch_size - token)
@@ -283,33 +295,35 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       dst[1] = scales.y;
       dst[2] = scales.z;
       dst[3] = decay_weights
-                   ? recurrent::Decay(in.gate, decay_weights[h], time_bias[h])
-                   : in.gate;
+                   ? recurrent::Decay(in.ab, decay_weights[h], time_bias[h])
+                   : in.ab;
     } else if (lane == 1) {
-      dst[4] = decay_weights ? recurrent::Beta(in.gate) : in.gate;
+      dst[4] = decay_weights ? recurrent::Beta(in.ab) : in.ab;
     }
   };
+  HeadStrip weight, current_gate;
   if constexpr (FuseHead) {
-    stage(0, 0, fetch(0, q_base, k_base, v_base, ab_base));
+    weight = load_strip(output.weight, 1.F);
+    const auto first = fetch(0, q_base, k_base, v_base, ab_base);
+    current_gate = first.gate;
+    stage(0, 0, first);
     SyncLds();
   }
 
-  float4 k_next[kVec];
-  float4 q_next[kVec];
-  if (kPrefetch) {
-    const auto* kp = reinterpret_cast<const float4*>(k_base);
-    const auto* qp = reinterpret_cast<const float4*>(q_base);
+  const auto load_kq = [&](std::size_t offset, auto& k, auto& q) {
 #pragma unroll
     for (int vi = 0; vi < kVec; ++vi) {
-      k_next[vi] = kp[kq_idx + vi];
-      q_next[vi] = qp[kq_idx + vi];
+      k[vi] = reinterpret_cast<const float4*>(k_base + offset)[kq_idx + vi];
+      q[vi] = reinterpret_cast<const float4*>(q_base + offset)[kq_idx + vi];
     }
-  }
+  };
+  std::array<float4, kVec> k_next, q_next;
+  if (kPrefetch)
+    load_kq(0, k_next, q_next);
 
   HeadInput next{};
   for (unsigned t = 0; t < batch_size; ++t) {
-    float4 kv[kVec];
-    float4 qv[kVec];
+    std::array<float4, kVec> kv, qv;
     const unsigned frame = t % window;
     const unsigned slot = (t / window) % 2;
     if constexpr (FuseHead) {
@@ -326,28 +340,12 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
         qv[vi] = staged_q[slot][frame][key];
       }
     } else if (kPrefetch) {
-#pragma unroll
-      for (int vi = 0; vi < kVec; ++vi) {
-        kv[vi] = k_next[vi];
-        qv[vi] = q_next[vi];
-      }
-      if (t + 1 < batch_size) {
-        const auto* kp = reinterpret_cast<const float4*>(k_base + qkv_size);
-        const auto* qp = reinterpret_cast<const float4*>(q_base + qkv_size);
-#pragma unroll
-        for (int vi = 0; vi < kVec; ++vi) {
-          k_next[vi] = kp[kq_idx + vi];
-          q_next[vi] = qp[kq_idx + vi];
-        }
-      }
+      kv = k_next;
+      qv = q_next;
+      if (t + 1 < batch_size)
+        load_kq(qkv_size, k_next, q_next);
     } else {
-      const auto* kp = reinterpret_cast<const float4*>(k_base);
-      const auto* qp = reinterpret_cast<const float4*>(q_base);
-#pragma unroll
-      for (int vi = 0; vi < kVec; ++vi) {
-        kv[vi] = kp[kq_idx + vi];
-        qv[vi] = qp[kq_idx + vi];
-      }
+      load_kq(0, kv, qv);
     }
 
     const auto* scales = FuseHead ? staged_scales[slot][frame] : kq_base;
@@ -420,13 +418,10 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
         const std::size_t token = t - frame + wave;
         const auto head = h * kRowSplitDim;
         const auto* raw = staged_rows[slot][wave];
-        const auto* gate =
-            output.gate ? output.gate + token * output.math.gate_stride + head
-                        : nullptr;
         float values[kRowSplitDim / 32];
-        recurrent::GatedHeadValues(values, raw, output.weight, gate,
-                                   kRowSplitDim, lane, output.math.epsilon,
-                                   output.math.activation);
+        recurrent::GatedHeadValues<true>(
+            values, raw, weight.data(), current_gate.data(), kRowSplitDim,
+            lane, output.math.epsilon, output.math.activation, gate != nullptr);
 #pragma unroll
         for (unsigned j = 0; j < kRowSplitDim / 32; ++j) {
           const auto c = j * 32 + lane;
@@ -453,6 +448,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
           }
         }
       }
+      current_gate = next.gate;
     }
     q_base += qkv_size;
     k_base += qkv_size;
