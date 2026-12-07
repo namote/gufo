@@ -36,23 +36,38 @@ template<core::GgmlType Type>
 struct Weights {
   const void* first;
   const void* second;
-  __device__ HalfFragment operator()(const void* base, unsigned, unsigned col,
-                                     unsigned k, unsigned b, unsigned h,
+  __device__ const std::uint8_t* Row(const void* base, unsigned col, unsigned k,
                                      unsigned product) const {
     const auto* bank = static_cast<const std::uint8_t*>(base);
     if (product)
       bank = static_cast<const std::uint8_t*>(second) +
              (bank - static_cast<const std::uint8_t*>(first));
+    return bank + col * QuantRowBytes(Type, k);
+  }
+  __device__ auto Fetch(const void* row, unsigned b, unsigned h) const {
     if constexpr (Type == core::GgmlType::kQ8_0)
-      return IndexedQ8Weights{}(bank, 0, col, k, b, h, 0);
-    QuantSub16 group;
-    DecodeQuantSub16(Type, bank + col * QuantRowBytes(Type, k), b * 2 + h,
-                     group);
-    HalfFragment values;
+      return Q8HalfStrip<16>::Fetch(static_cast<const Q8_0Block*>(row)[b],
+                                    h * 16);
+    else if constexpr (Type == core::GgmlType::kQ5_1)
+      return static_cast<const quant::block_q5_1*>(row)[b];
+    else
+      return LoadRaw<Type>(row, b * 2 + h);
+  }
+  __device__ HalfFragment Decode(const auto& raw, unsigned h) const {
+    if constexpr (Type == core::GgmlType::kQ8_0) {
+      return raw.Decode();
+    } else {
+      QuantSub16 group{};
+      if constexpr (Type == core::GgmlType::kQ5_1)
+        DecodeFiveBitRow(raw, h, group);
+      else
+        group = DecodeRaw(raw);
+      HalfFragment values;
 #pragma unroll
-    for (unsigned j = 0; j < 16; ++j)
-      values[j] = _Float16(group.scale * group.q[j] - group.offset);
-    return values;
+      for (unsigned j = 0; j < 16; ++j)
+        values[j] = _Float16(group.scale * group.q[j] - group.offset);
+      return values;
+    }
   }
 };
 

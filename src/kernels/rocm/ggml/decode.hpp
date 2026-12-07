@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cmath>
+#include <type_traits>
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/iq3s_grid.hpp"
@@ -277,6 +278,94 @@ struct QuantSub16 {
 __device__ inline void LoadQuantWords16(const std::uint8_t* __restrict__ src,
                                         std::uint32_t out[4]) noexcept {
   __builtin_memcpy(out, src, 16);
+}
+
+template<core::GgmlType Type>
+struct RawWeights {
+  static_assert(Type == core::GgmlType::kQ4_K ||
+                Type == core::GgmlType::kQ5_K ||
+                Type == core::GgmlType::kQ6_K || Type == core::GgmlType::kQ8_0);
+  std::uint32_t low[4],
+      high[Type == core::GgmlType::kQ5_K || Type == core::GgmlType::kQ6_K ? 4
+                                                                          : 1];
+  __half d, dmin;
+  unsigned sc0, sc1, sc2, sub;
+  int signed_scale;
+};
+template<core::GgmlType Type>
+__device__ __forceinline__ RawWeights<Type> LoadRaw(
+    const void* row, unsigned sub, const uint4* header = nullptr) {
+  using core::GgmlType;
+  RawWeights<Type> r{};
+  r.sub = sub;
+  const unsigned sb = (sub / 2) % 8, lane = (sub % 2) * 16;
+  if constexpr (Type == GgmlType::kQ8_0) {
+    const auto& b = static_cast<const Q8_0Block*>(row)[sub / 2];
+    r.d = b.d;
+    __builtin_memcpy(r.low, b.qs + lane, 16);
+  } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
+    using Block =
+        std::conditional_t<Type == GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
+    const auto& b = static_cast<const Block*>(row)[sub / 16];
+    if (header) {
+      r.d = __ushort_as_half(header->x & 65535);
+      r.dmin = __ushort_as_half(header->x >> 16);
+      const unsigned shift = (sb & 3) * 8;
+      r.sc0 = (header->y >> shift) & 255;
+      r.sc1 = (header->z >> shift) & 255;
+      r.sc2 = (header->w >> shift) & 255;
+    } else {
+      r.d = b.d;
+      r.dmin = b.dmin;
+      r.sc0 = b.scales[sb & 3];
+      r.sc1 = b.scales[(sb & 3) + 4];
+      r.sc2 = b.scales[(sb & 3) + 8];
+    }
+    LoadQuantWords16(b.qs + (sb / 2) * 32 + lane, r.low);
+    if constexpr (Type == GgmlType::kQ5_K)
+      LoadQuantWords16(b.qh + lane, r.high);
+  } else if constexpr (Type == GgmlType::kQ6_K) {
+    const auto& b = static_cast<const Q6KBlock*>(row)[sub / 16];
+    unsigned half = sb / 4, segment = sb % 4;
+    r.d = b.d;
+    r.signed_scale = b.scales[half * 8 + segment * 2 + (sub % 2)];
+    LoadQuantWords16(b.ql + half * 64 + (segment % 2) * 32 + lane, r.low);
+    LoadQuantWords16(b.qh + half * 32 + lane, r.high);
+  }
+  return r;
+}
+template<core::GgmlType Type>
+__device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
+  using core::GgmlType;
+  QuantSub16 q;
+  q.offset = 0;
+  unsigned sb = (r.sub / 2) % 8;
+  if constexpr (Type == GgmlType::kQ8_0) {
+    __builtin_memcpy(q.w, r.low, 16);
+    q.scale = __half2float(r.d);
+  } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
+    unsigned mask = 0u - (sb >> 2), lo = r.sc0 & 63,
+             up = (r.sc2 & 15) | ((r.sc0 >> 6) << 4), lm = r.sc1 & 63,
+             um = (r.sc2 >> 4) | ((r.sc1 >> 6) << 4);
+    q.scale = __half2float(r.d) * static_cast<float>(lo ^ ((lo ^ up) & mask));
+    q.offset =
+        __half2float(r.dmin) * static_cast<float>(lm ^ ((lm ^ um) & mask));
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      q.w[i] = (r.low[i] >> (4 * (sb & 1))) & 0x0f0f0f0f;
+      if constexpr (Type == GgmlType::kQ5_K)
+        q.w[i] |= ((r.high[i] >> sb) & 0x01010101) << 4;
+    }
+  } else if constexpr (Type == GgmlType::kQ6_K) {
+    q.scale = __half2float(r.d) * static_cast<float>(r.signed_scale);
+    unsigned seg = sb % 4;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i)
+      q.w[i] = SubBytes(((r.low[i] >> (seg >= 2 ? 4 : 0)) & 0x0f0f0f0f) |
+                            (((r.high[i] >> (2 * seg)) & 0x03030303) << 4),
+                        0x20202020);
+  }
+  return q;
 }
 
 /// Decodes the `sub16`-th 16-element sub-block of the row starting at `row`.

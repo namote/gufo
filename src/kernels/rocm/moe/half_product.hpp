@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "src/kernels/rocm/gemm/tiled.hpp"
-#include "src/kernels/rocm/w8a8/block_dot.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::moe {
@@ -16,18 +15,6 @@ using FloatFragment = float __attribute__((ext_vector_type(8)));
 struct HalfItem {
   int expert, first;
   unsigned rows;
-};
-
-struct IndexedQ8Weights {
-  __device__ HalfFragment operator()(const void* base, unsigned channels,
-                                     unsigned col, unsigned k, unsigned b,
-                                     unsigned h, unsigned product) const {
-    const auto* weights = static_cast<const Q8_0Block*>(base);
-    return Q8HalfStrip<16>::Fetch(
-               weights[(std::size_t(product) * channels + col) * (k / 32) + b],
-               h * 16)
-        .Decode();
-  }
 };
 
 // All waves share the gathered activation panel. A paired wave places
@@ -47,13 +34,18 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       blockIdx.x * block_cols + wave * wave_cols + lane % wave_cols;
   const unsigned product = (lane % 16) / wave_cols;
   const unsigned first_half = lane / 16;
-  __shared__ HalfFragment activation[2][Rows];
+  __shared__ HalfFragment activation[2][2][Rows];
+  // Carry the write slot across row tiles and items, including odd K32
+  // counts. Each barrier publishes this slot and retires reads of the other.
+  unsigned slot = 0;
 
   for (unsigned index = blockIdx.y, end = items.Size(); index < end;
        index += gridDim.y) {
     const auto item = items(index);
     const auto* weights = static_cast<const std::uint8_t*>(items.weights) +
                           item.expert * items.expert_stride;
+    const auto* weight_row =
+        load.Row(weights, min(col, channels - 1), k, product);
     for (unsigned row0 = 0; row0 < item.rows; row0 += Rows) {
       const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
@@ -66,19 +58,22 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         if (index >= 0)
           source = items.input + std::size_t(index) * k + (tid / Rows) * 16;
       }
+      const auto fetch_activation = [&](unsigned block) {
+        HalfFragment value{};
+        if (source)
+          __builtin_memcpy(&value, source + block * 32, sizeof(value));
+        return value;
+      };
+      auto next_w = load.Fetch(weight_row, 0, first_half);
+      auto next_a = fetch_activation(0);
       FloatFragment sums[panels]{};
-      for (unsigned block = 0; block < k / 32; ++block) {
-        if (tid < 2 * Rows && row < live_panels * 16) {
-          HalfFragment value{};
-          if (source)
-            __builtin_memcpy(&value, source + block * 32, sizeof(value));
-          activation[tid / Rows][row] = value;
-        }
+      for (unsigned block = 0; block < k / 32; ++block, slot ^= 1) {
+        if (tid < 2 * Rows && row < live_panels * 16)
+          activation[slot][tid / Rows][row] = next_a;
         // The two half-waves load different halves of each column, then
         // exchange them so each K16 contribution enters the same F32 chain.
         using Bits = unsigned __attribute__((ext_vector_type(8)));
-        const HalfFragment own = load(weights, channels, min(col, channels - 1),
-                                      k, block, first_half, product);
+        const HalfFragment own = load.Decode(next_w, first_half);
         const Bits bits = __builtin_bit_cast(Bits, own);
         Bits other;
 #pragma unroll
@@ -88,17 +83,21 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         const HalfFragment lo = first_half ? peer : own;
         const HalfFragment hi = first_half ? own : peer;
         __syncthreads();
+        if (block + 1 < k / 32) {
+          next_w = load.Fetch(weight_row, block + 1, first_half);
+          next_a = fetch_activation(block + 1);
+        }
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (unsigned t = 0; t < panels; ++t) {
           if (t < live_panels) {
             const unsigned input = t * 16 + lane % 16;
-            sums[t] =
-                gemm::Accumulate<false>(activation[0][input], lo, sums[t]);
-            sums[t] =
-                gemm::Accumulate<false>(activation[1][input], hi, sums[t]);
+            sums[t] = gemm::Accumulate<false>(activation[slot][0][input], lo,
+                                              sums[t]);
+            sums[t] = gemm::Accumulate<false>(activation[slot][1][input], hi,
+                                              sums[t]);
           }
         }
-        __syncthreads();
       }
 #pragma unroll
       for (unsigned t = 0; t < panels; ++t) {
