@@ -39,20 +39,17 @@ struct KQuantGroup {
   using Block =
       std::conditional_t<Type == core::GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
   static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
-  unsigned scales, upper;
-  float delta;
+  uint4 header;
   std::uint32_t low[kBlocks / 2][4];
   std::uint32_t high[Type == core::GgmlType::kQ5_K ? 4 : 1];
 
   __device__ static KQuantGroup Fetch(const void* row, unsigned group,
                                       unsigned half) {
     const auto& b = static_cast<const Block*>(row)[group];
+    // Fetch raw words only; any use here would wait on the load before
+    // this step's matrix products.
     KQuantGroup raw{};
-    uint4 header;
-    __builtin_memcpy(&header, &b, sizeof(header));
-    raw.scales = half ? header.z : header.y;
-    raw.upper = header.w >> (half * 4);
-    raw.delta = __half2float(__ushort_as_half(header.x >> (half * 16)));
+    __builtin_memcpy(&raw.header, &b, sizeof(raw.header));
 #pragma unroll
     for (unsigned i = 0; i < kBlocks / 2; ++i)
       LoadQuantWords16(b.qs + i * 32 + half * 16, raw.low[i]);
@@ -62,6 +59,10 @@ struct KQuantGroup {
   }
 
   __device__ QuantSub16 Decode(unsigned block, unsigned half) const {
+    const unsigned scales = half ? header.z : header.y;
+    const unsigned upper = header.w >> (half * 4);
+    const float delta =
+        __half2float(__ushort_as_half(header.x >> (half * 16)));
     const unsigned shift = (block & 3) * 8;
     const float own =
         delta * KScale((scales >> shift) & 255, upper >> shift, block);
@@ -95,11 +96,8 @@ struct Weights {
                                     h * 16);
     } else if constexpr (Type == core::GgmlType::kQ5_1) {
       const auto& block = static_cast<const quant::block_q5_1*>(row)[b];
-      std::uint64_t header;
-      __builtin_memcpy(&header, &block, sizeof(header));
-      asm("" : "+v"(header));
       quant::block_q5_1 raw;
-      __builtin_memcpy(&raw, &header, sizeof(header));
+      __builtin_memcpy(&raw, &block, 8);
       __builtin_memcpy(raw.low, block.low, sizeof(raw.low));
       return raw;
     } else {

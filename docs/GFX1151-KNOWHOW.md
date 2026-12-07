@@ -7269,3 +7269,14 @@ centred packed decode (98fb097c7) RoutedF16Product 935 → 972 ms, TiledGemm
 766 → 767; with an approximate reciprocal for the centre 935 → 949 ms,
 TiledGemm 766 → 781 ms. Rejected; the F32 affine decode stays. Removing
 decode VALU does not speed these kernels, so their limit is elsewhere.
+
+### Routed weight fetch carries raw words only (kept)
+
+ISA of the shared routed half product showed `s_waitcnt vmcnt` right after
+the Q5_1 header load (every K32) and the Q4_K group load (every 8 K32),
+before that step's 16 WMMAs: the fetch site decoded the header (selects,
+`__half2float`, and an `asm("" : "+v"(header))` use). Q8_0, whose fetch
+was already raw, was at parity with 1700ab736. Moving the header decode
+into `Decode` lets the load stay in flight behind the WMMAs. Serial Flash-Next
+GGUF pp2048: RoutedF16Product 935 → 898 ms (Q4_K pair 519 → 486, Q5_1 down
+349 → 312).
