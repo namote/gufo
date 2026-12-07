@@ -3,7 +3,10 @@
 #include <stdexcept>
 
 #include "src/core/adapt/add_term_plan.hpp"
+#include "src/core/text/batch_rows.hpp"
+#include "src/core/text/block_program.hpp"
 #include "src/families/decoder/operands.hpp"
+#include "src/families/decoder/trunk_plan.hpp"
 #include "src/kernels/rocm/kv/kvarn_shape.hpp"
 #include "tests/support/launch_plan.hpp"
 
@@ -11,6 +14,75 @@ using namespace gufo::core;
 using namespace gufo::core::plan;
 
 namespace {
+void CheckBatchRows() {
+  std::array<int, 2> slots{};
+  std::array<std::uint32_t, 2> offsets{};
+  const auto session = [&](auto i) { return &slots[i]; };
+  const auto rows = [](std::size_t i) { return i + 1; };
+  const auto packed = BatchRows::Pack(2, 3, session, rows, offsets);
+  if (packed.error != BatchRows::Error::None || packed.total != 3 ||
+      packed.widest != 2 || offsets != std::array{0U, 1U} ||
+      BatchRows::Pack(2, 2, session, rows).error !=
+          BatchRows::Error::Capacity ||
+      BatchRows::Pack(
+          2, 3, [&](auto) { return &slots[0]; }, rows)
+              .error != BatchRows::Error::Duplicate ||
+      BatchRows::FitsContext(1, std::numeric_limits<std::size_t>::max(), 8))
+    throw std::runtime_error("invalid packed session geometry");
+}
+
+void CheckTrunkProgram() {
+  using namespace gufo::families::decoder;
+  Definition<Residual::Add, Block::Dense> decoder{{4, 2}, {1, 3, 2}};
+  auto graph = TrunkPlan(decoder);
+  const Buffer residual{"residual"};
+  if (graph.graph.launches.front().writes.front() != residual ||
+      graph.graph.launches[1].reads.back() != residual)
+    throw std::runtime_error("dense residual dependency lost");
+  Definition<Residual::HyperConnection, Block::Experts> hc{{2, 2}};
+  const auto score = TrunkPlan<FeedOutput::Deferred>(hc);
+  const Buffer pending{"expert output"};
+  if (score.graph.launches[1].writes != std::vector{pending} ||
+      score.graph.launches[2].reads.back() != pending ||
+      score.graph.outputs.back() != pending)
+    throw std::runtime_error("packed scoring lost its delayed expert rows");
+  struct Trace {
+    std::vector<unsigned> slots, layers;
+    bool mix(const BoundLaunch& op) {
+      layers.push_back(op.reads.front().index);
+      return true;
+    }
+    void feed(const BoundLaunch& op) { layers.push_back(10 + op.layer); }
+    bool place(const BoundLaunch& op) {
+      slots.push_back(op.reads.back().index);
+      return slots.size() < 4;
+    }
+  } trace;
+  const BlockProgram program(
+      std::move(graph),
+      {{"recurrent", {FamilyKernel<&Trace::mix>, FamilyKernel<&Trace::place>}},
+       {"attention", {FamilyKernel<&Trace::mix>, FamilyKernel<&Trace::place>}},
+       {"feed forward", FamilyKernel<&Trace::feed>}});
+  if (program.PlaceState(&trace) ||
+      trace.slots != std::vector<unsigned>{0, 1, 2, 4})
+    throw std::runtime_error(
+        "state placement used the wrong visit or ignored a failure");
+  for (auto [first, end] :
+       {std::pair{0U, 3U}, std::pair{3U, 3U}, std::pair{3U, 6U}})
+    if (!ExecutePlan(program.Segment(first, end), &trace))
+      throw std::runtime_error("trunk segment rejected");
+  if (trace.layers !=
+      std::vector<unsigned>{0, 10, 1, 11, 2, 12, 1, 13, 2, 14, 3, 15})
+    throw std::runtime_error(
+        "trunk segment lost a visit or selected the wrong weights");
+  try {
+    (void)program.Segment(0, 7);
+  } catch (const std::out_of_range&) {
+    return;
+  }
+  throw std::runtime_error("trunk segment exceeded the prepared visits");
+}
+
 void CheckDecoderOperands() {
   using namespace gufo::families::decoder;
   float storage[64]{};
@@ -97,6 +169,8 @@ void CheckTermOperands() {
 }  // namespace
 
 int main() {
+  CheckBatchRows();
+  CheckTrunkProgram();
   CheckTermOperands();
   CheckDecoderOperands();
   const Buffer x{"x"}, rotated{"rotated"}, packed{"packed", 0, Format::kBytes};

@@ -1,5 +1,6 @@
 // Packed scoring: several sessions' prompt (kPrefill) rows in one pass.
 
+#include "src/core/text/batch_rows.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -20,40 +21,41 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
   std::array<std::uint32_t, kScorePackSessions> logit_offsets{};
   std::array<bool, kScorePackSessions> sparse{};
   std::array<std::uint32_t, kScorePackSessions> complete{};
-  std::uint32_t rows = 0;
+  const auto packed =
+      core::BatchRows::PackTokens(items, options_.max_batch, offsets);
+  using Error = core::BatchRows::Error;
+  if (packed.error != Error::None) {
+    AssignError(error_msg, packed.error == Error::Duplicate
+                               ? "a scoring pack names a session twice"
+                           : packed.error == Error::Capacity
+                               ? "a scoring pack exceeds the executor's rows"
+                               : "invalid session or rows in a scoring pack");
+    return false;
+  }
+  const auto rows = packed.total;
   std::uint32_t logit_rows = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     const auto n = static_cast<std::uint32_t>(item.tokens.size());
-    if (item.session == nullptr || item.session->owner_ != this || n == 0 ||
-        item.targets.size() > n || item.session->kvarn_ ||
+    if (item.session->owner_ != this || item.targets.size() > n ||
+        item.session->kvarn_ ||
         item.session->VisionLayout().PrefixLength() != 0 ||
-        item.session->position_ + n > item.session->max_context_) {
+        !core::BatchRows::FitsContext(item.session->position_, n,
+                                      item.session->max_context_)) {
       AssignError(error_msg, "invalid session or rows in a scoring pack");
       return false;
     }
-    for (std::size_t j = 0; j < i; ++j)
-      if (items[j].session == item.session) {
-        AssignError(error_msg, "a scoring pack names a session twice");
-        return false;
-      }
     for (const auto token : item.tokens)
       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
         AssignError(error_msg, "token out of range");
         return false;
       }
-    offsets[i] = rows;
     logit_offsets[i] = logit_rows;
-    rows += n;
     logit_rows += static_cast<std::uint32_t>(item.targets.size());
     const auto pooled =
         PooledBlocksAt(c, item.session->position_ + n, item.session->blocks_);
     sparse[i] = pooled.sparse;
     complete[i] = pooled.complete;
-  }
-  if (rows > options_.max_batch) {
-    AssignError(error_msg, "a scoring pack exceeds the executor's rows");
-    return false;
   }
   // Pinned per-session controls and the shared MoE output, allocated on first
   // use, beside the scoring buffers (EnsureScoreBuffers).
@@ -238,31 +240,30 @@ bool Executor::ForwardScorePack(std::span<const ScorePackItem> items,
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 base.tokens, base.res, rows, c.hidden_size, c.hc_count,
                 stream_);
-    for (const auto block : c.Decoder().Layers()) {
-      const auto il = block.position.layer;
+    const auto mix = [&](unsigned il, families::decoder::Mixer mixer) {
       // As ForwardBody checks each layer: a cancelled (or timed-out) member
       // stops the whole pack, whose caller then scores the others alone.
       for (const auto& item : items)
         if (!item.session->CheckCancellation(error_msg))
           return false;
-      const auto mix = [&](families::decoder::Mixer mixer) {
-        if (c.IsPleLayer(il) && !WaitPle(error_msg))
-          return false;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          s_ = view(i);
-          HcNorm norm{};
-          if ((il && !ffn_combine(i, il - 1, norm)) ||
-              !mixer_block(mixer, i, il, norm))
-            return false;
-        }
-        return true;
-      };
-      if (!block.Lower(mix, [&](families::decoder::HyperExperts) {
-            s_ = base;
-            return Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg);
-          }))
+      if (c.IsPleLayer(il) && !WaitPle(error_msg))
         return false;
-    }
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        s_ = view(i);
+        HcNorm norm{};
+        if ((il && !ffn_combine(i, il - 1, norm)) ||
+            !mixer_block(mixer, i, il, norm))
+          return false;
+      }
+      return true;
+    };
+    const auto feed = [&](unsigned il) {
+      s_ = base;
+      return Moe(layers[il], base.mixed, score_moe_out_, rows, error_msg);
+    };
+    PackedTrunk trunk{std::cref(mix), std::cref(feed)};
+    if (!runtime_.Run(score_trunk_.launches(), &trunk))
+      return false;
     for (std::size_t i = 0; i < items.size(); ++i) {
       s_ = view(i);
       HcNorm norm{};

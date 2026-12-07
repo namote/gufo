@@ -15,13 +15,10 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
 
 }  // namespace
 
-std::shared_ptr<SnapshotAllocator> Executor::GetSnapshotAllocator() const {
-  std::call_once(snapshot_allocator_once_, [&] {
-    // Admission reserved the lazy scratch; snapshots must not consume it.
-    snapshot_allocator_ = std::make_shared<SnapshotAllocator>(
-        DeferredScratchBytes() + kSnapshotDeviceSlackBytes);
-  });
-  return snapshot_allocator_;
+std::shared_ptr<hip::SnapshotAllocator> Executor::GetSnapshotAllocator() const {
+  return runtime_.SnapshotMemory(
+      [&] { return DeferredScratchBytes() + kSnapshotDeviceSlackBytes; },
+      kSnapshotSpareBlocks);
 }
 
 void SnapshotState::Preserve(std::uint32_t position, std::uint32_t mtp_position,
@@ -217,7 +214,7 @@ void SnapshotRegistry::Preserve(std::uint32_t position,
         reserve.push_back(block);
         available.push_back(std::move(block));
       }
-    } catch (const SnapshotDeviceExhausted&) {
+    } catch (const hip::SnapshotDeviceExhausted&) {
       device = false;
     }
   }
@@ -800,7 +797,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
             session.frontier_.registry->allocator->Allocate(extra_bytes);
         pending->extra_bytes_ = extra_bytes;
       }
-    } catch (const SnapshotDeviceExhausted&) {
+    } catch (const hip::SnapshotDeviceExhausted&) {
       // No device room to freeze this capture: copy it to its host payload.
       pending.reset();
     }
@@ -1060,8 +1057,7 @@ bool Executor::RestoreSnapshot(Session& session,
   // A borrowed restore may reuse its source slot. Keep recorded graphs, but
   // let unrecorded shapes run eagerly once in the restored request before
   // recording them, just as they would in a fresh execution slot.
-  std::erase_if(session.warmed_,
-                [&](const auto key) { return !session.graphs_.contains(key); });
+  session.graphs_.RetainCapturedShapes();
   std::unique_ptr<gufo::hip::SnapshotTransfer> fork_transfer;
   const auto upload = [&](void* device, const std::uint8_t* source,
                           std::uint64_t bytes, const char* what,

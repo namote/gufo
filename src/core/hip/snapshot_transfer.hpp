@@ -5,8 +5,11 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "src/core/hip/snapshot_copy.hpp"
 
@@ -25,8 +28,8 @@ public:
   SnapshotTransfer(hipStream_t stream, std::function<void(hipStream_t)> release)
       : stream_(stream), owned_(false), release_(std::move(release)) {}
   ~SnapshotTransfer() {
-    (void)hipStreamSynchronize(stream_);
-    if (owned_)
+    const auto status = hipStreamSynchronize(stream_);
+    if (owned_ || status != hipSuccess)
       (void)hipStreamDestroy(stream_);
     else if (release_)
       release_(stream_);
@@ -69,6 +72,51 @@ private:
   hipStream_t stream_{nullptr};
   bool owned_{true};
   std::function<void(hipStream_t)> release_;
+};
+
+// A frozen snapshot can outlive its source session. The lease keeps the
+// stream pool alive until every copy has drained.
+class SnapshotStreams : public std::enable_shared_from_this<SnapshotStreams> {
+public:
+  ~SnapshotStreams() {
+    for (auto stream : idle_)
+      (void)hipStreamDestroy(stream);
+  }
+  std::unique_ptr<SnapshotTransfer> Acquire() {
+    auto owner = shared_from_this();
+    hipStream_t stream{};
+    {
+      std::lock_guard lock(mutex_);
+      if (!idle_.empty()) {
+        stream = idle_.back();
+        idle_.pop_back();
+      }
+    }
+    if (!stream) {
+      const auto status =
+          hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
+      if (status != hipSuccess)
+        throw std::runtime_error(hipGetErrorString(status));
+    }
+    try {
+      return std::make_unique<SnapshotTransfer>(
+          stream, [owner](hipStream_t done) noexcept {
+            try {
+              std::lock_guard lock(owner->mutex_);
+              owner->idle_.push_back(done);
+            } catch (...) {
+              (void)hipStreamDestroy(done);
+            }
+          });
+    } catch (...) {
+      (void)hipStreamDestroy(stream);
+      throw;
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::vector<hipStream_t> idle_;
 };
 
 }  // namespace gufo::hip

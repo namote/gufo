@@ -38,6 +38,21 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+// Packed scoring and grouped verification use the same HC block order. Each
+// pass supplies its own row view and cancellation semantics.
+struct PackedTrunk {
+  std::function<bool(unsigned, families::decoder::Mixer)> mix;
+  std::function<bool(unsigned)> feed;
+
+  template<bool recurrent>
+  bool Mix(const core::plan::BoundLaunch& op) {
+    return mix(op.reads.front().index, {recurrent});
+  }
+  bool Feed(const core::plan::BoundLaunch& op) {
+    return feed(op.reads.front().index);
+  }
+};
+
 namespace {
 
 using core::GgmlType;

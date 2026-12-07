@@ -82,7 +82,7 @@ struct Executor::AttentionCall {
                                             : s.kv_blocks;
   const std::uint32_t* mask = program.layout.sparse ? b.mask : nullptr;
   const hipStream_t istream =
-      program.layout.side ? exec.side_stream_ : exec.stream_;
+      program.layout.side ? exec.runtime_.projection.stream() : exec.stream_;
   const ProjectionLaunch ilaunch{
       istream, program.layout.side ? exec.exl3_side_ : exec.exl3_, nullptr,
       mixed};

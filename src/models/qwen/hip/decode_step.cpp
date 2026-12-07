@@ -2,6 +2,8 @@
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/text/block_program.hpp"
+#include "src/families/decoder/trunk_plan.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -350,7 +352,36 @@ struct QwenPassPrograms::Decode {
   };
   std::vector<Layer> layers;
   Program start, end;
+  core::plan::BlockProgram trunk;
 };
+namespace {
+struct DecodeTrunk {
+  DecodeCall& f;
+  const QwenPassPrograms& programs;
+  bool split;
+
+  bool Mix(const core::plan::BoundLaunch& op) {
+    f.l = op.reads.front().index;
+    const auto& layer = programs.decode->layers[f.l];
+    f.fused = layer.fused;
+    f.exl_groups = programs.exl3[f.l];
+    f.width = layer.width;
+    f.writer_rotation = layer.rotation;
+    f.attn_rotated = layer.attn_rotated.count ? &layer.attn_rotated : nullptr;
+    f.ffn_rotated = layer.ffn_rotated.count ? &layer.ffn_rotated : nullptr;
+    return ExecutePlan(layer.mixer[split & layer.mixer_mask], &f);
+  }
+  bool Feed(const core::plan::BoundLaunch& op) {
+    const auto& layer = programs.decode->layers[op.reads.front().index];
+    const auto key =
+        unsigned(
+            !f.lora.Group(QwenSite::kGateUp, op.reads.front().index).empty()) +
+        2 * unsigned(
+                !f.lora.Group(QwenSite::kDown, op.reads.front().index).empty());
+    return ExecutePlan(layer.ffn[key & layer.ffn_mask], &f);
+  }
+};
+}  // namespace
 void QwenGpuExecutor::EmitDecodeRouteTelemetry() const {
   if (!detail::DispatchTelemetryEnabled())
     return;
@@ -427,6 +458,10 @@ void QwenGpuExecutor::BindDecodePlans(QwenPassPrograms& result) const {
         break;
     }
   }
+  plans->trunk = {families::decoder::TrunkPlan(c.Decoder()),
+                  {{"attention", FamilyKernel<&DecodeTrunk::Mix>},
+                   {"recurrent", FamilyKernel<&DecodeTrunk::Mix>},
+                   {"feed forward", FamilyKernel<&DecodeTrunk::Feed>}}};
   result.decode = std::move(plans);
 }
 void QwenGpuExecutor::RunDecodePlan(unsigned pos, bool logits,
@@ -444,28 +479,10 @@ void QwenGpuExecutor::RunDecodePlan(unsigned pos, bool logits,
                AbliterationResidualDeviceSettings() != nullptr,
                pos,
                groups};
-  auto run = [&](const Program& p) { ExecutePlan(p, &f); };
-  run(programs_->decode->start);
-  for (const auto block : weights_.config.Decoder().Layers()) {
-    f.l = block.position.layer;
-    const auto& layer = programs_->decode->layers[f.l];
-    f.fused = layer.fused;
-    f.exl_groups = programs_->exl3[f.l];
-    f.width = layer.width;
-    f.writer_rotation = layer.rotation;
-    f.attn_rotated = layer.attn_rotated.count ? &layer.attn_rotated : nullptr;
-    f.ffn_rotated = layer.ffn_rotated.count ? &layer.ffn_rotated : nullptr;
-    block.Lower(
-        [&](families::decoder::Mixer) {
-          run(layer.mixer[split & layer.mixer_mask]);
-        },
-        [&](families::decoder::DenseResidual) {
-          const auto key =
-              unsigned(!lora.Group(QwenSite::kGateUp, f.l).empty()) +
-              2 * unsigned(!lora.Group(QwenSite::kDown, f.l).empty());
-          run(layer.ffn[key & layer.ffn_mask]);
-        });
-  }
+  DecodeTrunk trunk{f, *programs_, split};
+  if (!arena_.runtime.Run(programs_->decode->start, &f) ||
+      !arena_.runtime.Run(programs_->decode->trunk.launches(), &trunk))
+    throw std::runtime_error("decode launch failed");
   if (logits)
     QwenOutputRow{weights_,
                   f.s.decode.hidden.data(),

@@ -25,7 +25,7 @@ bool Executor::Quantize(hipStream_t stream, const float* x,
     q->data = ready;
     return true;
   }
-  void* slot = s_.x_q8[stream == side_stream_];
+  void* slot = s_.x_q8[stream == runtime_.projection.stream()];
   if (::gufo::hip::ggml::PackRows(x, slot, static_cast<int>(n_tokens),
                                   static_cast<int>(k), stream) != 0) {
     AssignError(error_msg, "activation quantization failed");
@@ -797,7 +797,7 @@ bool Executor::RunDense(ProjectionLaunch launch, const DeviceTensor& w,
   const unsigned key =
       MatrixRows(rows) * DenseMatrix | prefill_phase * DensePrefill |
       (batch && rows > kDecodeRows) * decoder::DenseBatch |
-      (launch.stream == side_stream_) * DenseSide |
+      (launch.stream == runtime_.projection.stream()) * DenseSide |
       bool(launch.input.half) * DenseHalf |
       bool(launch.input.tiled) * DenseTiled | bool(launch.input.q8) * DenseQ8 |
       (prefill_phase && rows >= gufo::hip::kQ8ActTileTokens &&

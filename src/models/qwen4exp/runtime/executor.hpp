@@ -31,6 +31,8 @@
 #include "src/core/hip/scratch_arena.hpp"
 #include "src/core/quant/exl3/workspace.hpp"
 #include "src/core/session_mode.hpp"
+#include "src/core/text/block_program.hpp"
+#include "src/core/text/decoder_executor.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/workspace.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
@@ -81,7 +83,6 @@ struct HcNorm {
 };
 
 class Executor;
-class SnapshotAllocator;
 struct AbliterationSpan;
 struct AbliterationAddSpan;
 struct SnapshotHeader;
@@ -196,7 +197,7 @@ struct KvarnPass {
 /// caches, PLE conv history, plus the host-side n-gram window. A
 /// speculative forward additionally keeps per-token snapshots of every
 /// recurrent buffer so the batch can be cut back to its accepted prefix.
-class Session {
+class Session : public ::gufo::hip::KvBlockSession {
 public:
   ~Session();
   Session(const Session&) = delete;
@@ -282,19 +283,7 @@ public:
     observe_all_rows_ = all_rows;
   }
   // Stable device table; only newly mapped entries are uploaded before writes.
-  void EnsureKvRows(std::uint32_t rows);
-  void TrimKvRows(std::uint32_t rows);
-  void PrepareKvRestoreRows(std::uint32_t rows);
-  void EnsureKvRestoreBlock(std::uint32_t logical);
-  void MapKvBlock(std::uint32_t logical, std::uint32_t physical);
-  void UploadKvTable();
-  void UnshareKvRows(std::uint32_t first, std::uint32_t end);
-  void ReleaseMappedKvBlocks(std::size_t first = 0) noexcept;
-  static constexpr std::uint32_t kUnmappedKvBlock =
-      ::gufo::hip::KvBlockSession::kUnmapped;
   std::uint32_t ReserveKvRows(std::uint32_t rows, std::uint32_t margin);
-  std::uint32_t ReleaseKvReservation() noexcept;
-  [[nodiscard]] std::size_t MappedKvBlocks() const { return kv_blocks_.size(); }
 
   void SetCancellationCheck(std::function<bool()> check);
   [[nodiscard]] bool CheckCancellation(std::string* error) const;
@@ -316,7 +305,7 @@ public:
     return vision_input_.Bytes();
   }
   [[nodiscard]] std::size_t GraphCount() const noexcept {
-    return graphs_.size();
+    return graphs_.captured.size();
   }
   /// PLE rows this session has gathered, including prefetches, since creation.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept {
@@ -407,7 +396,6 @@ private:
   bool wide_pass_undone_{false};  ///< WidePassUndone()
   Executor* owner_{nullptr};
   qwen::vision::DeviceInput vision_input_;
-  std::uint32_t max_context_{0};
   bool mtp_enabled_{false};
   bool dflash_taps_{false};
   std::shared_ptr<const qwen::AbliterationSettings> abliteration_;
@@ -483,14 +471,7 @@ private:
   __half* kvarn_fp16_{nullptr};
   std::uint8_t* kvarn_records_{nullptr};  ///< record plane, attention layer 0
   std::size_t kvarn_records_pitch_{0};    ///< bytes per layer of that plane
-  std::uint32_t* kv_table_{nullptr};
-  std::shared_ptr<hip::KvBlockPool> kv_pool_;
-  hip::KvBlockReservation kv_reservation_;
   hip::HostAllocations kv_table_host_owner_;
-  std::uint32_t* kv_table_host_{nullptr};
-  ::gufo::hip::KvBlockSession BlockSession();
-  std::vector<std::uint32_t> kv_blocks_;
-  std::size_t kv_unmapped_blocks_{0};
 
   RollbackRows ple_snapshots_;  ///< [max_spec-1][PleConvHistory()][hc_dim]
   NgramHistory ngram_;
@@ -525,8 +506,7 @@ private:
   std::uint32_t blocks_{0};  ///< host shadow of Control::blocks
   /// Captured decode graphs by batch shape, and the shapes that ran eagerly
   /// once (the GEMM tier's arena must be grown before capture).
-  std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
-  std::unordered_set<std::uint64_t> warmed_;
+  ::gufo::hip::SessionGraphs graphs_;
   std::vector<void*> allocations_;
   std::size_t allocated_bytes_{0};
   std::size_t rollback_bytes_{0};
@@ -1600,11 +1580,9 @@ private:
                  std::uint32_t checkpoint_tokens = 0,
                  const std::uint16_t* mixed_rotated = nullptr,
                  ConvertedRows mixed = {});
-  /// Whether side_stream_ is part of a graph capture (no synchronize).
-  [[nodiscard]] bool SideCapturing() const;
   /// Decode weight prefetch (upstream #1433): inside a Run pass of at most
   /// kVecBatch decode rows, queues reads of the first `a_bytes`/`b_bytes` of
-  /// each weight on weight_prefetch_stream_ once the main stream reaches
+  /// each weight on runtime_.prefetch.stream() once the main stream reaches
   /// this point, so that the later projection reads them from the MALL.
   /// Exact: only the cache state changes.
   void PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
@@ -1625,9 +1603,6 @@ private:
     return format_.decode_mixer_copies && !m.down_q8.empty() ? m.down_q8
                                                              : m.down;
   }
-  bool BeginSide(std::string* error) const;
-  hipError_t RecordSide() const noexcept;
-  bool WaitSide(std::string* error) const;
   bool RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
                     void* context, std::string* error);
   [[nodiscard]] bool SideBranchAvailable() const noexcept;
@@ -1700,6 +1675,13 @@ private:
   bool ForwardMixer(families::decoder::Mixer mixer, Session& session,
                     const MixerPass& pass, HcMixed mixed,
                     const std::uint16_t* rotated, std::string* error);
+  struct TrunkCall;
+  struct TrunkState;
+  static core::plan::BlockTable TrunkBindings(core::plan::Kernel attention,
+                                              core::plan::Kernel recurrent,
+                                              core::plan::Kernel feed);
+  core::plan::BlockProgram trunk_, packed_trunk_, score_trunk_;
+  void BindTrunk();
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
                    std::uint32_t start_pos, std::uint32_t pool_grid,
@@ -1786,15 +1768,14 @@ private:
   FormatPolicy format_;
   NgramTable* ngram_{nullptr};
   Options options_;
-  [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;
-  mutable std::once_flag snapshot_allocator_once_;
-  mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;
+  [[nodiscard]] std::shared_ptr<hip::SnapshotAllocator> GetSnapshotAllocator()
+      const;
   std::shared_ptr<void> checkpoint_storage_;
-  /// Main execution stream. Side work joins it through side_done_.
-  hipStream_t stream_{nullptr};
-  hipStream_t side_stream_{nullptr};
-  hipEvent_t side_start_{nullptr};
-  hipEvent_t side_done_{nullptr};
+  /// Main execution stream. Side work joins it through
+  /// runtime_.projection.done().
+  ::gufo::hip::DecoderExecutor runtime_;
+  // Kernel call frames take the native handle by reference.
+  hipStream_t& stream_ = runtime_.stream;
   /// MaterializeGdn(kIdle)'s stream (never the executor stream, which a
   /// peer may be recording a graph on).
   hipStream_t chain_stream_{nullptr};
@@ -1811,9 +1792,9 @@ private:
   bool UndoWidePass(Session& session, const NgramHistory& ngram,
                     const WideProgress& progress, std::string* error_msg);
   /// Whether 1-8-row decode passes run the Q8_0 shared expert on
-  /// side_stream_ (upstream #1048/#1107). Their graphs then fork and join
-  /// once per MoE layer; what those dependencies cost depends on the
-  /// runtime (cheap on Linux/ROCm 10.1, about 50 us per layer on
+  /// runtime_.projection.stream() (upstream #1048/#1107). Their graphs then
+  /// fork and join once per MoE layer; what those dependencies cost depends on
+  /// the runtime (cheap on Linux/ROCm 10.1, about 50 us per layer on
   /// Windows/TheRock 10.0), so Create measures both layouts
   /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap; EXL3
   /// decode keeps its own fused shared MLP overlap.
@@ -1824,9 +1805,6 @@ private:
   /// Decode weight prefetch (PrefetchWeights): a read-only stream that warms
   /// the last-level cache with weights a later kernel of the pass reads,
   /// while short latency-bound kernels leave DRAM idle.
-  hipStream_t weight_prefetch_stream_{nullptr};
-  hipEvent_t weight_prefetch_fork_{nullptr};
-  hipEvent_t weight_prefetch_done_{nullptr};
   bool weight_prefetch_pending_{false};
   /// Set with decode_overlap_ in Create: both depend on cheap cross-stream
   /// dependencies inside decode graphs. EXL3 models have no Q8_0 shared
@@ -1838,8 +1816,9 @@ private:
   void* router_fused_state_{nullptr};   ///< RouterFused
   void* gdn_fused_state_{nullptr};      ///< GatedDeltaNet's fused decode
   void* indexer_fused_state_{nullptr};  ///< IndexerDecodeFused
-  /// IndexerDecodeFused's projection-free launch on side_stream_ (the EXL3
-  /// decode indexer branch), which may run beside a main-stream launch.
+  /// IndexerDecodeFused's projection-free launch on
+  /// runtime_.projection.stream() (the EXL3 decode indexer branch), which may
+  /// run beside a main-stream launch.
   void* indexer_side_fused_state_{nullptr};
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused (upstream #894)
   hipblasHandle_t blas_{nullptr};

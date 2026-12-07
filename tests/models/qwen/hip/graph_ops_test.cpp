@@ -15,10 +15,10 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/hip/detail/hip_graph_decode_executor.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/text/decoder_executor.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -36,8 +36,9 @@
 #include "tests/models/qwen/support/synthetic_weights.hpp"
 
 void TestHipGraphDecodeStep() {
-  hipStream_t stream = nullptr;
-  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  gufo::hip::DecoderExecutor runtime;
+  HIP_CHECK(runtime.Open(hipStreamNonBlocking, false));
+  const auto stream = runtime.stream;
 
   constexpr std::size_t hidden_size = 256;
   constexpr std::size_t vocab_size = 1024;
@@ -65,7 +66,7 @@ void TestHipGraphDecodeStep() {
   HIP_CHECK(hipMemcpy(d_weight, h_w.data(), hidden_size * sizeof(float),
                       hipMemcpyHostToDevice));
 
-  gufo::hip::detail::HipGraphDecodeExecutor executor;
+  gufo::hip::detail::GraphSlot graph;
   constexpr gufo::hip::detail::HipGraphCaptureKey graph_key{
       .execution_identity = 11,
       .workload_identity = 29,
@@ -74,14 +75,14 @@ void TestHipGraphDecodeStep() {
       .execution_identity = 11,
       .workload_identity = 31,
   };
-  gufo::test::Expect(executor.IsEnabled(), "HIP graph executor disabled");
-  gufo::test::Expect(!executor.IsCaptured(),
+  gufo::test::Expect(graph.IsEnabled(), "HIP graph executor disabled");
+  gufo::test::Expect(!graph.IsCaptured(),
                      "new HIP graph executor is already captured");
 
   bool threw = false;
   try {
-    executor.TryCapture(stream, graph_key,
-                        [] { HIP_CHECK(hipErrorOutOfMemory); });
+    runtime.TryCapture(graph, graph_key,
+                       [] { HIP_CHECK(hipErrorOutOfMemory); });
   } catch (const std::runtime_error&) {
     threw = true;
   }
@@ -107,8 +108,8 @@ void TestHipGraphDecodeStep() {
                                stream);
     };
 
-    if (!executor.IsCaptured()) {
-      const bool ok = executor.TryCapture(stream, graph_key, [&] {
+    if (!graph.IsCaptured()) {
+      const bool ok = runtime.TryCapture(graph, graph_key, [&] {
         StepOps();
         // A different request may allocate/copy a snapshot during capture.
         // Global capture or a blocking stream makes these independent copies
@@ -134,16 +135,16 @@ void TestHipGraphDecodeStep() {
         }).get();
       });
       gufo::test::Expect(ok, "HIP graph capture failed");
-      gufo::test::Expect(executor.IsCapturedFor(graph_key),
+      gufo::test::Expect(graph.IsCapturedFor(graph_key),
                          "HIP graph capture key was not retained");
-      gufo::test::Expect(!executor.IsCapturedFor(mismatched_key),
+      gufo::test::Expect(!graph.IsCapturedFor(mismatched_key),
                          "mismatched HIP graph key was accepted");
-      gufo::test::Expect(!executor.Launch(stream, mismatched_key),
+      gufo::test::Expect(!runtime.Replay(graph, mismatched_key),
                          "HIP graph replay accepted a mismatched key");
-      const bool launch_ok = executor.Launch(stream, graph_key);
+      const bool launch_ok = runtime.Replay(graph, graph_key);
       gufo::test::Expect(launch_ok, "HIP graph launch failed");
     } else {
-      const bool ok = executor.Launch(stream, graph_key);
+      const bool ok = runtime.Replay(graph, graph_key);
       gufo::test::Expect(ok, "HIP graph replay failed");
     }
 
@@ -168,10 +169,10 @@ void TestHipGraphDecodeStep() {
     }
   }
 
-  executor.Reset();
-  gufo::test::Expect(!executor.IsCaptured(),
+  graph.Reset();
+  gufo::test::Expect(!graph.IsCaptured(),
                      "HIP graph reset retained capture state");
-  gufo::test::Expect(!executor.IsCapturedFor(graph_key),
+  gufo::test::Expect(!graph.IsCapturedFor(graph_key),
                      "HIP graph reset retained capture identity");
 
   HIP_CHECK(hipFree(d_embd));
@@ -179,7 +180,7 @@ void TestHipGraphDecodeStep() {
   HIP_CHECK(hipFree(d_normed));
   HIP_CHECK(hipFree(d_weight));
   HIP_CHECK(hipFree(d_params));
-  HIP_CHECK(hipStreamDestroy(stream));
+  HIP_CHECK(runtime.Close());
 }
 
 // A captured decode step bakes the recurrent-state pointers of the pass it
@@ -260,17 +261,17 @@ void TestHipGraphRecurrentFork() {
   const auto expected = state_bytes(reference);
 
   QwenGpuArena arena(config, 16);
-  gufo::hip::detail::HipGraphDecodeExecutor executor;
+  gufo::hip::detail::GraphSlot graph;
   seed(arena);
   const auto seeded = state_bytes(arena);
   arena.SaveState(1);
   const auto pinned_pass = arena.BeginRecurrentWrite();
   const auto pinned_key = key_for(arena);
   Expect(pinned_pass.Diverges(), "pass after the pin must diverge");
-  Expect(executor.TryCapture(arena.stream, pinned_key,
-                             [&] { step(arena, pinned_pass); }),
+  Expect(arena.runtime.TryCapture(graph, pinned_key,
+                                  [&] { step(arena, pinned_pass); }),
          "HIP graph capture of the diverging pass failed");
-  Expect(executor.Launch(arena.stream, pinned_key),
+  Expect(arena.runtime.Replay(graph, pinned_key),
          "HIP graph launch of the diverging pass failed");
   Expect(state_bytes(arena) == expected,
          "captured diverging pass changed the recurrence");
@@ -279,7 +280,7 @@ void TestHipGraphRecurrentFork() {
   const auto in_place_pass = arena.BeginRecurrentWrite();
   const auto in_place_key = key_for(arena);
   Expect(!in_place_pass.Diverges(), "second pass after a pin must be in place");
-  Expect(in_place_key != pinned_key && !executor.IsCapturedFor(in_place_key),
+  Expect(in_place_key != pinned_key && !graph.IsCapturedFor(in_place_key),
          "in-place pass must not reuse the diverging graph");
 
   // After a restore the pair is the one the graph recorded: replay it.
@@ -291,7 +292,7 @@ void TestHipGraphRecurrentFork() {
              replay_pass.recurrent_in == pinned_pass.recurrent_in &&
              replay_pass.recurrent_out == pinned_pass.recurrent_out,
          "pass after a restore must reuse the post-pin buffer pair");
-  Expect(executor.IsCapturedFor(key_for(arena)),
+  Expect(graph.IsCapturedFor(key_for(arena)),
          "graph key must match across the restore");
   // The destination still holds the first pass's result; poison it so the
   // replay has to produce the bytes again.
@@ -299,7 +300,7 @@ void TestHipGraphRecurrentFork() {
                            conv_elements * sizeof(float), arena.stream));
   HIP_CHECK(hipMemsetAsync(replay_pass.recurrent_out, 0x5A,
                            delta_elements * sizeof(float), arena.stream));
-  Expect(executor.Launch(arena.stream, key_for(arena)),
+  Expect(arena.runtime.Replay(graph, key_for(arena)),
          "HIP graph replay after the restore failed");
   Expect(state_bytes(arena) == expected,
          "graph replay after the restore changed the recurrence");

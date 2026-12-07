@@ -1237,7 +1237,7 @@ bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& slot) {
   executor.h_last_hidden_.clear();
   executor.last_verification_rows_ = 0;
   executor.last_hidden_offset_ = 0;
-  executor.graph_executor_.Reset();
+  executor.decode_graph_.Reset();
   state.position = metadata.position;
   state.logits_valid = metadata.logits_valid;
   state.verification = false;

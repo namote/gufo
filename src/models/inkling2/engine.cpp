@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,9 @@
 #include "src/core/hip/device_buffer.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/resident_weights.hpp"
+#include "src/core/text/batch_rows.hpp"
+#include "src/core/text/block_program.hpp"
+#include "src/core/text/decoder_executor.hpp"
 #include "src/ext/session_state_hip.hpp"
 #include "src/families/decoder/operands.hpp"
 #include "src/families/decoder/workspace.hpp"
@@ -70,10 +74,11 @@ std::shared_mutex& CaptureGate() {
 
 namespace {
 
-void Check(hipError_t e, const char* what) {
+bool Check(hipError_t e, const char* what) {
   if (e != hipSuccess)
     throw std::runtime_error(std::string("inkling2: ") + what + ": " +
                              hipGetErrorString(e));
+  return true;
 }
 
 using DeviceStorage = core::hip::DeviceBuffer<>;
@@ -108,8 +113,7 @@ struct Engine::Impl {
   const Inkling2Weights* w = nullptr;
   hipStream_t s = nullptr;
   // Prefill side stream for projections that run beside larger ones.
-  hipStream_t ps = nullptr;
-  hipEvent_t ev_fork = nullptr, ev_join = nullptr;
+  ::gufo::hip::DecoderExecutor runtime;
   // Cancellable passes: the last two visits' ends (see MaybeYield).
   hipEvent_t ev_visit[2] = {};
   // Decode steps: dense weights are read on a side stream while the
@@ -126,14 +130,6 @@ struct Engine::Impl {
   // prefetch saves (decode 39.4 tok/s with it, 46.0 without at C = 1).
   static constexpr int kPrefetchBlocks = 8;
   bool decode_prefetch = false;
-  hipStream_t dps = nullptr;
-  hipEvent_t ev_pf = nullptr, ev_pfj = nullptr;
-  static bool Fence(hipStream_t producer, hipStream_t consumer,
-                    hipEvent_t event) {
-    Check(hipEventRecord(event, producer), "lane record");
-    Check(hipStreamWaitEvent(consumer, event, 0), "lane wait");
-    return true;
-  }
   // DSpark drafter (Engine::AttachDrafter) and the target features it reads:
   // the inputs of visit slots 5, 29 and 47 and the final normed output, [row]
   // [4][2304]. Each live Forward owns its prefill rows across yields.
@@ -284,7 +280,7 @@ struct Engine::Impl {
   };
   std::array<LayerFast, 24> lf{};
   bool batch_ok = false;  // fs::DecodePlan::batch_capable
-  hipStream_t ds = nullptr;
+  hipStream_t& ds = runtime.stream;
   // prefill scratch (f16 activations, expert grouping, dense work items)
   void *p_iq16, *p_ik16, *p_iv16, *p_ob16, *p_h16, *p_act16, *p_qn16;
   float* p_rn;
@@ -575,7 +571,7 @@ struct Engine::Impl {
       return {unsigned(context), (uint64_t(rows) << 3) | modes};
     }
   };
-  std::map<GraphKey, ::gufo::hip::detail::HipGraphDecodeExecutor> graphs;
+  std::map<GraphKey, ::gufo::hip::detail::GraphSlot> graphs;
   bool verify_mode = false;
   // all rows of the verification are one session's (else several sessions'
   // rows, each run through the per-row attention kernel)
@@ -680,7 +676,7 @@ struct Engine::Impl {
       // No queued work of this pass may outlive it: the next Forward reuses
       // the scratch (both streams).
       Check(hipStreamSynchronize(s), "cancel sync");
-      Check(hipStreamSynchronize(ps), "cancel sync");
+      Check(hipStreamSynchronize(runtime.projection.stream()), "cancel sync");
       throw PrefillCancelled();
     }
   }
@@ -751,7 +747,7 @@ struct Engine::Impl {
     // (expert routing, logits) with this stream: drain it before the lock is
     // released.
     Check(hipStreamSynchronize(s), "yield sync");
-    Check(hipStreamSynchronize(ps), "yield sync");
+    Check(hipStreamSynchronize(runtime.projection.stream()), "yield sync");
     y->lock->unlock();  // the decode round of other sessions takes the engine
                         // mutex
     try {
@@ -795,23 +791,9 @@ struct Engine::Impl {
     DropGraphs();
     // drain copies into the pinned buffers (a step that threw before its
     // sync) before host_pinned releases them below
-    for (hipStream_t st : {ds, ps, dps})
-      if (st)
-        (void)hipStreamSynchronize(st);
-    if (ds)
-      (void)hipStreamDestroy(ds);
-    if (ps)
-      (void)hipStreamDestroy(ps);
-    if (dps)
-      (void)hipStreamDestroy(dps);
-    for (hipEvent_t e : {ev_pf, ev_pfj})
-      if (e)
-        (void)hipEventDestroy(e);
-    host_pinned.Reset();  // the streams above are drained or destroyed
-    if (ev_fork)
-      (void)hipEventDestroy(ev_fork);
-    if (ev_join)
-      (void)hipEventDestroy(ev_join);
+    runtime.Drain();
+    runtime.Close();
+    host_pinned.Reset();
     for (hipEvent_t e : {ev_visit[0], ev_visit[1]})
       if (e)
         (void)hipEventDestroy(e);
@@ -978,13 +960,7 @@ struct Engine::Impl {
         }
       }
     }
-    Check(hipStreamCreateWithFlags(&ds, hipStreamNonBlocking), "decode stream");
-    Check(hipStreamCreateWithFlags(&ps, hipStreamNonBlocking), "side stream");
-    Check(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "event");
-    Check(hipStreamCreateWithFlags(&dps, hipStreamNonBlocking), "prefetch");
-    Check(hipEventCreateWithFlags(&ev_pf, hipEventDisableTiming), "event");
-    Check(hipEventCreateWithFlags(&ev_pfj, hipEventDisableTiming), "event");
-    Check(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "event");
+    Check(runtime.Open(hipStreamNonBlocking, true), "execution streams");
     for (hipEvent_t* e : {&ev_visit[0], &ev_visit[1]})
       Check(hipEventCreateWithFlags(e, hipEventDisableTiming), "event");
     // Decode buffers are decode_rows tokens wide ([token][...]); a step of nb
@@ -1248,7 +1224,8 @@ struct Engine::Impl {
                   F.proj ? half_input(j) : nullptr);
     }
     hipStream_t stream(const core::plan::BoundLaunch& op) const {
-      return op.lane == core::plan::Lane::kSide ? e.ps : e.s;
+      return op.lane == core::plan::Lane::kSide ? e.runtime.projection.stream()
+                                                : e.s;
     }
     void dense(const core::plan::BoundLaunch& op) {
       const auto j = op.shape.range;
@@ -1722,13 +1699,14 @@ struct Engine::Impl {
     using Op = core::plan::BoundLaunch;
     Impl& e;
     const DecodeProgram& p;
+    std::span<const VisitOperands> visits;
     int ctx, begin, n;
     int prelude_n{};
     bool partials{};
     fs::ConvResidArgs deferred{};
     bool pending{};
     const VisitOperands& V(const Op& op) const {
-      return e.prefill->visits[op.shape.range];
+      return visits[op.shape.range];
     }
     const LayerWeights& L(const Op& op) const { return e.w->layers[op.layer]; }
     auto stream() const { return e.ds; }
@@ -1774,8 +1752,9 @@ struct Engine::Impl {
     bool issued_touch{};
     void Touch(const Op& op) {
       if (std::exchange(issued_touch, true))
-        Fence(e.ds, e.dps, e.ev_pf);
-      fs::TouchN(e.dps, V(op).prefetch[op.shape.cols], kPrefetchBlocks);
+        Check(e.runtime.prefetch.Fork(e.ds), "lane fork");
+      fs::TouchN(e.runtime.prefetch.stream(), V(op).prefetch[op.shape.cols],
+                 kPrefetchBlocks);
     }
     void mix(const float* query, float* out, int nq, const float* const* norm,
              int stride) {
@@ -2269,12 +2248,11 @@ struct Engine::Impl {
     const auto& p = decode_plans.at(
         DecodeShape::Of(nb, verify_mode, verify_one_session, decode_prefetch,
                         bucket_ctx, decode_mask));
-    DecodeFrame frame{*this, p, bucket_ctx, 0, nb};
+    const auto programs = prefill.load();
+    DecodeFrame frame{*this, p, programs->visits, bucket_ctx, 0, nb};
     nblk_alloc = 0;
     d_ns = 0;
-    if (!core::plan::ExecutePlan(
-            p.launches, &frame, [&] { return Fence(ds, dps, ev_pf); },
-            [&] { return Fence(dps, ds, ev_pfj); }))
+    if (!runtime.RunOn(ds, runtime.prefetch, p.launches, &frame, Check))
       throw std::runtime_error(
           "inkling2: decode family rejected its prepared geometry");
   }
@@ -2297,8 +2275,8 @@ struct Engine::Impl {
         // empty entry makes failed captures use the eager plan thereafter.
         const std::unique_lock gate(CaptureGate());
         try {
-          (void)graph.TryCapture(ds, key.Identity(),
-                                 [&] { RunDecodePlan(key.context); });
+          (void)runtime.TryCapture(graph, key.Identity(),
+                                   [&] { RunDecodePlan(key.context); });
         } catch (const std::exception&) {
           // A capture can reject a launch which is legal on the eager stream.
         }
@@ -2310,7 +2288,7 @@ struct Engine::Impl {
                        key.context, key.rows);
       }
       if (graph.IsCaptured()) {
-        if (!graph.Launch(ds, key.Identity()))
+        if (!runtime.Replay(graph, key.Identity()))
           throw std::runtime_error("inkling2: graph launch failed");
         return;
       }
@@ -2579,12 +2557,13 @@ struct Engine::Impl {
   using PrefillCache = core::plan::PlanCache<unsigned, VisitProgram>;
   struct PrefillPrograms {
     std::vector<std::unique_ptr<PrefillCache>> layers;
-    std::array<BoundList, 2> trunk;
+    std::array<core::plan::BlockProgram, 2> trunk;
+    StateLayout layout;
     BoundList head_input, head_output;
     std::vector<VisitOperands> visits;
     std::shared_ptr<Drafter> drafter;
   };
-  std::shared_ptr<const PrefillPrograms> prefill;
+  std::atomic<std::shared_ptr<const PrefillPrograms>> prefill;
   struct PrefillInputs {
     std::shared_ptr<void> words;
     std::shared_ptr<float> features;
@@ -2599,8 +2578,8 @@ struct Engine::Impl {
     for (int i = 0; i < bank_size; ++i)
       st.ptr[st.n++] = bank[i];
     st.ptr[st.n++] = bankout;
-    kk::Mix(ps, st, msgq[ip], 4, kEmbd, T, b ? msgs_next : msgs, cfg->rms_eps,
-            inverse ? minv[b] : nullptr);
+    kk::Mix(runtime.projection.stream(), st, msgq[ip], 4, kEmbd, T,
+            b ? msgs_next : msgs, cfg->rms_eps, inverse ? minv[b] : nullptr);
   }
   struct PrefillPass {
     Impl& e;
@@ -2611,8 +2590,6 @@ struct Engine::Impl {
     int prelude_count{}, bank_size{};
     std::optional<PrefillLayer> frame;
     std::span<const core::plan::BoundLaunch> tail;
-    bool fork() { return Fence(e.s, e.ps, e.ev_fork); }
-    bool join() { return Fence(e.ps, e.s, e.ev_join); }
 
     void embed() {
       kk::EmbedRows(e.s, static_cast<int>(e.w->token_embd.type),
@@ -2679,9 +2656,8 @@ struct Engine::Impl {
       auto ops = std::span(program.ops);
       const auto cut = std::min(program.expert_start, ops.size());
       tail = ops.subspan(cut);
-      core::plan::ExecutePlan(
-          ops.first(cut), &frame.value(), [&] { return fork(); },
-          [&] { return join(); });
+      e.runtime.RunOn(e.s, e.runtime.projection, ops.first(cut), &frame.value(),
+                      Check);
     }
     void experts() { core::plan::ExecutePlan(tail, &frame.value()); }
     void end(const core::plan::BoundLaunch& op) {
@@ -2689,7 +2665,7 @@ struct Engine::Impl {
       const auto block = e.cfg->Decoder().At(op.layer);
       if (op.layer + 1 < e.cfg->Decoder().Visits() &&
           e.MaybeYield(e.run, true) && block.next_message) {
-        fork();
+        Check(e.runtime.projection.Fork(e.s), "lane fork");
         e.PrefillMessage(block.position.layer + 1, bank_size,
                          e.T >= kMsgInvTokens);
       }
@@ -2744,8 +2720,58 @@ struct Engine::Impl {
   void PreparePlans() {
     auto next = std::make_shared<PrefillPrograms>(MakePrefillPlans());
     PrepareDecodePlans();
-    prefill = std::move(next);
+    prefill.store(std::move(next));
   }
+  struct VisitState {
+    StateLayout& layout;
+    const Engine& engine;
+    void Bind(const core::plan::BoundLaunch& op) {
+      const auto& c = engine.config();
+      auto& slot = layout.slots.at(op.writes.back().index);
+      slot.global = c.Decoder().At(op.layer).global_attention;
+      slot.compressed = slot.global && IsKvarn(engine.kv_);
+      slot.rows = slot.compressed ? kKvarnPlaneRows
+                  : slot.global   ? engine.capacities_.context
+                                  : engine.ring_rows();
+    }
+  };
+
+  StateLayout DeclareState(const core::plan::BlockProgram& pass) const {
+    StateLayout layout;
+    layout.slots.resize(cfg->Decoder().Visits());
+    VisitState bindings{layout, *eng};
+    pass.PlaceState(&bindings);
+    auto& state = layout.state;
+    const mem::RegionShape kv_rows{kKvRowBytes, eng->capacities_.context};
+    auto kv_buffer = [&](bool global) {
+      return global ? state.Context(kv_rows)
+                    : state.Fixed(kKvRowBytes * eng->ring_rows());
+    };
+    // Keep physical state buffer IDs in slot order across repeated visits.
+    for (auto& slot : layout.slots) {
+      slot.k = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
+                               : kv_buffer(slot.global);
+      slot.v = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
+                               : kv_buffer(slot.global);
+      if (slot.compressed)
+        slot.records = state.Context(
+            {kKvarnSubRowBytes,
+             KvarnRegionSubRows(eng->kvarn_, eng->capacities_.context)});
+      slot.conv = state.Fixed(kConvBytesPerVisit);
+    }
+    layout.table = state.Fixed(layout.slots.size() * sizeof(fs::SlotEntry));
+    layout.logits = state.Fixed(size_t(cfg->n_vocab_text) * sizeof(float));
+    if (dsp) {
+      for (unsigned l = 0; l < layout.dk.size(); ++l) {
+        const bool global = !Drafter::WindowLayer(l);
+        layout.dk[l] = kv_buffer(global);
+        layout.dv[l] = kv_buffer(global);
+      }
+      layout.df = state.Fixed(kDraftFBytes);
+    }
+    return layout;
+  }
+
   PrefillPrograms MakePrefillPlans() {
     using namespace core::plan;
     using L = PrefillLayer;
@@ -2805,7 +2831,7 @@ struct Engine::Impl {
         {"MoeTail", FamilyKernel<&L::tail>},
         {"Add", FamilyKernel<&L::add>},
     };
-    static const KernelTable pass_kernels{
+    static const BlockTable pass_kernels{
         {"EmbedRows", FamilyKernel<&P::embed>},
         {"EmbeddingNorm", FamilyKernel<&P::norm>},
         {"InputRows", FamilyKernel<&P::images>},
@@ -2816,7 +2842,7 @@ struct Engine::Impl {
         {"NextMessage", FamilyKernel<&P::message>},
         {"ExpertTail", FamilyKernel<&P::experts>},
         {"DraftFeature", FamilyKernel<&P::capture>},
-        {"Layer", FamilyKernel<&P::layer>},
+        {"Layer", {FamilyKernel<&P::layer>, FamilyKernel<&VisitState::Bind>}},
         {"VisitEnd", FamilyKernel<&P::end>},
     };
     static const KernelTable head_kernels{
@@ -2828,10 +2854,10 @@ struct Engine::Impl {
         {"DraftCapture", FamilyKernel<&H::capture>},
         {"DraftInject", FamilyKernel<&H::inject>},
     };
-    std::array<BoundList, 2> pass;
+    std::array<BlockProgram, 2> pass;
     for (unsigned i = 0; i < pass.size(); ++i)
-      pass[i] =
-          BuildPlan(PrefillPassList(*cfg, bool(dsp), i != 0), pass_kernels);
+      pass[i] = BlockProgram({PrefillPassList(*cfg, bool(dsp), i != 0), {}},
+                             pass_kernels);
     auto input =
         BuildPlan(PrefillHeadList(false, bool(dsp), false), head_kernels);
     auto output = BuildPlan(PrefillHeadList(true, false, !head_terms.empty()),
@@ -2863,8 +2889,14 @@ struct Engine::Impl {
             return VisitProgram{BuildPlan(std::move(list), visit_kernels), cut};
           }));
     }
-    return {std::move(layers), std::move(pass),   std::move(input),
-            std::move(output), std::move(visits), dsp};
+    auto layout = DeclareState(pass.front());
+    return {std::move(layers),
+            std::move(pass),
+            std::move(layout),
+            std::move(input),
+            std::move(output),
+            std::move(visits),
+            dsp};
   }
 
   // ---- one ubatch ----
@@ -2880,9 +2912,8 @@ struct Engine::Impl {
           "token copy");
     nblocks = 0;
     PrefillPass pass{*this, ss, programs, inputs, first_idx};
-    core::plan::ExecutePlan(
-        programs.trunk[T >= kMsgInvTokens], &pass, [&] { return pass.fork(); },
-        [&] { return pass.join(); });
+    runtime.RunOn(s, runtime.projection,
+                  programs.trunk[T >= kMsgInvTokens].launches(), &pass, Check);
     ss.pos_ += T;
     const bool has_cps = ubatch_cps != nullptr && !ubatch_cps->empty();
     bool has_interior = false, has_at_end = false;
@@ -3110,51 +3141,15 @@ void Engine::CalibrateDecodePrefetch() {
                I.decode_prefetch ? "on" : "off", best[1] * 1e3, best[0] * 1e3);
 }
 
-Engine::StateLayout Engine::DeclareState() const {
-  StateLayout layout;
-  auto& state = layout.state;
-  const mem::RegionShape kv_rows{kKvRowBytes, capacities_.context};
-  auto kv_buffer = [&](bool global) {
-    return global ? state.Context(kv_rows)
-                  : state.Fixed(kKvRowBytes * ring_rows());
-  };
-  for (const auto [layer, index] : config().Decoder().Slots()) {
-    auto& slot = layout.slots.emplace_back();
-    slot.global = config().global_layer[layer];
-    slot.compressed = slot.global && IsKvarn(kv_);
-    slot.rows = slot.compressed ? kKvarnPlaneRows
-                : slot.global   ? capacities_.context
-                                : ring_rows();
-    slot.k = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
-                             : kv_buffer(slot.global);
-    slot.v = slot.compressed ? state.Fixed(kKvarnPlaneBytes)
-                             : kv_buffer(slot.global);
-    if (slot.compressed)
-      slot.records = state.Context(
-          {kKvarnSubRowBytes, KvarnRegionSubRows(kvarn_, capacities_.context)});
-    slot.conv = state.Fixed(kConvBytesPerVisit);
-  }
-  layout.table = state.Fixed(layout.slots.size() * sizeof(fs::SlotEntry));
-  layout.logits = state.Fixed(size_t(config().n_vocab_text) * sizeof(float));
-  if (impl_ && has_drafter()) {
-    for (unsigned l = 0; l < layout.dk.size(); ++l) {
-      const bool global = !Drafter::WindowLayer(l);
-      layout.dk[l] = kv_buffer(global);
-      layout.dv[l] = kv_buffer(global);
-    }
-    layout.df = state.Fixed(kDraftFBytes);
-  }
-  return layout;
-}
-
 std::size_t Engine::session_bytes() const {
-  return DeclareState().state.Bytes(mem::StateBytes::kSize);
+  return impl_->prefill.load()->layout.state.Bytes(mem::StateBytes::kSize);
 }
 
 std::size_t Engine::demand_mapped_bytes() const {
   if (!demand_mapped())
     return 0;
-  return DeclareState().state.ContextBytes(mem::StateBytes::kSize);
+  return impl_->prefill.load()->layout.state.ContextBytes(
+      mem::StateBytes::kSize);
 }
 
 bool Engine::demand_mapped() const {
@@ -3162,11 +3157,12 @@ bool Engine::demand_mapped() const {
 }
 
 std::size_t Engine::context_regions() const {
-  return DeclareState().state.context_regions();
+  return impl_->prefill.load()->layout.state.context_regions();
 }
 
 std::size_t Engine::context_pages() const {
-  return DeclareState().state.ContextBytes(mem::StateBytes::kPages) /
+  return impl_->prefill.load()->layout.state.ContextBytes(
+             mem::StateBytes::kPages) /
          mem::kPageBytes;
 }
 
@@ -3187,7 +3183,8 @@ std::size_t Engine::pages_per_block() const {
 }
 
 std::unique_ptr<Session> Engine::NewSession() {
-  const StateLayout layout = DeclareState();
+  const auto programs = impl_->prefill.load();
+  const auto& layout = programs->layout;
   std::unique_ptr<Session> s(
       new Session(layout.slots.size(), layout.dk.size()));
   std::string error;
@@ -3230,7 +3227,7 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->tbl_ = state.data(layout.table);
   s->dlogits_ = state.data<float>(layout.logits);
   s->vocab_ = weights_.config.n_vocab_text;
-  if (impl_->dsp) {
+  if (programs->drafter) {
     for (int l = 0; l < 3; ++l) {
       s->draft_.k[l] = state.data(layout.dk[l]);
       s->draft_.v[l] = state.data(layout.dv[l]);
@@ -3289,14 +3286,18 @@ void Engine::CheckTokens(std::span<const std::int32_t> tokens) const {
       throw std::runtime_error("inkling2: token id out of range");
 }
 
+bool Engine::Owns(const Session* session) const {
+  return session && session->state_ && session->state_->pages() == pages_;
+}
+
 void Engine::PrepareDecode(std::span<Session* const> sessions,
                            std::span<const std::int32_t> tokens) {
   if (sessions.size() != tokens.size() || sessions.size() > capacities_.batch)
     throw std::runtime_error("inkling2: bad decode batch");
   CheckTokens(tokens);
   for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-    if (!*it)
-      throw std::runtime_error("inkling2: missing session in decode batch");
+    if (!Owns(*it))
+      throw std::runtime_error("inkling2: invalid session in decode batch");
     if (std::find(sessions.begin(), it, *it) != it)
       throw std::runtime_error("inkling2: duplicate session in decode batch");
     if ((*it)->pos_ >= capacities_.context)
@@ -3369,22 +3370,25 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
                          std::span<const LinearSample> linear,
                          std::int32_t* sampled) {
   const std::lock_guard lock(mutex_);
-  std::size_t total = 0;
   if (sessions.empty() || sessions.size() != counts.size())
     throw std::runtime_error("inkling2: bad verification batch");
-  for (std::size_t g = 0; g < sessions.size(); ++g) {
-    for (std::size_t h = 0; h < g; ++h)
-      if (sessions[h] == sessions[g])
-        throw std::runtime_error(
-            "inkling2: duplicate session in verification batch");
-    if (counts[g] == 0 || counts[g] > VerifyRows(*sessions[g]))
-      throw std::runtime_error("inkling2: bad verification width");
-    total += counts[g];
-  }
-  if (total != tokens.size() ||
-      total > (sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows) ||
-      (!linear.empty() && linear.size() != total))
+  const auto packed = core::BatchRows::Pack(
+      sessions.size(),
+      sessions.size() == 1 ? kMaxVerifyRows : kMaxBatchVerifyRows,
+      [&](auto i) { return sessions[i]; }, [&](auto i) { return counts[i]; });
+  if (packed.error == core::BatchRows::Error::Duplicate)
+    throw std::runtime_error(
+        "inkling2: duplicate session in verification batch");
+  if (packed.error != core::BatchRows::Error::None ||
+      packed.total != tokens.size() ||
+      (!linear.empty() && linear.size() != packed.total))
     throw std::runtime_error("inkling2: bad verification width");
+  for (std::size_t g = 0; g < sessions.size(); ++g)
+    if (!Owns(sessions[g]) ||
+        !core::BatchRows::FitsContext(sessions[g]->pos_, counts[g],
+                                      capacities_.context) ||
+        counts[g] > VerifyRows(*sessions[g]))
+      throw std::runtime_error("inkling2: bad verification width");
   CheckTokens(tokens);
   int cnt[kMaxVerifyRows] = {};
   std::size_t row0 = 0;
@@ -3434,6 +3438,9 @@ void Engine::CommitVerifyBatch(std::span<Session* const> sessions,
     throw std::runtime_error("inkling2: bad verification commit");
   int keep_i[kMaxVerifyRows], row0_i[kMaxVerifyRows];
   for (std::size_t g = 0; g < sessions.size(); ++g) {
+    if (!Owns(sessions[g]))
+      throw std::runtime_error(
+          "inkling2: invalid session in verification commit");
     Session& s = *sessions[g];
     const std::size_t keep = keeps[g];
     if (keep == 0 || keep > s.verify_rows_ ||
@@ -3679,7 +3686,7 @@ void Engine::ProposeBatch(std::span<ProposeRequest> requests) {
   std::array<Drafter::Request, dsp::kHeadSessions> r{};
   for (std::size_t g = 0; g < requests.size(); ++g) {
     ProposeRequest& q = requests[g];
-    if (!DraftReady(*q.session))
+    if (!Owns(q.session) || !DraftReady(*q.session))
       throw std::runtime_error("inkling2: no draft context at this position");
     if (q.anchor < 0 ||
         static_cast<std::uint32_t>(q.anchor) >= weights_.config.n_vocab_text)
@@ -3798,7 +3805,7 @@ void Engine::Forward(Session& s, std::span<const std::int32_t> tokens,
   impl_->input_rows = rows;
   // A yielded pass may resume after another thread attaches adapters or a
   // drafter.
-  const auto programs = impl_->prefill;
+  const auto programs = impl_->prefill.load();
   Impl::PrefillInputs inputs{
       s.lora_words_, programs->drafter ? impl_->AcquireFeatures() : nullptr};
   std::ranges::copy(s.term_layout_, inputs.layout.begin());

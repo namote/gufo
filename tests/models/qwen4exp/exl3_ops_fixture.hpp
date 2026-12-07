@@ -241,9 +241,10 @@ struct ExecutorTestAccess {
   }
   static std::size_t Graphs(const Session& session) {
     // MtpForward's cache-only graph-key bit; ignore unrelated full-body graphs.
-    return std::ranges::count_if(session.graphs_, [](const auto& entry) {
-      return (entry.first & (std::uint64_t{1} << 45)) != 0;
-    });
+    return std::ranges::count_if(
+        session.graphs_.captured, [](const auto& entry) {
+          return (entry.first & (std::uint64_t{1} << 45)) != 0;
+        });
   }
   /// Executor-owned decode and wide verification storage: a pass that
   /// allocated any of it lazily would change this tuple.

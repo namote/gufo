@@ -96,7 +96,8 @@ struct Executor::MoeRun {
                     e.exl3_.route_arrivals, Exl3RouteTileRows(rows), e.stream_);
   }
   hipStream_t stream(const core::plan::BoundLaunch& op) const {
-    return op.lane == core::plan::Lane::kSide ? e.side_stream_ : e.stream_;
+    return op.lane == core::plan::Lane::kSide ? e.runtime_.projection.stream()
+                                              : e.stream_;
   }
   bool shared_prefill(const core::plan::BoundLaunch& op) {
     const auto h = stream(op);
@@ -528,7 +529,7 @@ struct Executor::MoeRun {
                  e.exl3_shared_workspace_.input
              ? EarlyShared
              : 0U) |
-        (e.stream_ != e.side_stream_ &&
+        (e.stream_ != e.runtime_.projection.stream() &&
                  (reinterpret_cast<std::uintptr_t>(x) % 16) == 0
              ? FuseRouter
              : 0U) |
@@ -623,7 +624,8 @@ void Executor::PrepareMoePlans() {
         .shared_prefill = full_shared,
         .group_gate = l.shexp_gate.exl3 && l.shexp_up.exl3 &&
                       l.shexp_gate.cols == l.shexp_up.cols,
-        .can_fork = side_stream_ && side_start_ && side_done_,
+        .can_fork = runtime_.projection.stream() &&
+                    runtime_.projection.start() && runtime_.projection.done(),
         .shared_q8 = l.shexp_gate.type == GgmlType::kQ8_0 &&
                      l.shexp_up.type == GgmlType::kQ8_0 &&
                      sd.type == GgmlType::kQ8_0,

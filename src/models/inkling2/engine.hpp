@@ -468,6 +468,7 @@ public:
 
 private:
   Engine() = default;
+  bool Owns(const Session* session) const;
   void PrepareDecode(std::span<Session* const> sessions,
                      std::span<const std::int32_t> tokens);
   void CheckTokens(std::span<const std::int32_t> tokens) const;
@@ -486,7 +487,6 @@ private:
     mem::StateBufferId df{};
     mem::StateBufferId logits{};
   };
-  [[nodiscard]] StateLayout DeclareState() const;
   /// Measures whether the decode weight prefetch pays on this device and
   /// keeps it only then.
   void CalibrateDecodePrefetch();

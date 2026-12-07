@@ -87,15 +87,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
         graph_key.workload_identity, lora_mask_identity_);
   const QwenGraphRejection graph_rejections = ResolveQwenGraphRejections(
       compute_logits, use_split_k_decode,
-      graph_executor_.IsEnabled() &&
+      decode_graph_.IsEnabled() &&
           pos >= vision_input_.layout().PrefixLength());
   detail::EmitQwenGraphEligibility(
       graph_key.execution_identity, graph_key.workload_identity,
       static_cast<std::uint32_t>(graph_rejections));
 
   const auto launch_captured_graph = [&]() {
-    if (!graph_executor_.Launch(arena_.stream, graph_key)) {
-      graph_executor_.Reset();
+    if (!arena_.runtime.Replay(decode_graph_, graph_key)) {
+      decode_graph_.Reset();
       throw std::runtime_error(
           "Qwen HIP graph launch failed; captured graph was invalidated");
     }
@@ -106,13 +106,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
                   use_split_k_decode);
   };
   if (graph_rejections == QwenGraphRejection::kNone) {
-    if (graph_executor_.IsCapturedFor(graph_key)) {
+    if (decode_graph_.IsCapturedFor(graph_key)) {
       launch_captured_graph();
     } else {
       // Target feature taps change the captured copy operations.
-      if (graph_executor_.IsCaptured())
-        graph_executor_.Reset();
-      const bool ok = graph_executor_.TryCapture(arena_.stream, graph_key, run);
+      if (decode_graph_.IsCaptured())
+        decode_graph_.Reset();
+      const bool ok = arena_.runtime.TryCapture(decode_graph_, graph_key, run);
       if (ok) {
         launch_captured_graph();
       } else {

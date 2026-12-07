@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/text/batch_rows.hpp"
 #include "src/models/qwen/batch_plan.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
@@ -607,7 +608,8 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   auto pass =
       BatchFrame::Bind(*coordinator, scratch, items, batch_size, capture_replay,
                        coordinator->d_verification_logits_);
-  core::plan::ExecutePlan(coordinator->programs_->batch->pass[0], &pass);
+  coordinator->arena_.runtime.Run(coordinator->programs_->batch->pass[0],
+                                  &pass);
   auto host_frontiers = scratch.decode.host_predictions;
   HIP_CHECK(hipMemcpyAsync(
       host_frontiers.data(), scratch.decode.prompt_tokens.data(),
@@ -670,31 +672,38 @@ QwenGpuExecutor::ForwardVerificationBatch(
   if (items.size() > arena_.GetMaxBatch())
     throw std::length_error(
         "Qwen verification exceeds coordinator scratch capacity");
-  std::size_t batch_size = 0;
+  const auto packed = core::BatchRows::Pack(
+      items.size(), arena_.GetMaxBatch(),
+      [&](auto i) { return items[i].executor; },
+      [&](auto i) { return items[i].tokens.size(); });
+  using Error = core::BatchRows::Error;
+  if (packed.error == Error::Capacity)
+    throw std::length_error(
+        "Qwen verification exceeds coordinator scratch capacity");
+  if (packed.error == Error::Duplicate)
+    throw std::invalid_argument("Qwen verification repeats a session");
+  if (packed.error != Error::None)
+    throw std::invalid_argument(
+        "Qwen verification has incompatible sessions or token counts");
+  const std::size_t batch_size = packed.total;
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
     const auto* executor = item.executor;
-    if (executor == nullptr || executor->model_ != coordinator.model_ ||
+    if (executor->model_ != coordinator.model_ ||
         executor->policy_.Fingerprint() != policy ||
         executor->capture_prompt_hidden_ != capture_prompt_hidden_ ||
         !std::ranges::equal(executor->arena_.GetTargetLayerCapture(),
-                            arena_.GetTargetLayerCapture()) ||
-        item.tokens.empty()) {
+                            arena_.GetTargetLayerCapture())) {
       throw std::invalid_argument(
           "Qwen verification has incompatible sessions or token counts");
     }
-    for (std::size_t previous = 0; previous < index; ++previous) {
-      if (items[previous].executor == executor)
-        throw std::invalid_argument("Qwen verification repeats a session");
-    }
-    if (item.position > executor->arena_.GetMaxContext() ||
-        item.tokens.size() > executor->arena_.GetMaxContext() - item.position) {
+    if (std::ranges::any_of(item.tokens,
+                            [&](auto id) { return id >= config.vocab_size; }))
+      throw std::out_of_range("Qwen verification token outside the vocabulary");
+    if (!core::BatchRows::FitsContext(item.position, item.tokens.size(),
+                                      executor->arena_.GetMaxContext())) {
       throw std::length_error("Qwen verification exceeds a session context");
     }
-    if (item.tokens.size() > arena_.GetMaxBatch() - batch_size)
-      throw std::length_error(
-          "Qwen verification exceeds coordinator scratch capacity");
-    batch_size += item.tokens.size();
   }
   std::vector<models::qwen::ContinuationWrite> writes(items.size());
   for (std::size_t i = 0; i < items.size(); ++i)
@@ -742,7 +751,7 @@ QwenGpuExecutor::ForwardVerificationBatch(
   }
   auto pass = BatchFrame::Bind(coordinator, scratch, items, batch_size, true,
                                logits_buffer, feature_buffer);
-  core::plan::ExecutePlan(coordinator.programs_->batch->pass[1], &pass);
+  coordinator.arena_.runtime.Run(coordinator.programs_->batch->pass[1], &pass);
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   auto host_predictions = scratch.decode.host_predictions;
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,

@@ -227,7 +227,10 @@ inline core::plan::LaunchList PrefillPassList(const Inkling2Config& c,
     }
     if (draft && DraftTap(slot) >= 0)
       list.Unary("DraftFeature", x, x, v);
-    list.Unary("Layer", x, x, v);
+    const Buffer history{"visit state", slot, Format::kBytes};
+    list.inputs.push_back(history);
+    list.outputs.push_back(history);
+    list.Add("Layer", {x, history}, {x, history}, v);
     if (slot != ip) {
       auto& layer = list.launches.back();
       const unsigned b = (ip - c.core_start) & 1;

@@ -50,8 +50,9 @@ struct Executor::GdnRun {
   ProjectionLaunch main() const { return {e.stream_, e.exl3_, nullptr, mixed}; }
 
   bool alpha_side() {
-    return e.Dense({e.side_stream_, e.exl3_side_, nullptr, mixed},
-                   l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens, error_msg);
+    return e.Dense(
+        {e.runtime_.projection.stream(), e.exl3_side_, nullptr, mixed},
+        l.ssm_alpha_beta, x, e.s_.alpha_beta, n_tokens, error_msg);
   }
   void half_input() {
     if (!mixed.half) {
@@ -64,16 +65,18 @@ struct Executor::GdnRun {
                          state.conv_state, e.s_.qkvz, e.s_.conv_scratch,
                          n_tokens, l.ssm_in.rows, l.ssm_in.cols,
                          c().SsmConvChannels(), c().ssm_conv_kernel, e.stream_,
-                         checkpoint.tokens, e.side_stream_, e.side_start_)) {
+                         checkpoint.tokens, e.runtime_.projection.stream(),
+                         e.runtime_.projection.start())) {
       AssignError(error_msg, "fused SSM convolution launch failed");
       return false;
     }
-    if (!Check(hipEventRecord(e.side_done_, e.side_stream_), "side stream join",
-               error_msg)) {
-      (void)hipStreamSynchronize(e.side_stream_);
+    if (!Check(hipEventRecord(e.runtime_.projection.done(),
+                              e.runtime_.projection.stream()),
+               "side stream join", error_msg)) {
+      (void)hipStreamSynchronize(e.runtime_.projection.stream());
       return false;
     }
-    z_ready = e.side_done_;
+    z_ready = e.runtime_.projection.done();
     return true;
   }
   bool packed_projection() {
@@ -146,7 +149,8 @@ struct Executor::GdnRun {
             recipe.output == GdnOutput::kQ8 ? sc.gdn_q8_1 : nullptr, z_ready,
             e.format_.stable_conv, out_slabs.count ? &out_slabs : nullptr,
             e.options_.recurrent_state,
-            e.stream_ != e.side_stream_ ? e.gdn_fused_state_ : nullptr,
+            e.stream_ != e.runtime_.projection.stream() ? e.gdn_fused_state_
+                                                        : nullptr,
             fused_alpha ? GdnAlphaBeta{ab.data, layer.alpha_type, x, ab.cols,
                                        sc.alpha_beta}
                         : GdnAlphaBeta{},

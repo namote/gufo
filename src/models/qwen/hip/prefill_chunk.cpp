@@ -4,6 +4,8 @@
 #include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/text/block_program.hpp"
+#include "src/families/decoder/trunk_plan.hpp"
 #include "src/kernels/rocm/gemm/blas.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen/gemm_route.hpp"
@@ -444,8 +446,80 @@ struct QwenPassPrograms::Prompt {
   };
   std::vector<Layer> layers;
   TextProgram start, end;
+  BlockProgram trunk;
   bool half{};
   PromptRules rules;
+};
+struct QwenGpuExecutor::PromptTrunk {
+  QwenGpuExecutor& e;
+  PromptCall& frame;
+  const QwenPassPrograms::Prompt& programs;
+  unsigned shape;
+  std::size_t target_layer_count, prompt_capture_offset;
+
+  unsigned Active(QwenSite site, unsigned flag) const {
+    return frame.lora.Group(site, frame.l).empty() ? 0u : flag;
+  }
+  bool Mix(const BoundLaunch& op) {
+    const auto l = op.reads.front().index;
+    e.PrefillLayerCheckpoint(l);
+    frame.l = l;
+    frame.first =
+        (shape & Half) && l + 1 == frame.c.num_layers &&
+                (!e.capture_prompt_hidden_ ||
+                 (target_layer_count && !frame.a.GetTargetLayerCaptureIndex(l)))
+            ? ((frame.rows - 1) / 256) * 256
+            : 0;
+    const auto& layer = programs.layers[l];
+    const auto& route = layer.telemetry;
+    detail::EmitQwenRouteResolution(
+        "prefill", l, route.plan.full_attention ? "attention" : "ssm",
+        route.plan.Fingerprint(), static_cast<unsigned>(route.rejected));
+    return ExecutePlan(
+        (*layer.mixer)[shape | Active(QwenSite::kInputs, InputTerms) |
+                       Active(QwenSite::kWriter, WriterTerms)]
+            .launches,
+        &frame);
+  }
+  bool Feed(const BoundLaunch& op) {
+    const auto l = op.reads.front().index;
+    const auto& layer = programs.layers[l];
+    if (!ExecutePlan((*layer.ffn)[shape | Active(QwenSite::kGateUp, GateTerms) |
+                                  Active(QwenSite::kDown, DownTerms)]
+                         .launches,
+                     &frame))
+      return false;
+    if (e.activation_observer_) {
+      auto& row = e.observer_row_;
+      HIP_CHECK(hipMemcpyAsync(
+          row.data(),
+          frame.a.d_hidden + (frame.rows - 1) * std::size_t{frame.h},
+          std::size_t{frame.h} * sizeof(float), hipMemcpyDeviceToHost,
+          frame.stream));
+      HIP_CHECK(hipStreamSynchronize(frame.stream));
+      e.activation_observer_(l, row);
+    }
+
+    if (e.capture_prompt_hidden_) {
+      if (const auto tap_index = frame.a.GetTargetLayerCaptureIndex(l);
+          tap_index.has_value()) {
+        float* destination = e.h_prompt_hidden_.Data() + prompt_capture_offset +
+                             (*tap_index * std::size_t{frame.h});
+        HIP_CHECK(hipMemcpy2DAsync(
+            destination,
+            target_layer_count * std::size_t{frame.h} * sizeof(float),
+            frame.a.d_hidden, std::size_t{frame.h} * sizeof(float),
+            std::size_t{frame.h} * sizeof(float), frame.rows,
+            hipMemcpyDeviceToHost, frame.stream));
+        // Bound the work queued past a tap, as the blocking pageable copy
+        // did, so cancelling a prefill stays prompt.
+        if (e.cancellation_check_) {
+          HIP_CHECK(hipStreamSynchronize(frame.stream));
+        }
+      }
+    }
+    return true;
+  }
 };
 bool QwenGpuExecutor::UsesFp16Prefill(std::size_t batch) const {
   return batch >= 1024 && programs_->prompt->half;
@@ -517,6 +591,10 @@ void QwenGpuExecutor::BindPromptPlans(QwenPassPrograms& result) const {
                  (terms(QwenSite::kDown) ? DownTerms : 0u),
              PromptFfn);
   }
+  p->trunk = {families::decoder::TrunkPlan(c.Decoder()),
+              {{"attention", FamilyKernel<&PromptTrunk::Mix>},
+               {"recurrent", FamilyKernel<&PromptTrunk::Mix>},
+               {"feed forward", FamilyKernel<&PromptTrunk::Feed>}}};
   result.prompt = std::move(p);
 }
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
@@ -582,11 +660,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                    attention_workspace,
                    programs.rules,
                    families::decoder::binding::ProjectionRows(scratch)};
-  auto run = [&](const TextProgram& program) {
-    if (!ExecutePlan(program, &frame))
-      throw std::runtime_error("prompt launch failed");
-  };
-  run(programs.start);
+  if (!arena_.runtime.Run(programs.start, &frame))
+    throw std::runtime_error("prompt launch failed");
   const bool half = UsesFp16Prefill(batch_size);
   const unsigned shape =
       (batch_size >= kExl3WmmaMinRowsLarge ? LargeExl3Wmma : 0u) |
@@ -598,62 +673,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
            batch_size * config.intermediate_size * sizeof(float))
            ? Dual
            : 0u);
-  for (const auto block : config.Decoder().Layers()) {
-    const auto l = block.position.layer;
-    PrefillLayerCheckpoint(l);
-    frame.l = l;
-    frame.first =
-        half && l + 1 == config.num_layers &&
-                (!capture_prompt_hidden_ ||
-                 (target_layer_count && !arena_.GetTargetLayerCaptureIndex(l)))
-            ? ((batch_size - 1) / 256) * 256
-            : 0;
-    auto active = [&](QwenSite site, unsigned flag) {
-      return frame.lora.Group(site, l).empty() ? 0u : flag;
-    };
-    const auto& layer = programs.layers[l];
-    const auto& route = layer.telemetry;
-    detail::EmitQwenRouteResolution(
-        "prefill", l, route.plan.full_attention ? "attention" : "ssm",
-        route.plan.Fingerprint(), static_cast<unsigned>(route.rejected));
-    block.Lower(
-        [&](families::decoder::Mixer) {
-          run((*layer.mixer)[shape | active(QwenSite::kInputs, InputTerms) |
-                             active(QwenSite::kWriter, WriterTerms)]
-                  .launches);
-        },
-        [&](families::decoder::DenseResidual) {
-          run((*layer.ffn)[shape | active(QwenSite::kGateUp, GateTerms) |
-                           active(QwenSite::kDown, DownTerms)]
-                  .launches);
-        });
-    if (activation_observer_) {
-      auto& row = observer_row_;
-      HIP_CHECK(hipMemcpyAsync(
-          row.data(), arena_.d_hidden + (batch_size - 1) * hidden_size,
-          hidden_size * sizeof(float), hipMemcpyDeviceToHost, arena_.stream));
-      HIP_CHECK(hipStreamSynchronize(arena_.stream));
-      activation_observer_(l, row);
-    }
-
-    if (capture_prompt_hidden_) {
-      if (const auto tap_index = arena_.GetTargetLayerCaptureIndex(l);
-          tap_index.has_value()) {
-        float* destination = h_prompt_hidden_.Data() + prompt_capture_offset +
-                             (*tap_index * hidden_size);
-        HIP_CHECK(hipMemcpy2DAsync(
-            destination, target_layer_count * hidden_size * sizeof(float),
-            scratch.decode.hidden.data(), hidden_size * sizeof(float),
-            hidden_size * sizeof(float), batch_size, hipMemcpyDeviceToHost,
-            arena_.stream));
-        // Bound the work queued past a tap, as the blocking pageable copy
-        // did, so cancelling a prefill stays prompt.
-        if (cancellation_check_) {
-          HIP_CHECK(hipStreamSynchronize(arena_.stream));
-        }
-      }
-    }
-  }
+  PromptTrunk trunk{
+      *this, frame, programs, shape, target_layer_count, prompt_capture_offset};
+  if (!arena_.runtime.Run(programs.trunk.launches(), &trunk))
+    throw std::runtime_error("prompt launch failed");
 
   if (capture_prompt_hidden_) {
     if (target_layer_count == 0) {

@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/core/text/batch_rows.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
 #include "src/models/qwen4exp/mtp_sampling.hpp"
@@ -1243,12 +1244,21 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   }
   std::array<std::uint32_t, kBatchSessions> offsets{};
   std::array<std::uint32_t, kBatchSessions> final_rows{};
-  std::uint32_t rows = 0;
+  const auto packed =
+      core::BatchRows::PackTokens(items, scratch_rows_, offsets);
+  using Error = core::BatchRows::Error;
+  if (packed.error == Error::Duplicate)
+    return Fail(error, "MTP body requests must be independent");
+  if (packed.error == Error::Capacity)
+    return Fail(error, "MTP body batch exceeds executor capacity");
+  if (packed.error != Error::None)
+    return Fail(error, "invalid MTP body request");
+  const auto rows = packed.total;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     const auto n = item.tokens.size();
-    if (item.session == nullptr || item.session->owner_ != this ||
-        !item.session->mtp_enabled_ || n == 0 || n > kDecodeRows ||
+    if (item.session->owner_ != this || !item.session->mtp_enabled_ ||
+        n > kDecodeRows ||
         (item.hidden_row < 0 &&
          (n != 1 || !item.session->mtp_.residual_valid || item.kv_only)) ||
         (item.hidden_row >= 0 &&
@@ -1257,20 +1267,12 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         item.session->mtp_.position + n > item.session->max_context_) {
       return Fail(error, "invalid MTP body request");
     }
-    for (std::size_t j = 0; j < i; ++j) {
-      if (items[j].session == item.session)
-        return Fail(error, "MTP body requests must be independent");
-    }
     for (const auto token : item.tokens) {
       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size)
         return Fail(error, "MTP token out of range");
     }
-    offsets[i] = rows;
-    rows += n;
-    final_rows[i] = rows - 1;
+    final_rows[i] = offsets[i] + static_cast<std::uint32_t>(n) - 1;
   }
-  if (rows > scratch_rows_)
-    return Fail(error, "MTP body batch exceeds executor capacity");
   const bool adapted = items.front().session->HasBodyTerms();
   const auto next = std::ranges::find_if(items, [&](const auto& item) {
     return item.session->HasBodyTerms() != adapted;
@@ -1626,12 +1628,20 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
   std::array<std::uint32_t, kBatchSessions> offsets{};
   std::array<bool, kBatchSessions> sparse{};
   std::array<std::uint32_t, kBatchSessions> complete{};
-  std::uint32_t rows = 0;
-  std::uint32_t max_tokens = 0;
+  const auto packed =
+      core::BatchRows::PackTokens(items, scratch_rows_, offsets);
+  using Error = core::BatchRows::Error;
+  if (packed.error == Error::Duplicate)
+    return Fail(error, "decode batch contains a duplicate session");
+  if (packed.error == Error::Capacity)
+    return Fail(error, "decode batch exceeds executor capacity");
+  if (packed.error != Error::None)
+    return Fail(error, "invalid session or chain in decode batch");
+  const auto rows = packed.total;
+  const auto max_tokens = packed.widest;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    if (item.session == nullptr || item.session->owner_ != this ||
-        item.tokens.empty() ||
+    if (item.session->owner_ != this ||
         (wide ? item.tokens.size() > max_copy_rows() ||
                     item.tokens.size() <= kDecodeRows || !item.speculative ||
                     !item.session->mtp_enabled_
@@ -1639,24 +1649,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                     item.tokens.size() > options_.max_logit_rows ||
                     (item.speculative &&
                      item.tokens.size() > options_.max_speculative)) ||
-        item.session->position_ + item.tokens.size() >
-            item.session->max_context_) {
+        !core::BatchRows::FitsContext(item.session->position_,
+                                      item.tokens.size(),
+                                      item.session->max_context_)) {
       return Fail(error, "invalid session or chain in decode batch");
-    }
-    for (std::size_t j = 0; j < i; ++j) {
-      if (items[j].session == item.session) {
-        return Fail(error, "decode batch contains a duplicate session");
-      }
     }
     for (const auto token : item.tokens) {
       if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
         return Fail(error, "token out of range");
       }
     }
-    offsets[i] = rows;
-    rows += static_cast<std::uint32_t>(item.tokens.size());
-    max_tokens =
-        std::max(max_tokens, static_cast<std::uint32_t>(item.tokens.size()));
     const auto pooled =
         PooledBlocksAt(c,
                        item.session->position_ +
@@ -1664,9 +1666,6 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
                        item.session->blocks_);
     sparse[i] = pooled.sparse;
     complete[i] = pooled.complete;
-  }
-  if (rows > scratch_rows_) {
-    return Fail(error, "decode batch exceeds executor capacity");
   }
   if (!AnyActive(items))
     return true;
@@ -1915,233 +1914,231 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
         });
     ConvertedRows xn_input;
     HcMixed mixed;
-    for (const auto block : c.Decoder().Layers()) {
-      const auto il = block.position.layer;
-      if (!AnyActive(items))
-        return true;
+    bool cancelled = false;
+    const auto mix = [&](unsigned il, families::decoder::Mixer mixer) {
+      if (!AnyActive(items)) {
+        cancelled = true;
+        return false;
+      }
       const auto& l = layers[il];
-      const auto mix = [&](families::decoder::Mixer mixer) {
-        if (c.IsPleLayer(il) && !WaitPle(error))
-          return false;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          const auto& item = items[i];
-          if (item.session->Cancelled() || !c.IsPleLayer(il))
-            continue;
-          auto& session = *item.session;
-          const auto [segs, count] = segments_of(i);
-          for (std::size_t s = 0; s < count; ++s) {
-            s_ = RowScratch(base, segs[s].offset);
-            bool ok = true;
-            if (s == 0) {
-              ok = Ple(l, session, segs[s].count, s_.res, item.speculative,
-                       error, true);
-            } else {
-              // The segment starts from the history the previous one left;
-              // keep it for a rollback to this segment's first row.
-              auto& seg = wide_segments_[s - 1];
-              if (!Check(hipMemcpyAsync(seg.ple_start, session.ple_history_,
-                                        std::size_t{c.PleConvHistory()} *
-                                            c.HcDim() * sizeof(float),
-                                        hipMemcpyDeviceToDevice, stream_),
-                         error))
-                return false;
-              std::swap(session.ple_snapshots_, seg.ple);
-              ok = Ple(l, session, segs[s].count, s_.res, true, error, true);
-              std::swap(session.ple_snapshots_, seg.ple);
-            }
-            if (!ok)
-              return false;
-          }
-        }
-        s_ = base;
-        if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
-                        rows, error, xn_input, &mixed))
-          return false;
-        if (!ProjectBatchInputs(l, rows, error, false, mixed))
-          return false;
-        std::uint32_t gdn_active = 0;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-          const auto& item = items[i];
-          auto& session = *item.session;
-          const auto n = static_cast<std::uint32_t>(item.tokens.size());
-          auto view = RowScratch(base, offsets[i]);
-          const auto& layout = lora_pass_.plans->batch->layers[il];
-          view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
-          s_ = view;
-          // Attention's own projections (the indexer) cover this session's
-          // rows only.
-          const LoraPassScope lora_session(*this, session);
-          if (!session.CheckCancellation(nullptr)) {
-            auto* output = mixer.recurrent ? s_.gdn_out : s_.ctx;
-            const auto width =
-                mixer.recurrent ? c.SsmValueDim() : c.AttentionQDim();
-            if (!Check(hipMemsetAsync(output, 0,
-                                      std::size_t{n} * width * sizeof(float),
-                                      stream_),
+      if (c.IsPleLayer(il) && !WaitPle(error))
+        return false;
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (item.session->Cancelled() || !c.IsPleLayer(il))
+          continue;
+        auto& session = *item.session;
+        const auto [segs, count] = segments_of(i);
+        for (std::size_t s = 0; s < count; ++s) {
+          s_ = RowScratch(base, segs[s].offset);
+          bool ok = true;
+          if (s == 0) {
+            ok = Ple(l, session, segs[s].count, s_.res, item.speculative, error,
+                     true);
+          } else {
+            // The segment starts from the history the previous one left;
+            // keep it for a rollback to this segment's first row.
+            auto& seg = wide_segments_[s - 1];
+            if (!Check(hipMemcpyAsync(seg.ple_start, session.ple_history_,
+                                      std::size_t{c.PleConvHistory()} *
+                                          c.HcDim() * sizeof(float),
+                                      hipMemcpyDeviceToDevice, stream_),
                        error))
               return false;
-            continue;
+            std::swap(session.ple_snapshots_, seg.ple);
+            ok = Ple(l, session, segs[s].count, s_.res, true, error, true);
+            std::swap(session.ple_snapshots_, seg.ple);
           }
-          const auto recurrent = [&] {
-            if (wide) {
-              const auto [segs, count] = segments_of(i);
-              const std::size_t conv_bytes =
-                  c.ConvHistoryElements() * sizeof(float);
-              const auto& live = session.linear_[il];
-              // Segment 0 reads the live state and stores its end to
-              // wide_state_; middle segments run on wide_state_ in place; the
-              // last reads wide_state_ and stores its end to the live state
-              // (GdnChain::store/store_to), every segment also writing its
-              // records. After the pass the live state holds all rows (a full
-              // acceptance commits nothing), wide_state_ the last segment's
-              // start, and wide_base_ (copied before the first layer) the state
-              // before the pass: RollbackWide restores a shorter prefix from
-              // those. FP16 state rounds once per segment boundary, as
-              // consecutive verifications would; RollbackWide replays the same
-              // chain.
-              for (std::size_t s = 0; s < count; ++s) {
-                s_ = RowScratch(base, segs[s].offset);
-                auto state = live;
-                if (s != 0) {
-                  // The live convolution history already holds the earlier
-                  // rows; keep it for a rollback to this segment's first row.
-                  auto& seg = wide_segments_[s - 1];
-                  if (!Check(hipMemcpyAsync(seg.conv_start[il], live.conv_state,
-                                            conv_bytes, hipMemcpyDeviceToDevice,
-                                            stream_),
-                             error))
-                    return false;
-                  state.state = wide_state_[il];
-                  state.state_snapshots = seg.state[il];
-                  state.conv_snapshots = seg.conv[il];
-                }
-                wide->gdn_written = true;
-                const GdnChain chain{.store = count > 1,
-                                     .store_to = count == 1 ? nullptr
-                                                 : s == 0   ? wide_state_[il]
-                                                 : s + 1 < count ? nullptr
-                                                                 : live.state};
-                if (!LinearAttention(l, state, s_.mixed, s_.block_out,
-                                     segs[s].count, true, error, true, false,
-                                     {}, chain))
-                  return false;
-              }
-            } else if (batch_gdn) {
-              const auto& state = session.linear_[il];
-              const auto [qkv, z] = layout.inputs_layout.Bind(view);
-              batch_gdn_host_[il * kBatchSessions + i] = {
-                  qkv, z, view.alpha_beta, state.conv_state,
-                  // Short convolution saves history in registers, so each
-                  // request needs only its own token rows of staging.
-                  base.conv_scratch +
-                      std::size_t{offsets[i]} * c.SsmConvChannels(),
-                  view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
-                  item.speculative ? state.state_snapshots : RollbackRows{},
-                  item.speculative ? state.conv_snapshots : RollbackRows{}, n};
-              gdn_active |= 1U << i;
-            } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
-                                        s_.block_out, n, item.speculative,
-                                        error, true, false)) {
-              return false;
-            }
-            return true;
-          };
-          const auto attend = [&] {
-            const auto [segs, count] = segments_of(i);
-            auto& attention = session.attention_[il];
-            for (std::size_t s = 0; s < count; ++s) {
-              const auto& seg = segs[s];
-              if (wide) {
-                auto seg_view = RowScratch(base, seg.offset);
-                seg_view.qg =
-                    base.qg + std::size_t{seg.offset} * layout.query_stride;
-                s_ = seg_view;
-              }
-              const auto pool = seg.sparse && seg.complete > seg.blocks
-                                    ? seg.complete - seg.blocks
-                                    : 0;
-              BatchCall call{*this, l, seg.count, error};
-              call.session = &session;
-              call.layer = il;
-              call.start = seg.start;
-              call.pool = pool;
-              call.position = seg.position;
-              call.first_block = seg.first_block;
-              call.sparse = seg.sparse;
-              // Finish this group before the next verification segment reads
-              // it.
-              const bool finish = attention.kvarn_k && s + 1 < count &&
-                                  KvarnEndsGroup(seg.start + seg.count);
-              if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
-                                error))
-                return false;
-            }
-            return true;
-          };
-          if (!mixer.Select(attend, recurrent))
+          if (!ok)
             return false;
         }
-        BatchCall call{*this, l, rows, error};
-        call.base = &base;
-        call.layer = il;
-        call.sessions = items.size();
-        call.max_tokens = max_tokens;
-        call.active = gdn_active;
-        if (!RunLayerPlan(
-                lora_pass_.plans->batch->layers[il].finish[gdn_active != 0],
-                &call, error))
-          return false;
-        if (abliteration_directions_ != nullptr)
-          BatchRowTerms(items, offsets, base.block_out, il,
-                        adapt::AbliterationPoint::kAttention, rows);
-        return true;
-      };
-      const auto feed = [&](families::decoder::HyperExperts) {
-        xn_input = CombineBatch(base.res, mixed.inject_parts,
-                                l.hc_ffn.norm.f32(), rows);
-        if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
-                        error, xn_input, &mixed))
-          return false;
-        if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
-          return false;
-        const float* next_norm =
-            il + 1 < c.num_layers
-                ? (c.IsPleLayer(il + 1) ? nullptr
-                                        : layers[il + 1].hc_attn.norm.f32())
-                : model_->hc_head().norm.f32();
-        s_ = base;
-        if (abliteration_directions_ != nullptr)
-          BatchRowTerms(items, offsets, base.block_out, il,
-                        adapt::AbliterationPoint::kMlp, rows);
-        xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
-        normed = next_norm != nullptr;
-        if (abliteration_directions_ != nullptr) {
-          // Sessions with nonzero residual strengths project their post-layer
-          // residual rows (every HC stream), then renormalize exactly those
-          // rows for the next mixer; every other session keeps the norm the
-          // combine wrote.
-          const auto changed =
-              BatchRowTerms(items, offsets, base.res, il,
-                            adapt::AbliterationPoint::kResidual, rows);
-          if (std::ranges::find(changed, true) != changed.end()) {
-            // The head normalizes the residual itself (unnormed HcMixBatch).
-            const bool renorm = normed && il + 1 < c.num_layers;
-            for (std::size_t i = 0; renorm && i < items.size(); ++i)
-              if (changed[i])
-                RmsNormRows(base.res + std::size_t{offsets[i]} * c.HcDim(),
-                            next_norm,
-                            base.xn + std::size_t{offsets[i]} * c.HcDim(),
-                            static_cast<std::uint32_t>(items[i].tokens.size()),
-                            c.HcDim(), c.hc_count, c.rms_eps, stream_);
-            // The combine's Q8_1 rows of xn (or of the residual it normed)
-            // are stale now: the next mixer quantizes the changed rows.
-            xn_input = {};
-          }
-        }
-        return true;
-      };
-      if (!block.Lower(mix, feed))
+      }
+      s_ = base;
+      if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
+                      rows, error, xn_input, &mixed))
         return false;
+      if (!ProjectBatchInputs(l, rows, error, false, mixed))
+        return false;
+      std::uint32_t gdn_active = 0;
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        auto& session = *item.session;
+        const auto n = static_cast<std::uint32_t>(item.tokens.size());
+        auto view = RowScratch(base, offsets[i]);
+        const auto& layout = lora_pass_.plans->batch->layers[il];
+        view.qg = base.qg + std::size_t{offsets[i]} * layout.query_stride;
+        s_ = view;
+        // Attention's own projections (the indexer) cover this session's
+        // rows only.
+        const LoraPassScope lora_session(*this, session);
+        if (!session.CheckCancellation(nullptr)) {
+          auto* output = mixer.recurrent ? s_.gdn_out : s_.ctx;
+          const auto width =
+              mixer.recurrent ? c.SsmValueDim() : c.AttentionQDim();
+          if (!Check(hipMemsetAsync(output, 0,
+                                    std::size_t{n} * width * sizeof(float),
+                                    stream_),
+                     error))
+            return false;
+          continue;
+        }
+        const auto recurrent = [&] {
+          if (wide) {
+            const auto [segs, count] = segments_of(i);
+            const std::size_t conv_bytes =
+                c.ConvHistoryElements() * sizeof(float);
+            const auto& live = session.linear_[il];
+            // Segment 0 reads the live state and stores its end to
+            // wide_state_; middle segments run on wide_state_ in place; the
+            // last reads wide_state_ and stores its end to the live state
+            // (GdnChain::store/store_to), every segment also writing its
+            // records. After the pass the live state holds all rows (a full
+            // acceptance commits nothing), wide_state_ the last segment's
+            // start, and wide_base_ (copied before the first layer) the state
+            // before the pass: RollbackWide restores a shorter prefix from
+            // those. FP16 state rounds once per segment boundary, as
+            // consecutive verifications would; RollbackWide replays the same
+            // chain.
+            for (std::size_t s = 0; s < count; ++s) {
+              s_ = RowScratch(base, segs[s].offset);
+              auto state = live;
+              if (s != 0) {
+                // The live convolution history already holds the earlier
+                // rows; keep it for a rollback to this segment's first row.
+                auto& seg = wide_segments_[s - 1];
+                if (!Check(hipMemcpyAsync(seg.conv_start[il], live.conv_state,
+                                          conv_bytes, hipMemcpyDeviceToDevice,
+                                          stream_),
+                           error))
+                  return false;
+                state.state = wide_state_[il];
+                state.state_snapshots = seg.state[il];
+                state.conv_snapshots = seg.conv[il];
+              }
+              wide->gdn_written = true;
+              const GdnChain chain{.store = count > 1,
+                                   .store_to = count == 1      ? nullptr
+                                               : s == 0        ? wide_state_[il]
+                                               : s + 1 < count ? nullptr
+                                                               : live.state};
+              if (!LinearAttention(l, state, s_.mixed, s_.block_out,
+                                   segs[s].count, true, error, true, false, {},
+                                   chain))
+                return false;
+            }
+          } else if (batch_gdn) {
+            const auto& state = session.linear_[il];
+            const auto [qkv, z] = layout.inputs_layout.Bind(view);
+            batch_gdn_host_[il * kBatchSessions + i] = {
+                qkv, z, view.alpha_beta, state.conv_state,
+                // Short convolution saves history in registers, so each
+                // request needs only its own token rows of staging.
+                base.conv_scratch +
+                    std::size_t{offsets[i]} * c.SsmConvChannels(),
+                view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
+                item.speculative ? state.state_snapshots : RollbackRows{},
+                item.speculative ? state.conv_snapshots : RollbackRows{}, n};
+            gdn_active |= 1U << i;
+          } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
+                                      s_.block_out, n, item.speculative, error,
+                                      true, false)) {
+            return false;
+          }
+          return true;
+        };
+        const auto attend = [&] {
+          const auto [segs, count] = segments_of(i);
+          auto& attention = session.attention_[il];
+          for (std::size_t s = 0; s < count; ++s) {
+            const auto& seg = segs[s];
+            if (wide) {
+              auto seg_view = RowScratch(base, seg.offset);
+              seg_view.qg =
+                  base.qg + std::size_t{seg.offset} * layout.query_stride;
+              s_ = seg_view;
+            }
+            const auto pool = seg.sparse && seg.complete > seg.blocks
+                                  ? seg.complete - seg.blocks
+                                  : 0;
+            BatchCall call{*this, l, seg.count, error};
+            call.session = &session;
+            call.layer = il;
+            call.start = seg.start;
+            call.pool = pool;
+            call.position = seg.position;
+            call.first_block = seg.first_block;
+            call.sparse = seg.sparse;
+            // Finish this group before the next verification segment reads
+            // it.
+            const bool finish = attention.kvarn_k && s + 1 < count &&
+                                KvarnEndsGroup(seg.start + seg.count);
+            if (!RunLayerPlan(lora_pass_.plans->batch->segment[finish], &call,
+                              error))
+              return false;
+          }
+          return true;
+        };
+        if (!mixer.Select(attend, recurrent))
+          return false;
+      }
+      BatchCall call{*this, l, rows, error};
+      call.base = &base;
+      call.layer = il;
+      call.sessions = items.size();
+      call.max_tokens = max_tokens;
+      call.active = gdn_active;
+      if (!RunLayerPlan(
+              lora_pass_.plans->batch->layers[il].finish[gdn_active != 0],
+              &call, error))
+        return false;
+      if (abliteration_directions_ != nullptr)
+        BatchRowTerms(items, offsets, base.block_out, il,
+                      adapt::AbliterationPoint::kAttention, rows);
+      return true;
+    };
+    const auto feed = [&](unsigned il) {
+      const auto& l = layers[il];
+      xn_input =
+          CombineBatch(base.res, mixed.inject_parts, l.hc_ffn.norm.f32(), rows);
+      if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
+                      error, xn_input, &mixed))
+        return false;
+      if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
+        return false;
+      const float* next_norm =
+          il + 1 < c.num_layers
+              ? (c.IsPleLayer(il + 1) ? nullptr
+                                      : layers[il + 1].hc_attn.norm.f32())
+              : model_->hc_head().norm.f32();
+      s_ = base;
+      if (abliteration_directions_ != nullptr)
+        BatchRowTerms(items, offsets, base.block_out, il,
+                      adapt::AbliterationPoint::kMlp, rows);
+      xn_input = CombineBatch(base.res, mixed.inject_parts, next_norm, rows);
+      normed = next_norm != nullptr;
+      if (abliteration_directions_ != nullptr) {
+        // Sessions with nonzero residual strengths project their post-layer
+        // residual rows (every HC stream), then renormalize exactly those
+        // rows for the next mixer; every other session keeps the norm the
+        // combine wrote.
+        const auto changed =
+            BatchRowTerms(items, offsets, base.res, il,
+                          adapt::AbliterationPoint::kResidual, rows);
+        if (std::ranges::find(changed, true) != changed.end()) {
+          // The head normalizes the residual itself (unnormed HcMixBatch).
+          const bool renorm = normed && il + 1 < c.num_layers;
+          for (std::size_t i = 0; renorm && i < items.size(); ++i)
+            if (changed[i])
+              RmsNormRows(base.res + std::size_t{offsets[i]} * c.HcDim(),
+                          next_norm,
+                          base.xn + std::size_t{offsets[i]} * c.HcDim(),
+                          static_cast<std::uint32_t>(items[i].tokens.size()),
+                          c.HcDim(), c.hc_count, c.rms_eps, stream_);
+          // The combine's Q8_1 rows of xn (or of the residual it normed)
+          // are stale now: the next mixer quantizes the changed rows.
+          xn_input = {};
+        }
+      }
       if (detect)
         ScoreDetectors(il, base.res, 0, rows);
       // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
@@ -2149,7 +2146,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items,
       if (taps) {
         CaptureDFlashTaps(il, base.res, 0, rows);
       }
-    }
+      return true;
+    };
+    PackedTrunk trunk{std::cref(mix), std::cref(feed)};
+    if (!runtime_.Run(packed_trunk_.launches(), &trunk))
+      return cancelled;
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       s_ = RowScratch(base, offsets[i]);

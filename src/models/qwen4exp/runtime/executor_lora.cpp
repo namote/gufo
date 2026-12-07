@@ -328,7 +328,7 @@ bool Executor::PassLora(hipStream_t stream,
     AssignError(error, "LoRA row list without its length");
     return false;
   }
-  const auto lane = stream == side_stream_;
+  const auto lane = stream == runtime_.projection.stream();
   return lora_->bank->Run(
       lora_->workspace[lane], stream, lane ? lora_->t_side : lora_->t, x, ldx,
       row_map.list ? list_rows : rows, targets, row_map, pass.spans.size(),
@@ -346,7 +346,8 @@ bool Executor::ProjectionTerms(
     std::uint32_t first_col, std::uint32_t cols) const {
   if (!lora_pass_.active || rows == 0)
     return true;
-  auto& targets = lora_->workspace[stream == side_stream_].targets;
+  auto& targets =
+      lora_->workspace[stream == runtime_.projection.stream()].targets;
   std::size_t n = 0;
   const auto count = std::min(weights.size(), outputs.size());
   std::uint32_t width = 0, repeat = 0;
@@ -443,7 +444,7 @@ bool Executor::HeadTerms(std::span<const LoraSpan> tables, std::uint32_t first,
   for (std::size_t i = 0; i < columns.size(); ++i)
     operands[i] = {{x, nullptr}, columns[i]};
   const auto& plan = columns.size() == 1 ? lora_->head : lora_->draft_head;
-  const bool side = stream_ == side_stream_;
+  const bool side = stream_ == runtime_.projection.stream();
   try {
     plan.Run(lora_->bank.get(), lora_->workspace[side], stream_,
              side ? lora_->t_side : lora_->t, config().hidden_size, rows,
@@ -493,10 +494,7 @@ void Session::ConfigureLora(std::shared_ptr<const adapt::SessionLoras> loras) {
       hipStreamSynchronize(owner_->stream()) != hipSuccess)
     throw std::runtime_error("LoRA words upload failed");
   if (body_terms_ != body) {
-    for (const auto& [key, graph] : graphs_)
-      (void)hipGraphExecDestroy(graph);
-    graphs_.clear();
-    warmed_.clear();
+    graphs_.Reset();
   }
   body_terms_ = body;
   head_terms_ = head;

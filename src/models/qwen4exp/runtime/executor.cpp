@@ -37,8 +37,8 @@ Session::~Session() {
     for (const auto& key : abliteration_unions_)
       owner_->ReleaseUnion(key);
   if (kv_pool_) {
-    (void)hipStreamSynchronize(owner_->stream());
-    ReleaseMappedKvBlocks();
+    if (hipStreamSynchronize(owner_->stream()) == hipSuccess)
+      ReleaseMappedKvBlocks();
     kv_reservation_.Reset();
   }
   try {
@@ -50,9 +50,7 @@ Session::~Session() {
     frontier_.registry->failure = std::current_exception();
   }
   TrimRollback(0);
-  for (auto& [key, exec] : graphs_) {
-    (void)hipGraphExecDestroy(exec);
-  }
+  graphs_.Reset();
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
@@ -66,10 +64,7 @@ void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
   if (previous != vision_input_.rope()) {
-    for (const auto& [key, graph] : graphs_)
-      (void)hipGraphExecDestroy(graph);
-    graphs_.clear();
-    warmed_.clear();
+    graphs_.Reset();
   }
 }
 
@@ -89,10 +84,7 @@ void Session::ConfigureVision(
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
   if (previous != vision_input_.rope()) {
-    for (const auto& [key, graph] : graphs_)
-      (void)hipGraphExecDestroy(graph);
-    graphs_.clear();
-    warmed_.clear();
+    graphs_.Reset();
   }
 }
 
@@ -124,12 +116,11 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
   // discarded pointers; ordinary decode and MTP graphs do not.
-  for (auto it = graphs_.begin(); it != graphs_.end();) {
+  for (auto it = graphs_.captured.begin(); it != graphs_.captured.end();) {
     if ((it->first & (std::uint64_t{1} << 32)) != 0 &&
         (it->first & (std::uint64_t{1} << 40)) == 0 &&
         (it->first & 0xFFFFU) > depth + 1) {
-      (void)hipGraphExecDestroy(it->second);
-      it = graphs_.erase(it);
+      it = graphs_.captured.erase(it);
     } else {
       ++it;
     }
@@ -154,62 +145,10 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   ngram_snapshots_.resize(depth);
 }
 
-::gufo::hip::KvBlockSession Session::BlockSession() {
-  return {*kv_pool_,      kv_reservation_, kv_blocks_,      kv_unmapped_blocks_,
-          kv_table_host_, kv_table_,       owner_->stream()};
-}
-void Session::EnsureKvRows(std::uint32_t rows) {
-  if (!kv_pool_)
-    return;
-  if (rows > max_context_)
-    throw std::length_error("KV rows exceed context");
-  BlockSession().Ensure(
-      rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0);
-}
-void Session::TrimKvRows(std::uint32_t rows) {
-  if (!kv_pool_)
-    return;
-  BlockSession().Trim(
-      rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0);
-}
-void Session::PrepareKvRestoreRows(std::uint32_t rows) {
-  if (!kv_pool_)
-    return;
-  if (rows > max_context_)
-    throw std::length_error("KV rows exceed context");
-  BlockSession().PrepareRestore(
-      rows ? hip::KvBlockGeometry::BlocksFor(std::size_t{rows} + kKvPooledRatio)
-           : 0);
-}
-void Session::EnsureKvRestoreBlock(std::uint32_t logical) {
-  if (!kv_pool_)
-    return;
-  BlockSession().EnsureRestoreBlock(logical);
-}
-void Session::MapKvBlock(std::uint32_t logical, std::uint32_t physical) {
-  if (!kv_pool_)
-    return;
-  BlockSession().Map(logical, physical);
-}
-void Session::UploadKvTable() {
-  if (!kv_pool_)
-    return;
-  BlockSession().Upload();
-}
-void Session::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
-  if (!kv_pool_)
-    return;
-  BlockSession().Unshare(first, end);
-}
-void Session::ReleaseMappedKvBlocks(std::size_t first) noexcept {
-  BlockSession().Release(first);
-}
-
 std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
   if (!kv_pool_)
     return 0;
+  RecoverTable();
   if (rows > max_context_)
     throw std::length_error("qwen4exp KV reservation exceeds context");
   const auto target = std::min(hip::KvBlockGeometry::BlocksFor(rows) + margin,
@@ -241,12 +180,6 @@ std::uint32_t Session::ReserveKvRows(std::uint32_t rows, std::uint32_t margin) {
         " available");
   return need;
 }
-std::uint32_t Session::ReleaseKvReservation() noexcept {
-  const auto unused = kv_reservation_.blocks();
-  kv_reservation_.Reset();
-  return unused;
-}
-
 void Session::ConfigureAbliteration(
     std::shared_ptr<const qwen::AbliterationSettings> settings,
     std::shared_ptr<const AbliterationTable> table) {
@@ -321,10 +254,7 @@ void Session::ConfigureAbliteration(
     // ON/OFF changes which kernels a pass launches, and so do nonzero
     // residual strengths (their projection and the unfused layer end) and
     // a combination's sites (it launches only where a block projects).
-    for (const auto& [key, graph] : graphs_)
-      (void)hipGraphExecDestroy(graph);
-    graphs_.clear();
-    warmed_.clear();
+    graphs_.Reset();
   }
   // The new settings' rows belong to `table`: hold it (OFF holds none).
   abliteration_table_ = settings ? std::move(table) : nullptr;
@@ -884,20 +814,9 @@ Executor::~Executor() {
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
   }
-  for (hipEvent_t event : {side_start_, side_done_, weight_prefetch_fork_,
-                           weight_prefetch_done_}) {
-    if (event != nullptr)
-      (void)hipEventDestroy(event);
-  }
-  if (side_stream_ != nullptr)
-    (void)hipStreamDestroy(side_stream_);
-  if (weight_prefetch_stream_ != nullptr)
-    (void)hipStreamDestroy(weight_prefetch_stream_);
   if (chain_stream_ != nullptr)
     (void)hipStreamDestroy(chain_stream_);
-  if (stream_ != nullptr) {
-    (void)hipStreamDestroy(stream_);
-  }
+  runtime_.Close();
 }
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
@@ -988,24 +907,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->verifies_drafts() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
                                      "MTP argmax preparation", error_msg))
     return nullptr;
-  if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
-    return nullptr;
-  }
-  if (!Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
-      !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
-             "side stream fork event", error_msg) ||
-      !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
-             "side stream join event", error_msg) ||
-      !Check(hipStreamCreate(&e->weight_prefetch_stream_),
-             "weight prefetch stream", error_msg) ||
+  if (!Check(e->runtime_.Open(hipStreamDefault, true), "execution streams",
+             error_msg) ||
       !Check(hipStreamCreateWithFlags(&e->chain_stream_, hipStreamNonBlocking),
-             "recurrent chain stream", error_msg) ||
-      !Check(hipEventCreateWithFlags(&e->weight_prefetch_fork_,
-                                     hipEventDisableTiming),
-             "weight prefetch fork event", error_msg) ||
-      !Check(hipEventCreateWithFlags(&e->weight_prefetch_done_,
-                                     hipEventDisableTiming),
-             "weight prefetch join event", error_msg)) {
+             "recurrent chain stream", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -1261,6 +1166,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   try {
     const PrefillPhase decode(false);
+    e->BindTrunk();
     e->PrepareBatchPlans();
     e->PrepareAttentionPlans();
     e->PrepareGdnPlans();
@@ -1472,7 +1378,7 @@ std::size_t Executor::ReleaseWidePasses() const {
   // Unmapping waits for in-flight GPU work; drain this executor's streams
   // first so no queued kernel of a failed pass touches an unmapped page.
   (void)hipStreamSynchronize(stream_);
-  (void)hipStreamSynchronize(side_stream_);
+  (void)hipStreamSynchronize(runtime_.projection.stream());
   (void)hipGetLastError();
   const std::size_t bytes = scratch_arena_->transient_bytes();
   scratch_arena_->ReleaseTransient();
@@ -1539,6 +1445,75 @@ struct RollbackTables {
   }
 };
 }  // namespace
+struct Executor::TrunkState {
+  Executor& e;
+  Session& s;
+  RollbackTables& tables;
+  const SessionKvLayout& layout;
+  const hip::KvBlockGeometry& kv;
+  std::byte* rows;
+  const std::uint32_t* kernel_table;
+  std::size_t fp16_layer;
+  unsigned attention_layers;
+  std::string* error_msg;
+  const Config& c = e.config();
+
+  std::byte* Plane(std::size_t plane, unsigned slot) const {
+    return rows + kv.plane_offset(plane) + slot * kv.layer_pitch(plane);
+  }
+  bool Recurrent(const core::plan::BoundLaunch& op) {
+    const auto il = op.reads.back().index;
+    auto& l = s.linear_[il];
+    l.conv_snapshots = tables.Take();
+    l.state_snapshots = tables.Take();
+    l.conv_state = Alloc<float>(s.allocations_, c.ConvHistoryElements(),
+                                error_msg, &s.allocated_bytes_);
+    l.state = Alloc<std::uint8_t>(s.allocations_, e.GdnStateBytes(), error_msg,
+                                  &s.allocated_bytes_);
+    // The chained state's update rows (GdnChainWords), for the
+    // session's life: captured graphs keep their address.
+    l.ring = Alloc<float>(
+        s.allocations_,
+        std::size_t{kGdnChainSlots} * GdnRollbackRecordFloats(c.ssm_num_k_heads,
+                                                              c.ssm_num_v_heads,
+                                                              c.ssm_head_dim),
+        error_msg, &s.allocated_bytes_);
+    return l.conv_state && l.state && l.ring;
+  }
+  bool Attention(const core::plan::BoundLaunch& op) {
+    const auto il = op.reads.back().index;
+    const auto kv_slot = c.Decoder().AttentionBefore(op.reads.front().index);
+    auto& at = s.attention_[il];
+    if (layout.fp16_trunk) {
+      at.k_cache = reinterpret_cast<__half*>(Plane(layout.keys, kv_slot));
+      at.v_cache = reinterpret_cast<__half*>(Plane(layout.values, kv_slot));
+    } else {
+      at.kvarn_k = s.kvarn_fp16_ + kv_slot * fp16_layer;
+      at.kvarn_v = s.kvarn_fp16_ + (attention_layers + kv_slot) * fp16_layer;
+      at.kvarn_records =
+          s.kvarn_records_ + std::size_t{kv_slot} * s.kvarn_records_pitch_;
+      at.kvarn_pass = &s.kvarn_pass_;
+    }
+    at.block_k = reinterpret_cast<__half*>(Plane(layout.pooled, kv_slot));
+    at.kv_blocks = kernel_table;
+    at.index_k = Alloc<float>(
+        s.allocations_,
+        static_cast<std::size_t>(s.index_capacity_) * c.indexer_head_dim,
+        error_msg, &s.allocated_bytes_);
+    at.index_capacity = s.index_capacity_;
+    return at.index_k != nullptr;
+  }
+};
+
+core::plan::BlockTable Executor::TrunkBindings(core::plan::Kernel attention,
+                                               core::plan::Kernel recurrent,
+                                               core::plan::Kernel feed) {
+  using core::plan::FamilyKernel;
+  return {{"attention", {attention, FamilyKernel<&TrunkState::Attention>}},
+          {"recurrent", {recurrent, FamilyKernel<&TrunkState::Recurrent>}},
+          {"feed forward", feed}};
+}
+
 std::unique_ptr<Session> Executor::CreateSession(
     core::SessionMode mode, std::uint32_t max_context, std::string* error_msg,
     std::shared_ptr<hip::KvBlockPool> pool) {
@@ -1587,6 +1562,9 @@ std::unique_ptr<Session> Executor::CreateSession(
     AssignError(error_msg, "qwen4exp KV pool has incompatible planes");
     return nullptr;
   }
+  s->kv_shared_ = bool(pool);
+  s->kv_padding_rows_ = kKvPooledRatio;
+  s->kv_stream_ = stream_;
   s->kv_pool_ = std::move(pool);
   const auto& kv = s->kv_pool_ ? s->kv_pool_->geometry() : logical;
   // The attention kernels keep a layer's token row (KvRow) and a KVarN
@@ -1648,7 +1626,6 @@ std::unique_ptr<Session> Executor::CreateSession(
         reinterpret_cast<std::uint8_t*>(plane_layer(layout.records, 0));
     s->kvarn_records_pitch_ = kv.layer_pitch(layout.records);
   }
-  const std::size_t conv_elems = c.ConvHistoryElements();
   RollbackTables tables;
   const auto depth = options_.max_speculative - 1;
   const auto table_count = 2 * c.LinearLayerCount() + (c.ple_layer >= 0);
@@ -1657,50 +1634,11 @@ std::unique_ptr<Session> Executor::CreateSession(
   s->allocated_bytes_ += std::size_t{table_count} * depth * sizeof(float*);
   if (c.ple_layer >= 0)
     s->ple_snapshots_ = tables.Take();
-  for (const auto block : c.Decoder().Layers()) {
-    const auto il = block.position.layer;
-    const auto recurrent = [&] {
-      auto& l = s->linear_[il];
-      l.conv_snapshots = tables.Take();
-      l.state_snapshots = tables.Take();
-      l.conv_state =
-          Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
-      l.state = Alloc<std::uint8_t>(a, GdnStateBytes(), error_msg,
-                                    &s->allocated_bytes_);
-      // The chained state's update rows (GdnChainWords), for the
-      // session's life: captured graphs keep their address.
-      l.ring = Alloc<float>(
-          a,
-          std::size_t{kGdnChainSlots} *
-              GdnRollbackRecordFloats(c.ssm_num_k_heads, c.ssm_num_v_heads,
-                                      c.ssm_head_dim),
-          error_msg, &s->allocated_bytes_);
-    };
-    const auto attention = [&] {
-      const auto kv_slot = c.Decoder().AttentionBefore(il);
-      auto& at = s->attention_[il];
-      if (layout.fp16_trunk) {
-        at.k_cache =
-            reinterpret_cast<__half*>(plane_layer(layout.keys, kv_slot));
-        at.v_cache =
-            reinterpret_cast<__half*>(plane_layer(layout.values, kv_slot));
-      } else {
-        at.kvarn_k = s->kvarn_fp16_ + kv_slot * fp16_layer;
-        at.kvarn_v = s->kvarn_fp16_ + (attention_layers + kv_slot) * fp16_layer;
-        at.kvarn_records =
-            s->kvarn_records_ + std::size_t{kv_slot} * s->kvarn_records_pitch_;
-        at.kvarn_pass = &s->kvarn_pass_;
-      }
-      at.block_k =
-          reinterpret_cast<__half*>(plane_layer(layout.pooled, kv_slot));
-      at.kv_blocks = kernel_table;
-      at.index_k = Alloc<float>(
-          a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
-          error_msg, &s->allocated_bytes_);
-      at.index_capacity = s->index_capacity_;
-    };
-    block.mixer.Select(attention, recurrent);
-  }
+  TrunkState bindings{
+      *this,   *s,           tables,     layout,           kv,
+      kv_rows, kernel_table, fp16_layer, attention_layers, error_msg};
+  if (!trunk_.PlaceState(&bindings))
+    return nullptr;
   if (c.ple_layer >= 0) {
     const std::size_t hist =
         static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
@@ -1977,7 +1915,7 @@ std::size_t Executor::DeferredScratchBytes() const {
   if (wide_segments > 1 && wide_state_.empty())
     bytes += PlaceHistory(2).bytes;
   // Committed spare blocks for captures, whether or not they exist yet.
-  return bytes + SnapshotAllocator::SpareBytes(mutable_bytes);
+  return bytes + kSnapshotSpareBlocks * mutable_bytes;
 }
 
 std::size_t Executor::GdnStateBytes() const noexcept {
@@ -2088,14 +2026,8 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
   return true;
 }
 
-bool Executor::SideCapturing() const {
-  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-  return hipStreamIsCapturing(side_stream_, &status) == hipSuccess &&
-         status != hipStreamCaptureStatusNone;
-}
-
 bool Executor::SideBranchAvailable() const noexcept {
-  return !prefill_phase && side_stream_ != nullptr &&
+  return !prefill_phase && runtime_.projection.stream() != nullptr &&
          exl3_side_.projection.fast_counters != nullptr &&
          exl3_side_.slice != nullptr;
 }
@@ -2148,11 +2080,10 @@ void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
   }
   if (ranges.n == 0)
     return;
-  if (hipEventRecord(weight_prefetch_fork_, stream_) != hipSuccess ||
-      hipStreamWaitEvent(weight_prefetch_stream_, weight_prefetch_fork_, 0) !=
-          hipSuccess)
+  if (runtime_.prefetch.Fork(stream_) != hipSuccess)
     return;
-  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, weight_prefetch_stream_);
+  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks,
+                             runtime_.prefetch.stream());
   weight_prefetch_pending_ = true;
   assert(hipPeekAtLastError() == hipSuccess && "weight prefetch launch");
 }
@@ -2184,36 +2115,7 @@ void Executor::JoinWeightPrefetch() {
   if (!weight_prefetch_pending_)
     return;
   weight_prefetch_pending_ = false;
-  if (hipEventRecord(weight_prefetch_done_, weight_prefetch_stream_) ==
-          hipSuccess &&
-      hipStreamWaitEvent(stream_, weight_prefetch_done_, 0) == hipSuccess)
-    return;
-  // Not while a graph captures the stream: capture cleanup discards it.
-  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-  if (hipStreamIsCapturing(weight_prefetch_stream_, &status) == hipSuccess &&
-      status == hipStreamCaptureStatusNone)
-    (void)hipStreamSynchronize(weight_prefetch_stream_);
-}
-
-bool Executor::BeginSide(std::string* error) const {
-  return Check(hipEventRecord(side_start_, stream_), "side branch fork",
-               error) &&
-         Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
-               "side branch wait", error);
-}
-
-hipError_t Executor::RecordSide() const noexcept {
-  const auto status = hipEventRecord(side_done_, side_stream_);
-  if (status != hipSuccess && !SideCapturing())
-    (void)hipStreamSynchronize(side_stream_);
-  return status;
-}
-
-bool Executor::WaitSide(std::string* error) const {
-  const auto status = hipStreamWaitEvent(stream_, side_done_, 0);
-  if (status != hipSuccess && !SideCapturing())
-    (void)hipStreamSynchronize(side_stream_);
-  return Check(status, "side stream join wait", error);
+  (void)runtime_.prefetch.Join(stream_);
 }
 
 std::size_t Executor::LayerIndex(const DeviceLayer& layer) const noexcept {
@@ -2229,18 +2131,12 @@ std::size_t Executor::LayerIndex(const DeviceLayer& layer) const noexcept {
 
 bool Executor::RunLayerPlan(std::span<const core::plan::BoundLaunch> plan,
                             void* context, std::string* error) {
-  return core::plan::ExecutePlan(
-      plan, context,
-      [&] {
-        if (!BeginSide(error))
-          return false;
-        ++side_branches_;
-        return true;
+  return runtime_.RunOn(
+      stream_, runtime_.projection, plan, context,
+      [&](hipError_t status, const char* operation) {
+        return Check(status, operation, error);
       },
-      [&] {
-        return Check(RecordSide(), "side branch join", error) &&
-               WaitSide(error);
-      });
+      &side_branches_);
 }
 
 Exl3PrefillScratch Executor::Exl3PrefillView() const {

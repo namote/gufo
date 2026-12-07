@@ -781,27 +781,27 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
              recurrent_storage_[live_recurrent_].delta.data());
   ThrowOnHipError(hipStreamSynchronize(stream),
                   "failed to synchronize Qwen snapshot capture");
-  SnapshotTransfer transfer;
+  const auto transfer = runtime.SnapshotCopy();
   kv.Visit([&](unsigned plane, auto offset, auto device_pitch, auto pitch,
                auto rows) {
-    transfer.Copy2D(snapshot->kv_.As<std::uint8_t>() + offset, pitch,
-                    KvPlaneBase(plane), device_pitch, pitch, rows,
-                    hipMemcpyDeviceToDevice);
+    transfer->Copy2D(snapshot->kv_.As<std::uint8_t>() + offset, pitch,
+                     KvPlaneBase(plane), device_pitch, pitch, rows,
+                     hipMemcpyDeviceToDevice);
   });
   if (UsesKvarn()) {
     auto* destination = snapshot->kv_.As<std::uint8_t>();
     if (kv.record_pitch != 0)
-      transfer.Copy2D(destination, kv.record_pitch, kv_pool_->plane_data(0),
-                      kv_pool_->geometry().layer_pitch(0), kv.record_pitch,
-                      snapshot->attention_layers_, hipMemcpyDeviceToDevice);
-    transfer.Copy(destination + snapshot->kvarn_record_bytes_, kvarn_.d_rows,
-                  snapshot->kvarn_bytes_ - snapshot->kvarn_record_bytes_,
-                  hipMemcpyDeviceToDevice);
+      transfer->Copy2D(destination, kv.record_pitch, kv_pool_->plane_data(0),
+                       kv_pool_->geometry().layer_pitch(0), kv.record_pitch,
+                       snapshot->attention_layers_, hipMemcpyDeviceToDevice);
+    transfer->Copy(destination + snapshot->kvarn_record_bytes_, kvarn_.d_rows,
+                   snapshot->kvarn_bytes_ - snapshot->kvarn_record_bytes_,
+                   hipMemcpyDeviceToDevice);
   }
-  transfer.Copy(snapshot->convolution_.data(), d_ssm_conv_state, conv_bytes,
-                hipMemcpyDeviceToDevice);
-  transfer.Copy(snapshot->delta_.data(), d_ssm_deltanet_state, deltanet_bytes,
-                hipMemcpyDeviceToDevice);
+  transfer->Copy(snapshot->convolution_.data(), d_ssm_conv_state, conv_bytes,
+                 hipMemcpyDeviceToDevice);
+  transfer->Copy(snapshot->delta_.data(), d_ssm_deltanet_state, deltanet_bytes,
+                 hipMemcpyDeviceToDevice);
   return snapshot;
 }
 
@@ -944,14 +944,13 @@ QwenGpuArena::QwenGpuArena(
     QwenExecutionPolicy policy,
     std::shared_ptr<QwenSharedPassScratch> shared_scratch,
     std::shared_ptr<KvBlockPool> kv_pool)
-    : config_(config),
-      max_context_(std::max(max_context, 1U)),
+    : KvBlockSession(std::max(max_context, 1U), kv_pool != nullptr),
+      config_(config),
       max_batch_(PassRows(max_context_)),
       policy_(policy),
-      kv_shared_(kv_pool != nullptr),
       shared_scratch_(std::move(shared_scratch)) {
   try {
-    HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    HIP_CHECK(runtime.Open(hipStreamNonBlocking, false));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
 
@@ -1022,9 +1021,10 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
       config_.FullAttentionLayerCount(), config_.num_key_value_heads,
       config_.head_dim, policy_.kv_cache_storage);
   const std::uint32_t blocks = KvBlockPool::BlocksFor(max_context_);
-  HIP_CHECK(hipMalloc(&d_kv_block_table_, blocks * sizeof(std::uint32_t)));
+  kv_stream_ = stream;
+  HIP_CHECK(hipMalloc(&kv_table_, blocks * sizeof(std::uint32_t)));
   kv_block_table_host_ = std::make_unique<::gufo::hip::HostAllocations>();
-  HIP_CHECK(kv_block_table_host_->Allocate(&h_kv_block_table_,
+  HIP_CHECK(kv_block_table_host_->Allocate(&kv_table_host_,
                                            blocks * sizeof(std::uint32_t)));
   if (shared != nullptr) {
     if (!std::ranges::equal(shared->geometry().planes(), planes))
@@ -1035,7 +1035,7 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
     // the pool.
     kv_blocks_.reserve(blocks);
     kv_pool_ = std::move(shared);
-    std::fill_n(h_kv_block_table_, blocks, 0U);
+    std::fill_n(kv_table_host_, blocks, 0U);
   } else {
     // K and V planes of the session's own pool.
     kv_pool_ = std::make_shared<KvBlockPool>(planes, blocks);
@@ -1044,13 +1044,13 @@ void QwenGpuArena::AllocateKvBlocks(std::shared_ptr<KvBlockPool> shared) {
       if (kv_blocks_[i] != i)
         throw std::logic_error(
             "a fresh Qwen KV pool gave nonconsecutive blocks");
-    std::ranges::copy(kv_blocks_, h_kv_block_table_);
+    std::ranges::copy(kv_blocks_, kv_table_host_);
   }
   // KVarN records are read through GetKvarnView only.
   d_attention_kv_f16 =
       policy_.UsesFp16AttentionKv() ? kv_pool_->data() : nullptr;
-  HIP_CHECK(hipMemcpy(d_kv_block_table_, h_kv_block_table_,
-                      blocks * sizeof(std::uint32_t), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(kv_table_, kv_table_host_, blocks * sizeof(std::uint32_t),
+                      hipMemcpyHostToDevice));
 }
 
 void QwenGpuArena::AllocateKvarn() {
@@ -1094,7 +1094,7 @@ KvarnKvView QwenGpuArena::GetKvarnView() const noexcept {
           .head_dim = config_.head_dim,
           .records = reinterpret_cast<std::uint8_t*>(kv_pool_->plane_data(0)),
           .records_layer_pitch = kv_pool_->geometry().layer_pitch(0),
-          .blocks = d_kv_block_table_,
+          .blocks = kv_table_,
           .k_rows = kvarn_.d_rows,
           .v_rows = kvarn_.d_rows + kvarn_.plane_elements,
           .counters = kvarn_.d_counters};
@@ -1156,51 +1156,10 @@ void QwenGpuArena::RequireOwnKvPool() const {
         "shared pool use the component cache");
 }
 
-::gufo::hip::KvBlockSession QwenGpuArena::BlockSession() {
-  return {*kv_pool_,         kv_reservation_,   kv_blocks_, kv_unmapped_blocks_,
-          h_kv_block_table_, d_kv_block_table_, stream};
-}
-void QwenGpuArena::EnsureKvRows(std::uint32_t rows) {
-  if (!kv_shared_)
-    return;
-  if (rows > max_context_)
-    throw std::length_error("KV rows exceed context");
-  BlockSession().Ensure(KvBlockPool::BlocksFor(rows));
-}
-void QwenGpuArena::TruncateKvRows(std::uint32_t rows) {
-  if (!kv_shared_)
-    return;
-  BlockSession().Trim(KvBlockPool::BlocksFor(rows));
-}
-void QwenGpuArena::PrepareKvRestoreRows(std::uint32_t rows) {
-  if (!kv_shared_)
-    return;
-  if (rows > max_context_)
-    throw std::length_error("KV rows exceed context");
-  BlockSession().PrepareRestore(KvBlockPool::BlocksFor(rows));
-}
-void QwenGpuArena::EnsureKvRestoreBlock(std::uint32_t logical) {
-  if (!kv_shared_)
-    return;
-  BlockSession().EnsureRestoreBlock(logical);
-}
 void QwenGpuArena::MapKvBlock(std::uint32_t logical, std::uint32_t physical) {
   if (!kv_shared_)
     throw std::logic_error("KV mapping requires a shared pool");
-  BlockSession().Map(logical, physical);
-}
-void QwenGpuArena::UploadKvTable() {
-  if (!kv_shared_)
-    return;
-  BlockSession().Upload();
-}
-void QwenGpuArena::UnshareKvRows(std::uint32_t first, std::uint32_t end) {
-  if (!kv_shared_)
-    return;
-  BlockSession().Unshare(first, end);
-}
-void QwenGpuArena::ReleaseMappedKvBlocks(std::size_t first) noexcept {
-  BlockSession().Release(first);
+  KvBlockSession::MapKvBlock(logical, physical);
 }
 
 std::uint32_t QwenGpuArena::ReserveKvRows(std::uint32_t rows,
@@ -1208,6 +1167,7 @@ std::uint32_t QwenGpuArena::ReserveKvRows(std::uint32_t rows,
                                           std::uint32_t first) {
   if (!kv_shared_)
     return 0;
+  RecoverTable();
   if (kv_unmapped_blocks_ != 0)
     throw std::logic_error("Qwen KV restore has unmapped blocks");
   // The margin pays for draft rows past `rows` and for copying a shared
@@ -1345,7 +1305,7 @@ void QwenGpuArena::TakeFrom(QwenGpuArena& other) noexcept {
   static_cast<QwenPassBindings&>(*this) =
       std::exchange(static_cast<QwenPassBindings&>(other), {});
   config_ = std::move(other.config_);
-  max_context_ = other.max_context_;
+  MoveMappingFrom(other);
   replay_rows_ = other.replay_rows_;
   max_batch_ = other.max_batch_;
   policy_ = other.policy_;
@@ -1354,18 +1314,11 @@ void QwenGpuArena::TakeFrom(QwenGpuArena& other) noexcept {
       std::exchange(static_cast<QwenSessionScratch&>(other), {});
   d_attention_kv_f16 = std::exchange(other.d_attention_kv_f16, nullptr);
   d_kv_cache = std::exchange(other.d_kv_cache, nullptr);
-  kv_pool_ = std::move(other.kv_pool_);
-  kv_shared_ = other.kv_shared_;
-  kv_blocks_ = std::move(other.kv_blocks_);
-  kv_unmapped_blocks_ = std::exchange(other.kv_unmapped_blocks_, 0);
-  d_kv_block_table_ = std::exchange(other.d_kv_block_table_, nullptr);
-  h_kv_block_table_ = std::exchange(other.h_kv_block_table_, nullptr);
   kv_block_table_host_ = std::move(other.kv_block_table_host_);
-  kv_reservation_ = std::move(other.kv_reservation_);
   kvarn_ = std::exchange(other.kvarn_, {});
   d_ssm_conv_state = std::exchange(other.d_ssm_conv_state, nullptr);
   d_ssm_deltanet_state = std::exchange(other.d_ssm_deltanet_state, nullptr);
-  stream = std::exchange(other.stream, nullptr);
+  runtime.Swap(other.runtime);
   hipblas_handle = std::exchange(other.hipblas_handle, nullptr);
   recurrent_storage_ = std::move(other.recurrent_storage_);
   live_recurrent_ = std::exchange(other.live_recurrent_, 0);
@@ -1434,19 +1387,22 @@ void QwenGpuArena::FreeAll() noexcept {
   // The FP16 rows are the pool's.
   // Return this arena's blocks once its passes are done with them.
   if (kv_pool_ != nullptr) {
-    if (kv_shared_ && stream != nullptr && !kv_blocks_.empty())
-      LogCleanupError(hipStreamSynchronize(stream));
-    ReleaseMappedKvBlocks(0);
+    const auto drained =
+        kv_shared_ && stream ? hipStreamSynchronize(stream) : hipSuccess;
+    if (drained == hipSuccess)
+      ReleaseMappedKvBlocks(0);
+    else
+      LogCleanupError(drained);
   }
   kv_reservation_.Reset();
   kv_blocks_.clear();
   kv_unmapped_blocks_ = 0;
   kv_pool_.reset();
-  if (d_kv_block_table_ != nullptr)
-    LogCleanupError(hipFree(d_kv_block_table_));
-  d_kv_block_table_ = nullptr;
+  if (kv_table_ != nullptr)
+    LogCleanupError(hipFree(kv_table_));
+  kv_table_ = nullptr;
   kv_block_table_host_.reset();
-  h_kv_block_table_ = nullptr;
+  kv_table_host_ = nullptr;
   if (d_kv_cache != nullptr)
     LogCleanupError(hipFree(d_kv_cache));
   if (kvarn_.d_rows != nullptr)
@@ -1463,7 +1419,7 @@ void QwenGpuArena::FreeAll() noexcept {
   if (hipblas_handle != nullptr)
     LogCleanupError(hipblasDestroy(hipblas_handle));
   if (stream != nullptr)
-    LogCleanupError(hipStreamDestroy(stream));
+    LogCleanupError(runtime.Close());
 
   static_cast<QwenPassBindings&>(*this) = {};
   d_attention_kv_f16 = nullptr;

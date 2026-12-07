@@ -39,6 +39,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/kv_block_session.hpp"
 #include "src/core/hip/resident_weights.hpp"
+#include "src/core/text/decoder_executor.hpp"
 #include "src/kernels/rocm/attention/kvarn.hpp"
 #include "src/models/qwen/hip/execution_policy.hpp"
 #include "src/models/qwen/hip/kvarn_layout.hpp"
@@ -394,7 +395,9 @@ struct QwenSessionScratch {
   ArenaStorage storage;
 };
 
-class QwenGpuArena : public QwenPassBindings, public QwenSessionScratch {
+class QwenGpuArena : public QwenPassBindings,
+                     public QwenSessionScratch,
+                     public KvBlockSession {
 public:
   /// FP16 attention rows live in a KV block pool. Without `kv_pool` the
   /// arena makes its own, sized to the context, and holds all of it. With a
@@ -448,7 +451,8 @@ public:
   float* d_ssm_conv_state{nullptr};
   void* d_ssm_deltanet_state{nullptr};
 
-  hipStream_t stream{nullptr};
+  ::gufo::hip::DecoderExecutor runtime;
+  hipStream_t& stream = runtime.stream;
   hipblasHandle_t hipblas_handle{nullptr};
 
   /// EXL3 projection workspace of this session (X2a reference path), or
@@ -502,47 +506,13 @@ public:
   /// Where this arena's FP16 rows sit in the pool; null (contiguous) for the
   /// FP32 reference cache.
   [[nodiscard]] KvBlockTable GetKvBlockTable() const noexcept {
-    return kv_pool_ == nullptr
-               ? KvBlockTable{}
-               : KvBlockTable{d_kv_block_table_, KvLayerTokens()};
-  }
-  [[nodiscard]] std::span<const std::uint32_t> GetKvBlocks() const noexcept {
-    return kv_blocks_;
+    return kv_pool_ == nullptr ? KvBlockTable{}
+                               : KvBlockTable{kv_table_, KvLayerTokens()};
   }
   /// True when the FP16 rows are blocks of a pool shared with other arenas.
   [[nodiscard]] bool SharesKvPool() const noexcept { return kv_shared_; }
-  /// Shared pool: maps blocks for rows [0, end) before a pass writes them,
-  /// from the reservation first (ReserveKvRows). Throws std::length_error,
-  /// mapping nothing, when the pool falls short, and std::logic_error while
-  /// a restore left entries unmapped. No-op for an own pool.
-  void EnsureKvRows(std::uint32_t end);
-  /// Prepares logical restore entries without allocating their pool blocks.
-  /// Whole retained chunks can then be mapped directly; only copied rows
-  /// need EnsureKvRestoreBlock. No execution may use an incomplete table:
-  /// EnsureKvRows, ReserveKvRows and UploadKvTable throw until every entry
-  /// is mapped, and TruncateKvRows or a reset drops the unmapped ones.
-  void PrepareKvRestoreRows(std::uint32_t end);
-  /// Gives an unmapped restore entry its own block, from the reservation
-  /// first, for rows copied in rather than mapped. No-op for a mapped entry
-  /// or an own pool. Throws std::length_error, leaving the entry unmapped,
-  /// when the pool falls short.
-  void EnsureKvRestoreBlock(std::uint32_t logical);
-  static constexpr std::uint32_t kUnmappedKvBlock =
-      ::gufo::hip::KvBlockSession::kUnmapped;
-  /// Shared pool: returns the blocks past `rows` once queued passes finish.
-  void TruncateKvRows(std::uint32_t rows);
-  /// Shared pool: before a write of rows [first, end), gives every mapped
-  /// block there that another owner (a checkpoint) also holds a private copy
-  /// of the whole block, so the other owner's rows never change. Throws
-  /// std::length_error when the pool has no block for a copy.
-  void UnshareKvRows(std::uint32_t first, std::uint32_t end);
-  /// Shared pool, during a restore whose earlier work on this arena has
-  /// drained: maps logical block `logical` to pool block `block` (retained)
-  /// instead of copying its rows, releasing the block it replaces, to the
-  /// reservation when no one else holds it. UploadKvTable publishes it.
-  void MapKvBlock(std::uint32_t logical, std::uint32_t block);
-  /// Shared pool: uploads the whole block table on the arena stream.
-  void UploadKvTable();
+  void TruncateKvRows(std::uint32_t rows) { TrimKvRows(rows); }
+  void MapKvBlock(std::uint32_t logical, std::uint32_t physical);
   /// Shared pool: holds back the blocks rows [0, rows) and `margin` more
   /// blocks need beyond those mapped, capped at the context plus one when
   /// writes from row `first` start inside a shared block (copy-on-write),
@@ -551,12 +521,6 @@ public:
   /// Returns the blocks reserved (zero for an own pool).
   std::uint32_t ReserveKvRows(std::uint32_t rows, std::uint32_t margin = 0,
                               std::uint32_t first = 0);
-  /// Returns the unused reserved blocks to the pool; returns their count.
-  std::uint32_t ReleaseKvReservation() noexcept {
-    const auto unused = kv_reservation_.blocks();
-    kv_reservation_.Reset();
-    return unused;
-  }
   [[nodiscard]] std::uint32_t GetKvReservedBlocks() const noexcept {
     return kv_reservation_.blocks();
   }
@@ -648,19 +612,9 @@ private:
   void TakeFrom(QwenGpuArena& other) noexcept;
 
   models::qwen::ModelConfig config_;
-  std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
   std::vector<std::uint32_t> target_layer_ids_;
-  std::shared_ptr<KvBlockPool> kv_pool_;
-  bool kv_shared_{false};
-  ::gufo::hip::KvBlockSession BlockSession();
-  std::vector<std::uint32_t> kv_blocks_;
-  std::size_t kv_unmapped_blocks_{0};
-  // Releases the mapped blocks of kv_blocks_[first, end) and uncounts the
-  // unmapped ones; leaves that tail unordered for the caller to drop.
-  void ReleaseMappedKvBlocks(std::size_t first) noexcept;
-  std::uint32_t* d_kv_block_table_{nullptr};
   struct KvarnStorage {
     int value_bits{0};
     // K then V: [layer][kKvarnFp16Tokens][kv head][head_dim] FP16.
@@ -676,9 +630,7 @@ private:
   KvarnStorage kvarn_;
   // Pinned copy of the device table, the source of its async uploads. Owned
   // by kv_block_table_host_ (long-term pinned, kept out of compaction).
-  std::uint32_t* h_kv_block_table_{nullptr};
   std::unique_ptr<::gufo::hip::HostAllocations> kv_block_table_host_;
-  KvBlockReservation kv_reservation_;
   // Buffer 0 comes from the constructor; buffer 1 is allocated by the first
   // SaveState. `live_recurrent_` holds the current state, `saved_recurrent_`
   // the pinned one (meaningful while has_saved_state_), `source_recurrent_`
@@ -1064,6 +1016,7 @@ private:
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenPassPrograms* programs_{};
+  struct PromptTrunk;
   void BindPromptPlans(QwenPassPrograms&) const;
   void EmitDecodeRouteTelemetry() const;
   void BindDecodePlans(QwenPassPrograms&) const;
@@ -1081,7 +1034,7 @@ private:
   void BindBatchPlans(QwenPassPrograms&) const;
   QwenGpuArena arena_;
   const detail::HipGraphCaptureKey graph_key_;
-  detail::HipGraphDecodeExecutor graph_executor_;
+  detail::GraphSlot decode_graph_;
   models::qwen::vision::DeviceInput vision_input_;
   std::vector<float> h_logits_;
   PromptHiddenBuffer h_prompt_hidden_;
