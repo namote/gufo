@@ -245,28 +245,27 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       const unsigned c = head * kRowSplitDim + lane * 4;
       const auto stride = std::ptrdiff_t(output.history_stride);
       const auto* row = output.history_input + std::size_t(pos) * stride + c;
-      const auto sample = [&](unsigned j, unsigned age) {
-        if constexpr (FuseConv) {
-          if (pos < age)
-            return output
-                .history[(pos + recurrent::kSsmConvTaps - 1 - age) *
-                             (2 * num_key_heads + num_heads) * kRowSplitDim +
-                         c + j];
-        }
-        return row[std::ptrdiff_t(j) - age * stride];
+      using Channels = float __attribute__((ext_vector_type(4)));
+      const auto sample = [&](unsigned age) {
+        const float* src;
+        if (FuseConv && pos < age)
+          src = output.history +
+                (pos + recurrent::kSsmConvTaps - 1 - age) *
+                    (2 * num_key_heads + num_heads) * kRowSplitDim +
+                c;
+        else
+          src = row - age * stride;
+        Channels value;
+        __builtin_memcpy(&value, src, sizeof(value));
+        return value;
       };
+      const auto a = sample(3), b = sample(2), d = sample(1), x = sample(0);
       float value[4];
 #pragma unroll
       for (unsigned j = 0; j < 4; ++j) {
         const auto w =
             reinterpret_cast<const float4*>(output.boundary_taps)[c + j];
-        if constexpr (FuseConv)
-          value[j] = recurrent::Conv4Value<true>(w, sample(j, 3), sample(j, 2),
-                                                 sample(j, 1), row[j]);
-        else
-          value[j] =
-              recurrent::Conv4Value(w, row[j - 3 * stride], row[j - 2 * stride],
-                                    row[j - stride], row[j]);
+        value[j] = recurrent::Conv4Value<FuseConv>(w, a[j], b[j], d[j], x[j]);
       }
       const auto result = __builtin_bit_cast(float4, value);
       if (!FuseConv && owner)

@@ -6869,3 +6869,18 @@ error against the independent convolution formula was 3.57627869e-7.
 The F32 in-place raw input compile probe used 237 VGPRs, 24,896 LDS bytes,
 and 0 scratch or spills on pinned ROCm 10.1. Model-level comparison to the
 F32 reference remains for the GPU pass.
+
+### 10l GDN prefill convolution loads
+
+Claude measured 221.71 ms in 108 raw-QKV GDN prefill launches on c03
+against 154.48 ms in the control's fused convolution and about 5 ms in
+its epilogue (`1700ab736`, serial pp2048). The shared recurrence now
+chooses each history or input row once for four adjacent channels and
+loads that strip into one vector. The scalar load scheme and four-wide
+scheme each use one recurrence launch and preserve the chronological
+tap order and the original multiply/FMA rounding. The pinned raw F32
+kernel uses 237 → 219 VGPRs and 77 → 72 SGPRs, with 24,896 bytes of LDS
+and zero scratch on both builds. The host convolution check covered 42
+padded-input and history cases against the independent formula, with
+maximum absolute error 3.57627869e-7. Projected saving is 10 ms of the
+serial trace. Model quality and timing await a matched GPU run.
