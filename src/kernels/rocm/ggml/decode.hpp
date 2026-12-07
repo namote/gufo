@@ -419,18 +419,6 @@ __device__ inline void DecodeFiveBitRow(const Block& block, unsigned half,
 }
 
 template<bool SharedScales, class Block>
-__device__ inline void DecodeAffineSub16(const Block& block, unsigned sb32,
-                                         const std::uint32_t (&low)[4],
-                                         const std::uint32_t (&high)[4],
-                                         QuantSub16& out) {
-  DecodeAffineCodes<std::is_same_v<Block, Q5KBlock>>(sb32, low, high, out);
-  std::uint8_t scale, minimum;
-  GetQKScaleMin<SharedScales>(sb32, block.scales, scale, minimum);
-  out.scale = __half2float(block.d) * static_cast<float>(scale);
-  out.offset = __half2float(block.dmin) * static_cast<float>(minimum);
-}
-
-template<bool SharedScales, class Block>
 __device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
                                          QuantSub16& out) {
   const auto& block = static_cast<const Block*>(row)[sub16 / 16];
@@ -439,39 +427,42 @@ __device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
   LoadQuantWords16(block.qs + (sb32 / 2) * 32 + lane, low);
   if constexpr (std::is_same_v<Block, Q5KBlock>)
     LoadQuantWords16(block.qh + lane, high);
-  DecodeAffineSub16<SharedScales>(block, sb32, low, high, out);
+  DecodeAffineCodes<std::is_same_v<Block, Q5KBlock>>(sb32, low, high, out);
+  std::uint8_t scale, minimum;
+  GetQKScaleMin<SharedScales>(sb32, block.scales, scale, minimum);
+  out.scale = __half2float(block.d) * static_cast<float>(scale);
+  out.offset = __half2float(block.dmin) * static_cast<float>(minimum);
 }
 
-template<class Block, unsigned Products = 1, class Apply>
+template<core::GgmlType Type, unsigned Products = 1, class Apply>
 __device__ inline void ForAffineStrips(const void* row, unsigned k,
                                        unsigned lane, Apply apply,
                                        const void* paired = nullptr) {
+  constexpr bool kFiveBit = Type == core::GgmlType::kQ5_K;
+  using Block = std::conditional_t<kFiveBit, Q5KBlock, Q4KBlock>;
   static_assert(Products == 1 || Products == 2);
-  const Block* rows[Products]{static_cast<const Block*>(row)};
-  if constexpr (Products == 2)
-    rows[1] = static_cast<const Block*>(paired);
+  const Block* rows[]{static_cast<const Block*>(row),
+                      static_cast<const Block*>(paired)};
   // Two K16 fragments (32 elements apart) share the same packed strip.
   const unsigned strips = k / kQ4KBlockSize * (kQ4KBlockSize / 32);
   for (unsigned strip = lane; strip < strips; strip += 32) {
-    const unsigned sub = strip % 8, segment = (sub / 2) * 2;
-    std::uint32_t low[Products][4], high[Products][4];
+    const unsigned sub = strip % 8, first = strip * 2 - sub % 2;
+    QuantSub16 weights[2][Products];
 #pragma unroll
     for (unsigned p = 0; p < Products; ++p) {
       const auto& block = rows[p][strip / 8];
-      LoadQuantWords16(block.qs + sub * 16, low[p]);
-      if constexpr (std::is_same_v<Block, Q5KBlock>)
-        LoadQuantWords16(block.qh + (sub % 2) * 16, high[p]);
-    }
-    const unsigned first = strip * 2 - sub % 2;
-#pragma unroll 1
-    for (unsigned half = 0; half < 2; ++half) {
-      QuantSub16 weights[Products];
+      RawWeights<Type> raw;
+      __builtin_memcpy(&raw.header, &block, sizeof(raw.header));
+      LoadQuantWords16(block.qs + sub * 16, raw.low);
+      if constexpr (kFiveBit)
+        LoadQuantWords16(block.qh + (sub % 2) * 16, raw.high);
 #pragma unroll
-      for (unsigned p = 0; p < Products; ++p)
-        DecodeAffineSub16<true>(rows[p][strip / 8], segment + half, low[p],
-                                high[p], weights[p]);
-      apply(weights, first + half * 2);
+      for (unsigned half = 0; half < 2; ++half) {
+        raw.sub = first + half * 2;
+        weights[half][p] = DecodeRaw<Type, true>(raw);
+      }
     }
+    apply(first, weights[0], weights[1]);
   }
 }
 
@@ -704,12 +695,11 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
       for (unsigned b = 0; b < k / kQ8KBlockSize; ++b)
         sum += Q8KBlockPartial(blocks[b], x + b * kQ8KBlockSize, lane);
     } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-      using Block =
-          std::conditional_t<Type == GgmlType::kQ4_K, Q4KBlock, Q5KBlock>;
-      ForAffineStrips<Block>(row, k, lane,
-                             [&](const auto& weights, unsigned j) {
-                               sum += Sub16Dot<true>(weights[0], x + j * 16);
-                             });
+      ForAffineStrips<Type>(row, k, lane,
+                            [&](unsigned j, const auto& low, const auto& high) {
+                              sum += Sub16Dot<true>(low[0], x + j * 16);
+                              sum += Sub16Dot<true>(high[0], x + (j + 2) * 16);
+                            });
     } else if constexpr (Type == GgmlType::kQ6_K) {
       ForQ6Strips(row, k, lane, [&](const QuantSub16& weight, unsigned j) {
         sum += Sub16Dot<false>(weight, x + j * 16);

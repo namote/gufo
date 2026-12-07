@@ -47,37 +47,47 @@ struct PackedRows {
     const auto offset = row * QuantRowBytes(type, k);
     const auto* weights = static_cast<const uint8_t*>(w) + offset;
     const auto* input = x + std::size_t(token) * stride;
-    const auto add = [&](const auto& decoded, unsigned j) {
-      const auto& block = input[j / 2];
-      Words v;
-      __builtin_memcpy(&v, block.qs + (j % 2) * 16, sizeof(v));
-      const auto scale = __low2float(block.ds);
+    const auto add = [&](unsigned j, const auto&... weights) {
+      constexpr unsigned halves = sizeof...(weights);
+      const QuantSub16* decoded[]{weights...};
+      Words v[halves];
+      __half2 ds[halves];
 #pragma unroll
-      for (unsigned p = 0; p < Products; ++p) {
-        const auto& weight = decoded[p];
-        const int dot =
-            w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v);
-        sums[p] += (weight.scale * scale) * dot;
-        // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
-        if (j % 2 == 0 && weight.offset != 0)
-          sums[p] -= weight.offset * __high2float(block.ds);
+      for (unsigned h = 0; h < halves; ++h) {
+        const auto& block = input[j / 2 + h];
+        __builtin_memcpy(&v[h], block.qs + (j % 2) * 16, sizeof(v[h]));
+        ds[h] = block.ds;
+      }
+      if constexpr (halves == 2)
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (unsigned h = 0; h < halves; ++h) {
+        const auto scale = __low2float(ds[h]);
+#pragma unroll
+        for (unsigned p = 0; p < Products; ++p) {
+          const auto& weight = decoded[h][p];
+          const int dot =
+              w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[h]);
+          sums[p] += (weight.scale * scale) * dot;
+          // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
+          if (j % 2 == 0 && weight.offset != 0)
+            sums[p] -= weight.offset * __high2float(ds[h]);
+        }
       }
     };
     if constexpr (kAffine<Format>) {
-      using Block =
-          std::conditional_t<Format{} == Type::kQ4_K, Q4KBlock, Q5KBlock>;
       const auto* peer =
           paired ? static_cast<const uint8_t*>(paired) + offset : nullptr;
-      ForAffineStrips<Block, Products>(weights, k, lane, add, peer);
+      ForAffineStrips<Format{}, Products>(weights, k, lane, add, peer);
     } else if constexpr (Format{} == Type::kQ6_K) {
       ForQ6Strips(weights, k, lane, [&](const QuantSub16& weight, unsigned j) {
-        add(&weight, j);
+        add(j, &weight);
       });
     } else {
       for (unsigned j = lane; j < k / 16; j += 32) {
         QuantSub16 weight;
         DecodeQuantSub16(type, weights, j, weight);
-        add(&weight, j);
+        add(j, &weight);
       }
     }
 #pragma unroll

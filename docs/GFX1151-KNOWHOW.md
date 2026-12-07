@@ -7673,3 +7673,15 @@ gate/up (~+0.56 ms/token).
   (`first[kTokens <= 4 ? 16 : 8]`, 1700ab736's rule; ISA showed rows 8-15
   loading at the point of use): HcMixQ8Fused 675 → 688 ms (P16 N128).
   Rejected; the 8-row prefetch stays.
+
+### 10z Packed affine decode header loads (host and gfx1151 ISA)
+
+Against `0e8499093`, the paired mapped Q4_K loop issues both 16-byte
+headers, both weight strips, and two packed input strips with their scales
+before the first `vmcnt(7)`. The inner back-edge and byte loads disappear,
+and each strip iteration drains VMEM once. The kernel grows from 3,384 to
+3,972 B and 57 to 71 VGPRs, with zero scratch. Mapped F32 Q4_K and Q5_K
+rise from 50/56 to 92/87 VGPRs. The 21 TiledGemm function bodies in the
+dense prefill object match the control. Forty host cases passed the
+independent F32 element reference. Matched decode and prefill timing is
+pending.
