@@ -2,10 +2,11 @@
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <type_traits>
+
+#include "src/kernels/rocm/sync.hpp"
 
 namespace gufo::hip::gemm {
 
@@ -72,9 +73,7 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
     }
   }
   for (unsigned t = 0; t < count; ++t)
-#pragma unroll
-    for (int off = 16; off; off /= 2)
-      sums[t] += __shfl_xor(sums[t], off, 32);
+    sums[t] = WaveSum(sums[t]);
 }
 
 template<class Map>

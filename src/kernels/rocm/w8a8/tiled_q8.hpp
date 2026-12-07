@@ -6,7 +6,7 @@
 #include <cstring>
 
 #if defined(__HIPCC__)
-#include <hip/hip_runtime.h>
+#include "src/kernels/rocm/sync.hpp"
 #define GUFO_TILED_HD __host__ __device__
 #else
 #define GUFO_TILED_HD
@@ -112,45 +112,6 @@ GUFO_TILED_HD inline void StoreQ8PayloadLane(void* y, std::size_t num_blocks,
 }
 
 #if defined(__HIPCC__)
-/// Lane i receives lane (i ^ offset)'s value, as __shfl_xor(v, offset) does
-/// across a wave32. On gfx1151 it is a DPP row_xmask (offsets below 16) or
-/// v_permlanex16 (16): a register move instead of an LDS crossbar round trip
-/// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
-/// every lane must be active, as the shuffle's callers already require.
-__device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
-  switch (offset) {
-    case 1:
-      return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
-    case 2:
-      return __builtin_amdgcn_update_dpp(0, v, 0x162, 0xF, 0xF, false);
-    case 4:
-      return __builtin_amdgcn_update_dpp(0, v, 0x164, 0xF, 0xF, false);
-    case 8:
-      return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xF, 0xF, false);
-    case 16:
-      return __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, false,
-                                          false);
-  }
-#endif
-  return __shfl_xor(v, offset);
-}
-
-__device__ __forceinline__ unsigned XorLane(unsigned v, int offset) {
-  return static_cast<unsigned>(XorLane(static_cast<int>(v), offset));
-}
-
-__device__ __forceinline__ float XorLane(float v, int offset) {
-  return __builtin_bit_cast(float, XorLane(__builtin_bit_cast(int, v), offset));
-}
-
-__device__ __forceinline__ float WaveSum(float sum) {
-#pragma unroll
-  for (int step = 16; step; step >>= 1)
-    sum += XorLane(sum, step);
-  return sum;
-}
-
 __device__ __forceinline__ Q8Sample QuantizeQ8WaveLane(float value) {
   float maximum = fabsf(value);
   for (int offset = 16; offset > 0; offset >>= 1)
