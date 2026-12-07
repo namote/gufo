@@ -7248,3 +7248,26 @@ cached and uncached results exactly for 1–33 rank blocks, including
 the later panels, inactive lanes and padded input stride. Estimated
 saving is 10 ms from removing repeated LDS dependencies in the up
 loop. The matched run must check that estimate and wide-token occupancy.
+
+### 10p Routed half decode and bucket grid
+
+The centered half-affine screen failed the independent F32 oracle. A
+Q4_K block with `d = dmin = 2048`, `scale = min = 63`, and `q = 1`
+decodes to zero. Centering at one still rounds the slope to infinity
+and the packed FMA returns NaN. With `d = 0.484130859375`,
+`dmin = 1.8408203125`, `scale = 36`, `min = 62`, and `q = 6`, the
+F32 result is −9.55859375 and the centered half result is −9.546875.
+Relative error is 0.001226 against the proposed limit of 2^-10.
+The pinned Q4_K routed code already uses `v_fma_mixlo_f16` and
+`v_fma_mixhi_f16` with F32 coefficients. The shared decoder and its
+reference tolerance stay as they were.
+
+The existing MoE plan launches the same routed half product with a
+grid capped at `ceil(slots / tile_rows)`. A 20,480-slot pass with
+128-row tiles and 512 experts takes grid.y from 668 to 160. The
+device count controls the grid-stride loop, and the allocation still
+uses the bucket capacity. In the host emulator, ten routed cases with
+fewer CTAs than live buckets matched independent F32 dots with
+half-rounded weights exactly. The 5 ms saving against `72cbc6c68` is
+an estimate for fewer CTA starts. At 505 live buckets, a CTA may now
+process four buckets, so the effect on GPU throughput remains open.

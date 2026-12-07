@@ -249,7 +249,7 @@ struct Executor::MoeRun {
         s.routed_bounds,
         gather,
         s.rows_slot,
-        tiles,
+        std::min(tiles, slots / tile_rows + (slots % tile_rows != 0)),
         tile_rows,
         reinterpret_cast<const hip::moe::Bucket*>(s.routed_tiles),
         reinterpret_cast<const unsigned*>(s.routed_cursors)};
