@@ -154,6 +154,9 @@ struct DeltaRowsOutput {
   HeadGate math;
   HeadOutput format{};
   bool tiled_sums{};
+  const float* history_input{};
+  float* history{};
+  unsigned history_stride{};
 };
 }  // namespace recurrent
 

@@ -169,15 +169,19 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   static_assert(kLanesPerRow <= 32, "a row group must fit in one wave");
 
   constexpr unsigned window = recurrent::kRecurrentTileRows;
-  static_assert(!FuseHead || (kRowsPerBlock == kRowSplitDim && window <= 8));
-  // Pad each key stripe so the four segments of a row read distinct banks.
-  constexpr unsigned stripe = kVec + 1;
-  constexpr unsigned columns = kLanesPerRow * stripe;
-  __shared__ float4 staged_q[FuseHead ? window : 1][FuseHead ? columns : 1];
-  __shared__ float4 staged_k[FuseHead ? window : 1][FuseHead ? columns : 1];
-  __shared__ float3 staged_scales[FuseHead ? window : 1];
-  __shared__ float staged_out[FuseHead ? window : 1]
-                             [FuseHead ? kRowSplitDim : 1];
+  static_assert(!FuseHead || (kRowsPerBlock == kRowSplitDim &&
+                              window == kRowsPerBlock / kRowsPerWave));
+  constexpr unsigned slots = FuseHead ? 2 : 1;
+  constexpr unsigned frames = FuseHead ? window : 1;
+  constexpr unsigned keys = FuseHead ? kRowSplitDim / 4 : 1;
+  constexpr unsigned rows = FuseHead ? kRowSplitDim : 1;
+  // Alternate the input and result slots so the next input can be published
+  // by the same barrier that hands the current result to the epilogue.
+  __shared__ float4 staged_q[slots][frames][keys];
+  __shared__ float4 staged_k[slots][frames][keys];
+  __shared__
+      __attribute__((aligned(16))) float staged_rows[slots][frames][rows];
+  __shared__ float staged_scales[slots][frames][5];
 
   const int h = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -221,6 +225,36 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   const bool expose_raw = raw_out && (!FuseHead || output.rows != raw_out);
   float* o_base = expose_raw ? raw_out + (h * kRowSplitDim) : nullptr;
 
+  const auto stage = [&](unsigned token, unsigned slot, const float* q,
+                         const float* k, const float* v, const float* gates) {
+    if (unsigned(wave) >= batch_size - token)
+      return;
+    const auto offset = wave * qkv_size + lane * 4;
+    const auto q4 = *reinterpret_cast<const float4*>(q + offset);
+    const auto k4 = *reinterpret_cast<const float4*>(k + offset);
+    const auto v4 = *reinterpret_cast<const float4*>(v + offset);
+    const unsigned key = (lane % kVec) * kLanesPerRow + lane / kVec;
+    staged_q[slot][wave][key] = q4;
+    staged_k[slot][wave][key] = k4;
+    *reinterpret_cast<float4*>(staged_rows[slot][wave] + lane * 4) = v4;
+    const float3 scales = DeltaKqScales(q4, k4, eps);
+    auto* dst = staged_scales[slot][wave];
+    const auto* ab = gates + std::size_t(wave) * num_heads * 2;
+    if (lane == 0) {
+      dst[0] = scales.x;
+      dst[1] = scales.y;
+      dst[2] = scales.z;
+      dst[3] = decay_weights
+                   ? recurrent::Decay(ab[0], decay_weights[h], time_bias[h])
+                   : ab[0];
+      dst[4] = decay_weights ? recurrent::Beta(ab[num_heads]) : ab[1];
+    }
+  };
+  if constexpr (FuseHead) {
+    stage(0, 0, q_base, k_base, v_base, ab_base);
+    __syncthreads();
+  }
+
   float4 k_next[kVec];
   float4 q_next[kVec];
   if (kPrefetch) {
@@ -237,26 +271,13 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     float4 kv[kVec];
     float4 qv[kVec];
     const unsigned frame = t % window;
+    const unsigned slot = (t / window) % 2;
     if constexpr (FuseHead) {
-      if (frame == 0) {
-        if (t + unsigned(wave) < batch_size) {
-          const auto offset = wave * qkv_size + lane * 4;
-          const float4 q = *reinterpret_cast<const float4*>(q_base + offset);
-          const float4 k = *reinterpret_cast<const float4*>(k_base + offset);
-          const unsigned slot = (lane / kVec) * stripe + lane % kVec;
-          staged_q[wave][slot] = q;
-          staged_k[wave][slot] = k;
-          const float3 scales = DeltaKqScales(q, k, eps);
-          if (lane == 0)
-            staged_scales[wave] = scales;
-        }
-        __syncthreads();
-      }
 #pragma unroll
       for (int vi = 0; vi < kVec; ++vi) {
-        const auto slot = seg * stripe + vi;
-        kv[vi] = staged_k[frame][slot];
-        qv[vi] = staged_q[frame][slot];
+        const auto key = vi * kLanesPerRow + seg;
+        kv[vi] = staged_k[slot][frame][key];
+        qv[vi] = staged_q[slot][frame][key];
       }
     } else if (kPrefetch) {
 #pragma unroll
@@ -283,17 +304,21 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       }
     }
 
-    const auto scales = FuseHead ? staged_scales[frame]
-                                 : float3{kq_base[0], kq_base[1], kq_base[2]};
-    const float inv_k_norm = scales.x;
-    const float q_scale = scales.y;
-    const float kq_dot = inv_k_norm * q_scale * scales.z;
+    const auto* scales = FuseHead ? staged_scales[slot][frame] : kq_base;
+    const float inv_k_norm = scales[0];
+    const float q_scale = scales[1];
+    const float kq_dot = inv_k_norm * q_scale * scales[2];
     const float alpha_h =
-        decay_weights
+        FuseHead ? scales[3]
+        : decay_weights
             ? recurrent::Decay(ab_base[0], decay_weights[h], time_bias[h])
             : ab_base[0];
-    const float beta_h =
-        decay_weights ? recurrent::Beta(ab_base[num_heads]) : ab_base[1];
+    const float beta_h = FuseHead        ? scales[4]
+                         : decay_weights ? recurrent::Beta(ab_base[num_heads])
+                                         : ab_base[1];
+    // Each state row belongs to one subgroup, which reads its value
+    // before the subgroup's first lane replaces it with the result.
+    const auto* values = FuseHead ? staged_rows[slot][frame] : v_base;
 
     const recurrent::DeltaRule rule{alpha_h, beta_h};
 #pragma unroll
@@ -309,11 +334,11 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       }
       RowReduce2<kLanesPerRow>(u, p);
       const int row = row0 + (r * kRowGroups);
-      const float d = rule.Gain(rule.Error(v_base[row], u * inv_k_norm));
+      const float d = rule.Gain(rule.Error(values[row], u * inv_k_norm));
       if (seg == 0) {
         const float value = rule.Correct(p * q_scale, kq_dot, d);
         if constexpr (FuseHead)
-          staged_out[frame][row] = value;
+          staged_rows[slot][frame][row] = value;
         if (o_base)
           o_base[row] = value;
       }
@@ -336,6 +361,9 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     }
     if constexpr (FuseHead) {
       if (frame + 1 == window || t + 1 == batch_size) {
+        if (t + 1 < batch_size)
+          stage(t + 1, slot ^ 1, q_base + qkv_size, k_base + qkv_size,
+                v_base + qkv_size, ab_base + num_heads * 2);
         __syncthreads();
         if (unsigned(wave) <= frame) {
           const std::size_t token = t - frame + wave;
@@ -345,8 +373,8 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
                           : nullptr;
           float values[kRowSplitDim / 32];
           recurrent::GatedHeadValues(
-              values, staged_out[wave], output.weight, gate, kRowSplitDim, lane,
-              output.math.epsilon, output.math.activation);
+              values, staged_rows[slot][wave], output.weight, gate,
+              kRowSplitDim, lane, output.math.epsilon, output.math.activation);
           const auto dest = token * output.math.output_stride + head + lane;
 #pragma unroll
           for (unsigned j = 0; j < kRowSplitDim / 32; ++j) {
@@ -371,7 +399,6 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
             }
           }
         }
-        __syncthreads();
       }
     }
     q_base += qkv_size;
@@ -391,6 +418,25 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
 #pragma unroll
     for (int vi = 0; vi < kVec; ++vi) {
       detail::StoreRecurrentState4(dst, kq_idx + vi, s_reg[r][vi]);
+    }
+  }
+
+  if constexpr (FuseHead) {
+    // The convolution has already consumed the old history. Each value
+    // head owns its V channels, and the first key-head CTAs own Q and K.
+    if (output.history && tid < kRowSplitDim) {
+      const auto shift = [&](unsigned head) {
+        const auto c = head * kRowSplitDim + tid;
+        recurrent::StoreHistory(output.history_input + c, output.history_stride,
+                                output.history + c, output.history + c,
+                                (2 * num_key_heads + num_heads) * kRowSplitDim,
+                                recurrent::kSsmConvTaps - 1, batch_size);
+      };
+      if (unsigned(h) < num_key_heads) {
+        shift(h);
+        shift(num_key_heads + h);
+      }
+      shift(2 * num_key_heads + h);
     }
   }
 }

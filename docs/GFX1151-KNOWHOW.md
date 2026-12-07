@@ -6488,3 +6488,16 @@ negative destinations, partial chunks and unaligned rows.
 An earlier revision changed the common decoder header and moved the existing
 mixed dense Q4_K/IQ4_XS spill from 8 to 12 bytes. Keeping the packed load with
 the routed consumer and reusing the common decoder restores the 8-byte result.
+
+## Prefill launch fusion and tiled epilogue storage (2026-12-07)
+
+The compile-only control is `43a9aeaff`. In the fused resident recurrent
+kernel, alternating LDS windows lets each window publish its successor's
+samples and its own recurrent outputs with one barrier per window instead
+of two. Staging V and the activated gates removes their repeated reads and
+gate evaluations from the state-row loop. The F32 in-place variant retains
+178 VGPRs and zero scratch and spills. LDS increases from 13,408 to 24,896
+bytes per block and still fits two blocks in 64 KiB. Convolved prefill also
+publishes its final raw QKV history from the recurrent launch, one owner per
+channel, after any prefix checkpoint is recorded. This saves one launch per
+layer visit for that shape. GPU time and model quality remain unmeasured.

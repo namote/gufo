@@ -933,6 +933,14 @@ bool GatedDeltaNet(
                       n_tokens <= out_slabs->pass_rows;
   if (out_slabs != nullptr && !rotate)
     out_slabs->count = 0;
+  void* const prefill_output = out_half ? static_cast<void*>(out_half)
+                               : out_q8 ? out_q8
+                                        : out;
+  const bool fused_prefill = prefill_route && prefill_output && !rotate &&
+                             FusedDeltaRowsShape(n_tokens);
+  const bool prefill_history = fused_prefill && convolved &&
+                               kernel == kSsmConvTaps && k_heads <= v_heads &&
+                               conv_snapshots.At(0) == nullptr;
   // One token tile: each channel's single owner shifts its history (and
   // writes the rollback rows) in place, replacing the HistoryShift, Copy and
   // RollingSnapshot launches with the same copied values. EXL3's stable
@@ -993,7 +1001,7 @@ bool GatedDeltaNet(
            hipStreamWaitEvent(stream, z_ready, 0) == hipSuccess;
   };
   const unsigned waves = kThreads / 32;
-  if (!saved_history)
+  if (!saved_history && !prefill_history)
     HistoryShiftKernel<<<Blocks(channels), kThreads, 0, stream>>>(
         qkv, qkv_stride, conv_state, conv_state, n_tokens, channels, kernel - 1,
         conv_snapshots);
@@ -1058,11 +1066,7 @@ bool GatedDeltaNet(
     return true;
   }
   if (prefill_route) {
-    void* const output = out_half ? static_cast<void*>(out_half)
-                         : out_q8 ? out_q8
-                                  : out;
-    const bool fuse = output && !rotate && FusedDeltaRowsShape(n_tokens);
-    if (fuse && !wait_z())
+    if (fused_prefill && !wait_z())
       return false;
     const auto format = out_half ? HeadOutput::kHalf
                         : out_q8 ? HeadOutput::kTiledQ8
@@ -1074,15 +1078,19 @@ bool GatedDeltaNet(
         half_state ? ::gufo::hip::RecurrentStateStorage::kFp16
                    : ::gufo::hip::RecurrentStateStorage::kFp32,
         stream, eps, a, dt, checkpoint.state, checkpoint.tokens, 0,
-        fuse ? DeltaRowsOutput{output,
-                               out_q8_1_rows,
-                               norm_w,
-                               z,
-                               {GateActivation::kSigmoid, eps, z_stride,
-                                out_half ? out_half_stride : 0},
-                               format}
-             : DeltaRowsOutput{});
-    if (fuse)
+        fused_prefill
+            ? DeltaRowsOutput{.rows = prefill_output,
+                              .packed = out_q8_1_rows,
+                              .weight = norm_w,
+                              .gate = z,
+                              .math = {GateActivation::kSigmoid, eps, z_stride,
+                                       out_half ? out_half_stride : 0},
+                              .format = format,
+                              .history_input = qkv,
+                              .history = prefill_history ? conv_state : nullptr,
+                              .history_stride = qkv_stride}
+            : DeltaRowsOutput{});
+    if (fused_prefill)
       return true;
   } else {
     hipLaunchKernelGGL(GdnPrepKernel<false>,
