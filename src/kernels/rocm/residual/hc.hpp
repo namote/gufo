@@ -537,16 +537,7 @@ __global__ void HcCombineVec4Kernel(
   }
   float* dst = res + static_cast<std::size_t>(t) * hc_dim;
   const float* src = nullptr;
-  float4 reduced[kHalfExperts ? kRowChunks : 1];
-  if constexpr (kHalfExperts) {
-    const float g = SigmoidF(block_out.gate[size_t(t) * block_out.gate_stride]);
-#pragma unroll
-    for (unsigned c = 0; c < kRowChunks; ++c) {
-      const unsigned i = (c * kThreads + threadIdx.x) * 4;
-      if (i < hidden)
-        reduced[c] = block_out.Read(t, i, hidden, g);
-    }
-  } else if constexpr (kExl3) {
+  if constexpr (kExl3) {
     const std::uint32_t lane = threadIdx.x & 31u;
     for (std::uint32_t segment = threadIdx.x >> 5u; segment * 128 < hidden;
          segment += kThreads / 32) {
@@ -558,46 +549,61 @@ __global__ void HcCombineVec4Kernel(
     }
     __syncthreads();
     src = s_moe;
-  } else
+  } else if constexpr (!kHalfExperts)
     src = block_out + size_t(t) * hidden;
   // For on-the-fly reductions each lane owns the same hidden channels in
   // every stream, so it can reuse a single reduced vector four times.
-  auto offset = [&](unsigned c) {
-    if constexpr (kHalfExperts) {
-      const unsigned i = ((c % kRowChunks) * kThreads + threadIdx.x) * 4;
-      return i < hidden ? (c / kRowChunks) * hidden + i : unsigned(hc_dim);
-    } else
-      return unsigned((c * kThreads + threadIdx.x) * 4);
+  const auto channel = [](unsigned chunk) {
+    return (chunk * kThreads + threadIdx.x) * 4;
+  };
+  const auto offset = [&](unsigned c) {
+    if constexpr (kHalfExperts)
+      return (c / kRowChunks) * hidden + channel(c % kRowChunks);
+    else
+      return channel(c);
   };
   float4 v[kMaxChunks];
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+  float4 expert{}, previous{};
+  float gate = 0.0F;
+  if constexpr (kHalfExperts)
+    gate = SigmoidF(block_out.gate[size_t(t) * block_out.gate_stride]);
 #pragma unroll
-  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-    const std::uint32_t e = offset(c);
-    v[c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
-    if (e < hc_dim) {
-      const std::uint32_t s = e / hidden;
-      const std::uint32_t i = e - (s * hidden);
+  for (unsigned step = 0; step < kMaxChunks; ++step) {
+    // Keep the current expert and deferred vectors live for all four
+    // streams, then advance to the next group of hidden channels.
+    const unsigned c =
+        kHalfExperts ? (step % kStreams) * kRowChunks + step / kStreams : step;
+    const unsigned e = offset(c);
+    const unsigned s = kHalfExperts ? step % kStreams : e / hidden;
+    const unsigned i = kHalfExperts ? channel(step / kStreams) : e - s * hidden;
+    v[c] = float4{};
+    if (kHalfExperts ? i < hidden : e < hc_dim) {
       const float ws = w[s];
       float4 r = *reinterpret_cast<const float4*>(dst + e);
-      float4 b;
-      if constexpr (kHalfExperts)
-        b = reduced[c % kRowChunks];
-      else
-        b = *reinterpret_cast<const float4*>(src + i);
-      if constexpr (std::is_same_v<XnT, float> || kHalfExperts) {
-        // The previous combine's deferred update first, then this one, each
-        // as that combine would have stored it.
+      if constexpr (kHalfExperts) {
+        if (s == 0) {
+          expert = block_out.Read(t, i, hidden, gate);
+          if (prior.block_out != nullptr)
+            previous = *reinterpret_cast<const float4*>(prior.block_out +
+                                                        size_t(t) * hidden + i);
+        }
         if (prior.block_out != nullptr)
-          r = CombineAdd(
-              r,
-              *reinterpret_cast<const float4*>(
-                  prior.block_out + (static_cast<std::size_t>(t) * hidden) + i),
-              prior.w[(static_cast<std::size_t>(t) * kStreams) + s]);
-        v[c] = CombineAdd(r, b, ws);
+          r = CombineAdd(r, previous, prior.w[size_t(t) * kStreams + s]);
+        v[c] = CombineAdd(r, expert, ws);
       } else {
-        v[c] = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
-                      r.w + b.w * ws};
+        const float4 b = *reinterpret_cast<const float4*>(src + i);
+        if constexpr (std::is_same_v<XnT, float>) {
+          if (prior.block_out != nullptr)
+            r = CombineAdd(r,
+                           *reinterpret_cast<const float4*>(
+                               prior.block_out + size_t(t) * hidden + i),
+                           prior.w[size_t(t) * kStreams + s]);
+          v[c] = CombineAdd(r, b, ws);
+        } else {
+          v[c] = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
+                        r.w + b.w * ws};
+        }
       }
       if constexpr (!kDefer) {
         if (std::is_same_v<XnT, float> && gridDim.x >= 512) {
@@ -617,9 +623,12 @@ __global__ void HcCombineVec4Kernel(
       if (gamma != nullptr) {
         const float sq = v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z +
                          v[c].w * v[c].w;
+        if constexpr (kHalfExperts) {
+          ss[s] += sq;
+        } else {
 #pragma unroll
-        for (std::uint32_t k = 0; k < kStreams; ++k) {
-          ss[k] += (k == s) ? sq : 0.0F;
+          for (unsigned k = 0; k < kStreams; ++k)
+            ss[k] += k == s ? sq : 0.0F;
         }
       }
     }
@@ -660,8 +669,10 @@ __global__ void HcCombineVec4Kernel(
     // Every lane of the wave takes part in the block reductions below, so
     // lanes past the row carry zeros instead of leaving.
     float4 n{0.0F, 0.0F, 0.0F, 0.0F};
-    if (e < hc_dim) {
-      const std::uint32_t s = e / hidden;
+    const bool live =
+        kHalfExperts ? channel(c % kRowChunks) < hidden : e < hc_dim;
+    if (live) {
+      const unsigned s = kHalfExperts ? c / kRowChunks : e / hidden;
       const float sc = scale[s];
       const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
       // The F32 route's consumers may recompute this norm (HcNorm4); the F16
@@ -705,13 +716,13 @@ __global__ void HcCombineVec4Kernel(
     if (xn_q8 == nullptr) {
       continue;
     }
-    if (e < hc_dim)
+    if (live)
       StoreQ8Four(n, xn_q8, t, e, num_blocks);
   }
   if constexpr (kInject) {
     const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
     __syncthreads();
-    for (std::uint32_t c = 0; c < parts; ++c) {
+    const auto store = [&](unsigned c) {
       const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
       float4 part[kStreams];
 #pragma unroll
@@ -730,6 +741,16 @@ __global__ void HcCombineVec4Kernel(
         }
       }
       HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+    };
+    if constexpr (kHalfExperts) {
+      // Fixed register indices keep the half rows in VGPRs for injection.
+#pragma unroll
+      for (unsigned c = 0; c < kRowChunks; ++c)
+        if (c < parts)
+          store(c);
+    } else {
+      for (unsigned c = 0; c < parts; ++c)
+        store(c);
     }
   }
 }
