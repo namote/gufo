@@ -28,6 +28,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   constexpr unsigned products = Output::kProducts;
   constexpr unsigned wave_cols = 16 / products, block_cols = 8 * wave_cols;
   constexpr unsigned panels = Rows / 16;
+  constexpr unsigned blocks = Weights::kBlocks;
   static_assert(Rows % 16 == 0 && products >= 1 && products <= 2);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned col =
@@ -67,35 +68,40 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       auto next_w = load.Fetch(weight_row, 0, first_half);
       auto next_a = fetch_activation(0);
       FloatFragment sums[panels]{};
-      for (unsigned block = 0; block < k / 32; ++block, slot ^= 1) {
-        if (tid < 2 * Rows && row < live_panels * 16)
-          activation[slot][tid / Rows][row] = next_a;
-        // The two half-waves load different halves of each column, then
-        // exchange them so each K16 contribution enters the same F32 chain.
-        using Bits = unsigned __attribute__((ext_vector_type(8)));
-        const HalfFragment own = load.Decode(next_w, first_half);
-        const Bits bits = __builtin_bit_cast(Bits, own);
-        Bits other;
+      const unsigned groups = k / (32 * blocks);
+      for (unsigned group = 0; group < groups; ++group) {
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i)
-          other[i] = XorLane(bits[i], 16);
-        const HalfFragment peer = __builtin_bit_cast(HalfFragment, other);
-        const HalfFragment lo = first_half ? peer : own;
-        const HalfFragment hi = first_half ? own : peer;
-        __syncthreads();
-        if (block + 1 < k / 32) {
-          next_w = load.Fetch(weight_row, block + 1, first_half);
-          next_a = fetch_activation(block + 1);
-        }
-        __builtin_amdgcn_sched_barrier(0);
+        for (unsigned step = 0; step < blocks; ++step, slot ^= 1) {
+          if (tid < 2 * Rows && row < live_panels * 16)
+            activation[slot][tid / Rows][row] = next_a;
+          // The two half-waves load different halves of each column, then
+          // exchange them so each K16 contribution enters the same F32 chain.
+          using Bits = unsigned __attribute__((ext_vector_type(8)));
+          const HalfFragment own = load.Decode(next_w, step, first_half);
+          const Bits bits = __builtin_bit_cast(Bits, own);
+          Bits other;
 #pragma unroll
-        for (unsigned t = 0; t < panels; ++t) {
-          if (t < live_panels) {
-            const unsigned input = t * 16 + lane % 16;
-            sums[t] = gemm::Accumulate<false>(activation[slot][0][input], lo,
-                                              sums[t]);
-            sums[t] = gemm::Accumulate<false>(activation[slot][1][input], hi,
-                                              sums[t]);
+          for (unsigned i = 0; i < 8; ++i)
+            other[i] = XorLane(bits[i], 16);
+          const HalfFragment peer = __builtin_bit_cast(HalfFragment, other);
+          const HalfFragment lo = first_half ? peer : own;
+          const HalfFragment hi = first_half ? own : peer;
+          __syncthreads();
+          if (step == blocks - 1 && group + 1 < groups)
+            next_w = load.Fetch(weight_row, group + 1, first_half);
+          if (step < blocks - 1 || group + 1 < groups) {
+            next_a = fetch_activation(group * blocks + step + 1);
+          }
+          __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+          for (unsigned t = 0; t < panels; ++t) {
+            if (t < live_panels) {
+              const unsigned input = t * 16 + lane % 16;
+              sums[t] = gemm::Accumulate<false>(activation[slot][0][input], lo,
+                                                sums[t]);
+              sums[t] = gemm::Accumulate<false>(activation[slot][1][input], hi,
+                                                sums[t]);
+            }
           }
         }
       }

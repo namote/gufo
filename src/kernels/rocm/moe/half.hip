@@ -33,7 +33,51 @@ struct Items {
 };
 
 template<core::GgmlType Type>
+struct KQuantGroup {
+  static_assert(Type == core::GgmlType::kQ4_K || Type == core::GgmlType::kQ5_K);
+  using Block =
+      std::conditional_t<Type == core::GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
+  static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
+  struct Header {
+    __half d, dmin;
+    decltype(Block::scales) scales;
+  } header;
+  static_assert(sizeof(Header) == sizeof(uint4));
+  std::uint32_t low[kBlocks / 2][4];
+  std::uint32_t high[Type == core::GgmlType::kQ5_K ? 4 : 1];
+
+  __device__ static KQuantGroup Fetch(const void* row, unsigned group,
+                                      unsigned half) {
+    const auto& b = static_cast<const Block*>(row)[group];
+    KQuantGroup raw{};
+    __builtin_memcpy(&raw.header, &b, sizeof(raw.header));
+#pragma unroll
+    for (unsigned i = 0; i < kBlocks / 2; ++i)
+      LoadQuantWords16(b.qs + i * 32 + half * 16, raw.low[i]);
+    if constexpr (Type == core::GgmlType::kQ5_K)
+      LoadQuantWords16(b.qh + half * 16, raw.high);
+    return raw;
+  }
+
+  __device__ QuantSub16 Decode(unsigned block) const {
+    const unsigned scale = block & 3;
+    RawWeights<Type> r{};
+    r.d = header.d;
+    r.dmin = header.dmin;
+    r.sc0 = header.scales[scale];
+    r.sc1 = header.scales[scale + 4];
+    r.sc2 = header.scales[scale + 8];
+    r.sub = block * 2;
+    __builtin_memcpy(r.low, low[block / 2], sizeof(r.low));
+    if constexpr (Type == core::GgmlType::kQ5_K)
+      __builtin_memcpy(r.high, high, sizeof(r.high));
+    return DecodeRaw(r);
+  }
+};
+
+template<core::GgmlType Type>
 struct Weights {
+  static constexpr unsigned kBlocks = QuantBlockQK(Type) / 32;
   const void* first;
   const void* second;
   __device__ const std::uint8_t* Row(const void* base, unsigned col, unsigned k,
@@ -51,9 +95,10 @@ struct Weights {
     else if constexpr (Type == core::GgmlType::kQ5_1)
       return static_cast<const quant::block_q5_1*>(row)[b];
     else
-      return LoadRaw<Type>(row, b * 2 + h);
+      return KQuantGroup<Type>::Fetch(row, b, h);
   }
-  __device__ HalfFragment Decode(const auto& raw, unsigned h) const {
+  __device__ HalfFragment Decode(const auto& raw, unsigned block,
+                                 unsigned h) const {
     if constexpr (Type == core::GgmlType::kQ8_0) {
       return raw.Decode();
     } else {
@@ -61,7 +106,7 @@ struct Weights {
       if constexpr (Type == core::GgmlType::kQ5_1)
         DecodeFiveBitRow(raw, h, group);
       else
-        group = DecodeRaw(raw);
+        group = raw.Decode(block);
       HalfFragment values;
 #pragma unroll
       for (unsigned j = 0; j < 16; ++j)

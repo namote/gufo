@@ -6455,3 +6455,15 @@ The last build reports zero spilled VGPRs for all four kernels and 210, 247,
 156 and 113 allocated VGPRs respectively. Use the shared tiled path to bound
 register pressure across both contractions. GPU timing and numerical quality
 for this change await the combined model run.
+
+## Routed half products, grouped weights and output chunks (2026-12-07)
+
+For the shared 128-row routed half product, the pinned gfx1151 compiler emits
+56 → 21 loop global loads per K256 for paired Q4_K and 64 → 22 for single
+Q5_K, inclusive of 16 activation loads in each case. The weight loads fall
+from 40 → 5 and 48 → 6 respectively. Q5_1 and Q8_0 stay at four loads per
+K32 including activations. Against 01df2e583, the paired Q4_K and single
+Q5_K use 198 → 216 and 202 → 220 VGPRs at this step, with zero scratch and
+16 KiB LDS. The host check of all four quant formats agrees with independent
+F32 dequantization and dot products. GPU time and model quality were outside
+this compile-only experiment.
