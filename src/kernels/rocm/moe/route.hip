@@ -176,9 +176,9 @@ __launch_bounds__(kThreads) __global__
   unsigned token = Sigmoid ? blockIdx.y : 0;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
   if (row < m)
-    ProjectRow<type, tokens>(w, x + size_t(token) * k,
-                             logits + size_t(token) * m, m, k, row,
-                             threadIdx.x % 32);
+    ProjectRow<type, tokens, 2>(w, x + size_t(token) * k,
+                                logits + size_t(token) * m, m, k, row,
+                                threadIdx.x % 32);
   if constexpr (Sigmoid) {
     __shared__ bool last;
     auto* counter = static_cast<unsigned*>(state) + token;

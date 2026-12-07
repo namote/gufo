@@ -71,6 +71,14 @@ wait. The one-token kernel has 136 VGPRs and no scratch in both builds.
 This is a partial restoration of the earlier overlap. The remaining
 up rows read after the down phase, and decode time is unmeasured.
 
+Router and GDN decode took 95→118 ms and 133→152 ms in the same trace.
+Their fused projection stages both switched from four K4 read steps to
+a single K8 step in the shared dense dot. The shared dot now stages two
+K8 strips for these fused producers. GDN uses this producer only when
+alpha/beta is fused. Router selection, convolution and state advancement
+also changed in the intervening refactor. The trace does not establish
+how much the common projection contributes to either delta.
+
 
 ## Shared EXL3 projections (2026-12-07)
 
