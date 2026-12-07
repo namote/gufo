@@ -203,7 +203,6 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     }
   }
 
-  // Block-uniform bases; only these advance in the token loop.
   const float* q_base = conv_out + (kh * kRowSplitDim);
   const float* k_base = conv_out + ((num_key_heads + kh) * kRowSplitDim);
   const float* v_base =
@@ -230,56 +229,60 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     float ab;
     HeadStrip gate;
   };
-  const auto fetch = [&](unsigned token, const float* q, const float* k,
-                         const float* v, const float* gates) -> HeadInput {
-    if (token >= batch_size || unsigned(wave) >= batch_size - token)
+  const unsigned channels = (2 * num_key_heads + num_heads) * kRowSplitDim;
+  const auto* taps = reinterpret_cast<const float4*>(output.boundary_taps);
+  using Taps = std::array<float4, 4>;
+  const auto taps_at = [&](unsigned head) {
+    const auto* src = taps + head * kRowSplitDim + lane * 4;
+    return Taps{src[0], src[1], src[2], src[3]};
+  };
+  const Taps q_taps = FuseConv ? taps_at(kh) : Taps{};
+  const Taps k_taps = FuseConv ? taps_at(num_key_heads + kh) : Taps{};
+  const Taps v_taps = FuseConv ? taps_at(2 * num_key_heads + h) : Taps{};
+  const auto fetch = [&](unsigned token, bool first) -> HeadInput {
+    if (unsigned(wave) >= batch_size - token)
       return {};
-    const auto offset = wave * qkv_size + lane * 4;
     const unsigned pos = token + wave;
+    const auto offset = std::size_t(pos) * qkv_size;
     const bool boundary =
-        output.boundary_taps && pos >= recurrent::kSsmProjectionTileTokens &&
+        taps && pos >= recurrent::kSsmProjectionTileTokens &&
         pos % recurrent::kSsmProjectionTileTokens < recurrent::kSsmConvTaps - 1;
-    const auto load = [&](const float* input, unsigned head, bool owner) {
-      if (!FuseConv && !boundary)
-        return *reinterpret_cast<const float4*>(input + offset);
+    const auto stride = std::ptrdiff_t(output.history_stride);
+    const auto sample = [&](unsigned age) {
+      return FuseConv && first && pos < age
+                 ? output.history +
+                       (pos + recurrent::kSsmConvTaps - 1 - age) * channels
+                 : output.history_input + (std::ptrdiff_t(pos) - age) * stride;
+    };
+    const auto load = [&](unsigned head, const Taps& weights, bool owner) {
       const unsigned c = head * kRowSplitDim + lane * 4;
-      const auto stride = std::ptrdiff_t(output.history_stride);
-      const auto* row = output.history_input + std::size_t(pos) * stride + c;
+      if (!FuseConv && !boundary)
+        return *reinterpret_cast<const float4*>(conv_out + offset + c);
       using Channels = float __attribute__((ext_vector_type(4)));
-      const auto sample = [&](unsigned age) {
-        const float* src;
-        if (FuseConv && pos < age)
-          src = output.history +
-                (pos + recurrent::kSsmConvTaps - 1 - age) *
-                    (2 * num_key_heads + num_heads) * kRowSplitDim +
-                c;
-        else
-          src = row - age * stride;
+      const auto read = [&](unsigned age) {
         Channels value;
-        __builtin_memcpy(&value, src, sizeof(value));
+        __builtin_memcpy(&value, sample(age) + c, sizeof(value));
         return value;
       };
-      const auto a = sample(3), b = sample(2), d = sample(1), x = sample(0);
+      const auto a = read(3), b = read(2), d = read(1), x = read(0);
       float value[4];
 #pragma unroll
-      for (unsigned j = 0; j < 4; ++j) {
-        const auto w =
-            reinterpret_cast<const float4*>(output.boundary_taps)[c + j];
-        value[j] = recurrent::Conv4Value<FuseConv>(w, a[j], b[j], d[j], x[j]);
-      }
+      for (unsigned j = 0; j < 4; ++j)
+        value[j] = recurrent::Conv4Value<FuseConv>(
+            FuseConv ? weights[j] : taps[c + j], a[j], b[j], d[j], x[j]);
       const auto result = __builtin_bit_cast(float4, value);
       if (!FuseConv && owner)
-        *reinterpret_cast<float4*>(output.boundary_out +
-                                   std::size_t(pos) * qkv_size + c) = result;
+        *reinterpret_cast<float4*>(output.boundary_out + offset + c) = result;
       return result;
     };
     const bool owns_key = unsigned(h) < num_key_heads;
-    const auto* ab = gates + std::size_t(wave) * num_heads * 2;
-    return {load(q, kh, owns_key), load(k, num_key_heads + kh, owns_key),
-            load(v, 2 * num_key_heads + h, true),
-            lane < 2 ? ab[lane ? (decay_weights ? num_heads : 1) : 0] : 0.F,
-            load_strip(gate ? gate + pos * output.math.gate_stride : nullptr,
-                       0.F)};
+    const auto* gates =
+        ab + (2 * std::size_t(pos) * num_heads) + (decay_weights ? h : 2 * h);
+    return {
+        load(kh, q_taps, owns_key), load(num_key_heads + kh, k_taps, owns_key),
+        load(2 * num_key_heads + h, v_taps, true),
+        lane < 2 ? gates[lane ? (decay_weights ? num_heads : 1) : 0] : 0.F,
+        load_strip(gate ? gate + pos * output.math.gate_stride : nullptr, 0.F)};
   };
   const auto stage = [&](unsigned token, unsigned slot, HeadInput in) {
     if (unsigned(wave) >= batch_size - token)
@@ -304,7 +307,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   HeadStrip weight, current_gate;
   if constexpr (FuseHead) {
     weight = load_strip(output.weight, 1.F);
-    const auto first = fetch(0, q_base, k_base, v_base, ab_base);
+    const auto first = fetch(0, true);
     current_gate = first.gate;
     stage(0, 0, first);
     SyncLds();
@@ -330,9 +333,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       // Fetch the following window before computing the current one. Its
       // register strips reach LDS only when the current window is complete.
       if (frame == 0 && batch_size - t > window)
-        next = fetch(t + window, q_base + window * qkv_size,
-                     k_base + window * qkv_size, v_base + window * qkv_size,
-                     ab_base + window * num_heads * 2);
+        next = fetch(t + window, false);
 #pragma unroll
       for (int vi = 0; vi < kVec; ++vi) {
         const auto key = vi * kLanesPerRow + seg;
@@ -420,8 +421,8 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
         const auto* raw = staged_rows[slot][wave];
         float values[kRowSplitDim / 32];
         recurrent::GatedHeadValues<true>(
-            values, raw, weight.data(), current_gate.data(), kRowSplitDim,
-            lane, output.math.epsilon, output.math.activation, gate != nullptr);
+            values, raw, weight.data(), current_gate.data(), kRowSplitDim, lane,
+            output.math.epsilon, output.math.activation, gate != nullptr);
 #pragma unroll
         for (unsigned j = 0; j < kRowSplitDim / 32; ++j) {
           const auto c = j * 32 + lane;
@@ -450,12 +451,13 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
       }
       current_gate = next.gate;
     }
-    q_base += qkv_size;
-    k_base += qkv_size;
-    v_base += qkv_size;
-    ab_base += num_heads * 2;
-    if constexpr (!FuseHead)
+    if constexpr (!FuseHead) {
+      q_base += qkv_size;
+      k_base += qkv_size;
+      v_base += qkv_size;
+      ab_base += num_heads * 2;
       kq_base += num_key_heads * 3;
+    }
   }
 
 #pragma unroll
@@ -468,23 +470,19 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
     }
   }
 
-  if constexpr (FuseHead) {
-    // The convolution has already consumed the old history. Each value
-    // head owns its V channels, and the first key-head CTAs own Q and K.
-    if (!FuseConv && output.history && tid < kRowSplitDim) {
-      const auto shift = [&](unsigned head) {
-        const auto c = head * kRowSplitDim + tid;
-        recurrent::StoreHistory(output.history_input + c, output.history_stride,
-                                output.history + c, output.history + c,
-                                (2 * num_key_heads + num_heads) * kRowSplitDim,
-                                recurrent::kSsmConvTaps - 1, batch_size);
-      };
-      if (unsigned(h) < num_key_heads) {
-        shift(h);
-        shift(num_key_heads + h);
-      }
-      shift(2 * num_key_heads + h);
+  // The first key-head CTAs own Q and K. Each value head owns V.
+  if (FuseHead && !FuseConv && output.history && tid < kRowSplitDim) {
+    const auto shift = [&](unsigned head) {
+      const auto c = head * kRowSplitDim + tid;
+      recurrent::StoreHistory(output.history_input + c, output.history_stride,
+                              output.history + c, output.history + c, channels,
+                              recurrent::kSsmConvTaps - 1, batch_size);
+    };
+    if (unsigned(h) < num_key_heads) {
+      shift(h);
+      shift(num_key_heads + h);
     }
+    shift(2 * num_key_heads + h);
   }
 }
 
