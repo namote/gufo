@@ -122,14 +122,14 @@ struct MixEpilogue : ProjectedTile<16, 256> {
   }
 };
 
-struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 128> {
+struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 256> {
   const float *taps, *history;
   float *raw, *filtered;
   unsigned tokens, rows, channels, checkpoint;
   __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
     constexpr unsigned history_rows = hip::recurrent::kSsmConvTaps - 1;
-    for (unsigned i = threadIdx.x; i < kStoreTokens * 128; i += blockDim.x) {
-      const unsigned local = i / 128, t = t0 + local, r = r0 + i % 128;
+    for (unsigned i = threadIdx.x; i < kStoreTokens * 256; i += blockDim.x) {
+      const unsigned local = i / 256, t = t0 + local, r = r0 + i % 256;
       if (t >= tokens || r >= rows)
         continue;
       const float current = values[i];
@@ -141,7 +141,7 @@ struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 128> {
         const float4 w = *reinterpret_cast<const float4*>(taps + size_t(r) * 4);
         const auto preceding = [&](unsigned age) {
           return local >= age
-                     ? values[i - age * 128]
+                     ? values[i - age * 256]
                      : history[size_t(history_rows + local - age) * channels +
                                r];
         };

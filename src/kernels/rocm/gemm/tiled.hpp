@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
+
 namespace gufo::hip::gemm {
 // Leave 32 KiB of the 2 MiB gfx1151 L2 for results and other traffic.
 inline constexpr std::size_t kGfx1151L2Budget = (2048 - 32) * 1024;
@@ -117,13 +119,21 @@ __global__ __launch_bounds__(32 * RowWaves *
     else
       return 0u;
   }();
+  constexpr bool lane_weights = !BF16 && Terms == 1 && nr == 2 &&
+                                TokenWaves == 1 &&
+                                requires { tile.FetchWeight32(0, 0); };
+  // Reuse the former weight panel's budget for a second activation panel.
+  constexpr unsigned panels = lane_weights && Rows >= Tokens ? 2 : 1;
+  struct NoWeightPanel {};
   struct Panels {
-    std::uint16_t w[Rows][pitch], a[Tokens][pitch];
+    std::uint16_t a[panels][Tokens][pitch];
+    [[no_unique_address]] std::conditional_t<lane_weights, NoWeightPanel,
+                                             std::uint16_t[Rows][pitch]> w;
   };
   constexpr std::size_t result_bytes = sizeof(float) * stage * Rows;
   alignas(16) __shared__ unsigned char
       storage[result_bytes > sizeof(Panels) ? result_bytes : sizeof(Panels)];
-  auto& [w, a] = *reinterpret_cast<Panels*>(storage);
+  auto& [a, w] = *reinterpret_cast<Panels*>(storage);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
@@ -180,58 +190,109 @@ __global__ __launch_bounds__(32 * RowWaves *
     __builtin_memcpy(bits + 1, &row[swizzle(r, col + 1)], sizeof(uint4));
     return __builtin_bit_cast(HalfFragment, bits);
   };
-  if constexpr (prefetch) {
-    fetch.template operator()<true>(next_w, 0, 0);
-    fetch.template operator()<false>(next_a, 0, 0);
-  }
-  for (unsigned k0 = 0; k0 < k; k0 += 32) {
-    if constexpr (!prefetch)
-      fetch.template operator()<true>(next_w, k0, 0);
-    commit.template operator()<true>(w, next_w);
+  struct WeightFragments {
+    HalfFragment rows[nr];
+  };
+  const auto multiply = [&](const auto& activation_panel, auto weights_for) {
 #pragma unroll
-    for (unsigned term = 0; term < Terms; ++term) {
-      if constexpr (!prefetch)
-        fetch.template operator()<false>(next_a, k0, term);
-      commit.template operator()<false>(a, next_a);
-      __syncthreads();
-      if constexpr (prefetch) {
-        if (k0 + 32 < k) {
-          fetch.template operator()<true>(next_w, k0 + 32, 0);
-          fetch.template operator()<false>(next_a, k0 + 32, 0);
-        }
-        __builtin_amdgcn_sched_barrier(0);
-      }
+    for (unsigned half = 0; half < 2; ++half) {
+      const auto weights = weights_for(half);
 #pragma unroll
-      for (int k16 = 0; k16 < 32; k16 += 16) {
-        HalfFragment weights[nr];
+      for (int t = 0; t < nt; ++t) {
+        const unsigned row = wt + t * 16 + lane % 16;
+        const auto activation = fragment(activation_panel[row], row, half * 2);
 #pragma unroll
         for (int r = 0; r < nr; ++r) {
-          const unsigned row = wr + r * 16 + lane % 16;
-          weights[r] = fragment(w[row], row, k16 / 8);
+          auto& acc = split_bf16 ? parts[t][r] : sums[t][r];
+          acc = Accumulate<BF16>(activation, weights.rows[r], acc);
         }
+      }
+    }
+  };
+  if constexpr (lane_weights) {
+    const unsigned row = r0 + wr + lane;
+    const unsigned live_row = min(row, tile.rows - 1);
+    using Words = unsigned __attribute__((ext_vector_type(8)));
+    struct RowHalves {
+      Words parts[2];
+    };
+    for (unsigned k0 = 0; k0 < k; k0 += 32 * panels) {
 #pragma unroll
-        for (int t = 0; t < nt; ++t) {
-          const unsigned row = wt + t * 16 + lane % 16;
-          const HalfFragment activation = fragment(a[row], row, k16 / 8);
+      for (unsigned p = 0; p < panels; ++p) {
+        const unsigned at = k0 + 32 * p;
+        if (at >= k)
+          break;
+        fetch.template operator()<false>(next_a, at, 0);
+        commit.template operator()<false>(a[p], next_a);
+      }
+      __syncthreads();
 #pragma unroll
-          for (int r = 0; r < nr; ++r) {
-            auto& acc = split_bf16 ? parts[t][r] : sums[t][r];
-            acc = Accumulate<BF16>(activation, weights[r], acc);
-          }
-        }
+      for (unsigned p = 0; p < panels; ++p) {
+        const unsigned at = k0 + 32 * p;
+        if (at >= k)
+          break;
+        const auto decoded = tile.FetchWeight32(live_row, at).Decode();
+        const auto own = row < tile.rows
+                             ? __builtin_bit_cast(RowHalves, decoded)
+                             : RowHalves{};
+        multiply(a[p], [&](unsigned half) {
+          Words peer;
+#pragma unroll
+          for (unsigned i = 0; i < 8; ++i)
+            peer[i] = XorLane(own.parts[half][i], 16);
+          const auto here = __builtin_bit_cast(HalfFragment, own.parts[half]);
+          const auto there = __builtin_bit_cast(HalfFragment, peer);
+          return lane < 16 ? WeightFragments{{here, there}}
+                           : WeightFragments{{there, here}};
+        });
+        __builtin_amdgcn_sched_barrier(0);
       }
       __syncthreads();
     }
-    if constexpr (split_bf16)
-      if ((k0 & 32) || k0 + 32 >= k) {
+  } else {
+    if constexpr (prefetch) {
+      fetch.template operator()<true>(next_w, 0, 0);
+      fetch.template operator()<false>(next_a, 0, 0);
+    }
+    for (unsigned k0 = 0; k0 < k; k0 += 32) {
+      if constexpr (!prefetch)
+        fetch.template operator()<true>(next_w, k0, 0);
+      commit.template operator()<true>(w, next_w);
 #pragma unroll
-        for (int t = 0; t < nt; ++t)
+      for (unsigned term = 0; term < Terms; ++term) {
+        if constexpr (!prefetch)
+          fetch.template operator()<false>(next_a, k0, term);
+        commit.template operator()<false>(a[0], next_a);
+        __syncthreads();
+        if constexpr (prefetch) {
+          if (k0 + 32 < k) {
+            fetch.template operator()<true>(next_w, k0 + 32, 0);
+            fetch.template operator()<false>(next_a, k0 + 32, 0);
+          }
+          __builtin_amdgcn_sched_barrier(0);
+        }
+        multiply(a[0], [&](unsigned half) {
+          WeightFragments weights;
 #pragma unroll
           for (int r = 0; r < nr; ++r) {
-            sums[t][r] += parts[t][r];
-            parts[t][r] = Fragment{};
+            const unsigned row = wr + r * 16 + lane % 16;
+            weights.rows[r] = fragment(w[row], row, half * 2);
           }
+          return weights;
+        });
+        __syncthreads();
       }
+      if constexpr (split_bf16)
+        if ((k0 & 32) || k0 + 32 >= k) {
+#pragma unroll
+          for (int t = 0; t < nt; ++t)
+#pragma unroll
+            for (int r = 0; r < nr; ++r) {
+              sums[t][r] += parts[t][r];
+              parts[t][r] = Fragment{};
+            }
+        }
+    }
   }
   if constexpr (stage) {
     static_assert(stage % 16 == 0 && Tokens % stage == 0);

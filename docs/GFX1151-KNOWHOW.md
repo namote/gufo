@@ -6532,3 +6532,18 @@ tile and fits as many complete weight tiles as possible, with a minimum
 group of one. At K2560 with 256 × 128 Q8_0/F16 tiles, two weight tiles and
 one activation tile occupy 2,048,000 bytes. The reserve is a capacity
 heuristic. Candidate speed and cache hit rates remain unmeasured.
+
+Single-token-wave Q8_0 tiles with 32 rows per row wave now keep each row's
+decoded K32 weight in registers and exchange fragments between the wave's
+two halves. Two K32 activation panels fit in the space saved by deleting
+the weight panel, giving two barriers per K64 rather than four. The fused
+recurrent projection covers 256 instead of 128 output rows per block and
+keeps its 32-token convolution stages. The launch count is unchanged.
+
+ROCm 10.1 compile-only result, compared with the raster change alone:
+attention 204 → 222 VGPR and 24,576 → 16,384 LDS bytes, HC mix 199 → 175
+and 24,576 → 16,384, recurrent projection 133 → 176 and 16,384 → 32,768.
+These variants have zero scratch and VGPR spills. Loading both K32 weight
+panels before the activation barrier incurred 40 VGPR spills and 68 bytes
+of scratch in attention. Adding a scheduling barrier alone reproduced that
+result. Loading each register panel at its use resolved the spills.

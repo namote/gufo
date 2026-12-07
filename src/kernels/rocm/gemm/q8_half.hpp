@@ -24,6 +24,9 @@ struct Q8HalfTile : Output {
   __device__ Q8HalfStrip<8> FetchWeight8(unsigned r, unsigned c) const {
     return Q8HalfStrip<8>::Fetch(Block(r, c), c % 32);
   }
+  __device__ Q8HalfStrip<32> FetchWeight32(unsigned r, unsigned c) const {
+    return Q8HalfStrip<32>::Fetch(Block(r, c), 0);
+  }
   __device__ uint4 Activation8(unsigned, unsigned t, unsigned c) const {
     uint4 strip;
     __builtin_memcpy(&strip, x + t * ldx + c, sizeof(strip));
