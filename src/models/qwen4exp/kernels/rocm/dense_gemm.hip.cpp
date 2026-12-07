@@ -1,7 +1,6 @@
 #include "src/models/qwen4exp/kernels/rocm/dense_gemm.hpp"
 
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
@@ -62,34 +61,26 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
   return hipGetLastError() == hipSuccess;
 }
 
-bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
-                        std::size_t batch, std::size_t m, std::size_t k,
-                        hipStream_t stream) {
-  if (m == 0 || batch == 0 || k == 0)
-    return false;
-  gemm::LaunchTiled<false>(static_cast<const __half*>(w), x, out, batch, m, k,
-                           k, k, m, stream);
-  return hipGetLastError() == hipSuccess;
-}
-
 namespace {
 template<WeightType Plain>
 bool PlainPrefill(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream) {
-  if (m == 0 || batch == 0 || k == 0)
-    return false;
-  gemm::LaunchTiled<false>(static_cast<const DenseWeight<Plain>*>(w), x, out,
-                           batch, m, k, k, k, m, stream);
-  return hipGetLastError() == hipSuccess;
+  if constexpr (Plain == WeightType::kF16) {
+    return hip::UnquantizedF16Gemm(w, x, out, batch, m, k, stream);
+  } else {
+    if (m == 0 || batch == 0 || k == 0)
+      return false;
+    gemm::LaunchTiled<false>(static_cast<const DenseWeight<Plain>*>(w), x, out,
+                             batch, m, k, k, k, m, stream);
+    return hipGetLastError() == hipSuccess;
+  }
 }
 }  // namespace
 
-PlainPrefillLaunch ResolvePlainPrefill(WeightType type, std::size_t m,
-                                       std::size_t k) {
+PlainPrefillLaunch ResolvePlainPrefill(WeightType type) {
   switch (type) {
     case WeightType::kF16:
-      return gemm::PreferWidePlainF16(m, k) ? hip::LaunchPlainF16PrefillGemm
-                                            : UnquantizedF16Gemm;
+      return PlainPrefill<WeightType::kF16>;
     case WeightType::kBF16:
       return PlainPrefill<WeightType::kBF16>;
     case WeightType::kF32:

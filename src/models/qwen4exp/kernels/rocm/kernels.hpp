@@ -468,11 +468,6 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream);
 
-/// F16 activation rows [batch][k] and F16 weights [m][k], F32 accumulation.
-/// out is [batch][m]. Unsupported shapes launch nothing.
-bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
-                        std::size_t batch, std::size_t m, std::size_t k,
-                        hipStream_t stream);
 /// DenseF16Gemm over Q8_0 weights storing each FP32 sum as F16 (RNE): the
 /// EXL3 prefill HC up projection's gate rows. Requires m % 8 == 0.
 bool HcUpF16Gemm(const void* w, const __half* x, __half* gate,

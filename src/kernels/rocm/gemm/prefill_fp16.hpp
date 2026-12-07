@@ -64,9 +64,10 @@ inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up) {
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 namespace gufo::hip {
-bool LaunchPlainF16PrefillGemm(const void* w, const __half* x, float* y,
-                               std::size_t rows, std::size_t m, std::size_t k,
-                               hipStream_t stream);
+bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
+                        std::size_t rows, std::size_t m, std::size_t k,
+                        hipStream_t stream, std::size_t input_stride = 0,
+                        std::size_t output_stride = 0);
 // The half buffers contain IEEE FP16, not BF16. Callers reuse the existing
 // scratch allocations after their BF16 contents are no longer live.
 void LaunchFloatToFp16(const float* input, void* output, std::size_t elements,

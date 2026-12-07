@@ -1,5 +1,7 @@
 #include "src/kernels/rocm/activation/swiglu.hpp"
 #if defined(ENGINE_ENABLE_HIP)
+#include <utility>
+
 #include "src/kernels/rocm/elementwise/rotation.hpp"
 #include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/gemm/half_wmma.hpp"
@@ -107,15 +109,21 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       throw std::runtime_error("unexpected half prefill weight format");
   }
 }
-bool LaunchPlainF16PrefillGemm(const void* w, const __half* x, float* y,
-                               std::size_t rows, std::size_t m, std::size_t k,
-                               hipStream_t stream) {
-  if (!w || !x || !y || !rows || !m || !k || k % 16)
+bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
+                        std::size_t rows, std::size_t m, std::size_t k,
+                        hipStream_t stream, std::size_t input_stride,
+                        std::size_t output_stride) {
+  input_stride = input_stride ? input_stride : k;
+  output_stride = output_stride ? output_stride : m;
+  if (!w || !x || !y || !rows || !m || !k || input_stride < k ||
+      output_stride < m || !std::in_range<int>(rows) ||
+      !std::in_range<int>(m) || !std::in_range<int>(k))
     return false;
   HalfPrefillGemmKernel<128, 64, 4, 2, core::GgmlType::kF16,
                         HalfEpilogue::kStore>
       <<<dim3((rows + 63) / 64, (m + 127) / 128), 256, 0, stream>>>(
-          w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr);
+          w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr, nullptr,
+          nullptr, 3, input_stride, output_stride);
   return hipGetLastError() == hipSuccess;
 }
 

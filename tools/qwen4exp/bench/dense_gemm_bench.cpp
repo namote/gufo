@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/dense_reference.hpp"
@@ -232,7 +233,7 @@ int main(int argc, char** argv) try {
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
     const double ms = MedianMs(
         [&] {
-          if (!q::UnquantizedF16Gemm(w, x, y, tokens, m, k, nullptr))
+          if (!gufo::hip::UnquantizedF16Gemm(w, x, y, tokens, m, k, nullptr))
             throw std::runtime_error("UnquantizedF16Gemm");
         },
         reps);

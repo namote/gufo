@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/dense_reference.hpp"
 
@@ -98,8 +99,8 @@ int main() {
         namespace q = gufo::models::qwen4exp::rocm;
         return type == HIP_R_16BF
                    ? q::DenseBf16Gemm(a.data, src, dst, tokens, m, k, nullptr)
-                   : q::UnquantizedF16Gemm(a.data, src, dst, tokens, m, k,
-                                           nullptr);
+                   : gufo::hip::UnquantizedF16Gemm(a.data, src, dst, tokens, m,
+                                                   k, nullptr);
       };
       if (k == 2560) {
         for (const auto [total, boundary] :

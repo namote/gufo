@@ -349,8 +349,9 @@ void PlainPrefillHalf() {
   constexpr unsigned rows = 129;
   std::mt19937 rng(0xF316A11U);
   std::uniform_real_distribution<float> random(-0.125F, 0.125F);
-  for (const auto [k, n] : {std::pair{128U, 33U}, std::pair{320U, 128U},
-                            std::pair{10240U, 320U}, std::pair{320U, 10240U}})
+  for (const auto [k, n] :
+       {std::pair{67U, 33U}, std::pair{128U, 33U}, std::pair{320U, 128U},
+        std::pair{10240U, 320U}, std::pair{320U, 10240U}})
     for (auto type : {GgmlType::kF16, GgmlType::kBF16, GgmlType::kF32}) {
       if (type != GgmlType::kF16 && (k == 10240 || n == 10240))
         continue;
@@ -392,7 +393,7 @@ void PlainPrefillHalf() {
       auto* half = buffers.Make<std::uint16_t>(input.size());
       gpu::NarrowActivations(x, half, false, input.size(), nullptr);
       auto* y = buffers.Make<float>(rows * n + 8);
-      const auto gemm = gpu::ResolvePlainPrefill(wt, n, k);
+      const auto gemm = gpu::ResolvePlainPrefill(wt);
       const auto project = [&](unsigned chunk) {
         Check(hipMemset(y, 0xA5, (rows * n + 8) * sizeof(float)));
         for (unsigned first = 0; first < rows; first += chunk)

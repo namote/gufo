@@ -24,10 +24,9 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "tests/core/dense_reference.hpp"
 
-namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
 void CheckHip(hipError_t e, const char* what) {
@@ -136,28 +135,19 @@ int main(int argc, char** argv) {
         std::cout << "shape M=" << m << " K=" << s.k << " N=" << s.n << '\n';
         std::cout << std::fixed << std::setprecision(2);
         // Our kernels.
-        bool ok = q::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k, nullptr);
+        bool ok =
+            gufo::hip::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k, nullptr);
         if (ok) {
           const double ms = TimeMs(
               [&] {
-                (void)q::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k, nullptr);
+                (void)gufo::hip::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k,
+                                                    nullptr);
               },
               7);
           std::cout << "  ours UnquantizedF16Gemm " << ms << " ms " << tf(ms)
                     << " TFLOPS\n";
         } else {
           std::cout << "  ours UnquantizedF16Gemm unsupported\n";
-        }
-        const auto plain =
-            q::ResolvePlainPrefill(q::WeightType::kF16, s.n, s.k);
-        ok = plain(dw, dx, dy, m, s.n, s.k, nullptr);
-        if (ok) {
-          const double ms =
-              TimeMs([&] { (void)plain(dw, dx, dy, m, s.n, s.k, nullptr); }, 7);
-          std::cout << "  ours selected F16 projection " << ms << " ms " << tf(ms)
-                    << " TFLOPS\n";
-        } else {
-          std::cout << "  ours selected F16 projection unsupported\n";
         }
         // hipBLASLt.
         Layouts l(m, s.n, s.k);

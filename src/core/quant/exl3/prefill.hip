@@ -31,7 +31,7 @@ void LaunchExl3Tile(PrefillTile tile, const void* w, const void* x, float* y,
         w, static_cast<const short*>(x), y, static_cast<int>(rows),
         static_cast<int>(n), static_cast<int>(k),
         static_cast<const float*>(svh), problems, nullptr,
-        tile == PrefillTile::kWeightReuse ? 0u : 3u);
+        tile == PrefillTile::kWeightReuse ? 0u : 3u, 0, 0);
   };
   switch (tile) {
     case PrefillTile::kNarrow:
@@ -151,7 +151,7 @@ void LaunchBucketTiles(const quant::exl3::DeviceLinear* device_bank,
         device_bank, reinterpret_cast<const short*>(input), inner, 0,
         static_cast<int>(n), static_cast<int>(k),
         reinterpret_cast<const float*>(device_bucket_count), device_buckets,
-        row_exponents, 3);
+        row_exponents, 3, 0, 0);
   };
   constexpr auto kStore = HalfEpilogue::kStore;
   if (tile_rows <= 16)

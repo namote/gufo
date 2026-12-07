@@ -2,7 +2,7 @@
 // against bandwidth-bound HC passes on another, at the Flash-Next prefill
 // shapes (2,048 tokens, four 2,560-wide streams).
 //
-//   GEMM side: the plain FP16 X3 GEMM (LaunchPlainF16PrefillGemm) at
+//   GEMM side: the plain FP16 X3 GEMM (UnquantizedF16Gemm) at
 //   2560 -> 12288 (the shape class of the dense projections) and the
 //   W8A8 HC down projection (10240 -> 320).
 //   Bandwidth side: the four-lane HC combine writing the F16 norm, then the
@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
     CheckHip(hipStreamCreateWithFlags(&sa, hipStreamNonBlocking), "stream");
     CheckHip(hipStreamCreateWithFlags(&sb, hipStreamNonBlocking), "stream");
     const auto dense = [&](hipStream_t s) {
-      if (!gufo::hip::LaunchPlainF16PrefillGemm(w_dense, x_dense, y_dense,
-                                                tokens, kDenseOut, kHidden, s))
+      if (!gufo::hip::UnquantizedF16Gemm(w_dense, x_dense, y_dense, tokens,
+                                         kDenseOut, kHidden, s))
         throw std::runtime_error("plain F16 prefill GEMM failed");
     };
     const auto down = [&](hipStream_t s) {

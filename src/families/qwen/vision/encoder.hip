@@ -35,7 +35,6 @@
 #include "src/kernels/rocm/attention/strided_blas.hpp"
 #include "src/kernels/rocm/gemm/hipblaslt.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
-#include "src/kernels/rocm/gemm/tiled.hpp"
 #include "src/kernels/rocm/norm/affine.hpp"
 #include "src/kernels/rocm/vision/patch.hpp"
 
@@ -518,10 +517,10 @@ struct Encoder::Impl {
         gufo::hip::LaunchFloatToFp16(scratch->inner_float.As<float>(),
                                      scratch->inner_half.data(),
                                      std::size_t{linear.k} * linear.n, stream);
-        gufo::hip::gemm::LaunchTiled<false>(
-            scratch->inner_half.As<__half>(), scratch->rotated.As<__half>(),
-            target, rows, linear.n, linear.k, linear.k, linear.k, linear.n,
-            stream);
+        if (!gufo::hip::UnquantizedF16Gemm(
+                scratch->inner_half.As<__half>(), scratch->rotated.As<__half>(),
+                target, rows, linear.n, linear.k, stream))
+          throw std::runtime_error("EXL3 vision projection failed");
         quant::exl3::LaunchReferenceRotateRows(target, linear.n, rows, linear.n,
                                                nullptr, linear.svh, target,
                                                linear.n, stream);
@@ -537,11 +536,12 @@ struct Encoder::Impl {
       if (weight_in > in)
         throw std::logic_error("raw vision projection requires wider input");
     }
-    if (exl3)
-      gufo::hip::gemm::LaunchTiled<false>(
-          static_cast<const __half*>(w), static_cast<const __half*>(input),
-          output, rows, out, weight_in, weight_in, in, output_stride, stream);
-    else
+    if (exl3) {
+      if (!gufo::hip::UnquantizedF16Gemm(w, static_cast<const __half*>(input),
+                                         output, rows, out, weight_in, stream,
+                                         in, output_stride))
+        throw std::runtime_error("native F16 vision projection failed");
+    } else
       dense->RunPreparedBf16(w, input, output, rows, out, in, stream);
   }
 };

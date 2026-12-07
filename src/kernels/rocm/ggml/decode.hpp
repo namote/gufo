@@ -272,6 +272,7 @@ struct QuantSub16 {
 
 // Keep the affine arithmetic in F32. Rounding d*scale or dmin*min to
 // half can lose the entire result when the two terms nearly cancel.
+template<bool Signed = false>
 __device__ __forceinline__ auto DecodeHalfAffine(const QuantSub16& weight) {
   using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
   using FloatPair = float __attribute__((ext_vector_type(2)));
@@ -280,12 +281,19 @@ __device__ __forceinline__ auto DecodeHalfAffine(const QuantSub16& weight) {
   const auto convert = [&](__half2 pair) {
     const auto q =
         __builtin_convertvector(__builtin_bit_cast(HalfPair, pair), FloatPair);
-    return __builtin_convertvector(q * weight.scale - weight.offset, HalfPair);
+    if constexpr (Signed)
+      return HalfPair{static_cast<_Float16>(__fsub_rn(
+                          __fmul_rn(q[0], weight.scale), weight.offset)),
+                      static_cast<_Float16>(__fsub_rn(
+                          __fmul_rn(q[1], weight.scale), weight.offset))};
+    else
+      return __builtin_convertvector(q * weight.scale - weight.offset,
+                                     HalfPair);
   };
 #pragma unroll
   for (unsigned i = 0; i < 4; ++i) {
-    values[2 * i] = convert(ByteCodePair<false, false>(weight.w[i]));
-    values[2 * i + 1] = convert(ByteCodePair<false, true>(weight.w[i]));
+    values[2 * i] = convert(ByteCodePair<Signed, false>(weight.w[i]));
+    values[2 * i + 1] = convert(ByteCodePair<Signed, true>(weight.w[i]));
   }
   return __builtin_bit_cast(Halves, values);
 }

@@ -1,7 +1,8 @@
-// Flash-Next EXL3 prefill microbenchmarks at the production shapes (W3): plain HC operand (selected FP16 WMMA
-// vs ProjectFp32), X3 trellis WMMA (LaunchExl3PrefillGemm) vs
-// reconstruct-once to FP16 + the Flash-Next FP16 WMMA GEMM. Linked against
-// the build's libraries (tools/qwen4exp/bench/experiments/prefill_shapes_bench.sh).
+// Flash-Next EXL3 prefill microbenchmarks at the production shapes (W3): plain
+// HC operand (selected FP16 WMMA vs ProjectFp32), X3 trellis WMMA
+// (LaunchExl3PrefillGemm) vs reconstruct-once to FP16 + the Flash-Next FP16
+// WMMA GEMM. Linked against the build's libraries
+// (tools/qwen4exp/bench/experiments/prefill_shapes_bench.sh).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -123,7 +124,8 @@ struct Shape {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const unsigned rows = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 2048;
+  const unsigned rows =
+      argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 2048;
   const int reps = argc > 2 ? std::atoi(argv[2]) : 20;
   std::printf("rows %u reps %d\n", rows, reps);
   // Plain HC operands: down 10240 -> 320 and up 320 -> 10240, F16.
@@ -141,17 +143,19 @@ int main(int argc, char** argv) {
     const double flop = 2.0 * rows * k * n;
     const float stable = TimeIt(
         [&] {
-          gufo::hip::gemm::ProjectFp32(gufo::core::GgmlType::kF16, w, x,
-                                              y, rows, n, k, nullptr);
+          gufo::hip::gemm::ProjectFp32(gufo::core::GgmlType::kF16, w, x, y,
+                                       rows, n, k, nullptr);
         },
         reps);
     const float narrow = TimeIt(
-        [&] { fn::NarrowActivations(x, xh, false, std::size_t(rows) * k, nullptr); },
+        [&] {
+          fn::NarrowActivations(x, xh, false, std::size_t(rows) * k, nullptr);
+        },
         reps);
-    const auto plain = fn::ResolvePlainPrefill(fn::WeightType::kF16, n, k);
     const float wmma = TimeIt(
         [&] {
-          plain(w, reinterpret_cast<const __half*>(xh), y, rows, n, k, nullptr);
+          gufo::hip::UnquantizedF16Gemm(w, reinterpret_cast<const __half*>(xh),
+                                        y, rows, n, k, nullptr);
         },
         reps);
     std::printf(
@@ -164,9 +168,9 @@ int main(int argc, char** argv) {
     Check(hipFree(y));
   }
   const Shape shapes[] = {
-      {"gdn qkv", 2560, 10240, 7}, {"gdn z", 2560, 6144, 7},
-      {"gdn out", 6144, 2560, 7},  {"attn q", 2560, 12288, 7},
-      {"attn k", 2560, 512, 7},    {"attn o", 6144, 2560, 7},
+      {"gdn qkv", 2560, 10240, 7},   {"gdn z", 2560, 6144, 7},
+      {"gdn out", 6144, 2560, 7},    {"attn q", 2560, 12288, 7},
+      {"attn k", 2560, 512, 7},      {"attn o", 6144, 2560, 7},
       {"shared gate", 2560, 640, 7}, {"shared down", 640, 2560, 7},
       {"indexer", 2560, 640, 5},
   };
@@ -178,8 +182,8 @@ int main(int argc, char** argv) {
     auto* y = Alloc<float>(std::size_t(rows) * s.n);
     auto* wf = Alloc<std::uint16_t>(std::size_t(s.k) * s.n);
     hipLaunchKernelGGL(Fill, dim3(1024), dim3(256), 0, 0, t, words, s.k + s.n);
-    hipLaunchKernelGGL(FillHalf, dim3(64), dim3(256), 0, 0, svh, std::size_t(s.n),
-                       7U, true);
+    hipLaunchKernelGGL(FillHalf, dim3(64), dim3(256), 0, 0, svh,
+                       std::size_t(s.n), 7U, true);
     hipLaunchKernelGGL(FillHalf, dim3(1024), dim3(256), 0, 0, xh,
                        std::size_t(rows) * s.k, 9U, false);
     Check(hipDeviceSynchronize());
@@ -193,7 +197,9 @@ int main(int argc, char** argv) {
     l.codebook = Codebook::kMul1;
     const double flop = 2.0 * rows * s.k * s.n;
     const float x3 = TimeIt(
-        [&] { gufo::hip::LaunchExl3PrefillGemm(l, xh, y, rows, false, nullptr); },
+        [&] {
+          gufo::hip::LaunchExl3PrefillGemm(l, xh, y, rows, false, nullptr);
+        },
         reps);
     const unsigned tiles = (s.k / 16) * (s.n / 16);
     const float recon = TimeIt(
@@ -208,8 +214,8 @@ int main(int argc, char** argv) {
         reps);
     const float f16 = TimeIt(
         [&] {
-          fn::UnquantizedF16Gemm(wf, reinterpret_cast<const __half*>(xh), y,
-                                 rows, s.n, s.k, nullptr);
+          gufo::hip::UnquantizedF16Gemm(wf, reinterpret_cast<const __half*>(xh),
+                                        y, rows, s.n, s.k, nullptr);
         },
         reps);
     std::printf(
@@ -275,11 +281,9 @@ int main(int argc, char** argv) {
       Check(hipMemcpy(d_count, &count, 4, hipMemcpyHostToDevice));
       const float ms = TimeIt(
           [&] {
-            gufo::hip::LaunchExl3PrefillBucketInner(d_bank, d_buckets, d_count,
-                                                    max_buckets, tile_rows, xh,
-                                                    y, k, n,
-                                                    BitRate{5, false},
-                                                    Codebook::kMul1, nullptr);
+            gufo::hip::LaunchExl3PrefillBucketInner(
+                d_bank, d_buckets, d_count, max_buckets, tile_rows, xh, y, k, n,
+                BitRate{5, false}, Codebook::kMul1, nullptr);
           },
           reps);
       const double flop = 2.0 * assignments * k * n;

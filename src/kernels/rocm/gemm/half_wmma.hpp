@@ -21,22 +21,13 @@ RoundActivation(float value) {  // Keep the FP32 rounding boundary before the
   asm volatile("" : "+v"(value));
   return __float2half_rn(value);
 }
-using v16bf = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
-
-__device__ __forceinline__ v8f WmmaHalf(v16bf a, v16bf b, v8f c) {
-#if __clang_major__ >= 24
-  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
-  return c;
-#else
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#endif
-}
+using gemm::Fragment;
+using gemm::HalfFragment;
 
 // Permute 16-byte halves and the LDS row to avoid repeated bank conflicts.
-__device__ __forceinline__ v16bf LoadSwizzled(const short* p) {
+__device__ __forceinline__ HalfFragment LoadSwizzled(const short* p) {
   union {
-    v16bf f;
+    HalfFragment f;
     uint4 q[2];
   } bits;
   const unsigned row = threadIdx.x & 15, shift = (row ^ (row >> 2)) & 1;
@@ -54,6 +45,21 @@ __device__ __forceinline__ void StoreSwizzled(short* p, uint4 lo, uint4 hi,
 struct HalfWeights {
   uint4 low, high;
 };
+
+__device__ __forceinline__ HalfWeights ReadHalfK16(const short* row,
+                                                   unsigned k0, unsigned k) {
+  if (k - k0 >= 16) {
+    HalfWeights packed;
+    __builtin_memcpy(&packed, row + k0, sizeof(packed));
+    return packed;
+  }
+  short tail[16]{};
+#pragma unroll
+  for (unsigned i = 0; i < 16; ++i)
+    if (i < k - k0)
+      tail[i] = row[k0 + i];
+  return __builtin_bit_cast(HalfWeights, tail);
+}
 
 struct RawIqWeights {
   unsigned data[4], shift;
@@ -93,7 +99,7 @@ LoadIqRaw(const void* row, unsigned sub, const uint2* header = nullptr) {
 __device__ __forceinline__ HalfWeights
 DecodeIqRaw(const RawIqWeights& weights) {
   union {
-    v16bf f;
+    HalfFragment f;
     uint4 u[2];
   } result;
 #pragma unroll
@@ -151,10 +157,12 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     float* __restrict__ y, int batch, int m, int k,
     const float* __restrict__ gate, const void* __restrict__ up = nullptr,
     const std::int32_t* __restrict__ row_exponents = nullptr,
-    unsigned group_shift = 3) {
+    unsigned group_shift = 3, std::size_t input_stride = 0,
+    std::size_t output_stride = 0) {
   // EXL3 instances read svh (FP16) through `gate`, unused by their kStore and
   // kResidual epilogues, so the GGUF instances keep their signature.
   constexpr bool Trellis = TrellisBits > 0;
+  constexpr bool Plain = !Trellis && Type == core::GgmlType::kF16;
   constexpr bool Paired = Epilogue == HalfEpilogue::kGateUp;
   constexpr bool Mixed = Paired && Type != UpType;
   constexpr bool UpRaw = UpType == gufo::core::GgmlType::kQ4_K ||
@@ -238,9 +246,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             t_block, r_block, tid))
       return;
   }
-  const int ksteps = k / 16;
+  const int ksteps = Plain ? 1 + (k - 1) / 16 : k / 16;
 
-  v8f acc[WRS][WTS] = {};
+  Fragment acc[WRS][WTS] = {};
 
   // Hoisted 64-bit row bases, clamped so an out-of-range row reads row m-1 and
   // is masked out at the store instead of branching in the K loop.
@@ -285,7 +293,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     x_row[p] =
         x +
         (static_cast<std::size_t>((Complete || t < batch) ? t : (batch - 1)) *
-         k);
+         (Plain ? input_stride : k));
   }
 
   uint4 ra[PFA][2], rb[PFB][2], headers[PFA];
@@ -326,16 +334,10 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       } else {
         gufo::hip::QuantSub16 q;
         gufo::hip::DecodeQuantSub16<true>(UpType, w_row[p], kk, q);
-        union {
-          v16bf f;
-          uint4 u[2];
-        } packed;
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-          packed.f[j] = static_cast<_Float16>(__fsub_rn(
-              __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
-        ra[p][0] = packed.u[0];
-        ra[p][1] = packed.u[1];
+        const auto packed =
+            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
+        ra[p][0] = packed.low;
+        ra[p][1] = packed.high;
       }
     }
   };
@@ -376,24 +378,18 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             const auto packed = LoadIqHalf<Type>(w_row[p], unsigned(kk));
             ra[p][0] = packed.low;
             ra[p][1] = packed.high;
-          } else if constexpr (Type == core::GgmlType::kF16) {
-            const auto* src =
-                reinterpret_cast<const uint4*>(w_row[p] + std::size_t(kk) * 32);
-            ra[p][0] = src[0];
-            ra[p][1] = src[1];
+          } else if constexpr (Plain) {
+            const auto packed = ReadHalfK16(
+                reinterpret_cast<const short*>(w_row[p]), kk * 16, k);
+            ra[p][0] = packed.low;
+            ra[p][1] = packed.high;
           } else {
             gufo::hip::QuantSub16 q;
             gufo::hip::DecodeQuantSub16<true>(Type, w_row[p], kk, q);
-            union {
-              v16bf f;
-              uint4 u[2];
-            } packed;
-#pragma unroll
-            for (int j = 0; j < 16; ++j)
-              packed.f[j] = static_cast<_Float16>(__fsub_rn(
-                  __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
-            ra[p][0] = packed.u[0];
-            ra[p][1] = packed.u[1];
+            const auto packed =
+                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
+            ra[p][0] = packed.low;
+            ra[p][1] = packed.high;
           }
         } else {
           if constexpr (CacheIqHeader)
@@ -421,9 +417,15 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // steps have no K tail. This does not make token rows complete.
       if (idx < BN * BK &&
           (Complete || (Batching == 3 && 8 % BK == 0) || kk < ksteps)) {
-        const short* src = x_row[p] + static_cast<std::size_t>(kk) * 16;
-        rb[p][0] = *reinterpret_cast<const uint4*>(src);
-        rb[p][1] = *reinterpret_cast<const uint4*>(src + 8);
+        if constexpr (Plain) {
+          const auto packed = ReadHalfK16(x_row[p], kk * 16, k);
+          rb[p][0] = packed.low;
+          rb[p][1] = packed.high;
+        } else {
+          const short* src = x_row[p] + static_cast<std::size_t>(kk) * 16;
+          rb[p][0] = *reinterpret_cast<const uint4*>(src);
+          rb[p][1] = *reinterpret_cast<const uint4*>(src + 8);
+        }
       } else {
         rb[p][0] = make_uint4(0, 0, 0, 0);
         rb[p][1] = make_uint4(0, 0, 0, 0);
@@ -434,15 +436,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     if constexpr (Mixed) {
       if constexpr (UpRaw) {
         gufo::hip::QuantSub16 q = DecodeRaw<UpType>(raw_up[p]);
-        union {
-          v16bf f;
-          uint4 u[2];
-        } packed;
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-          packed.f[j] = static_cast<_Float16>(__fsub_rn(
-              __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
-        StoreSwizzled(dst, packed.u[0], packed.u[1], row);
+        const auto packed =
+            __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
+        StoreSwizzled(dst, packed.low, packed.high, row);
       } else if constexpr (CacheIqHeader &&
                            UpType == gufo::core::GgmlType::kIQ4_XS) {
         const auto packed = DecodeIqRaw(raw_iq[p]);
@@ -485,15 +481,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             commit_up(p, dst, row);
           } else if constexpr (DecodeStage != 0) {
             gufo::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
-            union {
-              v16bf f;
-              uint4 u[2];
-            } packed;
-#pragma unroll
-            for (int j = 0; j < 16; ++j)
-              packed.f[j] = static_cast<_Float16>(__fsub_rn(
-                  __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
-            StoreSwizzled(dst, packed.u[0], packed.u[1], row);
+            const auto packed =
+                __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
+            StoreSwizzled(dst, packed.low, packed.high, row);
           } else if constexpr (CacheIqHeader &&
                                Type == gufo::core::GgmlType::kIQ4_XS) {
             const auto packed = DecodeIqRaw(raw_iq[p]);
@@ -526,7 +516,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       fetch(ks0 + BK);
 #pragma unroll
     for (int ks = 0; ks < BK; ++ks) {
-      v16bf a[WRS];
+      HalfFragment a[WRS];
 #pragma unroll
       for (int i = 0; i < WRS; ++i) {
         a[i] = LoadSwizzled(&s_a[ks][(wr * WRS) + i][sl ^ (ks & 3)][0]);
@@ -540,14 +530,14 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           if (t_block + (wt * WTS + j) * 16 >= batch)
             continue;
         }
-        const v16bf b =
+        const HalfFragment b =
             LoadSwizzled(&s_b[ks][(wt * WTS) + j][sl ^ (ks & 3)][0]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i) {
           if constexpr (Type == gufo::core::GgmlType::kIQ3_S)
-            acc[i][j] = WmmaHalf(a[i], b, acc[i][j]);
+            acc[i][j] = gemm::Accumulate<false>(a[i], b, acc[i][j]);
           else
-            acc[i][j] = WmmaHalf(b, a[i], acc[i][j]);
+            acc[i][j] = gemm::Accumulate<false>(b, a[i], acc[i][j]);
         }
       }
     }
@@ -717,7 +707,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         for (int l = 0; l < 8; ++l) {
           const int token = t0 + 2 * l + hi;
           if (Complete || (row < m && token < batch))
-            store(std::size_t(token) * m + row, acc[i][j][l]);
+            store(std::size_t(token) * (Plain ? output_stride : m) + row,
+                  acc[i][j][l]);
         }
       }
     }

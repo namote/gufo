@@ -6,6 +6,7 @@
 #include "src/core/adapt/add_term_plan.hpp"
 #include "src/families/decoder/moe.hpp"
 #include "src/families/decoder/projection.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/projection_bands.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
@@ -125,8 +126,8 @@ struct Executor::DenseRun {
     return false;
   }
   bool hgemm() {
-    return UnquantizedF16Gemm(w.data, launch.input.half, out, rows, w.rows,
-                              w.cols, launch.stream);
+    return hip::UnquantizedF16Gemm(w.data, launch.input.half, out, rows, w.rows,
+                                   w.cols, launch.stream);
   }
   bool bgemm() {
     return DenseBf16Gemm(w.data, launch.input.half, out, rows, w.rows, w.cols,
@@ -144,8 +145,8 @@ struct Executor::DenseRun {
           const bool ok =
               Bfloat ? DenseBf16Gemm(w.data, input, output, count, w.rows,
                                      w.cols, launch.stream)
-                     : UnquantizedF16Gemm(w.data, input, output, count, w.rows,
-                                          w.cols, launch.stream);
+                     : hip::UnquantizedF16Gemm(w.data, input, output, count,
+                                               w.rows, w.cols, launch.stream);
           if (!ok)
             throw std::runtime_error("native 16-bit projection failed");
         }
@@ -676,7 +677,7 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
         &slot,
         DensePrograms::Weight{
             &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
-            plain ? ResolvePlainPrefill(*plain, w.rows, w.cols) : nullptr,
+            plain ? ResolvePlainPrefill(*plain) : nullptr,
             plain ? ResolveSmallGemm(*plain) : nullptr, packed, tiled,
             packed_rows && geometry.half_gemm, decode, descriptors});
   };
