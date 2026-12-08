@@ -8556,3 +8556,15 @@ SIMD is saturated: 0.55M cycles per block at 2 or 3 resident). HC mix: K
 loop equal (61.5k vs 59.2k cycles/wave); the loss is MixEpilogue::Finish
 with 128 scalar global_load_d16 + waits per wave (epilogue 59.9k → 82.7k)
 vs base's 32 four-wide loads.
+
+11o compile screen on pinned ROCm 10.1. The cooperative Q8/F16 tile pairs
+K32 panels when the workgroup has at least one weight row per thread. One
+load group takes a Q8 row and another takes half an activation row. The
+256×128 FloatOutput goes from 227 VGPR and 24 KiB LDS to 236 and 48 KiB,
+with zero spills. Steady prefetch uses 20 → 10 global loads and 40 → 4
+vector address-add instructions per K64. Pairing panels alone used 248 VGPR
+on the wide tile and raised the 128×64 and 64×128 instances from 88/87 to
+142/148 VGPR. The narrower tiles retain their original resources. The
+shared-down K=640 uses the same binary as GDN out and needs a timing
+control. Estimated GGUF pp2048 gain is 11–12 ms against 823d2f677. Device
+quality and net speed are pending.

@@ -16,18 +16,18 @@ struct Q8HalfTile : Output {
     tile.first_row = row;
     return tile;
   }
-  __device__ const Q8_0Block& Block(unsigned row, unsigned c) const {
+  template<int Width>
+  __device__ Q8HalfStrip<Width> FetchWeight(unsigned row, unsigned c) const {
+    row = min(row, rows - 1);
     if constexpr (Interleave)
       row = (row % 4) * (rows / 4) + row / 4;
-    return w[std::size_t{row} * blocks + c / 32];
+    const auto* base = w + std::size_t{row} * blocks;
+    return Q8HalfStrip<Width>::Fetch(base[c / 32], c % 32);
   }
   template<int Width>
-  __device__ Q8HalfStrip<Width> FetchWeight(unsigned r, unsigned c) const {
-    return Q8HalfStrip<Width>::Fetch(Block(min(r, rows - 1), c), c % 32);
-  }
-  __device__ uint4 Activation8(unsigned, unsigned t, unsigned c) const {
-    uint4 strip;
-    __builtin_memcpy(&strip, x + t * ldx + c, sizeof(strip));
+  __device__ auto FetchActivation(unsigned t, unsigned c) const {
+    std::array<uint4, Width / 8> strip;
+    __builtin_memcpy(&strip, (x + t * ldx) + c, sizeof(strip));
     return strip;
   }
   __device__ void Store(Fragment acc, unsigned t, unsigned r) const {

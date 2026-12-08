@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -61,7 +62,7 @@ __device__ __forceinline__ Fragment Accumulate(HalfFragment a, HalfFragment b,
   }
 }
 
-template<bool BF16, bool IsWeight, class Tile>
+template<bool BF16, bool IsWeight, int Width = 8, class Tile>
 __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
                                             unsigned row, unsigned k0,
                                             unsigned k) {
@@ -69,9 +70,10 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
     // Packed tiles cover whole K32 blocks. Clamp ragged fetches so the
     // loads can stay live in registers until LDS commit.
     if constexpr (IsWeight)
-      return tile.template FetchWeight<8>(row, k0);
+      return tile.template FetchWeight<Width>(row, k0);
     else
-      return tile.Activation8(term, min(row, tile.tokens - 1), k0);
+      return tile.template FetchActivation<Width>(min(row, tile.tokens - 1),
+                                                  k0);
   } else {
     if (row >= unsigned(IsWeight ? tile.rows : tile.tokens))
       return uint4{};
@@ -112,31 +114,30 @@ __global__ __launch_bounds__(32 * RowWaves *
   const auto tile = map.Get(coords.x * Rows, t0);
   using Tile = std::remove_cv_t<decltype(tile)>;
   const unsigned r0 = tile.first_row;
-  constexpr unsigned pitch = 32;
   constexpr unsigned stage = [] {
     if constexpr (requires { Tile::kStoreTokens; })
       return unsigned(Tile::kStoreTokens);
-    else
-      return 0u;
+    return 0u;
   }();
-  constexpr bool lane_weights =
-      !BF16 && Terms == 1 && nr == 2 && TokenWaves == 1 &&
-      requires { tile.template FetchWeight<32>(0, 0); };
-  // Reuse the former weight panel's budget for a second activation panel.
-  constexpr unsigned panels = lane_weights && Rows >= Tokens ? 2 : 1;
+  constexpr bool raw_weights = requires { tile.template FetchWeight<8>(0, 0); };
+  constexpr bool packed = raw_weights && !BF16 && Terms == 1;
+  constexpr bool wide = packed && Rows >= lanes;
+  constexpr bool lane_weights = packed && nr == 2 && TokenWaves == 1;
+  constexpr unsigned panels = wide || (lane_weights && Rows >= Tokens) ? 2 : 1;
+  constexpr unsigned pitch = 32, weight_strips = wide ? 1 : 4,
+                     activation_strips = wide && !lane_weights ? 2 : 4;
   struct NoWeightPanel {};
   struct Panels {
-    [[no_unique_address]] std::conditional_t<lane_weights, NoWeightPanel,
-                                             std::uint16_t[Rows][pitch]> w;
+    [[no_unique_address]] std::conditional_t<
+        lane_weights, NoWeightPanel, std::uint16_t[panels][Rows][pitch]> w;
     std::uint16_t a[panels][Tokens][pitch];
   };
-  constexpr std::size_t result_bytes = [] {
+  constexpr std::size_t result_bytes = []() -> std::size_t {
     if constexpr (stage) {
       static_assert(Tile::kStorePitch >= Rows);
       return sizeof(float) * stage * Tile::kStorePitch;
-    } else {
-      return std::size_t{0};
     }
+    return 0;
   }();
   alignas(16) __shared__ unsigned char
       storage[result_bytes > sizeof(Panels) ? result_bytes : sizeof(Panels)];
@@ -145,50 +146,54 @@ __global__ __launch_bounds__(32 * RowWaves *
   const unsigned wr = (wave % RowWaves) * nr * 16,
                  wt = (wave / RowWaves) * nt * 16;
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
-  constexpr bool raw_weights = requires { tile.template FetchWeight<8>(0, 0); };
   constexpr bool prefetch =
       !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
-  constexpr unsigned w_strips = (Rows * 4 + lanes - 1) / lanes;
-  constexpr unsigned a_strips = (Tokens * 4 + lanes - 1) / lanes;
+  const auto strip_count = [](unsigned rows, unsigned per_row) {
+    return (rows * per_row + lanes - 1) / lanes;
+  };
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
-  decltype(MatrixStrip<BF16, true>(tile, 0, r0, 0, k)) next_w[w_strips];
-  uint4 next_a[panels][a_strips];
+  using Raw = decltype(MatrixStrip<BF16, true, pitch / weight_strips>(
+      tile, 0, r0, 0, k));
+  Raw next_w[panels][strip_count(Rows, weight_strips)];
+  using Act = decltype(MatrixStrip<BF16, false, pitch / activation_strips>(
+      tile, 0, t0, 0, k));
+  Act next_a[panels][strip_count(Tokens, activation_strips)];
   // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
   const auto swizzle = [](unsigned row, unsigned col) {
     return (col ^ ((row / 2) & 3)) * 8;
   };
-  const auto fetch = [&]<bool Weight, unsigned Strips>(
-                         auto(&panel)[Strips], unsigned k0, unsigned term) {
+  const auto each_strip = [&]<bool Weight, unsigned Strips>(auto(&data)[Strips],
+                                                            auto transfer) {
     constexpr unsigned height = Weight ? Rows : Tokens;
-    const unsigned start = Weight ? r0 : t0;
+    constexpr unsigned per_row = Weight ? weight_strips : activation_strips;
 #pragma unroll
     for (unsigned i = 0; i < Strips; ++i) {
       const unsigned strip = tid + i * lanes;
-      if ((raw_weights && height * 4 % lanes == 0) || strip < height * 4)
-        panel[i] = MatrixStrip<BF16, Weight>(tile, term, start + strip / 4,
-                                             k0 + strip % 4 * 8, k);
+      if (height * per_row % lanes == 0 || strip < height * per_row)
+        transfer.template operator()<pitch / per_row>(
+            data[i], strip / per_row, strip % per_row * (pitch / per_row));
     }
   };
-  const auto commit = [&]<bool Weight, unsigned Height, unsigned Strips>(
-                          std::uint16_t (&panel)[Height][pitch],
-                          const auto(&data)[Strips]) {
+  const auto fetch = [&]<bool Weight>(auto& data, unsigned k0, unsigned term) {
+    each_strip.template operator()<Weight>(
+        data, [&]<unsigned Width>(auto& raw, unsigned row, unsigned c) {
+          raw = MatrixStrip<BF16, Weight, Width>(
+              tile, term, (Weight ? r0 : t0) + row, k0 + c, k);
+        });
+  };
+  const auto commit = [&]<bool Weight>(auto& panel, const auto& data) {
+    each_strip.template operator()<Weight>(
+        data, [&]<unsigned Width>(const auto& raw, unsigned row, unsigned c) {
+          std::array<uint4, Width / 8> bits{};
+          if constexpr (requires { raw.Decode(); })
+            bits = __builtin_bit_cast(decltype(bits), raw.Decode());
+          else if (Weight || !raw_weights || row + t0 < tile.tokens)
+            bits = __builtin_bit_cast(decltype(bits), raw);
 #pragma unroll
-    for (unsigned i = 0; i < Strips; ++i) {
-      const unsigned strip = tid + i * lanes;
-      if ((raw_weights && Height * 4 % lanes == 0) || strip < Height * 4) {
-        const unsigned row = strip / 4;
-        uint4 bits;
-        if constexpr (requires { data[i].Decode(); })
-          bits = __builtin_bit_cast(uint4, data[i].Decode());
-        else
-          bits = data[i];
-        if constexpr (raw_weights && !Weight)
-          if (row + t0 >= tile.tokens)
-            bits = {};
-        __builtin_memcpy(&panel[row][swizzle(row, strip % 4)], &bits,
-                         sizeof(bits));
-      }
-    }
+          for (unsigned j = 0; j < bits.size(); ++j)
+            __builtin_memcpy(&panel[row][swizzle(row, c / 8 + j)], &bits[j],
+                             sizeof(uint4));
+        });
   };
   const auto fragment = [&](const std::uint16_t (&row)[pitch], unsigned r,
                             unsigned col) {
@@ -198,9 +203,7 @@ __global__ __launch_bounds__(32 * RowWaves *
     return __builtin_bit_cast(HalfFragment, bits);
   };
   using Words = unsigned __attribute__((ext_vector_type(8)));
-  struct RowHalves {
-    Words parts[2];
-  };
+  using RowHalves = std::array<Words, 2>;
   const auto fetch_lane_weight = [&](unsigned at) {
     if constexpr (lane_weights)
       return tile.template FetchWeight<32>(r0 + wr + lane, at);
@@ -209,32 +212,29 @@ __global__ __launch_bounds__(32 * RowWaves *
   };
   auto next_lane_w =
       k ? fetch_lane_weight(0) : decltype(fetch_lane_weight(0)){};
-  const auto fetch_activations = [&](unsigned at) {
+  const auto fetch_panels = [&](unsigned k0) {
 #pragma unroll
-    for (unsigned p = 0; p < panels; ++p)
-      if (p == 0 || at + 32 * p < k)
-        fetch.template operator()<false>(next_a[p], at + 32 * p, 0);
-  };
-  if constexpr (prefetch) {
-    if (k) {
+    for (unsigned p = 0; p < panels && 32 * p < k - k0; ++p) {
+      const unsigned at = k0 + 32 * p;
       if constexpr (!lane_weights)
-        fetch.template operator()<true>(next_w, 0, 0);
-      fetch_activations(0);
+        fetch.template operator()<true>(next_w[p], at, 0);
+      fetch.template operator()<false>(next_a[p], at, 0);
     }
-  }
+  };
+  if (prefetch && k)
+    fetch_panels(0);
   for (unsigned k0 = 0; k0 < k; k0 += 32 * panels) {
-    if constexpr (!lane_weights) {
-      if constexpr (!prefetch)
-        fetch.template operator()<true>(next_w, k0, 0);
-      commit.template operator()<true>(w, next_w);
-    }
 #pragma unroll
     for (unsigned term = 0; term < Terms; ++term) {
 #pragma unroll
-      for (unsigned p = 0; p < panels; ++p) {
+      for (unsigned p = 0; p < panels && 32 * p < k - k0; ++p) {
         const unsigned at = k0 + 32 * p;
-        if (lane_weights && at >= k)
-          break;
+        if constexpr (!lane_weights)
+          if (term == 0) {
+            if constexpr (!prefetch)
+              fetch.template operator()<true>(next_w[p], at, 0);
+            commit.template operator()<true>(w[p], next_w[p]);
+          }
         if constexpr (!prefetch)
           fetch.template operator()<false>(next_a[p], at, term);
         commit.template operator()<false>(a[p], next_a[p]);
@@ -242,21 +242,15 @@ __global__ __launch_bounds__(32 * RowWaves *
       __syncthreads();
       if constexpr (prefetch) {
         const unsigned next = k0 + 32 * panels;
-        if (next < k) {
-          if constexpr (!lane_weights)
-            fetch.template operator()<true>(next_w, k0 + 32, 0);
-          fetch_activations(next);
-        }
+        if (next < k)
+          fetch_panels(next);
         __builtin_amdgcn_sched_barrier(0);
       }
-      // Roll one raw weight block through the register buffer per K32.
 #pragma unroll 1
-      for (unsigned p = 0; p < panels; ++p) {
+      for (unsigned p = 0; p < panels && 32 * p < k - k0; ++p) {
+        const unsigned at = k0 + 32 * p;
         RowHalves own;
         if constexpr (lane_weights) {
-          const unsigned at = k0 + 32 * p;
-          if (at >= k)
-            break;
           own = __builtin_bit_cast(RowHalves, next_lane_w.Decode());
           next_lane_w = fetch_lane_weight(min(at + 32, k - 32));
           __builtin_amdgcn_sched_barrier(0);
@@ -265,7 +259,7 @@ __global__ __launch_bounds__(32 * RowWaves *
         for (int k16 = 0; k16 < 32; k16 += 16) {
           HalfFragment weights[nr];
           if constexpr (lane_weights) {
-            const auto here = own.parts[k16 / 16];
+            const auto here = own[k16 / 16];
             Words peer;
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i)
@@ -278,7 +272,7 @@ __global__ __launch_bounds__(32 * RowWaves *
 #pragma unroll
             for (int r = 0; r < nr; ++r) {
               const unsigned row = wr + r * 16 + lane % 16;
-              weights[r] = fragment(w[row], row, k16 / 8);
+              weights[r] = fragment(w[p][row], row, k16 / 8);
             }
           }
 #pragma unroll
