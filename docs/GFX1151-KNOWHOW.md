@@ -8203,7 +8203,7 @@ the 6-bit, 256×256, Batching=1 store at grid (8, 10, 1) and 1,024 threads
 takes 85.37 → 98.62 ms over 48 launches on queue 1. The tile and batching
 mode match. The host can also vary the group order within that grid.
 The shared shape rule selects the base's weight-first order for
-K=6144, N=2560, R=2048 with 40 compute units. The trace exposes geometry
+K=6144, N=2560, R=2048 with 20 reported units (WGPs; the rule was written for 40 and fell back to kWide until the 2026-12-08 fix). The trace exposes geometry
 and kernel symbols. The group-order argument remains unobserved.
 
 The retained change uses the existing EXL3 K-alignment contract in the
@@ -8750,3 +8750,15 @@ cs-cand vs cq-cand). Bench alternating with 11q: GGUF pp2048 1,882/1,873 →
 1,873/1,871, tg 31.14/31.20 → 31.05/31.10; c03 pp 1,411/1,410 → 1,409/1,409.
 The side lane finishes inside the main lane's routed window either way, so
 its duration does not set the wall. Reverted.
+
+### Prefill tile rule counted WGPs as CUs (fixed): EXL3 output projection
+
+HIP reports 20 units on gfx1151 (WGPs); SelectPrefillTile was written for
+40, so the K=6144 → 2560 output projection (GDN out ×35, attention out ×11)
+fell from kWeightReuse (weight-first) to kWide (token-first): ATT 8×10
+dispatch 1.767 → 2.051 ms, the loss being vmcnt(0) waits before the commit
+barrier in every stage (base waits only at cold start). Fix: thresholds in
+reported units (kCompact 2×, kWeightReuse 4× = at most four block
+generations). Bench alternating with 11q: c03 pp2048 1,413/1,410 →
+1,420/1,418 (+0.55%), tg equal (one noisy 30.35 ± 0.80 run); GGUF equal.
+Quality vs base: c03 mean top-20 KL 0.0019, greedy 8/8. src ±0.

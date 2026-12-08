@@ -358,7 +358,7 @@ void CheckSynthetic() {
                   PrefillTile::kCompact &&
               SelectPrefillTile(1536, 896, 3584, 48, true, true) ==
                   PrefillTile::kCompact &&
-              SelectPrefillTile(1536, 896, 3584, 32, true, true) ==
+              SelectPrefillTile(1536, 896, 3584, 16, true, true) ==
                   PrefillTile::kWideHalf &&
               SelectPrefillTile(1536, 896, 3584, 48, false, true) ==
                   PrefillTile::kWideHalf &&
