@@ -7773,3 +7773,29 @@ preserve the packing arithmetic. Host emulation passed grouped RMSNorm
 against an independent reference (maximum error 3.58e-7) and matched all
 tile scales and codes for the produced rows. Device timing and quality
 against the parent and production remain pending.
+
+### 11c routed K64 two-barrier compile screen (rejected)
+
+The serialized GGUF trace reports 887.3 ms for RoutedF16Product against
+792.9 ms for the two production launches at 1700ab736. The compile
+experiment reused the shared activation LDS for both K32 halves, with a
+publish barrier before the reads and a retirement barrier before LDS
+reuse. K32-aligned Q5_1 and Q8_0 retained a single valid half when K was odd.
+Ten host-emulated routed cases passed, including odd K32 counts,
+ragged panels and paired gate/up. Maximum relative L2 difference from
+the F32 model arithmetic was 0.000400. This excludes GPU timing and
+device numerical validation.
+
+The initial interleaved writer layout reached 177 VGPRs and up to
+80 B private scratch. Register-only activation temporaries removed
+scratch but reached 192 VGPRs. Sharing a base address across the two
+K32 loads reduced that to 182. Moving raw weight prefetch behind the
+last decode brought it to 175. A 168-VGPR compile cap added up to seven
+VGPR spills and 32 B scratch. Recomputing the gathered address and
+shortening the raw-weight lifetime gave 159/170/173/157 VGPRs for
+128-row Q4_K pair and Q5_K/Q5_1/Q8_0 down, respectively, without scratch
+or spills. The middle Q4_K pair and Q5_K down stages had a VM wait on
+retirement and LDS-only publish. Their first stage, and Q5_1/Q8_0 down
+paths, still showed an early VM drain after prefetch. The candidate
+also added 11 source lines.
+The K32 implementation remains the only routed half path.
