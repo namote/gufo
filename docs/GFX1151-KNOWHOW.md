@@ -7731,3 +7731,14 @@ keeps its explicit FMA order, and GDN beta and post-norm use the existing
 division. The recurrence reuses the shared DPP lane exchange. The
 estimate is 5 ms across the serialized prefill trace. Device timing
 and quality against the parent and production `1700ab736` remain pending.
+
+### Routed activation prefetch two steps ahead (rejected); 11a
+
+- Routed half product activations fetched two K32 steps ahead (K64 window
+  per load, +8 VGPR): RoutedF16Product 886 → 887 ms (Q4_K pair 480,
+  Q5_1 down 308). Rejected. Together with the losing weight-prefetch,
+  panel-order and packed-decode trials, only removing exposed fetch-site
+  waits has moved this kernel; base sits near ~170 GB/s and ~30 TFLOPS on
+  these shapes, so the remaining ~90 ms is not chased further for now.
+- Shorter prefill convolution sigmoid (cc9108563): EXL3 GDN 172 → 169 ms.
+  Kept.
