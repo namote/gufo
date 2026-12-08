@@ -7708,3 +7708,26 @@ rounds), GGUF tg128 30.97 → 30.92 (neutral), GGUF pp2048 1,795 → 1,812;
 serial RoutedF16Product 898 → 886 ms. CPU ctest: the same 3 pre-existing
 failures. Quality vs 1700ab736 (top-20 KL mean): c03 0.0017, GGUF 0.0027,
 Qwen4 0.0184 (0.0238 before).
+
+### 11a EXL3 prefill attribution and convolution reciprocal candidate
+
+The serialized traces compare `xa-base` with `qd-cand`, which predates
+the restoration of device fast math. A pp2048 slice gives
+76.755 → 85.575 ms for 36 fused GDN
+launches, and 29.882 → 18.107 ms for the 85 native F16 projections
+moved to HalfPrefill. The larger HalfPrefill increase comes from the
+existing six-bit EXL3 output projection group (85.367 → 99.409 ms).
+The 24-block A/B dots take 10.331 → 31.663 ms across 1,152 singleton
+launches in the enclosing trace and are absent from this pp2048 slice.
+Both singleton code objects use WGP mode. The older kernel issues four
+weight/input load pairs before its first wait, so the same grid can
+expose different memory latency.
+
+The candidate uses the native reciprocal in the shared fast sigmoid.
+Against `c9d46b116` on pinned gfx1151 the F32 FuseConv instance has
+4,288 → 3,977 static instructions, including 54 → 30 divide-fixup sites.
+It retains 226 VGPRs, 24,896 B LDS and zero scratch. The convolution
+keeps its explicit FMA order, and GDN beta and post-norm use the existing
+division. The recurrence reuses the shared DPP lane exchange. The
+estimate is 5 ms across the serialized prefill trace. Device timing
+and quality against the parent and production `1700ab736` remain pending.

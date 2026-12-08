@@ -111,33 +111,23 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetPrepAlphaBetaKernel(
 
 namespace {
 
-// __shfl_xor lowers to ds_bpermute_b32, which takes the LDS path. For xor masks
-// inside a 16-lane DPP row the same exchange is an ALU-path DPP modifier
-// (ROW_XMASK, gfx10 and later).
-template<int kMask>
-__device__ __forceinline__ float XorAddDpp(float x) {
-  const int y = __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x),
-                                            0x160 | kMask, 0xF, 0xF, false);
-  return x + __builtin_bit_cast(float, y);
-}
-
 template<int kLanesPerRow>
 __device__ __forceinline__ void RowReduce2(float& u, float& p) {
   if (kLanesPerRow > 1) {
-    u = XorAddDpp<1>(u);
-    p = XorAddDpp<1>(p);
+    u += XorLane(u, 1);
+    p += XorLane(p, 1);
   }
   if (kLanesPerRow > 2) {
-    u = XorAddDpp<2>(u);
-    p = XorAddDpp<2>(p);
+    u += XorLane(u, 2);
+    p += XorLane(p, 2);
   }
   if (kLanesPerRow > 4) {
-    u = XorAddDpp<4>(u);
-    p = XorAddDpp<4>(p);
+    u += XorLane(u, 4);
+    p += XorLane(p, 4);
   }
   if (kLanesPerRow > 8) {
-    u = XorAddDpp<8>(u);
-    p = XorAddDpp<8>(p);
+    u += XorLane(u, 8);
+    p += XorLane(p, 8);
   }
 }
 
