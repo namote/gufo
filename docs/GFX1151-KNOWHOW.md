@@ -8339,3 +8339,22 @@ conflicts 0.79 → 0, GL2C hits 1.98 → 1.51, LGKM 2.88 → 2.59, barrier 1.36 
 (down 308 → 298, pair 480 → 478). Bench GGUF alternating with 11i:
 pp2048 1,829/1,817 vs 1,824/1,822, tg128 noisy (neutral). Remaining: pair
 barrier waits +28% with VALU instructions +47%; down LGKM waits ×2.6.
+
+### 11j follow-up A: routed activation address space and final barrier
+
+Against the retained 11j build, the 128-row Q4_K pair / Q5_1 down have
+18 / 4 static FLAT instructions, all activation loads. Gather and scatter
+indices already use GLOBAL, and epilogue staging reads use DS. Keeping
+activation pointers in the global address space through the guarded
+prefetch changes both counts to zero without increasing VGPR or scratch.
+The explicit cast at the byte copy retains unaligned input support. An
+earlier typed vector dereference was rejected after the host oracle
+faulted on an input aligned to two bytes.
+
+The final epilogue barrier now runs only when this block can reuse the
+LDS for another tile. A two-slab down tile with no successor executes
+four epilogue barriers instead of five. The static down symbol goes
+from 24 to 22 barrier sites across all epilogue modes. Ten host-emulated
+cases pass with two-byte-aligned input, including a strided grid and two
+row tiles within an item. This removes a contributor to LGKM waits.
+The share of the measured 2.59× down wait ratio remains unmeasured.

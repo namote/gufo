@@ -40,8 +40,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
   // Two bank groups of padding separate the strips written by eight lanes.
   __shared__ uint4 activation[2][strips][Rows + 2];
-  // Each barrier publishes its write slot and retires reads of the other.
-  unsigned slot = 0;
+  unsigned slot = 0;  // Each K barrier retires the other slot.
 
   for (unsigned index = blockIdx.y, end = items.Size(); index < end;
        index += gridDim.y) {
@@ -54,23 +53,24 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
       const unsigned first = item.first + row0;
-      const _Float16* source[loads]{};
+      using GlobalHalf = const _Float16 __attribute__((address_space(1)));
+      GlobalHalf* source[loads]{};
       uint4 next_a[loads];
 #pragma unroll
       for (unsigned i = 0; i < loads; ++i) {
         const unsigned strip = tid + i * threads, row = strip / strips;
         if (row < count) {
-          const int index = items.input_index ? items.input_index[first + row]
-                                              : int(first + row);
+          const int index = items.input_index[first + row];
           if (index >= 0)
-            source[i] =
-                items.input + std::size_t(index) * k + strip % strips * 8;
+            source[i] = (GlobalHalf*)(items.input + std::size_t(index) * k +
+                                      strip % strips * 8);
         }
       }
-      const auto fetch_activation = [&](const _Float16* src, unsigned block) {
+      const auto fetch_activation = [](GlobalHalf* src, unsigned block) {
         uint4 value{};
         if (src)
-          __builtin_memcpy(&value, src + block * 32, sizeof(value));
+          __builtin_memcpy(&value, (const void*)(src + block * 32),
+                           sizeof(value));
         return value;
       };
 #pragma unroll
@@ -135,9 +135,8 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         const unsigned chunk_col = (tid % chunks) * width;
         const unsigned dst_col = blockIdx.x * block_cols + chunk_col;
 #pragma unroll
-        for (unsigned base = 0; base < Rows; base += slab_rows) {
-          if (base >= count)
-            break;
+        for (unsigned base = 0; base < Rows && base < count;
+             base += slab_rows) {
           __syncthreads();
 #pragma unroll
           for (unsigned r = 0; r < slab_rows; r += 2) {
@@ -175,7 +174,6 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             }
           }
         }
-        __syncthreads();
       };
       if constexpr (products == 2)
         store.template operator()<_Float16, _Float16>();
@@ -185,6 +183,8 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         store.template operator()<_Float16, float>();
       else
         store.template operator()<_Float16, _Float16>();
+      if (item.rows - row0 > Rows || end - index > gridDim.y)
+        __syncthreads();
     }
   }
 }
