@@ -9054,3 +9054,13 @@ The 11z dense split implies up to 0.17 tok/s (about 180 µs/token) of AR
 recovery. The verification estimate is flat versus 11z. The width-one
 instantiation also serves singleton calls inside MTP, so a matched
 runtime measurement is needed to qualify that estimate.
+
+### Defect: MTP greedy output != AR since 11x
+
+`gufo prompt --raw -t 0 -n 200`, AR vs `--speculative mtp`: 11t and the
+final-pass build (76fa965cb) EQUAL; 11x (6c9a6599f + 2c4baae16), 11y, 11z
+and 11aa DIFFER for Flash-Next GGUF + shared MTP (from the second
+generated word) and Qwen4 own MTP; 27B DFlash2 EQUAL. A definition check:
+verify rows must produce the same per-row arithmetic as the one-row decode
+step. 11aa itself: fng MTP 58.1/57.9, AR 31.24/31.23 (11y AR 31.19/31.25,
+11z AR 30.69/30.68); KL vs base fng 0.0025, c03 0.0016, q4 0.0156.
