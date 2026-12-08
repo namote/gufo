@@ -7997,3 +7997,12 @@ RouterTopKTiles 26.4 → 22.6 (base 21.0); GGUF HcMixQ8Fused 163.7 → 165.3
 (edb699aec, singleton packed HC operand) → reverted. Bench alternating
 11d / 11e (two rounds): EXL3 tg128 30.63, 30.55 / 30.76, 30.82, pp2048
 1,409 / 1,409; GGUF pp2048 1,824 / 1,816 (the HC change), tg128 30.9 / 31.0.
+
+### Routed full-extent body measured (rejected)
+
+The 11d routed full/tail specialization (build/codex/11d/routed-rejected.patch,
+183 VGPR; same 4 blocks per WGP as 155, so occupancy is not the reason) was
+timed: serial pp2048 RoutedF16Product 886 → 913 ms (Q4_K pair 480 → 487,
+Q5_1 down 308 → 327). Removing the per-WMMA liveness tests does not help;
+the earlier 2026-11-02 live-subtile screen (cloned loops raise registers)
+applies. The remaining routed gap is not instruction or branch count.
