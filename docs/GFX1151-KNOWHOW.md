@@ -8587,3 +8587,15 @@ Bench alternating with 11n: GGUF pp2048 1,862/1,850 → 1,875/1,871
 equal. 256×128 4×2 FP16 tile VGPR 227 → 236, LDS 24 → 48 KB; 8×1 Conv/
 Attention/Mix VGPR 221–230 → 206–211. Quality vs base: mean top-20 KL GGUF
 0.0020, c03 0.0017; long-prompt greedy 8/8; outputs coherent.
+
+### Prefill attribution after 11o (concurrent traces, prefill B)
+
+GGUF base → HEAD +40.7 ms (bench ~+26): in-proj +11.4, MoE up +10.8, MoE
+down +10.0, GDN +5.7, QKV +4.2, mix +3.4, router −6.5. fd2ca78f3 (K64
+cooperative panels) regressed the 8×1 lane-weight tiles while winning on
+the 4×2 tile: Conv 1024×1 4.34 → 4.96 ms (+22 ms), Attention 832×1 3.69 →
+4.12 (+5), mix K loop ~+5; GDN out 1.96 → 1.60 (−13), and side-lane shared
+down 160×1 1.33 → 5.03 ms (48 KiB LDS, now runs into routed down). EXL3 c03
++24.7 ms: output projection HalfPrefillGemm 8×10 1.777 → 2.025 (+11.5, same
+template and grid), ActivateExpertRows vs RestoreActivateScaleBuckets +6.5,
+wide in-proj/QKV +4.9, GDN +3.5, router −3.3.
