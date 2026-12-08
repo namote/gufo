@@ -147,8 +147,7 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
       : deferred && f.defer_vec ? MoeFinish::kReturnVec
                                 : MoeFinish::kVec;
   const bool dense = shared == SharedMlp::kDense;
-  // Publish the router's conversion before the side fork. The shared Q8
-  // projections can read those same half rows while the routed GEMMs run.
+  // Publish one half conversion for the router and both expert lanes.
   const bool produce_half = !only && f.half_router && f.shared_q8 && matrix &&
                             fits && !(key & InputHalf);
   return {
@@ -208,14 +207,13 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       raw{"raw", 0, Format::kBytes}, result{"moe_result", 0, Format::kBytes};
   LaunchList graph{{x}, {result}, {}};
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
+  if (m.produce_half)
+    graph.Add("half_input", {x}, {half});
   if (m.shared == SharedMlp::kDedicated)
     graph.Add("shared_prefill", {x}, {shared}).lane = lane;
   if (m.router == MoeRouter::kReady) {
     graph.inputs.insert(graph.inputs.end(), {ids, logits, weights, shared});
   } else {
-    // The decode router's GEMV + top-k fuse only for its eligible shape.
-    if (m.produce_half)
-      graph.Add("half_input", {x}, {half});
     graph.Add("router",
               {f.half_router && (m.produce_half || m.half_input) ? half : x},
               {logits});
@@ -231,11 +229,9 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
                            : m.shared_down == SharedDown::kTiled
                                ? Format::kQ8
                                : Format::kF32};
-      const std::string_view name =
-          m.shared_down == SharedDown::kHalf         ? "shared_half"
-          : m.shared_down == SharedDown::kNarrowHalf ? "shared_narrow_half"
-          : m.shared_down == SharedDown::kTiled      ? "shared_tiled"
-                                                     : "shared_down";
+      constexpr std::string_view down_names[]{
+          "shared_down", "shared_half", "shared_narrow_half", "shared_tiled"};
+      const auto name = down_names[static_cast<unsigned>(m.shared_down)];
       AppendDenseMlp(
           graph,
           {.gate = {"shared_gate",
@@ -292,10 +288,13 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     case RoutedMlp::kWideWmma:
     case RoutedMlp::kAdaptedWmma: {
       graph.Add("compact", {ids}, {bucket, map});
+      // The F16 router and shared expert can read the published half rows.
+      const bool early = m.wide_map && f.half_router && m.half_input;
       if (m.side)
-        std::stable_partition(
-            graph.launches.begin(), graph.launches.end(),
-            [](const Launch& l) { return l.lane == Lane::kMain; });
+        std::stable_partition(graph.launches.begin() + m.produce_half,
+                              graph.launches.end(), [early](const Launch& l) {
+                                return (l.lane == Lane::kSide) == early;
+                              });
       if (m.half_input && !m.produce_half)
         graph.inputs.push_back(half);
       else if (!m.half_input)

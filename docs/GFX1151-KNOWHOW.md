@@ -8431,3 +8431,25 @@ no new waits. The shared-expert side chain now starts in the same
 microsecond as the routed up kernel (its event is recorded after
 ScatterAssignments) and the two share the GPU: side W8A8 0.30 → 0.74 ms,
 which inflates MoE up. Base gave the side chain a 0.35 ms head start.
+
+### 11m shared-expert fork before routing
+
+For wide prefill with a prepared F16 input and an F16 router, the shared
+decoder MoE plan puts the side branch immediately after input preparation.
+The shared expert reads the mixer rows and its own intermediate, and the
+router reads the same F16 input. WMMA gate/up still follows TopK and bucket
+construction, and the combine joins the side lane. The change uses the
+existing lane partition and moves its boundary past the optional narrowing
+op. It uses the same fork, join and kernels. Simply deleting the partition
+would expose only the bucket construction window and would also move the
+fork in other WMMA plans.
+
+In the first supplied pp2048 pass, the mean router-to-routed-up interval
+is 0.346 ms in `cc-cand` (48 routed launches). The first shared W8A8 starts
+1.9 µs after routed up, compared with a 0.349 ms lead in `cc-base` (47
+paired launches). The estimated change is −15 to −35 ms per prefill.
+Compare against e276eac4a in the combined pass and include DescribeBuckets:
+the earlier 10v trace showed it at 130 µs with the side lane running,
+versus 3.3–3.5 µs serialized. The CPU route test covers both half-row
+producers and the existing order with a router without the F16 input
+contract. Speed and model quality with the new schedule await GPU checks.

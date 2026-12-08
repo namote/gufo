@@ -1164,15 +1164,23 @@ void CheckMoePlan() {
           "decode router rewrite and side join before consuming shared rows");
   Require(run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
                         FitsMoe | InputHalf | HalfResult) ==
-              V{"router", "topk", "compact", "fork", "shared_gate",
-                "shared_half", "wide_gate", "wmma_down", "join", "return_half"},
-          "grouped WMMA consumes the producer's half rows");
+              V{"fork", "shared_gate", "shared_half", "router", "topk",
+                "compact", "wide_gate", "wmma_down", "join", "return_half"},
+          "prefill forks immediately when the mixer supplied half rows");
   Require(
       run(gguf, PrefillMoe | WideRows | MatrixExperts | MatrixSlots | FitsMoe |
                     HalfResult) ==
-          V{"half_input", "router", "topk", "compact", "fork", "shared_gate",
-            "shared_half", "wide_gate", "wmma_down", "join", "return_half"},
-      "router publishes narrowed rows before the shared side lane");
+          V{"half_input", "fork", "shared_gate", "shared_half", "router",
+            "topk", "compact", "wide_gate", "wmma_down", "join", "return_half"},
+      "prefill forks after narrowing and joins before consuming shared rows");
+  auto packed_router = gguf;
+  packed_router.half_router = false;
+  Require(
+      run(packed_router, PrefillMoe | WideRows | MatrixExperts | MatrixSlots |
+                             FitsMoe | InputHalf | HalfResult) ==
+          V{"router", "topk", "compact", "fork", "shared_gate", "shared_half",
+            "wide_gate", "wmma_down", "join", "return_half"},
+      "prefill orders a router without the F16 input contract before the fork");
   auto adapted = gguf;
   adapted.gate_terms = adapted.down_terms = true;
   Require(run(adapted, RoutedOnly) == V{"pair_vec", "routed_gate_terms",
