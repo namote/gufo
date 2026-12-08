@@ -7753,3 +7753,23 @@ the weight bytes is slower than the fused trellis tiles), busy 4,209 →
 unchanged. Reverted. The fused 256x256 trellis tile re-decodes per token
 tile but is not decode-bound: even with a free unpack the F16 GEMM alone
 loses ~180 ms.
+
+### 11c grouped prefill RMSNorm and tiled Q8
+
+The serialized `ser-base` (1700ab736) and `qg-cand` traces contain the
+same launch counts. RMSNorm takes 8.4 → 11.8 ms over 210 launches and
+tiled Q8 packing takes 9.0 → 9.1 ms over 42. The baseline used the
+standalone RmsNormCachedKernel and QuantizeQ8TiledVec4Kernel names.
+The latter follows both HC normalization and causal attention. The PLE
+normalizations were standalone on both builds.
+
+On the initial and post-PLE HC boundaries, the shared RMSNorm now
+preserves the F32 row and writes the tiled operand directly for a Q8
+matrix consumer. This removes two pack launches per aligned pp2048
+visit. About 1 ms of pack work per visit is available to recover before
+pricing the larger norm epilogue. The pre-change whole trace includes
+three such visits of different widths. Shared strict Q8 scaling and codes
+preserve the packing arithmetic. Host emulation passed grouped RMSNorm
+against an independent reference (maximum error 3.58e-7) and matched all
+tile scales and codes for the produced rows. Device timing and quality
+against the parent and production remain pending.

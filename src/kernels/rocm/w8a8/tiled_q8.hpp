@@ -112,10 +112,34 @@ GUFO_TILED_HD inline void StoreQ8PayloadLane(void* y, std::size_t num_blocks,
 }
 
 #if defined(__HIPCC__)
+template<bool Reciprocal = false>
+struct StrictQ8 {
+  float peak, scale, inv = 0;
+  __device__ explicit StrictQ8(float p) : peak(p), scale(__fdiv_rn(p, 127.F)) {
+    if constexpr (Reciprocal) {
+      inv = peak ? __fdiv_rn(127.F, peak) : 0.F;
+      if (isfinite(inv) && inv != 0.F)
+        scale = __fdiv_rn(1.F, inv);
+    } else if (scale) {
+      inv = __fdiv_rn(1.F, scale);
+    }
+  }
+  __device__ std::int8_t Code(float x) const {
+    const float v =
+        isfinite(inv) ? __fmul_rn(x, inv) : __fdiv_rn(x, peak) * 127.F;
+    return std::int8_t(fminf(127.F, fmaxf(-127.F, roundf(v))));
+  }
+};
+
+template<bool Strict = false>
 __device__ __forceinline__ Q8Sample QuantizeQ8WaveLane(float value) {
   float maximum = fabsf(value);
   for (int offset = 16; offset > 0; offset >>= 1)
     maximum = fmaxf(maximum, XorLane(maximum, offset));
+  if constexpr (Strict) {
+    const StrictQ8 quant(maximum);
+    return {quant.scale, quant.Code(value)};
+  }
   return QuantizeQ8Value(value, maximum);
 }
 

@@ -111,31 +111,43 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
                                     blockDim.x);
     __syncthreads();
   }
-  if constexpr (Q8) {
-    __syncthreads();
+  if (staged) {
+    if constexpr (Q8)
+      __syncthreads();
     for (std::size_t c = threadIdx.x; c < width; c += blockDim.x) {
-      const auto sample = QuantizeQ8WaveLane(scratch[c]);
-      StoreQ8ActLane<StoreSum>(packed, gridDim.x, width / 32, row, c / 32,
-                               c % 32, sample.scale, sample.code);
-    }
-  } else if (!Plain && signs) {
-    for (std::size_t c = threadIdx.x; c < width; c += blockDim.x)
       store(c, scratch[c]);
+      if constexpr (Q8) {
+        const auto sample = QuantizeQ8WaveLane<!StoreSum>(scratch[c]);
+        const auto groups = rows.weight_rows;
+        StoreQ8ActLane<StoreSum>(packed, gridDim.x / groups,
+                                 groups * width / 32, row / groups,
+                                 ((row % groups) * width + c) / 32, c % 32,
+                                 sample.scale, sample.code);
+      }
+    }
   }
 }
 
+template<bool StoreSum = false>
 inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
                     float* out, std::size_t ldo, std::size_t dim,
                     std::size_t rows, float eps, hipStream_t stream,
                     _Float16* half = nullptr, hip_bfloat16* bf16 = nullptr,
                     std::size_t groups = 1,
                     const std::uint32_t* signs = nullptr,
-                    const float* residual = nullptr, float* sum = nullptr) {
+                    const float* residual = nullptr, float* sum = nullptr,
+                    void* packed = nullptr) {
   if (!rows || !dim)
     return;
   Rows args{x,   weight, out, half, bf16,   residual,
             sum, ldx,    ldo, dim,  groups, eps};
-  const auto lds = signs ? dim * sizeof(float) : 0;
+  const auto lds = signs || packed ? dim * sizeof(float) : 0;
+  if (packed) {
+    Normalize<0, true, StoreSum>
+        <<<rows, 256, lds, stream>>>(args, signs, packed);
+    LaunchZeroQ8ActTail<StoreSum>(packed, rows / groups, dim * groups, stream);
+    return;
+  }
   // Small batches can keep each thread's complete slice across the reduction.
   // Larger batches and widths use the streaming loop.
   const auto launch = [&]<unsigned Cached>() {
@@ -156,26 +168,4 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
     launch.template operator()<0>();
 }
 
-template<bool StoreSum>
-void RmsRowsQ8(const float* x, const float* residual, const float* weight,
-               float* sum, void* packed, std::size_t rows, std::size_t dim,
-               float eps, const std::uint32_t* signs, hipStream_t stream) {
-  if (!rows || !dim)
-    return;
-  Rows args{x,
-            weight,
-            nullptr,
-            nullptr,
-            nullptr,
-            residual,
-            residual ? sum : nullptr,
-            dim,
-            dim,
-            dim,
-            1,
-            eps};
-  Normalize<0, true, StoreSum>
-      <<<rows, 256, dim * sizeof(float), stream>>>(args, signs, packed);
-  LaunchZeroQ8ActTail<StoreSum>(packed, rows, dim, stream);
-}
 }  // namespace gufo::hip::norm

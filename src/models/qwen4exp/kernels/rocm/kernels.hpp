@@ -243,7 +243,7 @@ hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
 /// `dim/groups` elements each share the gamma row. gamma may be null.
 void RmsNormRows(const float* x, const float* gamma, float* out,
                  std::uint32_t n_rows, std::uint32_t dim, std::uint32_t groups,
-                 float eps, hipStream_t stream);
+                 float eps, hipStream_t stream, void* tiled = nullptr);
 
 /// Hyper-connection mix epilogue: mixed[t][i] = mean_s xn[t][s][i] *
 /// sigmoid(gate[t][s][i]); with `inject_w` ([streams][hc_dim] f32) also

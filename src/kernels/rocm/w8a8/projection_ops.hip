@@ -43,7 +43,7 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
                      std::size_t k, hipStream_t stream) {
   if (k % 32 != 0)
     throw std::invalid_argument("QuantizeQ8Tiled needs whole Q8 blocks");
-  QuantizeTiled<Layout::kInline>(x, out, nullptr, batch, k, stream);
+  QuantizeTiled<Layout::kInline>(x, out, batch, k, stream);
 }
 
 bool HcDownF16Gemm(const void* w, const void* x, __half* out,
@@ -55,7 +55,7 @@ bool HcDownF16Gemm(const void* w, const void* x, __half* out,
 void QuantizeHalfQ8_0(const void* half, void* quantized, std::size_t count,
                       hipStream_t stream) {
   QuantizeTiled<Layout::kWeight>(static_cast<const __half*>(half), quantized,
-                                 nullptr, count / 32, 32, stream);
+                                 count / 32, 32, stream);
 }
 
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,

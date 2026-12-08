@@ -14,8 +14,8 @@
 #include "src/kernels/rocm/recurrent/grouped_conv.hpp"
 #include "src/kernels/rocm/sampling/candidates.hpp"
 #include "src/kernels/rocm/sampling/transition.hpp"
-#include "src/kernels/rocm/w8a8/quantize.hpp"
 #include "src/kernels/rocm/speculative/dflash.hpp"
+#include "src/kernels/rocm/w8a8/quantize.hpp"
 
 namespace gufo::hip::kernels {
 using transition::kMaxSelectorTopK;
@@ -34,7 +34,7 @@ void LaunchDFlashQuantizeBf16ToQ8_0(const void* bf16_source,
     return;
   }
   w8a8::QuantizeTiled<w8a8::Layout::kWeight>(
-      static_cast<const hip_bfloat16*>(bf16_source), q8_destination, nullptr,
+      static_cast<const hip_bfloat16*>(bf16_source), q8_destination,
       total_elements / kQ8_0BlockSize, kQ8_0BlockSize, stream);
 }
 

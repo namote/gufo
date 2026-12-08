@@ -3,6 +3,7 @@
 #include <map>
 
 #include "src/families/decoder/residual.hpp"
+#include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 
 namespace decoder = gufo::families::decoder;
@@ -379,8 +380,16 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, float* mixed,
   const auto& mixer = combine_plans_->mixers.at(&m);
   const bool q8_down = !wide_norm && xn_input.tiled && mixer.tiled_copy;
   if (!norm.f32 && !xn_input.half && !xn_input.tiled) {
+    void* tiled =
+        MatrixRows(n_tokens) && n_tokens <= scratch_rows_ &&
+                n_tokens % hip::kQ8ActTileTokens == 0 && mixer.tiled &&
+                !xn_input.q8 && !DenseF16Route(m.down, n_tokens) &&
+                hip::IsFusedRMSNormQuantizeQ8_1Supported(c.hidden_size)
+            ? s_.xn_q8t
+            : nullptr;
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
-                c.rms_eps, stream_);
+                c.rms_eps, stream_, tiled);
+    xn_input.tiled = tiled;
   }
   const float* xn = norm.f32 ? norm.f32 : s_.xn;
   const bool extras =

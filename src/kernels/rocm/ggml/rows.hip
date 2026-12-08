@@ -22,8 +22,8 @@ hipError_t PackTiles(const float* input, void* output, unsigned rows,
                      unsigned k, hipStream_t stream) {
   if (!input || !output || !rows || !k || k % 32)
     return hipErrorInvalidValue;
-  w8a8::QuantizeTiled<w8a8::Layout::kReciprocalScale>(input, output, nullptr,
-                                                      rows, k, stream);
+  w8a8::QuantizeTiled<w8a8::Layout::kReciprocalScale>(input, output, rows, k,
+                                                      stream);
   return hipGetLastError();
 }
 namespace {

@@ -16,11 +16,11 @@ hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
 
 void RmsNormRows(const float* x, const float* gamma, float* out,
                  std::uint32_t n_rows, std::uint32_t dim, std::uint32_t groups,
-                 float eps, hipStream_t stream) {
+                 float eps, hipStream_t stream, void* tiled) {
   const auto width = dim / groups;
   hip::norm::RmsRows(x, width, gamma, out, width, width,
                      std::size_t(n_rows) * groups, eps, stream, nullptr,
-                     nullptr, groups);
+                     nullptr, groups, nullptr, nullptr, nullptr, tiled);
 }
 
 void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,

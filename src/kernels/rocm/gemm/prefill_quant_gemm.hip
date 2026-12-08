@@ -18,8 +18,7 @@ void LaunchQuantizeActivationQ8_1(const void* bf16_x, void* q8_1_out,
                                   std::size_t batch, std::size_t k,
                                   hipStream_t stream) {
   w8a8::QuantizeTiled<w8a8::Layout::kInlineWithSum>(
-      static_cast<const hip_bfloat16*>(bf16_x), q8_1_out, nullptr, batch, k,
-      stream);
+      static_cast<const hip_bfloat16*>(bf16_x), q8_1_out, batch, k, stream);
 }
 
 bool IsFusedRMSNormQuantizeQ8_1Supported(std::size_t dim) noexcept {
@@ -33,23 +32,25 @@ void LaunchBatchedFusedRMSNormQuantizeQ8_1(
     const float* x, const float* residual, const float* weight, float* sum_out,
     void* q8_1_out, std::size_t batch_size, std::size_t dim, float eps,
     hipStream_t stream) {
-  norm::RmsRowsQ8<true>(x, residual, weight, sum_out, q8_1_out, batch_size, dim,
-                        eps, nullptr, stream);
+  norm::RmsRows<true>(x, dim, weight, nullptr, dim, dim, batch_size, eps,
+                      stream, nullptr, nullptr, 1, nullptr, residual,
+                      residual ? sum_out : nullptr, q8_1_out);
 }
 
 void LaunchBatchedFusedRMSNormRotateQuantizeQ8_1(
     const float* x, const float* residual, const float* weight, float* sum_out,
     void* q8_1_out, std::size_t batch_size, std::size_t dim, float eps,
     const std::uint32_t* signs, hipStream_t stream) {
-  norm::RmsRowsQ8<true>(x, residual, weight, sum_out, q8_1_out, batch_size, dim,
-                        eps, signs, stream);
+  norm::RmsRows<true>(x, dim, weight, nullptr, dim, dim, batch_size, eps,
+                      stream, nullptr, nullptr, 1, signs, residual,
+                      residual ? sum_out : nullptr, q8_1_out);
 }
 
 void LaunchQuantizeActivationQ8_1FromFp32(const float* fp32_x, void* q8_1_out,
                                           std::size_t batch, std::size_t k,
                                           hipStream_t stream) {
-  w8a8::QuantizeTiled<w8a8::Layout::kInlineWithSum>(fp32_x, q8_1_out, nullptr,
-                                                    batch, k, stream);
+  w8a8::QuantizeTiled<w8a8::Layout::kInlineWithSum>(fp32_x, q8_1_out, batch, k,
+                                                    stream);
 }
 
 void LaunchBatchedFusedSwiGLUQuantizeQ8_1(const float* gate, const float* up,
