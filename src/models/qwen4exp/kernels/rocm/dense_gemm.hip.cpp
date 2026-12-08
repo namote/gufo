@@ -110,7 +110,7 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                             input_stride < k || input_stride % 8))
     return false;
   gemm::LaunchQ8HalfPrefill(w, x, batch, m, k, input_stride,
-                            gemm::FloatOutput{out, m}, stream);
+                            gemm::LinearOutput{out, m}, stream);
   return hipGetLastError() == hipSuccess;
 }
 
@@ -119,7 +119,7 @@ bool HcUpF16Gemm(const void* w, const __half* x, __half* gate,
                  hipStream_t stream) {
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0 || m % 8 != 0)
     return false;
-  gemm::LaunchQ8HalfPrefill(w, x, batch, m, k, k, dense_gemm::HalfOutput{gate},
+  gemm::LaunchQ8HalfPrefill(w, x, batch, m, k, k, gemm::LinearOutput{gate, m},
                             stream);
   return hipGetLastError() == hipSuccess;
 }

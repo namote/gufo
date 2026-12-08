@@ -351,8 +351,9 @@ void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
          stream>>>(map, k, raster);
 }
 
-struct FloatOutput {
-  float* y;
+template<class T>
+struct LinearOutput {
+  T* y;
   size_t ldy;
   __device__ void Write(Fragment acc, unsigned t, unsigned r, unsigned tokens,
                         unsigned rows) const {
@@ -363,12 +364,12 @@ struct FloatOutput {
     for (unsigned i = 0; i < 8; ++i) {
       const unsigned token = t + 2 * i + (threadIdx.x % 32) / 16;
       if (token < tokens)
-        y[size_t(token) * ldy + col] = acc[i];
+        y[size_t(token) * ldy + col] = T(acc[i]);
     }
   }
 };
 
-template<bool BF16, class W, class X, class Output = FloatOutput>
+template<bool BF16, class W, class X, class Output = LinearOutput<float>>
 struct LinearTile {
   const W* w;
   const X* x;

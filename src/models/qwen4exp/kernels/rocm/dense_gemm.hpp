@@ -106,24 +106,34 @@ struct MixEpilogue : ProjectedTile<16, 256> {
   void* tiled;
   unsigned tokens, hidden;
   __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
-    for (unsigned i = threadIdx.x; i < 16 * 64; i += blockDim.x) {
-      const unsigned local = i / 64, t = t0 + local, h = r0 / 4 + i % 64;
+    using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+    using Float4 = float __attribute__((ext_vector_type(4)));
+    for (unsigned i = threadIdx.x * 4; i < 16 * 64; i += blockDim.x * 4) {
+      const unsigned t = t0 + i / 64, col = i % 64, h = r0 / 4 + col;
       if (t >= tokens || h >= hidden)
         continue;
-      float v = 0;
+      const auto* row = norm + std::size_t(t) * 4 * hidden + h;
+      Float4 v{};
 #pragma unroll
-      for (unsigned s = 0; s < 4; ++s)
-        v = __fmaf_rn(__half2float(norm[(std::size_t(t) * 4 + s) * hidden + h]),
-                      SigmoidF(values[Index(local, (i % 64) * 4 + s)]), v);
+      for (unsigned s = 0; s < 4; ++s) {
+        Half4 n;
+        __builtin_memcpy(&n, row + std::size_t(s) * hidden, sizeof(n));
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+          v[j] = __fmaf_rn(
+              n[j], SigmoidF(values[Index(i / 64, (col + j) * 4 + s)]), v[j]);
+      }
       v *= .25F;
       const auto at = std::size_t(t) * hidden + h;
       if (out)
-        out[at] = v;
-      if (half)
-        half[at] = __float2half_rn(v);
+        __builtin_memcpy(out + at, &v, sizeof(v));
+      if (half) {
+        const auto narrowed = __builtin_convertvector(v, Half4);
+        __builtin_memcpy(half + at, &narrowed, sizeof(narrowed));
+      }
       if (tiled)
-        ::gufo::hip::StoreQ8PayloadLane(tiled, hidden / 32, t, h / 32, h % 32,
-                                        ::gufo::hip::QuantizeQ8WaveLane(v));
+        ::gufo::hip::StoreQ8Four(__builtin_bit_cast(float4, v), tiled, t, h,
+                                 hidden / 32);
     }
   }
 };
@@ -173,18 +183,6 @@ struct ConvEpilogue : ProjectedTile<kSsmProjectionTileTokens, 256> {
         __builtin_memcpy(filtered + size_t(t) * channels + r, &result,
                          sizeof(result));
       }
-    }
-  }
-};
-struct HalfOutput {
-  __half* y;
-  __device__ void Write(gemm::Fragment acc, unsigned t, unsigned r,
-                        unsigned tokens, unsigned rows) const {
-    const unsigned col = r + threadIdx.x % 16;
-    for (unsigned j = 0; j < 8; ++j) {
-      const unsigned token = t + 2 * j + threadIdx.x % 32 / 16;
-      if (token < tokens && col < rows)
-        y[size_t(token) * rows + col] = __float2half_rn(acc[j]);
     }
   }
 };

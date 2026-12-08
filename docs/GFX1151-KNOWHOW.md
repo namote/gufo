@@ -8568,3 +8568,14 @@ on the wide tile and raised the 128×64 and 64×128 instances from 88/87 to
 shared-down K=640 uses the same binary as GDN out and needs a timing
 control. Estimated GGUF pp2048 gain is 11–12 ms against 823d2f677. Device
 quality and net speed are pending.
+
+11o HC mix uses four adjacent channels per lane and the shared tiled Q8
+four-code store. The 16-token epilogue replaces four visits with four
+scalar norm loads each with one visit with four B64 loads. This gives
+128 → 32 norm loads per wave for the full tile. FP32 and FP16 stores compile
+to B128 and B64. Across both changes, the fused instance goes from 229 to
+210 VGPR, with 17 KiB LDS and zero spills in both builds. The host
+reference has relative L2 0.000418 at 133 tokens, 96 channels and K=320,
+including FP16 rounding and Q8 code, scale and guard checks. The estimated
+GGUF pp2048 gain is 7 ms against 823d2f677. Device quality and net speed
+are pending.
