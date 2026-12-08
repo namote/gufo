@@ -236,7 +236,8 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
   };
   if (f.half() && !(rotated || (key & GateTerms))) {
     packed = true;
-    if (hip::SupportsDualHalfGate(w.ffn_gate.type, w.ffn_up.type))
+    if (hip::SupportsDualHalfGate(w.ffn_gate.type, w.ffn_up.type,
+                                  c.hidden_size))
       mlp.gate = f.Op("half_pair", {in}, {act});
     else {
       mlp.gate = matrix(Wg);

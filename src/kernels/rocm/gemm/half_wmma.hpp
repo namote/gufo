@@ -131,14 +131,35 @@ __device__ __forceinline__ HalfWeights LoadIqHalf(const void* row,
 
 enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kSplitKStore };
 
+// Row-major FP16 [rows][stride] -> fragment-major [ceil(rows/16)][k/16][2]
+// [16][8]: one 16-token x K16 WMMA operand is 512 contiguous bytes, K0-7 of
+// its 16 rows, then K8-15. Rows past `rows` in the last fragment are left
+// unwritten; they only feed masked output tokens. k % 16 == 0.
+__global__ void HalfTokenFragmentsKernel(const uint4* __restrict__ x,
+                                         uint4* __restrict__ out, unsigned rows,
+                                         unsigned k16, std::size_t stride16,
+                                         std::size_t chunks) {
+  const std::size_t c = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (c >= chunks)
+    return;
+  const unsigned row_in = c % 16, half = (c / 16) % 2;
+  const std::size_t kb = (c / 32) % k16, frag = c / (32 * std::size_t{k16});
+  const std::size_t row = frag * 16 + row_in;
+  if (row < rows)
+    out[c] = x[row * stride16 + kb * 2 + half];
+}
+
 // FP32 accumulation over FP16 operands in K16 order. EXL3 replaces the GGUF
 // producer with trellis [k/16][m/16][TileDwords], one weight subtile per entry.
 // Its epilogue applies svh * H(acc) by 128-channel segment in the dead LDS.
 // Complete covers K for plain FP16 and the full tiles for quantized weights.
+// TokenFragments: x is fragment-major (HalfTokenFragments) and each wave holds
+// its WTS token fragments in registers, loaded one stage ahead; only weights
+// pass through LDS, double-buffered with one LDS-only barrier per stage.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
          gufo::core::GgmlType UpType = Type, int TrellisBits = 0,
-         int Batching = 0, int StageK = 4>
+         int Batching = 0, int StageK = 4, bool TokenFragments = false>
 __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const void* __restrict__ w, const short* __restrict__ x,
     float* __restrict__ y, int batch, int m, int k,
@@ -156,22 +177,18 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   constexpr bool UpRaw = UpType == gufo::core::GgmlType::kQ4_K ||
                          UpType == gufo::core::GgmlType::kQ5_K;
   static_assert(StageK == 2 || StageK == 4);
+  static_assert(!TokenFragments ||
+                (WM == 1 && !Trellis && Batching == 0 && !SplitK &&
+                 Type != gufo::core::GgmlType::kIQ3_S));
   constexpr int BK = StageK, WaveSize = 32;
   // A 256-weight Q5 block spans four K64 iterations. Keep its header in
-  // registers for the Q5 and Q4/Q5 kernels that benefit from this reuse.
-  constexpr bool CacheQ5Header = BM == 256 && BN == 256 &&
-                                 (Type == gufo::core::GgmlType::kQ5_K ||
-                                  (Type == gufo::core::GgmlType::kQ4_K &&
-                                   UpType == gufo::core::GgmlType::kQ5_K));
+  // registers for the 256x256 Q5 kernels that benefit from this reuse.
+  constexpr bool CacheQ5Header =
+      BM == 256 && BN == 256 && Type == gufo::core::GgmlType::kQ5_K;
   // These IQ4_XS projections benefit from keeping packed weights until
-  // LDS commit and reusing the block header. Q3/IQ4_NL mixed pairs, and the
-  // Q4_K gate with an IQ4_XS up (1.7-2.8 % faster, 2 fewer spills; FN-F),
-  // retain immediate decoding.
+  // LDS commit and reusing the block header.
   constexpr bool CacheIqHeader =
-      BM == 256 && BN == 256 &&
-      (Type == gufo::core::GgmlType::kIQ4_XS &&
-       (!Mixed || UpType == gufo::core::GgmlType::kQ4_K ||
-        UpType == gufo::core::GgmlType::kQ5_K));
+      BM == 256 && BN == 256 && Type == gufo::core::GgmlType::kIQ4_XS;
   // The mixed Q6 gate is qualified with the fetch-stage decoder; deferring
   // its decode changes dot-product rounding in this kernel specialization.
   constexpr int DecodeStage =
@@ -194,6 +211,13 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 
   __shared__ short s_a[BK][RS][16][KS];
   __shared__ short s_b[BK][TS][16][KS];
+  __shared__ short s_ab[TokenFragments ? 2 : 1][BK][RS][16][KS];
+  const auto weight_lds = [&](int buf) -> short (&)[BK][RS][16][KS] {
+    if constexpr (TokenFragments)
+      return s_ab[buf];
+    else
+      return s_a;
+  };
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid / WaveSize;
@@ -206,7 +230,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   if constexpr (Batching == 0 || Batching == 1 || Batching == 4) {
     // Wider row groups improve input reuse for these large projections.
     // Long Q5 reductions and mixed gate/up decoders retain smaller groups.
-    if constexpr (BM == 256 && BN == 256 && !Mixed) {
+    if constexpr (BM == 256 && BN == 256) {
       if constexpr (Type == gufo::core::GgmlType::kIQ4_XS)
         group_shift = 5;
       else if constexpr (Type == gufo::core::GgmlType::kQ5_K)
@@ -392,6 +416,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         }
       }
     }
+    if constexpr (TokenFragments)
+      return;
 #pragma unroll
     for (int p = 0; p < PFB; ++p) {
       const int idx = p * kThreads + tid, kk = ks0 + idx % BK;
@@ -431,7 +457,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       }
     }
   };
-  const auto commit = [&]() {
+  const auto commit = [&](int buf) {
     if constexpr (Trellis) {
       const unsigned pair_row = lane % 4, col = lane / 4;
 #pragma unroll
@@ -455,7 +481,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         const int idx = p * kThreads + tid, row = idx / BK, ks = idx % BK;
         if (idx < BM * BK) {
           const int placed = (row ^ (ks & 3));
-          short* dst = &s_a[ks][placed / 16][placed % 16][0];
+          short* dst = &weight_lds(buf)[ks][placed / 16][placed % 16][0];
           if (Mixed && row % 32 >= 16) {
             commit_up(p, dst, row);
           } else if constexpr (DecodeStage != 0) {
@@ -474,6 +500,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         }
       }
     }
+    if constexpr (TokenFragments)
+      return;
 #pragma unroll
     for (int p = 0; p < PFB; ++p) {
       const int idx = p * kThreads + tid, row = idx / BK, ks = idx % BK;
@@ -489,9 +517,74 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       }
     }
   };
-  fetch(first_k);
-  for (int ks0 = first_k; ks0 < ksteps; ks0 += BK) {
-    commit();
+  if constexpr (TokenFragments) {
+    // Fragment f (16 tokens) at K16 step s: 512 contiguous bytes, halves
+    // K0-7 and K8-15 of its 16 rows. Lane sl reads its row's 32 bytes.
+    static_assert(BK == 4 && WholeK16);
+    const std::size_t frag_stride = std::size_t(k / KS) * 256;
+    const int last_frag = (batch - 1) / 16;
+    const short* x_frag[WTS];
+#pragma unroll
+    for (int j = 0; j < WTS; ++j)
+      x_frag[j] = x +
+                  std::size_t(min(t_block / 16 + wt * WTS + j, last_frag)) *
+                      frag_stride +
+                  sl * 8;
+    // Two K16 steps of token fragments in flight: a four-step ring reaches
+    // 256 VGPRs and spills with the K-quant decoders (C01c).
+    constexpr int Ring = 2;
+    HalfFragment tokens[Ring][WTS];
+    const auto load_tokens = [&](int kk, int slot) {
+#pragma unroll
+      for (int j = 0; j < WTS; ++j) {
+        const auto* src =
+            reinterpret_cast<const uint4*>(x_frag[j] + std::size_t(kk) * 256);
+        union {
+          HalfFragment f;
+          uint4 q[2];
+        } bits;
+        bits.q[0] = src[0];
+        bits.q[1] = src[16];
+        tokens[slot][j] = bits.f;
+      }
+    };
+    fetch(0);
+#pragma unroll
+    for (int ks = 0; ks < Ring; ++ks)
+      load_tokens(ks, ks);
+    commit(0);
+    SyncLds();
+    const int stages = ksteps / BK;
+    for (int stage = 0; stage < stages; ++stage) {
+      // Straight-line stages: the last one reloads itself instead of
+      // branching, so the LDS commit never waits for the loads just issued.
+      const int next = min(stage + 1, stages - 1) * BK, buf = stage & 1;
+      fetch(next);
+#pragma unroll
+      for (int ks = 0; ks < BK; ++ks) {
+#pragma unroll
+        for (int i = 0; i < WRS; ++i) {
+          const HalfFragment a =
+              LoadSwizzled(&s_ab[buf][ks][i][sl ^ (ks & 3)][0]);
+#pragma unroll
+          for (int j = 0; j < WTS; ++j)
+            acc[i][j] =
+                gemm::Accumulate<false>(tokens[ks % Ring][j], a, acc[i][j]);
+        }
+        // Step ks + Ring: later in this stage, or early in the next.
+        load_tokens(
+            ks + Ring < BK ? stage * BK + ks + Ring : next + ks + Ring - BK,
+            ks % Ring);
+        // Keep each reload after its step's WMMAs, not sunk to the end.
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      commit(buf ^ 1);
+      SyncLds();
+    }
+  } else
+    fetch(first_k);
+  for (int ks0 = first_k; !TokenFragments && ks0 < ksteps; ks0 += BK) {
+    commit(0);
     __syncthreads();
     if (ks0 + BK < ksteps)
       fetch(ks0 + BK);
@@ -523,12 +616,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       }
     }
     if constexpr (BM == 256 && BN == 256 &&
-                  ((Type == gufo::core::GgmlType::kIQ4_XS &&
-                    (!Mixed || UpType != gufo::core::GgmlType::kQ5_K)) ||
-                   (Type == gufo::core::GgmlType::kIQ4_NL &&
-                    UpType == gufo::core::GgmlType::kIQ4_XS))) {
-      // Interleave LDS reads with WMMA after IQ4 decoding. Mixed Q5
-      // decoders retain the compiler's default instruction schedule.
+                  Type == gufo::core::GgmlType::kIQ4_XS) {
+      // Interleave LDS reads with WMMA after IQ4 decoding.
       __builtin_amdgcn_iglp_opt(0);
     }
     if constexpr (Trellis && (Batching <= 1 || Batching == 4) && BM == 256 &&

@@ -1184,7 +1184,10 @@ void TimeFfnChain(Timer& timer, int reps) {
             const bool paired =
                 gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
                     kIQ4XS.type, kQ5K.type, gg.At(i), gu.At(i), xin_g, xdown,
-                    tokens, kInter, kHidden, nullptr);
+                    // xin_u (unused here) holds HalfTokenFragmentBytes: the
+                    // token counts are multiples of 16.
+                    tokens, kInter, kHidden, /*token_fragments=*/xin_u,
+                    nullptr);
             if (!paired) {
               gufo::hip::LaunchBatchedQuantGEMMFp16(kIQ4XS.type, gg.At(i),
                                                     xin_g, gate, tokens, kInter,

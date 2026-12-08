@@ -274,7 +274,7 @@ struct PromptCall {
     if (!TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
             w().ffn_gate.type, w().ffn_up.type, w().ffn_gate.data,
             w().ffn_up.data, a.d_scratch_bf16, a.d_ffn_up, out_rows(), m, h,
-            stream))
+            a.d_token_fragments, stream))
       throw std::logic_error("bound half_pair shape rejected");
   }
   void half_up_swiglu() {

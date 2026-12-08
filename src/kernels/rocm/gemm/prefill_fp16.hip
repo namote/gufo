@@ -170,21 +170,31 @@ void LaunchBatchedQuantGEMMResidualFp16(gufo::core::GgmlType type,
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     gufo::core::GgmlType gate_type, gufo::core::GgmlType up_type,
     const void* gate_weights, const void* up_weights, const void* x, void* y,
-    std::size_t batch, std::size_t m, std::size_t k, hipStream_t stream) {
+    std::size_t batch, std::size_t m, std::size_t k, void* token_fragments,
+    hipStream_t stream) {
+  if (!SupportsDualHalfGate(gate_type, up_type, k) || !batch || !m || !k)
+    return false;
+  // Tokens in registers from fragment-major tiles, weights alone through LDS:
+  // 3-7 % faster than the LDS-fed 256x256 tile at 512-2048 rows, permute
+  // included (KNOWHOW "C01c").
+  const std::size_t chunks = HalfTokenFragmentBytes(batch, k) / 16;
+  HalfTokenFragmentsKernel<<<(chunks + 255) / 256, 256, 0, stream>>>(
+      static_cast<const uint4*>(x), static_cast<uint4*>(token_fragments),
+      batch, k / 16, k / 8, chunks);
   const auto launch =
       [&]<gufo::core::GgmlType Type, gufo::core::GgmlType UpType = Type>() {
         const auto tile = [&]<bool Full>() {
-          HalfPrefillGemmKernel<256, 256, 8, 4, Type, HalfEpilogue::kGateUp,
-                                Full, UpType>
-              <<<dim3((batch + 255) / 256, (m + 127) / 128), 1024, 0, stream>>>(
-                  gate_weights, static_cast<const short*>(x),
+          HalfPrefillGemmKernel<128, 256, 1, 8, Type, HalfEpilogue::kGateUp,
+                                Full, UpType, 0, 0, 4, true>
+              <<<dim3((batch + 255) / 256, (m + 63) / 64), 256, 0, stream>>>(
+                  gate_weights, static_cast<const short*>(token_fragments),
                   static_cast<float*>(y), batch, m, k, nullptr, up_weights);
         };
         if constexpr ((Type == gufo::core::GgmlType::kQ4_K ||
                        Type == gufo::core::GgmlType::kQ5_K) &&
                       (UpType == gufo::core::GgmlType::kQ4_K ||
                        UpType == gufo::core::GgmlType::kQ5_K)) {
-          if (m % 128 == 0 && batch % 256 == 0) {
+          if (m % 64 == 0 && batch % 256 == 0) {
             tile.template operator()<true>();
             return;
           }

@@ -8682,3 +8682,63 @@ Next step: add a fragment-major F16 activation layout to the plan, then
 the `HalfPrefillGemmKernel<128 weight rows, 256 tokens, WM 1, WN 8>`
 main loop. That loop holds token fragments in registers, double-buffers
 `s_a`, uses `SyncLds` and an unconditional clamped prefetch.
+
+### C01c register-token gate/up GEMM: ported for the paired SwiGLU projection only
+
+C01b's best line (tokens fragment-major in registers, weights alone through
+a double-buffered LDS stage, `SyncLds`) is now a `TokenFragments` instance
+of `HalfPrefillGemmKernel` (128 weight rows x 256 tokens, 1x8 waves, 8x2
+fragments/wave, K64 stage, real K-quant decode into LDS). The token operand
+comes from `HalfTokenFragmentsKernel`, a permute of the row-major FP16
+input into `[rows/16][k/16][2][16][8]` inside the launch, into a pass-scratch
+slot (`d_token_fragments`, `HalfTokenFragmentBytes(rows, hidden)`, ~20 MiB
+at 2048 rows). Simpler alternative not taken: producers (norm, SwiGLU
+epilogue) writing fragment-major, which would touch every consumer of the
+FP16 slot (LoRA terms, other GEMM instances) for 0.17 ms per 2048x5120
+input. Per-output K16 order and operand orientation are unchanged: every
+bench output below is bit-identical to the 256x256 instance.
+
+Standalone bench (build/c01c/bench.hip: random blocks with sane scales,
+production kernel vs instance, median of 6, permute timed separately; q27
+shapes, k 5120 gate/up m 17408 per matrix, HEAD 6d3a31856):
+
+| shape, 2048 rows | 256x256 LDS-fed | token fragments | permute | net |
+|---|---:|---:|---:|---:|
+| gate/up Q5_K | 19536 us 37.4 TF | 18012 us 40.5 TF | 176 us | +6.9 % |
+| gate/up IQ4_XS | 18904 us 38.6 TF | 17590 us 41.5 TF | 175 us | +6.0 % |
+| gate/up IQ4_XS/Q5_K | 20016 us 36.5 TF | 18812 us 38.8 TF | 173 us | +5.2 % |
+| gate/up Q6_K/Q5_K | 20473 us 35.7 TF | 19132 us 38.2 TF | 175 us | +5.7 % |
+| gate/up Q4_K | 18468 us 39.5 TF | 17331 us 42.1 TF | 174 us | +5.2 % |
+
+Net gain at 1000 rows +3.4..7.0 %, 512 rows +2.9..6.1 %, 64 rows -3..+2 %
+(weight-bound, noise; the FP16 prefill path starts at 1024 rows). Row groups
+of 8 vs 32 row tiles: within noise, 8 kept.
+
+Rejected:
+- Four-step token ring (C01b's): 256 VGPRs and 28-136 B scratch with the
+  decoders; IQ4_XS/Q5_K gate/up 27.1 TF (-35 %). Two-step ring: no spill.
+- Other projections (permute 0.17 ms per k 5120 input, 0.67 ms at k 17408),
+  ring 2 / ring 4 net: down Q5_K -10.8/-7.6 %, IQ4_XS -7.2/-9.9 %, Q6_K
+  -8.6/-3.1 % (the kernel itself is not faster at k 17408: 36.5-38.9 TF vs
+  37.9-38.9); qkv Q5_K -1.7/+1.7 %, Q4_K -0.5/+6.8 %; out Q5_K -1.3/-1.2 %;
+  z Q5_K +1.0/-2.0 %. Not ported: no stable gain after the permute.
+- Why decode holds it below C01b's 43 TF: the decoded instance runs 38-42 TF
+  against 43 TF with pre-decoded F16 weights; the register budget (8x2
+  accumulators = 128 VGPRs) leaves the decoder no room for a deeper ring.
+
+End to end (q27 UD-Q4_K_XL, `gufo bench -p 2048 -n 1 -r 2`, kvarn-k4v4,
+HEAD 6d3a31856 build vs candidate, alternated twice): pp2048 697.40 /
+693.32 -> 704.84 / 703.73 t/s (+1.1 % / +1.5 %), about the bench estimate
+(~55 gate/up launches x ~1.2 ms of a 2.9 s pass). Only q27-style dense
+Qwen GGUF models take the paired FP16 path; fng, q4 and c03 have no
+kGateUp launch in their pp2048 traces, and no other instance changed.
+Checks: q27 greedy (`--raw -t 0 -n 120`, two prompts of 1500-2000 tokens so
+the FP16 prefill path runs) AR repeated EQUAL and DFlash2 spec == AR EQUAL
+on both. qwen_q4kxl_quant_ops_test FP16 prefill cases (4097x1024 batch
+257, 1024x1024 batch 1025, the paired epilogue inside them) pass; its
+W8A8 "prefill GEMM" third-shape FAIL lines (worst relative error 3-7e-5
+vs 1e-6) are in code this change does not touch.
+
+The 256x256 paired instance is deleted; its mixed-pair-only tuning branches
+(Q4/Q5 header cache, IQ4 header cache for mixed pairs, IQ4_NL/IQ4_XS
+iglp_opt) went with it. `SupportsDualHalfGate` now requires k % 64.

@@ -694,9 +694,12 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
                                              batch * rows, nullptr);
     gufo::hip::LaunchFloatToFp16(d_activation.data(), d_expected.data(),
                                  batch * rows, nullptr);
+    DeviceBuffer<std::uint8_t> d_fragments(
+        gufo::hip::HalfTokenFragmentBytes(batch, kK));
     const bool paired = gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
         format.type, format.type, d_gate_weights.data(), d_weights.data(),
-        d_half_x.data(), d_up_storage.data(), batch, rows, kK, nullptr);
+        d_half_x.data(), d_up_storage.data(), batch, rows, kK,
+        d_fragments.data(), nullptr);
     const bool supported = format.type == gufo::core::GgmlType::kQ4_K ||
                            format.type == gufo::core::GgmlType::kQ5_K ||
                            format.type == gufo::core::GgmlType::kQ6_K ||
@@ -756,9 +759,11 @@ void TestFp16MixedPair(gufo::core::GgmlType gate_type,
                                            batch * rows, nullptr);
   gufo::hip::LaunchFloatToFp16(activation.data(), expected.data(), batch * rows,
                                nullptr);
+  DeviceBuffer<std::uint8_t> fragments(
+      gufo::hip::HalfTokenFragmentBytes(batch, kK));
   bool passed = gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
       gate_type, up_type, gate_weights.data(), up_weights.data(), half_x.data(),
-      output.data(), batch, rows, kK, nullptr);
+      output.data(), batch, rows, kK, fragments.data(), nullptr);
   std::vector<std::uint16_t> actual(batch * rows);
   HIP_CHECK(hipMemcpy(actual.data(), output.data(),
                       actual.size() * sizeof(std::uint16_t),

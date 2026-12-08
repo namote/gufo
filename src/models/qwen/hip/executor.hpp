@@ -325,6 +325,7 @@ struct QwenPassBindings {
   float *d_ffn_gate{}, *d_ffn_up{}, *d_ffn_act{}, *d_ffn_out{};
   float *d_ssm_qkv{}, *d_conv_out{}, *d_ssm_gate{}, *d_ssm_out{};
   void *d_scratch_bf16{}, *d_scratch_q8_act{};
+  void* d_token_fragments{};  // Fragment-major FP16 gate/up input.
   hip_bfloat16*
       d_weights_bf16{};  // Null in a session that leases packed weights.
 };

@@ -15,6 +15,7 @@
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/quant/exl3/dense_workspace.hpp"
 #include "src/families/decoder/workspace.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/projection_ops.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -498,6 +499,8 @@ void DeclarePassRows(families::decoder::Workspace& slots, QwenPassScratchSet& s,
   s.d_scratch_bf16 = slots.Bytes(CheckedMultiply(
       CheckedMultiply(rows, w.bf16_width), sizeof(hip_bfloat16)));
   s.d_scratch_q8_act = slots.Bytes(Q8ActivationBytes(rows, w.bf16_width));
+  s.d_token_fragments =
+      slots.Bytes(gufo::hip::HalfTokenFragmentBytes(rows, w.hidden), 16);
   if (weights)
     slots.Elements(s.d_weights_bf16, w.weight_elements);
 }

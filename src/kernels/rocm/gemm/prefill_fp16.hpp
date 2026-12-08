@@ -14,6 +14,12 @@ bool DispatchHalfWeights(core::GgmlType type, Launch launch) {
             ...);
   }.template operator()<kQ4_K, kQ5_K, kQ6_K, kIQ4_XS, Extra...>();
 }
+/// The paired gate/up kernel reads its input as fragment-major token tiles
+/// (HalfTokenFragmentBytes of workspace) in K64 stages: k % 64 == 0.
+inline constexpr std::size_t kHalfTokenFragmentK = 64;
+constexpr std::size_t HalfTokenFragmentBytes(std::size_t rows, std::size_t k) {
+  return (rows + 15) / 16 * 16 * k * 2;
+}
 template<class Launch>
 bool DispatchDualHalfGate(core::GgmlType gate_type, core::GgmlType up_type,
                           Launch launch) {
@@ -39,8 +45,10 @@ bool DispatchDualHalfGate(core::GgmlType gate_type, core::GgmlType up_type,
          pair.template operator()<kIQ4_NL, kQ5_K>() ||
          pair.template operator()<kQ5_K, kIQ4_NL>();
 }
-inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up) {
-  return DispatchDualHalfGate(gate, up,
+inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up,
+                                 std::size_t k) {
+  return k % kHalfTokenFragmentK == 0 &&
+         DispatchDualHalfGate(gate, up,
                               []<core::GgmlType, core::GgmlType...>() {});
 }
 }  // namespace gufo::hip
@@ -102,12 +110,14 @@ void LaunchBatchedQuantGEMMResidualFp16(core::GgmlType type,
                                         std::size_t m, std::size_t k,
                                         hipStream_t stream);
 // Qualified gate/up weight pairs share a kernel that emits FP16 SwiGLU
-// directly. Returns false without launching for other pairs.
+// directly. Returns false without launching for pairs or k that
+// SupportsDualHalfGate rejects. The input is first permuted into
+// `token_fragments` (HalfTokenFragmentBytes(batch, k), private to the stream).
 // All buffers are disjoint; the output may reuse the dead FP32 up allocation.
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     core::GgmlType gate_type, core::GgmlType up_type, const void* gate_weights,
     const void* up_weights, const void* input, void* output, std::size_t batch,
-    std::size_t m, std::size_t k, hipStream_t stream);
+    std::size_t m, std::size_t k, void* token_fragments, hipStream_t stream);
 /// SiLU(gate) * up, rotated, then rounded to FP16 [batch, k] (the half
 /// prefill ffn_down input).
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
