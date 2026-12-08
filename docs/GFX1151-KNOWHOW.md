@@ -8453,3 +8453,35 @@ the earlier 10v trace showed it at 130 µs with the side lane running,
 versus 3.3–3.5 µs serialized. The CPU route test covers both half-row
 producers and the existing order with a router without the F16 input
 contract. Speed and model quality with the new schedule await GPU checks.
+
+### 11m dense projection trace and K-loop comparison
+
+Reclassifying both supplied pp2048 passes by queue, symbol and preceding
+GDN launch gives 72 main-lane output projections at 1.635 → 1.955 ms.
+The base is the strided `DenseF16GEMMKernel<256,128,2,8,1,5,...>`; the
+`<256,128,1,4,2,2,...>` symbol also has grid 16×10 and serves the shared
+expert down projection. The 188 fused HC mix launches on the main lane
+average 0.510 → 0.591 ms. In both cases no side-lane kernel intersects
+those intervals in the supplied traces.
+
+- Output projection: both paths fetch one stage ahead and decode Q8_0 on
+  LDS commit. Base fetches whole Q8_0 blocks and consumes K64 between one
+  pair of workgroup barriers. `TiledGemm` fetches K8 strips with a scale
+  per strip, covers K32 with the same two barriers, and stores floats
+  directly. Base transposes through LDS for vector stores. The shorter
+  prefetch distance and doubled barrier count per K64 are distinct leads.
+- HC mix: the base uses a K32 stage with two workgroup barriers and
+  decodes whole Q8_0 blocks into LDS. The current kernel stages two K32
+  activation panels per barrier pair, with one-ahead K32 weight loads and
+  register decode/exchange between half waves. The mix epilogue has 15
+  workgroup barriers per 128-token tile, versus 16 in the base. More
+  barriers cannot account for this kernel's regression by count alone.
+
+Keep the 256×128 tile while qualifying a change. Capture matched
+base/candidate dispatches with rocprofiler 10.1, split ATT contraction
+and epilogue, and report cycles per K64 from load issue through the first
+dependent instruction. Collect `SQ_WAVE_CYCLES`, `SQ_WAVES`,
+`SQ_WAIT_BARRIER`, `SQ_WAIT_CNT_LGKM`, `SQ_WAIT_CNT_VMVS`,
+`SQ_INSTS_VALU`, `SQ_INSTS_LDS` and `LDSBankConflict`. These distinguish
+barrier and operand stalls from decode/exchange. Load/store instruction
+counts and L2/DRAM traffic can resolve raster or output-store effects.
