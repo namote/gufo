@@ -189,7 +189,7 @@ bool Executor::CombineCall::next_mixer() {
   // The combine, both projections, SiLU and the epilogue in one launch, with
   // the outputs and producer-written Q8_1 rows of the separate kernels.
   HcFusedMix mix{
-      m.down.data,
+      e.DecodeMixerDown(m).data,
       m.up.data,
       res,
       s.block_out,
@@ -283,8 +283,12 @@ void Executor::PrepareCombinePlans() {
       binding.batch_half_down =
           MixKernel(S::kBatchHalfDown, shape, &MixKernels::half_down);
     }
-    if (hc_fused_state_ && format_.fused_decode_kernels)
-      binding.fused = MixKernel(S::kFused, shape, &MixKernels::fused);
+    // The fused decode mixer reads the pair a decode pass reads (HcMix):
+    // the Q8_0 down copy where the format keeps one.
+    auto decode = shape;
+    decode.down = MixMatrix(DecodeMixerDown(m));
+    if (hc_fused_state_)
+      binding.fused = MixKernel(S::kFused, decode, &MixKernels::fused);
     if (!warm.empty() &&
         reinterpret_cast<std::uintptr_t>(warm.data) % 16 == 0) {
       binding.warm = warm.data;

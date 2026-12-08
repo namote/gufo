@@ -64,7 +64,21 @@ void CheckRows(std::span<const std::uint8_t> weights,
                              " exceeds F32 projection budget");
 }
 
+// Whether `got` is the half nearest to `v` or one of its neighbours (one
+// half ulp; both share the sign).
+inline bool WithinHalfUlp(__half got, float v) {
+  const __half want = __float2half(v);
+  std::uint16_t a = 0, b = 0;
+  std::memcpy(&a, &got, sizeof(a));
+  std::memcpy(&b, &want, sizeof(b));
+  if ((a & 0x7fff) == 0 && (b & 0x7fff) == 0)
+    return true;
+  return (a & 0x8000) == (b & 0x8000) && std::abs(int{a} - int{b}) <= 1;
+}
+
 // Check the active Q8_1 scale, sum and nearest code against the float row.
+// The stored d * sum may be one half ulp from the reference rounding: at a
+// round-to-even tie, the device's fast-math step lands on either neighbour.
 inline std::vector<float> CheckPacked(std::span<const float> values,
                                       std::span<const std::uint8_t> packed,
                                       std::size_t width, std::size_t stride,
@@ -86,7 +100,7 @@ inline std::vector<float> CheckPacked(std::span<const float> values,
       }
       const float step = peak / 127;
       if (__half2float(header[0]) != __half2float(__float2half(step)) ||
-          __half2float(header[1]) != __half2float(__float2half(sum * step)))
+          !WithinHalfUlp(header[1], sum * step))
         throw std::runtime_error("incorrect Q8_1 scale or sum");
       for (std::size_t j = 0; j < 32; ++j) {
         const auto code = static_cast<std::int8_t>(b[4 + j]);
