@@ -42,9 +42,9 @@ struct PackedRows {
     const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
     if constexpr (Format{} == Type::kQ8_0) {
-      w8a8::PackedRowDot<1>(static_cast<const Q8_0Block*>(w) + row * (k / 32),
-                            w8a8::PackedInput{x, stride}, token[0], 1, k / 32,
-                            sums[0]);
+      w8a8::PackedRowDot(static_cast<const Q8_0Block*>(w) + row * (k / 32),
+                         w8a8::PackedInput{x, stride}, token[0], 1, k / 32,
+                         sums[0]);
       return;
     }
     const auto offset = row * QuantRowBytes(type, k);
