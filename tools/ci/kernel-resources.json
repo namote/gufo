@@ -3,15 +3,17 @@
  "note": "Made from the release binary of gufo-runtime:latest (b722a61, Nix, ROCm 7.2.3, AMD clang 22). The kernels in this file use scratch by design. Make the file again only after you decide that a new allowance is correct: python3 tools/ci/check-kernel-resources.py result/bin/gufo --write-baseline tools/ci/kernel-resources.json --note TEXT. Re-based for ROCm 10.1/clang 24 on 2026-11-30 (FN-D): added the Flash-Next Q4_K draft-head quantizer (load time), the GGUF packed-QKV attention epilogue (private array, no spills; over budget at 4105c4b1 too), the DeepSeek Q2_K MMQ, the DFlash selector argument copy, the EmbeddingGemma 2 attention and the BF16 batch-24 GEMM; removed four rocPRIM onesweep names that no longer exist. FN-F item 7 (2026-12-01): added the Flash-Next Q8_0 -> Q4_K draft-head quantizer (load time only, once per model; its 256-value superblock arrays are private, 0 spilled VGPRs). Hot-path spills stay over budget until fixed (docs/GFX1151-KNOWHOW.md, FN-D). 2026-12-05: removed the DeepSeek V4 Flash kernels with the model.",
  "default_max_scratch": 0,
  "allow": {
-  "_ZN4gufo3hip12_GLOBAL__N_121HalfPrefillGemmKernelILi256ELi256ELi8ELi4ELNS_4core8GgmlTypeE12ELNS1_12HalfEpilogueE2ELb0ELS4_23ELi0ELi0ELi4EEEvPKvPKsPfiiiPKfS7_PKi": {
+  "_ZN4gufo3hip12_GLOBAL__N_121HalfPrefillGemmKernelILi256ELi256ELi8ELi4ELNS_4core8GgmlTypeE12ELNS1_12HalfEpilogueE2ELb0ELS4_23ELi0ELi0ELi4EEEvPKvPKsPfiiiPKfS7_PKijmm": {
    "max_scratch": 8,
    "note": "27B Q4_K gate / IQ4_XS up prefill: 1 spill left after dropping the cached IQ4_XS header (-1.7 to -2.8 %); the no-spill rebuild variant is 5-8 % slower; FN-F spill bench, docs/GFX1151-KNOWHOW.md 'Qwen3.8 27B over-budget spills' (build/fnf-spill/bench-20261130T165255Z.log)."
   },
-  "_ZN4gufo3hip4ggml10RequantizeINS1_8Q8BlocksENS_6models8qwen4exp3q4k5BlockENS5_4rocm12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
-   "max_scratch": 2320
+  "_ZN4gufo3hip4ggml10RequantizeINS1_8Q8BlocksENS1_3q4k5BlockENS1_12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
+   "max_scratch": 2320,
+   "note": "Load-only Q8_0 draft-head requantization. Per-thread block encoding arrays, zero VGPR spills."
   },
-  "_ZN4gufo3hip4ggml10RequantizeINS1_12ColumnBlocksENS_6models8qwen4exp3q4k5BlockENS5_4rocm12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
-   "max_scratch": 1296
+  "_ZN4gufo3hip4ggml10RequantizeINS1_12ColumnBlocksENS1_3q4k5BlockENS1_12_GLOBAL__N_18EncodeQ4EEEvT_PT0_mT1_": {
+   "max_scratch": 1296,
+   "note": "Load-only EXL3 draft-head requantization. Per-thread block encoding arrays, zero VGPR spills."
   }
  }
 }

@@ -158,6 +158,8 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
                ++local_token) {
             sums[r][token_base + local_token] +=
                 scale[r] * block_dots[r][local_token];
+            if constexpr (Batch == 16 && HardwareWaveSize == 64)
+              asm volatile("" : "+v"(sums[r][token_base + local_token]));
           }
         }
       }

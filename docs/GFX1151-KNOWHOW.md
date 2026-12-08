@@ -8785,3 +8785,45 @@ VGPR). Hoisting decay_weights[h]/time_bias[h] (reloaded and waited every
 window) out of the token loop: bench alternating with 11t, GGUF pp2048
 1,878/1,874 → 1,882/1,878 (+0.2%), c03 1,421/1,419 → 1,414/1,414 (−0.4%),
 tg equal. Net loss on the main model; reverted.
+
+### 11w CPU kernel resource audit (2026-12-08)
+
+Pinned ROCm 10.1/gfx1151 code-object inspection in `build/merge`, from
+`a1e0cb7c1` to the 11w candidate. The linked binary went from 3,278 to
+3,271 kernels and from 41 to 3 with private scratch. All three retain their
+previous limits. This audit measures compiler resources; GPU quality and
+speed measurements are pending.
+
+| Affected instances | Previous private scratch | Candidate |
+|---|---:|---:|
+| Wave64 exact KQuant, six width-16 instances | 28–1,048 B | 0 B |
+| Wave64 exact Q8_0, fourteen width-16 instances | 64–936 B | 0 B |
+| Wave32 blocked W(K)A8, five 128×128 instances | 148–652 B | 0 B |
+| DeltaNet resident state, eight output instances | 368–636 B | 0 B |
+| Softmax top-k and top-k with tiles, capacity 1,024 | 144 B each | 0 B |
+| Sigmoid top-k and fused sigmoid router, seven instances | 0–144 B | Removed |
+
+The exact GEMMs pin the running sums after each contribution. The blocked
+WMMA keeps one wave32 K block live at a time. Disabling unrolling for every
+wave32 format introduced 108 B scratch in Q6_K, so its two-block unroll stays.
+The router's selection bitmap replaces dynamic writes to per-lane rank.
+The bitmap alone left 8 B at capacity 1,024. Inlining the selector removed
+its callee-save scratch store/load. `git grep -n -E
+'\b(ProjectSigmoidTopK|SigmoidTopK)\b' a1e0cb7c1 -- src tests tools` finds only
+two definitions and two declarations. The current tree has zero matches.
+
+For DeltaNet the compile-time launch geometry alone left 16 instances using
+up to 420 B. Pinning the correction left nine (up to 588 B). Direct row stores
+left nine (up to 244 B) and discarded the existing coalesced store pattern.
+Keeping the coalesced stores and pinning the dot left six (up to 128 B).
+Overwriting the old resident values with their explicitly rounded decay during
+prediction, then reading them during correction, leaves no private scratch or
+VGPR spills in any recurrence instance. Two generic diverging FP32 output
+instances retain two SGPR spills each, down from 13 each, with zero private
+scratch. Generic BF16 output uses 69–73 VGPRs (was 49–53) and zero SGPR
+spills (was 5–9).
+
+The 2,320/1,296 B Q4_K draft-head encoders use load-time arrays with zero
+spilled VGPRs. The 8 B Q4_K/IQ4_XS gate-up exception retains one spill and
+the prior FN-F evidence (the zero-spill variant took 5.3–7.7% longer).
+The baseline records their current symbols at the same byte ceilings.

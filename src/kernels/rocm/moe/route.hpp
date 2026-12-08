@@ -12,14 +12,6 @@ namespace gufo::hip::moe {
 
 using gemm::WeightType;
 hipError_t PrepareRouterModule();
-void ProjectSigmoidTopK(WeightType type, const void* bank, const float* input,
-                        float* logits, const float* bias, int* ids,
-                        float* weights, unsigned rows, unsigned experts,
-                        unsigned k, unsigned used, float scale,
-                        unsigned* counters, hipStream_t stream);
-void SigmoidTopK(const float* logits, const float* bias, int* ids,
-                 float* weights, unsigned rows, unsigned experts, unsigned used,
-                 float scale, hipStream_t stream);
 
 using RouterFusedLaunch = void (*)(const void*, const float*, float*,
                                    std::uint32_t, std::uint32_t, std::uint32_t,

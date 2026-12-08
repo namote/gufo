@@ -254,6 +254,8 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
                       __fmul_rn(decoded[r].scale, dots[r][local_token]);
                   sums[phase][r][token] += contribution;
                 }
+                if constexpr (Batch == 16 && HardwareWaveSize == 64)
+                  asm volatile("" : "+v"(sums[phase][r][token]));
               }
             }
           }

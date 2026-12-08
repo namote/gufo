@@ -62,6 +62,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
   }
   // BF16 keeps its per-token storage transitions (the rejected #138 route).
 
+  constexpr unsigned threads = Resident ? 128 : 256;
   const std::uint32_t key_dim = Resident ? 128 : key_dimension;
   const std::uint32_t val_dim = Resident ? 128 : value_dimension;
   const std::uint32_t h = blockIdx.x;
@@ -69,6 +70,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
     return;
 
   const std::size_t tid = threadIdx.x;
+  __builtin_assume(tid < threads);
   // The vector path stages one wave's four-wide loads. Wider or unaligned
   // heads stream normalized operands directly from their packed row.
   const bool vector_tile =
@@ -157,7 +159,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
 
     float local_k_sq = 0.0F;
     float local_q_sq = 0.0F;
-    for (unsigned c = tid; c < key_dim; c += blockDim.x) {
+    for (unsigned c = tid; c < key_dim; c += threads) {
       const float k = k_h[c];
       local_k_sq += k * k;
       if (vector_tile)
@@ -187,7 +189,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
     // broadcast barrier without changing the normalization arithmetic.
     if (Resident || tid == 0) {
       float k_sq = 0.0F, q_sq = 0.0F;
-      const std::size_t num_warps = Resident ? 4 : blockDim.x >> 5u;
+      constexpr unsigned num_warps = threads / 32;
       for (std::size_t w = 0; w < num_warps; ++w) {
         k_sq += s_warp_k[w];
         if constexpr (WriteOutput)
@@ -220,7 +222,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
     __syncthreads();
 
     // 3. Associative retrieval & state update with vectorized float4
-    for (std::size_t j = tid; j < val_dim; j += blockDim.x) {
+    for (std::size_t j = tid; j < val_dim; j += threads) {
       StateT* s_row = s_matrix + (j * key_dim);
       // Only the first row of a diverging pass reads the pinned tile; later
       // rows read what this launch stored.
@@ -263,13 +265,15 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
         else
           st = detail::LoadRecurrentState4(s_row_in, vi);
         const float4 kv = k4[vi];
-        u_j += rule.Dot(rule.DecayState(st), kv);
+        st = rule.DecayState(st);
         if constexpr (Resident) {
-          // Bound shared-memory load hoisting so the 128 state values remain
-          // in registers. This compiler barrier emits no GPU instruction.
-          if (vi % 4 == 3)
-            asm volatile("" ::: "memory");
+          asm volatile(""
+                       : "+v"(st.x), "+v"(st.y), "+v"(st.z), "+v"(st.w)
+                       :
+                       : "memory");
+          resident[vi] = st;
         }
+        u_j += rule.Dot(st, kv);
       }
       const float d_j = rule.Gain(rule.Error(v_h[j], u_j));
 
@@ -280,22 +284,22 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
         if constexpr (Resident)
           st = resident[vi];
         else
-          st = detail::LoadRecurrentState4(s_row_in, vi);
+          st = rule.DecayState(detail::LoadRecurrentState4(s_row_in, vi));
         const float4 kv = k4[vi];
         const float4 qv = WriteOutput ? q4[vi] : float4{};
-        st = rule.Correct(rule.DecayState(st), kv, d_j);
-        if constexpr (Resident)
+        st = rule.Correct(st, kv, d_j);
+        if constexpr (Resident) {
+          asm volatile(""
+                       : "+v"(st.x), "+v"(st.y), "+v"(st.z), "+v"(st.w)
+                       :
+                       : "memory");
           resident[vi] = st;
-        else
+        } else
           detail::StoreRecurrentState4(s_row, vi, st);
         if constexpr (WriteOutput)
           o_j += rule.Dot(st, qv);
-        if constexpr (Resident) {
-          // Bound shared-memory load hoisting so the 128 state values remain
-          // in registers. This compiler barrier emits no GPU instruction.
-          if (vi % 4 == 3)
-            asm volatile("" ::: "memory");
-        }
+        if constexpr (Resident && WriteOutput)
+          asm volatile("" : "+v"(o_j) : : "memory");
       }
       if constexpr (WriteOutput)
         o_h[j] = o_j;
@@ -309,7 +313,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
 
     // 4. Per-head RMSNorm on o_h with warp reductions
     float val_sq = 0.0F;
-    for (unsigned j = tid; j < val_dim; j += blockDim.x)
+    for (unsigned j = tid; j < val_dim; j += threads)
       val_sq += o_h[j] * o_h[j];
     for (int off = 16; off > 0; off >>= 1) {
       val_sq += __shfl_xor(val_sq, off);
@@ -322,7 +326,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
     float rms = 0.0F;
     if (Resident || tid == 0) {
       float total_sq = 0.0F;
-      const std::size_t num_warps = Resident ? 4 : blockDim.x >> 5u;
+      constexpr unsigned num_warps = threads / 32;
       for (std::size_t w = 0; w < num_warps; ++w) {
         total_sq += s_val_warp[w];
       }
@@ -336,7 +340,7 @@ __launch_bounds__(Resident ? 128 : 256, 1) __global__
       rms = s_norm[0];
     }
 
-    for (unsigned j = tid; j < val_dim; j += blockDim.x) {
+    for (unsigned j = tid; j < val_dim; j += threads) {
       const float w = (ssm_norm != nullptr) ? ssm_norm[j] : 1.0F;
       float val = o_h[j] * rms * w;
       if (row_gate != nullptr) {

@@ -12,33 +12,28 @@ namespace gufo::hip::moe {
 namespace {
 using namespace gufo::hip::attention;
 
-// Bias affects ranking, never the selected expert's contribution. Softmax
-// probabilities are normalized across all experts before breaking rounded ties.
-template<bool Sigmoid, unsigned Capacity>
-__device__ void Select(const float* logits, unsigned stride, int* ids,
-                       float* weights, unsigned experts, unsigned used,
-                       unsigned token, const float* bias, float scale) {
+// Normalize probabilities across all experts before breaking rounded ties.
+template<unsigned Capacity>
+__device__ __forceinline__ void Select(const float* logits, unsigned stride,
+                                       int* ids, float* weights,
+                                       unsigned experts, unsigned used,
+                                       unsigned token) {
   __shared__ float scratch[32];
   __shared__ float scores[Capacity];
   const float* row = logits + std::size_t(token) * stride;
-  if constexpr (Sigmoid) {
-    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
-      scores[e] = SigmoidF(row[e]);
-  } else {
-    float mx = -INFINITY;
-    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
-      mx = fmaxf(mx, row[e]);
-    mx = BlockMax(mx, scratch);
-    __syncthreads();
-    float sum = 0;
-    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
-      scores[e] = __expf(row[e] - mx);
-      sum += scores[e];
-    }
-    const float total = BlockSum(sum, scratch);
-    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
-      scores[e] /= total;
+  float mx = -INFINITY;
+  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
+    mx = fmaxf(mx, row[e]);
+  mx = BlockMax(mx, scratch);
+  __syncthreads();
+  float exp_sum = 0;
+  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
+    scores[e] = __expf(row[e] - mx);
+    exp_sum += scores[e];
   }
+  const float total = BlockSum(exp_sum, scratch);
+  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
+    scores[e] /= total;
   __syncthreads();
   if (threadIdx.x >= 32)
     return;
@@ -46,9 +41,8 @@ __device__ void Select(const float* logits, unsigned stride, int* ids,
   float rank[Capacity / 32];
 #pragma unroll
   for (unsigned j = 0; j < Capacity / 32; ++j) {
-    unsigned e = lane + 32 * j;
-    rank[j] =
-        e < experts ? scores[e] + (Sigmoid && bias ? bias[e] : 0.f) : -INFINITY;
+    const unsigned e = lane + 32 * j;
+    rank[j] = e < experts ? scores[e] : -INFINITY;
   }
   const auto base = std::size_t(token) * used;
   float sum = 0.f;
@@ -60,7 +54,7 @@ __device__ void Select(const float* logits, unsigned stride, int* ids,
     for (unsigned j = 0; j < Capacity / 32; ++j) {
       unsigned e = lane + 32 * j;
       float r = rank[j];
-      if (e < experts && r > best) {
+      if (e < experts && !(selected & (1u << j)) && r > best) {
         best = r;
         id = e;
       }
@@ -93,66 +87,19 @@ __device__ void Select(const float* logits, unsigned stride, int* ids,
       ids[base + s] = int(id);
     if (lane == s % 32)
       weights[base + s] = weight;
-    if (lane == id % 32) {
-      rank[id / 32] = -INFINITY;
+    if (lane == id % 32)
       selected |= 1u << (id / 32);
-    }
     sum += weight;
   }
-  const float denom = Sigmoid ? sum + 1e-20f : fmaxf(sum, 6.103515625e-5f);
+  const float denom = fmaxf(sum, 6.103515625e-5f);
   for (unsigned s = lane; s < used; s += 32)
-    weights[base + s] = (weights[base + s] / denom) * scale;
+    weights[base + s] = weights[base + s] / denom;
 }
-template<bool Sigmoid, unsigned Capacity>
+template<unsigned Capacity>
 __global__ void RouterTopKKernel(const float* logits, unsigned stride, int* ids,
                                  float* weights, unsigned experts,
-                                 unsigned used, const float* bias,
-                                 float scale) {
-  if constexpr (Capacity)
-    Select<Sigmoid, Capacity>(logits, stride, ids, weights, experts, used,
-                              blockIdx.x, bias, scale);
-  else {
-    const unsigned lane = threadIdx.x;
-    const float* row = logits + size_t(blockIdx.x) * stride;
-    ids += size_t(blockIdx.x) * used;
-    weights += size_t(blockIdx.x) * used;
-    float sum = 0;
-    for (unsigned slot = 0; slot < used; ++slot) {
-      unsigned id = ~0u;
-      float best = -INFINITY;
-      for (unsigned e = lane; e < experts; e += 32) {
-        bool chosen = false;
-        for (unsigned s = 0; s < slot; ++s)
-          chosen |= ids[s] == int(e);
-        if (chosen)
-          continue;
-        float r = SigmoidF(row[e]) + (bias ? bias[e] : 0.f);
-        if (isnan(r))
-          r = -INFINITY;
-        if (r > best || (r == best && e < id)) {
-          id = e;
-          best = r;
-        }
-      }
-      for (int d = 16; d; d >>= 1) {
-        const float v = XorLane(best, d);
-        const unsigned i = XorLane(id, d);
-        if (v > best || (v == best && i < id)) {
-          best = v;
-          id = i;
-        }
-      }
-      const float value = best == -INFINITY ? 0.f : SigmoidF(row[id]);
-      if (lane == slot % 32) {
-        ids[slot] = id;
-        weights[slot] = value;
-      }
-      sum += value;
-      __syncthreads();
-    }
-    for (unsigned s = lane; s < used; s += 32)
-      weights[s] = scale * weights[s] / (sum + 1e-20f);
-  }
+                                 unsigned used) {
+  Select<Capacity>(logits, stride, ids, weights, experts, used, blockIdx.x);
 }
 
 /// Counters of RouterFusedKernel, zero between launches.
@@ -161,56 +108,29 @@ struct RouterFusedState {
   unsigned exited;  ///< selection blocks finished
 };
 
-template<WeightType type, unsigned tokens, unsigned MaxExperts,
-         bool Sigmoid = false>
+template<WeightType type, unsigned tokens>
 __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
                            unsigned m, unsigned k, int* ids, float* weights,
-                           unsigned experts, unsigned used, void* state,
-                           const float* bias, float scale) {
+                           unsigned experts, unsigned used, void* state) {
   constexpr unsigned rows_per_block = kThreads / 32;
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
-  const unsigned token = Sigmoid ? blockIdx.y : 0;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
-  if (row < m && (Sigmoid || blockIdx.x < blocks))
-    ProjectRow<type, tokens, Sigmoid ? 2 : 4, Sigmoid ? 8 : 4>(
-        w, x + size_t(token) * k, logits + size_t(token) * m, m, k, row,
-        threadIdx.x % 32);
-  if constexpr (Sigmoid) {
-    __shared__ bool last;
-    auto* counter = static_cast<unsigned*>(state) + token;
-    __threadfence();
-    __syncthreads();
-    if (!threadIdx.x)
-      last = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL,
-                                    __HIP_MEMORY_SCOPE_AGENT) +
-                 1 ==
-             blocks;
-    __syncthreads();
-    if (!last)
-      return;
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    Select<true, MaxExperts>(logits, m, ids, weights, experts, used, token,
-                             bias, scale);
-    __syncthreads();
-    if (!threadIdx.x)
-      FusedClear(counter);
-  } else {
-    auto* st = static_cast<RouterFusedState*>(state);
-    if (blockIdx.x < blocks) {
-      FusedDone(&st->done);
-      return;
-    }
-    FusedWait(&st->done, blocks);
-    Select<false, MaxExperts>(logits, m, ids, weights, experts, used,
-                              blockIdx.x - blocks, nullptr, 1.f);
-    __syncthreads();
-    if (!threadIdx.x &&
-        __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
-                               __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
-      FusedClear(&st->done);
-      FusedClear(&st->exited);
-    }
+  if (row < m && blockIdx.x < blocks)
+    ProjectRow<type, tokens, 4, 4>(w, x, logits, m, k, row, threadIdx.x % 32);
+  auto* st = static_cast<RouterFusedState*>(state);
+  if (blockIdx.x < blocks) {
+    FusedDone(&st->done);
+    return;
+  }
+  FusedWait(&st->done, blocks);
+  Select<512>(logits, m, ids, weights, experts, used, blockIdx.x - blocks);
+  __syncthreads();
+  if (!threadIdx.x &&
+      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
+    FusedClear(&st->done);
+    FusedClear(&st->exited);
   }
 }
 template<WeightType type>
@@ -222,9 +142,9 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
   constexpr unsigned rows = kThreads / 32;
   const dim3 grid((m + rows - 1) / rows + tokens);
   const auto launch = [&]<unsigned N>() {
-    hipLaunchKernelGGL((RouterFusedKernel<type, N, 512>), grid, dim3(kThreads),
-                       0, stream, w, x, logits, m, k, ids, weights, n_experts,
-                       top_k, state, nullptr, 1.f);
+    hipLaunchKernelGGL((RouterFusedKernel<type, N>), grid, dim3(kThreads), 0,
+                       stream, w, x, logits, m, k, ids, weights, n_experts,
+                       top_k, state);
   };
   switch (tokens) {
 #define GUFO_ROUTER_FUSED(n) \
@@ -257,8 +177,7 @@ __global__ void RouterTopKTilesKernel(const float* logits, std::uint32_t stride,
                                       std::uint32_t* tile_count,
                                       std::uint32_t* arrivals,
                                       std::uint32_t tile_rows) {
-  Select<false, MaxExperts>(logits, stride, ids, weights, n_experts, k,
-                            blockIdx.x, nullptr, 1.0f);
+  Select<MaxExperts>(logits, stride, ids, weights, n_experts, k, blockIdx.x);
   if (threadIdx.x >= 32)
     return;
   // Publish the IDs before arrival. The last block resets the counter.
@@ -309,13 +228,11 @@ void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 std::uint32_t k, hipStream_t stream) {
   CheckRouterTopK(n_experts, k);
   if (n_experts <= 512) {
-    hipLaunchKernelGGL((RouterTopKKernel<false, 512>), dim3(n_tokens),
-                       dim3(kThreads), 0, stream, logits, stride, ids, weights,
-                       n_experts, k, nullptr, 1.f);
+    hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
+                       0, stream, logits, stride, ids, weights, n_experts, k);
   } else {
-    hipLaunchKernelGGL((RouterTopKKernel<false, 1024>), dim3(n_tokens),
-                       dim3(kThreads), 0, stream, logits, stride, ids, weights,
-                       n_experts, k, nullptr, 1.f);
+    hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
+                       0, stream, logits, stride, ids, weights, n_experts, k);
   }
 }
 
@@ -382,52 +299,6 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
     throw std::runtime_error(hipGetErrorString(status));
 }
 
-void ProjectSigmoidTopK(WeightType type, const void* w, const float* x,
-                        float* logits, const float* bias, int* ids,
-                        float* weights, unsigned rows, unsigned experts,
-                        unsigned k, unsigned used, float scale,
-                        unsigned* counters, hipStream_t stream) {
-  if (!rows)
-    return;
-  if (!experts || experts > 1024 || !used || used > experts || !k)
-    throw std::invalid_argument("invalid fused sigmoid router shape");
-  auto run = [&]<WeightType T>() {
-    auto launch = [&]<unsigned Max>() {
-      RouterFusedKernel<T, 1, Max, true>
-          <<<dim3((experts + 7) / 8, rows), kThreads, 0, stream>>>(
-              w, x, logits, experts, k, ids, weights, experts, used, counters,
-              bias, scale);
-    };
-    if (experts <= 128)
-      launch.template operator()<128>();
-    else
-      launch.template operator()<1024>();
-  };
-  if (type == WeightType::kBF16)
-    run.template operator()<WeightType::kBF16>();
-  else if (type == WeightType::kF32)
-    run.template operator()<WeightType::kF32>();
-  else
-    throw std::invalid_argument("unsupported sigmoid router bank");
-}
-void SigmoidTopK(const float* logits, const float* bias, int* ids,
-                 float* weights, unsigned rows, unsigned experts, unsigned used,
-                 float scale, hipStream_t stream) {
-  if (!rows)
-    return;
-  if (!experts || !used || used > experts)
-    throw std::invalid_argument("invalid sigmoid expert router shape");
-  if (experts <= 128)
-    RouterTopKKernel<true, 128><<<rows, kThreads, 0, stream>>>(
-        logits, experts, ids, weights, experts, used, bias, scale);
-  else if (experts <= 1024)
-    RouterTopKKernel<true, 1024><<<rows, kThreads, 0, stream>>>(
-        logits, experts, ids, weights, experts, used, bias, scale);
-  else
-    RouterTopKKernel<true, 0><<<rows, 32, 0, stream>>>(
-        logits, experts, ids, weights, experts, used, bias, scale);
-}
-
 void MoeEpilogue(const float* x, const float* weights, const float* shared,
                  const float* gate, unsigned pitch, float* out, unsigned rows,
                  unsigned used, unsigned dim, hipStream_t stream) {
@@ -467,6 +338,6 @@ void MoeEpilogueVec4F16(const __half* x, const float* weights,
 hipError_t PrepareRouterModule() {
   hipFuncAttributes a{};
   return hipFuncGetAttributes(
-      &a, reinterpret_cast<const void*>(RouterTopKKernel<false, 512>));
+      &a, reinterpret_cast<const void*>(RouterTopKKernel<512>));
 }
 }  // namespace gufo::hip::moe
