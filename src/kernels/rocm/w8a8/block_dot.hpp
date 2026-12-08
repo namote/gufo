@@ -33,11 +33,14 @@ struct Q8HalfStrip {
   // A whole VGPR per scale avoids merging half-registers after the load.
   std::uint32_t scale_bits;
 
-  __device__ static Q8HalfStrip Fetch(const Q8_0Block& block, unsigned offset) {
+  __device__ static Q8HalfStrip Fetch(const std::int8_t* qs, __half scale) {
     Q8HalfStrip raw;
-    __builtin_memcpy(&raw.codes, block.qs + offset, sizeof(codes));
-    raw.scale_bits = __builtin_bit_cast(std::uint16_t, block.d);
+    __builtin_memcpy(&raw.codes, qs, sizeof(codes));
+    raw.scale_bits = __builtin_bit_cast(std::uint16_t, scale);
     return raw;
+  }
+  __device__ static Q8HalfStrip Fetch(const Q8_0Block& block, unsigned offset) {
+    return Fetch(block.qs + offset, block.d);
   }
   __device__ Halves Decode() const {
     const auto scale = __half2half2(__ushort_as_half(scale_bits));

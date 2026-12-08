@@ -7888,3 +7888,39 @@ build (base / fm / 11d): GGUF pp2048 1,909 / 1,809 / 1,823, tg128 31.71 /
 30.73 / 31.06; EXL3 pp2048 1,437 / 1,399 / 1,407, tg128 29.75 / 30.13 /
 30.56. Quality vs 1700ab736 top-20 KL mean: c03 0.0019, GGUF 0.0026.
 The routed extent variant (VGPR 155 → 183) was rejected before timing.
+
+### 11e fused HC singleton operand reuse (compile screen)
+
+Pinned gfx1151 Clang 24 against `4e21f3b9a`. The shared raw Q8 strip
+serves up weights and packed activations. Each singleton mix wave reads
+its first packed activation strip after publication and shares it
+across its 16 output rows. The up-weight prefetch still issues raw
+loads ahead of the inject reads. The control rereads the first strip
+at each dot. The 360 B dynamic allocation and 648 B static LDS stay
+the same. Static resources and sites for HcMixQ8FusedKernel<1>:
+
+| Candidate | Code B | Global loads | LDS ops | vmcnt | vmcnt(0) | VGPR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 14,664 | 129 | 121 | 126 | 57 | 117 |
+| Shared strip and singleton cache | 15,228 | 131 | 100 | 123 | 58 | 117 |
+
+Both have zero spills and scratch. Base 1700ab736 has 204 global
+loads, 40 LDS operations and 84 vector waits with four lanes per K32
+and low-rank operands staged outside the up-row loop. Reusing the
+first strip for all widths raised eight-token VGPR 151 → 190, so reuse
+is bound at the singleton call. Keeping separate raw strip formats
+gave 120 vector waits and 100 LDS sites on the singleton. Clamping
+inactive weight lanes gave 124 waits and 100 LDS sites and issued
+redundant reads. Those candidates were discarded. The shared strip
+version keeps the eight-token VGPR at 151 and LDS sites at 252, with
+69 → 78 waits and 43 → 43 full waits. The wide wait-site regression
+and the extra singleton full wait are open device timing checks. The
+packed SplitQ8Gemm control retains 59 VGPR, 25 SGPR and zero scratch.
+
+The CPU dot agrees exactly with independent F32 on six K32 extents
+from 1 to 33, including the partial first strip, padded stride and
+multi-token controls. Estimated saving 2 ms GGUF pp2048 against
+163.7 ms at the control (146.9 ms at 1700ab736). The prior 336 → 354 ms
+P16/N64 trial combined reuse with an inject-dot reorder and a float
+scale payload. This candidate holds inject order and limits reuse to
+the singleton. Device speed and model quality are pending.

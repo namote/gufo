@@ -7,34 +7,25 @@
 #include "src/kernels/rocm/w8a8/row_q8.hpp"
 
 namespace gufo::hip::w8a8 {
+using PackedStrip = Q8HalfStrip<16>;
+
 struct PackedInput {
   const Q8_1Block* rows;
   std::size_t stride;
   static constexpr bool kHalfScales = false;
   __device__ int planes() const { return 1; }
+  __device__ PackedStrip Fetch(unsigned t, unsigned b, unsigned half) const {
+    const auto& block = rows[std::size_t{t} * stride + b];
+    return PackedStrip::Fetch(block.qs + half * 16, __low2half(block.ds));
+  }
   __device__ Words Codes(int, unsigned t, unsigned b, int,
                          unsigned half) const {
-    Words words;
-    __builtin_memcpy(&words, rows[std::size_t{t} * stride + b].qs + half * 16,
-                     sizeof(words));
-    return words;
+    return __builtin_bit_cast(Words, Fetch(t, b, half).codes);
   }
   __device__ float Scale(int, unsigned t, unsigned b, int, unsigned) const {
-    return __half2float(__low2half(rows[std::size_t{t} * stride + b].ds));
+    return __low2float(rows[std::size_t{t} * stride + b].ds);
   }
 };
-
-struct PackedWeight {
-  Words codes;
-  std::uint32_t scale_bits;
-};
-
-__device__ __forceinline__ PackedWeight
-FetchPackedWeight(const Q8_0Block& block, unsigned half) {
-  PackedWeight weight{{}, __half_as_ushort(block.d)};
-  __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
-  return weight;
-}
 
 __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   int dot = 0;
@@ -46,39 +37,44 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
 
 // A wave streams one Q8_0 row against several Q8_1 inputs. Two lanes
 // own a K32 block and each reads a contiguous strip of sixteen codes.
+// A singleton can reuse its first activation strip across output rows.
 template<unsigned Tokens>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
     unsigned active, unsigned blocks, float (&sums)[Tokens],
-    const PackedWeight* prefetched = nullptr) {
+    const PackedStrip* prefetched = nullptr,
+    const PackedStrip* first_input = nullptr) {
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
 #pragma unroll
   for (unsigned t = 0; t < Tokens; ++t)
     sums[t] = 0;
-  const auto accumulate = [&](unsigned b, const PackedWeight& weight) {
+  const auto accumulate = [&](unsigned b, PackedStrip weight,
+                              const PackedStrip* cached) {
 #pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t) {
-      if (t >= active)
-        break;
-      const auto q = input.Codes(0, first + t, b, 0, half);
-      const float dx = input.Scale(0, first + t, b, 0, 0);
+    for (unsigned t = 0; t < Tokens && t < active; ++t) {
+      const auto q = cached ? __builtin_bit_cast(Words, cached->codes)
+                            : input.Codes(0, first + t, b, 0, half);
+      const float dx = cached
+                           ? __half2float(__ushort_as_half(cached->scale_bits))
+                           : input.Scale(0, first + t, b, 0, 0);
       sums[t] += (__half2float(__ushort_as_half(weight.scale_bits)) * dx) *
-                 PackedDot16(weight.codes, q);
+                 PackedDot16(__builtin_bit_cast(Words, weight.codes), q);
     }
   };
   unsigned b = lane / 2;
-  if (prefetched && b < blocks)
-    accumulate(b, *prefetched);
-#pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
-  for (b += prefetched ? 16 : 0; b < blocks; b += 16)
-    accumulate(b, FetchPackedWeight(weights[b], half));
-#pragma unroll
-  for (unsigned t = 0; t < Tokens; ++t) {
-    if (t >= active)
-      break;
-    for (int d = 16; d; d /= 2)
-      sums[t] += XorLane(sums[t], d);
+  if ((prefetched || first_input) && b < blocks) {
+    auto weight =
+        prefetched ? *prefetched : PackedStrip::Fetch(weights[b], half * 16);
+    if (prefetched)
+      asm volatile("" : "+v"(weight.scale_bits));
+    accumulate(b, weight, first_input);
   }
+#pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
+  for (b += prefetched || first_input ? 16 : 0; b < blocks; b += 16)
+    accumulate(b, PackedStrip::Fetch(weights[b], half * 16), nullptr);
+#pragma unroll
+  for (unsigned t = 0; t < Tokens && t < active; ++t)
+    sums[t] = WaveSum(sums[t]);
 }
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
