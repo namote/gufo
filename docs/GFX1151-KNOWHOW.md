@@ -7742,3 +7742,14 @@ and quality against the parent and production `1700ab736` remain pending.
   these shapes, so the remaining ~90 ms is not chased further for now.
 - Shorter prefill convolution sigmoid (cc9108563): EXL3 GDN 172 → 169 ms.
   Kept.
+
+### EXL3 dense prefill: unpack weights once to F16 (rejected)
+
+65a307d94 decoded each dense trellis matrix once to F16 scratch (≥ 257
+tokens), then ran the shared F16 HalfPrefill <128,64,4,2>. Serial pp2048:
+new DequantKernel 352 ms, HalfPrefillGemm 2,007 → 2,190 ms (F16 GEMM on 4x
+the weight bytes is slower than the fused trellis tiles), busy 4,209 →
+4,755 ms. Bench c03 pp2048 1,403 → 1,196-1,204 (base 1,437-1,440); tg128
+unchanged. Reverted. The fused 256x256 trellis tile re-decodes per token
+tile but is not decode-bound: even with a free unpack the F16 GEMM alone
+loses ~180 ms.
