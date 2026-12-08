@@ -39,9 +39,10 @@ __device__ __forceinline__ T XorLane(T v, int offset) {
   return __builtin_bit_cast(T, XorLane(__builtin_bit_cast(int, v), offset));
 }
 
+template<int Width = 32>
 __device__ __forceinline__ float WaveSum(float sum) {
 #pragma unroll
-  for (int step = 16; step; step >>= 1)
+  for (int step = Width / 2; step; step >>= 1)
     sum += XorLane(sum, step);
   return sum;
 }

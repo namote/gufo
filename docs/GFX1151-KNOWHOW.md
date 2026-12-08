@@ -9036,3 +9036,21 @@ does not establish whether insufficient parallelism was the cause.
 The 11z split implies up to 0.34 tok/s (about 357 µs/token) of AR recovery.
 The measured four-row verification shape retains the eight-row strip.
 Runtime speed and model equality for the new selection are pending.
+
+### 12a packed Q8 singleton code generation
+
+The saved 11y and 11z gfx1151 objects show that width-one plain Q8
+changed from 31 to 21 VGPRs. The 36-to-62 change belongs to width eight.
+The shared dot now accumulates the singleton directly into its result,
+keeps the half scale bits until use, and reduces the whole wave. The
+singleton SwiGLU issues its up and gate dots separately. The compiled
+width-one plain, SwiGLU, and SiLU-Q8 machine code matches 11y byte for
+byte and uses 31, 34, and 39 VGPRs. The four- and eight-token instances
+retain distributed reductions and their 11z register counts. Fused HC
+width one uses 83 VGPRs, as in both saved builds. All inspected objects
+have zero scratch.
+
+The 11z dense split implies up to 0.17 tok/s (about 180 µs/token) of AR
+recovery. The verification estimate is flat versus 11z. The width-one
+instantiation also serves singleton calls inside MTP, so a matched
+runtime measurement is needed to qualify that estimate.

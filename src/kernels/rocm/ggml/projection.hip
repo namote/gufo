@@ -254,7 +254,7 @@ bool Tiled(Type type, const void* w, const void* other, const void* x,
   if (jobs > std::numeric_limits<unsigned>::max())
     return false;
   const dim3 grid(jobs, 1 + (m - 1) / 16, other ? 2U : 1U);
-  const w8a8::TileInput<false> a{x, nullptr, map.ldx / 32};
+  const w8a8::TileInput a{x, map.ldx / 32};
   auto launch = [&]<Type Format>() {
     w8a8::SplitQ8Gemm<4><<<grid, 128, 0, stream>>>(
         ExpertTiles<Format>{w, other, out, second, map, m,

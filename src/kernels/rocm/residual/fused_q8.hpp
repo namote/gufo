@@ -120,8 +120,8 @@ __launch_bounds__(kThreads) __global__
     if (b < rank_blocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
-        first[r] = q8::FetchPackedWeight(rows[r * rank_blocks + b],
-                                         unsigned(lane) % 2);
+        first[r] = q8::FetchPackedWeight<kTokens>(rows[r * rank_blocks + b],
+                                                  unsigned(lane) % 2);
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.

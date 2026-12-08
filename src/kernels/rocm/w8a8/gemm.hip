@@ -5,22 +5,12 @@
 namespace gufo::hip::w8a8 {
 namespace {
 template<class Output>
-struct SingleMatrix {
-  Projection<Output> matrix;
-  std::size_t blocks;
-  __device__ auto operator()(unsigned tile) const {
-    return matrix.Slice(tile, blocks);
-  }
-};
-
-template<class Output>
 void Split(const void* weights, const void* x, Output* out, std::size_t first,
            std::size_t tokens, std::size_t m, std::size_t k, hipStream_t stream,
            float scale = 1.0F) {
-  const SingleMatrix<Output> matrix{
-      {weights, out + first * m, unsigned(m), unsigned(m), scale}, k / 32};
-  const TileInput<false> a{Q8ActTile(x, k / 32, first / 16, 0), nullptr,
-                           k / 32};
+  const Projection<Output> matrix{weights,     out + first * m, unsigned(m),
+                                  unsigned(m), k / 32,          scale};
+  const TileInput a{Q8ActTile(x, k / 32, first / 16, 0), k / 32};
   const dim3 grid((m + 15) / 16, (tokens + 15) / 16);
   SplitQ8Gemm<4><<<grid, 128, 0, stream>>>(matrix, a, tokens, k);
 }
@@ -104,7 +94,7 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
     return false;
   const PackedInput input{static_cast<const Q8_1Block*>(x), stride};
   if (!gate && !packed_output && tokens >= 9 && rows >= 16) {
-    const SingleMatrix<float> matrix{{weights, out, rows, rows}, k / 32};
+    const Projection<float> matrix{weights, out, rows, rows, k / 32};
     SplitQ8Gemm<4>
         <<<dim3((rows + 15) / 16, (tokens + 15) / 16), 128, 0, stream>>>(
             matrix, input, tokens, k);
