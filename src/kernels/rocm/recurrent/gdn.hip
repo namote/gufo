@@ -231,15 +231,14 @@ __device__ __forceinline__ float* GdnChainRow(const GdnChain& chain,
 /// One four-lane state row, shared by the ordinary and fused producer.
 template<unsigned slice>
 __device__ __forceinline__ float UpdateGatedRow(float (&row)[slice],
-                                                const float* k, const float* q,
-                                                float vv, float decay, float b,
-                                                float (&kr)[slice],
+                                                const float* q, float vv,
+                                                float decay, float b,
+                                                const float (&kr)[slice],
                                                 float& error) {
   float u = 0.0f;
   const DeltaRule rule{decay, b};
 #pragma unroll
   for (std::uint32_t i = 0; i < slice; ++i) {
-    kr[i] = k[i];
     row[i] = rule.DecayState(row[i]);
     u += rule.Dot(row[i], kr[i]);
   }
@@ -280,22 +279,13 @@ __device__ __forceinline__ void AdvanceStateRow(
   StateT* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
   float row[slice];
   static_assert(slice % 4 == 0);
-  // FP32 keeps its scalar loads and stores (unchanged code); FP16 moves
-  // four halves per access.
-  if constexpr (std::is_same_v<StateT, float>) {
 #pragma unroll
-    for (std::uint32_t i = 0; i < slice; ++i) {
-      row[i] = S[i];
-    }
-  } else {
-#pragma unroll
-    for (std::uint32_t i = 0; i < slice; i += 4) {
-      const float4 v = ::gufo::hip::detail::LoadRecurrentState4(S, i / 4);
-      row[i] = v.x;
-      row[i + 1] = v.y;
-      row[i + 2] = v.z;
-      row[i + 3] = v.w;
-    }
+  for (std::uint32_t i = 0; i < slice; i += 4) {
+    const float4 v = ::gufo::hip::detail::LoadRecurrentState4(S, i / 4);
+    row[i] = v.x;
+    row[i + 1] = v.y;
+    row[i + 2] = v.z;
+    row[i + 3] = v.w;
   }
   // A wide verification's last segment (chain.store_to) stores its end
   // state elsewhere; everything else stores in place.
@@ -340,6 +330,8 @@ __device__ __forceinline__ void AdvanceStateRow(
   // convolution/projection, then acquires their writes before reading a row.
   const auto gate_lane = wait_for_rows();
   const bool deferred = !chained && snapshots.At(0) != nullptr && n_tokens > 1;
+  // Keep the token body shared by the first token and the continuation.
+#pragma clang loop unroll(disable)
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
     const float* q = qn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
     const float* k = kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
@@ -347,10 +339,12 @@ __device__ __forceinline__ void AdvanceStateRow(
                               2 * k_heads * d + h * d + j];
     const float alpha = alpha_beta[t * 2 * v_heads + h + gate_lane];
     const float beta = alpha_beta[t * 2 * v_heads + v_heads + h + gate_lane];
+    float kr[slice], error;
+    __builtin_memcpy(kr, k, sizeof(kr));
+    __builtin_amdgcn_sched_barrier(0);
     const float decay = ::gufo::hip::recurrent::Decay(alpha, a_h, dt_h);
     const float b = ::gufo::hip::recurrent::Beta(beta);
-    float kr[slice], error;
-    const float acc = UpdateGatedRow(row, k, q, vv, decay, b, kr, error);
+    const float acc = UpdateGatedRow(row, q, vv, decay, b, kr, error);
     if (lane == 0) {
       raw[static_cast<std::size_t>(t) * v_heads * d + h * d + j] =
           acc * q_scale;

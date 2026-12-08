@@ -7924,3 +7924,22 @@ multi-token controls. Estimated saving 2 ms GGUF pp2048 against
 P16/N64 trial combined reuse with an inject-dot reorder and a float
 scale payload. This candidate holds inject order and limits reuse to
 the singleton. Device speed and model quality are pending.
+
+### 11e GDN key loads and token loop (compile screen)
+
+Pinned gfx1151 Clang 24 against `4e21f3b9a`. Turning off token-loop
+unrolling removes the replicated FP32 bodies (79 → 39 vector loads,
+102 → 58 vector waits, 157 → 116 VGPR for both singleton and batch).
+Loading the raw key slice before the gates removes five more waits.
+In the FP32 singleton, eight b128 key loads now precede the first
+gate wait (vmcnt(10)); the control consumed alpha at vmcnt(2) before
+issuing the key loads. Full waits dropped from 22 to 11, code from
+10,224 to 4,636 B. FP16 kept 35 loads and 117 VGPR, and waits fell
+37 → 32. Both state formats retain zero spills and scratch. Across 50
+fused decode instances, 44 resource counts are unchanged and six use
+3–8 fewer VGPR. One shared four-value state load replaces the separate
+scalar source loop. The CPU recurrence matches an independent F32
+reference for 1, 2, 8 and 35 tokens, with maximum absolute error
+1.49e-8 across state and output. Expected saving 2 ms EXL3 pp2048,
+against the 28.4 ms control kernel (25.4 ms at 1700ab736). Device
+speed and model quality are pending.
