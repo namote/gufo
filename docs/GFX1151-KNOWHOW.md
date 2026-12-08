@@ -7856,3 +7856,24 @@ have zero spills before and after. The dense
 The dense host reference checks contiguous, paged, packed and ragged
 inputs, with maximum absolute F32 output error 2.04e-4. GPU timing is
 pending.
+
+### 11d scoped row-split FP policy (compile screen)
+
+`delta_rows.hip` uses the default device policy for preprocessing, including
+sigmoid divisions. The common head gate keeps its post-norm products in
+source order. Keeping contraction and reassociation off in the token
+recurrence returned the registers used by staged Q/K dots to strict
+levels. Gate-only scoping left the F32 FuseConv=1 pair at 241/241 VGPR;
+adding the recurrence block scope gave 226/227 (in-place/diverging), the
+same as the pinned 34b4ad24f strict build. FuseConv=0 returned from
+211/212 to 196/197. Each of the four instances has zero
+`v_div_scale_f32` sites versus 60 each in the matched strict object,
+and zero scratch and spills. Across all 24 instantiated RowSplit kernels,
+`v_div_scale_f32` fell from 744 to zero. The shared gate scope also keeps
+the post-norm multiply order in the GDN epilogue. The older `gufo-fm` strict artifact has 96
+sites per in-place instance. The earlier 156.5 → 143.8 ms GGUF and
+169.2 → 254.1 ms EXL3 readings above are for the file-wide flag trial.
+They do not measure the scoped candidate. The host gate reference matched
+835,584 values with maximum absolute error 2.95e-7. Four GdnKernel symbols
+keep identical instructions. The GDN epilogue's resource metadata matches
+the control.

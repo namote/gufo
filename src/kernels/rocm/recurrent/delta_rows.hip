@@ -113,21 +113,10 @@ namespace {
 
 template<int kLanesPerRow>
 __device__ __forceinline__ void RowReduce2(float& u, float& p) {
-  if (kLanesPerRow > 1) {
-    u += XorLane(u, 1);
-    p += XorLane(p, 1);
-  }
-  if (kLanesPerRow > 2) {
-    u += XorLane(u, 2);
-    p += XorLane(p, 2);
-  }
-  if (kLanesPerRow > 4) {
-    u += XorLane(u, 4);
-    p += XorLane(p, 4);
-  }
-  if (kLanesPerRow > 8) {
-    u += XorLane(u, 8);
-    p += XorLane(p, 8);
+#pragma unroll
+  for (int offset = 1; offset < kLanesPerRow; offset *= 2) {
+    u += XorLane(u, offset);
+    p += XorLane(p, offset);
   }
 }
 
@@ -316,6 +305,7 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
 
   HeadInput next{};
   for (unsigned t = 0; t < batch_size; ++t) {
+#pragma clang fp contract(off) reassociate(off)
     std::array<float4, kVec> kv, qv;
     const unsigned frame = t % window;
     const unsigned slot = (t / window) % 2;

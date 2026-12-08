@@ -25,7 +25,7 @@ function(gufo_apply_ieee_sources)
   gufo_ieee_sources(gufo_core src/kernels/rocm/kv/quantize.hip src/kernels/rocm/kv/paged_records.hip)
   gufo_ieee_sources(kvarn_decode_bench tools/bench/kvarn_decode_bench.hip)
   # The post-norm gate preserves the scaled state before the gate product.
-  gufo_ieee_sources(gufo_core src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
+  gufo_ieee_sources(gufo_core src/kernels/rocm/recurrent/epilogue.hip)
   # Offline HC feedback rounds its FP64 product before subtracting it.
   gufo_ieee_sources(hc_feedback tools/exl3_quant/hc/gptq_gpu.hip.cpp)
   # On gfx1151, -O3 doubles vector registers for the 128x64 trellis bucket.

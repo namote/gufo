@@ -22,6 +22,7 @@ __device__ __forceinline__ void GatedHeadValues(
   for (unsigned j = 0; j < Values; ++j) {
     const auto c = 32 * j + lane;
     if (c < width) {
+#pragma clang fp contract(off) reassociate(off)
       const auto i = Preloaded ? j : c;
       float v = values[j] * inv * (weight ? weight[i] : 1.0F);
       if (gate && use_gate) {
