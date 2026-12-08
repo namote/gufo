@@ -166,9 +166,16 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
     throw std::runtime_error("UnquantizedF16Gemm launch failed");
   copy_output(gufo_output);
   float gufo_error = 0;
-  for (std::size_t i = 0; i < reference.size(); ++i)
+  double error2 = 0, reference2 = 0;
+  for (std::size_t i = 0; i < reference.size(); ++i) {
     gufo_error =
         std::max(gufo_error, RelativeError(gufo_output[i], reference[i]));
+    const double expected = reference[i], error = gufo_output[i] - expected;
+    error2 += error * error;
+    reference2 += expected * expected;
+  }
+  if (!std::isfinite(gufo_error) || error2 > 1e-8 * reference2)
+    throw std::runtime_error("native F16 GEMM exceeds F32 reference bound");
 
   gufo::core::hip::BlasLtPlan plan;
   HIPBLAS_CHECK(plan.CreateOperation());
@@ -187,6 +194,7 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
   std::cout << "op=" << p.op << " rows=" << rows << " m=" << p.m << " k=" << p.k
             << " stride_w/x/y=" << p.k << '/' << p.k << '/' << p.m
             << " gufo_us=" << *gufo_time << " gufo_cpu_rel=" << gufo_error
+            << " gufo_cpu_rel_l2=" << std::sqrt(error2 / reference2)
             << " rel_floor=" << kRelativeFloor
             << " lt_workspace_cap=" << kWorkspaceBytes
             << " lt_heuristics=" << candidates.size() << '/' << kCandidates
@@ -266,7 +274,7 @@ int main() {
     lt.ReserveWorkspace(kWorkspaceBytes);
     if (lt.workspace_capacity < kWorkspaceBytes)
       throw std::runtime_error("hipBLASLt workspace allocation failed");
-    for (const auto rows : {2048U, 1U, 16U, 128U})
+    for (const auto rows : {2048U, 1U, 2U, 7U, 8U, 16U, 17U, 64U, 128U})
       for (const auto& projection : kProjections)
         Bench(projection, rows, timer, lt.handle, lt.workspace);
     return EXIT_SUCCESS;

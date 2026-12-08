@@ -6,54 +6,38 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 namespace gufo::hip {
+template<core::GgmlType... Extra, class Launch>
+bool DispatchHalfWeights(core::GgmlType type, Launch launch) {
+  using enum core::GgmlType;
+  return [&]<core::GgmlType... Types>() {
+    return ((type == Types && (launch.template operator()<Types>(), true)) ||
+            ...);
+  }.template operator()<kQ4_K, kQ5_K, kQ6_K, kIQ4_XS, Extra...>();
+}
 template<class Launch>
 bool DispatchDualHalfGate(core::GgmlType gate_type, core::GgmlType up_type,
                           Launch launch) {
-  using gufo::core::GgmlType;
-  // Mixed pairs keep independent row strides and decoders. Qualify each
-  // pairing: a shared input alone does not guarantee a faster kernel.
-  if (gate_type != up_type) {
-    if (gate_type == GgmlType::kQ4_K && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kQ4_K && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ4_K, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ4_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ4_K>();
-    } else if (gate_type == GgmlType::kQ6_K && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kQ6_K, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kIQ4_XS && up_type == GgmlType::kQ3_K) {
-      launch.template operator()<GgmlType::kIQ4_XS, GgmlType::kQ3_K>();
-    } else if (gate_type == GgmlType::kQ3_K && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kQ3_K, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_NL && up_type == GgmlType::kIQ4_XS) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kIQ4_XS>();
-    } else if (gate_type == GgmlType::kIQ4_NL && up_type == GgmlType::kQ5_K) {
-      launch.template operator()<GgmlType::kIQ4_NL, GgmlType::kQ5_K>();
-    } else if (gate_type == GgmlType::kQ5_K && up_type == GgmlType::kIQ4_NL) {
-      launch.template operator()<GgmlType::kQ5_K, GgmlType::kIQ4_NL>();
-    } else {
+  using core::GgmlType;
+  using enum GgmlType;
+  if (gate_type == up_type)
+    return DispatchHalfWeights(gate_type, launch);
+  // Only qualified mixed pairs share the input with independent decoders.
+  const auto pair = [&]<GgmlType Gate, GgmlType Up>() {
+    if (gate_type != Gate || up_type != Up)
       return false;
-    }
+    launch.template operator()<Gate, Up>();
     return true;
-  }
-  switch (gate_type) {
-    case GgmlType::kQ4_K:
-      launch.template operator()<GgmlType::kQ4_K>();
-      return true;
-    case GgmlType::kQ5_K:
-      launch.template operator()<GgmlType::kQ5_K>();
-      return true;
-    case GgmlType::kQ6_K:
-      launch.template operator()<GgmlType::kQ6_K>();
-      return true;
-    case GgmlType::kIQ4_XS:
-      launch.template operator()<GgmlType::kIQ4_XS>();
-      return true;
-    default:
-      return false;
-  }
+  };
+  return pair.template operator()<kQ4_K, kQ5_K>() ||
+         pair.template operator()<kIQ4_XS, kQ5_K>() ||
+         pair.template operator()<kQ4_K, kIQ4_XS>() ||
+         pair.template operator()<kIQ4_XS, kQ4_K>() ||
+         pair.template operator()<kQ6_K, kQ5_K>() ||
+         pair.template operator()<kIQ4_XS, kQ3_K>() ||
+         pair.template operator()<kQ3_K, kIQ4_XS>() ||
+         pair.template operator()<kIQ4_NL, kIQ4_XS>() ||
+         pair.template operator()<kIQ4_NL, kQ5_K>() ||
+         pair.template operator()<kQ5_K, kIQ4_NL>();
 }
 inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up) {
   return DispatchDualHalfGate(gate, up,

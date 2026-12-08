@@ -1,5 +1,6 @@
 #include "src/kernels/rocm/activation/swiglu.hpp"
 #if defined(ENGINE_ENABLE_HIP)
+#include <algorithm>
 #include <utility>
 
 #include "src/kernels/rocm/elementwise/rotation.hpp"
@@ -79,35 +80,9 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       }
     }
   };
-  using gufo::core::GgmlType;
-  switch (type) {
-    case GgmlType::kQ4_K:
-      launch.template operator()<GgmlType::kQ4_K>();
-      break;
-    case GgmlType::kQ5_K:
-      launch.template operator()<GgmlType::kQ5_K>();
-      break;
-    case GgmlType::kQ6_K:
-      launch.template operator()<GgmlType::kQ6_K>();
-      break;
-    case GgmlType::kIQ4_XS:
-      launch.template operator()<GgmlType::kIQ4_XS>();
-      break;
-    case GgmlType::kIQ4_NL:
-      launch.template operator()<GgmlType::kIQ4_NL>();
-      break;
-    case GgmlType::kQ8_0:
-      launch.template operator()<GgmlType::kQ8_0>();
-      break;
-    case GgmlType::kQ3_K:
-      launch.template operator()<GgmlType::kQ3_K>();
-      break;
-    case GgmlType::kIQ3_S:
-      launch.template operator()<GgmlType::kIQ3_S>();
-      break;
-    default:
-      throw std::runtime_error("unexpected half prefill weight format");
-  }
+  using enum core::GgmlType;
+  if (!DispatchHalfWeights<kIQ4_NL, kQ8_0, kQ3_K, kIQ3_S>(type, launch))
+    throw std::runtime_error("unexpected half prefill weight format");
 }
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
                         std::size_t rows, std::size_t m, std::size_t k,
@@ -119,17 +94,35 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
       output_stride < m || !std::in_range<int>(rows) ||
       !std::in_range<int>(m) || !std::in_range<int>(k))
     return false;
-  const auto launch = [&]<bool WholeK16>() {
-    HalfPrefillGemmKernel<128, 64, 4, 2, core::GgmlType::kF16,
-                          HalfEpilogue::kStore, WholeK16>
-        <<<dim3((rows + 63) / 64, (m + 127) / 128), 256, 0, stream>>>(
+  const auto launch = [&]<int BM, int BN, int WN, bool Whole,
+                          bool Split = false>(dim3 grid) {
+    constexpr auto epilogue =
+        Split ? HalfEpilogue::kSplitKStore : HalfEpilogue::kStore;
+    HalfPrefillGemmKernel<BM, BN, 4, WN, core::GgmlType::kF16, epilogue, Whole>
+        <<<grid, 4 * WN * 32, 0, stream>>>(
             w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr,
             nullptr, nullptr, 3, input_stride, output_stride);
   };
-  if (k % 16 == 0)
-    launch.template operator()<true>();
+  const dim3 grid((rows + 63) / 64, (m + 127) / 128);
+  const bool skinny = rows <= 16;
+  dim3 split_grid(skinny ? 1 : grid.x, (m + 63) / 64);
+  const auto tiles = std::size_t(split_grid.x) * split_grid.y;
+  // Target two blocks per gfx1151 CU when there is less than one per CU.
+  // Budget the split count against the atomic traffic per live token.
+  if (k % 16 == 0 && output_stride == m && grid.x <= 2 && tiles < 40)
+    split_grid.z =
+        std::min(80 / tiles, k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
+  if (split_grid.z > 1) {
+    if (hipMemsetAsync(y, 0, rows * m * sizeof(float), stream) != hipSuccess)
+      return false;
+    if (skinny)
+      launch.template operator()<64, 16, 1, true, true>(split_grid);
+    else
+      launch.template operator()<64, 64, 2, true, true>(split_grid);
+  } else if (k % 16 == 0)
+    launch.template operator()<128, 64, 2, true>(grid);
   else
-    launch.template operator()<false>();
+    launch.template operator()<128, 64, 2, false>(grid);
   return hipGetLastError() == hipSuccess;
 }
 

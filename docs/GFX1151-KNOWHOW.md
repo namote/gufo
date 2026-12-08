@@ -8041,3 +8041,48 @@ pp2048 GGUF: 886 → 918 ms. Per instance: tail Rows 64 pair 363 + down 224 ms,
 full Rows 128 pair 148 + down 84 ms — most routed rows are in tail tiles, so
 the tail instance (two launches per projection, half the rows per block)
 dominates. Reverted (08615e21d).
+
+### 11h native half projection split-K candidate
+
+The existing F16 × F16 → F32 projection keeps its decoder plan binding and
+add-term ordering. Its shared WMMA launcher targets two blocks per gfx1151 CU
+when the 64-channel split tile grid has fewer blocks than CUs. Short inputs
+use a 16-token tile, and other eligible inputs use a 64-token tile. The split
+count budgets nominal atomic read/write bytes against weight bytes. Each CTA
+reduces a contiguous range of K64 stages and adds its F32 partial after a
+same-stream output clear. Larger batches, unaligned K and pitched outputs use
+the existing single launch. The Q8_0 matrix-core path and F32-input row dots
+have different operand contracts. Single and paired quant format dispatch now
+share the same lookup for their common formats.
+
+Both atomic accumulation and ordered scratch reduction take two operations.
+The atomic variant needs zero workspace bytes and no new allocation or plan
+bindings. The ordered variant would need four bytes per logical output per
+split, or 20 KiB for one HC-down row at 16 splits, and a separate reduction.
+Pinned Clang lowers the safe HIP atomic to CAS. Native unsafe FP atomics
+require coarse-grained output, which the managed allocation fallback cannot
+guarantee.
+
+At 240 GB/s the one-row weight-only floors for HC down, GDN alpha/beta and
+router plus gate are 27.3, 2.0 and 10.9 us. The candidate estimate is
+45/15/20 us against 136/37/37 us for the corresponding prior Gufo measurements
+above, about 0.13 ms saved across one of each projection. This is an estimate.
+Timing against the recorded Lt 25/11/15 us, contention at wider rows, graph
+replay and greedy AR/MTP equality are pending the matched GPU run.
+
+The host model checked all 54 requested shapes plus six tail, stride and
+dispatch-boundary cases against a full F32 product of the stored half
+operands. Maximum relative L2 was 4.26e-7. The independent review checked
+486 scalar dots with several partial-sum orders and observed maximum error
+1.05e-7 relative to the sum of absolute products. Both checks model the
+arithmetic on the CPU. The GPU bench applies a 1e-4 relative L2 bound to
+the actual kernel output.
+
+Pinned gfx1151 build resources for the 64 × 16 and 64 × 64 split stores are
+130/133 VGPR and 10/16 KiB LDS, with zero spills or private scratch. The
+non-GPU CTest run reproduced the same three baseline failures and the same
+41 kernel resource violations.
+Both existing native F16 kernels are byte-identical to c08983c9d under the
+same compiler flags. Of 81 previous symbols in the projection object, 74
+are byte-identical and the seven IQ4_XS differences are PC-relative
+constant-address immediates.

@@ -129,7 +129,7 @@ __device__ __forceinline__ HalfWeights LoadIqHalf(const void* row,
   return DecodeIqRaw(LoadIqRaw<Type>(row, sub));
 }
 
-enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
+enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kSplitKStore };
 
 // FP32 accumulation over FP16 operands in K16 order. EXL3 replaces the GGUF
 // producer with trellis [k/16][m/16][TileDwords], one weight subtile per entry.
@@ -149,6 +149,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   constexpr bool Trellis = TrellisBits > 0;
   constexpr bool Plain = !Trellis && Type == core::GgmlType::kF16;
   constexpr bool FullTile = Complete && !Plain, WholeK16 = !Plain || Complete;
+  constexpr bool SplitK = Epilogue == HalfEpilogue::kSplitKStore;
+  static_assert(!SplitK || (Plain && Complete));
   constexpr bool Paired = Epilogue == HalfEpilogue::kGateUp;
   constexpr bool Mixed = Paired && Type != UpType;
   constexpr bool UpRaw = UpType == gufo::core::GgmlType::kQ4_K ||
@@ -232,7 +234,15 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             t_block, r_block, tid))
       return;
   }
-  const int ksteps = WholeK16 ? k / 16 : 1 + (k - 1) / 16;
+  int ksteps = WholeK16 ? k / KS : 1 + (k - 1) / KS;
+  int first_k = 0;
+  if constexpr (SplitK) {
+    // Divide complete stages evenly, leaving any K16 tail in the final slice.
+    const unsigned stages = 1 + (ksteps - 1) / BK;
+    const unsigned slice = stages / gridDim.z, extra = stages % gridDim.z;
+    first_k = (blockIdx.z * slice + min(blockIdx.z, extra)) * BK;
+    ksteps = min(ksteps, first_k + int(slice + (blockIdx.z < extra)) * BK);
+  }
 
   Fragment acc[WRS][WTS] = {};
 
@@ -481,8 +491,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       }
     }
   };
-  fetch(0);
-  for (int ks0 = 0; ks0 < ksteps; ks0 += BK) {
+  fetch(first_k);
+  for (int ks0 = first_k; ks0 < ksteps; ks0 += BK) {
     commit();
     __syncthreads();
     if (ks0 + BK < ksteps)
@@ -544,6 +554,10 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
       // Add only after the dot product, preserving the FP32 residual link.
       y[index] = __fadd_rn(y[index], value);
+    } else if constexpr (SplitK) {
+      // Output can come from managed memory. Use the HIP atomic that supports
+      // both coarse- and fine-grained allocations.
+      atomicAdd(y + index, value);
     } else
       y[index] = value;
   };
