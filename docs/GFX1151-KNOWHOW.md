@@ -8532,3 +8532,14 @@ is about 8 ms saved per GGUF pp2048. This assumes the saved issue cycles
 affect the kernel span. On the host, all ten cases for each change match
 the F32 oracle with the kernel's FP16 rounding points. Device quality and
 the net wall gain await the matched run.
+
+### Routed K16 broadcast and scalar panel bound (acacfac4d, ecde76d8d): kept
+
+Replace the K16 exchange (permlanex16 + cndmask + mov per K32) with a
+ds_swizzle broadcast of the decoded fragment, and stop the panel loop at the
+first inactive panel with a scalar bound (SALU per K32 56 → 30, VGPR pair/down
+154/150 → 146/142, src ±0). Bench alternating with 11j: GGUF pp2048
+1,834/1,822 → 1,858/1,846 (+1.3%), tg128 equal; EXL3 c03 pp 1,412/1,409 →
+1,413/1,409, tg 30.83/30.63 → 30.68/30.72 (noise). Quality vs base 1700ab736:
+mean top-20 KL GGUF 0.0020 (max 0.0172), c03 0.0020 (max 0.0126); long-prompt
+greedy 8/8; outputs coherent.
