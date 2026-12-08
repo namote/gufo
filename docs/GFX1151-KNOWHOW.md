@@ -7799,3 +7799,11 @@ retirement and LDS-only publish. Their first stage, and Q5_1/Q8_0 down
 paths, still showed an early VM drain after prefetch. The candidate
 also added 11 source lines.
 The K32 implementation remains the only routed half path.
+
+### delta_rows.hip without the strict IEEE unit flags (rejected as is)
+
+Dropping `delta_rows.hip` from `gufo_ieee_sources` (fast math, no strict
+contract): GGUF BatchedDeltaNetRowSplit<float,…,FuseConv 0> 156.5 → 143.8 ms
+(base GdnPrefill 148), but EXL3 <float,…,FuseConv 1> 169.2 → 254.1 ms
+(241 VGPR). Net loss on the main model; reverted. Strictness must be
+scoped to the gate product, and the FuseConv instance checked for VGPR.
