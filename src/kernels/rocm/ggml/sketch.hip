@@ -5,6 +5,8 @@
 namespace gufo::hip::ggml {
 namespace {
 constexpr unsigned kSketchThreads = 256;
+constexpr unsigned kScoresPerWave = 4;
+constexpr unsigned kScoreRows = kScoresPerWave * kSketchThreads / 32;
 
 __device__ int SketchCode(float value, float scale) {
   return min(3, max(0, int(floorf(value / scale + 2))));
@@ -81,26 +83,40 @@ __global__ __launch_bounds__(kSketchThreads) void SketchScores(
     const float* row_scales, const float* x, float* scores, unsigned* maximum,
     unsigned rows, unsigned k) {
   const unsigned lane = threadIdx.x % 32, groups = k / 32;
-  const unsigned row = blockIdx.x * (kSketchThreads / 32) + threadIdx.x / 32;
-  const auto first = std::size_t(row) * groups;
+  const unsigned row =
+      blockIdx.x * kScoreRows + kScoresPerWave * (threadIdx.x / 32);
   const auto* packed = reinterpret_cast<const std::uint8_t*>(codes);
-  float sum = 0;
-  // Each lane owns the four codes stored in one byte of a K32 group.
-  for (unsigned g = lane / 8; row < rows && g < groups; g += 4) {
-    const unsigned word = packed[sizeof(SketchGroup) * (first + g) + lane % 8];
-    const float scale = row_scales[row] * exp2f(-float(scales[first + g]) / 16);
+  float sums[kScoresPerWave]{};
+  const unsigned count = row < rows ? min(kScoresPerWave, rows - row) : 0;
+  for (unsigned g = lane / 8; count && g < groups; g += 4) {
     const auto* values = x + 32 * g + 16 * ((lane % 8) / 4) + lane % 4;
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j)
-      sum = fmaf((float((word >> (2 * j)) & 3) - 1.5F) * scale, values[4 * j],
-                 sum);
+    for (unsigned r = 0; r < kScoresPerWave; ++r) {
+      if (r >= count)
+        continue;
+      const auto index = (std::size_t(row) + r) * groups + g;
+      const unsigned word = packed[sizeof(SketchGroup) * index + lane % 8];
+      const float scale =
+          row_scales[row + r] * exp2f(-float(scales[index]) / 16);
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j)
+        sums[r] = fmaf((float((word >> (2 * j)) & 3) - 1.5F) * scale,
+                       values[4 * j], sums[r]);
+    }
   }
-  sum = WaveSum(sum);
-  if (!lane && row < rows)
-    scores[row] = sum;
+  float maximum_here = -INFINITY;
+#pragma unroll
+  for (unsigned r = 0; r < kScoresPerWave; ++r) {
+    if (r >= count)
+      continue;
+    const float value = WaveSum(sums[r]);
+    if (!lane)
+      scores[row + r] = value;
+    if (isfinite(value))
+      maximum_here = fmaxf(maximum_here, value);
+  }
   __shared__ float waves[kSketchThreads / 32];
-  const float best =
-      attention::BlockMax(row < rows && isfinite(sum) ? sum : -INFINITY, waves);
+  const float best = attention::BlockMax(maximum_here, waves);
   if (!threadIdx.x && best > -INFINITY) {
     const unsigned bits = __float_as_uint(best);
     atomicMax(maximum, bits ^ (bits >> 31 ? ~0U : 0x80000000U));
@@ -144,9 +160,8 @@ hipError_t SketchRows(const SketchGroup* codes, const std::uint8_t* scales,
   if (auto status = hipMemsetAsync(maximum, 0, sizeof(*maximum), stream);
       status != hipSuccess)
     return status;
-  SketchScores<<<(rows - 1) / (kSketchThreads / 32) + 1, kSketchThreads, 0,
-                 stream>>>(codes, scales, row_scales, x, logits, maximum, rows,
-                           k);
+  SketchScores<<<(rows - 1) / kScoreRows + 1, kSketchThreads, 0, stream>>>(
+      codes, scales, row_scales, x, logits, maximum, rows, k);
   if (auto status = hipGetLastError(); status != hipSuccess)
     return status;
   Rescore<<<(rows + 7) / 8, 256, 0, stream>>>(weights, x, logits, maximum, rows,

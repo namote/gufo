@@ -8971,3 +8971,23 @@ the existing single-channel geometry with fewer ballots would still
 reload inputs across channels. The estimate is 60–100 µs per GDN step;
 including Q8_1 re-quantization would require separate greedy parity and
 speed qualification. The existing ragged Q5_1 oracle applies unchanged.
+
+### 11z draft sketch waves (2026-12-08)
+
+SketchScores now accumulates four output rows per wave over the same
+scaled F32 products in the same order. Each wave reuses its input values
+and the finite CTA maximum covers 32 outputs. At 98,304 prefix rows the
+grid drops from 3,145,728 to 786,432 threads, and from 12,288 to 3,072
+maximum atomics. The retained code object uses 36 VGPRs versus 23 with
+zero scratch or spills. The independent rescore already covers ragged
+rows. Estimated saving is 150–300 µs per draft that runs the sketch (about
+12–25 µs per GDN step in this trace), pending a matched run.
+
+In the saved `kt` trace, the largest gap is 23.011 ms from
+MaskDraftLogits to the first SamplingCandidateTile dispatch. For segments
+that run the sketch, excluding buffer kernels, median within-step idle is
+110.0 → 118.5 µs. The isolated gap dominates the mean. The two kernel
+submits have no explicit intervening host synchronization in MtpHead.
+The argmax and candidates are downloaded at the end, where the stream
+wait allows the host confidence rule to select the next input. This
+kernel-only capture does not identify why the 23 ms dispatch stalled.
