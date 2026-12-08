@@ -44,7 +44,223 @@ table below is the scoreboard: work goes in order of time share times gap.
 
 ### Ceiling table
 
-(pending: measured in the next entry)
+Measured at HEAD 5346aea29 on 2026-12-09 (scripts in build/combined5-20261207/ceiling/).
+
+Binary: build/merge/obj/gufo rebuilt at HEAD 5346aea29 (build_cand.sh, rc=0).
+Ceilings (KNOWHOW "Hardware facts"): DRAM read 240 GB/s, WMMA FP16 55 TFLOPS
+(int8 57), VALU FP32 24.8 TFLOPS (used for the FP32 GDN prefill kernel).
+Host: tools/bench/host_preflight.sh failed only on disk free (139 GiB < 150);
+no reboot, load ~1.1, order>=9 free blocks 26686. Traces are serialized, so a
+family's time excludes overlap; c03 decode overlaps side streams in production
+(traced per-token sum 34.3 ms vs 30.4 ms wall).
+
+#### Wall (bench, temperature 0, seed 42, untraced)
+
+| model | pp2048 | tg128 AR | tg128 spec |
+|---|---:|---:|---:|
+| q4 Qwen4-35B-A3B UD-Q4_K_XL | 3486 | 58.12 | 77.12 (MTP) |
+| fng Flash-Next UD-Q4_K_XL | 1810.5 | 30.85 | 44.92 (MTP) |
+| c03 Flash-Next EXL3 (hc q8-calibrated, k8v8) | 1491.3 | 32.94 | 67.18 (MTP) |
+| q27 Qwen3.8-27B UD-Q4_K_XL | 689.1 | 12.61 | 23.69 (DFlash2) |
+
+Spec tg128 uses bench's synthetic p16 prompt, so acceptance differs from the
+10-prompt production measure (scripts/s1.sh).
+
+#### Method
+
+- Families: kernel-name rules in ceiling.py `family()` (c03 decode:
+  `c03fam()` in make_table.py, roctracer names have no template/grid).
+- Bytes: per-token weight bytes from the GGUF tensor table / EXL3 safetensors
+  headers (gguf_tab.py, st_tab.py), main layers only (MTP/nextn excluded).
+  "Device" bytes apply the upload re-encodings of
+  src/core/weights/encoding.hpp (dense Q5_K/Q6_K -> Q8_0, routed Q6_K -> Q8_0,
+  router F32 -> BF16, c03 HC F16 -> calibrated Q8); stored-format rate in
+  brackets where different. Routed bytes = top-k/E of expert tensors. GDN
+  adds recurrent state read+write (2 x layers x heads x 128 x 128 x 4 B).
+  q27 uses stored bytes (its loader keeps GGUF formats).
+- FLOPs (prefill): 2·T·params per family (routed: active top-k params);
+  attention 2·T²·heads·head_dim per full-attention layer (dense causal; the
+  indexer budget is 2048 so pp2048 is dense); GDN 8·T·heads·128² per layer
+  (estimate). Router GEMM FLOPs are merged with dense (RouterTopK alone was
+  faster than its FLOPs allow, so the GEMM runs in another family's kernel).
+- score = share × (1 − % of ceiling); glue rows have no rate (score = share).
+
+#### Prefill pp2048 (one pass, serialized kernel time; FLOPs = 2·T·params, routed = active top-k params)
+
+| model | family | ms | share | TFLOPS | % ceiling | score |
+|---|---|---:|---:|---:|---:|---:|
+| q4 | dense+HC+router GEMM | 252.4 | 41.6% | 29.3 | 53% | 19.4 |
+| q4 | routed experts | 145.3 | 24.0% | 28.4 | 52% | 11.6 |
+| q4 | combine glue | 102.4 | 16.9% | – | – | 16.9 |
+| q4 | GDN | 47.8 | 7.9% | 5.4 | 22% | 6.2 |
+| q4 | attention | 44.0 | 7.3% | 7.8 | 14% | 6.2 |
+| q4 | glue (norm/act/quant/embed) | 9.8 | 1.6% | – | – | 1.6 |
+| q4 | lm head | 4.0 | 0.7% | – | – | 0.7 |
+| q4 | routed glue (act/rotate/bucket) | 0.8 | 0.1% | – | – | 0.1 |
+| q4 | **total** | 606.6 | | | | |
+| fng | routed experts | 392.0 | 34.7% | 24.7 | 45% | 19.1 |
+| fng | dense+HC+router GEMM | 366.7 | 32.4% | 41.0 | 75% | 8.2 |
+| fng | combine glue | 137.2 | 12.1% | – | – | 12.1 |
+| fng | attention | 97.4 | 8.6% | 6.4 | 12% | 7.6 |
+| fng | GDN | 75.1 | 6.6% | 6.2 | 25% | 5.0 |
+| fng | glue (norm/act/quant/embed) | 46.6 | 4.1% | – | – | 4.1 |
+| fng | lm head | 14.6 | 1.3% | – | – | 1.3 |
+| fng | routed glue (act/rotate/bucket) | 1.2 | 0.1% | – | – | 0.1 |
+| fng | **total** | 1130.8 | | | | |
+| c03 | dense+HC+router GEMM | 451.0 | 32.9% | 33.4 | 61% | 12.9 |
+| c03 | routed experts | 415.6 | 30.3% | 23.3 | 42% | 17.5 |
+| c03 | combine glue | 199.1 | 14.5% | – | – | 14.5 |
+| c03 | routed glue (act/rotate/bucket) | 89.2 | 6.5% | – | – | 6.5 |
+| c03 | GDN | 81.6 | 5.9% | 5.7 | 23% | 4.6 |
+| c03 | EXL3 rotate glue | 54.6 | 4.0% | – | – | 4.0 |
+| c03 | attention | 52.5 | 3.8% | 11.8 | 21% | 3.0 |
+| c03 | glue (norm/act/quant/embed) | 14.9 | 1.1% | – | – | 1.1 |
+| c03 | lm head | 14.3 | 1.0% | – | – | 1.0 |
+| c03 | **total** | 1372.8 | | | | |
+| q27 | dense+HC+router GEMM | 2661.4 | 90.1% | 37.5 | 68% | 28.7 |
+| q27 | GDN | 91.9 | 3.1% | 6.7 | 27% | 2.3 |
+| q27 | glue (norm/act/quant/embed) | 75.3 | 2.6% | – | – | 2.6 |
+| q27 | lm head | 68.5 | 2.3% | – | – | 2.3 |
+| q27 | attention | 56.1 | 1.9% | 14.7 | 27% | 1.4 |
+| q27 | **total** | 2953.2 | | | | |
+
+#### AR decode (per token, serialized kernel time; GB/s over device-resident bytes, stored-format rate in brackets)
+
+| model | family | µs/token | share | GB/s | % of 240 | score |
+|---|---|---:|---:|---:|---:|---:|
+| q4 | dense proj | 7129 | 42.4% | 220 | 91% | 3.6 |
+| q4 | routed experts | 3569 | 21.2% | 201 (187) | 84% | 3.5 |
+| q4 | HC mix proj | 2931 | 17.4% | 124 | 52% | 8.4 |
+| q4 | lm head | 1763 | 10.5% | 237 | 99% | 0.1 |
+| q4 | GDN | 726 | 4.3% | 179 | 75% | 1.1 |
+| q4 | router | 278 | 1.7% | 151 (302) | 63% | 0.6 |
+| q4 | attention | 239 | 1.4% | – | – | 1.4 |
+| q4 | glue (norm/act/quant/embed) | 150 | 0.9% | – | – | 0.9 |
+| q4 | combine glue | 20 | 0.1% | – | – | 0.1 |
+| q4 | **total** | 16804 | | | | |
+| fng | dense proj | 14032 | 44.3% | 228 | 95% | 2.2 |
+| fng | routed experts | 7461 | 23.6% | 202 | 84% | 3.8 |
+| fng | HC mix proj | 4723 | 14.9% | 146 | 61% | 5.8 |
+| fng | lm head | 2924 | 9.2% | 231 | 96% | 0.3 |
+| fng | GDN | 1079 | 3.4% | 215 | 90% | 0.3 |
+| fng | router | 683 | 2.2% | 184 (369) | 77% | 0.5 |
+| fng | attention | 519 | 1.6% | – | – | 1.6 |
+| fng | glue (norm/act/quant/embed) | 231 | 0.7% | – | – | 0.7 |
+| fng | combine glue | 22 | 0.1% | – | – | 0.1 |
+| fng | **total** | 31676 | | | | |
+| c03 | dense proj | 13697 | 40.0% | 154 | 64% | 14.3 |
+| c03 | routed experts | 6408 | 18.7% | 186 | 77% | 4.2 |
+| c03 | HC mix proj | 6376 | 18.6% | 106 (199) | 44% | 10.4 |
+| c03 | lm head | 2752 | 8.0% | 231 | 96% | 0.3 |
+| c03 | routed glue (act/rotate/bucket) | 1394 | 4.1% | – | – | 4.1 |
+| c03 | GDN | 1188 | 3.5% | 191 | 79% | 0.7 |
+| c03 | combine glue | 859 | 2.5% | – | – | 2.5 |
+| c03 | attention | 713 | 2.1% | – | – | 2.1 |
+| c03 | router | 655 | 1.9% | 192 | 80% | 0.4 |
+| c03 | EXL3 rotate glue | 159 | 0.5% | – | – | 0.5 |
+| c03 | glue (norm/act/quant/embed) | 77 | 0.2% | – | – | 0.2 |
+| c03 | **total** | 34278 | | | | |
+| q27 | dense proj | 69896 | 89.3% | 222 | 93% | 6.6 |
+| q27 | lm head | 4637 | 5.9% | 225 | 94% | 0.4 |
+| q27 | glue (norm/act/quant/embed) | 2174 | 2.8% | – | – | 2.8 |
+| q27 | GDN | 1238 | 1.6% | 250 | 104% | 0.0 |
+| q27 | attention | 323 | 0.4% | – | – | 0.4 |
+| q27 | **total** | 78269 | | | | |
+
+#### Speculative decode: verify cost by rows R (serialized kernel time)
+
+Ideal = device bytes with every weight read once per verify pass, routed experts = expected union of R independent top-k draws (uniform routing, an upper bound on bytes; real overlap is higher, so the true ceiling is tighter), GDN state once. "×AR" is verify time over the 1-row AR token time.
+
+| model | R | n | verify ms | ×AR | ideal ms | % ceiling | routed ×AR | lm head ×AR | GDN ×AR | dense ×AR | HC ×AR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q4 | 1 | 1 | 16.8 | 1.00 | 13.5 | 80% | 1.00 | 1.00 | 0.91 | 1.00 | 1.00 |
+| q4 | 2 | 22 | 20.4 | 1.21 | 16.4 | 80% | 1.66 | 1.16 | 1.23 | 1.06 | 1.07 |
+| q4 | 3 | 10 | 23.4 | 1.39 | 19.2 | 82% | 2.27 | 1.39 | 1.45 | 1.08 | 1.10 |
+| q4 | 4 | 1 | 27.6 | 1.65 | 21.9 | 79% | 3.20 | 1.62 | 1.54 | 1.10 | 1.13 |
+| q4 | 5 | 1 | 30.4 | 1.81 | 24.5 | 81% | 3.71 | 1.93 | 1.80 | 1.13 | 1.16 |
+| q4 | draft step | 58 | 1.27 | | | | | | | | |
+| fng | 1 | 17 | 31.7 | 1.00 | 26.8 | 85% | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| fng | 2 | 8 | 38.6 | 1.22 | 32.9 | 85% | 1.74 | 1.04 | 1.18 | 1.06 | 1.03 |
+| fng | 4 | 5 | 50.7 | 1.60 | 44.9 | 89% | 3.18 | 1.04 | 1.47 | 1.08 | 1.10 |
+| fng | 5 | 2 | 56.1 | 1.77 | 50.7 | 90% | 3.77 | 1.04 | 1.92 | 1.09 | 1.16 |
+| fng | 6 | 2 | 65.7 | 2.07 | 56.3 | 86% | 5.00 | 1.04 | 2.21 | 1.09 | 1.17 |
+| fng | draft step | 61 | 1.25 | | | | | | | | |
+| c03 | 2* | 6 | 39.1 | 1.14 | 25.5 | 65% | 1.49 | 1.00 | 0.98 | 0.96 | 1.38 |
+| c03 | 3* | 4 | 48.4 | 1.41 | 30.3 | 63% | 2.20 | 1.01 | 1.33 | 1.14 | 1.59 |
+| c03 | 4* | 7 | 49.6 | 1.45 | 35.0 | 70% | 2.59 | 1.02 | 1.22 | 1.00 | 1.67 |
+| c03 | 5* | 1 | 46.9 | 1.37 | 39.5 | 84% | 2.97 | 1.02 | 1.21 | 0.78 | 1.32 |
+| c03 | 6* | 1 | 52.1 | 1.52 | 44.0 | 84% | 3.45 | 1.02 | 1.74 | 0.78 | 1.52 |
+| c03 | 8* | 1 | 57.2 | 1.67 | 52.8 | 92% | 4.01 | 1.04 | 1.38 | 0.80 | 1.67 |
+| c03 | draft step | 55 | 1.71 | | | | | | | | |
+| q27 (DFlash2) | 4/5/6/7/16 | 29 | 101.4 | 1.30 | 70.3 | 69% | – | – | – | – | – |
+| q27 (DFlash2) | draft pass | 28 | 11.84 | | | | | | | | |
+
+`*` c03 rows inferred as 1 + draft steps since the previous verify (no row
+count in roctracer names). q27 rows from the Normalize grid.
+
+#### Ranked work list (shared kernel families, gap-weighted across models)
+
+1. **Prefill dense projection GEMM** (HalfPrefillGemm 256x256, TiledGemm
+   Q8HalfTile, W8A8BlockedWmma): 53% (q4), 61% (c03), 68% (q27), 75% (fng)
+   of 55 TFLOPS; 33–90% of prefill time (q27 90%). Limiter to check:
+   dequant-to-F16 in the K loop and tile occupancy; q27's IQ4_XS/IQ4_NL tiles
+   dominate (t13/t23).
+2. **Prefill routed experts** (RoutedF16Product, c03 bucketed
+   HalfPrefillGemm z=1144): 42–52% of WMMA peak, 24–35% of prefill. Ragged
+   buckets, per-expert small M, weight decode per tile.
+3. **Prefill combine/epilogue glue** (HcCombineVec4 HalfExpertRows /
+   Exl3PrefillMoeRows, HcMixEpilogueVec4): 12–17% of prefill with no useful
+   math (q4: 1.8 ms per layer for ~200 MB of traffic, ~110 GB/s). Fold the
+   expert-weighted sum into the routed down epilogue and the HC update into
+   one pass.
+4. **Decode HC mix projection** (HcMixQ8FusedKernel; c03 RowGemm Q8): 44%
+   (c03), 52% (q4), 61% (fng) of 240 GB/s, 15–19% of AR token time. A q4
+   site (down 260 + up 8192 rows, ~4.5 MB Q8) takes 37 µs; at the ceiling it
+   is ~19 µs.
+5. **c03 dense EXL3 GEMV, 1 row** (Exl3GemvKernel): 154 GB/s (64%), 40% of
+   c03 AR. The multi-row verify instance is faster than AR for the same
+   weights (dense 0.78× AR at R>=5), so the 1-row instance leaves bandwidth
+   on the table (likely too few waves / trellis decode ALU per byte).
+6. **Verify routed experts** (MappedProjection rows, RoutedGemv): scales with
+   the union of experts (1.66× AR at R=2, 3.7× at R=5); bytes ideal is
+   80–90% met under the uniform-routing bound, so the gain needs real expert
+   overlap reuse (one weight read per unique expert across rows).
+7. **q4 verify lm head (Q6_K)**: 1.93× AR at R=5 where fng's Q8 head stays at
+   1.04×: the Q6_K multi-row head re-reads weights per row.
+8. **Prefill attention** (WmmaCausalAttention): 12–27% of peak, 4–9% of
+   prefill. **Prefill GDN** (BatchedDeltaNetRowSplit, FP32): 22–27% of FP32
+   VALU, 3–8% of prefill.
+9. **Decode routed experts** (MappedProjection 1-row, RoutedGemv): 77–84%,
+   19–24% of AR.
+10. **Small glue**: q27 Normalize<32> runs one workgroup, ~11 µs × 129 per
+   token (1.8% of 27B AR); c03 routed glue (RotateExpertRows,
+   ActivateExpertRows, CombineRows) 4.1% of AR; EXL3 rotate glue 4% of c03
+   prefill; q4 decode GDN 75%.
+
+At or near ceiling (leave): decode dense Q8 GEMV (91–95%), lm head 1-row
+(96–99%), q27 dense GEMV (93%), fng/q27 GDN decode (90–100%).
+
+#### Caveats
+
+- Serialized traces remove stream overlap; c03 decode needed roctracer
+  (rocprofv3 queue interposition hangs c03 decode, with and without
+  serialization; killed after 6 and 3 minutes).
+- Device-byte rules are from encoding.hpp, not read back from the device.
+- Routed verify ideal assumes independent uniform routing per row (upper
+  bound on unique experts); the trace records no expert IDs.
+- Prefill FLOP formulas for attention/GDN are estimates.
+- Spec bench uses a synthetic p16 prompt; one run each, no repetitions.
+
+#### Commands
+
+- traces: `ceiling/all.sh` (gpurun.sh + `ceiling/run.sh MODEL wall|wallsp|pp|ar|sp`,
+  rocprofv3 `--kernel-trace`, AMD_SERIALIZE_KERNEL=3), c03 decode
+  `ceiling/rt.sh ar|sp` (roctracer 10.1, AMD_SERIALIZE_KERNEL=3).
+- bench args: pp `--speculative off -p 2048 -n 1`, ar `--speculative off -p 16
+  -n 64`, sp `<spec args> -p 16 -n 64`, all `-d 0 -r 1 --temperature 0 --seed
+  42`; c03 `--hc-mode q8-calibrated --kv-cache-type kvarn-k8v8`, fng
+  `kvarn-k8v8`, q27 `kvarn-k4v4`, q4 default.
+- tables: `python3 ceiling/make_table.py`.
 
 ## Shared EXL3 projections (2026-12-07)
 
