@@ -41,9 +41,9 @@ __device__ __forceinline__ float3 DeltaKqScales(float4 q4, float4 k4,
   float kq = (k4.x * q4.x) + (k4.y * q4.y) + (k4.z * q4.z) + (k4.w * q4.w);
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
-    k_sq += __shfl_xor(k_sq, offset);
-    q_sq += __shfl_xor(q_sq, offset);
-    kq += __shfl_xor(kq, offset);
+    k_sq += XorLane(k_sq, offset);
+    q_sq += XorLane(q_sq, offset);
+    kq += XorLane(kq, offset);
   }
   return {1.0F / sqrtf(k_sq + eps),
           (1.0F / sqrtf(static_cast<float>(kRowSplitDim))) *
