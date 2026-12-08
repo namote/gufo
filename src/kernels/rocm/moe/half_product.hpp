@@ -38,12 +38,9 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   const unsigned first_half = lane / 16;
   constexpr unsigned strips = 4, threads = 256;
   constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
-  // Each strip starts two 16-byte bank groups after the previous one.
-  // Eight writer lanes cover two rows by four strips. Readers of one strip
-  // cover consecutive rows, with the same addresses in both half-waves.
+  // Two bank groups of padding separate the strips written by eight lanes.
   __shared__ uint4 activation[2][strips][Rows + 2];
-  // Carry the write slot across row tiles and items, including odd K32
-  // counts. Each barrier publishes this slot and retires reads of the other.
+  // Each barrier publishes its write slot and retires reads of the other.
   unsigned slot = 0;
 
   for (unsigned index = blockIdx.y, end = items.Size(); index < end;
@@ -91,8 +88,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             if (row < live_panels * 16)
               activation[slot][strip % strips][row] = next_a[i];
           }
-          // The two half-waves load different halves of each column, then
-          // exchange them so each K16 contribution enters the same F32 chain.
+          // Exchange K16 weights between half-waves in contraction order.
           using Bits = unsigned __attribute__((ext_vector_type(8)));
           const HalfFragment own = load.Decode(next_w, step, first_half);
           const Bits bits = __builtin_bit_cast(Bits, own);
@@ -127,7 +123,6 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
           }
         }
       }
-      // Reuse both activation slots. Wider output tiles fit in row slabs.
       const auto store = [&]<class Value, class Staged>() {
         constexpr unsigned width = sizeof(uint4) / sizeof(Value);
         constexpr unsigned chunks = block_cols / width;
@@ -135,9 +130,10 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             2 * strips * Rows * sizeof(uint4) / (block_cols * sizeof(Staged));
         static_assert(slab_rows % 2 == 0 && Rows % slab_rows == 0);
         auto* stage = reinterpret_cast<unsigned char*>(&activation);
-        const unsigned col0 = blockIdx.x * block_cols;
+        // The epilogue writers in each half-wave use distinct banks.
+        const unsigned stage_col = col % block_cols ^ (first_half * wave_cols);
         const unsigned chunk_col = (tid % chunks) * width;
-        const unsigned dst_col = col0 + chunk_col;
+        const unsigned dst_col = blockIdx.x * block_cols + chunk_col;
 #pragma unroll
         for (unsigned base = 0; base < Rows; base += slab_rows) {
           if (base >= count)
@@ -147,16 +143,19 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
           for (unsigned r = 0; r < slab_rows; r += 2) {
             const unsigned tile_row = base + r;
             float value = sums[tile_row / 16][tile_row % 16 / 2];
-            float up = 0;
             if constexpr (products == 2)
-              up = XorLane(value, 8);
-            if (product == 0) {
-              if constexpr (products == 2)
-                value = activation::GatedValue<true>(value, value) * up;
-              const Staged result = Staged(value);
+              value = activation::GatedValue<true>(value, value) *
+                      XorLane(value, wave_cols);
+            unsigned word = __builtin_bit_cast(unsigned, value);
+            if constexpr (sizeof(Staged) == 2) {
+              const auto pair = __floats2half2_rn(value, XorLane(value, 1));
+              word = __builtin_bit_cast(unsigned, pair);
+            }
+            if (product == 0 && (sizeof(Staged) == 4 || col % 2 == 0)) {
               const unsigned i =
-                  ((r + first_half) * block_cols + col - col0) * sizeof(Staged);
-              __builtin_memcpy(stage + i, &result, sizeof(result));
+                  ((r + first_half) * block_cols + stage_col) * sizeof(Staged);
+              auto* dst = __builtin_assume_aligned(stage + i, sizeof(word));
+              __builtin_memcpy(dst, &word, sizeof(word));
             }
           }
           __syncthreads();
@@ -164,15 +163,15 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             const unsigned valid = min(width, channels - dst_col);
             const unsigned rows = min(slab_rows, count - base);
             for (unsigned r = tid / chunks; r < rows; r += 256 / chunks) {
-              int dest = -1;
-              if (chunk_col == 0)
-                dest = out.dest[first + base + r];
-              dest = __shfl(dest, 0, chunks);
-              if (dest >= 0)
+              const int dest = __shfl(
+                  chunk_col == 0 ? out.dest[first + base + r] : -1, 0, chunks);
+              if (dest >= 0) {
+                const unsigned staged_col = chunk_col ^ (r % 2 * wave_cols);
                 out.template StoreChunk<Value, Staged>(
                     dest, dst_col,
-                    stage + (r * block_cols + chunk_col) * sizeof(Staged),
+                    stage + (r * block_cols + staged_col) * sizeof(Staged),
                     valid);
+              }
             }
           }
         }

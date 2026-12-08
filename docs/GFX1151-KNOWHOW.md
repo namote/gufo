@@ -8293,3 +8293,20 @@ counters. GGUF pp2048 -n 1, all routed half dispatches summed, base
   (×2.0), misses/FETCH equal; LDS bank conflicts 3.6e8 → 2.9e8.
 DRAM traffic and L2 misses are identical: the gap is LGKM waits (LDS and
 scalar/K$ loads), barrier waits and new LDS bank conflicts in the pair.
+
+### 11j routed epilogue bank words (compile screen)
+
+Q4_K alone accounts for 214,599,903 of the candidate bank-conflict cycles
+in 141 pair dispatches. The base Q4_K pair has 3,421,600 active waves.
+At 64 halfword stores per wave, that gives 218,982,400 candidate store
+opportunities using the base wave count. The per-dispatch median ratio
+of conflict cycles to these opportunities is 1.0. In the candidate ISA,
+each adjacent pair of epilogue writers targets the same bank word.
+Packing both halves into one writer and XOR-skewing odd rows replaces
+all 64 static halfword store sites with DWORD stores. Q4_K pair VGPR
+stays at 155 with zero scratch, and code grows 22,836 to 23,112 B.
+Q5_1 down stays at 150 VGPR and zero scratch, with code 13,680 to 15,760 B.
+Eight host-emulated cases match their rounded F32 reference, including
+odd K32, ragged channels, and all epilogue modes. The output conversion
+schedule changes in the pair ISA. Device quality and how much of the
+aggregate conflict counter this removes are pending.
