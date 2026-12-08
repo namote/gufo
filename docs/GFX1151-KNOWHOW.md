@@ -8729,3 +8729,14 @@ Host RMS reciprocal rounding can change output bits. The working
 estimate is about 0.5 µs/launch against 11p, with zero quality loss
 accepted. Actual timing, device output quality and net gain over
 `1700ab736` remain pending.
+
+### Fused HC decode (1b7a4d2c0, 6ade0d92e) and panel prefetch fix (c5552e338): kept
+
+Bench alternating with 11o: GGUF tg128 31.01/31.05 → 31.17/31.19 (+0.5%),
+EXL3 c03 tg128 30.81/30.79 → 31.01/30.96 (+0.6%); pp2048 GGUF 1,882/1,876
+→ 1,879/1,872, c03 1,413/1,410 → 1,411/1,411 (neutral). Concurrent trace
+(cq-cand vs co-cand): Conv 1024×1 4.98 → 4.42 ms, Attention 832×1 4.12 →
+3.74, GDN out 160×1 kept at 0.71; in-trace pp 1,848 → 1,876. Side-lane
+shared down 4×2 160×1 stays 5.0 ms (11n 1.3): its 48 KiB K64 tile cannot
+co-reside with the routed kernel, which eats the main-lane gain. Quality vs
+base: mean top-20 KL GGUF 0.0024, c03 0.0020; long-prompt greedy 8/8.
