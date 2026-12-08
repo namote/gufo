@@ -106,13 +106,12 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
   const bool skinny = rows <= 16, aligned = k % 16 == 0;
   dim3 split_grid(grid.x, (m + 63) / 64);
   const auto tiles = std::size_t(split_grid.x) * split_grid.y;
-  if (aligned && k >= 2048 && output_stride == m && grid.x <= 2 && tiles < 40)
+  // Only deep K pays for the clear and the atomic sums (KNOWHOW 11h).
+  if (aligned && k >= 64 * 64 && output_stride == m && grid.x <= 2 &&
+      tiles < 40)
     split_grid.z =
         std::min(80 / tiles, k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
-  // Shallow K needs full token tiles and few tiles or low atomic fan-in.
-  const bool split_full = rows % (skinny ? 16 : 64) == 0 &&
-                          (tiles <= 2 || (grid.x > 1 && split_grid.z <= 4));
-  const bool split = split_grid.z > 1 && (k >= 64 * 64 || split_full);
+  const bool split = split_grid.z > 1;
   if (!split && aligned)
     launch.template operator()<128, 64, 2, true>(grid);
   else if (!split)
