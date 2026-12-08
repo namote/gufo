@@ -9164,3 +9164,16 @@ fraction of the measured 5.7 ms increase in cycle cost, tentatively
 0.1–0.3 ms per cycle. The archived timing mixes different verification
 histories, so it does not attribute the rest to a kernel. Greedy
 equality, timing and acceptance for 11ac await the matched runs.
+
+### 11ac: shared F16 split-K order and Q5_1 sums (kept), equality held
+
+Spec == AR 6/6 EQUAL. Bench vs base, alternating, pp2048/tg128: c03
+1,435/29.8 → 1,413/30.8 (−1.5% / +3.4%), fng 1,909/31.70 → 1,870/31.20
+(−2.0% / −1.6%), Qwen4 3,542/58.5 → 3,463/58.2 (−2.3% / −0.5%), 27B
+684.5/12.12 → 687.7/12.63 (+0.5% / +4.2%). MTP with production args over
+the ten greedy server prompts (scripts/mtp_sum.py, completion tok/s and
+acceptance): fng 52.99 (70.8%) → 48.91 (73.9%), Qwen4 88.74 (65.1%) →
+79.63 (65.7%). KL vs base: fng 0.0028, c03 0.0020, Qwen4 0.0110.
+The single-prompt MTP bench is unusable for comparison when the greedy
+text changes (acceptance moved 89/110 → 65/101 between builds); judge MTP
+on the multi-prompt server numbers.
