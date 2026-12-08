@@ -38,7 +38,8 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   const unsigned first_half = lane / 16;
   constexpr unsigned strips = 4, threads = 256;
   constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
-  // Two bank groups of padding separate the strips written by eight lanes.
+  // Give each wave two rows per panel and retain all four strips per row.
+  const unsigned writer_row = lane / 8 * 16 + wave * 2 + lane % 8 / strips;
   __shared__ uint4 activation[2][strips][Rows + 2];
   unsigned slot = 0;  // Each K barrier retires the other slot.
 
@@ -58,13 +59,11 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
       uint4 next_a[loads];
 #pragma unroll
       for (unsigned i = 0; i < loads; ++i) {
-        const unsigned strip = tid + i * threads, row = strip / strips;
-        if (row < count) {
-          const int index = items.input_index[first + row];
-          if (index >= 0)
-            source[i] = (GlobalHalf*)(items.input + std::size_t(index) * k +
-                                      strip % strips * 8);
-        }
+        const unsigned row = writer_row + i * (threads / strips);
+        const int index = row < count ? items.input_index[first + row] : -1;
+        if (index >= 0)
+          source[i] = (GlobalHalf*)(items.input + std::size_t(index) * k +
+                                    lane % strips * 8);
       }
       const auto fetch_activation = [](GlobalHalf* src, unsigned block) {
         uint4 value{};
@@ -84,9 +83,9 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         for (unsigned step = 0; step < blocks; ++step, slot ^= 1) {
 #pragma unroll
           for (unsigned i = 0; i < loads; ++i) {
-            const unsigned strip = tid + i * threads, row = strip / strips;
+            const unsigned row = writer_row + i * (threads / strips);
             if (row < live_panels * 16)
-              activation[slot][strip % strips][row] = next_a[i];
+              activation[slot][lane % strips][row] = next_a[i];
           }
           // Exchange K16 weights between half-waves in contraction order.
           using Bits = unsigned __attribute__((ext_vector_type(8)));

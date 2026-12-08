@@ -8358,3 +8358,23 @@ from 24 to 22 barrier sites across all epilogue modes. Ten host-emulated
 cases pass with two-byte-aligned input, including a strided grid and two
 row tiles within an item. This removes a contributor to LGKM waits.
 The share of the measured 2.59× down wait ratio remains unmeasured.
+
+### 11j follow-up B: distribute routed activation work by panel
+
+Previously a live 16-row activation panel could put eight rows of
+gather and LDS writes on each of two waves while six skipped it. Each
+wave now owns two rows of every panel, using the same shared activation
+addresses and distinct bank groups within each eight-lane write phase.
+The K16 weight exchange executes on all waves and still emits 147
+static v_cndmask sites in the 128-row Q4_K pair symbol, against 17 in
+1700ab736. This change targets imbalance in the gather and LDS writes.
+For a single live panel the number of waves issuing those stores rises
+from two to eight at the same byte count. Full tiles already had equal
+work. Timing and dynamic instruction counts need measurement.
+
+Relative to follow-up A, the 128-row Q4_K pair uses 154 vs 155 VGPRs
+and Q5_1 down stays at 150. Both retain zero scratch, the same static
+barrier and activation load/store counts, and zero FLAT instructions.
+The ten host-emulated cases pass. A CPU enumeration confirms full LDS
+coverage and equal per-wave store counts for all 208 live row counts
+across the 16-, 64- and 128-row instantiations.
