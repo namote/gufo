@@ -8406,3 +8406,14 @@ Bench GGUF pp2048 alternating with 11j: 1,832/1,828 vs 1,833/1,830 —
 neutral (routed kernels overlap other streams in the real run), +11 src
 lines. Rejected under the net-deletion rule. Open lead: the 16 v_cndmask
 per K32 step for `first_half == h ? bits : other`.
+
+### Concurrent-trace finding and residency retile (rejected)
+
+Concurrent trace (SER=0) GGUF pp2048: span 2,518 → 2,668 ms, main lane
+kernels 2,299 → 2,452 ms. Base split the GDN input projection into two
+DenseF16 launches (16×40 on the main lane, 16×24 on the side lane, the
+latter mostly while the main lane waited at markers); the merged TiledGemm
+ConvEpilogue (grid 1024, 4.45 ms) runs on the main lane. e11428bce halved
+the Conv/FloatOutput/MixEpilogue tiles to raise residency (VGPR 221 → 150,
+blocks/WGP 3 → 4): GGUF pp2048 1,826 → 1,720 (−6%). Reverted (c3e1d2c9f).
+Serial kernel time is not the wall critical path for the routed kernels.
