@@ -8600,34 +8600,6 @@ down 160×1 1.33 → 5.03 ms (48 KiB LDS, now runs into routed down). EXL3 c03
 template and grid), ActivateExpertRows vs RestoreActivateScaleBuckets +6.5,
 wide in-proj/QKV +4.9, GDN +3.5, router −3.3.
 
-### 11u EXL3 expert activation loads (compile screen)
-
-In c03 pp2048 pass B (`ce-base`/`ce-cand`), the 46 main-lane activations
-take 24.388 → 30.904 ms (0.530 → 0.672 ms each). A side GEMM overlaps
-90.0% → 91.3% of that time. Both launches use 20,480 blocks of 160 threads.
-Each live 640-channel row requests 2,560 B of dots and 3,840 B of signs and
-writes 1,280 B of down input and a 4 B exponent, plus scalar metadata reads.
-The signs can hit cache. Out-of-range rows exit before reading the payload,
-and both kernels use one row exponent reduction, one barrier and 256 B LDS.
-
-From 1700ab736 through 11o to 11u, ROCm 10.1 emits 765 → 733 → 695 gfx1151
-instructions and 8 → 13 → 3 full VM waits. The 11o schedule puts the
-second 8 B dot load after most of the gate butterfly and serializes the
-2 B sign loads. The shared activation now loads each lane's four adjacent
-signs as one 8 B word. Two wide and twelve narrow global loads become five
-wide loads. The second dot load issues before the butterfly finishes its first
-wave exchange. Both stores retain their widths and streaming policy. A
-row-wide guard skips the rescale loop for nonpositive exponents. The
-rounding and exponent contract are unchanged.
-
-Packed scaled VGPR/SGPR counts are 25/24 → 21/28 → 23/24, with no scratch.
-The 11o → 11u allocation stays at 24 VGPRs for that instance, rises from
-32 to 40 for unscaled packed prefill and from 24 to 32 for scaled assigned
-decode. Those instances also have no spills. The pinned build, EXL3 CPU
-reference and FP16 scaling oracle passed.
-Estimated recovery is 3–6 ms in the main-lane kernel sum for c03 pp2048.
-GPU timing, model quality and the effect on wall time remain unmeasured.
-
 ### 11v DeltaNet Q/K reduction (compile screen)
 
 The main-lane prefill B traces (`cc-base`/`cq-cand` and
