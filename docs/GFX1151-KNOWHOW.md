@@ -9011,3 +9011,14 @@ FP32 butterfly result in 152,000 comparisons, including ragged token
 tiles. The four reported dense roles account for about 55 µs per GDN step
 of the matched four-row gap. The estimate here is 20–55 µs per step;
 GPU throughput and greedy parity are pending.
+
+### 11z verify fixes: routed down strip, sketch rows, dense Q8 lane reductions
+
+Bench tg128 p512 (11y → 11z): fng MTP 52.8/52.9 → 58.1/57.6 (+9.4%),
+Qwen4 MTP 74.5/74.5 → 74.8/71.0 (noise), fng AR 31.19/31.23 → 30.69/30.71
+(−1.6%), c03 AR equal. Split by reverting one commit at a time: without the
+dense Q8 lane reductions (64d6766bd) fng MTP 56.9 → 54.7 and AR 30.67 →
+30.84; without the routed down 8-row strip (4613fec8b) fng MTP 57.4 → 54.9
+and AR 30.69 → 31.03. Both trade AR decode for verify rows; kept, and the
+routed down strip is to be chosen by a CTA-count shape rule so the
+one-token step keeps the one-row-per-wave grid.
