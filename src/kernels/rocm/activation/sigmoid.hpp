@@ -19,7 +19,8 @@ __device__ inline float SigmoidF(float x) {
   return GatedValue<true>(1.F, x);
 #endif
 }
-__device__ inline float SiluF(float x) {
-  return x * SigmoidF(x);
+__device__ inline float SiluF(float x, float up = 1.F) {
+#pragma clang fp reassociate(off) contract(off)
+  return (x * up) * SigmoidF(x);
 }
 }  // namespace gufo::hip::activation

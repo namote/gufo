@@ -79,6 +79,7 @@ struct MappedProjection {
   template<unsigned Tokens>
   __device__ void ProjectIndexed(unsigned base, unsigned job,
                                  unsigned k) const {
+#pragma clang fp reassociate(off) contract(off)
     static_assert(Stripe == 1 || Tokens == 1);
     constexpr unsigned Width = Stripe == 1 ? Tokens : Stripe;
     const Pair pair = Locate(map, job);
@@ -142,9 +143,7 @@ struct MappedProjection {
         const auto off = Stripe == 1
                              ? std::size_t(destination[t]) * map.ldy + r
                              : std::size_t(pair.output) * map.ldy + r + t;
-        y[off] = other && !second
-                     ? activation::GatedValue<true>(first, first) * next
-                     : first;
+        y[off] = other && !second ? activation::SiluF(first, next) : first;
         if (second)
           second[off] = next;
       }

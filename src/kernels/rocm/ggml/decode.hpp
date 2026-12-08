@@ -15,6 +15,7 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/iq3s_grid.hpp"
+#include "src/kernels/rocm/sync.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 
 namespace gufo::hip {
@@ -368,6 +369,7 @@ __device__ __forceinline__ RawWeights<Type> LoadRaw(
 }
 template<core::GgmlType Type, bool Cached = false>
 __device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
+#pragma clang fp reassociate(off) contract(off)
   using core::GgmlType;
   QuantSub16 q;
   q.offset = 0;
@@ -666,13 +668,14 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
 
 template<bool Affine, class X>
 __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x) {
+#pragma clang fp reassociate(off) contract(off)
   float dot = 0;
 #pragma unroll
   for (unsigned j = 0; j < 16; ++j) {
     const float code = static_cast<float>(weight.q[j]);
     const float w =
         Affine ? __builtin_fmaf(weight.scale, code, -weight.offset) : code;
-    dot += w * static_cast<float>(x[j]);
+    dot = __builtin_fmaf(w, static_cast<float>(x[j]), dot);
   }
   return Affine ? dot : weight.scale * dot;
 }
@@ -717,13 +720,11 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
       });
     } else {
       ForQuantSub16<Type>(row, k, lane, [&](unsigned sub, const auto& weight) {
+#pragma clang fp reassociate(off) contract(off)
         sum += Sub16Dot<Type == GgmlType::kQ5_1>(weight, x + sub * 16);
       });
     }
-#pragma unroll
-    for (int off = 16; off; off /= 2)
-      sum += __shfl_xor(sum, off, 32);
-    return sum;
+    return WaveSum(sum);
   }
 }
 

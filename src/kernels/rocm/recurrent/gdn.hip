@@ -235,30 +235,23 @@ __device__ __forceinline__ float UpdateGatedRow(float (&row)[slice],
                                                 float decay, float b,
                                                 const float (&kr)[slice],
                                                 float& error) {
+#pragma clang fp reassociate(off) contract(off)
   float u = 0.0f;
   const DeltaRule rule{decay, b};
 #pragma unroll
   for (std::uint32_t i = 0; i < slice; ++i) {
     row[i] = rule.DecayState(row[i]);
-    u += rule.Dot(row[i], kr[i]);
+    u = __builtin_fmaf(row[i], kr[i], u);
   }
-#pragma unroll
-  for (unsigned off = kGdnLanes / 2; off > 0; off >>= 1) {
-    u += XorLane(u, off);
-  }
-  error = rule.Error(vv, u);
+  error = rule.Error(vv, WaveSum<kGdnLanes>(u));
   const float gain = rule.Gain(error);
   float acc = 0.0f;
 #pragma unroll
   for (std::uint32_t i = 0; i < slice; ++i) {
     row[i] = rule.Correct(row[i], kr[i], gain);
-    acc += rule.Dot(row[i], q[i]);
+    acc = __builtin_fmaf(row[i], q[i], acc);
   }
-#pragma unroll
-  for (unsigned off = kGdnLanes / 2; off > 0; off >>= 1) {
-    acc += XorLane(acc, off);
-  }
-  return acc;
+  return WaveSum<kGdnLanes>(acc);
 }
 
 template<bool StreamStore, typename StateT, class WaitForRows, class Publish>

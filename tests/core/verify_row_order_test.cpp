@@ -1,0 +1,289 @@
+// Host specifications of the lane-local and wave reduction orders used by
+// the decode RowGemm instances. Use the same inputs for scalar and tiled rows.
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+using Wave = std::array<float, 32>;
+template<unsigned Rows>
+using Tile = std::array<Wave, Rows>;
+
+bool Same(float a, float b) {
+  return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+float Sample(unsigned i) {
+  return std::ldexp(float(int(i * 47 % 101) - 50), int(i % 27) - 19);
+}
+
+void Butterfly(Wave& wave, unsigned step) {
+  for (; step; step >>= 1) {
+    const Wave prior = wave;
+    for (unsigned lane = 0; lane < wave.size(); ++lane)
+      wave[lane] = prior[lane] + prior[lane ^ step];
+  }
+  for (float& sum : wave)
+    if (sum == 0.0F)
+      sum = 0.0F;
+}
+
+// PackedRows uses ForAffineStrips: one lane's low/high K16 fragments
+// separated by K32 share a decoded strip. The offset applies once per K32.
+template<unsigned Rows>
+Tile<Rows> RoutedGate(unsigned expert, unsigned first, unsigned count) {
+  Tile<Rows> sums{};
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned strip = lane; strip < 80; strip += 32) {
+      const unsigned j = strip * 2 - strip % 2;
+      for (unsigned half = 0; half < 2; ++half) {
+        const float weight_scale =
+            0.7138671875F * float(1 + (strip + expert + half) % 63);
+        const float offset = 0.0030670166015625F * float((strip + expert) % 9);
+        for (unsigned t = 0; t < count; ++t) {
+          const unsigned block = j / 2 + half, row = first + t;
+          const float dx = 0.10101318359375F * float(1 + (row + block) % 7);
+          const int dot =
+              int((block * 5881 + row * 37 + expert) % 19001) - 9500;
+          const float sum_x = Sample(block + row * 55);
+          float& sum = sums[t][lane];
+          sum = std::fma(weight_scale * dx, float(dot), sum);
+          if (j % 2 == 0 && offset != 0)
+            sum = std::fma(-offset, sum_x, sum);
+        }
+      }
+    }
+  }
+  return sums;
+}
+
+// The indexed Q5_1 down stripe shares the input across output channels;
+// the scalar version reaches the same sub16 dot via QuantWarpBlockDot.
+template<unsigned Channels>
+Tile<Channels> RoutedDown(unsigned token, unsigned first, unsigned count) {
+  Tile<Channels> sums{};
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned sub = lane; sub < 40; sub += 32) {
+      std::array<float, 16> x;
+      for (unsigned j = 0; j < 16; ++j)
+        x[j] = Sample(sub * 16 + j + token * 71);
+      for (unsigned r = 0; r < count; ++r) {
+        const unsigned row = first + r;
+        float part = 0.0F;
+        for (unsigned j = 0; j < 16; ++j) {
+          const float w =
+              std::fma(0.03778076171875F, float((sub + row * 7 + j) % 32),
+                       -0.1337890625F);
+          part = std::fma(w, x[j], part);
+        }
+        sums[r][lane] += part;
+      }
+    }
+  }
+  return sums;
+}
+
+template<unsigned Width, unsigned Tokens, unsigned Strips, bool Chain>
+Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k) {
+  Tile<Tokens> sums{};
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned base = lane * Width; base < k; base += Strips * 32 * Width) {
+      for (unsigned strip = 0; strip < Strips; ++strip) {
+        const unsigned col = base + strip * 32 * Width;
+        if (col >= k)
+          break;
+        for (unsigned t = 0; t < count; ++t) {
+          float& sum = sums[t][lane];
+          float part = Chain ? sum : 0.0F;
+          for (unsigned j = 0; j < Width; ++j) {
+            const float w = col + j < k ? Sample(col + j) : 0.0F;
+            const float x =
+                col + j < k ? Sample(col + j + (first + t) * 7) : 0.0F;
+            part = std::fma(w, x, part);
+          }
+          sum = Chain ? part : sum + part;
+        }
+      }
+    }
+  }
+  return sums;
+}
+
+template<unsigned Rows, class Singleton>
+bool Match(Tile<Rows> multi, unsigned count, Singleton singleton) {
+  for (unsigned t = 0; t < count; ++t) {
+    auto scalar = singleton(t);
+    Butterfly(scalar, 16);
+    Butterfly(multi[t], 16);
+    for (unsigned lane = 0; lane < 32; ++lane)
+      if (!Same(scalar[lane], multi[t][lane]))
+        return false;
+  }
+  return true;
+}
+
+bool RoutedAndLinear() {
+  Wave zeros;
+  zeros.fill(-0.0F);
+  Butterfly(zeros, 16);
+  if (!Same(zeros[0], 0.0F))
+    return false;
+  // One concrete 11x lowering moved the dot before the GGML scale code.
+  const float d = 0.7138671875F, dx = 0.10101318359375F, code = 45.F;
+  const float dot = 7983.F, acc = 0.7890625F;
+  if (Same(std::fma((d * dx) * dot, code, acc),
+           std::fma((d * code) * dx, dot, acc)))
+    return false;
+  // Q5_1's old four-way FMA tree can keep a different subset of unit terms.
+  float ordered = 0.0F;
+  std::array<float, 4> split{};
+  for (unsigned j = 0; j < 16; ++j) {
+    const float x = j == 0 ? 1e8F : j == 2 ? -1e8F : 1.0F;
+    ordered = std::fma(1.0F, x, ordered);
+    split[j % 4] = std::fma(1.0F, x, split[j % 4]);
+  }
+  if (!Same(ordered, 13.0F) ||
+      !Same((split[0] + split[2]) + (split[1] + split[3]), 8.0F))
+    return false;
+  for (unsigned count = 1; count <= 8; ++count) {
+    if (count <= 4 &&
+        !Match<4>(RoutedGate<4>(11, 3, count), count,
+                  [](unsigned t) { return RoutedGate<1>(11, t + 3, 1)[0]; }))
+      return false;
+    if (!Match<8>(RoutedDown<8>(4, 21, count), count,
+                  [](unsigned r) { return RoutedDown<1>(4, r + 21, 1)[0]; }))
+      return false;
+    for (unsigned k : {653U, 768U, 1024U}) {
+      if (!Match<8>(Linear<8, 8, 1, false>(3, count, k), count,
+                    [k](unsigned t) {
+                      return Linear<8, 1, 1, false>(t + 3, 1, k)[0];
+                    }) ||
+          !Match<8>(Linear<4, 8, 2, true>(3, count, k), count, [k](unsigned t) {
+            return Linear<4, 1, 4, true>(t + 3, 1, k)[0];
+          }))
+        return false;
+    }
+  }
+  return true;
+}
+
+// A row of the F32 recurrent state: four lanes, 32 elements per lane.
+using State = std::array<float, 128>;
+void GdnRows(State& state, unsigned first, float* out, unsigned rows) {
+  for (unsigned t = first; t < first + rows; ++t) {
+    Wave prediction{}, result{};
+    State key;
+    for (unsigned i = 0; i < state.size(); ++i) {
+      key[i] = Sample(i + t * 3) / 65536.F;
+      state[i] *= 0.97F;
+      auto& lane = prediction[i / 32];
+      lane = std::fma(state[i], key[i], lane);
+    }
+    Butterfly(prediction, 2);
+    for (unsigned i = 0; i < state.size(); ++i) {
+      const unsigned lane = i / 32;
+      const float gain = 0.89F * (0.03F - prediction[lane]);
+      state[i] = std::fma(gain, key[i], state[i]);
+      result[lane] = std::fma(state[i], Sample(i + t * 7), result[lane]);
+    }
+    Butterfly(result, 2);
+    *out++ = result[0];
+  }
+}
+
+bool Recurrent() {
+  State multi{}, scalar{};
+  std::array<float, 8> out;
+  GdnRows(multi, 0, out.data(), out.size());
+  for (unsigned t = 0; t < out.size(); ++t) {
+    float one;
+    GdnRows(scalar, t, &one, 1);
+    if (!Same(one, out[t]))
+      return false;
+  }
+  for (unsigned i = 0; i < multi.size(); ++i)
+    if (!Same(multi[i], scalar[i]))
+      return false;
+  return true;
+}
+
+// PackedRowDot gives two lanes each K32 and walks K in ascending groups.
+// Fused HC may fetch two strips per iteration at width one.
+template<unsigned Rows, unsigned Group>
+Tile<Rows> Packed(unsigned first, unsigned count, unsigned blocks) {
+  Tile<Rows> sums{};
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned b = lane / 2; b < blocks; b += Group * 16) {
+      for (unsigned g = 0; g < Group; ++g) {
+        const unsigned block = b + g * 16;
+        const float dw = 0.017852783203125F * float(1 + block % 7);
+        for (unsigned t = 0; t < count; ++t) {
+          const unsigned token = first + t;
+          const float dx = 0.10101318359375F * float(1 + (block + token) % 5);
+          const int dot =
+              int((block * 3481 + lane * 591 + token * 89) % 180001) - 90000;
+          sums[t][lane] = std::fma(dw * dx, float(dot), sums[t][lane]);
+        }
+      }
+    }
+  }
+  return sums;
+}
+
+template<unsigned Rows>
+bool PackedOrder() {
+  constexpr unsigned slots = std::bit_ceil(Rows), lanes = 32 / slots;
+  for (unsigned blocks : {3U, 20U, 32U, 64U}) {
+    for (unsigned count = 1; count <= Rows; ++count) {
+      const auto packed = Packed<Rows, 1>(7, count, blocks);
+      Tile<slots> tile{};
+      for (unsigned t = 0; t < count; ++t) {
+        tile[t] = packed[t];
+        const auto scalar = blocks % 32 == 0
+                                ? Packed<1, 2>(7 + t, 1, blocks)[0]
+                                : Packed<1, 1>(7 + t, 1, blocks)[0];
+        for (unsigned lane = 0; lane < 32; ++lane)
+          if (!Same(scalar[lane], tile[t][lane]))
+            return false;
+      }
+      auto distributed = tile;
+      for (unsigned step = 16; step >= lanes; step >>= 1) {
+        const auto previous = distributed;
+        const unsigned middle = step / lanes;
+        for (unsigned t = 0; t < middle; ++t) {
+          for (unsigned lane = 0; lane < 32; ++lane) {
+            // Lane xor step sends the other half of its token pair.
+            const unsigned token = t + ((lane & step) ? middle : 0);
+            distributed[t][lane] =
+                previous[token][lane] + previous[token][lane ^ step];
+          }
+        }
+      }
+      Butterfly(distributed[0], lanes / 2);
+      for (unsigned t = 0; t < count; ++t) {
+        Butterfly(tile[t], 16);
+        for (unsigned lane = t * lanes; lane < (t + 1) * lanes; ++lane)
+          if (!Same(distributed[0][lane], tile[t][lane]))
+            return false;
+      }
+    }
+  }
+  return true;
+}
+}  // namespace
+
+int main() {
+  if (!RoutedAndLinear() || !Recurrent()) {
+    std::fputs("routed, linear, or GDN verification row order differs\n",
+               stderr);
+    return 1;
+  }
+  if (!PackedOrder<1>() || !PackedOrder<2>() || !PackedOrder<3>() ||
+      !PackedOrder<4>() || !PackedOrder<5>() || !PackedOrder<6>() ||
+      !PackedOrder<7>() || !PackedOrder<8>()) {
+    std::fputs("packed Q8 verification row order differs\n", stderr);
+    return 1;
+  }
+}

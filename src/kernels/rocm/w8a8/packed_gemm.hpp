@@ -31,12 +31,9 @@ struct PackedWeight {
   std::uint32_t scale_bits;
 };
 
-template<unsigned Tokens>
 __device__ __forceinline__ PackedWeight
 FetchPackedWeight(const Q8_0Block& block, unsigned half) {
-  PackedWeight weight{{},
-                      Tokens == 1 ? __half_as_ushort(block.d)
-                                  : __float_as_uint(__half2float(block.d))};
+  PackedWeight weight{{}, __half_as_ushort(block.d)};
   __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
   return weight;
 }
@@ -60,6 +57,7 @@ __device__ __forceinline__ void PackedRowDot(
     unsigned active, unsigned blocks, float (&result)[Rows],
     const PackedWeight* prefetched = nullptr,
     const Q8_0Block* paired = nullptr) {
+#pragma clang fp reassociate(off) contract(off)
   static_assert(Tokens > 0 && Tokens <= 32);
   constexpr unsigned lanes = kPackedTokenLanes<Tokens>;
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
@@ -70,11 +68,14 @@ __device__ __forceinline__ void PackedRowDot(
   for (unsigned i = 0; i < Rows * slots; ++i)
     sums[i] = 0;
   const auto accumulate = [&](unsigned b, const PackedWeight* ahead) {
+#pragma clang fp reassociate(off) contract(off)
     PackedWeight w[Rows];
+    float scale[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {
       const auto* row = r == 1 && paired ? paired : weights + r * blocks;
-      w[r] = ahead ? ahead[r] : FetchPackedWeight<Tokens>(row[b], half);
+      w[r] = ahead ? ahead[r] : FetchPackedWeight(row[b], half);
+      scale[r] = __half2float(__ushort_as_half(w[r].scale_bits));
     }
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) {
@@ -84,10 +85,8 @@ __device__ __forceinline__ void PackedRowDot(
       const float dx = input.Scale(0, first + t, b, 0, 0);
 #pragma unroll
       for (unsigned r = 0; r < Rows; ++r) {
-        const float dw = Tokens == 1
-                             ? __half2float(__ushort_as_half(w[r].scale_bits))
-                             : __uint_as_float(w[r].scale_bits);
-        sums[r * slots + t] += (dw * dx) * PackedDot16(w[r].codes, q);
+        auto& sum = sums[r * slots + t];
+        sum = __builtin_fmaf(scale[r] * dx, PackedDot16(w[r].codes, q), sum);
       }
     }
   };
@@ -138,6 +137,7 @@ struct PackedProjection {
   template<unsigned Tokens>
   __device__ void Project(unsigned row, unsigned first, unsigned count,
                           unsigned blocks, float* group = nullptr) const {
+#pragma clang fp reassociate(off) contract(off)
     const unsigned t = threadIdx.x % 32 / kPackedTokenLanes<Tokens>;
     constexpr bool gated = Output == PackedOutput::kSwiGlu;
     constexpr bool share = gated && Tokens > 1;
@@ -153,10 +153,10 @@ struct PackedProjection {
     float v = dots[0];
     if constexpr (gated) {
       const float g = share ? dots[1] : gate_dot[0];
-      v *= activation::GatedValue<true>(g, g);
+      v = activation::SiluF(g, v);
     }
     if constexpr (Output == PackedOutput::kSiluQ8) {
-      v = activation::GatedValue<true>(scale * v, scale * v);
+      v = activation::SiluF(scale * v);
       group[t * 32 + row % 32] = v;
     }
     out[std::size_t{first + t} * rows + row] = v;

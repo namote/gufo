@@ -120,8 +120,8 @@ __launch_bounds__(kThreads) __global__
     if (b < rank_blocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
-        first[r] = q8::FetchPackedWeight<kTokens>(rows[r * rank_blocks + b],
-                                                  unsigned(lane) % 2);
+        first[r] = q8::FetchPackedWeight(rows[r * rank_blocks + b],
+                                         unsigned(lane) % 2);
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
@@ -149,6 +149,7 @@ __launch_bounds__(kThreads) __global__
       FusedWait(&st->done[1], kFusedDownTiles);
       // Rank alignment keeps each 32-lane group inside one row.
       for (std::uint32_t k = threadIdx.x; k < kTokens * rank; k += kThreads) {
+#pragma clang fp reassociate(off) contract(off)
         const float lo = SiluF(down_scratch[k] * a.scale);
         if (unit == 0)
           a.lo[k] = lo;

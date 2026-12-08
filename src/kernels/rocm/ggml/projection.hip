@@ -49,6 +49,7 @@ struct PackedRows {
     const auto offset = row * QuantRowBytes(type, k);
     const auto* weights = static_cast<const uint8_t*>(w) + offset;
     const auto add = [&](unsigned j, const auto&... weights) {
+#pragma clang fp reassociate(off) contract(off)
       constexpr unsigned halves = sizeof...(weights);
       const QuantSub16* decoded[]{weights...};
 #pragma unroll
@@ -74,9 +75,10 @@ struct PackedRows {
             const auto& weight = decoded[h][p];
             const int dot =
                 w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[h]);
-            sums[p][t] += (weight.scale * scale) * dot;
+            auto& sum = sums[p][t];
+            sum = __builtin_fmaf(weight.scale * scale, dot, sum);
             if (j % 2 == 0 && weight.offset != 0)
-              sums[p][t] -= weight.offset * __high2float(ds[h]);
+              sum = __builtin_fmaf(-weight.offset, __high2float(ds[h]), sum);
           }
         }
       }
@@ -119,6 +121,7 @@ struct DirectRows {
   __device__ void StripeDot(Format type, const void* w, std::size_t row,
                             unsigned k, unsigned token, std::size_t ldx,
                             unsigned count, float (&sums)[Stripe]) const {
+#pragma clang fp reassociate(off) contract(off)
     const auto stride = QuantRowBytes(type, k);
     const auto* weights = static_cast<const char*>(w) + row * stride;
     for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {

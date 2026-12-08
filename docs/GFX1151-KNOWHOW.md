@@ -9064,3 +9064,43 @@ generated word) and Qwen4 own MTP; 27B DFlash2 EQUAL. A definition check:
 verify rows must produce the same per-row arithmetic as the one-row decode
 step. 11aa itself: fng MTP 58.1/57.9, AR 31.24/31.23 (11y AR 31.19/31.25,
 11z AR 30.69/30.68); KL vs base fng 0.0025, c03 0.0016, q4 0.0156.
+
+**12b kernel-order investigation.** The saved gfx1151 object from
+6c9a6599f shows a real Q4_K packed gate/up mismatch. A singleton product
+multiplies the two half scales and the integer dot ahead of the subgroup
+scale; the four-slot form puts the subgroup scale into the decoded weight
+first. A finite half-scale fixture yields 25905.224609375 vs
+25905.22265625. The fix pins decoded scale, activation scale, FMA and
+affine correction order for both K4 and K5. 97a55edaf's Q5_1 scalar dot
+compiled to four partial FMA chains; 4613fec8b's stripe uses one chain
+per channel. Both now use the shared ascending K16 chain and XOR tree.
+6257719a2 exposed the scalar/stripe split via shape selection.
+
+The dense part of 6c9a6599f changed tile size without changing the
+source K order. 64d6766bd distributes the same XOR tree to token lane
+groups. 25f3b95de changes the singleton scale storage and gate
+scheduling. The common packed contraction now shares the rounded scale
+product, accumulated FMA, and SwiGLU order while retaining the
+distributed tree, paired input reuse and fused HC prefetch.
+2c4baae16, 6bf13030e, and f0cd7c7dc change draft proposals only.
+Greedy acceptance reads the target trunk's full logits.
+
+5f0f2e41e changes GDN projection strip grouping from four to two, with
+the same lane FMA order. Router uses the same four-strip dot at both
+widths. The shared F16 RowGemm no longer takes the pre-11x
+11bdb11ae split-K singleton route; its two-wave tree could give a
+different result from grouped rows. The F32 GDN recurrence fixes the
+dot and four-lane reductions and shares the correction with replay.
+
+The device compiler's _rn add/multiply wrappers inherit fast math in
+this build. Scoped reassociation and contraction restrictions and
+explicit FMA pin the affected expressions. The built HIP IR confirms
+these flags at the affine and packed dot operations. CPU order specs
+compare row bit patterns for normal short verification (up to eight
+tokens), including partial tiles, F32 GDN state, and the affine
+counterexamples. Wave outputs canonicalize zero, including when the
+compiler peels a zero-seeded FMA into a multiply. The built packed Q8
+and fused HC instances preserve their 11aa VGPR counts and zero scratch.
+Older wide WMMA paths and FP16 per-pass recurrent rounding have separate
+arithmetic. End-to-end GPU greedy parity and performance are pending a
+matched run.

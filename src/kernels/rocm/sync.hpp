@@ -41,10 +41,13 @@ __device__ __forceinline__ T XorLane(T v, int offset) {
 
 template<int Width = 32>
 __device__ __forceinline__ float WaveSum(float sum) {
+#pragma clang fp reassociate(off) contract(off)
 #pragma unroll
   for (int step = Width / 2; step; step >>= 1)
     sum += XorLane(sum, step);
-  return sum;
+  // A peeled zero-seeded FMA can become a multiply under device fast math.
+  const auto bits = __float_as_uint(sum);
+  return __uint_as_float((bits << 1) ? bits : 0U);
 }
 
 }  // namespace gufo::hip
