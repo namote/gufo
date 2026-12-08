@@ -43,26 +43,40 @@ __device__ __forceinline__ std::uint16_t ScaleHalf(std::uint16_t bits,
          (significand & 0x3ffU);
 }
 
+__device__ __forceinline__ auto LoadSigns(const _Float16* signs) {
+  struct SignValues {
+    _Float16 values[4];
+  };
+  // The EXL3 upload aligns each sign vector, and each lane reads four halves.
+  std::uint64_t bits;
+  __builtin_memcpy(&bits, __builtin_assume_aligned(signs, 8), sizeof(bits));
+  asm volatile("" : "+v"(bits));
+  return __builtin_bit_cast(SignValues, bits);
+}
+
 template<class Input>
 __device__ __forceinline__ void RotateActivation(
     const Input* gate, const Input* up, const _Float16* gate_signs,
     const _Float16* up_signs, const _Float16* down_signs, unsigned lane,
-    unsigned first, float (&result)[4], float* activation = nullptr) {
+    unsigned first, float (&result)[4], float* activation) {
   float other[4];
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
     result[j] = static_cast<float>(gate[j]);
     other[j] = static_cast<float>(up[j]);
   }
-  arithmetic::RestoreOutputValues(result, lane, gate_signs + first);
-  arithmetic::RestoreOutputValues(other, lane, up_signs + first);
+  arithmetic::RestoreOutputValues(result, lane,
+                                  LoadSigns(gate_signs + first).values);
+  arithmetic::RestoreOutputValues(other, lane,
+                                  LoadSigns(up_signs + first).values);
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
     result[j] = ::gufo::hip::activation::SiluF(result[j]) * other[j];
     if (activation)
       activation[j] = result[j];
   }
-  arithmetic::RotateInputValues(result, lane, first, down_signs);
+  arithmetic::RotateInputValues(result, lane, 0,
+                                LoadSigns(down_signs + first).values);
 }
 
 template<unsigned MaxWaves>
@@ -89,21 +103,6 @@ __device__ __forceinline__ int BlockExponent(unsigned minimum,
   return DownExponent(minimum, maximum);
 }
 
-__device__ __forceinline__ int ScaleRotatedValues(const float (&values)[4],
-                                                  uint16_t (&bits)[4]) {
-  unsigned minimum = 0x7fffU, maximum = 0;
-#pragma unroll
-  for (unsigned j = 0; j < 4; ++j) {
-    float scaled = values[j];
-    asm volatile("" : "+v"(scaled));
-    bits[j] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(scaled));
-    const unsigned value = bits[j] & 0x7fffU;
-    if (value != 0)
-      minimum = min(minimum, value);
-    maximum = max(maximum, value);
-  }
-  return BlockExponent<32>(minimum, maximum);
-}
 __device__ __forceinline__ unsigned BucketExpert(const unsigned* offsets,
                                                  unsigned experts,
                                                  unsigned row) {
@@ -201,7 +200,7 @@ __global__ __launch_bounds__(1024) void ActivateExpertRows(
       (Scale ? threadIdx.x / 32 : blockIdx.x) * 128 + lane * 4;
   const auto count = rows.Count();
   for (unsigned row = Scale ? blockIdx.x : blockIdx.y; row < count;
-       row += Scale ? gridDim.x : gridDim.y) {
+       row = Scale ? count : row + gridDim.y) {
     const auto e = rows.Expert(row);
     const auto offset = std::size_t{row} * width + first;
     float values[4];
@@ -212,26 +211,27 @@ __global__ __launch_bounds__(1024) void ActivateExpertRows(
                      first, values,
                      !Scale && activation ? activation + offset : nullptr);
     Half4Bits packed;
-    if constexpr (Scale) {
-      std::uint16_t bits[4];
-      const int exponent = ScaleRotatedValues(values, bits);
-      if (threadIdx.x == 0)
-        exponents[row] = exponent;
+    unsigned minimum = 0x7fffU, maximum = 0;
 #pragma unroll
-      for (unsigned j = 0; j < 4; ++j)
-        packed[j] = ScaleHalf(bits[j], exponent);
-    } else {
-#pragma unroll
-      for (unsigned j = 0; j < 4; ++j) {
-        float v = values[j];
-        asm volatile("" : "+v"(v));
-        packed[j] = __builtin_bit_cast(uint16_t, static_cast<_Float16>(v));
+    for (unsigned j = 0; j < 4; ++j) {
+      packed[j] =
+          __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(values[j]));
+      if constexpr (Scale) {
+        const unsigned value = packed[j] & 0x7fffU;
+        minimum = min(minimum, value == 0 ? 0x7fffU : value);
+        maximum = max(maximum, value);
       }
     }
+    if constexpr (Scale) {
+      const int exponent = BlockExponent<32>(minimum, maximum);
+      if (threadIdx.x == 0)
+        exponents[row] = exponent;
+      if (exponent > 0)
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+          packed[j] = ScaleHalf(packed[j], exponent);
+    }
     Store<Streaming>(packed, reinterpret_cast<Half4Bits*>(output + offset));
-    // Scaling assigns one whole row to each block, without striding rows.
-    if constexpr (Scale)
-      return;
   }
 }
 
