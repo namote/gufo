@@ -8182,3 +8182,14 @@ It moved to 0xfc00 with the first split commit. Its code-object virtual
 address still differs (0x47b00 control, 0x4af00 first split, 0x48f00
 retune). Both direct kernel bodies are byte-identical. The layout
 experiment establishes placement, not how much it affects GPU time.
+
+### F16 split-K for deep K (11h, kept as 3ff3de735)
+
+Bench (control = pre-split build, same 54-shape tool, us): hc_down
+(m 320, k 10240) rows 1/2/7/8/16/17/64/128: 136-140 → 21/18/20/20/42/28/40/71
+(hipBLASLt best 25-60). Split-K on shallow K (router k 2560, GDN α/β k 2560)
+lost at some rows (GDN 2048 rows 60 → 77, 16 rows 37 → 53) and was limited
+to k ≥ 4096. Non-split shapes in this tool vary ±10-28% run to run (same
+ISA). End to end (bench, alternating rounds): EXL3 tg128 30.79/30.82,
+pp2048 1,413/1,411; GGUF pp2048 1,823/1,820, tg128 31.04/31.03 — neutral for
+AR decode and prefill (the AR path does not hit hc_down at few rows).
