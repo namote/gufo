@@ -35,7 +35,7 @@ __device__ __forceinline__ unsigned FusedTake(unsigned* counter,
 
 template<int kTokens>
 __launch_bounds__(kThreads) __global__
-    void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
+    void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st, float inv_hidden) {
   const unsigned hidden = a.hidden, rank = a.rank;
   float* down_scratch = reinterpret_cast<float*>(st + 1);
   float* dots = down_scratch + std::size_t(kFusedMaxTokens) * a.rank;
@@ -84,7 +84,7 @@ __launch_bounds__(kThreads) __global__
     CombineStream<HcNormPack::kRow, true>(
         a.res, a.block_out, a.inject, a.inject_parts, a.gamma, a.xn, a.xn_q8,
         a.hidden, kFusedStreams, a.eps, u / kFusedStreams, u % kFusedStreams,
-        shared);
+        inv_hidden, shared);
     FusedDone(&st->done[0]);
   }
 
@@ -92,12 +92,14 @@ __launch_bounds__(kThreads) __global__
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
     FusedWait(&st->done[0], kRows);
-    const unsigned row = tile * kFusedWaves + wave;
+    const unsigned row =
+        __builtin_amdgcn_readfirstlane(tile * kFusedWaves + wave);
     const q8::PackedInput input{static_cast<const Q8_1Block*>(a.xn_q8),
                                 kFusedDimBlocks};
     float sums[kTokens];
-    q8::PackedRowDot(down + std::size_t{row} * kFusedDimBlocks, input, 0,
-                     kTokens, kFusedDimBlocks, sums);
+    // Each residual chunk supplies a full pair of wave strips.
+    q8::PackedRowDot<1, true>(down + row * kFusedDimBlocks, input, 0, kTokens,
+                              kFusedDimBlocks, sums);
     if (!lane)
       for (int t = 0; t < kTokens; ++t)
         down_scratch[t * rank + row] = sums[t];
@@ -275,10 +277,11 @@ void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
   if (n_tokens == kTokens) {
     // A block per down tile and mix unit, so every unit can load its
     // weights early; the first blocks take the combine rows before units.
-    hipLaunchKernelGGL(
-        (HcMixQ8FusedKernel<kTokens>),
-        dim3(mix.rank / kFusedWaves + mix.hidden / 32), dim3(kThreads),
-        kTokens * (mix.rank / 32) * sizeof(Q8_1Block), stream, mix, state);
+    hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens>),
+                       dim3(mix.rank / kFusedWaves + mix.hidden / 32),
+                       dim3(kThreads),
+                       kTokens * (mix.rank / 32) * sizeof(Q8_1Block), stream,
+                       mix, state, 1.0f / static_cast<float>(mix.hidden));
   } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
     LaunchHcMixQ8Fused<kTokens + 1>(mix, state, n_tokens, stream);
   }

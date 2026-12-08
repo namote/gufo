@@ -44,8 +44,9 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   return dot;
 }
 
-// Two lanes own a K32 block and share each Q8_1 strip across the output rows.
-template<unsigned Rows = 1, unsigned Count>
+// Two lanes own a K32 block and share each Q8_1 strip across output rows.
+// WholeStrips requires a complete strip group at each step and no prefetch.
+template<unsigned Rows = 1, bool WholeStrips = false, unsigned Count>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
     unsigned active, unsigned blocks, float (&sums)[Count],
@@ -73,12 +74,19 @@ __device__ __forceinline__ void PackedRowDot(
             PackedDot16(w[r].codes, q);
     }
   };
-  unsigned b = lane / 2;
-  if (prefetched && b < blocks)
-    accumulate(b, prefetched);
-#pragma clang loop unroll_count(Tokens == 1 && Rows == 1 ? 2 : 1)
-  for (b += prefetched ? 16 : 0; b < blocks; b += 16)
-    accumulate(b, nullptr);
+  constexpr unsigned kStep = 16, kGroup = WholeStrips && Tokens == 1 ? 2 : 1;
+  if constexpr (WholeStrips)
+    __builtin_assume(prefetched == nullptr && blocks % (kStep * kGroup) == 0);
+  const unsigned lane_block = lane / 2;
+  if (prefetched && lane_block < blocks)
+    accumulate(lane_block, prefetched);
+#pragma clang loop unroll_count(!WholeStrips && Tokens == 1 && Rows == 1 ? 2 \
+                                                                         : 1)
+  for (unsigned b = (prefetched ? kStep : 0) + lane_block;
+       (WholeStrips ? b - lane_block : b) < blocks; b += kStep * kGroup)
+#pragma unroll
+    for (unsigned j = 0; j < kGroup; ++j)
+      accumulate(b + j * kStep, nullptr);
 #pragma unroll
   for (unsigned t = 0; t < Tokens && t < active; ++t)
 #pragma unroll

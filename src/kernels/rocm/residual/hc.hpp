@@ -315,65 +315,46 @@ __global__ void HcMixEpilogueVec4Kernel(
   HcInjectPart(v, inject_w, inject, partial, t, blockIdx.y, gridDim.y, hidden);
 }
 
-/// Up to kMaxParts inject partials held in registers: every load issues
-/// before the first add (indices clamped, so none waits behind a branch),
-/// and Sum adds parts[0] + ... + parts[n - 1] in order from zero.
-struct InjectParts {
-  static constexpr std::uint32_t kMaxParts = 16;
-  const float* parts;
-  std::uint32_t n;
-  float v[kMaxParts];
-
-  __device__ __forceinline__ InjectParts(const float* p, std::uint32_t count)
-      : parts(p), n(count) {
-    if (n - 1 < kMaxParts) {
+/// Inject partials are accumulated in order from zero on every route.
+__device__ __forceinline__ float OrderedInjectSum(const float* parts,
+                                                  unsigned count) {
+  float total = 0.0f;
+  for (; count >= 4; count -= 4, parts += 4) {
+    float partials[4];
+    __builtin_memcpy(partials, parts, sizeof(partials));
 #pragma unroll
-      for (std::uint32_t i = 0; i < kMaxParts; ++i) {
-        v[i] = parts[i < n ? i : n - 1];
-      }
-    }
+    for (float partial : partials)
+      total = __fadd_rn(total, partial);
   }
-
-  __device__ __forceinline__ float Sum() const {
-    float total = Materialize(0.0f);
-    if (n - 1 >= kMaxParts) {
-      for (std::uint32_t i = 0; i < n; ++i) {
-        total += parts[i];
-      }
-      return total;
-    }
-#pragma unroll
-    for (std::uint32_t i = 0; i < kMaxParts; ++i) {
-      if (i < n) {
-        total = Materialize(total + v[i]);
-      }
-    }
-    return total;
-  }
-};
+  for (unsigned p = 0; p < count; ++p)
+    total = __fadd_rn(total, parts[p]);
+  return total;
+}
 
 enum class HcNormPack { kNone, kRow, kTile };
 
-// One block owns one residual stream and its norm.
-template<HcNormPack Pack, bool BlockAligned = false, typename XnT>
-__device__ inline void CombineStream(float* res, const float* block_out,
-                                     const float* inject,
-                                     std::uint32_t inject_parts,
-                                     const float* gamma, XnT* xn, void* xn_q8,
-                                     std::uint32_t hidden,
-                                     std::uint32_t streams, float eps,
-                                     unsigned t, unsigned s, float* shared) {
+// The fused launcher guarantees whole block chunks and valid gamma and Q8 rows.
+template<HcNormPack Pack, bool Fused = false, typename XnT>
+__device__ __forceinline__ void CombineStream(
+    float* res, const float* block_out, const float* inject,
+    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
+    std::uint32_t hidden, std::uint32_t streams, float eps, unsigned t,
+    unsigned s, float inv_hidden, float* shared) {
+  if constexpr (Fused)
+    __builtin_assume(hidden >= kThreads && hidden % kThreads == 0 &&
+                     hidden <= kRegisterChunks * kThreads);
   const float* parts =
       inject + (static_cast<std::size_t>(t) * streams + s) * inject_parts;
   const std::size_t base = (static_cast<std::size_t>(t) * streams + s) * hidden;
   float* dst = res + base;
   const float* src = block_out + static_cast<std::size_t>(t) * hidden;
-  const float* g = gamma ? gamma + std::size_t(s) * hidden : nullptr;
+  const float* g = Fused || gamma ? gamma + std::size_t(s) * hidden : nullptr;
   const auto store = [&](unsigned i, float value) {
     xn[base + i] = static_cast<XnT>(value);
     if constexpr (Pack == HcNormPack::kRow) {
-      if (xn_q8)
-        QuantizeQ8_1Lane(value, xn_q8, base + i);
+      if (Fused || xn_q8)
+        QuantizeQ8_1Lane(value,
+                         static_cast<w8a8::Q8_1Block*>(xn_q8) + base / 32, i);
     } else if constexpr (Pack == HcNormPack::kTile) {
       if (xn_q8)
         StoreQ8PayloadLane(xn_q8, std::size_t(streams) * hidden / 32, t,
@@ -381,25 +362,27 @@ __device__ inline void CombineStream(float* res, const float* block_out,
                            QuantizeQ8WaveLane(value));
     }
   };
-  if (BlockAligned || (hidden && hidden <= kRegisterChunks * kThreads)) {
+  const auto weight = [&] {
+    return 2.0f * SigmoidF(OrderedInjectSum(parts, inject_parts) /
+                           static_cast<float>(streams));
+  };
+  if (Fused || (hidden && hidden <= kRegisterChunks * kThreads)) {
     constexpr unsigned kHeld = kRegisterChunks;
-    const unsigned first = BlockAligned ? 0 : threadIdx.x;
-    const InjectParts inject_sum(parts, inject_parts);
+    const unsigned first = Fused ? 0 : threadIdx.x;
     float r[kHeld];
     float b[kHeld];
     float gv[kHeld];
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * kThreads;
-      if (!BlockAligned || first + c * kThreads < hidden) {
-        const unsigned k = BlockAligned ? i : min(i, hidden - 1);
+      if (!Fused || first + c * kThreads < hidden) {
+        const unsigned k = Fused ? i : min(i, hidden - 1);
         r[c] = dst[k];
         b[c] = src[k];
-        gv[c] = g ? g[k] : 0.0f;
+        gv[c] = Fused || g ? g[k] : 0.0f;
       }
     }
-    const float w =
-        2.0f * SigmoidF(inject_sum.Sum() / static_cast<float>(streams));
+    const float w = weight();
     float ss = 0.0f;
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
@@ -410,10 +393,10 @@ __device__ inline void CombineStream(float* res, const float* block_out,
         ss = Materialize(ss + r[c] * r[c]);
       }
     }
-    if (gamma == nullptr) {
+    if (!Fused && gamma == nullptr) {
       return;
     }
-    const float scale = norm::InverseRms(ss, hidden, eps, shared);
+    const float scale = rsqrtf(BlockSum(ss, shared) * inv_hidden + eps);
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
       const std::uint32_t i = threadIdx.x + c * kThreads;
@@ -422,18 +405,17 @@ __device__ inline void CombineStream(float* res, const float* block_out,
     }
     return;
   }
-  const float w = 2.0f * SigmoidF(InjectParts(parts, inject_parts).Sum() /
-                                  static_cast<float>(streams));
+  const float w = weight();
   float ss = 0.0f;
   for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads) {
     const float v = dst[i] + src[i] * w;
     dst[i] = v;
     ss += v * v;
   }
-  if (gamma == nullptr) {
+  if (!Fused && gamma == nullptr) {
     return;
   }
-  const float scale = norm::InverseRms(ss, hidden, eps, shared);
+  const float scale = rsqrtf(BlockSum(ss, shared) * inv_hidden + eps);
   for (std::uint32_t i = threadIdx.x; i < hidden; i += kThreads)
     store(i, dst[i] * scale * g[i]);
 }
@@ -445,7 +427,8 @@ __global__ __launch_bounds__(kThreads) void HcCombineKernel(
     std::uint32_t hidden, std::uint32_t streams, float eps) {
   __shared__ float shared[32];
   CombineStream<Pack>(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-                      hidden, streams, eps, blockIdx.x, blockIdx.y, shared);
+                      hidden, streams, eps, blockIdx.x, blockIdx.y,
+                      1.0f / static_cast<float>(hidden), shared);
 }
 // Reads the weighted expert output directly into a lane's four channels.
 struct HalfExpertRows {
@@ -496,17 +479,9 @@ __global__ void HcCombineVec4Kernel(
   float w[kStreams];
 #pragma unroll
   for (std::uint32_t s = 0; s < kStreams; ++s) {
-    // The partials in order from zero, pinned like InjectParts::Sum: every
-    // instantiation (deferring, inject-writing, MoE-fused) must give a token
-    // the same stream weights whichever pass route computes it.
-    float logit = 0.0f;
-    for (std::uint32_t p = 0; p < inject_parts; ++p) {
-      logit = __fadd_rn(
-          logit,
-          inject[(static_cast<std::size_t>(t) * kStreams + s) * inject_parts +
-                 p]);
-    }
-    w[s] = 2.0f * SigmoidF(logit / static_cast<float>(kStreams));
+    const float* parts =
+        inject + (std::size_t{t} * kStreams + s) * inject_parts;
+    w[s] = 2.0f * SigmoidF(OrderedInjectSum(parts, inject_parts) / kStreams);
   }
   // A deferred update leaves the residual as it was and keeps the stream
   // weights; the next combine reapplies it.

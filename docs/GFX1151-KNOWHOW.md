@@ -8685,3 +8685,47 @@ and lanes, and early and ordinary weight loads. The working estimate is
 a gain of 1 µs/launch against `gufo-11o`, with zero quality loss accepted.
 Device timing, operator quality and net gain against `1700ab736` are
 pending the combined pass.
+
+### 11r fused decode HC Combine and Down (compile screen)
+
+Pinned ROCm 10.1 Clang 24, gfx1151, against `1b7a4d2c0`. Combine's
+out-of-line call treated uniform geometry as vector arguments. The held
+inject sum emitted a guarded load sequence for up to 16 partials, and
+the row pack repeatedly worked from a flattened channel index. Inline
+combine shares the ordered prefill sum, reads four partials per B128
+load, uses the Q8 row origin and takes the host-computed RMS reciprocal.
+Fused input checks establish aligned chunks and valid norm outputs.
+
+Down uses the same two-lane packed contraction as before. The fused
+shape proves the K32 block count is divisible by 32, so singleton Down
+unrolls two complete strips with a uniform loop bound. This removes
+the peeled partial-strip body. The weight row offset is wave-uniform
+and fits 32-bit arithmetic.
+
+| Singleton static ISA | `1700ab736` | 11p | 11r |
+| --- | ---: | ---: | ---: |
+| Combine instructions | 1,388 | 1,866 | 1,469 |
+| Combine global loads / waits | 49 / 26 | 49 / 40 | 34 / 16 |
+| Down instructions | 122 | 195 | 164 |
+| Down global loads / waits | 10 / 5 | 14 / 11 | 10 / 9 |
+| Whole kernel instructions | 3,961 | 3,385 | 2,998 |
+| VGPR / SGPR | 157 / 78 | 117 / 72 | 83 / 77 |
+
+Counts include Combine's out-of-line body where present and use source
+attribution. Eight-token VGPR/SGPR is 143/73 → 143/84. Both widths are
+spill-free. Initial inline Combine had 1,537 sites and 70/82 singleton
+VGPR/SGPR. The scalar partial loop reached 1,454 sites but issued a
+global wait per partial. Four-wide loads added 15 static sites and
+reduced that serialization. Full-strip Down without the scalar row
+offset used 166 sites. Moving its iterator initialization alone did
+not change the counts. Prefill vector Combine variants retain their
+register counts and grow 132–192 B. The three standalone Combine
+variants use four more VGPRs and 24–28 fewer SGPRs. GGML projection
+code matches 11p, and six W8A8 RowGemm instances change by −16 to +20 B.
+
+Host F32 checks cover 351 Combine and 5,120 packed dot cases, including
+160 with complete strip groups. Down matched F32 exactly in the test.
+Host RMS reciprocal rounding can change output bits. The working
+estimate is about 0.5 µs/launch against 11p, with zero quality loss
+accepted. Actual timing, device output quality and net gain over
+`1700ab736` remain pending.
