@@ -130,6 +130,33 @@ void Check(Type type) {
                  .scale = gain.data(),
                  .entries = entries,
                  .source_rows = tokens};
+  // Unmapped packed rows run grouped jobs; each row must equal its one-row
+  // launch bit for bit (verify rows reproduce the AR row).
+  const auto row_bytes = ggml::PackedRowsBytes(1, k);
+  for (const unsigned rows : {3U, tokens}) {
+    DeviceBuffer<float> many(std::vector<float>(rows * m, poison)),
+        one(std::vector<float>(m, poison));
+    if (!ggml::ProjectIndexed(type, dw.data(), nullptr, packed.data(),
+                              many.data(), nullptr, m, k, {.pairs = rows},
+                              ggml::Input::kPackedQ8, nullptr))
+      throw std::runtime_error("grouped GGML rejected");
+    const auto y = many.CopyToHost();
+    for (unsigned t = 0; t < rows; ++t) {
+      if (!ggml::ProjectIndexed(type, dw.data(), nullptr,
+                                packed.data() + t * row_bytes, one.data(),
+                                nullptr, m, k, {.pairs = 1},
+                                ggml::Input::kPackedQ8, nullptr))
+        throw std::runtime_error("one-row GGML rejected");
+      const auto single = one.CopyToHost();
+      for (unsigned r = 0; r < m; ++r) {
+        CheckDot(type, y[t * m + r], decoded.data() + r * k, x.data() + t * k,
+                 1.F);
+        if (std::memcmp(&single[r], &y[t * m + r], sizeof(float)))
+          throw std::runtime_error(std::string(gufo::core::ToString(type)) +
+                                   " grouped row differs from one row");
+      }
+    }
+  }
   const std::vector<float> empty(pairs * ldy, poison);
   for (const auto format :
        {ggml::Input::kF32, ggml::Input::kPackedQ8, ggml::Input::kTiledQ8}) {

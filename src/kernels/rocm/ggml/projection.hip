@@ -33,7 +33,8 @@ struct PackedRows {
       Format{} == Type::kQ4_K || Format{} == Type::kQ5_K;
 
   template<unsigned Products, class Format, unsigned Tokens>
-    requires(Products == 1 ? Tokens == 1 : kAffine<Format>)
+    requires(Products == 1 ? Tokens == 1 || Format{} != Type::kQ8_0
+                           : kAffine<Format>)
   __device__ void Dots(Format type, const void* w, const void* paired,
                        std::size_t row, unsigned k,
                        const unsigned (&token)[Tokens], unsigned count,
@@ -52,33 +53,38 @@ struct PackedRows {
 #pragma clang fp reassociate(off) contract(off)
       constexpr unsigned halves = sizeof...(weights);
       const QuantSub16* decoded[]{weights...};
+      // Every slot loads before the first dot so the token reads overlap; a
+      // slot past count reads a valid row and skips its math.
+      Words v[Tokens][halves];
+      __half2 ds[Tokens][halves];
+#pragma unroll
+      for (unsigned t = 0; t < Tokens; ++t) {
+        const auto* input = x + std::size_t(token[t]) * stride;
+#pragma unroll
+        for (unsigned h = 0; h < halves; ++h) {
+          const auto& block = input[j / 2 + h];
+          __builtin_memcpy(&v[t][h], block.qs + (j % 2) * 16, sizeof(v[t][h]));
+          ds[t][h] = block.ds;
+        }
+      }
+      if constexpr (halves == 2 || Tokens > 1)
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (unsigned t = 0; t < Tokens; ++t) {
         if (t >= count)
           continue;
-        const auto* input = x + std::size_t(token[t]) * stride;
-        Words v[halves];
-        __half2 ds[halves];
 #pragma unroll
         for (unsigned h = 0; h < halves; ++h) {
-          const auto& block = input[j / 2 + h];
-          __builtin_memcpy(&v[h], block.qs + (j % 2) * 16, sizeof(v[h]));
-          ds[h] = block.ds;
-        }
-        if constexpr (halves == 2)
-          __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-        for (unsigned h = 0; h < halves; ++h) {
-          const auto scale = __low2float(ds[h]);
+          const auto scale = __low2float(ds[t][h]);
 #pragma unroll
           for (unsigned p = 0; p < Products; ++p) {
             const auto& weight = decoded[h][p];
-            const int dot =
-                w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[h]);
+            const int dot = w8a8::PackedDot16(
+                __builtin_bit_cast(Words, weight.w), v[t][h]);
             auto& sum = sums[p][t];
             sum = __builtin_fmaf(weight.scale * scale, dot, sum);
             if (j % 2 == 0 && weight.offset != 0)
-              sum = __builtin_fmaf(-weight.offset, __high2float(ds[h]), sum);
+              sum = __builtin_fmaf(-weight.offset, __high2float(ds[t][h]), sum);
           }
         }
       }
@@ -385,6 +391,17 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
         }
       }
       const Mapping projection{w, other, input, out, second, m, map, weight};
+      if constexpr (Mapping::template kRows<4>)
+        if (projection.template Groups<4>()) {
+          // One wave decodes a weight row once for up to eight input rows.
+          const unsigned rows = map.pairs <= 4 ? 4 : 8;
+          const unsigned jobs = (map.entries + rows - 1) / rows;
+          if (rows == 4)
+            gemm::LaunchRowMap<4>(projection, jobs, m, k, stream);
+          else
+            gemm::LaunchRowMap<8>(projection, jobs, m, k, stream);
+          return;
+        }
       if constexpr (requires { projection.template Shares<4>(); })
         if (projection.template Shares<4>()) {
           gemm::LaunchRowMap<4>(projection, map.entries, m, k, stream);

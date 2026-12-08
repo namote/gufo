@@ -63,6 +63,31 @@ Tile<Rows> RoutedGate(unsigned expert, unsigned first, unsigned count) {
   return sums;
 }
 
+// PackedRows over unmapped rows (the Q6_K head): one lane walks its Q6
+// strips, two K16 halves per strip, and applies each decoded half to every
+// token of the job before the next half, in the one-token order.
+template<unsigned Rows>
+Tile<Rows> PackedHead(unsigned first, unsigned count, unsigned strips) {
+  Tile<Rows> sums{};
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned strip = lane; strip < strips; strip += 32) {
+      const unsigned sub = strip % 8, low = sub / 4 * 8 + sub % 4;
+      for (unsigned half = 0; half < 2; ++half) {
+        const unsigned j = strip / 8 * 16 + low + half * 4;
+        const float weight_scale = 0.0072021484375F * float(1 + j % 61);
+        for (unsigned t = 0; t < count; ++t) {
+          const unsigned row = first + t;
+          const float dx = 0.10101318359375F * float(1 + (row + j / 2) % 7);
+          const int dot = int((j * 7919 + row * 131) % 16001) - 8000;
+          float& sum = sums[t][lane];
+          sum = std::fma(weight_scale * dx, float(dot), sum);
+        }
+      }
+    }
+  }
+  return sums;
+}
+
 // The indexed Q5_1 down stripe shares the input across output channels;
 // the scalar version reaches the same sub16 dot via QuantWarpBlockDot.
 template<unsigned Channels>
@@ -230,6 +255,12 @@ bool RoutedAndLinear() {
         !Match<4>(RoutedGate<4>(11, 3, count), count,
                   [](unsigned t) { return RoutedGate<1>(11, t + 3, 1)[0]; }))
       return false;
+    for (unsigned strips : {16U, 64U, 80U})
+      if (!Match<8>(PackedHead<8>(5, count, strips), count,
+                    [strips](unsigned t) {
+                      return PackedHead<1>(t + 5, 1, strips)[0];
+                    }))
+        return false;
     if (!RoutedDownTileOrder(count) ||
         !Match<8>(RoutedDown<8>(4, 21, count), count,
                   [](unsigned r) { return RoutedDown<1>(4, r + 21, 1)[0]; }))

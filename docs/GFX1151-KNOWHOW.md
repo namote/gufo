@@ -8805,3 +8805,35 @@ two halves and rounds to even (6.5859), the device stores 6.5898; d itself
 matches. Likely an ulp from the device fast-math `amax / 127`. The exact s
 check (CheckPacked in tests/models/qwen4exp/q8_projection_reference.hpp)
 is stricter than the device build's arithmetic; not changed here.
+
+### C05 verify reuse (1): Q6_K head reads each weight row once for all verify rows (2026-12-09)
+
+The q4 verify head (`MappedProjection<Q6_K, PackedRows>`, unmapped rows) ran
+one RowGemm<1> job per verify row, so R rows decoded and streamed the 417 MB
+Q6_K head R times (1.95x AR at R=5). Unmapped rows now run grouped jobs:
+`Groups<Tokens>` (no ids, offsets, source/destination maps or paired weight,
+pairs > 1; this covers every unmapped packed-row projection, today the Q6_K
+head; q4/fng dense decode weights are Q8_0 and keep their own GEMM) launches
+RowGemm<4> (pairs <= 4) or RowGemm<8> with one job per Tokens rows, and
+`PackedRows::Dots<1, Tokens>` (every format but Q8_0, which has its own
+packed GEMM) decodes a strip once and applies it to each row in that row's
+one-row order (bit-identical rows: ggml_indexed_test compares 3- and 10-row
+grouped launches with one-row launches bit for bit;
+verify_row_order_test models the Q6 strip order).
+
+The first version kept `if (t >= count) continue` around each token's input
+load: ISA showed one load -> wait -> dot chain per token (no overlap), and
+R=5 only fell 3428 -> 2954 us. All slots now load first (unused slots repeat
+the first input row), then the math runs guarded. Unguarded math too:
+head 1782/1835/2003 us at R=2/3/5 but routed gate/up (RowGemm<4> paired
+sharing, mostly count 1) +2-4 % per kernel; kept the guarded math (routed
+neutral: 71.3 vs 71.6, 95.0 vs 94.2 us at R=2).
+
+q4 serialized sp trace (`ceiling/run.sh q4 sp`, HEAD 01cbdbb28 vs candidate,
+AR head 1760 us):
+
+| R | head before us | x AR | head after us | x AR | verify total before -> after us |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 2045 | 1.16 | 1797 | 1.02 | 20312 -> 20080 |
+| 3 | 2452 | 1.39 | 1871 | 1.06 | 23617 -> 23007 |
+| 5 | 3428 | 1.95 | 2036 | 1.16 | 30410 -> 29023 |

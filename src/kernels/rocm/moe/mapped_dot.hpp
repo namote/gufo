@@ -69,6 +69,24 @@ struct MappedProjection {
                unsigned (&tokens)[Tokens], float (&sums)[2][Tokens]) {
         input.template Dots<2>(type, w, w, 0, 0, tokens, 0, 0, sums);
       };
+  // Rows whose input supplies a multi-token dot reuse each decoded weight
+  // strip across those tokens, each token in its one-token order.
+  template<unsigned Tokens>
+  static constexpr bool kRows =
+      Tokens > 1 && Stripe == 1 &&
+      requires(InputRows input, Weight type, const void* w,
+               unsigned (&tokens)[Tokens], float (&sums)[2][Tokens]) {
+        input.template Dots<1>(type, w, w, 0, 0, tokens, 0, 0, sums);
+      };
+  // Unmapped rows all read the one weight matrix: a job owns Tokens rows.
+  template<unsigned Tokens>
+    requires kRows<Tokens>
+  bool Groups() const {
+    return !other && Unmapped() && map.pairs > 1;
+  }
+  __host__ __device__ bool Unmapped() const {
+    return !map.ids && !map.offsets && !map.source && !map.destination;
+  }
   template<unsigned Tokens>
     requires(Stripe > 1 || kPair<Tokens>)
   bool Shares() const {
@@ -81,18 +99,33 @@ struct MappedProjection {
                                  unsigned k) const {
 #pragma clang fp reassociate(off) contract(off)
     constexpr unsigned Width = Stripe * Tokens;
-    const Pair pair = Locate(map, job);
+    // Grouped launches pass one job per Tokens unmapped rows.
+    const bool grouped = Tokens > 1 && !other && Unmapped();
+    const unsigned lead = grouped ? job * Tokens : job;
+    const Pair pair = Locate(map, lead);
     const unsigned r = (base + threadIdx.x / 32) * Stripe;
     if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
     if (!valid && (map.offsets || !map.zero_invalid))
       return;
-    unsigned source[Tokens]{pair.input}, destination[Tokens]{pair.output};
+    unsigned source[Tokens], destination[Tokens]{pair.output};
+    // Unused slots repeat the first input row: multi-token dots load them.
+#pragma unroll
+    for (unsigned t = 0; t < Tokens; ++t)
+      source[t] = pair.input;
     unsigned count = 1;
     float sums[2][Width]{};
     if (valid) {
-      if constexpr (Tokens > 1) {
+      if (Tokens > 1 && grouped) {
+        count = min(Tokens, map.pairs - lead);
+#pragma unroll
+        for (unsigned t = 1; t < Tokens; ++t)
+          if (t < count) {
+            destination[t] = Destination(map, lead + t);
+            source[t] = Source(map, lead + t);
+          }
+      } else if constexpr (Tokens > 1) {
         constexpr unsigned tile = 2 * 32;
         const unsigned start = job / tile * tile;
         const unsigned lane = start + threadIdx.x % 32, high = lane + 32;
@@ -119,6 +152,10 @@ struct MappedProjection {
       if constexpr (Stripe > 1) {
         input.template StripeDots<Stripe>(format, w, row, k, source, count,
                                           map.ldx, min(Stripe, m - r), sums[0]);
+      } else if (kRows<Tokens> && !other) {
+        if constexpr (kRows<Tokens>)
+          input.template Dots<1>(format, w, nullptr, row, k, source, count,
+                                 map.ldx, sums);
       } else if (!other || !kPair<Tokens>) {
         sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
         if (other)
