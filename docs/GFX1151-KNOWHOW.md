@@ -9200,3 +9200,22 @@ per lane; base used Q8_1 activations), plain Normalize 26 µs vs 2.6 µs
 cached RmsNorm; the routed 1-row path is a gain (−171). Host gaps between
 passes unchanged (~0.3–0.4 ms per cycle in both). Per cycle 2 rows 39.5 →
 41.7 ms, 4 rows 52.0 → ~56 ms.
+
+### 11ad Q5_1 routed down interleaving
+
+The shared striped projection now interleaves four independent FMA
+chains, either four channels for one slot or two channels for each of
+two slots of the same expert. The two-slot instance decodes each weight
+fragment and reconstructs each weight once for both activation rows.
+Each output visits its lane's K16 fragments and their 16 products in the
+same order as the scalar AR instance. Short channel tails clamp unused
+loads to a valid channel and publish only valid outputs. A group with
+one slot uses the one-slot arithmetic inside the same template.
+
+The gfx1151 objects use 41 VGPRs for scalar AR, 73 for one-slot stripes,
+and 86 for two-slot stripes, with zero spills and scratch. An initial
+four-channel/two-slot interleave used 123 VGPRs. The matching four-row
+trace showed a 53 µs/layer gap and approximately 49 MB of raw weights
+per layer at ten assignments per token. The requested ~1.5 ms/cycle
+recovery is a target, with actual benefit depending on expert overlap,
+memory reuse and achieved occupancy. The trace records no expert IDs.

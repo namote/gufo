@@ -116,28 +116,56 @@ struct PackedRows {
 template<class X>
 struct DirectRows {
   const X* x;
-  template<class Format, unsigned Stripe>
+  template<unsigned Stripe, class Format, unsigned Tokens>
     requires(Format{} == Type::kQ5_1)
-  __device__ void StripeDot(Format type, const void* w, std::size_t row,
-                            unsigned k, unsigned token, std::size_t ldx,
-                            unsigned count, float (&sums)[Stripe]) const {
+  __device__ void StripeDots(Format type, const void* w, std::size_t row,
+                             unsigned k, const unsigned (&token)[Tokens],
+                             unsigned active, std::size_t ldx, unsigned count,
+                             float (&sums)[Stripe * Tokens]) const {
+    static_assert(Stripe % 4 == 0 && Tokens <= 2);
     const auto stride = QuantRowBytes(type, k);
     const auto* weights = static_cast<const char*>(w) + row * stride;
-    for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {
-      X input[16];
-      __builtin_memcpy(input, x + std::size_t(token) * ldx + sub * 16,
-                       sizeof(input));
+    const auto project = [&]<unsigned Active>() {
+#pragma clang fp reassociate(off) contract(off)
+      constexpr unsigned interleave = 4 / Active;
+      for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {
+        X input[Active][16];
 #pragma unroll
-      for (unsigned r = 0; r < Stripe; ++r) {
-        if (r >= count)
-          continue;
-        QuantSub16 weight;
-        DecodeQuantSub16(type, weights + r * stride, sub, weight);
-        sums[r] = Sub16Dot<true>(weight, input, sums[r]);
+        for (unsigned t = 0; t < Active; ++t)
+          __builtin_memcpy(input[t], x + std::size_t(token[t]) * ldx + sub * 16,
+                           sizeof(input[t]));
+#pragma unroll
+        for (unsigned base = 0; base < Stripe; base += interleave) {
+          QuantSub16 parts[interleave];
+#pragma unroll
+          for (unsigned r = 0; r < interleave; ++r)
+            DecodeQuantSub16(type, weights + min(base + r, count - 1) * stride,
+                             sub, parts[r]);
+          // The output channels interleave independent ascending K16 chains.
+#pragma unroll
+          for (unsigned j = 0; j < 16; ++j) {
+#pragma unroll
+            for (unsigned r = 0; r < interleave; ++r) {
+              const float weight = AffineSub16Weight(parts[r], j);
+#pragma unroll
+              for (unsigned t = 0; t < Active; ++t) {
+                auto& sum = sums[(base + r) * Tokens + t];
+                sum = __builtin_fmaf(weight, input[t][j], sum);
+              }
+            }
+          }
+        }
       }
-    }
-    for (float& sum : sums)
-      sum = WaveSum(sum);
+#pragma unroll
+      for (unsigned r = 0; r < Stripe; ++r)
+#pragma unroll
+        for (unsigned t = 0; t < Active; ++t)
+          sums[r * Tokens + t] = WaveSum(sums[r * Tokens + t]);
+    };
+    if (Tokens > 1 && active == Tokens)
+      project.template operator()<Tokens>();
+    else
+      project.template operator()<1>();
   }
   template<class Format>
   __device__ float Dot(Format, const void* w, std::size_t row, unsigned k,
@@ -349,7 +377,10 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
             1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
         if (!other && k / 16 <= 2 * 32 && m >= strip.kRowsPerWave &&
             moe::RoutedStripeGrid(map.pairs, map.used, blocks, compute_units)) {
-          gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
+          if (strip.template Shares<2>())
+            gemm::LaunchRowMap<2>(strip, map.entries, m, k, stream);
+          else
+            gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
           return;
         }
       }

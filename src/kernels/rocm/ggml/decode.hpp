@@ -666,15 +666,20 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
   return (sub.scale * static_cast<float>(sub.q[index % 16])) - sub.offset;
 }
 
+__device__ inline float AffineSub16Weight(const QuantSub16& weight,
+                                          unsigned j) {
+#pragma clang fp reassociate(off) contract(off)
+  return __builtin_fmaf(weight.scale, static_cast<float>(weight.q[j]),
+                        -weight.offset);
+}
+
 template<bool Affine, class X>
 __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x,
                                  float dot = 0.0F) {
 #pragma clang fp reassociate(off) contract(off)
 #pragma unroll
   for (unsigned j = 0; j < 16; ++j) {
-    const float code = static_cast<float>(weight.q[j]);
-    const float w =
-        Affine ? __builtin_fmaf(weight.scale, code, -weight.offset) : code;
+    const float w = Affine ? AffineSub16Weight(weight, j) : weight.q[j];
     dot = __builtin_fmaf(w, static_cast<float>(x[j]), dot);
   }
   return Affine ? dot : weight.scale * dot;

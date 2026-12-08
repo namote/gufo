@@ -70,18 +70,17 @@ struct MappedProjection {
         input.template Dots<2>(type, w, w, 0, 0, tokens, 0, 0, sums);
       };
   template<unsigned Tokens>
-    requires(kPair<Tokens>)
+    requires(Stripe > 1 || kPair<Tokens>)
   bool Shares() const {
-    return other && map.ids && !map.offsets && !map.source &&
-           !map.destination && map.pairs > map.used &&
+    return bool(other) == (Stripe == 1) && map.ids && !map.offsets &&
+           !map.source && !map.destination && map.pairs > map.used &&
            map.source_rows > (map.pairs - 1) / map.input_divisor;
   }
   template<unsigned Tokens>
   __device__ void ProjectIndexed(unsigned base, unsigned job,
                                  unsigned k) const {
 #pragma clang fp reassociate(off) contract(off)
-    static_assert(Stripe == 1 || Tokens == 1);
-    constexpr unsigned Width = Stripe == 1 ? Tokens : Stripe;
+    constexpr unsigned Width = Stripe * Tokens;
     const Pair pair = Locate(map, job);
     const unsigned r = (base + threadIdx.x / 32) * Stripe;
     if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
@@ -118,8 +117,8 @@ struct MappedProjection {
       }
       const auto row = std::size_t(pair.expert) * m + r;
       if constexpr (Stripe > 1) {
-        input.StripeDot(format, w, row, k, pair.input, map.ldx,
-                        min(Stripe, m - r), sums[0]);
+        input.template StripeDots<Stripe>(format, w, row, k, source, count,
+                                          map.ldx, min(Stripe, m - r), sums[0]);
       } else if (!other || !kPair<Tokens>) {
         sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
         if (other)
@@ -132,17 +131,16 @@ struct MappedProjection {
     if (threadIdx.x % 32 == 0) {
       const float scale = map.scale && valid ? map.scale[pair.expert] : 1.F;
 #pragma unroll
-      for (unsigned t = 0; t < Width; ++t) {
-        if (Stripe == 1 ? t >= count : t >= m - r)
+      for (unsigned i = 0; i < Width; ++i) {
+        const unsigned t = i % Tokens, channel = i / Tokens;
+        if (t >= count || channel >= m - r)
           continue;
-        float first = scale * sums[0][t], next = scale * sums[1][t];
+        float first = scale * sums[0][i], next = scale * sums[1][i];
         if (map.zero_invalid) {
           first = FiniteOrZero(first);
           next = FiniteOrZero(next);
         }
-        const auto off = Stripe == 1
-                             ? std::size_t(destination[t]) * map.ldy + r
-                             : std::size_t(pair.output) * map.ldy + r + t;
+        const auto off = std::size_t(destination[t]) * map.ldy + r + channel;
         y[off] = other && !second ? activation::SiluF(first, next) : first;
         if (second)
           second[off] = next;
