@@ -261,8 +261,7 @@ __global__ void RouterTopKTilesKernel(const float* logits, std::uint32_t stride,
                             blockIdx.x, nullptr, 1.0f);
   if (threadIdx.x >= 32)
     return;
-  // Thread 0 wrote this block's IDs; publish them before arriving. The
-  // counter wraps to zero on the last arrival, ready for the next launch.
+  // Publish the IDs before arrival. The last block resets the counter.
   unsigned last = 0;
   if (threadIdx.x == 0) {
     __threadfence();
@@ -271,7 +270,8 @@ __global__ void RouterTopKTilesKernel(const float* logits, std::uint32_t stride,
   if (__shfl(last, 0, 32) == 0)
     return;
   __threadfence();
-  GroupRouteWave(ids, gridDim.x * k, tiles, tile_count, tile_rows, n_experts);
+  [[clang::always_inline]] GroupRouteWave(ids, gridDim.x * k, tiles, tile_count,
+                                          tile_rows, n_experts);
 }
 
 template<class T, unsigned Width>

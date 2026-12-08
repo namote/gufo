@@ -7966,3 +7966,26 @@ alone leaves tests inside the full tile. The fallthrough variants
 keep live accumulator copies and lower to predicate branches. The
 current K32 schedule remains the sole source path. Estimated saving
 0 ms with the unchanged path. No device execution.
+
+### 11e inlined router grouping (compile screen)
+
+Pinned gfx1151 Clang 24 against `4e21f3b9a`. The common wave helper
+inlines with the fused router's known inputs. RouterTopKTiles<512>
+moves from 86 to 65 VGPR and 77 to 46 SGPR with zero spill or scratch.
+The device call and its entry wait disappear, and the eight grouping
+ID loads change from flat to global. The 1024 variant drops one of
+two calls and holds 120 VGPR and the existing 144 B scratch.
+The router translation unit's two entries plus shared helper go from
+40,272 to 87,264 B. Inlining at both widths adds instructions while
+keeping one source. Applying the attribute to the helper declaration
+instead gave 61 VGPR to the 512 kernel and 67 VGPR/32 SGPR to
+standalone BuildTiles. The call-site annotation preserves BuildTiles
+exactly at 57 VGPR/26 SGPR and zero scratch. Its fused 512 variant
+uses 4 extra VGPR and 39 extra static LDS sites versus the broader
+inlining trial.
+A host wave test matched the independent integer grouping oracle in
+21 cases including invalid IDs, wave boundaries and ragged tiles.
+Estimated saving 2 ms EXL3 pp2048 against the 27.6 ms control kernel
+(21.0 ms at 1700ab736). Device speed and model quality are pending.
+HcCombine's plain symbol has the same 36 vector loads and eight LDS
+sites as 1700ab736, with 18 → 16 vector waits. Its current source stays.
