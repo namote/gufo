@@ -430,7 +430,7 @@ void DispatchHalfPrefill(unsigned tokens, unsigned rows, Launch launch) {
   else if (rows <= 512)
     launch.template operator()<64, 128, 2, 4>();
   else
-    launch.template operator()<128, 128, 4, 2>();
+    launch.template operator()<256, 128, 4, 2>();
 }
 
 template<bool BF16, class W, class X>
