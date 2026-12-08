@@ -1,6 +1,6 @@
 // Time the shared fused HC decode kernel and its unfused production operations.
 // Validate every intermediate against the HC definition before graph replay.
-// qwen4exp_hc_mix_fused_bench [mixers] [copies] [replays]
+// qwen4exp_hc_mix_fused_bench [mixers] [copies] [replays] [hidden] [rank]
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -25,10 +25,11 @@ namespace {
 namespace q = gufo::models::qwen4exp::rocm;
 namespace cpu = gufo::tests::q8_projection;
 
-constexpr std::uint32_t kHidden = 2560;
+// Flash-Next's mixer unless the command line names another shape.
+std::uint32_t kHidden = 2560;
 constexpr std::uint32_t kStreams = 4;
-constexpr std::uint32_t kRank = 320;
-constexpr std::uint32_t kDim = kHidden * kStreams;
+std::uint32_t kRank = 320;
+std::uint32_t kDim = kHidden * kStreams;
 constexpr std::uint32_t kMaxTokens = 8;
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -151,6 +152,14 @@ int main(int argc, char** argv) {
     const int mixers = std::max(1, argc > 1 ? std::atoi(argv[1]) : 48);
     const int copies = std::max(1, argc > 2 ? std::atoi(argv[2]) : 16);
     const int replays = std::max(1, argc > 3 ? std::atoi(argv[3]) : 21);
+    if (argc > 4)
+      kHidden = static_cast<std::uint32_t>(std::max(0, std::atoi(argv[4])));
+    if (argc > 5)
+      kRank = static_cast<std::uint32_t>(std::max(0, std::atoi(argv[5])));
+    kDim = kHidden * kStreams;
+    if (kHidden == 0 || kRank == 0)
+      throw std::runtime_error("hidden and rank must be positive");
+    std::printf("hidden %u rank %u\n", kHidden, kRank);
     hipStream_t stream = nullptr;
     CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
     CheckHip(q::PrepareHcDecodeKernels(), "prepare HC decode kernels");

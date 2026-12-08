@@ -8742,3 +8742,66 @@ vs 1e-6) are in code this change does not touch.
 The 256x256 paired instance is deleted; its mixed-pair-only tuning branches
 (Q4/Q5 header cache, IQ4 header cache for mixed pairs, IQ4_NL/IQ4_XS
 iglp_opt) went with it. `SupportsDualHalfGate` now requires k % 64.
+
+### C03 decode HC mix (HcMixQ8FusedKernel): no net gain found (2026-12-09)
+
+Standalone, HEAD 54e4451ec, `qwen4exp_hc_mix_fused_bench` (now takes
+`[hidden] [rank]`) plus a scratch variant harness (outputs compared against
+the production kernel, every variant below bit-identical unless it says
+"timing only"). Graph replay of 48 launches over 16 weight copies (71 MB q4 /
+111 MB fng, beyond the 32 MiB MALL), median of 7 rounds. Bytes = down + up Q8_0
+(q4 2048/256: 4.456 MB; fng 2560/320: 6.963 MB).
+
+| instance | µs | GB/s | % of 240 |
+|---|---:|---:|---:|
+| q4 T=1 | 29.6-29.8 | 150 | 62 % |
+| q4 T=2 / 4 / 8 | 31.7 / 33.5 / 42.3 | 140 / 133 / 105 | |
+| fng T=1 | 41.7-42.1 | 166 | 69 % |
+| fng T=4 / 8 | 46.4 / 50.5 | 150 / 138 | |
+| floor: aligned uint4 stream of the same bytes | q4 20.8-21.0, fng 30.9-31.7 | 212-225 | 88-94 % |
+| floor: Q8_0 lane pattern (2 lanes per 34-B block, b128 at +2 and a 2-B scale; two launches) | q4 25.0-25.9, fng 35.7-36.9 | 172-195 | |
+
+The serialized model traces (q4 37.5 µs, fng 50.3 µs per launch) add the
+MoE epilogue phase, the 1 MB next-weight warm reads and trace overhead.
+
+Phase timestamps (wall_clock64 per block, one launch): q4 combine done
+4.3 µs, down 4.3 -> 18.1 µs (2.2 MB, 160 GB/s), SiLU/lo ready 18.4 µs, up
+and epilogue done 29.1-30.4 µs. fng: combine 4.6, down -> 23.5 (183 GB/s),
+lo 23.9, end 39.5-40.4.
+
+Rejected (q4 / fng T=1 against the same-run production number):
+- Ticket-ordered roles that prefetch the whole down row (16 strips, 80 VGPR)
+  and all 16 up rows at launch: 31.9 vs 29.75 / 40.9 vs 41.9; T=8 q4 52.7
+  vs 42.3; the fng gain does not offset the q4 and T=8 losses. The combine then finished at 21.8 µs instead of 4.3: its L2/DRAM
+  reads queue behind the 4.5 MB weight stream. Up rows prefetched only after
+  the combine: combine 11.4 µs, 32.5 / 42.55; at 123 VGPR fng's 124 blocks
+  were not all co-resident (one block started at 32 µs).
+- Down dot four strips per wait (16 loads in flight per wave, ISA checked):
+  29.77 vs 29.74 / 42.76 vs 42.47.
+- All 16 up rows prefetched after the combine: 31.2-31.5 / 42.1-43.1 (two
+  runs; eight rows: 30.3 / 42.55). Agrees with the 10y rejection.
+- Down rows spread over more blocks (4 or 2 rows per 8-wave block, 64-160
+  blocks): 31.6 / 43.8 and 33.8 / 45.5.
+- Timing only, all dependency waits removed (results wrong): 27.0 / 37.9
+  (37.2 with all up rows prefetched); with the whole down row in one load
+  round (16 strips per wait) 27.5 (q4). This is the most any reordering of the
+  combine -> down -> up chain can save (9-11 %), and prefetching before the
+  combine loses it again to the queueing above.
+
+Where the gap is: the Q8_0 34-byte block read pattern caps a pure stream at
+172-195 GB/s against 212-225 for aligned reads (about 15 % of q4's site
+time), and the dependency chain costs 2.7 µs (q4) / 4-4.7 µs (fng) over the
+no-wait bound. Next candidates: an upload layout for the HC pair with
+32-byte aligned codes and separate scales (or LDS-staged aligned row reads),
+then prefetch down weights only after the combine has read its inputs.
+c03 does not run this kernel (descriptor execution sets
+`fused_decode_kernels = false`); at fng's shape the bench's unfused
+production chain takes 52.1 µs against 41.7 fused.
+
+Pre-existing: at q4's shape the bench stops at 8 tokens with "incorrect
+Q8_1 scale or sum" for both the production and the fused xn_q8 (token 5,
+column 1248): the reference's d*sum(q) = 6.587890625 lies exactly between
+two halves and rounds to even (6.5859), the device stores 6.5898; d itself
+matches. Likely an ulp from the device fast-math `amax / 127`. The exact s
+check (CheckPacked in tests/models/qwen4exp/q8_projection_reference.hpp)
+is stricter than the device build's arithmetic; not changed here.
