@@ -35,7 +35,7 @@ inline void LaunchExl3Projection(const quant::exl3::DeviceLinear* descriptor,
     LaunchExl3RotateRows(x, x_stride != 0 ? x_stride : linear.k, rows, linear.k,
                          linear.suh, scratch->fast_prefill_input, stream);
     LaunchExl3PrefillGemm(linear, scratch->fast_prefill_input, y, rows, false,
-                          stream);
+                          stream, scratch->HalfWeights());
     return;
   }
   x_stride = x_stride ? x_stride : linear.k;

@@ -5,12 +5,10 @@
 // is done in FP32 where it is exact and rounded once to FP16, which equals
 // the upstream FP16 instructions bit for bit.
 
-#include <hip/hip_fp16.h>
-
 #include <algorithm>
 #include <stdexcept>
-#include <string>
 
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/reference.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
@@ -18,34 +16,57 @@
 namespace gufo::quant::exl3 {
 namespace {
 
-void Check(hipError_t status, const char* what) {
-  if (status != hipSuccess) {
-    throw std::runtime_error(std::string("EXL3 reference: ") + what + ": " +
-                             hipGetErrorString(status));
-  }
-}
-
 namespace trellis = gufo::hip::exl3;
 
 // One wave unpacks one 16x16 checkpoint tile in column-major output order.
-template<int Code>
-__global__ void DequantKernel(const std::uint32_t* weights, unsigned tiles_n,
+template<int Code, class T>
+__global__ void DequantKernel(hip::Exl3GemmProblem problem,
+                              const hip::Exl3GemmProblem* device,
                               unsigned start, unsigned count, unsigned k,
-                              float* out) {
-  const unsigned tk = blockIdx.x / count, tn = blockIdx.x % count;
-  const unsigned lane = threadIdx.x;
+                              T* out) {
+  if (device) {
+    problem = *device;
+    if (!problem.rows)
+      return;
+  }
+  const auto tile_index =
+      std::size_t{blockIdx.x} * (blockDim.x / 32) + threadIdx.x / 32;
+  const auto tk = tile_index / count, tn = tile_index % count;
+  if (tk >= k / 16)
+    return;
+  const auto lane = threadIdx.x % 32;
   const auto tile =
-      (std::size_t(tk) * tiles_n + start + tn) * trellis::TileDwords(Code);
+      (std::size_t(tk) *
+           (problem.trellis_rows ? problem.trellis_rows / 16 : count) +
+       start + tn) *
+      trellis::TileDwords(Code);
   trellis::Half2 pairs[4];
-  trellis::DecodeLane<Code>(weights + tile, trellis::MakeLaneWindow<Code>(lane),
-                            pairs);
+  trellis::DecodeLane<Code>(
+      reinterpret_cast<const std::uint32_t*>(problem.trellis) + tile,
+      trellis::MakeLaneWindow<Code>(lane), pairs);
 #pragma unroll
   for (unsigned p = 0; p < 4; ++p) {
     const unsigned col = tn * 16 + lane / 4 + (p / 2) * 8;
     const unsigned row = tk * 16 + (lane % 4) * 2 + (p % 2) * 8;
-    out[std::size_t(col) * k + row] = static_cast<float>(pairs[p][0]);
-    out[std::size_t(col) * k + row + 1] = static_cast<float>(pairs[p][1]);
+    using Pair = T __attribute__((ext_vector_type(2)));
+    const auto value = __builtin_convertvector(pairs[p], Pair);
+    __builtin_memcpy(out + std::size_t(col) * k + row, &value, sizeof(value));
   }
+}
+
+template<class T>
+void Dequant(std::uint8_t code, hip::Exl3GemmProblem problem,
+             const hip::Exl3GemmProblem* device, unsigned start, unsigned n,
+             unsigned k, T* out, hipStream_t stream) {
+  static constexpr auto launch = trellis::TrellisLaunchTable(
+      []<int Code>() { return &DequantKernel<Code, T>; });
+  constexpr unsigned waves = 8;
+  const auto tiles = std::size_t(k / 16) * (n / 16);
+  if (!tiles)
+    return;
+  launch[code]<<<1 + (tiles - 1) / waves, waves * 32, 0, stream>>>(
+      problem, device, start / 16, n / 16, k, out);
+  HIP_CHECK(hipGetLastError());
 }
 
 __global__ void RotateKernel(const float* x, std::size_t x_stride,
@@ -83,16 +104,15 @@ void LaunchReferenceDequantF32(const DeviceLinear& linear, std::size_t n_begin,
       n_count > linear.n - n_begin) {
     throw std::invalid_argument("EXL3 reference dequant: bad column range");
   }
-  const int tiles_k = static_cast<int>(linear.k / 16);
-  const int tn_count = static_cast<int>(n_count / 16);
-  if (tiles_k == 0 || tn_count == 0)
-    return;
-  trellis::DispatchTrellisCode(linear.codebook, linear.rate, [&]<int Code>() {
-    DequantKernel<Code><<<tiles_k * tn_count, 32, 0, stream>>>(
-        reinterpret_cast<const std::uint32_t*>(linear.trellis), linear.n / 16,
-        static_cast<unsigned>(n_begin / 16), tn_count, linear.k, out);
-  });
-  Check(hipGetLastError(), "dequant launch");
+  Dequant(linear.LaunchCode(),
+          {linear.trellis, nullptr, nullptr, nullptr, 0, linear.n}, nullptr,
+          n_begin, n_count, linear.k, out, stream);
+}
+
+void LaunchDequantF16(std::uint8_t code, hip::Exl3GemmProblem problem,
+                      const hip::Exl3GemmProblem* device, unsigned n,
+                      unsigned k, void* out, hipStream_t stream) {
+  Dequant(code, problem, device, 0, n, k, static_cast<_Float16*>(out), stream);
 }
 
 void LaunchReferenceRotateRows(const float* x, std::size_t x_stride,
@@ -109,7 +129,7 @@ void LaunchReferenceRotateRows(const float* x, std::size_t x_stride,
       dim3(static_cast<unsigned>(width / 128), static_cast<unsigned>(rows)),
       dim3(32), 0, stream, x, x_stride, reinterpret_cast<const _Float16*>(pre),
       reinterpret_cast<const _Float16*>(post), out, out_stride);
-  Check(hipGetLastError(), "rotate launch");
+  HIP_CHECK(hipGetLastError());
 }
 
 void LaunchReferenceProjection(const DeviceLinear& linear, const float* x,
@@ -135,7 +155,7 @@ void LaunchReferenceProjection(const DeviceLinear& linear, const float* x,
     gufo::hip::gemm::LaunchRows(
         scratch.weight, scratch.rotated, y + n0, static_cast<unsigned>(rows),
         static_cast<unsigned>(count), linear.k, linear.k, y_stride, stream);
-    Check(hipGetLastError(), "gemm launch");
+    HIP_CHECK(hipGetLastError());
   }
   LaunchReferenceRotateRows(y, y_stride, rows, n, nullptr, linear.svh, y,
                             y_stride, stream);

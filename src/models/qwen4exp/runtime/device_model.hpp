@@ -75,6 +75,7 @@ public:
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
       std::string* error_msg = nullptr);
 
+  std::size_t DenseExl3Elements() const noexcept;
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }

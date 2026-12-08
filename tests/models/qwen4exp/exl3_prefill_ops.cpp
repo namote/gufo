@@ -53,15 +53,17 @@ void NarrowIndexerPrefill() {
     for (unsigned r = 0; r < n; ++r)
       cpu[r] *= float(ex::HalfToDouble(bank.svh[r]));
   }
-  for (unsigned count : {64U, 65U, 2048U, 2049U}) {
+  const auto weights = std::size_t{k} * n;
+  auto* decoded_weights = buffers.Make<std::uint16_t>(weights);
+  for (unsigned count : {64U, 65U, 256U, 257U, 2048U, 2049U}) {
     auto* output = buffers.Make<float>(count * n + 8);
     Check(hipMemset(output, 0xFF, count * n * sizeof(float)));
     Check(hipMemset(output + count * n, 0x7F, 8 * sizeof(float)));
     const std::vector<gufo::hip::Exl3GemmProblem> problem{
         {weight.trellis, weight.svh, x, output, count, 0}};
-    gufo::hip::LaunchExl3PrefillGemmGrouped(buffers.Copy(problem), 1, count, k,
-                                            n, weight.rate, weight.codebook,
-                                            false, nullptr);
+    gufo::hip::LaunchExl3PrefillGemmGrouped(
+        buffers.Copy(problem), 1, count, k, n, weight.rate, weight.codebook,
+        false, nullptr, {decoded_weights, weights});
     const auto actual = Access::Read<float>(output, count * n);
     // The independent CPU matrix is reused at each batch boundary.
     for (unsigned t = 0; t < count; ++t) {
@@ -79,7 +81,7 @@ void NarrowIndexerPrefill() {
 
 void DensePrefillProjection() {
   BeginCase("executor grouped K7 dense X3, slices and chunk bits");
-  constexpr unsigned rows = 65, k = 256;
+  constexpr unsigned rows = 257, k = 256;
   MtpExecutorFixture f(rows, 640);
   auto& exec = *f.exec;
   using Access = gpu::ExecutorTestAccess;
@@ -140,7 +142,7 @@ void DensePrefillProjection() {
   std::array<std::vector<float>, 3> expected;
   for (unsigned i = 0; i < banks.size(); ++i)
     expected[i] = banks[i]->ReferenceRows(input, true);
-  for (unsigned chunk : {rows, 1U, 3U, 8U, 9U, 32U, 33U, 64U}) {
+  for (unsigned chunk : {rows, 1U, 3U, 8U, 9U, 32U, 33U, 64U, 65U}) {
     const auto actual = project(chunk);
     for (unsigned i = 0; i < banks.size(); ++i)
       Near(actual[i], expected[i], bound,
@@ -171,7 +173,7 @@ void DensePrefillProjection() {
   slice.output_begin = 512;
   slice.rows = 128;
   auto* sliced = f.buffers.Make<float>(rows * slice.rows + 8);
-  for (unsigned chunk : {1U, 9U, 33U, 64U, 65U}) {
+  for (unsigned chunk : {1U, 9U, 33U, 64U, 65U, rows}) {
     Check(hipMemset(sliced, 0xFF, rows * slice.rows * sizeof(float)));
     Check(hipMemset(sliced + rows * slice.rows, 0x7F, 8 * sizeof(float)));
     for (unsigned first = 0; first < rows; first += chunk)
@@ -193,7 +195,7 @@ void DensePrefillProjection() {
     view.output_begin = begin;
     view.rows = width;
     auto* dst = f.buffers.Make<float>(rows * width + 8);
-    for (unsigned chunk : {64U, 65U}) {
+    for (unsigned chunk : {64U, 65U, rows}) {
       Check(hipMemset(dst, 0xFF, rows * width * sizeof(float)));
       Check(hipMemset(dst + rows * width, 0x7F, 8 * sizeof(float)));
       for (unsigned first = 0; first < rows; first += chunk)
@@ -211,7 +213,7 @@ void DensePrefillProjection() {
   auto query = key.weight;
   query.rows = 512;
   auto* queries = f.buffers.Make<float>(rows * query.rows + 8);
-  for (unsigned chunk : {1U, 9U, 33U, 64U, 65U}) {
+  for (unsigned chunk : {1U, 9U, 33U, 64U, 65U, rows}) {
     Check(hipMemset(queries, 0xFF, rows * query.rows * sizeof(float)));
     Check(hipMemset(queries + rows * query.rows, 0x7F, 8 * sizeof(float)));
     Check(hipMemset(sliced, 0xFF, rows * slice.rows * sizeof(float)));

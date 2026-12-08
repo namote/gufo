@@ -25,6 +25,7 @@ struct DenseWorkspace {
   std::size_t elements{};
   hip::Exl3RotateProblem* rotations{};
   hip::Exl3GemmProblem* gemms{};
+  std::span<std::uint16_t> weights;
 };
 
 struct RowWorkspace {
@@ -122,9 +123,9 @@ inline void BindRows(RowWorkspace& w, const WorkspaceShape& s, unsigned rows,
 // at load so concurrent shared and routed expert work use distinct arguments.
 inline void BindDecode(const WorkspaceShape& s, unsigned vocab,
                        unsigned draft_extras, unsigned max_rows,
-                       Exl3Scratch& main, Exl3Scratch& side,
-                       DenseWorkspace& dense, DenseWorkspace& shared,
-                       auto allocate) {
+                       std::size_t dense_elements, Exl3Scratch& main,
+                       Exl3Scratch& side, DenseWorkspace& dense,
+                       DenseWorkspace& shared, auto allocate) {
   auto bind = [&](auto*& ptr, std::size_t n) {
     ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(
         allocate(n * sizeof(*ptr)));
@@ -132,7 +133,8 @@ inline void BindDecode(const WorkspaceShape& s, unsigned vocab,
   auto& p = main.projection;
   constexpr auto rows = hip::kExl3FastRotatedRows,
                  group = hip::kExl3FastMaxGroup;
-  p.weight_elements = std::size_t{kHadamardSize} * s.widest;
+  p.weight_elements =
+      std::max(std::size_t{kHadamardSize} * s.widest, dense_elements / 2);
   p.fast_input_elements = group * rows * s.widest;
   p.fast_counter_count =
       std::max<std::size_t>(vocab, group * s.query) / kHadamardSize;
@@ -162,9 +164,15 @@ inline void BindDecode(const WorkspaceShape& s, unsigned vocab,
   bind(main.head_values, vocab + std::size_t{draft_extras} * kHadamardSize);
   bind(dense.rotations, group);
   bind(dense.gemms, group);
+  dense.weights = p.HalfWeights();
   if (OverlapSharedPrefill(max_rows)) {
     bind(shared.rotations, group);
     bind(shared.gemms, group);
+    std::uint16_t* weights{};
+    const auto shared_elements = std::size_t{s.hidden} * s.shared_ff;
+    if (shared_elements)
+      bind(weights, shared_elements);
+    shared.weights = {weights, weights ? shared_elements : 0};
   }
 }
 }  // namespace gufo::quant::exl3

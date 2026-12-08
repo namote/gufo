@@ -856,13 +856,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
 
   std::unique_ptr<Executor> e(new Executor());
-  int device = 0;
-  if (!Check(hipGetDevice(&device), "select GEMM device", error_msg) ||
-      !Check(
-          hipDeviceGetAttribute(&e->compute_units_,
-                                hipDeviceAttributeMultiprocessorCount, device),
-          "query GEMM compute units", error_msg))
-    return nullptr;
   e->model_ = &model;
   // Every config-level route, decided once for this model.
   e->routes_ = route::RoutePolicyFor(model.config());
@@ -882,6 +875,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // address space now and mapped only while AcquireWidePasses() holds them
   // (upstream #1265). Without virtual memory every pass is narrow.
   if (options.wide_batch > e->options_.max_batch) {
+    int device;
+    if (!Check(hipGetDevice(&device), "select scratch device", error_msg))
+      return nullptr;
     std::string reason;
     if (auto pages = hip::VmmScratchPages(device, &reason)) {
       e->scratch_arena_ = hip::ScratchArena::Reserve(
@@ -985,12 +981,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (!Check(quant::exl3::PrepareExperts(), "compressed expert module",
                error_msg))
       return nullptr;
-    quant::exl3::BindDecode(
-        ExpertWorkspace(c), c.vocab_size, kMtpDraftExtraRows, e->max_pass_rows_,
-        e->exl3_, e->exl3_side_, e->exl3_dense_workspace_,
-        e->exl3_shared_workspace_, [&](std::size_t bytes) -> void* {
-          return Alloc<std::uint8_t>(a, bytes, error_msg);
-        });
+    quant::exl3::BindDecode(ExpertWorkspace(c), c.vocab_size,
+                            kMtpDraftExtraRows, e->max_pass_rows_,
+                            model.DenseExl3Elements(), e->exl3_, e->exl3_side_,
+                            e->exl3_dense_workspace_, e->exl3_shared_workspace_,
+                            [&](std::size_t bytes) -> void* {
+                              return Alloc<std::uint8_t>(a, bytes, error_msg);
+                            });
   }
   // F32 plain weights do not contribute to max_half_cols during upload.
   // EXL3 prefill nevertheless narrows their inputs, including F32 HC/PLE.

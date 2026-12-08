@@ -352,21 +352,11 @@ void CheckQwen4() {
 // its shapes, and the generic route where only a fixed-dimension instance
 // exists.
 void CheckSynthetic() {
-  using gufo::hip::gemm::PrefillTile;
-  using gufo::hip::gemm::SelectPrefillTile;
-  Require(SelectPrefillTile(65, 896, 3584, 48, true, true) ==
-                  PrefillTile::kCompact &&
-              SelectPrefillTile(1536, 896, 3584, 48, true, true) ==
-                  PrefillTile::kCompact &&
-              SelectPrefillTile(1536, 896, 3584, 32, true, true) ==
-                  PrefillTile::kWideHalf &&
-              SelectPrefillTile(1536, 896, 3584, 48, false, true) ==
-                  PrefillTile::kWideHalf &&
-              SelectPrefillTile(1024, 1536, 3584, 24, true, false) ==
-                  PrefillTile::kWeightReuse &&
-              SelectPrefillTile(63, 896, 3584, 48, true, true) ==
-                  PrefillTile::kNarrow,
-          "prefill tiles follow reduction depth, tile count and device CUs");
+  using gufo::hip::gemm::StageTrellisWeights;
+  Require(!StageTrellisWeights(1) && !StageTrellisWeights(64) &&
+              !StageTrellisWeights(65) && !StageTrellisWeights(256) &&
+              StageTrellisWeights(257) && StageTrellisWeights(2048),
+          "dense prefill stages weights when it needs multiple trellis tiles");
   {
     const qfn::Config c = Synthetic();
     const route::RoutePolicy p = route::RoutePolicyFor(c);

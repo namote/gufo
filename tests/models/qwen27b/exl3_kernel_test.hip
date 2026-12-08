@@ -850,13 +850,18 @@ void TestPrefill(std::size_t k, std::size_t n, int bits, std::size_t rows,
       FormatName(bits, half, cb) + " rows=" + std::to_string(rows);
   Expect(gufo::hip::Exl3PrefillSupported(lin), name + ": supported");
   auto* d_y = Upload(y0);
-  gufo::hip::LaunchExl3PrefillGemm(lin, d_rot, d_y, rows, false, nullptr);
+  std::uint16_t* d_weights;
+  Check(hipMalloc(&d_weights, k * n * sizeof(*d_weights)));
+  gufo::hip::LaunchExl3PrefillGemm(lin, d_rot, d_y, rows, false, nullptr,
+                                   {d_weights, k * n});
   Check(hipDeviceSynchronize());
   const auto y = Download(d_y, rows * n);
   // Residual form: y0 + the same projection.
   Check(hipMemcpy(d_y, y0.data(), y0.size() * 4, hipMemcpyHostToDevice));
-  gufo::hip::LaunchExl3PrefillGemm(lin, d_rot, d_y, rows, true, nullptr);
+  gufo::hip::LaunchExl3PrefillGemm(lin, d_rot, d_y, rows, true, nullptr,
+                                   {d_weights, k * n});
   Check(hipDeviceSynchronize());
+  Check(hipFree(d_weights));
   const auto yres = Download(d_y, rows * n);
   double num = 0.0, den = 0.0, rnum = 0.0;
   bool finite = true;
@@ -1277,9 +1282,13 @@ void TestGrouped(std::mt19937& rng, const std::size_t (&rows)[4],
   auto* d_rot = Upload(rot);
   auto* d_gemm = Upload(gemm);
   gufo::hip::LaunchExl3RotateRowsGrouped(d_rot, count, max_rows, k, nullptr);
+  std::uint16_t* d_weights;
+  Check(hipMalloc(&d_weights, k * n * sizeof(*d_weights)));
   gufo::hip::LaunchExl3PrefillGemmGrouped(d_gemm, count, max_rows, k, n, rate,
-                                          cb, residual, nullptr);
+                                          cb, residual, nullptr,
+                                          {d_weights, k * n});
   Check(hipDeviceSynchronize());
+  Check(hipFree(d_weights));
   const double bar = static_cast<double>(k) / 16.0 * std::ldexp(1.0, -23);
   for (std::size_t p = 0; p < count; ++p) {
     const Host& h = host[p];

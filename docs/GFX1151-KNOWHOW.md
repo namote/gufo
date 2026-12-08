@@ -7742,3 +7742,36 @@ and quality against the parent and production `1700ab736` remain pending.
   these shapes, so the remaining ~90 ms is not chased further for now.
 - Shorter prefill convolution sigmoid (cc9108563): EXL3 GDN 172 → 169 ms.
   Kept.
+
+### 11b Dense EXL3 prefill weight staging candidate
+
+Claude's serialized c03 pp2048 trace of `d7224ef51` attributes about 633 of
+4,209 ms to the four dense 256×256 trellis groups. Their eight token tiles
+decode the same weight tile eight times. The candidate unpacks once and
+uses the shared F16 128×64 WMMA core with the existing in-block EXL3
+Hadamard, scales and residual addition. Larger same-format groups reuse one
+matrix slot in stream order. Routed expert bucket launches use their
+existing kernel.
+
+The optimistic estimate is 100 ms saved across the four groups. Applying
+the earlier 11a launch counts twice gives about 21.6 TFLOP and 5.28 billion
+logical weight elements. At 46 TFLOPS the contractions take 471 ms; at
+240 GB/s the packed reads and FP16 writes alone take 59 ms. The GEMM still
+issues reads in each of its 32 token tiles. DRAM reuse, output restoration,
+launch overhead and decoder efficiency determine whether the estimate
+holds. The older November 1 cached-F16 X3 consumer lost on large shapes.
+This candidate uses the native F16 K16 producer and a narrower WMMA tile.
+
+The alternative keeps one fused launch per dense group and repeats trellis
+decode in each token tile. The candidate takes two launches per matrix
+and removes the 256×256 dense trellis instantiation and its CU-specific
+selector. One-token-tile calls use the fused 128×64 or 128×256 geometries.
+The previous singleton K5 128×128 tile won at 512 and 2,048 rows in the
+November 1 test. It is a control to include when qualifying staging.
+The linked gfx1151 binary drops all 162 dense 256×256 trellis instances.
+All 216 routed-bucket kernels and their descriptors match the control
+code objects with code-entry relocations masked. The pinned build reports
+16 VGPRs in the K5 and K6 FP16 unpack
+instances and 217 in both staged F16 GEMM epilogues. All four report zero
+private scratch and zero spills. Candidate device quality and timing,
+including 65–256 rows and matched production `1700ab736`, remain pending.

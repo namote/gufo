@@ -434,9 +434,8 @@ struct Encoder::Impl {
         throw std::runtime_error(error);
       budget.Add(slab.bytes());
       weights.emplace(name, std::move(slab));
-      if (!gufo::hip::Exl3PrefillSupported(device))
-        max_inner_elements =
-            std::max(max_inner_elements, std::size_t{device.k} * device.n);
+      max_inner_elements =
+          std::max(max_inner_elements, std::size_t{device.k} * device.n);
       linears.emplace(name, device);
     }
     // The graph's QKV RoPE consumes interleaved rows, with one concatenated
@@ -461,12 +460,11 @@ struct Encoder::Impl {
   }
 
   struct ProjectionScratch {
-    Allocation input, rotated, output, inner_float, inner_half;
+    Allocation input, rotated, output, inner_half;
     ProjectionScratch(std::size_t rows, std::size_t inner, std::size_t width)
         : input(rows * kMergeHidden * sizeof(float)),
           rotated(rows * kMergeHidden * sizeof(std::uint16_t)),
           output(rows * NativeVisionProjectionWidth(width) * sizeof(float)),
-          inner_float(inner ? inner * sizeof(float) : 0),
           inner_half(inner ? inner * sizeof(std::uint16_t) : 0) {}
   };
 
@@ -505,18 +503,16 @@ struct Encoder::Impl {
           scratch->input.As<float>(), linear.k, rows, linear.k, linear.suh,
           scratch->rotated.As<std::uint16_t>(), stream);
       float* target = scratch->output.As<float>();
+      auto* weights = scratch->inner_half.As<std::uint16_t>();
       if (gufo::hip::Exl3PrefillSupported(linear)) {
         gufo::hip::LaunchExl3PrefillGemm(linear, scratch->rotated.data(),
-                                         target, rows, false, stream);
+                                         target, rows, false, stream,
+                                         {weights, max_inner_elements});
       } else {
-        // Generic EXL3 rates/codebooks use the same packed weights and FP16
-        // rotated input. Decode into one bounded per-image slab, never a
-        // persistent dense copy of the encoder. No retry after a failure.
-        quant::exl3::LaunchReferenceDequantF32(
-            linear, 0, linear.n, scratch->inner_float.As<float>(), stream);
-        gufo::hip::LaunchFloatToFp16(scratch->inner_float.As<float>(),
-                                     scratch->inner_half.data(),
-                                     std::size_t{linear.k} * linear.n, stream);
+        quant::exl3::LaunchDequantF16(
+            linear.LaunchCode(),
+            {linear.trellis, nullptr, nullptr, nullptr, 0, 0}, nullptr,
+            linear.n, linear.k, weights, stream);
         if (!gufo::hip::UnquantizedF16Gemm(
                 scratch->inner_half.As<__half>(), scratch->rotated.As<__half>(),
                 target, rows, linear.n, linear.k, stream))

@@ -1003,12 +1003,13 @@ const quant::exl3::ReferenceScratch* QwenGpuArena::Exl3Scratch()
   return exl3_.get();
 }
 
-void QwenGpuArena::AllocateExl3(std::size_t max_input_width) {
+void QwenGpuArena::AllocateExl3(std::size_t max_input_width,
+                                std::size_t dense_elements) {
   exl3_ = std::make_unique<quant::exl3::ProjectionWorkspace>(
       quant::exl3::ProjectionCapacity{
           max_input_width,
           std::max<std::size_t>(config_.vocab_size, max_input_width),
-          config_.intermediate_size, max_batch_});
+          config_.intermediate_size, max_batch_, dense_elements});
 }
 
 QwenGpuArena::~QwenGpuArena() {

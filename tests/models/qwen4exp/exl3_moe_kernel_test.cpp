@@ -1566,8 +1566,11 @@ void DenseTraversalRates(const char* evidence) {
         buffers.Copy(std::vector<float>(std::size_t(rows) * n + 32, sentinel));
     auto* y = storage + 16;
     auto* direct = buffers.Make<float>(std::size_t(rows) * n);
+    const auto weights = std::size_t{k} * n;
+    auto* decoded_weights = buffers.Make<std::uint16_t>(weights);
     gufo::hip::LaunchExl3PrefillGemm(bank.descriptors[0], dx, direct, rows,
-                                     false, nullptr);
+                                     false, nullptr,
+                                     {decoded_weights, weights});
     std::vector<float> expected(std::size_t(rows) * n);
     for (unsigned r = 0; r < rows; ++r) {
       if (r < 119) {
@@ -1585,7 +1588,8 @@ void DenseTraversalRates(const char* evidence) {
     auto* dp = buffers.Copy(std::vector{problem});
     const auto launch = [&] {
       gufo::hip::LaunchExl3PrefillGemmGrouped(
-          dp, 1, rows, k, n, bank.rate, ex::Codebook::kMul1, false, nullptr);
+          dp, 1, rows, k, n, bank.rate, ex::Codebook::kMul1, false, nullptr,
+          {decoded_weights, weights});
     };
     for (int repeat = 0; repeat < 2; ++repeat) {
       launch();

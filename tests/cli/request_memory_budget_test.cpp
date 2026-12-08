@@ -178,15 +178,17 @@ int main() {
   // 65,536 patches: whole-image Q/K/V, residual and attention output stay;
   // row-local stages are chunked and attention tiles shrink to 16 rows.
   assert(large.scratch_bytes == 1179590656);
+  // Native EXL3 also holds rotated input, FP32 output and one FP16 matrix
+  // slab (4608 * 4608 * 2 bytes) across the row-local chunks.
   assert(EstimateImageMemory(4096, 4096, 2560, true).scratch_bytes ==
-         1505304576);
+         1411981312);
   // Typical screenshots, native EXL3 (production K8 vision): 1600x900 and
   // 4K resize to 1600x896 and 3840x2176.
-  assert(EstimateImageMemory(1600, 896, 2560, true).scratch_bytes == 586907648);
+  assert(EstimateImageMemory(1600, 896, 2560, true).scratch_bytes == 493584384);
   assert(EstimateImageMemory(3840, 2176, 2560, true).scratch_bytes ==
-         1024966656);
+         931643392);
   assert(EstimateImageMemory(2560, 1440, 2560, true).scratch_bytes ==
-         785825792);
+         692502528);
   for (const auto width : {0U, 31U, 8192U}) {
     try {
       (void)EstimateImageMemory(width, 4096, 2560);

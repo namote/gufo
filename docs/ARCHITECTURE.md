@@ -281,7 +281,9 @@ is created when its first kernel moves in:
 Tiled WMMA projections share a launch raster that groups weight rows by
 operand bytes and maps logical row and token tiles before each tile's reads
 and epilogue. Projection plan entries and add-term handling are independent
-of the raster.
+of the raster. The dense EXL3 projection recipe lowers a multi-tile pass to
+one weight unpack and an F16 WMMA contraction with the EXL3 output epilogue.
+A stream-local workspace slot is sized at load for its largest dense weight.
 
 - **One kernel per piece of math.** Head count, hidden size, rank and channel
   count are run-time arguments by default. A compile-time instance is one

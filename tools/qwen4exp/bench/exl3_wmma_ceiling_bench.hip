@@ -1293,14 +1293,17 @@ void DenseShape(const char* shape, unsigned k, unsigned n,
     FillHalfAsync(x, in_count, 0xA0000000U + rows, 1.0F, stream);
     auto* ref = Alloc<float>(out_count);
     auto* out = Alloc<float>(out_count);
+    const auto weights = std::size_t{k} * n;
+    auto* decoded = Alloc<std::uint16_t>(weights);
     const gufo::hip::Exl3GemmProblem problem{
         trellis, reinterpret_cast<const std::uint16_t*>(svh), x, ref, rows, 0};
     auto* problems = Upload(std::vector{problem});
     const double flops = 2.0 * rows * k * n;
     std::printf("\n%s K%u->N%u K%d, %u rows\n", shape, k, n, Code, rows);
     const auto production = [&] {
-      gufo::hip::LaunchExl3PrefillGemmGrouped(
-          problems, 1, rows, k, n, rate, ex::Codebook::kMul1, false, stream);
+      gufo::hip::LaunchExl3PrefillGemmGrouped(problems, 1, rows, k, n, rate,
+                                              ex::Codebook::kMul1, false,
+                                              stream, {decoded, weights});
     };
     Ck(hipMemsetAsync(ref, 0xFF, out_count * 4, stream), "sentinel");
     production();
@@ -1351,7 +1354,8 @@ void DenseShape(const char* shape, unsigned k, unsigned n,
     std::printf("  %-18s %10.1f us (whole matrix to FP16 in global)\n",
                 "dg decode", dg_us);
     for (void* p : {static_cast<void*>(x), static_cast<void*>(ref),
-                    static_cast<void*>(out), static_cast<void*>(problems)})
+                    static_cast<void*>(out), static_cast<void*>(problems),
+                    static_cast<void*>(decoded)})
       Ck(hipFree(p), "free");
   }
   for (void* p : {static_cast<void*>(trellis), static_cast<void*>(svh),

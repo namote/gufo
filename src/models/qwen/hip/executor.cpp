@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/quant/exl3/weight_storage.hpp"
 #include "src/core/speculative/sampling.hpp"
 #include "src/models/qwen/hip/detail/telemetry.hpp"
 #include "src/models/qwen/hip/projection_rows.hpp"
@@ -91,8 +92,13 @@ QwenGpuExecutor::QwenGpuExecutor(
         make(QwenGpuArena::PassRows(weights_.config.context_length));
     draft_term_workspace_ = make(1);
   }
-  if (weights_.exl3_storage != nullptr)
-    arena_.AllocateExl3(MaxExl3InputWidth(weights_.config));
+  if (weights_.exl3_storage) {
+    std::size_t dense = 0;
+    for (const auto& linear : weights_.exl3_storage->device)
+      if (&linear != weights_.output.exl3)
+        dense = std::max(dense, std::size_t{linear.k} * linear.n);
+    arena_.AllocateExl3(MaxExl3InputWidth(weights_.config), dense);
+  }
   batch_lanes_.resize(arena_.GetMaxBatch());
   const auto* exl = arena_.Exl3Scratch();
   const QwenProgramKey key{
