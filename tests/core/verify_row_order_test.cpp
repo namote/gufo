@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "src/kernels/rocm/gemm/row_shape.hpp"
+
 namespace {
 using Wave = std::array<float, 32>;
 template<unsigned Rows>
@@ -86,7 +88,8 @@ Tile<Channels> RoutedDown(unsigned token, unsigned first, unsigned count) {
 }
 
 template<unsigned Width, unsigned Tokens, unsigned Strips, bool Chain>
-Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k) {
+Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k,
+                    unsigned offset = 0) {
   Tile<Tokens> sums{};
   for (unsigned lane = 0; lane < 32; ++lane) {
     for (unsigned base = lane * Width; base < k; base += Strips * 32 * Width) {
@@ -98,9 +101,9 @@ Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k) {
           float& sum = sums[t][lane];
           float part = Chain ? sum : 0.0F;
           for (unsigned j = 0; j < Width; ++j) {
-            const float w = col + j < k ? Sample(col + j) : 0.0F;
+            const float w = col + j < k ? Sample(offset + col + j) : 0.0F;
             const float x =
-                col + j < k ? Sample(col + j + (first + t) * 7) : 0.0F;
+                col + j < k ? Sample(offset + col + j + (first + t) * 7) : 0.0F;
             part = std::fma(w, x, part);
           }
           sum = Chain ? part : sum + part;
@@ -109,6 +112,45 @@ Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k) {
     }
   }
   return sums;
+}
+
+template<unsigned Tokens>
+std::array<float, Tokens> SplitLinear(unsigned first, unsigned count,
+                                      unsigned k) {
+  const unsigned depth = k / 2;
+  auto front = Linear<4, Tokens, 4, true>(first, count, depth);
+  auto back = Linear<4, Tokens, 4, true>(first, count, depth, depth);
+  std::array<float, Tokens> result{};
+  for (unsigned t = 0; t < count; ++t) {
+    Butterfly(front[t], 16);
+    Butterfly(back[t], 16);
+    result[t] = front[t][0] + back[t][0];
+  }
+  return result;
+}
+
+bool SplitOrder() {
+  using gufo::hip::gemm::SplitF16RowShape;
+  static_assert(SplitF16RowShape(16, 512));
+  static_assert(!SplitF16RowShape(17, 512));
+  static_assert(!SplitF16RowShape(16, 640));
+  static_assert(!SplitF16RowShape(0, 512));
+  for (unsigned k : {512U, 1024U, 1536U, 4096U}) {
+    for (unsigned count = 1; count <= 4; ++count) {
+      const auto multi = SplitLinear<4>(3, count, k);
+      for (unsigned t = 0; t < count; ++t)
+        if (!Same(multi[t], SplitLinear<1>(t + 3, 1, k)[0]))
+          return false;
+    }
+  }
+  // The old unsplit width put x[4] behind 2^24 in lane zero, losing it.
+  Wave split{}, flat{};
+  split[0] = flat[0] = 0x1p24F;
+  split[1] = 1.0F;
+  split[2] = flat[1] = -0x1p24F;
+  Butterfly(split, 16);
+  Butterfly(flat, 16);
+  return Same(split[0], 1.0F) && Same(flat[0], 0.0F);
 }
 
 template<unsigned Rows, class Singleton>
@@ -275,7 +317,7 @@ bool PackedOrder() {
 }  // namespace
 
 int main() {
-  if (!RoutedAndLinear() || !Recurrent()) {
+  if (!RoutedAndLinear() || !SplitOrder() || !Recurrent()) {
     std::fputs("routed, linear, or GDN verification row order differs\n",
                stderr);
     return 1;

@@ -9115,3 +9115,18 @@ was removed, −11%), pp equal to before (fng 1,872, c03 1,415, Qwen4 3,464).
 fng MTP verbose 11z → 11ab: cycles 38 → 46, drafted/accepted 110/89 →
 101/65 (the greedy text changed, so acceptance changed), per cycle 58.0 →
 63.7 ms (+10%).
+
+### 11ac F16 split-K restored for all token tiles
+
+11ab removed the two-wave F16/F32 projection, and c03 AR fell from
+31.0 to 27.48 tok/s despite restored greedy equality. The original
+narrow-output and K-alignment rule now selects split-K independently
+of token count. Adjacent waves reduce the same four-wide strips over
+the two K halves, then the leading wave adds the front and back sums
+before the output transform. A four-token tile still reads each
+half's weight strips once. The singleton keeps its two-channel,
+128-thread CTA and compile-time one active token. The CPU order spec
+covers ragged tiles, full and partial strip groups, and a cancellation
+case that distinguishes the old unsplit sum. Restoring the measured
+c03 difference would save about 4.13 ms per AR token. Model equality
+and runtime speed of the new build are pending.

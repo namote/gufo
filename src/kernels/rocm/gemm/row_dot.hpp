@@ -4,7 +4,9 @@
 #include <hip/hip_fp16.h>
 
 #include <cstddef>
+#include <type_traits>
 
+#include "src/kernels/rocm/gemm/row_shape.hpp"
 #include "src/kernels/rocm/sync.hpp"
 
 namespace gufo::hip::gemm {
@@ -89,15 +91,21 @@ __host__ __device__ constexpr unsigned RowChannels() {
   return 8;
 }
 
-template<unsigned Tokens, class Map>
+template<unsigned Tokens, class Map, bool SplitK = false>
 __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
-  constexpr unsigned channels = RowChannels<Map>();
+  constexpr unsigned waves = SplitK ? 2 : 1;
+  constexpr unsigned channels = RowChannels<Map>() / waves;
   const unsigned row = blockIdx.x * channels, t = blockIdx.y * Tokens;
-  const auto count = min(Tokens, tokens - t);
+  const auto count = Tokens == 1 ? 1U : min(Tokens, tokens - t);
   if constexpr (requires { Map::kIndexed; }) {
     map.template ProjectIndexed<Tokens>(blockIdx.y * (blockDim.x / 32),
                                         blockIdx.x, k);
+  } else if constexpr (SplitK) {
+    __shared__ float tail[channels][Tokens];
+    const unsigned channel = threadIdx.x / (32 * waves);
+    map.template Project<Tokens, true>(row + channel, t, count, k, rows,
+                                       tail[channel]);
   } else if constexpr (channels > 8) {
     map.template ProjectGroup<Tokens>(row, t, count, k);
   } else if (const unsigned r = row + threadIdx.x / 32; r < rows) {
@@ -117,13 +125,28 @@ struct LinearRows {
   Y* y;
   size_t ldx, ldy;
   Output output{};
-  template<unsigned Tokens>
-  __device__ void Project(unsigned r, unsigned t, unsigned n,
-                          unsigned k) const {
+  template<unsigned Tokens, bool SplitK = false>
+  __device__ void Project(unsigned r, unsigned t, unsigned n, unsigned k,
+                          unsigned rows = 0, float* trailing = nullptr) const {
+#pragma clang fp reassociate(off) contract(off)
+    const unsigned part = SplitK ? (threadIdx.x / 32) % 2 : 0;
+    const unsigned depth = SplitK ? k / 2 : k, offset = part * depth;
+    const bool leader = threadIdx.x % 32 == 0;
     float sums[Tokens];
-    RowDots<Tokens>(w + size_t(r) * k, x + size_t(t) * ldx, k, ldx, n, sums);
-    if (threadIdx.x % 32 == 0) {
+    if (!SplitK || r < rows)
+      RowDots<Tokens, SplitK ? 4 : 1, SplitK ? 4 : 8>(
+          w + size_t(r) * k + offset, x + size_t(t) * ldx + offset, depth, ldx,
+          n, sums);
+    if constexpr (SplitK) {
+      if (leader && part && r < rows)
+        for (unsigned j = 0; j < n; ++j)
+          trailing[j] = sums[j];
+      __syncthreads();
+    }
+    if (leader && (!SplitK || (!part && r < rows))) {
       for (unsigned j = 0; j < n; ++j) {
+        if constexpr (SplitK)
+          sums[j] += trailing[j];
         if constexpr (requires { output(r, sums[j]); })
           y[(size_t(t) + j) * ldy + r] = Y(output(r, sums[j]));
         else
@@ -133,7 +156,7 @@ struct LinearRows {
   }
 };
 
-template<unsigned Tile = 4, class Map>
+template<unsigned Tile = 4, bool SplitK = false, class Map>
 void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
                   hipStream_t stream) {
   if (!tokens || !rows)
@@ -144,14 +167,17 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
   const unsigned threads = 32 * (channels < 8 ? channels : 8);
   if constexpr (requires { Map::kIndexed; })
     channels *= Map::kRowsPerWave;
+  if constexpr (SplitK)
+    channels /= 2;
   const unsigned blocks = 1 + (rows - 1) / channels;
   if constexpr (requires { Map::kIndexed; })
     RowGemm<Tile>
         <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
   else if (tokens == 1)
-    RowGemm<1><<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
+    RowGemm<1, Map, SplitK>
+        <<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
   else
-    RowGemm<Tile>
+    RowGemm<Tile, Map, SplitK>
         <<<dim3(blocks, 1 + (tokens - 1) / Tile), threads, 0, stream>>>(
             map, tokens, rows, k);
 }
@@ -160,7 +186,13 @@ template<class W, class X, class Output = Identity, class Y = float>
 void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
                 unsigned k, size_t ldx, size_t ldy, hipStream_t stream,
                 Output output = {}) {
-  LaunchRowMap(LinearRows<W, X, Output, Y>{w, x, y, ldx, ldy, output}, tokens,
-               rows, k, stream);
+  const LinearRows<W, X, Output, Y> map{w, x, y, ldx, ldy, output};
+  if constexpr (std::is_same_v<W, __half> && std::is_same_v<X, float>) {
+    if (SplitF16RowShape(rows, k)) {
+      LaunchRowMap<4, true>(map, tokens, rows, k, stream);
+      return;
+    }
+  }
+  LaunchRowMap(map, tokens, rows, k, stream);
 }
 }  // namespace gufo::hip::gemm
