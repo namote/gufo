@@ -8837,3 +8837,54 @@ AR head 1760 us):
 | 2 | 2045 | 1.16 | 1797 | 1.02 | 20312 -> 20080 |
 | 3 | 2452 | 1.39 | 1871 | 1.06 | 23617 -> 23007 |
 | 5 | 3428 | 1.95 | 2036 | 1.16 | 30410 -> 29023 |
+
+### C05 verify reuse (2): routed down rows sharing an expert in one wave: rejected (2026-12-09)
+
+Tried: `DirectRows<float>::Dots<1, Tokens>` on a multi-token
+`QuantWarpBlockDots` (the one-row `QuantWarpBlockDot` became its Tokens=1
+instance) and `Shares<4>` for the unpaired routed down, so verify pairs that
+pick the same expert run in one RowGemm<4> job (ballot grouping as for the
+paired gate/up). Bit identity held (ggml_indexed_test: shared routed pairs
+== the same pair routed alone, all formats, F32 input). Kernel time got
+worse, serialized sp trace per launch (before -> after, us):
+
+| model | R | Q8_0 down | Q5_K down |
+|---|---:|---:|---:|
+| q4 | 2 | 70.3 -> 91.4 | 60.6 -> 109.0 |
+| q4 | 3 | 98.3 -> 118.7 | 88.5 -> 140.7 |
+| q4 | 5 | 151.8 -> 197.5 | 142.1 -> 239.5 |
+| fng | 2 | 131.2 -> 165.8 | |
+| fng | 5 | 289.1 -> 365.4 | |
+
+q4 verify total R=5 29.0 -> 31.6 ms. Loading only the active slots' F32
+inputs (count mostly 1) did not recover it (Q8_0 89.5, Q5_K 114.7 us at
+R=2), so the loss is not the input loads. Not isolated; candidates: the
+per-job ballot/ExpertId pass over a 64-pair tile (every job pays it, job
+count unchanged), the Tokens=4 instance's registers/occupancy, and
+serializing shared pairs in one wave when count > 1. Down rows are K=512
+(16 active lanes) and latency-bound; repeat weight reads of one expert
+already hit L2 (the jobs for one row block dispatch together), so routed
+DRAM bytes follow the expert union and the verify routed cost (3.7x AR at
+R=5) is mostly that union, not re-re-reads. Patch (the active-slot-load variant) kept out of the tree
+(build/codex/c05/item2-rejected.patch).
+
+### C05 verify reuse (3): GDN verify cost, not changed (2026-12-09)
+
+GdnDecodeFusedKernel at R rows (q4: 648 us AR over 30 layers, 1286-1324 us
+at R=5; fng 1094 -> 1852-1936 us): the state row is read once per pass
+and, in verify (deferred records), not stored (per-token records instead);
+the per-row cost is the sequential token loop in AdvanceStateRow (per
+token: k/q row loads, two 4-lane reductions, record writes) over only
+2 blocks per head, plus conv/prep/epilogue ranges that scale with R. A
+next step would prefetch token t+1's k/q/v/alpha/beta during token t (same
+arithmetic order per row) at the cost of ~64 VGPRs; not tried in this
+item's time box.
+
+C05 end to end (production MTP args, 10 greedy prompts x 200 tokens via
+serve, HEAD 01cbdbb28 then candidate 184839095, one run each): q4 81.24 ->
+82.97 tok/s (+2.1 %, same 834/1272 accepted drafts); fng 48.12 -> 48.49
+tok/s (+0.8 %, noise level: fng's Q8_0 head is unchanged). Definition
+checks on the candidate (`--raw -t 0 -n 200`, "Once upon a time" and the
+merge_sort prompt): fng (k8v8 KVarN), q4, c03 (q8-calibrated HC, k8v8
+KVarN) spec == AR EQUAL on both prompts, and a repeated spec run is
+byte-identical (deterministic).
