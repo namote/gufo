@@ -8956,3 +8956,18 @@ flat in base (+0.6%/row) vs ~+7%/row current (in-proj 7,111 → 7,933 at 4
 rows, 10,510 at 8). Draft step: sketch+rescore 299 → 731 µs (SketchScores
 3.1M threads vs base 786K), idle between kernels 194 → 574 µs; step span
 1,394 → 2,283 µs. Data: build/combined5-20261207/prof/kt/.
+
+### 11z short routed down (2026-12-08)
+
+Unpaired F32 Q5_1 indexed projection with at most two wave32 K16 strips
+per lane now maps eight output channels to a wave. The wave resolves one
+assignment and reads each F32 input fragment once for those eight dots.
+The index contract, K traversal and partial output strip guards are shared
+with RowGemm. The measured shape's grid changes from 320 to 40 CTAs per
+assignment and drops the 11y token-sharing ballots. The old Q5_1 token
+group instance is gone. Compiler metadata is 66 VGPRs, zero scratch or
+spills, versus 53 VGPRs in that instance and 50 in the singleton. Using
+the existing single-channel geometry with fewer ballots would still
+reload inputs across channels. The estimate is 60–100 µs per GDN step;
+including Q8_1 re-quantization would require separate greedy parity and
+speed qualification. The existing ragged Q5_1 oracle applies unchanged.

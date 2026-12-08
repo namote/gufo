@@ -159,6 +159,8 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
   if constexpr (requires { Map::kIndexed; })
     channels = map.Channels(k);
   const unsigned threads = 32 * (channels < 8 ? channels : 8);
+  if constexpr (requires { Map::kIndexed; })
+    channels *= Map::kRowsPerWave;
   const unsigned blocks = 1 + (rows - 1) / channels;
   if constexpr (requires { Map::kIndexed; })
     RowGemm<Tile>

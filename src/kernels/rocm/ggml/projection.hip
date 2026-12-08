@@ -115,25 +115,28 @@ struct PackedRows {
 template<class X>
 struct DirectRows {
   const X* x;
-  template<unsigned Products, class Format, unsigned Tokens>
-    requires(Products == 1 && Format{} == Type::kQ5_1)
-  __device__ void Dots(Format type, const void* w, const void*, std::size_t row,
-                       unsigned k, const unsigned (&token)[Tokens],
-                       unsigned count, std::size_t ldx,
-                       float (&sums)[2][Tokens]) const {
-    const auto* weights =
-        static_cast<const char*>(w) + row * QuantRowBytes(type, k);
-    ForQuantSub16<Format{}>(
-        weights, k, threadIdx.x % 32, [&](unsigned sub, const auto& weight) {
+  template<class Format, unsigned Stripe>
+    requires(Format{} == Type::kQ5_1)
+  __device__ void StripeDot(Format type, const void* w, std::size_t row,
+                            unsigned k, unsigned token, std::size_t ldx,
+                            unsigned count, float (&sums)[Stripe]) const {
+    const auto stride = QuantRowBytes(type, k);
+    const auto* weights = static_cast<const char*>(w) + row * stride;
+    for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {
+      X input[16];
+      __builtin_memcpy(input, x + std::size_t(token) * ldx + sub * 16,
+                       sizeof(input));
 #pragma unroll
-          for (unsigned t = 0; t < Tokens; ++t)
-            if (t < count)
-              sums[0][t] += Sub16Dot<true>(
-                  weight, x + std::size_t(token[t]) * ldx + sub * 16);
-        });
-#pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t)
-      sums[0][t] = WaveSum(sums[0][t]);
+      for (unsigned r = 0; r < Stripe; ++r) {
+        if (r >= count)
+          continue;
+        QuantSub16 weight;
+        DecodeQuantSub16(type, weights + r * stride, sub, weight);
+        sums[r] += Sub16Dot<true>(weight, input);
+      }
+    }
+    for (float& sum : sums)
+      sum = WaveSum(sum);
   }
   template<class Format>
   __device__ float Dot(Format, const void* w, std::size_t row, unsigned k,
@@ -336,6 +339,15 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
       using Mapping = MappedProjection<Weight, decltype(input)>;
+      if constexpr (std::is_same_v<decltype(input), DirectRows<float>>)
+        if constexpr (Weight{} == Type::kQ5_1)
+          if (!other && k / 16 <= 2 * 32 && m >= 8) {
+            gemm::LaunchRowMap<1>(
+                MappedProjection<Weight, decltype(input), 8>{
+                    w, other, input, out, second, m, map, weight},
+                map.entries, m, k, stream);
+            return;
+          }
       const Mapping projection{w, other, input, out, second, m, map, weight};
       if constexpr (requires { projection.template Shares<4>(); })
         if (projection.template Shares<4>()) {

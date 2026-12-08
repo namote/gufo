@@ -50,9 +50,10 @@ __device__ inline float FiniteOrZero(float value) {
   return (__float_as_uint(value) & 0x7f800000U) == 0x7f800000U ? 0.F : value;
 }
 
-template<class Weight, class InputRows>
+template<class Weight, class InputRows, unsigned Stripe = 1>
 struct MappedProjection {
   static constexpr bool kIndexed = true;
+  static constexpr unsigned kRowsPerWave = Stripe;
   const void *w, *other;
   InputRows input;
   float *y, *second;
@@ -62,25 +63,26 @@ struct MappedProjection {
   unsigned Channels(unsigned k) const {
     return other && map.ids && !map.offsets && k / 4 >= m ? 2 : 8;
   }
-  template<unsigned Products, unsigned Tokens>
-  static constexpr bool kDots =
+  template<unsigned Tokens>
+  static constexpr bool kPair =
       requires(InputRows input, Weight type, const void* w,
                unsigned (&tokens)[Tokens], float (&sums)[2][Tokens]) {
-        input.template Dots<Products>(type, w, w, 0, 0, tokens, 0, 0, sums);
+        input.template Dots<2>(type, w, w, 0, 0, tokens, 0, 0, sums);
       };
   template<unsigned Tokens>
-    requires(kDots<1, Tokens> || kDots<2, Tokens>)
+    requires(kPair<Tokens>)
   bool Shares() const {
-    return (other ? kDots<2, Tokens> : kDots<1, Tokens>) && map.ids &&
-           !map.offsets && !map.source && !map.destination &&
-           map.pairs > map.used &&
+    return other && map.ids && !map.offsets && !map.source &&
+           !map.destination && map.pairs > map.used &&
            map.source_rows > (map.pairs - 1) / map.input_divisor;
   }
   template<unsigned Tokens>
   __device__ void ProjectIndexed(unsigned base, unsigned job,
                                  unsigned k) const {
+    static_assert(Stripe == 1 || Tokens == 1);
+    constexpr unsigned Width = Stripe == 1 ? Tokens : Stripe;
     const Pair pair = Locate(map, job);
-    const unsigned r = base + threadIdx.x / 32;
+    const unsigned r = (base + threadIdx.x / 32) * Stripe;
     if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
@@ -88,7 +90,7 @@ struct MappedProjection {
       return;
     unsigned source[Tokens]{pair.input}, destination[Tokens]{pair.output};
     unsigned count = 1;
-    float sums[2][Tokens]{};
+    float sums[2][Width]{};
     if (valid) {
       if constexpr (Tokens > 1) {
         constexpr unsigned tile = 2 * 32;
@@ -114,10 +116,10 @@ struct MappedProjection {
         }
       }
       const auto row = std::size_t(pair.expert) * m + r;
-      if constexpr (Tokens > 1 && kDots<1, Tokens>) {
-        input.template Dots<1>(format, w, nullptr, row, k, source, count,
-                               map.ldx, sums);
-      } else if constexpr (kDots<2, Tokens>) {
+      if constexpr (Stripe > 1) {
+        input.StripeDot(format, w, row, k, pair.input, map.ldx,
+                        min(Stripe, m - r), sums[0]);
+      } else if constexpr (kPair<Tokens>) {
         if (other)
           input.template Dots<2>(format, w, other, row, k, source, count,
                                  map.ldx, sums);
@@ -132,15 +134,17 @@ struct MappedProjection {
     if (threadIdx.x % 32 == 0) {
       const float scale = map.scale && valid ? map.scale[pair.expert] : 1.F;
 #pragma unroll
-      for (unsigned t = 0; t < Tokens; ++t) {
-        if (t >= count)
+      for (unsigned t = 0; t < Width; ++t) {
+        if (Stripe == 1 ? t >= count : t >= m - r)
           continue;
         float first = scale * sums[0][t], next = scale * sums[1][t];
         if (map.zero_invalid) {
           first = FiniteOrZero(first);
           next = FiniteOrZero(next);
         }
-        const auto off = std::size_t(destination[t]) * map.ldy + r;
+        const auto off = Stripe == 1
+                             ? std::size_t(destination[t]) * map.ldy + r
+                             : std::size_t(pair.output) * map.ldy + r + t;
         y[off] = other && !second
                      ? activation::GatedValue<true>(first, first) * next
                      : first;
