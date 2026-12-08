@@ -7807,3 +7807,20 @@ contract): GGUF BatchedDeltaNetRowSplit<float,…,FuseConv 0> 156.5 → 143.8 ms
 (base GdnPrefill 148), but EXL3 <float,…,FuseConv 1> 169.2 → 254.1 ms
 (241 VGPR). Net loss on the main model; reverted. Strictness must be
 scoped to the gate product, and the FuseConv instance checked for VGPR.
+
+### 11d routed full/tail tile specialization (rejected at compile screen)
+
+On pinned gfx1151 Clang 24, the Q4_K 128-row pair from 34b4ad24f used 155 VGPR
+with zero spills. A uniform decision per routed tile reused the K loop
+template for both extents. Specializing the loop increased the whole
+kernel to 225 VGPR. Fencing each full-path WMMA brought it to 185, then
+fencing both instantiations and retaining the original tail predicate
+brought it to 183. Deriving the LDS slot from the step also gave 183.
+All four used zero spills and zero scratch. Across the static range from
+the first through last of 128 WMMAs, the best full instantiation reduced
+`s_cselect ...,1,0` / `s_cmp_lg ...,1` / `s_and_saveexec` from 208/209/28
+to 0/0/14. The remaining EXEC changes mask the activation gathers; the
+range contains 8 `vmcnt(0)` sites versus 21 in the control. The 1700ab736
+pair has 63/63/21 and 3 full waits in the same counting window. Neither
+the 165-VGPR screen nor the zero-EXEC screen passed. Left only the
+existing K32 implementation. No new GPU timing was taken.
