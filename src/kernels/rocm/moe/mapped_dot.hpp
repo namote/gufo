@@ -62,10 +62,18 @@ struct MappedProjection {
   unsigned Channels(unsigned k) const {
     return other && map.ids && !map.offsets && k / 4 >= m ? 2 : 8;
   }
-  static bool ShareExperts(const Rows& map) {
-    // Two wave32 ballots cover the direct assignment list.
-    return map.ids && !map.offsets && !map.source && !map.destination &&
-           map.pairs <= 2 * 32 && map.pairs > map.input_divisor &&
+  template<unsigned Products, unsigned Tokens>
+  static constexpr bool kDots =
+      requires(InputRows input, Weight type, const void* w,
+               unsigned (&tokens)[Tokens], float (&sums)[2][Tokens]) {
+        input.template Dots<Products>(type, w, w, 0, 0, tokens, 0, 0, sums);
+      };
+  template<unsigned Tokens>
+    requires(kDots<1, Tokens> || kDots<2, Tokens>)
+  bool Shares() const {
+    return (other ? kDots<2, Tokens> : kDots<1, Tokens>) && map.ids &&
+           !map.offsets && !map.source && !map.destination &&
+           map.pairs > map.used &&
            map.source_rows > (map.pairs - 1) / map.input_divisor;
   }
   template<unsigned Tokens>
@@ -83,13 +91,15 @@ struct MappedProjection {
     float sums[2][Tokens]{};
     if (valid) {
       if constexpr (Tokens > 1) {
-        const unsigned lane = threadIdx.x % 32, high = lane + 32;
+        constexpr unsigned tile = 2 * 32;
+        const unsigned start = job / tile * tile;
+        const unsigned lane = start + threadIdx.x % 32, high = lane + 32;
         const unsigned a =
             __ballot(lane < map.pairs && ExpertId(map, lane) == pair.expert);
         const unsigned b =
             __ballot(high < map.pairs && ExpertId(map, high) == pair.expert);
         auto matches = (std::uint64_t{b} << 32) | a;
-        const auto earlier = matches & ((std::uint64_t{1} << job) - 1);
+        const auto earlier = matches & ((std::uint64_t{1} << (job % tile)) - 1);
         if (__popcll(earlier) % Tokens)
           return;
         matches &= ~earlier;
@@ -98,18 +108,19 @@ struct MappedProjection {
         for (unsigned t = 1; t < Tokens; ++t) {
           matches &= matches - 1;
           if (t < count) {
-            destination[t] = __builtin_ctzll(matches);
+            destination[t] = start + __builtin_ctzll(matches);
             source[t] = destination[t] / map.input_divisor;
           }
         }
       }
       const auto row = std::size_t(pair.expert) * m + r;
-      if constexpr (requires {
-                      input.DotPair(format, w, other, row, k, source, count,
-                                    map.ldx, sums);
-                    }) {
+      if constexpr (Tokens > 1 && kDots<1, Tokens>) {
+        input.template Dots<1>(format, w, nullptr, row, k, source, count,
+                               map.ldx, sums);
+      } else if constexpr (kDots<2, Tokens>) {
         if (other)
-          input.DotPair(format, w, other, row, k, source, count, map.ldx, sums);
+          input.template Dots<2>(format, w, other, row, k, source, count,
+                                 map.ldx, sums);
         else
           sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
       } else {

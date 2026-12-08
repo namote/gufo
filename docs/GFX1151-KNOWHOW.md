@@ -8909,3 +8909,25 @@ VGPRs, the 11x level. The kernel uses the existing launch's exact input
 count when alpha/beta is fused. Both changes have zero private scratch and
 VGPR spills on the inspected instances. Estimated saving is 8–18 us per
 GDN step in the router and 4–12 us in GDN. Timing and GPU parity are pending.
+
+### 11y routed verification projections (2026-12-08)
+
+The saved serial eight-row gate/up runs averaged 548 us at 80 assignments
+with the single-assignment instance. It was selected because the first
+grouped launch required the entire map to fit in two ballots. The same
+ballots now group each consecutive 64 assignments independently. The F32
+Q5_1 down projection averaged 209/298 us at 40/60 assignments, rereading
+each shared expert once per slot. Its grouped instance decodes each strip
+once for up to four slots, with the same F32 activation and output formats.
+There is no extra launch or workspace on either changed route. The Q5_1
+group uses 53 VGPRs and zero scratch/spills. The single-assignment instance
+goes from 42 to 50 VGPRs after the common strip traversal refactor.
+
+The estimated scope is 40–75 us saved per GDN step between the two products,
+depending on how often the same expert appears within each assignment tile.
+Dense packed Q8 remains the 11x route. Matrix admission remains governed
+by prompt phase or more than eight rows for dense, and more than 32 rows
+for expert WMMA outside prompt phase, with the existing final-row rewrite.
+The saved MTP trace supplies no decode evidence for changing those bounds.
+The packed-pair fixture now covers 129 assignments across three tiles.
+GPU parity, timing and the resource impact on AR are pending.

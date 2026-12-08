@@ -1036,7 +1036,7 @@ void CheckVectorGrouping(bool down = false) {
 
 void CheckPairedIndexed() {
   constexpr int experts = 8, rows = 64, cols = 512, tokens = 65, used = 3;
-  constexpr int packed_tokens = 21;
+  constexpr int packed_tokens = 43;
   const auto a = MakeQ4K(experts, rows, cols, 11);
   const auto b = MakeQ4K(experts, rows, cols, 23);
   std::vector<float> x(tokens * cols);

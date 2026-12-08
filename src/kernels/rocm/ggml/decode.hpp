@@ -677,6 +677,17 @@ __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x) {
   return Affine ? dot : weight.scale * dot;
 }
 
+template<core::GgmlType Type, class Apply>
+__device__ inline void ForQuantSub16(const void* row, unsigned k, unsigned lane,
+                                     Apply apply) {
+  constexpr unsigned block = QuantBlockQK(Type);
+  for (unsigned sub = lane; sub < (k / block) * (block / 16); sub += 32) {
+    QuantSub16 weight;
+    DecodeQuantSub16(Type, row, sub, weight);
+    apply(sub, weight);
+  }
+}
+
 // One wave owns the entire row. Keep the format out of the K loop, including
 // for mixed-format groups, so its scales and byte extraction are constants.
 template<core::GgmlType Type, class X>
@@ -705,13 +716,9 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
         sum += Sub16Dot<false>(weight, x + j * 16);
       });
     } else {
-      constexpr unsigned block = QuantBlockQK(Type);
-      const unsigned subs = (k / block) * (block / 16);
-      for (unsigned sub = lane; sub < subs; sub += 32) {
-        QuantSub16 weight;
-        DecodeQuantSub16(Type, row, sub, weight);
+      ForQuantSub16<Type>(row, k, lane, [&](unsigned sub, const auto& weight) {
         sum += Sub16Dot<Type == GgmlType::kQ5_1>(weight, x + sub * 16);
-      }
+      });
     }
 #pragma unroll
     for (int off = 16; off; off /= 2)

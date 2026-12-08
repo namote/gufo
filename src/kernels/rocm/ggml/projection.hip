@@ -33,11 +33,12 @@ struct PackedRows {
   static constexpr bool kAffine =
       Format{} == Type::kQ4_K || Format{} == Type::kQ5_K;
 
-  template<class Format, unsigned Products, unsigned Tokens>
+  template<unsigned Products, class Format, unsigned Tokens>
+    requires(Products == 1 ? Tokens == 1 : kAffine<Format>)
   __device__ void Dots(Format type, const void* w, const void* paired,
                        std::size_t row, unsigned k,
                        const unsigned (&token)[Tokens], unsigned count,
-                       std::size_t ldx, float (&sums)[Products][Tokens]) const {
+                       std::size_t ldx, float (&sums)[2][Tokens]) const {
     const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
     if constexpr (Format{} == Type::kQ8_0) {
@@ -90,40 +91,50 @@ struct PackedRows {
         add(j, &weight);
       });
     } else {
-      for (unsigned j = lane; j < k / 16; j += 32) {
-        QuantSub16 weight;
-        DecodeQuantSub16(type, weights, j, weight);
-        add(j, &weight);
-      }
+      ForQuantSub16<Format{}>(
+          weights, k, lane,
+          [&](unsigned j, const auto& weight) { add(j, &weight); });
     }
 #pragma unroll
-    for (auto& result : sums)
+    for (unsigned p = 0; p < Products; ++p)
 #pragma unroll
       for (unsigned t = 0; t < Tokens; ++t)
         if (t < count)
-          result[t] = WaveSum(result[t]);
+          sums[p][t] = WaveSum(sums[p][t]);
   }
 
   template<class Format>
   __device__ float Dot(Format type, const void* w, std::size_t row, unsigned k,
                        unsigned token, std::size_t ldx) const {
-    float sums[1][1]{};
-    Dots(type, w, nullptr, row, k, {token}, 1, ldx, sums);
+    float sums[2][1]{};
+    Dots<1>(type, w, nullptr, row, k, {token}, 1, ldx, sums);
     return sums[0][0];
-  }
-  template<class Format, unsigned Tokens>
-    requires(kAffine<Format>)
-  __device__ void DotPair(Format type, const void* w, const void* paired,
-                          std::size_t row, unsigned k,
-                          const unsigned (&token)[Tokens], unsigned count,
-                          std::size_t ldx, float (&sums)[2][Tokens]) const {
-    Dots(type, w, paired, row, k, token, count, ldx, sums);
   }
 };
 
 template<class X>
 struct DirectRows {
   const X* x;
+  template<unsigned Products, class Format, unsigned Tokens>
+    requires(Products == 1 && Format{} == Type::kQ5_1)
+  __device__ void Dots(Format type, const void* w, const void*, std::size_t row,
+                       unsigned k, const unsigned (&token)[Tokens],
+                       unsigned count, std::size_t ldx,
+                       float (&sums)[2][Tokens]) const {
+    const auto* weights =
+        static_cast<const char*>(w) + row * QuantRowBytes(type, k);
+    ForQuantSub16<Format{}>(
+        weights, k, threadIdx.x % 32, [&](unsigned sub, const auto& weight) {
+#pragma unroll
+          for (unsigned t = 0; t < Tokens; ++t)
+            if (t < count)
+              sums[0][t] += Sub16Dot<true>(
+                  weight, x + std::size_t(token[t]) * ldx + sub * 16);
+        });
+#pragma unroll
+    for (unsigned t = 0; t < Tokens; ++t)
+      sums[0][t] = WaveSum(sums[0][t]);
+  }
   template<class Format>
   __device__ float Dot(Format, const void* w, std::size_t row, unsigned k,
                        unsigned token, std::size_t ldx) const {
@@ -326,12 +337,11 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
       using Mapping = MappedProjection<Weight, decltype(input)>;
       const Mapping projection{w, other, input, out, second, m, map, weight};
-      if constexpr (std::is_same_v<decltype(input), PackedRows>)
-        if constexpr (PackedRows::kAffine<Weight>)
-          if (other && Mapping::ShareExperts(map)) {
-            gemm::LaunchRowMap<4>(projection, map.entries, m, k, stream);
-            return;
-          }
+      if constexpr (requires { projection.template Shares<4>(); })
+        if (projection.template Shares<4>()) {
+          gemm::LaunchRowMap<4>(projection, map.entries, m, k, stream);
+          return;
+        }
       gemm::LaunchRowMap<1>(projection, map.entries, m, k, stream);
     };
     if (plain) {
