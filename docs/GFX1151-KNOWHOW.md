@@ -8135,3 +8135,50 @@ single shape and then lists the graph nodes captured from the same call.
 Use the pinned roctracer HIP activity to separate the zero clear, GEMM and
 GPU gap. The candidate stays pending its first valid matched GPU timing and
 quality pass. The 30/12/16 us targets remain unverified.
+
+### 11h matched artifact remeasurement and split eligibility
+
+`33b4d242e` standalone bench, 54 cases. Times in us for the initial split
+rule, including clear and projection. Each case passed the bench's finite
+output and F32 relative L2 bound of 1e-4.
+
+| Projection | 1 | 2 | 7 | 8 | 16 | 17 | 64 | 128 | 2048 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HC down | 24.21 | 20.70 | 20.04 | 26.29 | 27.29 | 28.17 | 45.03 | 76.15 | 740.17 |
+| HC up | 32.04 | 24.45 | 24.91 | 24.97 | 26.83 | 25.61 | 36.07 | 59.48 | 604.72 |
+| Router + gate | 40.82 | 40.18 | 46.53 | 45.43 | 50.14 | 72.72 | 87.23 | 29.98 | 222.41 |
+| GDN alpha/beta | 37.41 | 37.81 | 44.33 | 44.53 | 22.84 | 51.64 | 18.54 | 64.85 | 75.89 |
+| PLE key | 347.48 | 361.89 | 368.94 | 376.65 | 413.63 | 389.32 | 437.01 | 445.29 | 3536.21 |
+| PLE value | 42.08 | 47.29 | 55.45 | 54.85 | 56.13 | 56.25 | 56.23 | 93.40 | 863.23 |
+
+The pre-split standalone control measured rows 1, 16, 128 and 2048. HC down
+moved from 135.95/136.67/137.57 to 24.21/27.29/76.15 us at 1/16/128
+rows (Lt 25.33/25.93/59.62). GDN won at 16 rows (37.25 to 22.84 us) and
+router at 128 (38.68 to 29.98 us). The intermediate-row control timings
+still need to be acquired with the current benchmark workload.
+
+For shorter K, a 17-token request leaves 47 of 64 token slots unused.
+The partial-store epilogue emits a CAS retry loop, with up to 20 producers
+per live output for GDN. Both are costs. GDN 8 to 16 rows doubles the
+nominal atomic updates at fixed grid while halving elapsed time, so these
+timings do not isolate CAS, clear, scheduling or clock effects. PLE and
+all 2048-row cases use the direct path. The pre-split and initial-split
+standalone binaries have byte-identical native F16 direct kernel bodies;
+the GDN 2048-row 55.81 to 75.89 us shift needs an alternating control.
+
+The retune preserves the measured depths and split counts in the shared
+plan binding. With at least 64 complete K64 stages it keeps the existing
+split budget. From 32 to 63 complete stages it requires full token tiles and
+either at most two XY tiles or multiple token tiles with at most four
+partials per output. The stricter eligibility
+keeps 11 previously split cases and restores the direct launch for the
+other 13. A depth-only rule would be simpler and drop the three useful
+shorter-K cases. The measured losses at shorter K are removed from the
+split path; fresh GPU timings are needed to establish non-regression.
+
+Emitting the two direct instantiations first also restores the aligned
+kernel's .text-relative offset to 0xdc00 in the matched standalone build.
+It moved to 0xfc00 with the first split commit. Its code-object virtual
+address still differs (0x47b00 control, 0x4af00 first split, 0x48f00
+retune). Both direct kernel bodies are byte-identical. The layout
+experiment establishes placement, not how much it affects GPU time.

@@ -94,35 +94,35 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
       output_stride < m || !std::in_range<int>(rows) ||
       !std::in_range<int>(m) || !std::in_range<int>(k))
     return false;
+  using enum HalfEpilogue;
   const auto launch = [&]<int BM, int BN, int WN, bool Whole,
-                          bool Split = false>(dim3 grid) {
-    constexpr auto epilogue =
-        Split ? HalfEpilogue::kSplitKStore : HalfEpilogue::kStore;
-    HalfPrefillGemmKernel<BM, BN, 4, WN, core::GgmlType::kF16, epilogue, Whole>
+                          HalfEpilogue Epilogue = kStore>(dim3 grid) {
+    HalfPrefillGemmKernel<BM, BN, 4, WN, core::GgmlType::kF16, Epilogue, Whole>
         <<<grid, 4 * WN * 32, 0, stream>>>(
             w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr,
             nullptr, nullptr, 3, input_stride, output_stride);
   };
   const dim3 grid((rows + 63) / 64, (m + 127) / 128);
-  const bool skinny = rows <= 16;
-  dim3 split_grid(skinny ? 1 : grid.x, (m + 63) / 64);
+  const bool skinny = rows <= 16, aligned = k % 16 == 0;
+  dim3 split_grid(grid.x, (m + 63) / 64);
   const auto tiles = std::size_t(split_grid.x) * split_grid.y;
-  // Target two blocks per gfx1151 CU when there is less than one per CU.
-  // Budget the split count against the atomic traffic per live token.
-  if (k % 16 == 0 && output_stride == m && grid.x <= 2 && tiles < 40)
+  if (aligned && k >= 2048 && output_stride == m && grid.x <= 2 && tiles < 40)
     split_grid.z =
         std::min(80 / tiles, k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
-  if (split_grid.z > 1) {
-    if (hipMemsetAsync(y, 0, rows * m * sizeof(float), stream) != hipSuccess)
-      return false;
-    if (skinny)
-      launch.template operator()<64, 16, 1, true, true>(split_grid);
-    else
-      launch.template operator()<64, 64, 2, true, true>(split_grid);
-  } else if (k % 16 == 0)
+  // Shallow K needs full token tiles and few tiles or low atomic fan-in.
+  const bool split_full = rows % (skinny ? 16 : 64) == 0 &&
+                          (tiles <= 2 || (grid.x > 1 && split_grid.z <= 4));
+  const bool split = split_grid.z > 1 && (k >= 64 * 64 || split_full);
+  if (!split && aligned)
     launch.template operator()<128, 64, 2, true>(grid);
-  else
+  else if (!split)
     launch.template operator()<128, 64, 2, false>(grid);
+  else if (hipMemsetAsync(y, 0, rows * m * sizeof(float), stream) != hipSuccess)
+    return false;
+  else if (skinny)
+    launch.template operator()<64, 16, 1, true, kSplitKStore>(split_grid);
+  else
+    launch.template operator()<64, 64, 2, true, kSplitKStore>(split_grid);
   return hipGetLastError() == hipSuccess;
 }
 
