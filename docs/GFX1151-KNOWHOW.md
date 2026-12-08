@@ -8512,3 +8512,23 @@ exchange. Scaling the concurrent span by that fraction after budgeting
 swizzle cost is an assumption. Check LGKM waits and concurrent wall time
 when evaluating this candidate, since the swizzles share the LDS pipe
 with the activation reads.
+
+### 11n routed scalar panel bound (compile screen)
+
+A scalar bound and early exit keep the half-major order and skip the same
+inactive panels. LLVM had hoisted liveness as lane masks and recovered
+each boolean from EXEC inside each K16. The 128-row pair/down now use
+28 liveness comparisons and branches per full K32, down from 56, plus
+two scalar bound copies. This removes 12 scalar delay slots on the full
+path. VGPRs stay 146/142, SGPRs fall 68/75 → 62/69, and scratch stays zero.
+A rolled, dynamically indexed accumulator loop used 288 B of scratch per
+lane. A fallthrough switch used 202/197 VGPRs.
+
+Applying the saved ATT panel histogram gives about 12.1/11.5 comparisons
+and branches per K32, plus the bound copies. The existing trace spent
+54/56 such liveness instructions per K32 including mask handling. At one
+cycle per saved instruction and the concurrent kernel spans, the estimate
+is about 8 ms saved per GGUF pp2048. This assumes the saved issue cycles
+affect the kernel span. On the host, all ten cases for each change match
+the F32 oracle with the kernel's FP16 rounding points. Device quality and
+the net wall gain await the matched run.

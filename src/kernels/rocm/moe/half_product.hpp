@@ -94,12 +94,11 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
           SyncLds();
           if (step == blocks - 1 && group + 1 < groups)
             next_w = load.Fetch(weight_row, group + 1, first_half);
-          if (step < blocks - 1 || group + 1 < groups) {
+          if (step < blocks - 1 || group + 1 < groups)
 #pragma unroll
             for (unsigned i = 0; i < loads; ++i)
               next_a[i] =
                   fetch_activation(source[i], group * blocks + step + 1);
-          }
           __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (unsigned h = 0; h < 2; ++h) {
@@ -109,15 +108,16 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
               words[i] = h ? __builtin_amdgcn_ds_swizzle(bits[i], 0x20f)
                            : __builtin_amdgcn_ds_swizzle(bits[i], 0x00f);
             const auto w = __builtin_bit_cast(HalfFragment, words);
+            unsigned bound = live_panels;
+            asm volatile("" : "+s"(bound));  // Avoid hoisted lane masks.
 #pragma unroll
-            for (unsigned t = 0; t < panels; ++t)
-              if (t < live_panels) {
-                const unsigned input = t * 16 + lane % 16;
-                const uint4 x[2]{activation[slot][2 * h][input],
-                                 activation[slot][2 * h + 1][input]};
-                sums[t] = gemm::Accumulate<false>(
-                    __builtin_bit_cast(HalfFragment, x), w, sums[t]);
-              }
+            for (unsigned t = 0; t < panels && (!t || t < bound); ++t) {
+              const unsigned input = t * 16 + lane % 16;
+              const uint4 x[2]{activation[slot][2 * h][input],
+                               activation[slot][2 * h + 1][input]};
+              sums[t] = gemm::Accumulate<false>(
+                  __builtin_bit_cast(HalfFragment, x), w, sums[t]);
+            }
             __builtin_amdgcn_sched_barrier(0);
           }
         }
