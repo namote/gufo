@@ -8604,3 +8604,81 @@ prompts (`--raw -t 0 -n 200`): AR repeated EQUAL and MTP == AR EQUAL for
 all six. Op tests hc_mix_ops, qwen4_ops, glue_ops (Q8_1 scale checks),
 exl3_ops, exl3_moe_kernel and exl3_prefill_executor also fail on the HEAD
 binaries, with the same messages (pre-existing).
+
+### C01b register operand: 43 TF full GEMM, but only from a fragment-major operand (screened, not ported)
+
+C01 left one lead: stop paying LDS for both operands. The screen is in
+`tools/bench/f16_wmma_tile_bench.hip` (`RegGemm`, `StageGemm`): pre-decoded F16
+weights, q27 shapes at M = 2048, and c03 dense F16 shapes (HC 2560x10240,
+10240x2560, GDN 12288x2560, q 6144x2560). Timing is the median of 6 runs
+after 2 warm-ups, HEAD 069cb9e1c, pinned ROCm 10.1 container, no other GPU
+user. Each line was repeated 2-3 times in one process, with a spread of
+±0.7 TF; the final pass is quoted. TF is over all four shapes of a set.
+
+| variant (8 waves, 2x8 fragments/wave, K64 stage) | q27 full | q27 no-global | q27 L2-resident | c03 full |
+|---|---:|---:|---:|---:|
+| shared LDS-fed 256x256 8x4 (production structure) | 38.0 | 43.4 | 39.0 (C01) | 30.6 |
+| same with the LDS-only barrier (`SyncLds`) | 36.9-37.5 | – | – | 30.5 |
+| weights in registers, row-major, `__syncthreads` | 27.6-30.4 | 46.6 | 40.7 | – |
+| weights in registers, fragment-major copy, `__syncthreads` | 39.2-40.8 | – | 42.2-42.4 | 35.8-36.2 |
+| weights in registers, fragment-major, `SyncLds`, group 2 | **42.6-43.3** | – | – | 40.3-41.1 |
+| tokens in registers, row-major, `SyncLds` | 28.5-29.0 | – | – | 27.6 |
+| tokens in registers, fragment-major, `__syncthreads` | 40.3-41.7 | 46.3 | 41.3-41.5 | 37.1 |
+| tokens in registers, fragment-major, `SyncLds` | **42.6-43.6** | 45.7-46.9 | 43.1 | 39.8-41.2 |
+| row-major tokens through a wave-private LDS slab, `SyncLds` | 27.7-29.1 | 41.5-42.1 | – | 28.0 |
+
+Shapes: the register operand is 256 rows per workgroup (8 waves x 32 rows),
+and the LDS operand is 128 rows, double-buffered (32 KiB), with one barrier
+per stage. The best line, tokens fragment-major, runs gate/up 44.2, down
+43.5, qkv 42.9 and out 41.4 TF. The production structure runs 40.4, 37.3,
+39.6 and 28.2.
+
+VGPRs: the full-GEMM register variants use 248-253 VGPRs with no scratch,
+5 waves/SIMD; with 8-wave groups that is one group per CU. No-global uses
+211-216. The production structure uses 152 (occupancy 9). Other rows:
+- 4x4 fragments per wave: no-global 47.6-48.4 TF, but full GEMM spills
+  (256 VGPRs + 16-476 B scratch, 6-13 TF). Without spills (reload ring 1-2
+  K16 steps) it runs 32-34 TF.
+- K128 stages (64 KiB LDS): 92 B scratch, 25-27 TF.
+- 4-wave groups: 22-32 TF.
+
+Why:
+1. The inner loop without LDS reads for one operand runs 46-48 TF (84-87 %),
+   above the 43-46 wall that C01 measured for the LDS-fed loop.
+2. With `__syncthreads` the register prefetch is useless. Each barrier emits
+   `vmcnt(0)`, and the compiler sank the reloads to the end of the stage, so
+   every stage waited for its own loads. `SyncLds` (lgkmcnt only) plus
+   straight-line stages fixed this: the last stage reloads itself instead of
+   branching, because a branch here gave the LDS store a `vmcnt(0)` as well.
+   The fix is worth +2-3 TF. The same barrier does not help the shared
+   LDS-fed loop, whose commit needs the data right after the barrier anyway.
+3. The register operand must be fragment-major: [rows/16][k/16][half][16][8]
+   F16, so each b128 load covers 256 contiguous bytes. Row-major loads touch
+   16 lines per instruction and cost 14 TF. Coalesced row-major loads plus a
+   wave-private LDS transpose cost about as much: no tstore gives 38.5 TF, no
+   token load 38.2, and both together 28.
+4. L2-resident is about equal to full GEMM (43.1 vs 43.2). Raster groups 1/2/4
+   are within ±1 TF. So DRAM/MALL supply is not the limit. The rest of the
+   gap to no-global is load issue.
+
+Codegen traps:
+- A per-K16-step clamped reload index `min(s*KST+j+PD, steps-1)` costs
+  3-4 TF against the per-stage `next*KST+j`.
+- An aggregate copy `slab[...] = tr[p]` kept `tr` in scratch (19.6 TF). A
+  by-value store helper fixed it (27.7 TF).
+
+Decision: the bar (>= 42 TF full GEMM) is met only from a fragment-major
+operand, and production has none. q27 weights are GGUF Q4_K/Q5_K/Q6_K
+blocks, c03 weights are EXL3 trellis, and activations are row-major. The
+fragment-major line is the tokens one, which keeps the weight decode-to-LDS
+producer and the per-output K16 order, so outputs would be unchanged. It
+needs a fragment-major activation layout from the producers of dense GEMM
+inputs: norm, the gate/up SwiGLU epilogue, and the attention/GDN outputs.
+A separate permute pass would also do, but it needs a load-time workspace
+and costs about 42 MB of traffic per 2048x5120 input (~0.2 ms), against
+about 1.1-1.5 ms saved per q27 gate/up or down launch. Both are
+plan/layout changes, not an instance swap, so nothing was ported in C01b.
+Next step: add a fragment-major F16 activation layout to the plan, then
+the `HalfPrefillGemmKernel<128 weight rows, 256 tokens, WM 1, WN 8>`
+main loop. That loop holds token fragments in registers, double-buffers
+`s_a`, uses `SyncLds` and an unconditional clamped prefetch.
