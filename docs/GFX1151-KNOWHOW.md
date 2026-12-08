@@ -8391,3 +8391,48 @@ trace showed a 53 µs/layer gap and approximately 49 MB of raw weights
 per layer at ten assignments per token. The requested ~1.5 ms/cycle
 recovery is a target, with actual benefit depending on expert overlap,
 memory reuse and achieved occupancy. The trace records no expert IDs.
+
+### C01 F16 WMMA tile sweep: the LDS-fed structure tops out near 43-46 TF (stopped, no kernel change)
+
+Goal was `HalfPrefillGemmKernel` from 68 % toward >= 85 % (47 TF) of the
+55 TF ceiling. Standalone bench `tools/bench/f16_wmma_tile_bench.hip`
+(pre-decoded F16 weights, the shared kernel's LDS layout and swizzle, q27
+shapes M = 2048: fused gate/up 34816x5120, down 5120x17408, qkv
+10240x5120, out 5120x6144; median of 6 after 2 warm-ups; HEAD d90c607ba,
+pinned ROCm 10.1 container, no other GPU user). TF over all four shapes
+(gate/up / down / qkv / out):
+
+| tile, waves, frags/wave, stage | full GEMM | LDS+WMMA only | L2-resident loads |
+|---|---:|---:|---:|
+| 256x256, 8x4, 2x4, K64 (shared kernel) | 37.9-38.1 (40.5/36.8/39.5/28.5) | 43.0-43.3 | 39.0 |
+| 256x256, 4x4, 4x4, K64 | 37.5 | 44.1 | 38.9 |
+| 256x128, 4x2, 4x4, K64 | 37.7 | 44.6 | 40.2 |
+| 128x128, 2x2, 4x4, K64 | 23.9 (double-buffered 19.3) | 45.7 | 36.6 |
+| 256x256 K32, one or two LDS buffers, any wave split | 23.4-26.1 | 40.4 | – |
+
+Other screens: loads issued two stages ahead (second register set) 37.9
+(8x4) and 24.7 (4x4, 254 VGPRs, scratch); row-tile scheduling groups of 4
+and 8 (rows fastest) 36.2 vs 37.9 for token tiles fastest. The F16 bench's
+mode 0 reproduces production on Q5_K (trace: qkv 37.2, gate/up 37.3 TF),
+so decode is not what holds the dense path at 68 %.
+
+Why: (1) the inner loop itself (barriers + LDS fragment reads + WMMA, no
+global traffic) is 43-46 TF (78-83 %) for every tile that fits the 64 KB
+workgroup LDS, below the 47 TF goal; 4x4 fragments (0.5 reads/WMMA) gain
+only 1-2 TF over 2x4. (2) Global staging costs another 10 % even when every
+load hits L2 (mode 4), and memory traffic costs more on the 5120-row
+shapes (out 28.5 vs 39.2 TF L2-resident): 128x128, with twice the bytes
+per FLOP, falls to 24 TF. (3) K32 stages, the only double buffer that fits
+256x256 in 64 KB, lose a third: half-line (64 B) row segments per stage.
+Best full-GEMM variant is +1 % over the shared structure, far below the 10 %
+bar, so nothing was ported. Compiler trap found on the way: storing staged
+registers through an array reference (`v[shift]` or `swap ? v[1] : v[0]`)
+made the compiler index them through scratch and drain the prefetch with
+`vmcnt(0)` right after issue (25 TF); pass the two halves by value as
+`StoreSwizzled` does.
+
+Open leads: a structure that stops paying LDS for both operands (one
+operand held in registers across K, or 128 KB WGP-mode LDS if a launch can
+claim it) or deeper reuse through L2 for the 5120-row shapes; the
+register-only WMMA ceiling (48-54 TF) is the only measured headroom above
+46 TF.
