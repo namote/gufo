@@ -8827,3 +8827,20 @@ The 2,320/1,296 B Q4_K draft-head encoders use load-time arrays with zero
 spilled VGPRs. The 8 B Q4_K/IQ4_XS gate-up exception retains one spill and
 the prior FN-F evidence (the zero-spill variant took 5.3–7.7% longer).
 The baseline records their current symbols at the same byte ceilings.
+
+### 11x draft sketch group traversal (2026-12-08)
+
+The saved Flash-Next MTP P16/N64 trace (`combined5-20261207/prof/gm-*`)
+put the old packed integer sketch at 0.321 ms and the shared F32 sketch at
+1.724 ms per launch. The F32 sketch now assigns four K32 groups to a wave
+per iteration. Each lane reads and decodes the four codes from one byte,
+cutting the loop trips and scale expansions to one quarter with the same
+number of F32 products and maximum atomics. The change uses the existing
+quantized representation and exact Q4_K rescore. F32 summation order changes
+and can move a candidate at the screening margin.
+
+The gfx1151 ROCm 10.1 object uses 23 VGPRs, up from 17 at `76fa965cb`, with
+zero private scratch and spills in both. The Qwen4 GGUF also used the sketch
+with its own MTP block in the saved `combined4-20261206/s7/q4mtp-all-cand`
+trace. The kernel-time target is about 0.8 ms saved per sketch dispatch.
+Paired timing, rescore oracle and greedy MTP parity are pending.

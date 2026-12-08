@@ -76,27 +76,30 @@ __global__ void EncodeSketchGroups(const void* weights, SketchGroup* codes,
   scales[group] = static_cast<std::uint8_t>(exponent);
 }
 
-__global__ void SketchScores(const SketchGroup* codes,
-                             const std::uint8_t* scales,
-                             const float* row_scales, const float* x,
-                             float* scores, unsigned* maximum, unsigned rows,
-                             unsigned k) {
-  const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+__global__ __launch_bounds__(kSketchThreads) void SketchScores(
+    const SketchGroup* codes, const std::uint8_t* scales,
+    const float* row_scales, const float* x, float* scores, unsigned* maximum,
+    unsigned rows, unsigned k) {
+  const unsigned lane = threadIdx.x % 32, groups = k / 32;
+  const unsigned row = blockIdx.x * (kSketchThreads / 32) + threadIdx.x / 32;
   if (row >= rows)
     return;
-  const unsigned lane = threadIdx.x % 32;
-  const size_t first = size_t(row) * (k / 32);
+  const auto first = std::size_t(row) * groups;
+  const float row_scale = row_scales[row];
   float sum = 0;
-  for (unsigned g = 0; g < k / 32; ++g) {
-    const unsigned word = codes[first + g].words[lane / 16];
-    const unsigned shift = 8 * (lane % 4) + 2 * ((lane % 16) / 4);
-    const float value = float((word >> shift) & 3) - 1.5F;
-    const float scale = row_scales[row] * exp2f(-float(scales[first + g]) / 16);
-    sum = fmaf(value * scale, x[32 * g + lane], sum);
+  // Each lane owns the four codes stored in one byte of a K32 group.
+  for (unsigned g = lane / 8; g < groups; g += 4) {
+    const unsigned word =
+        codes[first + g].words[(lane % 8) / 4] >> (8 * (lane % 4));
+    const float scale = row_scale * exp2f(-float(scales[first + g]) / 16);
+    const auto* values = x + 32 * g + 16 * ((lane % 8) / 4) + lane % 4;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+      sum = fmaf((float((word >> (2 * j)) & 3) - 1.5F) * scale, values[4 * j],
+                 sum);
   }
-  for (int shift = 16; shift; shift /= 2)
-    sum += __shfl_xor(sum, shift, 32);
-  if (lane == 0) {
+  sum = WaveSum(sum);
+  if (!lane) {
     scores[row] = sum;
     if (isfinite(sum)) {
       const unsigned bits = __float_as_uint(sum);
@@ -142,8 +145,9 @@ hipError_t SketchRows(const SketchGroup* codes, const std::uint8_t* scales,
   if (auto status = hipMemsetAsync(maximum, 0, sizeof(*maximum), stream);
       status != hipSuccess)
     return status;
-  SketchScores<<<(rows + 7) / 8, 256, 0, stream>>>(codes, scales, row_scales, x,
-                                                   logits, maximum, rows, k);
+  SketchScores<<<(rows - 1) / (kSketchThreads / 32) + 1, kSketchThreads, 0,
+                 stream>>>(codes, scales, row_scales, x, logits, maximum, rows,
+                           k);
   if (auto status = hipGetLastError(); status != hipSuccess)
     return status;
   Rescore<<<(rows + 7) / 8, 256, 0, stream>>>(weights, x, logits, maximum, rows,
