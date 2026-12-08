@@ -7877,3 +7877,14 @@ They do not measure the scoped candidate. The host gate reference matched
 835,584 values with maximum absolute error 2.95e-7. Four GdnKernel symbols
 keep identical instructions. The GDN epilogue's resource metadata matches
 the control.
+
+### 11d common causes: full-tile extents and scoped recurrent FP policy (kept)
+
+Measured after preflight on 73c119c7b (with 8595c1f06, 5828189bc,
+255794a5c), serial pp2048 vs the 10z/fm traces: GGUF DeltaNet 156.5 → 151.5,
+attention 75.4 → 69.1 (base 68.5); EXL3 RowGemm 287.7 → 276.0, DeltaNet
+169.2 → 161.9, attention 75.1 → 68.4. Bench alternating with base and the fm
+build (base / fm / 11d): GGUF pp2048 1,909 / 1,809 / 1,823, tg128 31.71 /
+30.73 / 31.06; EXL3 pp2048 1,437 / 1,399 / 1,407, tg128 29.75 / 30.13 /
+30.56. Quality vs 1700ab736 top-20 KL mean: c03 0.0019, GGUF 0.0026.
+The routed extent variant (VGPR 155 → 183) was rejected before timing.
