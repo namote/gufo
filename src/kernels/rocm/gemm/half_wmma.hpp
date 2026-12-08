@@ -201,7 +201,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   const int wt = wave % WN;
 
   unsigned row_tile = blockIdx.y, token_tile = 0;
-  if constexpr (Batching <= 1) {
+  if constexpr (Batching == 0 || Batching == 1 || Batching == 4) {
     // Wider row groups improve input reuse for these large projections.
     // Long Q5 reductions and mixed gate/up decoders retain smaller groups.
     if constexpr (BM == 256 && BN == 256 && !Mixed) {
@@ -223,6 +223,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   // trellis, svh read through gate, FP16 rows and output); 2 = one
   // Exl3PrefillBucket per blockIdx.z of the bank in w, active while z <
   // *gate (the device count), raw inner products. Blocks past the rows exit.
+  // 4 = grouped descriptors with a parent trellis stride for output slices.
+  static_assert(Batching == 0 || TrellisBits > 0, "batching is EXL3 only");
   int trellis_rows = m;
   if constexpr (Batching != 0) {
     if (!exl3::BindWmmaOperand<Batching, TrellisBits, BM, BN, kThreads>(
@@ -277,7 +279,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     x_row[p] =
         x +
         (static_cast<std::size_t>((FullTile || t < batch) ? t : (batch - 1)) *
-         (Plain && Batching == 0 ? input_stride : k));
+         (Plain ? input_stride : k));
   }
 
   uint4 ra[PFA][2], rb[PFB][2], headers[PFA];
@@ -521,7 +523,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // decoders retain the compiler's default instruction schedule.
       __builtin_amdgcn_iglp_opt(0);
     }
-    if constexpr (Trellis && Batching <= 1 && BM == 256 && BN == 256) {
+    if constexpr (Trellis && (Batching <= 1 || Batching == 4) && BM == 256 &&
+                  BN == 256) {
       // Dense X3, including grouped projections: interleave LDS reads and
       // WMMA without changing the per-output K16 accumulation order.
       __builtin_amdgcn_iglp_opt(0);
@@ -589,7 +592,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       }
     }
     return;
-  } else if constexpr (Trellis || Batching == 1) {
+  } else if constexpr (Trellis) {
     // y = svh * H(acc) per 128-channel segment using the decode epilogue. The
     // block owns whole segments; tokens are staged in the dead s_a tile, Stage
     // at a time.
@@ -628,10 +631,15 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           exl3::RestoreOutputValues(
               v, static_cast<unsigned>(lane),
               reinterpret_cast<const _Float16*>(gate) + row);
-          const auto offset = static_cast<std::size_t>(token) * m + row;
+          float* dst = y + static_cast<std::size_t>(token) * m + row;
 #pragma unroll
-          for (int j = 0; j < 4; ++j)
-            store(offset + j, v[j]);
+          for (int j = 0; j < 4; ++j) {
+            const float value = v[j];
+            if constexpr (Epilogue == HalfEpilogue::kResidual)
+              dst[j] = __fadd_rn(dst[j], value);
+            else
+              dst[j] = value;
+          }
         }
       }
       __syncthreads();

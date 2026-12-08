@@ -1,5 +1,4 @@
 #include "src/core/quant/exl3/coverage.hpp"
-#include "src/core/quant/exl3/reference.hpp"
 #include "src/kernels/rocm/gemm/half_wmma.hpp"
 
 namespace gufo::hip {
@@ -16,94 +15,120 @@ bool Exl3GemmShapeSupported(std::uint32_t k, std::uint32_t n,
 
 namespace {
 
-struct DenseLaunch {
-  Exl3GemmProblem direct;
-  const Exl3GemmProblem* problems;
-  unsigned rows, n, k, count;
-  hipStream_t stream;
+using gemm::PrefillTile;
 
-  template<int BM, int BN, int WM, int WN, int Code, HalfEpilogue Epilogue>
-  void Run(const void* weights, unsigned group_count) const {
-    constexpr auto type = Code ? core::GgmlType::kQ8_0 : core::GgmlType::kF16;
-    HalfPrefillGemmKernel<BM, BN, WM, WN, type, Epilogue, !Code, type, Code, 1>
-        <<<dim3(1 + (rows - 1) / BN, n / BM, group_count), WM * WN * 32, 0,
-           stream>>>(weights, static_cast<const short*>(direct.x), direct.y,
-                     rows, n, k, reinterpret_cast<const float*>(direct.svh),
-                     problems);
-    HIP_CHECK(hipGetLastError());
-  }
-
-  template<int Code, HalfEpilogue Epilogue>
-  void Trellis() const {
-    if (rows <= 64)
-      Run<128, 64, 4, 2, Code, Epilogue>(direct.trellis, count);
-    else
-      Run<128, gemm::kDenseTrellisTokens, 4, 8, Code, Epilogue>(direct.trellis,
-                                                                count);
-  }
-
-  template<HalfEpilogue Epilogue>
-  void Launch(std::uint8_t code, std::span<std::uint16_t> weights) {
-    if (gemm::StageTrellisWeights(rows)) {
-      if (weights.size() < std::size_t{k} * n)
-        throw std::invalid_argument("EXL3 prefill weight scratch too small");
-      for (unsigned i = 0; i < count; ++i) {
-        quant::exl3::LaunchDequantF16(code, direct, problems, n, k,
-                                      weights.data(), stream);
-        Run<128, 64, 4, 2, 0, Epilogue>(weights.data(), 1);
-        if (problems)
-          ++problems;
+template<int Bits, HalfEpilogue Epilogue, int Grouped>
+void LaunchExl3Tile(PrefillTile tile, const void* w, const void* x, float* y,
+                    std::size_t rows, std::uint32_t n, std::uint32_t k,
+                    const void* svh, const void* problems, unsigned count,
+                    hipStream_t stream) {
+  using gufo::core::GgmlType;
+  const auto args = [&](auto kernel, unsigned tokens, unsigned channels,
+                        unsigned threads) {
+    kernel<<<dim3(static_cast<unsigned>((rows + tokens - 1) / tokens),
+                  n / channels, count),
+             threads, 0, stream>>>(
+        w, static_cast<const short*>(x), y, static_cast<int>(rows),
+        static_cast<int>(n), static_cast<int>(k),
+        static_cast<const float*>(svh), problems, nullptr,
+        tile == PrefillTile::kWeightReuse ? 0u : 3u, 0, 0);
+  };
+  switch (tile) {
+    case PrefillTile::kNarrow:
+      args(HalfPrefillGemmKernel<128, 64, 4, 2, GgmlType::kQ8_0, Epilogue,
+                                 false, GgmlType::kQ8_0, Bits, Grouped>,
+           64, 128, 256);
+      break;
+    case PrefillTile::kWeightReuse:
+    case PrefillTile::kWide:
+      args(HalfPrefillGemmKernel<256, 256, 8, 4, GgmlType::kQ8_0, Epilogue,
+                                 false, GgmlType::kQ8_0, Bits, Grouped>,
+           256, 256, 1024);
+      break;
+    case PrefillTile::kCompact:
+      if constexpr (exl3::CodeRate(Bits) == 5 && Grouped == 1 &&
+                    Epilogue == HalfEpilogue::kStore) {
+        args(HalfPrefillGemmKernel<128, 128, 4, 2, GgmlType::kQ8_0, Epilogue,
+                                   false, GgmlType::kQ8_0, Bits, Grouped, 2>,
+             128, 128, 256);
+        break;
       }
-    } else {
-      static constexpr auto launch = exl3::TrellisLaunchTable(
-          []<int Code>() { return &DenseLaunch::Trellis<Code, Epilogue>; });
-      (this->*launch[code])();
-    }
+      [[fallthrough]];
+    case PrefillTile::kWideHalf:
+      args(HalfPrefillGemmKernel<128, 256, 4, 8, GgmlType::kQ8_0, Epilogue,
+                                 false, GgmlType::kQ8_0, Bits, Grouped>,
+           256, 128, 1024);
+      break;
   }
+}
 
-  void Launch(std::uint8_t code, bool residual,
-              std::span<std::uint16_t> weights) {
-    if (residual)
-      Launch<HalfEpilogue::kResidual>(code, weights);
-    else
-      Launch<HalfEpilogue::kStore>(code, weights);
-  }
-};
+template<int Grouped>
+void LaunchExl3Format(std::uint8_t code, bool residual, PrefillTile tile,
+                      const void* w, const void* x, float* y, std::size_t rows,
+                      std::uint32_t n, std::uint32_t k, const void* svh,
+                      const void* problems, unsigned count,
+                      hipStream_t stream) {
+  static constexpr auto store = exl3::TrellisLaunchTable([]<int Code>() {
+    return &LaunchExl3Tile<Code, HalfEpilogue::kStore, Grouped>;
+  });
+  static constexpr auto add = exl3::TrellisLaunchTable([]<int Code>() {
+    return &LaunchExl3Tile<Code, HalfEpilogue::kResidual, Grouped>;
+  });
+  (residual ? add : store)[code](tile, w, x, y, rows, n, k, svh, problems,
+                                 count, stream);
+}
 
 }  // namespace
 
 void LaunchExl3PrefillGemm(const quant::exl3::DeviceLinear& linear,
                            const void* x, float* y, std::size_t batch,
-                           bool residual, hipStream_t stream,
-                           std::span<std::uint16_t> weights) {
+                           bool residual, hipStream_t stream) {
   if (!Exl3PrefillSupported(linear) || batch == 0) {
     throw std::invalid_argument("EXL3 prefill GEMM: unsupported projection");
   }
-  DenseLaunch{{linear.trellis, linear.svh, x, y, 0, linear.n},
-              nullptr,
-              static_cast<unsigned>(batch),
-              linear.n,
-              linear.k,
-              1,
-              stream}
-      .Launch(linear.LaunchCode(), residual, weights);
+  LaunchExl3Format<0>(
+      linear.LaunchCode(), residual,
+      gemm::SelectPrefillTile(batch, linear.n, linear.k, 0, false, false),
+      linear.trellis, x, y, batch, linear.n, linear.k, linear.svh, nullptr, 1,
+      stream);
+  HIP_CHECK(hipGetLastError());
 }
 
-void LaunchExl3PrefillGemmGrouped(
-    const Exl3GemmProblem* problems, std::size_t count, std::size_t max_rows,
-    std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
-    quant::exl3::Codebook codebook, bool residual, hipStream_t stream,
-    std::span<std::uint16_t> weights, exl3::BoundTrellisCode format) {
+void LaunchExl3PrefillGemmGrouped(const Exl3GemmProblem* problems,
+                                  std::size_t count, std::size_t max_rows,
+                                  std::uint32_t k, std::uint32_t n,
+                                  quant::exl3::BitRate rate,
+                                  quant::exl3::Codebook codebook, bool residual,
+                                  hipStream_t stream, bool strided_trellis,
+                                  unsigned compute_units,
+                                  exl3::BoundTrellisCode format) {
   if (!Exl3GemmShapeSupported(k, n, rate, codebook) || count == 0 ||
       count > 65535) {
     throw std::invalid_argument("EXL3 grouped GEMM: unsupported problem set");
   }
   if (max_rows == 0)
     return;
-  DenseLaunch{{},    problems, static_cast<unsigned>(max_rows),
-              n,     k,        static_cast<unsigned>(count),
-              stream}
-      .Launch(format.Get(codebook, rate), residual, weights);
+  const bool single_store = !strided_trellis && !residual && count == 1;
+  if (single_store && !compute_units) {
+    int device, units;
+    HIP_CHECK(hipGetDevice(&device));
+    HIP_CHECK(hipDeviceGetAttribute(
+        &units, hipDeviceAttributeMultiprocessorCount, device));
+    compute_units = units;
+  }
+  const auto tile =
+      gemm::SelectPrefillTile(max_rows, n, k, compute_units, single_store,
+                              rate == quant::exl3::BitRate{5});
+  const auto code = format.Get(codebook, rate);
+  if (strided_trellis)
+    LaunchExl3Format<4>(code, residual, tile, nullptr, nullptr, nullptr,
+                        max_rows, n, k, nullptr, problems,
+                        static_cast<unsigned>(count), stream);
+  else
+    LaunchExl3Format<1>(code, residual, tile, nullptr, nullptr, nullptr,
+                        max_rows, n, k, nullptr, problems,
+                        static_cast<unsigned>(count), stream);
+  HIP_CHECK(hipGetLastError());
 }
 
 namespace {

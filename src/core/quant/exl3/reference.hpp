@@ -15,10 +15,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
 
 #include "src/core/quant/exl3/gemv.hpp"
-#include "src/core/quant/exl3/prefill_gemm.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -48,10 +46,6 @@ struct ReferenceScratch {
   /// prefill on the reference path.
   std::uint16_t* fast_prefill_input = nullptr;
   std::size_t fast_prefill_input_elements = 0;
-  [[nodiscard]] std::span<std::uint16_t> HalfWeights() const {
-    return {reinterpret_cast<std::uint16_t*>(weight),
-            weight ? 2 * weight_elements : 0};
-  }
   [[nodiscard]] gufo::hip::Exl3FastWorkspace FastWorkspace() const {
     return {fast_input,         fast_input_elements, fast_counters,
             fast_counter_count, fast_down_input,     fast_down_input_elements};
@@ -63,10 +57,6 @@ struct ReferenceScratch {
 void LaunchReferenceDequantF32(const DeviceLinear& linear, std::size_t n_begin,
                                std::size_t n_count, float* out,
                                hipStream_t stream);
-
-void LaunchDequantF16(std::uint8_t code, hip::Exl3GemmProblem problem,
-                      const hip::Exl3GemmProblem* device, unsigned n,
-                      unsigned k, void* out, hipStream_t stream);
 
 /// out[r] = post * H(pre * x[r]) per 128-element block of `width` columns
 /// (`pre` / `post` FP16 vectors of length width, or null). `out` may equal

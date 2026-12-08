@@ -344,7 +344,6 @@ struct Executor::GroupRun {
   std::uint16_t* rotated;
   gufo::hip::Exl3RotateProblem* rotations;
   gufo::hip::Exl3GemmProblem* gemms;
-  std::span<std::uint16_t> weights;
   std::size_t shape_basis{};
   unsigned first{}, n{};
   bool prepare() {
@@ -389,7 +388,8 @@ struct Executor::GroupRun {
       const auto& l = *w.exl3;
       gufo::hip::LaunchExl3PrefillGemmGrouped(
           gemms + i, g.end[i] - i, n, w.cols, g.direct ? w.rows : l.n, l.rate,
-          l.codebook, false, stream, weights, l.trellis_code);
+          l.codebook, false, stream, g.direct, e.compute_units_,
+          l.trellis_code);
       if (e.diagnostics_active_)
         ++e.cycle_diagnostics_.prefill_dense_gemm_groups;
     }
@@ -575,7 +575,6 @@ bool Executor::RunDenseGroup(const DenseGroup& g,
                 slab,
                 work.rotations,
                 work.gemms,
-                work.weights,
                 shape_basis};
   const auto k = g.weights[0]->cols;
   const unsigned piece =

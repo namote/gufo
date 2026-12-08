@@ -14,17 +14,15 @@ __device__ __forceinline__ bool BindWmmaOperand(
     float* __restrict__& y, const float* __restrict__& gate, const void* up,
     const std::int32_t* __restrict__& row_exponents, int& batch,
     int& trellis_rows, int m, int k, int t_block, int r_block, int tid) {
-  if constexpr (Batching == 1) {
-    if (!up)
-      return true;
+  if constexpr (Batching == 1 || Batching == 4) {
     const auto& problem = static_cast<const Exl3GemmProblem*>(up)[blockIdx.z];
-    if constexpr (TrellisBits > 0)
-      w = problem.trellis;
+    w = problem.trellis;
     x = static_cast<const short*>(problem.x);
     y = problem.y;
     gate = reinterpret_cast<const float*>(problem.svh);
     batch = static_cast<int>(problem.rows);
-    trellis_rows = problem.trellis_rows ? problem.trellis_rows : m;
+    if constexpr (Batching == 4)
+      trellis_rows = problem.trellis_rows == 0 ? m : problem.trellis_rows;
     if (t_block >= batch)
       return false;
   } else if constexpr (Batching == 2 || Batching == 3) {

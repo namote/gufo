@@ -25,8 +25,7 @@ struct Exl3RotateProblem;
     const quant::exl3::DeviceLinear& linear) noexcept;
 void LaunchExl3PrefillGemm(const quant::exl3::DeviceLinear& linear,
                            const void* x, float* y, std::size_t batch,
-                           bool residual, hipStream_t stream,
-                           std::span<std::uint16_t> weights = {});
+                           bool residual, hipStream_t stream);
 // One problem of a grouped launch (an expert bucket). Device memory.
 struct Exl3GemmProblem {
   const std::uint16_t* trellis;  // [k/16][n/16][16K]
@@ -57,14 +56,15 @@ void PrepareExl3DensePrefill(std::span<const Exl3DensePrefillProblem> problems,
 
 // Every problem of `problems` (device array, count <= 65535) with the same k,
 // n, rate and codebook, in one launch; blocks past a problem's rows exit.
-// max_rows bounds every problem's rows. An aligned output slice supplies the
-// parent trellis_rows stride; trellis/svh point at the start of the slice.
-// Multi-tile calls reuse one k*n half scratch matrix in stream order.
+// max_rows bounds every problem's rows and picks the tile (<= 64: narrow). When
+// strided_trellis is true, trellis_rows supplies the parent K-step stride;
+// trellis/svh already point at a 128-channel-aligned output slice of width n.
 void LaunchExl3PrefillGemmGrouped(
     const Exl3GemmProblem* problems, std::size_t count, std::size_t max_rows,
     std::uint32_t k, std::uint32_t n, quant::exl3::BitRate rate,
     quant::exl3::Codebook codebook, bool residual, hipStream_t stream,
-    std::span<std::uint16_t> weights = {}, exl3::BoundTrellisCode format = {});
+    bool strided_trellis = false, unsigned compute_units = 0,
+    exl3::BoundTrellisCode format = {});
 /// Pre-bound expert WMMA kernel for either FP32 or FP16 storage. In FP16
 /// mode the storage at output is a packed array of half elements.
 using Exl3BucketLaunch = void (*)(const quant::exl3::DeviceLinear*,

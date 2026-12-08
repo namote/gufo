@@ -81,14 +81,14 @@ inline ImageMemory EstimateImageMemory(std::uint32_t width,
   const std::size_t chunk = rows * std::max<std::size_t>(ffn, 3 * 1152) * 4 +
                             rows * std::max<std::size_t>(ffn, 1536) * 2;
   // Native projections retain packed resident weights; per chunk they stage
-  // FP32/FP16 rotated inputs and an FP32 output. One FP16 decoded-weight
-  // slab per image fits the largest supported matrix.
+  // FP32/FP16 rotated inputs and an FP32 output. Non-WMMA EXL3 rates reuse one
+  // decoded-inner slab per image. Charge the largest supported matrix, even
+  // for K6 packs whose fast kernels do not need that slab.
   const auto projection_width = NativeVisionProjectionWidth(output_width);
   const std::size_t native_scratch =
-      native_exl3
-          ? rows * (4608 * 4 + 4608 * 2 + projection_width * 4) +
-                std::size_t{4608} * projection_width * sizeof(std::uint16_t)
-          : 0;
+      native_exl3 ? rows * (4608 * 4 + 4608 * 2 + projection_width * 4) +
+                        std::size_t{4608} * projection_width * 6
+                  : 0;
   return {embedding, whole + chunk + native_scratch};
 }
 

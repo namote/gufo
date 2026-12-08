@@ -454,7 +454,7 @@ public:
       const noexcept;
   /// Allocates the EXL3 workspace for `max_input_width` (the widest
   /// projection input) and this arena's widest pass.
-  void AllocateExl3(std::size_t max_input_width, std::size_t dense_elements);
+  void AllocateExl3(std::size_t max_input_width);
 
   /// Session pass scratch rows with a shared pass scratch: a single-token
   /// decode; batched decode and verification lease the shared set.

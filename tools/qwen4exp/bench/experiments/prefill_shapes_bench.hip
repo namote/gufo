@@ -198,8 +198,7 @@ int main(int argc, char** argv) {
     const double flop = 2.0 * rows * s.k * s.n;
     const float x3 = TimeIt(
         [&] {
-          gufo::hip::LaunchExl3PrefillGemm(l, xh, y, rows, false, nullptr,
-                                           {wf, std::size_t(s.k) * s.n});
+          gufo::hip::LaunchExl3PrefillGemm(l, xh, y, rows, false, nullptr);
         },
         reps);
     const unsigned tiles = (s.k / 16) * (s.n / 16);

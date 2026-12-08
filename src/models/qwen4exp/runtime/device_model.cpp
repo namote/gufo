@@ -426,15 +426,6 @@ struct Uploader : hip::MatrixUpload {
 
 }  // namespace
 
-std::size_t DeviceModel::DenseExl3Elements() const noexcept {
-  std::size_t elements = 0;
-  for (const auto& bank : exl3_linears_)
-    if (bank.size() == 1 && bank.data() != output_.exl3 &&
-        bank.data() != token_embd_.exl3)
-      elements = std::max(elements, std::size_t{bank[0].k} * bank[0].n);
-  return elements;
-}
-
 DeviceModel::~DeviceModel() {
   for (void* p : allocations_) {
     (void)hipFree(p);

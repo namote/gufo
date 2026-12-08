@@ -12,7 +12,6 @@
 namespace gufo::quant::exl3 {
 struct ProjectionCapacity {
   std::size_t input_width, output_width, mlp_width, prefill_rows;
-  std::size_t dense_elements{};
 };
 
 struct ProjectionWorkspace : ReferenceScratch {
@@ -38,7 +37,7 @@ private:
   // report.
   static std::size_t Visit(ReferenceScratch& s, ProjectionCapacity cap,
                            auto bind) {
-    const auto [k, n, mlp, prefill, dense] = cap;
+    const auto [k, n, mlp, prefill] = cap;
     if (!k || !n)
       throw std::invalid_argument("empty EXL3 projection capacity");
     const auto product = [](std::size_t a, std::size_t b) {
@@ -50,7 +49,8 @@ private:
     const auto rows =
         prefill ? std::max(prefill, pass) : gufo::hip::kExl3FastMaxRows;
     s.rotated_elements = product(rows, k);
-    s.weight_elements = std::max(product(kHadamardSize, k), dense / 2);
+    s.weight_elements =
+        std::max<std::size_t>(64U << 20, product(kHadamardSize, k));
     s.fast_input_elements = product(pass, k);
     s.fast_counter_count = 1 + (n - 1) / kHadamardSize;
     s.fast_down_input_elements = product(pass, mlp);
