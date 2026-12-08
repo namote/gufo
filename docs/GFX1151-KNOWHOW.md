@@ -9104,3 +9104,14 @@ and fused HC instances preserve their 11aa VGPR counts and zero scratch.
 Older wide WMMA paths and FP16 per-pass recurrent rounding have separate
 arithmetic. End-to-end GPU greedy parity and performance are pending a
 matched run.
+
+### MTP == AR fix (6072efe29): equality restored, speed regressed
+
+Spec == AR EQUAL 6/6 (fng, Qwen4, 27B × 2 prompts). Bench vs base
+(alternating, p2048/p512): fng MTP 69.3/67.5 → 43.2/43.7, Qwen4 MTP
+80.7/77.3 → 76.7/77.0, fng AR 31.83/31.77 → 31.20/31.05, c03 AR
+29.68/29.80 → 27.48/27.48 (was 31.0 at 11aa: the F16 singleton split-K
+was removed, −11%), pp equal to before (fng 1,872, c03 1,415, Qwen4 3,464).
+fng MTP verbose 11z → 11ab: cycles 38 → 46, drafted/accepted 110/89 →
+101/65 (the greedy text changed, so acceptance changed), per cycle 58.0 →
+63.7 ms (+10%).
