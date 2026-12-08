@@ -8265,3 +8265,13 @@ DeltaNet fused convolution has 108 matched launches and
 prefill. In the archived base and 11h code objects, VGPR is 213 → 226,
 LDS 22,688 → 24,896 B, global loads 56 → 68 and LDS waits 56 → 89.
 The higher resource counts do not isolate a single cause.
+
+### 11i: aligned EXL3 prefill K checks kept; paired rotate on separate waves reverted
+
+Serial pp2048 EXL3 vs 11e trace: HalfPrefillGemm 2,009 → 1,983 ms
+(a2ef713d7), RotateExpertRows 18.4 → 13.9 (64b5dadde), busy 4,171 → 4,152.
+Bench alternating with the 11h build: with both, EXL3 tg128 30.85/30.78 →
+30.36/30.42 (decode loss), pp2048 unchanged (1,411); with 64b5dadde reverted
+(06d620c5d): tg128 30.79/30.80, pp2048 1,412/1,410 — neutral. The rotate
+change costs decode ~1.4%; reverted. a2ef713d7 kept (trace gain, bench
+neutral).
