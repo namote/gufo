@@ -8032,3 +8032,12 @@ workspace up to 256 MiB (us, ours / best Lt):
 Lesson: our F16 GEMM has no split-K for skinny shapes (few rows, small m,
 long k); at rows 1 hc_down reads 6.5 MB in 136 us (~48 GB/s). Lt errors
 match ours against the CPU F32 reference.
+
+### Routed size-class instances (full 128 / tail 64, rejected)
+
+eacdf0477 split RoutedF16Product into a full 128-row instance (no liveness
+tests, K64) and a 64-row tail instance, chosen by a shape rule. Serial
+pp2048 GGUF: 886 → 918 ms. Per instance: tail Rows 64 pair 363 + down 224 ms,
+full Rows 128 pair 148 + down 84 ms — most routed rows are in tail tiles, so
+the tail instance (two launches per projection, half the rows per block)
+dominates. Reverted (08615e21d).
