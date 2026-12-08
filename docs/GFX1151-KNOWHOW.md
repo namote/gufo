@@ -8417,3 +8417,17 @@ ConvEpilogue (grid 1024, 4.45 ms) runs on the main lane. e11428bce halved
 the Conv/FloatOutput/MixEpilogue tiles to raise residency (VGPR 221 → 150,
 blocks/WGP 3 → 4): GGUF pp2048 1,826 → 1,720 (−6%). Reverted (c3e1d2c9f).
 Serial kernel time is not the wall critical path for the routed kernels.
+
+### GGUF prefill critical path, segment attribution (concurrent trace)
+
+The traced "largest pass" holds two pp2048 prefills; per prefill the wall
+loss is +49 ms (base 1,063 → 1,112 ms, matching the bench). Main-lane
+segments summed over 48 layers (base → current): MoE up 4.85 → 5.56 ms/layer
+(+32.6), MoE down 3.09 → 3.39 (+13.5), GDN out-proj Dense 16×10 → TiledGemm
+160 1.63 → 1.95 (+11.5), HcMix GEMM Dense → TiledGemm 640 0.51 → 0.61 (+7.4),
+GDN +7.4; router chain −16 (host readback removed), in-proj neutral (base
+ran its two halves serialized: 2.80 + wait 1.4 + 1.78). No lost overlap and
+no new waits. The shared-expert side chain now starts in the same
+microsecond as the routed up kernel (its event is recorded after
+ScatterAssignments) and the two share the GPU: side W8A8 0.30 → 0.74 ms,
+which inflates MoE up. Base gave the side chain a 0.35 ms head start.
