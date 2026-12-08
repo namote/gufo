@@ -8018,3 +8018,17 @@ initializes (HSA 1.21.0) but every application fails at its first
 kernel-trace mode. A rocprofiler-sdk 10.1 build is needed; the store holds
 only its derivation and the host has no nix. roctracer 10.1 remains the
 only working tracer.
+
+### F16 prefill GEMM vs hipBLASLt best solution (2697a53db bench)
+
+`f16_hipblaslt_bench`, median of 20, hipBLASLt heuristics ≤ 32 with split-K
+workspace up to 256 MiB (us, ours / best Lt):
+- rows 2048: hc_down 743 / 917, hc_up 596 / 799, ple_key 3,512 / 3,677,
+  ple_value 867 / 874, router+shared gate 222 / 201, gdn alpha/beta 56 / 49.
+  Ours wins or ties the large prefill shapes; Lt only on the two small-m ones.
+- rows 1/16: hc_down (m 320, k 10240) 136 / 25 (split-K 8), router 37 / 15,
+  gdn alpha/beta 37 / 11, ple_key 337-391 / 272-279.
+- rows 128: hc_down 138 / 60, gdn alpha/beta 37 / 13, router 39 / 32.
+Lesson: our F16 GEMM has no split-K for skinny shapes (few rows, small m,
+long k); at rows 1 hc_down reads 6.5 MB in 136 us (~48 GB/s). Lt errors
+match ours against the CPU F32 reference.
