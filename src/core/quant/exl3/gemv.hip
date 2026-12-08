@@ -239,7 +239,7 @@ __global__ __launch_bounds__(W * 32) void Exl3GemvKernel(GemvArgs args) {
           base +
           (static_cast<std::size_t>(kt) * n_tiles + nt0 + t) * kTileDwords;
       Half2 w[4];
-      exl3::DecodeLane<K>(tile, lw, w);
+      exl3::DecodeLane<K, true>(tile, lw, w);
 #pragma unroll
       for (unsigned r = 0; r < M; ++r) {
         acc_a[t][r] = __builtin_amdgcn_fdot2(w[0], a01[r], acc_a[t][r], false);

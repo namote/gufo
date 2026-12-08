@@ -218,7 +218,8 @@ count in roctracer names). q27 rows from the Normalize grid.
    site (down 260 + up 8192 rows, ~4.5 MB Q8) takes 37 µs; at the ceiling it
    is ~19 µs.
 5. **c03 dense EXL3 GEMV, 1 row** (Exl3GemvKernel): 154 GB/s (64%), 40% of
-   c03 AR. The multi-row verify instance is faster than AR for the same
+   c03 AR (trace artifact: side-stream overlap inflates durations; isolated
+   87-93% on large shapes, see C04 below). The multi-row verify instance is faster than AR for the same
    weights (dense 0.78× AR at R>=5), so the 1-row instance leaves bandwidth
    on the table (likely too few waves / trellis decode ALU per byte).
 6. **Verify routed experts** (MappedProjection rows, RoutedGemv): scales with
@@ -8436,3 +8437,68 @@ operand held in registers across K, or 128 KB WGP-mode LDS if a launch can
 claim it) or deeper reuse through L2 for the 5120-row shapes; the
 register-only WMMA ceiling (48-54 TF) is the only measured headroom above
 46 TF.
+
+### C04 c03 dense EXL3 GEMV: the 64 % was a trace artifact; packed hash kept, eight-wave rule held
+
+The ceiling table's c03 "dense proj" 154 GB/s (64 %) is not the kernel's
+rate. The roctracer c03 AR trace overlaps side-stream kernels despite
+AMD_SERIALIZE_KERNEL=3: the shared-expert GEMV that runs beside RoutedGemv
+shows 71.7 µs where it alone takes ~11 µs, and later qkv+z launches overlap
+RowGemm. Isolated launches in the same trace: qkv+z 122 µs (214 GB/s), out
+58.6 µs (201 GB/s), q 114 µs (207 GB/s). The "verify faster than AR"
+observation has the same cause; standalone, M=1 is never slower than M=8.
+
+Standalone screen (build/c04/screen.hip includes the production gemv.hip;
+mul1, random trellis, >= 512 MiB of copies so every launch reads DRAM;
+back-to-back launches, 400 iterations, best of 2 alternated runs; empty
+kernel back-to-back 2.4 µs). Before -> after, M=1 (M=8), % of 240 GB/s:
+
+| shape (sites/token) | before µs | after µs | after GB/s | % of 240 |
+|---|---:|---:|---:|---:|
+| qkv+z k2560 n10240+6144 K5 (36) | 119.0 (125.6) | 117.5 (121.1) | 223.0 | 92.9 % |
+| out/o k6144 n2560 K6 (48) | 57.2 (58.9) | 56.3 (57.3) | 209.5 | 87.3 % |
+| q k2560 n12288 K6 (12) | 105.4 (109.3) | 105.4 (107.6) | 223.9 | 93.3 % |
+| k or v k2560 n512 K8 (24) | 10.54 (12.52) | 10.43 (12.22) | 125.7 | 52.4 % |
+| shared gate+up k2560 2x n640 K6 (48) | 15.71 (17.24) | 15.49 (16.96) | 158.7 | 66.1 % |
+| shared down k640 n2560 K6 (48) | 10.77 (12.07) | 9.52 (10.56) | 129.1 | 53.8 % |
+| other model shapes: k2560 n2560 | 31.67 | 26.27 | 187.1 | 78.0 % |
+| k4096 n2048 | 43.42 | 33.35 | 188.6 | 78.6 % |
+| k512 n2048 | 9.04 | 7.65 | 102.8 | 42.8 % |
+| k1024 n3072 | 15.78 | 14.90 | 158.3 | 66.0 % |
+| k2560 n3840 (rule not taken) | 38.64 | 37.76 | 195.3 | 81.4 % |
+
+Before/after above is packed hash plus the eight-wave rule; the commit
+keeps only the packed hash (rows with n 2048-3583 then stay at the packed
+column of the prod/packed screen, e.g. shared down 10.54 µs). Kept: (1) the
+dense GEMV decodes with the packed hash (HashStatePacked:
+v_pk_mul_lo_u16 + v_mad_u32_u16 instead of a quarter-rate v_mul_lo_u32),
+the same bits; 0-4 % at every shape and M (largest at M=8). (2) PickShape:
+64-111 two-tile blocks take two tiles x eight waves (was four waves): 10-25 %
+on n 2048-3072 at every M; n 3840 (120 blocks) is 3 % slower with eight
+waves, so the cutoff is 112. Held (not committed; the rule is
+`if (blocks_two_tiles < 112) return {2, 8};` after the <64 rule): it changes output bits, and c03 greedy MTP vs AR (`gufo
+prompt -t 0 -n 200`, two prompts) already DIFFERS at HEAD before C04 on the
+Fibonacci prompt (EQUAL on the sky prompt); with the rule both differ. The
+rule depends on block count only, so verify
+rows keep the 1-row reduction order by construction; adopt it once the
+pre-existing c03 MTP != AR defect is found. c03 estimate with both: ~0.13
+ms/token (shared down 48 x 1.25 µs, qkv+z 36 x 1.4, out 48 x 0.9). c03 AR
+tg128 (bench -p 16, alternated twice, HEAD-before build vs both changes):
+32.99/33.01 -> 33.04/33.05 tok/s (+0.15 %, near noise).
+
+Pre-existing failures seen identically on the HEAD-before build (not
+caused here): qwen27b_exl3_kernel_test aborts "EXL3 fast projection:
+unsupported call" after the k=512 n=1024/1024 K8 group case;
+qwen4exp.exl3_ops FAIL "input rounding control k=128 n=128 K=5 rows=1"
+(double vs FP32 scale); qwen4exp.exl3_moe_kernel and format_matrix exit 1.
+qwen4exp.exl3_invariance and exl3_shared_invariance pass.
+
+Rejected in the sweep (W x TN at every shape, M 1 and 8): one tile per
+wave (5-20 % slower on large shapes); W2 (2x slower at out); W4 TN4 at
+M=8 (+18 % on qkv+z). Best large-shape variants (W2 TN2/TN4) are 1-2 %
+over production, below the 5 % bar. Large shapes are at 87-93 % already;
+the remaining gap is the small launches (1.2-2.5 MB, 50-66 %), which are
+bound by launch ramp and tail (an empty launch costs 2.4 µs; 1.3 MB at
+240 GB/s is 5.5 µs). Lead: fuse the k, v and shared-expert launches with
+neighbours, or run them on the side stream (already overlapped in
+production), and the same packed hash in moe/exl3.hip routed decode.

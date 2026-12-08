@@ -203,7 +203,8 @@ __device__ __forceinline__ Half2 DecodePairLop3(std::uint32_t p0,
 }
 
 /// The hash of codebook CB (kCodebook*) of the 16-bit state in the low half
-/// of `state` (the upper half ignored) as a 32-bit multiply: the GEMV form.
+/// of `state` (the upper half ignored) as a 32-bit multiply (reference and
+/// routed expert decode).
 template<int CB>
 __device__ __forceinline__ std::uint32_t HashState(std::uint32_t state) {
   if constexpr (CB == kCodebookMul1)
@@ -214,7 +215,8 @@ __device__ __forceinline__ std::uint32_t HashState(std::uint32_t state) {
     return (state & 0xffffU) * k3InstMultiplier + k3InstAddend;
 }
 
-/// HashState in two full-rate ops (the WMMA producer form); the same bits.
+/// HashState in two full-rate ops (the dense GEMV and WMMA producer
+/// form); the same bits.
 template<int CB>
 __device__ __forceinline__ std::uint32_t HashStatePacked(std::uint32_t src) {
   if constexpr (CB == kCodebookMul1)
@@ -268,7 +270,8 @@ __device__ __forceinline__ void LaneStates(std::uint32_t d0, std::uint32_t d1,
 /// The lane's eight decoded weights as four pairs, from its three dwords
 /// d0..d2 of a tile of trellis code `Code` (any codebook): w[0] rows (r0,
 /// r0+1) and w[1] rows (r0+8, r0+9) of column L / 4; w[2], w[3] the same rows
-/// of column L / 4 + 8. WMMA uses the packed multiply for the same hash.
+/// of column L / 4 + 8. The dense GEMV and WMMA use the packed multiply for
+/// the same hash.
 template<int Code, bool Packed = false, class Store>
 __device__ __forceinline__ void DecodeLanePairs(std::uint32_t d0,
                                                 std::uint32_t d1,
@@ -288,22 +291,24 @@ __device__ __forceinline__ void DecodeLanePairs(std::uint32_t d0,
     store(i, DecodePair<kCb>(hash(state[2 * i]), hash(state[2 * i + 1])));
 }
 
-template<int Code>
+template<int Code, bool Packed = false>
 __device__ __forceinline__ void DecodeLaneDwords(std::uint32_t d0,
                                                  std::uint32_t d1,
                                                  std::uint32_t d2,
                                                  unsigned shift,
                                                  Half2 (&w)[4]) {
-  DecodeLanePairs<Code>(d0, d1, d2, shift,
-                        [&](unsigned i, Half2 value) { w[i] = value; });
+  DecodeLanePairs<Code, Packed>(d0, d1, d2, shift,
+                                [&](unsigned i, Half2 value) { w[i] = value; });
 }
 
-/// DecodeLaneDwords from the lane's dwords of `tile`.
-template<int Code>
+/// DecodeLaneDwords from the lane's dwords of `tile`. The dense GEMV takes
+/// the packed hash (1-4% faster at every c03 shape and row count, C04).
+template<int Code, bool Packed = false>
 __device__ __forceinline__ void DecodeLane(
     const std::uint32_t* __restrict__ tile, const LaneWindow& lw,
     Half2 (&w)[4]) {
-  DecodeLaneDwords<Code>(tile[lw.o0], tile[lw.o1], tile[lw.o2], lw.shift, w);
+  DecodeLaneDwords<Code, Packed>(tile[lw.o0], tile[lw.o1], tile[lw.o2],
+                                 lw.shift, w);
 }
 
 /// DecodeLane of a mul1 tile (the benches and tests that predate the other
