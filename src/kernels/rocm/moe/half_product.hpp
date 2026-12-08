@@ -87,14 +87,10 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
             if (row < live_panels * 16)
               activation[slot][lane % strips][row] = next_a[i];
           }
-          // Exchange K16 weights between half-waves in contraction order.
+          // WMMA duplicates the K16 fragment from (lane & 15) | (h << 4).
           using Bits = unsigned __attribute__((ext_vector_type(8)));
-          const HalfFragment own = load.Decode(next_w, step, first_half);
-          const Bits bits = __builtin_bit_cast(Bits, own);
-          Bits other;
-#pragma unroll
-          for (unsigned i = 0; i < 8; ++i)
-            other[i] = XorLane(bits[i], 16);
+          const auto bits =
+              __builtin_bit_cast(Bits, load.Decode(next_w, step, first_half));
           SyncLds();
           if (step == blocks - 1 && group + 1 < groups)
             next_w = load.Fetch(weight_row, group + 1, first_half);
@@ -107,8 +103,12 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
           __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (unsigned h = 0; h < 2; ++h) {
-            const auto w = __builtin_bit_cast(HalfFragment,
-                                              first_half == h ? bits : other);
+            Bits words;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+              words[i] = h ? __builtin_amdgcn_ds_swizzle(bits[i], 0x20f)
+                           : __builtin_amdgcn_ds_swizzle(bits[i], 0x00f);
+            const auto w = __builtin_bit_cast(HalfFragment, words);
 #pragma unroll
             for (unsigned t = 0; t < panels; ++t)
               if (t < live_panels) {

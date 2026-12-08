@@ -8494,3 +8494,21 @@ Concurrent trace: router segment −18 ms vs base (was −16), but MoE up
 still +26 ms per prefill and MoE down +15: the routed kernels themselves,
 run concurrently (up 5.49 ms vs base 5.1–5.3; grid is the capacity 668
 rows vs base's read-back bucket count 446–474), remain the main wall loss.
+
+### 11n routed K16 broadcast (compile screen)
+
+RDNA 3.5 wave32 WMMA takes the same A/B fragment in both half-waves. For
+each K16, the routed kernel now broadcasts the matching half of the decoded
+weights directly to the WMMA operand. The exchange per K32 goes from 16
+VALU selects, 8 cross-half permutations and about 8 VALU moves to 16
+register-only LDS-pipe swizzles. The Q4_K affine metadata exchange is
+separate. The 128-row pair/down use 154/150 → 146/142 VGPRs with no
+scratch. Duplicating decode increased Q4_K pair to 168 VGPRs. A masked
+VALU permute used 152/142 VGPRs and added EXEC changes in each K32.
+
+The saved ATT attributes 212/151 cycles per K32 to the old weight
+exchange. Scaling the concurrent span by that fraction after budgeting
+10 cycles per swizzle suggests about 5 ms saved per GGUF pp2048. The
+swizzle cost is an assumption. Check LGKM waits and concurrent wall time
+when evaluating this candidate, since the swizzles share the LDS pipe
+with the activation reads.
