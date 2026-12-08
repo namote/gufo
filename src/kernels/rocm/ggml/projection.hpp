@@ -27,5 +27,6 @@ bool ProjectRows(core::GgmlType type, const void* w, const hip_bfloat16* x,
 // destination instead receives SiLU(primary) * secondary.
 bool ProjectIndexed(core::GgmlType type, const void* weights, const void* other,
                     const void* input, float* out, float* second, unsigned rows,
-                    unsigned k, Rows map, Input format, hipStream_t stream);
+                    unsigned k, Rows map, Input format, hipStream_t stream,
+                    unsigned compute_units = 0);
 }  // namespace gufo::hip::ggml

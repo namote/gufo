@@ -11,8 +11,14 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 
 namespace {
+
+using gufo::hip::moe::RoutedStripeGrid;
+static_assert(!RoutedStripeGrid(4, 4, 32, 40));
+static_assert(!RoutedStripeGrid(8, 4, 4, 40));
+static_assert(RoutedStripeGrid(8, 4, 5, 40));
 
 bool DotMatches(float actual, std::span<const float> weights,
                 std::span<const float> x) {

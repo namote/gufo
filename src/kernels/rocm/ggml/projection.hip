@@ -9,6 +9,7 @@
 #include "src/kernels/rocm/moe/dispatch.hpp"
 #include "src/kernels/rocm/moe/mapped_dot.hpp"
 #include "src/kernels/rocm/moe/plain.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm.hpp"
 #include "src/kernels/rocm/w8a8/packed_gemm.hpp"
 
@@ -23,8 +24,6 @@ struct WeightFormat {
   __device__ constexpr operator Type() const { return Format; }
 };
 
-using gemm::RowGemm;
-using moe::FiniteOrZero;
 using moe::MappedProjection;
 
 struct PackedRows {
@@ -163,7 +162,7 @@ struct ExpertSlice {
     if (dst < map.pairs && Source(map, start + t) < map.source_rows) {
       const float result = scale * v;
       out[std::size_t(dst) * map.ldy + r] =
-          map.zero_invalid ? FiniteOrZero(result) : result;
+          map.zero_invalid ? moe::FiniteOrZero(result) : result;
     }
   }
 };
@@ -313,7 +312,8 @@ hipError_t PrepareProjection() {
   return hipFuncGetAttributes(
       &attributes,
       reinterpret_cast<const void*>(
-          RowGemm<1, MappedProjection<WeightFormat<Type::kQ4_K>, PackedRows>>));
+          gemm::RowGemm<
+              1, MappedProjection<WeightFormat<Type::kQ4_K>, PackedRows>>));
 }
 
 bool ProjectRows(Type type, const void* w, const float* x, float* y,
@@ -329,7 +329,7 @@ bool ProjectRows(Type type, const void* w, const hip_bfloat16* x, float* y,
 
 bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
                     float* out, float* second, unsigned m, unsigned k, Rows map,
-                    Input format, hipStream_t stream) {
+                    Input format, hipStream_t stream, unsigned compute_units) {
   const bool plain =
       type == Type::kF32 || type == Type::kF16 || type == Type::kBF16;
   const auto block = plain ? 1u : QuantBlockQK(type);
@@ -339,15 +339,18 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
       using Mapping = MappedProjection<Weight, decltype(input)>;
-      if constexpr (std::is_same_v<decltype(input), DirectRows<float>>)
-        if constexpr (Weight{} == Type::kQ5_1)
-          if (!other && k / 16 <= 2 * 32 && m >= 8) {
-            gemm::LaunchRowMap<1>(
-                MappedProjection<Weight, decltype(input), 8>{
-                    w, other, input, out, second, m, map, weight},
-                map.entries, m, k, stream);
-            return;
-          }
+      if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
+                    std::is_same_v<Weight, WeightFormat<Type::kQ5_1>>) {
+        const MappedProjection<Weight, decltype(input), 8> strip{
+            w, other, input, out, second, m, map, weight};
+        const auto blocks =
+            1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
+        if (!other && k / 16 <= 2 * 32 && m >= strip.kRowsPerWave &&
+            moe::RoutedStripeGrid(map.pairs, map.used, blocks, compute_units)) {
+          gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
+          return;
+        }
+      }
       const Mapping projection{w, other, input, out, second, m, map, weight};
       if constexpr (requires { projection.template Shares<4>(); })
         if (projection.template Shares<4>()) {

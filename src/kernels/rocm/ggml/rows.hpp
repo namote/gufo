@@ -16,10 +16,8 @@ hipError_t PackRows(const float* input, void* output, unsigned rows, unsigned k,
 hipError_t PackTiles(const float* input, void* output, unsigned rows,
                      unsigned k, hipStream_t stream);
 
-using moe::GroupCountedRows;
-using moe::GroupRows;
-
 using moe::ExpertRows;
+using moe::GroupRows;
 
 bool ProjectPacked(core::GgmlType type, const void* weights, const void* gate,
                    const void* x, float* out, unsigned m, unsigned tokens,

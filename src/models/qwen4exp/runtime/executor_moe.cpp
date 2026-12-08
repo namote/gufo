@@ -191,10 +191,10 @@ struct Executor::MoeRun {
       input = s.routed_q8t;
       format = ggml::Input::kTiledQ8;
     }
-    return check(
-        ggml::ProjectIndexed(w.type, w.data, other, input, output, second,
-                             w.rows, w.cols, map, format, e.stream_),
-        "expert projection failed");
+    return check(ggml::ProjectIndexed(w.type, w.data, other, input, output,
+                                      second, w.rows, w.cols, map, format,
+                                      e.stream_, e.compute_units_),
+                 "expert projection failed");
   }
   template<bool Preq>
   bool gated_vec(const ggml::Rows& map) {

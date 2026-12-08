@@ -119,16 +119,13 @@ struct MappedProjection {
       if constexpr (Stripe > 1) {
         input.StripeDot(format, w, row, k, pair.input, map.ldx,
                         min(Stripe, m - r), sums[0]);
-      } else if constexpr (kPair<Tokens>) {
-        if (other)
-          input.template Dots<2>(format, w, other, row, k, source, count,
-                                 map.ldx, sums);
-        else
-          sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
-      } else {
+      } else if (!other || !kPair<Tokens>) {
         sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
         if (other)
           sums[1][0] = input.Dot(format, other, row, k, pair.input, map.ldx);
+      } else if constexpr (kPair<Tokens>) {
+        input.template Dots<2>(format, w, other, row, k, source, count, map.ldx,
+                               sums);
       }
     }
     if (threadIdx.x % 32 == 0) {

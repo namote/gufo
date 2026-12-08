@@ -269,25 +269,21 @@ struct Executor::BatchCall {
     return e.DenseBatch(l.shexp_down, e.s_.shexp_up, e.s_.shexp_out, rows,
                         error);
   }
-  bool ExpertGate() {
+  template<bool Down>
+  bool ExpertProject() {
     const auto& c = e.config();
-    return ::gufo::hip::ggml::ProjectIndexed(
-               l.ffn_gate_exps.type, l.ffn_gate_exps.data, l.ffn_up_exps.data,
-               x, e.s_.gate_e, nullptr, c.expert_ff, c.hidden_size,
-               ::gufo::hip::ggml::ExpertRows(rows, c.num_experts,
-                                             c.num_experts_used, e.s_.ids),
-               ::gufo::hip::ggml::Input::kF32, e.stream_) ||
-           Fail(error, "batched routed gate failed");
-  }
-  bool ExpertDown() {
-    const auto& c = e.config();
-    return ::gufo::hip::ggml::ProjectIndexed(
-               l.ffn_down_exps.type, l.ffn_down_exps.data, nullptr, e.s_.gate_e,
-               e.s_.down_e, nullptr, c.hidden_size, c.expert_ff,
-               ::gufo::hip::ggml::ExpertRows(rows * c.num_experts_used,
-                                             c.num_experts, 1, e.s_.ids),
-               ::gufo::hip::ggml::Input::kF32, e.stream_) ||
-           Fail(error, "batched routed down failed");
+    auto map =
+        ggml::ExpertRows(rows, c.num_experts, c.num_experts_used, e.s_.ids);
+    map.input_divisor = Down ? 1 : map.used;
+    const auto& w = Down ? l.ffn_down_exps : l.ffn_gate_exps;
+    return ggml::ProjectIndexed(
+               w.type, w.data, Down ? nullptr : l.ffn_up_exps.data,
+               Down ? e.s_.gate_e : x, Down ? e.s_.down_e : e.s_.gate_e,
+               nullptr, Down ? c.hidden_size : c.expert_ff,
+               Down ? c.expert_ff : c.hidden_size, map, ggml::Input::kF32,
+               e.stream_, e.compute_units_) ||
+           Fail(error, Down ? "batched routed down failed"
+                            : "batched routed gate failed");
   }
   void Sum() {
     const auto& c = e.config();
@@ -535,8 +531,8 @@ void Executor::PrepareBatchPlans() {
         {"shared_q8", FamilyKernel<&B::SharedQ8>},
         {"shared_gate", FamilyKernel<&B::ExpertSlabs<true>>},
         {"shared_down", FamilyKernel<&B::SharedDown>},
-        {"routed_gate", FamilyKernel<&B::ExpertGate>},
-        {"routed_down", FamilyKernel<&B::ExpertDown>},
+        {"routed_gate", FamilyKernel<&B::ExpertProject<false>>},
+        {"routed_down", FamilyKernel<&B::ExpertProject<true>>},
         {"sum", FamilyKernel<&B::Sum>},
         {"expert_slabs", FamilyKernel<&B::ExpertSlabs<false>>}};
     namespace moe = hip::moe;

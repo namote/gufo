@@ -9022,3 +9022,17 @@ dense Q8 lane reductions (64d6766bd) fng MTP 56.9 → 54.7 and AR 30.67 →
 and AR 30.69 → 31.03. Both trade AR decode for verify rows; kept, and the
 routed down strip is to be chosen by a CTA-count shape rule so the
 one-token step keeps the one-row-per-wave grid.
+
+### 12a routed down grid selection
+
+Q5_1 short-K direct down selects the existing eight-row wave strip for
+multiple routed tokens when their useful CTAs cover the device CUs. The
+single-token shape uses the existing one-row wave instance. For fng the
+per-assignment grid is 320 CTAs at one token and 40 at verification
+widths. The wide singleton grid would already cover the CUs, so the
+one-token selection follows the measured 11z crossover. The measurement
+does not establish whether insufficient parallelism was the cause.
+
+The 11z split implies up to 0.34 tok/s (about 357 µs/token) of AR recovery.
+The measured four-row verification shape retains the eight-row strip.
+Runtime speed and model equality for the new selection are pending.
