@@ -8874,3 +8874,16 @@ five-to-eight-row Flash-Next verification pass, combining the reduction in
 weight reads with routed reuse. This is an estimate. The saved traces give
 the regression control, with acceptance, arithmetic quality and candidate
 timing still to be measured together.
+
+### MTP decode regression (final pass) and verify-row fixes (6c9a6599f, 2c4baae16): kept
+
+Final pass found MTP decode −32% (fng shared Q8_0 MTP 69.5 → 47.0 tok/s at
+p16/512/2048) and −15% (Qwen4 own MTP 80.4 → 68.7); draft/accept counts
+equal, so per-cycle cost. Not host waits: per step GPU idle 0.26 → 0.13 ms,
+GPU busy 1.41 → 1.89 ms. 11x (RowGemm 5–8 rows in one tile, routed gate/up
+grouped per expert up to 4 slots, SketchScores 4 K32 groups per wave, src
++67): fng MTP 47.7 → 52.8 (+10.5%), Qwen4 MTP 69.4 → 73.4 (+5.8%), base
+69.7 / 81.4. Serial trace after 11x (us per GDN step, base → current): all
+matvecs 959 → 1,322 (RowGemm), GdnDecodeFused 35 → 66, RouterFused 21 → 48,
+sketch 20 → 62, new RoutedF16Product 44 and TiledGemm/W8A8 37 per step;
+total 1,219 → 1,776.
