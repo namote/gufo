@@ -9130,3 +9130,37 @@ covers ragged tiles, full and partial strip groups, and a cancellation
 case that distinguishes the old unsplit sum. Restoring the measured
 c03 difference would save about 4.13 ms per AR token. Model equality
 and runtime speed of the new build are pending.
+
+### 11ac short verification arithmetic cost
+
+Compared gfx1151 objects from 11aa (25f3b95de rebuilt with the pinned
+flags), 11ab (6072efe29), and the candidate. Counts below are static
+instructions. In Q5_1, the channel width is outputs per wave. Elsewhere
+the width is the token tile.
+
+| Instance | Width | 11aa | 11ab | Candidate |
+|---|---:|---:|---:|---:|
+| Routed Q5_1 | 1 / 8 | 632 / 1506 | 619 / 1538 | 615 / 1509 |
+| Packed plain Q8 | 1 / 4 / 8 | 195 / 219 / 370 | 197 / 221 / 372 | 169 / 222 / 374 |
+| Fused HC Q8 | 1 / 4 | 2997 / 3320 | 3017 / 3338 | 2996 / 3316 |
+| F16 Router | 1 / 4 | 1432 / 2348 | 1448 / 2362 | 1432 / 2348 |
+| F16 GDN, F32 state | 1 / 4 | 2368 / 2843 | 2376 / 2868 | 2359 / 2854 |
+
+11ab's Q5_1 eight-channel inner loop did an extra FP add per channel
+and K16 fragment. It computed a separate fragment sum before adding
+it to the carried lane total. Both routed widths now use 11aa's
+carried FMA order, preserving the input reuse across eight channels.
+The wide loop's FP opcode count is 252 / 262 / 251, with 28 global
+loads in each. Its VGPR count is 66 / 66 / 65. The tested kernels have
+zero private scratch and register spills. The packed Q8 and router
+inner loops were largely unchanged by 11ab. GDN width four grew in
+the recurrent update, and the general zero compare/select added
+epilogue work. WaveSum now uses one native round-to-nearest add of +0
+with F32 denormals preserved. The selected contraction restrictions
+remain only where implicit fusion could change the tested order.
+
+The static improvement and earlier routed timings suggest a small
+fraction of the measured 5.7 ms increase in cycle cost, tentatively
+0.1–0.3 ms per cycle. The archived timing mixes different verification
+histories, so it does not attribute the rest to a kernel. Greedy
+equality, timing and acceptance for 11ac await the matched runs.

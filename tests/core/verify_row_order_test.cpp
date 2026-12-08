@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 #include "src/kernels/rocm/gemm/row_shape.hpp"
 
@@ -73,14 +74,13 @@ Tile<Channels> RoutedDown(unsigned token, unsigned first, unsigned count) {
         x[j] = Sample(sub * 16 + j + token * 71);
       for (unsigned r = 0; r < count; ++r) {
         const unsigned row = first + r;
-        float part = 0.0F;
+        float& sum = sums[r][lane];
         for (unsigned j = 0; j < 16; ++j) {
           const float w =
               std::fma(0.03778076171875F, float((sub + row * 7 + j) % 32),
                        -0.1337890625F);
-          part = std::fma(w, x[j], part);
+          sum = std::fma(w, x[j], sum);
         }
-        sums[r][lane] += part;
       }
     }
   }
@@ -172,22 +172,25 @@ bool RoutedAndLinear() {
   Butterfly(zeros, 16);
   if (!Same(zeros[0], 0.0F))
     return false;
+  Wave tiny{};
+  tiny[0] = -std::numeric_limits<float>::denorm_min();
+  Butterfly(tiny, 16);
+  if (!Same(tiny[0], -std::numeric_limits<float>::denorm_min()))
+    return false;
   // One concrete 11x lowering moved the dot before the GGML scale code.
   const float d = 0.7138671875F, dx = 0.10101318359375F, code = 45.F;
   const float dot = 7983.F, acc = 0.7890625F;
   if (Same(std::fma((d * dx) * dot, code, acc),
            std::fma((d * code) * dx, dot, acc)))
     return false;
-  // Q5_1's old four-way FMA tree can keep a different subset of unit terms.
-  float ordered = 0.0F;
-  std::array<float, 4> split{};
-  for (unsigned j = 0; j < 16; ++j) {
-    const float x = j == 0 ? 1e8F : j == 2 ? -1e8F : 1.0F;
-    ordered = std::fma(1.0F, x, ordered);
-    split[j % 4] = std::fma(1.0F, x, split[j % 4]);
+  // Carrying the Q5_1 lane sum into K16 differs from reducing K16 first.
+  float carried = 0x1p24F, separate = 0.0F;
+  const std::array<float, 16> strip{1.0F, -0x1p24F, 1.0F};
+  for (float x : strip) {
+    carried = std::fma(1.0F, x, carried);
+    separate = std::fma(1.0F, x, separate);
   }
-  if (!Same(ordered, 13.0F) ||
-      !Same((split[0] + split[2]) + (split[1] + split[3]), 8.0F))
+  if (!Same(carried, 1.0F) || !Same(separate + 0x1p24F, 2.0F))
     return false;
   for (unsigned count = 1; count <= 8; ++count) {
     if (count <= 4 &&

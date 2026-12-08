@@ -369,7 +369,7 @@ __device__ __forceinline__ RawWeights<Type> LoadRaw(
 }
 template<core::GgmlType Type, bool Cached = false>
 __device__ __forceinline__ QuantSub16 DecodeRaw(const RawWeights<Type>& r) {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
   using core::GgmlType;
   QuantSub16 q;
   q.offset = 0;
@@ -667,9 +667,9 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
 }
 
 template<bool Affine, class X>
-__device__ inline float Sub16Dot(const QuantSub16& weight, const X* x) {
+__device__ inline float Sub16Dot(const QuantSub16& weight, const X* x,
+                                 float dot = 0.0F) {
 #pragma clang fp reassociate(off) contract(off)
-  float dot = 0;
 #pragma unroll
   for (unsigned j = 0; j < 16; ++j) {
     const float code = static_cast<float>(weight.q[j]);
@@ -721,7 +721,10 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
     } else {
       ForQuantSub16<Type>(row, k, lane, [&](unsigned sub, const auto& weight) {
 #pragma clang fp reassociate(off) contract(off)
-        sum += Sub16Dot<Type == GgmlType::kQ5_1>(weight, x + sub * 16);
+        if constexpr (Type == GgmlType::kQ5_1)
+          sum = Sub16Dot<true>(weight, x + sub * 16, sum);
+        else
+          sum += Sub16Dot<false>(weight, x + sub * 16);
       });
     }
     return WaveSum(sum);

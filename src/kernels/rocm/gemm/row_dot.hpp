@@ -14,7 +14,7 @@ namespace gufo::hip::gemm {
 template<unsigned Width, class W, class X>
 __device__ __forceinline__ float DotStrip(const W* w, const X* x,
                                           float result) {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
 #pragma unroll
   for (unsigned i = 0; i < Width; ++i)
     result = __builtin_fmaf(float(w[i]), float(x[i]), result);
@@ -39,7 +39,7 @@ template<unsigned Tokens, unsigned Strips = 1, unsigned Width = 8,
 __device__ __forceinline__ void RowDots(const W* weights, const X* input,
                                         unsigned k, size_t stride,
                                         unsigned count, float (&sums)[Tokens]) {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
   constexpr unsigned wave_strip = 32 * Width;
   if constexpr (!Whole && Strips > 1)
     if (k % (Strips * wave_strip) == 0)
@@ -128,7 +128,7 @@ struct LinearRows {
   template<unsigned Tokens, bool SplitK = false>
   __device__ void Project(unsigned r, unsigned t, unsigned n, unsigned k,
                           unsigned rows = 0, float* trailing = nullptr) const {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
     const unsigned part = SplitK ? (threadIdx.x / 32) % 2 : 0;
     const unsigned depth = SplitK ? k / 2 : k, offset = part * depth;
     const bool leader = threadIdx.x % 32 == 0;

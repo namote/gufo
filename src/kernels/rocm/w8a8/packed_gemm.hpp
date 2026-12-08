@@ -57,7 +57,7 @@ __device__ __forceinline__ void PackedRowDot(
     unsigned active, unsigned blocks, float (&result)[Rows],
     const PackedWeight* prefetched = nullptr,
     const Q8_0Block* paired = nullptr) {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
   static_assert(Tokens > 0 && Tokens <= 32);
   constexpr unsigned lanes = kPackedTokenLanes<Tokens>;
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
@@ -137,7 +137,7 @@ struct PackedProjection {
   template<unsigned Tokens>
   __device__ void Project(unsigned row, unsigned first, unsigned count,
                           unsigned blocks, float* group = nullptr) const {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
     const unsigned t = threadIdx.x % 32 / kPackedTokenLanes<Tokens>;
     constexpr bool gated = Output == PackedOutput::kSwiGlu;
     constexpr bool share = gated && Tokens > 1;

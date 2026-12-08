@@ -149,7 +149,7 @@ __launch_bounds__(kThreads) __global__
       FusedWait(&st->done[1], kFusedDownTiles);
       // Rank alignment keeps each 32-lane group inside one row.
       for (std::uint32_t k = threadIdx.x; k < kTokens * rank; k += kThreads) {
-#pragma clang fp reassociate(off) contract(off)
+#pragma clang fp reassociate(off)
         const float lo = SiluF(down_scratch[k] * a.scale);
         if (unit == 0)
           a.lo[k] = lo;

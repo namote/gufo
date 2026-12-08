@@ -121,7 +121,6 @@ struct DirectRows {
   __device__ void StripeDot(Format type, const void* w, std::size_t row,
                             unsigned k, unsigned token, std::size_t ldx,
                             unsigned count, float (&sums)[Stripe]) const {
-#pragma clang fp reassociate(off) contract(off)
     const auto stride = QuantRowBytes(type, k);
     const auto* weights = static_cast<const char*>(w) + row * stride;
     for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {
@@ -134,7 +133,7 @@ struct DirectRows {
           continue;
         QuantSub16 weight;
         DecodeQuantSub16(type, weights + r * stride, sub, weight);
-        sums[r] += Sub16Dot<true>(weight, input);
+        sums[r] = Sub16Dot<true>(weight, input, sums[r]);
       }
     }
     for (float& sum : sums)
