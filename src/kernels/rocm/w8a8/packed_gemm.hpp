@@ -64,7 +64,9 @@ __device__ __forceinline__ void PackedRowDot(
       w[r] =
           ahead ? ahead[r] : FetchPackedWeight(weights[r * blocks + b], half);
 #pragma unroll
-    for (unsigned t = 0; t < Tokens && t < active; ++t) {
+    for (unsigned t = 0; t < Tokens; ++t) {
+      if (t >= active)
+        break;
       const auto q = input.Codes(0, first + t, b, 0, half);
       const float dx = input.Scale(0, first + t, b, 0, 0);
 #pragma unroll
@@ -88,11 +90,11 @@ __device__ __forceinline__ void PackedRowDot(
     for (unsigned j = 0; j < kGroup; ++j)
       accumulate(b + j * kStep, nullptr);
 #pragma unroll
-  for (unsigned t = 0; t < Tokens && t < active; ++t)
+  for (unsigned t = 0; t < Tokens; ++t)
+    if (t < active)
 #pragma unroll
-    for (unsigned r = 0; r < Rows; ++r)
-      for (int d = 16; d; d /= 2)
-        sums[r * Tokens + t] += XorLane(sums[r * Tokens + t], d);
+      for (unsigned r = 0; r < Rows; ++r)
+        sums[r * Tokens + t] = WaveSum(sums[r * Tokens + t]);
 }
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
@@ -120,7 +122,9 @@ struct PackedProjection {
     if (threadIdx.x % 32 != 0)
       return;
 #pragma unroll
-    for (unsigned t = 0; t < Tokens && t < count; ++t) {
+    for (unsigned t = 0; t < Tokens; ++t) {
+      if (t >= count)
+        break;
       float v = value[t];
       if constexpr (Output == PackedOutput::kSwiGlu)
         v *= activation::GatedValue<true>(gate_value[t], gate_value[t]);

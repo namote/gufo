@@ -1036,12 +1036,17 @@ void CheckVectorGrouping(bool down = false) {
 
 void CheckPairedIndexed() {
   constexpr int experts = 8, rows = 64, cols = 512, tokens = 65, used = 3;
+  constexpr int packed_tokens = 21;
   const auto a = MakeQ4K(experts, rows, cols, 11);
   const auto b = MakeQ4K(experts, rows, cols, 23);
   std::vector<float> x(tokens * cols);
   std::uint32_t seed = 37;
-  for (auto& v : x)
-    v = Uniform(&seed, 2.0F);
+  for (std::size_t j = 0; j < x.size(); j += 2) {
+    // Every pair cancels and each K32 has a peak of 127/64. The Q8_1 scale,
+    // codes and scale-weighted sum represent these inputs exactly.
+    x[j] = (j % 32 ? std::round(Uniform(&seed, 126.F)) : 127.F) / 64.F;
+    x[j + 1] = -x[j];
+  }
   std::vector<std::int32_t> ids(tokens * used);
   for (int t = 0; t < tokens; ++t)
     for (int j = 0; j < used; ++j)
@@ -1062,11 +1067,11 @@ void CheckPairedIndexed() {
       !Project(q::WeightType::kQ4_K, wa, dx, di, pa, rows, cols, tokens,
                experts, used, wb, pb))
     throw std::runtime_error("paired indexed launch failed");
-  auto check = [&](const Experts& bank, float* single, float* both) {
+  auto check = [&](const Experts& bank, float* single, float* both, int n) {
     const auto s = Download(single, zeros.size()),
                p = Download(both, zeros.size());
     std::vector<float> decoded(cols);
-    for (size_t i = 0; i < p.size(); ++i) {
+    for (size_t i = 0; i < std::size_t(n) * used * rows; ++i) {
       const auto slot = i / rows, r = size_t(ids[slot]) * rows + i % rows;
       const auto ref = gufo::test::Q8CpuDot(
           gufo::core::GgmlType::kQ4_K,
@@ -1078,13 +1083,23 @@ void CheckPairedIndexed() {
     }
     return true;
   };
-  const bool equal = check(a, ra, pa) && check(b, rb, pb);
+  const bool equal = check(a, ra, pa, tokens) && check(b, rb, pb, tokens);
+  auto* packed = Upload(
+      std::vector<std::uint8_t>(ggml::PackedRowsBytes(packed_tokens, cols)));
+  CheckHip(hipMemset(pa, 0xff, zeros.size() * sizeof(float)), "poison gate");
+  CheckHip(hipMemset(pb, 0xff, zeros.size() * sizeof(float)), "poison up");
+  const bool grouped =
+      !ggml::PackRows(dx, packed, packed_tokens, cols, nullptr) &&
+      Project(q::WeightType::kQ4_K, wa, packed, di, pa, rows, cols,
+              packed_tokens, experts, used, wb, pb, ggml::Input::kPackedQ8) &&
+      check(a, ra, pa, packed_tokens) && check(b, rb, pb, packed_tokens);
+  CheckHip(hipFree(packed), "paired indexed packed input free");
   for (void* ptr :
        {static_cast<void*>(wa), static_cast<void*>(wb), static_cast<void*>(dx),
         static_cast<void*>(di), static_cast<void*>(ra), static_cast<void*>(rb),
         static_cast<void*>(pa), static_cast<void*>(pb)})
     CheckHip(hipFree(ptr), "paired indexed free");
-  if (!equal)
+  if (!equal || !grouped)
     throw std::runtime_error(
         "paired indexed differs from separate projections");
 }

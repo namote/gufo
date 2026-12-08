@@ -8844,3 +8844,33 @@ zero private scratch and spills in both. The Qwen4 GGUF also used the sketch
 with its own MTP block in the saved `combined4-20261206/s7/q4mtp-all-cand`
 trace. The kernel-time target is about 0.8 ms saved per sketch dispatch.
 Paired timing, rescore oracle and greedy MTP parity are pending.
+
+### 11x short verification projections (2026-12-08)
+
+Against `1700ab736`, the saved P2048/tg128 controls went from 69.22 to
+47.26 tok/s on Flash-Next GGUF with the shared Q8_0 MTP, and from 80.41 to
+68.65 tok/s on Qwen4 GGUF with its own MTP (`combined5-20261207/final/bench`).
+In `prof/gm-*`, uncaptured verify launches show the base Q8 kernels at one
+CTA per output channel and the shared Q8 RowGemm at eight channels per CTA.
+The latter already shares weights across two to four inputs. It reads the
+matrix in two tiles at five to eight inputs. One eight-input tile now covers
+those rows in the same shared launch. The five-to-eight-row plain/SwiGLU
+instances use 36/68 VGPRs, up from 28/31 in the four-input instances.
+
+The base Q4_K grouped gate/up combines expert assignments before the dot.
+In the shared indexed RowGemm each assignment used to own its own dot. The
+packed Q4_K/Q5_K pair now uses two wave ballots for a direct assignment list
+and shares each decoded strip across up to four slots of the same expert.
+The existing grid has one CTA per assignment and channel tile. Non-leaders
+skip the dot. The grouped Q4_K/Q5_K instances use 86/64 VGPRs versus 71/89
+for the singleton instances, with no added scratch or spills. The traced
+F32 Q5_1 down call still projects each slot individually.
+
+This change stays in the kernel layer, below the shared MoE and projection
+plans. A separate grouping launch would let the grid consume a compact list
+at the cost of one extra launch and scratch per packing group. Ballots keep
+the current launch count and allocation. Estimated target is about 1 ms per
+five-to-eight-row Flash-Next verification pass, combining the reduction in
+weight reads with routed reuse. This is an estimate. The saved traces give
+the regression control, with acceptance, arithmetic quality and candidate
+timing still to be measured together.

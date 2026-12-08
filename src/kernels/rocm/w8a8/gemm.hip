@@ -110,11 +110,21 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
             matrix, input, tokens, k);
   } else {
     const auto launch = [&]<PackedOutput Op>() {
-      gemm::LaunchRowMap(
-          PackedProjection<Op>{static_cast<const Q8_0Block*>(weights),
-                               static_cast<const Q8_0Block*>(gate), input, out,
-                               packed_output, rows, padded, scale},
-          tokens, rows, k / 32, stream);
+      const PackedProjection<Op> projection{
+          static_cast<const Q8_0Block*>(weights),
+          static_cast<const Q8_0Block*>(gate),
+          input,
+          out,
+          packed_output,
+          rows,
+          padded,
+          scale};
+      if constexpr (Op != PackedOutput::kSiluQ8)
+        if (tokens > 4 && tokens <= 8) {
+          gemm::LaunchRowMap<8>(projection, tokens, rows, k / 32, stream);
+          return;
+        }
+      gemm::LaunchRowMap(projection, tokens, rows, k / 32, stream);
     };
     if (packed_output)
       launch.template operator()<PackedOutput::kSiluQ8>();

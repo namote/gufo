@@ -33,45 +33,51 @@ struct PackedRows {
   static constexpr bool kAffine =
       Format{} == Type::kQ4_K || Format{} == Type::kQ5_K;
 
-  template<class Format, unsigned Products>
+  template<class Format, unsigned Products, unsigned Tokens>
   __device__ void Dots(Format type, const void* w, const void* paired,
-                       std::size_t row, unsigned k, unsigned token,
-                       std::size_t ldx, float (&sums)[Products]) const {
+                       std::size_t row, unsigned k,
+                       const unsigned (&token)[Tokens], unsigned count,
+                       std::size_t ldx, float (&sums)[Products][Tokens]) const {
     const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
     if constexpr (Format{} == Type::kQ8_0) {
       w8a8::PackedRowDot(static_cast<const Q8_0Block*>(w) + row * (k / 32),
-                         w8a8::PackedInput{x, stride}, token, 1, k / 32, sums);
+                         w8a8::PackedInput{x, stride}, token[0], 1, k / 32,
+                         sums[0]);
       return;
     }
     const auto offset = row * QuantRowBytes(type, k);
     const auto* weights = static_cast<const uint8_t*>(w) + offset;
-    const auto* input = x + std::size_t(token) * stride;
     const auto add = [&](unsigned j, const auto&... weights) {
       constexpr unsigned halves = sizeof...(weights);
       const QuantSub16* decoded[]{weights...};
-      Words v[halves];
-      __half2 ds[halves];
 #pragma unroll
-      for (unsigned h = 0; h < halves; ++h) {
-        const auto& block = input[j / 2 + h];
-        __builtin_memcpy(&v[h], block.qs + (j % 2) * 16, sizeof(v[h]));
-        ds[h] = block.ds;
-      }
-      if constexpr (halves == 2)
-        __builtin_amdgcn_sched_barrier(0);
+      for (unsigned t = 0; t < Tokens; ++t) {
+        if (t >= count)
+          continue;
+        const auto* input = x + std::size_t(token[t]) * stride;
+        Words v[halves];
+        __half2 ds[halves];
 #pragma unroll
-      for (unsigned h = 0; h < halves; ++h) {
-        const auto scale = __low2float(ds[h]);
+        for (unsigned h = 0; h < halves; ++h) {
+          const auto& block = input[j / 2 + h];
+          __builtin_memcpy(&v[h], block.qs + (j % 2) * 16, sizeof(v[h]));
+          ds[h] = block.ds;
+        }
+        if constexpr (halves == 2)
+          __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for (unsigned p = 0; p < Products; ++p) {
-          const auto& weight = decoded[h][p];
-          const int dot =
-              w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[h]);
-          sums[p] += (weight.scale * scale) * dot;
-          // Q8_1 records the scale-weighted sum of the entire K32 in ds.y.
-          if (j % 2 == 0 && weight.offset != 0)
-            sums[p] -= weight.offset * __high2float(ds[h]);
+        for (unsigned h = 0; h < halves; ++h) {
+          const auto scale = __low2float(ds[h]);
+#pragma unroll
+          for (unsigned p = 0; p < Products; ++p) {
+            const auto& weight = decoded[h][p];
+            const int dot =
+                w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[h]);
+            sums[p][t] += (weight.scale * scale) * dot;
+            if (j % 2 == 0 && weight.offset != 0)
+              sums[p][t] -= weight.offset * __high2float(ds[h]);
+          }
         }
       }
     };
@@ -91,27 +97,27 @@ struct PackedRows {
       }
     }
 #pragma unroll
-    for (unsigned p = 0; p < Products; ++p)
-      for (int d = 16; d; d /= 2)
-        sums[p] += XorLane(sums[p], d);
+    for (auto& result : sums)
+#pragma unroll
+      for (unsigned t = 0; t < Tokens; ++t)
+        if (t < count)
+          result[t] = WaveSum(result[t]);
   }
 
   template<class Format>
   __device__ float Dot(Format type, const void* w, std::size_t row, unsigned k,
                        unsigned token, std::size_t ldx) const {
-    float sums[1]{};
-    Dots(type, w, nullptr, row, k, token, ldx, sums);
-    return sums[0];
+    float sums[1][1]{};
+    Dots(type, w, nullptr, row, k, {token}, 1, ldx, sums);
+    return sums[0][0];
   }
-  template<class Format>
+  template<class Format, unsigned Tokens>
     requires(kAffine<Format>)
   __device__ void DotPair(Format type, const void* w, const void* paired,
-                          std::size_t row, unsigned k, unsigned token,
-                          std::size_t ldx, float& gate, float& up) const {
-    float sums[2]{};
-    Dots(type, w, paired, row, k, token, ldx, sums);
-    gate = sums[0];
-    up = sums[1];
+                          std::size_t row, unsigned k,
+                          const unsigned (&token)[Tokens], unsigned count,
+                          std::size_t ldx, float (&sums)[2][Tokens]) const {
+    Dots(type, w, paired, row, k, token, count, ldx, sums);
   }
 };
 
@@ -275,7 +281,7 @@ bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
     Rows map{.pairs = unsigned(t), .ldx = ldx, .ldy = ldy};
     map.source_rows = map.pairs;
     if (!VisitFormat(type, [&]<Type Format>() {
-          gemm::LaunchRowMap(
+          gemm::LaunchRowMap<1>(
               MappedProjection<WeightFormat<Format>, DirectRows<X>>{
                   w, nullptr, {x}, y, nullptr, unsigned(m), map},
               t, m, k, stream);
@@ -318,10 +324,15 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
     return false;
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
-      gemm::LaunchRowMap(
-          MappedProjection<Weight, decltype(input)>{w, other, input, out,
-                                                    second, m, map, weight},
-          map.entries, m, k, stream);
+      using Mapping = MappedProjection<Weight, decltype(input)>;
+      const Mapping projection{w, other, input, out, second, m, map, weight};
+      if constexpr (std::is_same_v<decltype(input), PackedRows>)
+        if constexpr (PackedRows::kAffine<Weight>)
+          if (other && Mapping::ShareExperts(map)) {
+            gemm::LaunchRowMap<4>(projection, map.entries, m, k, stream);
+            return;
+          }
+      gemm::LaunchRowMap<1>(projection, map.entries, m, k, stream);
     };
     if (plain) {
       if (format != Input::kF32)

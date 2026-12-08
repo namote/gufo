@@ -89,7 +89,8 @@ __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
   const unsigned row = blockIdx.x * channels, t = blockIdx.y * Tokens;
   const auto count = SplitK ? 1u : min(Tokens, tokens - t);
   if constexpr (requires { Map::kIndexed; }) {
-    map.ProjectIndexed(blockIdx.y * (blockDim.x / 32), blockIdx.x, k);
+    map.template ProjectIndexed<Tokens>(blockIdx.y * (blockDim.x / 32),
+                                        blockIdx.x, k);
   } else if constexpr (SplitK) {
     __shared__ float other[channels];
     map.template Project<Tokens, true>(row + threadIdx.x / 64, t, count, k,
@@ -143,7 +144,7 @@ struct LinearRows {
   }
 };
 
-template<class Map>
+template<unsigned Tile = 4, class Map>
 void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
                   hipStream_t stream) {
   if (!tokens || !rows)
@@ -154,13 +155,14 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
   const unsigned threads = 32 * (channels < 8 ? channels : 8);
   const unsigned blocks = 1 + (rows - 1) / channels;
   if constexpr (requires { Map::kIndexed; })
-    RowGemm<1>
+    RowGemm<Tile>
         <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
   else if (tokens == 1)
     RowGemm<1><<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
   else
-    RowGemm<4><<<dim3(blocks, 1 + (tokens - 1) / 4), threads, 0, stream>>>(
-        map, tokens, rows, k);
+    RowGemm<Tile>
+        <<<dim3(blocks, 1 + (tokens - 1) / Tile), threads, 0, stream>>>(
+            map, tokens, rows, k);
 }
 
 template<class W, class X, class Output = Identity, class Y = float>
