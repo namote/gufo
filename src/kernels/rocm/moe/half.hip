@@ -1,5 +1,4 @@
 #include <stdexcept>
-#include <string>
 #include <type_traits>
 
 #include "src/kernels/rocm/activation/sigmoid.hpp"
@@ -13,23 +12,18 @@ namespace {
 struct Items {
   const void* weights;
   const _Float16* input;
-  const int* input_index;
   std::size_t expert_stride;
   HalfTiles map;
   __device__ unsigned Size() const {
     return map.bucket_count ? *map.bucket_count : map.count;
   }
-  __device__ HalfItem operator()(unsigned i) const {
-    if (map.buckets) {
-      const auto item = map.buckets[i];
-      return {int(item.expert), int(item.first), item.count};
-    }
-    const unsigned tile = map.tiles[i];
-    const int expert = tile & 0xffff;
+  __device__ Bucket operator()(unsigned i) const {
+    if (map.buckets)
+      return map.buckets[i];
+    const unsigned tile = map.tiles[i], expert = tile & 0xffff;
     const unsigned first = map.bounds[expert] + (tile >> 16) * map.height;
     const unsigned end = map.bounds[expert + 1];
-    return {expert, int(first),
-            first < end ? min(map.height, end - first) : 0u};
+    return {expert, first < end ? min(map.height, end - first) : 0u, first};
   }
 };
 
@@ -61,8 +55,7 @@ struct KQuantGroup {
   __device__ QuantSub16 Decode(unsigned block, unsigned half) const {
     const unsigned scales = half ? header.z : header.y;
     const unsigned upper = header.w >> (half * 4);
-    const float delta =
-        __half2float(__ushort_as_half(header.x >> (half * 16)));
+    const float delta = __half2float(__ushort_as_half(header.x >> (half * 16)));
     const unsigned shift = (block & 3) * 8;
     const float own =
         delta * KScale((scales >> shift) & 255, upper >> shift, block);
@@ -187,27 +180,31 @@ bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
       ((up || gate) && !half) || (up && gate))
     return false;
   const Items items{weights, reinterpret_cast<const _Float16*>(input),
-                    tiles.gather, channels * QuantRowBytes(T, k), tiles};
-  const auto launch = [&]<int Products, unsigned Rows>() {
+                    channels * QuantRowBytes(T, k), tiles};
+  const auto launch = [&]<int Products, unsigned Rows, unsigned Tile, bool Full,
+                          unsigned Step = 64>() {
     constexpr unsigned columns = 128 / Products;
     const dim3 grid((channels + columns - 1) / columns, tiles.count);
-    RoutedF16Product<Rows><<<grid, 256, 0, stream>>>(
+    RoutedF16Product<Rows, Tile, Full, Step><<<grid, 256, 0, stream>>>(
         items, Output<Products>{tiles.scatter, channels, gate, out, half},
         channels, k, Weights<T>{weights, up});
+    return hipGetLastError() == hipSuccess;
   };
   const auto launch_height = [&]<int Products>() {
+    if constexpr (Weights<T>::kBlocks == 1)
+      if (k % 64)
+        return launch.template operator()<Products, 32, 0, false, 32>();
     if (tiles.height <= 16)
-      launch.template operator()<Products, 16>();
-    else if (tiles.height <= 64)
-      launch.template operator()<Products, 64>();
-    else
-      launch.template operator()<Products, 128>();
+      return launch.template operator()<Products, 16, 16, true>() &&
+             launch.template operator()<Products, 32, 16, false>();
+    if (tiles.height <= 48)
+      return launch.template operator()<Products, 48, 48, true>() &&
+             launch.template operator()<Products, 32, 48, false>();
+    return launch.template operator()<Products, 128, 128, true>() &&
+           launch.template operator()<Products, 64, 128, false>();
   };
-  if (up)
-    launch_height.template operator()<2>();
-  else
-    launch_height.template operator()<1>();
-  return hipGetLastError() == hipSuccess;
+  return up ? launch_height.template operator()<2>()
+            : launch_height.template operator()<1>();
 }
 
 template<core::GgmlType T>
@@ -259,8 +256,8 @@ bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
 
 hipError_t PrepareHalfTiles() {
   hipFuncAttributes attr{};
-  const auto kernel =
-      RoutedF16Product<16, Items, Output<1>, Weights<core::GgmlType::kQ4_K>>;
+  const auto kernel = RoutedF16Product<16, 16, true, 64, Items, Output<1>,
+                                       Weights<core::GgmlType::kQ4_K>>;
   return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel));
 }
 
