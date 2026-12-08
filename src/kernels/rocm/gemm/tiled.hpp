@@ -96,10 +96,9 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
   }
 }
 
-// Cooperative K32 panels reuse each weight across all token waves. Native
-// BF16 uses a fresh partial every K64, then adds it on the F32 VALU to avoid
-// the bias of a long WMMA accumulator chain. The same weight panel serves
-// all residual activation planes before the next panel is loaded.
+// A weight panel serves all token waves and residual activation planes.
+// Native BF16 uses a fresh partial every K64 to avoid the bias of a long
+// WMMA accumulator chain.
 template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
          int Terms = 1, class Map>
 __global__ __launch_bounds__(32 * RowWaves *
@@ -148,16 +147,13 @@ __global__ __launch_bounds__(32 * RowWaves *
   constexpr bool split_bf16 = BF16 && !requires { Tile::kContinuous; };
   constexpr bool prefetch =
       !BF16 && Terms == 1 && (raw_weights || Tokens >= 128);
-  const auto strip_count = [](unsigned rows, unsigned per_row) {
-    return (rows * per_row + lanes - 1) / lanes;
-  };
   Fragment sums[nt][nr]{}, parts[nt][nr]{};
-  using Raw = decltype(MatrixStrip<BF16, true, pitch / weight_strips>(
-      tile, 0, r0, 0, k));
-  Raw next_w[panels][strip_count(Rows, weight_strips)];
-  using Act = decltype(MatrixStrip<BF16, false, pitch / activation_strips>(
-      tile, 0, t0, 0, k));
-  Act next_a[panels][strip_count(Tokens, activation_strips)];
+  decltype(MatrixStrip<BF16, true, pitch / weight_strips>(
+      tile, 0, r0, 0,
+      k)) next_w[panels][(Rows * weight_strips + lanes - 1) / lanes];
+  decltype(MatrixStrip<BF16, false, pitch / activation_strips>(
+      tile, 0, t0, 0,
+      k)) next_a[panels][(Tokens * activation_strips + lanes - 1) / lanes];
   // Adjacent pairs of rows rotate the four 16-byte strips across LDS banks.
   const auto swizzle = [](unsigned row, unsigned col) {
     return (col ^ ((row / 2) & 3)) * 8;
@@ -184,11 +180,13 @@ __global__ __launch_bounds__(32 * RowWaves *
   const auto commit = [&]<bool Weight>(auto& panel, const auto& data) {
     each_strip.template operator()<Weight>(
         data, [&]<unsigned Width>(const auto& raw, unsigned row, unsigned c) {
-          std::array<uint4, Width / 8> bits{};
+          std::array<uint4, Width / 8> bits;
           if constexpr (requires { raw.Decode(); })
             bits = __builtin_bit_cast(decltype(bits), raw.Decode());
-          else if (Weight || !raw_weights || row + t0 < tile.tokens)
+          else
             bits = __builtin_bit_cast(decltype(bits), raw);
+          if (raw_weights && !Weight && row + t0 >= tile.tokens)
+            bits = {};
 #pragma unroll
           for (unsigned j = 0; j < bits.size(); ++j)
             __builtin_memcpy(&panel[row][swizzle(row, c / 8 + j)], &bits[j],
@@ -247,8 +245,10 @@ __global__ __launch_bounds__(32 * RowWaves *
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll 1
-      for (unsigned p = 0; p < panels && 32 * p < k - k0; ++p) {
+      for (unsigned p = 0; p < panels; ++p) {
         const unsigned at = k0 + 32 * p;
+        if (p && at >= k)
+          break;
         RowHalves own;
         if constexpr (lane_weights) {
           own = __builtin_bit_cast(RowHalves, next_lane_w.Decode());
@@ -287,7 +287,7 @@ __global__ __launch_bounds__(32 * RowWaves *
           }
         }
       }
-      __syncthreads();
+      SyncLds();
     }
     if constexpr (split_bf16)
       if ((k0 & 32) || k0 + 32 >= k) {

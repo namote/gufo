@@ -8600,6 +8600,46 @@ down 160×1 1.33 → 5.03 ms (48 KiB LDS, now runs into routed down). EXL3 c03
 template and grid), ActivateExpertRows vs RestoreActivateScaleBuckets +6.5,
 wide in-proj/QKV +4.9, GDN +3.5, router −3.3.
 
+### 11q lane-weight panel scheduling (compile screen)
+
+Matched ROCm 10.1 objects for 11n and 11o show four `s_cbranch_execz`
+guards around the 11o Conv activation LDS stores per full K64 stage,
+with their global-load waits inside those guards. The 11n object uses
+unconditional LDS stores after zeroing the ragged lanes, and waited
+on global loads at the retirement barrier too. The new common loop gives
+the contraction a fixed panel bound with an in-body tail check, forms the
+ragged store value in registers, and retires the inputs with `SyncLds`.
+Conv recovers the unconditional stores and loses the retirement barrier's
+`vmcnt(0)` and `buffer_gl0_inv`. Changing the bound alone recovered the
+loop backedge but left the guarded stores and global wait. Changing only
+the barrier removed the retirement wait and left the guarded stores.
+The 11n dense projection source also matches acacfac4d.
+
+| Q8 tile | 11n VGPR / LDS KiB | 11o VGPR / LDS KiB | 11q VGPR / LDS KiB |
+| --- | ---: | ---: | ---: |
+| 256×128 8×1 Conv | 221 / 34 | 206 / 34 | 206 / 34 |
+| 256×128 8×1 Attention | 230 / 17 | 211 / 17 | 211 / 17 |
+| 256×128 8×1 Mix | 229 / 17 | 210 / 17 | 210 / 17 |
+| 256×128 4×2 FP32 or FP16 | 227 / 24 | 236 / 48 | 236 / 48 |
+
+All four are spill-free. Host F32 relative L2 is ≤0.000224 for the
+projection and Conv checks, including K32/K96 tails, and 0.000418 for
+ragged Mix. Reclaiming the traced lane-weight regression would save
+27–32 ms per prefill against
+11o. GPU speed and quality remain open.
+
+The 4×2 GDN and shared-down launches share one FP32 kernel. The K64
+instance reserves 49,152 B of LDS and the overlapping routed up/down
+instances reserve 16,640 B each. One of each exceeds 64 KiB by 256 B.
+An offline K32 control retaining cooperative wide strip loads compiled
+at 214 VGPR, 24,576 B LDS and no spills. In the largest saved GGUF pass,
+all 94 side-lane shared-down launches overlap routed up in both traces.
+Mean side duration was 1.307 → 5.023 ms, with routed-down overlap
+0 → 0.235 ms and routed-up overlap 1.307 → 4.785 ms. That establishes
+the loss of LDS co-residency and measures the concurrent symptom.
+The crossover by K requires a matched comparison with scheduling held
+fixed. The committed tile retains its existing panel rule.
+
 ### 11p fused decode HC up-row pairs (compile screen)
 
 The archived GGUF P16/N64 concurrent traces `gd-base` and `gd-cand`
