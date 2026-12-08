@@ -8543,3 +8543,16 @@ first inactive panel with a scalar bound (SALU per K32 56 → 30, VGPR pair/down
 1,413/1,409, tg 30.83/30.63 → 30.68/30.72 (noise). Quality vs base 1700ab736:
 mean top-20 KL GGUF 0.0020 (max 0.0172), c03 0.0020 (max 0.0126); long-prompt
 greedy 8/8; outputs coherent.
+
+### Dense projection ATT (GDN out, shared down, HC mix), base vs current
+
+ATT pp2048 GGUF (build/rocprof101/att2). Launch medians base → current:
+shared down K=640 1.16 → 1.12 ms; GDN out K=6144 1.65 → 2.00 (+21%); HC
+mix K=320 0.511 → 0.609 (+19%). GDN out: inner product (LDS+LGKM+WMMA)
+equal or better; current has 4 barriers per K64 vs 2 (+0.9k cycles of
+~11k per step), 24 loads vs 12, 40 64-bit address adds vs 4; per-block cost
++4%, the rest is 3 resident blocks giving an uneven last generation (the
+SIMD is saturated: 0.55M cycles per block at 2 or 3 resident). HC mix: K
+loop equal (61.5k vs 59.2k cycles/wave); the loss is MixEpilogue::Finish
+with 128 scalar global_load_d16 + waits per wave (epilogue 59.9k → 82.7k)
+vs base's 32 four-wide loads.
