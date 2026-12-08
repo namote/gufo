@@ -6,15 +6,22 @@
 
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
-#include "src/kernels/rocm/sync.hpp"
+#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::moe {
 
-using gemm::HalfFragment;
+using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
+using FloatFragment = float __attribute__((ext_vector_type(8)));
 
-// Paired waves share activation fragments across their gate and up columns.
-template<unsigned Rows, unsigned Tile, bool Full, unsigned Step, class Items,
-         class Output, class Weights>
+struct HalfItem {
+  int expert, first;
+  unsigned rows;
+};
+
+// All waves share the gathered activation panel. A paired wave places
+// gate and up in the lower and upper eight matrix columns, respectively,
+// so both projections consume the same activation fragment.
+template<unsigned Rows, class Items, class Output, class Weights>
 __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
                                                         unsigned channels,
                                                         unsigned k,
@@ -23,136 +30,109 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
   constexpr unsigned wave_cols = 16 / products, block_cols = 8 * wave_cols;
   constexpr unsigned panels = Rows / 16;
   constexpr unsigned blocks = Weights::kBlocks;
-  static_assert(Rows % 16 == 0 && (!Full || Rows == Tile) &&
-                (Step == 32 || Step == 64));
+  static_assert(Rows % 16 == 0 && products >= 1 && products <= 2);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned col =
       blockIdx.x * block_cols + wave * wave_cols + lane % wave_cols;
   const unsigned product = (lane % 16) / wave_cols;
   const unsigned first_half = lane / 16;
-  constexpr unsigned strips = 4, threads = 256, stages = Step / 32;
+  constexpr unsigned strips = 4, threads = 256;
   constexpr unsigned loads = (Rows * strips + threads - 1) / threads;
-  // Pad each LDS strip by two 16-byte bank groups.
-  __shared__ uint4 activation[stages][strips][Rows + 2];
+  // Each strip starts two 16-byte bank groups after the previous one.
+  // Eight writer lanes cover two rows by four strips. Readers of one strip
+  // cover consecutive rows, with the same addresses in both half-waves.
+  __shared__ uint4 activation[2][strips][Rows + 2];
+  // Carry the write slot across row tiles and items, including odd K32
+  // counts. Each barrier publishes this slot and retires reads of the other.
+  unsigned slot = 0;
 
-  for (unsigned i = blockIdx.y, end = items.Size(); i < end; i += gridDim.y) {
-    const auto item = items(i);
-    const unsigned full_rows = item.count / (Tile ? Tile : 1) * Tile;
-    const unsigned end_row = Full ? full_rows : item.count;
-    const unsigned begin = Full ? 0 : full_rows;
+  for (unsigned index = blockIdx.y, end = items.Size(); index < end;
+       index += gridDim.y) {
+    const auto item = items(index);
     const auto* weights = static_cast<const std::uint8_t*>(items.weights) +
                           item.expert * items.expert_stride;
     const auto* weight_row =
         load.Row(weights, min(col, channels - 1), k, product);
-    for (unsigned row0 = begin; row0 < end_row; row0 += Rows) {
-      const unsigned count = Full ? Rows : min(Rows, end_row - row0);
+    for (unsigned row0 = 0; row0 < item.rows; row0 += Rows) {
+      const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
       const unsigned first = item.first + row0;
-      const _Float16* source[loads];
-      bool valid[loads];
-      uint4 next_a[stages][loads];
+      const _Float16* source[loads]{};
+      uint4 next_a[loads];
 #pragma unroll
       for (unsigned i = 0; i < loads; ++i) {
         const unsigned strip = tid + i * threads, row = strip / strips;
-        const int index =
-            (Full && Rows % (threads / strips) == 0) || row < count
-                ? items.map.gather[first + row]
-                : -1;
-        valid[i] = index >= 0;
-        source[i] =
-            items.input + std::size_t(max(index, 0)) * k + strip % strips * 8;
+        if (row < count) {
+          const int index = items.input_index ? items.input_index[first + row]
+                                              : int(first + row);
+          if (index >= 0)
+            source[i] =
+                items.input + std::size_t(index) * k + strip % strips * 8;
+        }
       }
-      const auto fetch_panel = [&](unsigned block) {
-#pragma unroll
-        for (unsigned j = 0; j < stages; ++j)
-#pragma unroll
-          for (unsigned i = 0; i < loads; ++i) {
-            uint4 value{};
-            if (Full || valid[i])
-              __builtin_memcpy(&value, source[i] + (block + j) * 32,
-                               sizeof(value));
-            next_a[j][i] = value;
-          }
+      const auto fetch_activation = [&](const _Float16* src, unsigned block) {
+        uint4 value{};
+        if (src)
+          __builtin_memcpy(&value, src + block * 32, sizeof(value));
+        return value;
       };
-      constexpr unsigned group_blocks = blocks < stages ? stages : blocks;
-      decltype(load.Fetch(weight_row, 0,
-                          first_half)) next_w[group_blocks / blocks];
-      const auto fetch_weights = [&](unsigned group) {
 #pragma unroll
-        for (unsigned j = 0; j < group_blocks / blocks; ++j)
-          next_w[j] = load.Fetch(
-              weight_row, group * (group_blocks / blocks) + j, first_half);
-      };
-      fetch_panel(0);
-      fetch_weights(0);
-      gemm::Fragment sums[panels]{};
-      const unsigned groups = k / (32 * group_blocks);
+      for (unsigned i = 0; i < loads; ++i)
+        next_a[i] = fetch_activation(source[i], 0);
+      auto next_w = load.Fetch(weight_row, 0, first_half);
+      FloatFragment sums[panels]{};
+      const unsigned groups = k / (32 * blocks);
       for (unsigned group = 0; group < groups; ++group) {
 #pragma unroll
-        for (unsigned step = 0; step < group_blocks; step += stages) {
+        for (unsigned step = 0; step < blocks; ++step, slot ^= 1) {
 #pragma unroll
           for (unsigned i = 0; i < loads; ++i) {
             const unsigned strip = tid + i * threads, row = strip / strips;
-            if ((Full && Rows % (threads / strips) == 0) ||
-                row < live_panels * 16)
-#pragma unroll
-              for (unsigned j = 0; j < stages; ++j)
-                activation[j][strip % strips][row] =
-                    valid[i] ? next_a[j][i] : uint4{};
+            if (row < live_panels * 16)
+              activation[slot][strip % strips][row] = next_a[i];
           }
-          SyncLds();
-          const bool more = group + 1 < groups;
-          if (step + stages < group_blocks || more)
-            fetch_panel(group * group_blocks + step + stages);
+          // The two half-waves load different halves of each column, then
+          // exchange them so each K16 contribution enters the same F32 chain.
+          using Bits = unsigned __attribute__((ext_vector_type(8)));
+          const HalfFragment own = load.Decode(next_w, step, first_half);
+          const Bits bits = __builtin_bit_cast(Bits, own);
+          Bits other;
+#pragma unroll
+          for (unsigned i = 0; i < 8; ++i)
+            other[i] = XorLane(bits[i], 16);
+          __syncthreads();
+          if (step == blocks - 1 && group + 1 < groups)
+            next_w = load.Fetch(weight_row, group + 1, first_half);
+          if (step < blocks - 1 || group + 1 < groups) {
+#pragma unroll
+            for (unsigned i = 0; i < loads; ++i)
+              next_a[i] =
+                  fetch_activation(source[i], group * blocks + step + 1);
+          }
           __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-          for (unsigned j = 0; j < stages; ++j) {
-            using Bits = unsigned __attribute__((ext_vector_type(8)));
-            const unsigned block = step + j;
-            const Bits own = __builtin_bit_cast(
-                Bits, load.Decode(next_w[block / blocks], block % blocks,
-                                  first_half));
-            Bits other;
+          for (unsigned h = 0; h < 2; ++h) {
+            const auto w = __builtin_bit_cast(HalfFragment,
+                                              first_half == h ? bits : other);
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-              other[i] = XorLane(own[i], 16);
-#pragma unroll
-            for (unsigned h = 0; h < 2; ++h) {
-              const auto w = __builtin_bit_cast(HalfFragment,
-                                                first_half == h ? own : other);
-#pragma unroll
-              for (unsigned t = 0; t < panels; ++t) {
-                if (t < live_panels) {
-                  const unsigned input = t * 16 + lane % 16;
-                  const uint4 x[2]{activation[j][2 * h][input],
-                                   activation[j][2 * h + 1][input]};
-                  sums[t] = gemm::Accumulate<false>(
-                      __builtin_bit_cast(HalfFragment, x), w, sums[t]);
-                }
-                // Consume two panels before issuing the next pair of LDS reads.
-                if (Full && t % 2 == 1)
-                  asm volatile("" : "+v"(sums[t - 1]), "+v"(sums[t])::"memory");
+            for (unsigned t = 0; t < panels; ++t)
+              if (t < live_panels) {
+                const unsigned input = t * 16 + lane % 16;
+                const uint4 x[2]{activation[slot][2 * h][input],
+                                 activation[slot][2 * h + 1][input]};
+                sums[t] = gemm::Accumulate<false>(
+                    __builtin_bit_cast(HalfFragment, x), w, sums[t]);
               }
-              __builtin_amdgcn_sched_barrier(0);
-            }
+            __builtin_amdgcn_sched_barrier(0);
           }
-          if (step + stages == group_blocks && more)
-            fetch_weights(group + 1);
-#if defined(__HIP_DEVICE_COMPILE__)
-          // Wait for the next gathered vectors together.
-          using Panel =
-              unsigned __attribute__((ext_vector_type(4 * stages * loads)));
-          asm volatile("" ::"v"(__builtin_bit_cast(Panel, next_a)) : "memory");
-#endif
-          SyncLds();
         }
       }
-      // Reuse the activation panel. Wider output tiles fit in row slabs.
+      // Reuse both activation slots. Wider output tiles fit in row slabs.
       const auto store = [&]<class Value, class Staged>() {
         constexpr unsigned width = sizeof(uint4) / sizeof(Value);
         constexpr unsigned chunks = block_cols / width;
-        constexpr unsigned slab_rows = stages * strips * Rows * sizeof(uint4) /
-                                       (block_cols * sizeof(Staged));
+        constexpr unsigned slab_rows =
+            2 * strips * Rows * sizeof(uint4) / (block_cols * sizeof(Staged));
         static_assert(slab_rows % 2 == 0 && Rows % slab_rows == 0);
         auto* stage = reinterpret_cast<unsigned char*>(&activation);
         const unsigned col0 = blockIdx.x * block_cols;
