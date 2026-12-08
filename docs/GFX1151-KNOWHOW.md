@@ -8579,3 +8579,11 @@ reference has relative L2 0.000418 at 133 tokens, 96 channels and K=320,
 including FP16 rounding and Q8 code, scale and guard checks. The estimated
 GGUF pp2048 gain is 7 ms against 823d2f677. Device quality and net speed
 are pending.
+
+### K64 cooperative Q8 panels and vector mix epilogue (fd2ca78f3, e2f04bf57): kept
+
+Bench alternating with 11n: GGUF pp2048 1,862/1,850 → 1,875/1,871
+(+0.9%), tg128 equal; EXL3 c03 pp 1,412/1,410 → 1,411/1,408 (noise), tg
+equal. 256×128 4×2 FP16 tile VGPR 227 → 236, LDS 24 → 48 KB; 8×1 Conv/
+Attention/Mix VGPR 221–230 → 206–211. Quality vs base: mean top-20 KL GGUF
+0.0020, c03 0.0017; long-prompt greedy 8/8; outputs coherent.
