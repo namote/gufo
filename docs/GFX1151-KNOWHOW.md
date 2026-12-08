@@ -8740,3 +8740,13 @@ EXL3 c03 tg128 30.81/30.79 → 31.01/30.96 (+0.6%); pp2048 GGUF 1,882/1,876
 shared down 4×2 160×1 stays 5.0 ms (11n 1.3): its 48 KiB K64 tile cannot
 co-reside with the routed kernel, which eats the main-lane gain. Quality vs
 base: mean top-20 KL GGUF 0.0024, c03 0.0020; long-prompt greedy 8/8.
+
+### Panel count by tile footprint (603875fbd): rejected, side lane was not critical
+
+K32 for the K=640 shared down, K64 for the K=6144 GDN out: side-lane shared
+down 5.01 → 0.80 ms (better than 11n's 1.31), routed down 3.36 → 3.33, but
+main lane 2,399 → 2,402 ms and span 2,585 → 2,598 ms (concurrent trace
+cs-cand vs cq-cand). Bench alternating with 11q: GGUF pp2048 1,882/1,873 →
+1,873/1,871, tg 31.14/31.20 → 31.05/31.10; c03 pp 1,411/1,410 → 1,409/1,409.
+The side lane finishes inside the main lane's routed window either way, so
+its duration does not set the wall. Reverted.
