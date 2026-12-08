@@ -22,11 +22,9 @@ struct TileRaster {
   __host__ __device__ constexpr uint2 Get(unsigned index) const {
     if (tokens == 1)
       return {index, 0};
-    const unsigned span = group_rows * tokens;
-    const unsigned group = index / span;
-    const unsigned first = group * group_rows;
+    const unsigned first = index / (group_rows * tokens) * group_rows;
     const unsigned width = std::min(group_rows, rows - first);
-    const unsigned offset = index - group * span;
+    const unsigned offset = index - first * tokens;
     return {first + offset % width, offset / width};
   }
 };
@@ -41,8 +39,7 @@ __device__ __forceinline__ std::uint16_t MatrixBits(T x) {
     return __builtin_bit_cast(std::uint16_t, x);
   else if constexpr (BF16)
     return __builtin_bit_cast(std::uint16_t, hip_bfloat16(float(x)));
-  else
-    return __builtin_bit_cast(std::uint16_t, _Float16(float(x)));
+  return __builtin_bit_cast(std::uint16_t, _Float16(float(x)));
 }
 
 template<bool BF16>
@@ -97,10 +94,9 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
 }
 
 // A weight panel serves all token waves and residual activation planes.
-// Native BF16 uses a fresh partial every K64 to avoid the bias of a long
-// WMMA accumulator chain.
+// Native BF16 starts a fresh partial every K64 to limit WMMA accumulation bias.
 template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
-         int Terms = 1, class Map>
+         int Terms = 1, class Map, unsigned PanelCount = 2>
 __global__ __launch_bounds__(32 * RowWaves *
                              TokenWaves) void TiledGemm(Map map, unsigned k,
                                                         TileRaster raster) {
@@ -122,7 +118,8 @@ __global__ __launch_bounds__(32 * RowWaves *
   constexpr bool packed = raw_weights && !BF16 && Terms == 1;
   constexpr bool wide = packed && Rows >= lanes;
   constexpr bool lane_weights = packed && nr == 2 && TokenWaves == 1;
-  constexpr unsigned panels = wide || (lane_weights && Rows >= Tokens) ? 2 : 1;
+  constexpr unsigned panels =
+      wide || (lane_weights && Rows >= Tokens) ? PanelCount : 1;
   constexpr unsigned pitch = 32, weight_strips = wide ? 1 : 4,
                      activation_strips = wide && !lane_weights ? 2 : 4;
   struct NoWeightPanel {};
@@ -131,15 +128,13 @@ __global__ __launch_bounds__(32 * RowWaves *
         lane_weights, NoWeightPanel, std::uint16_t[panels][Rows][pitch]> w;
     std::uint16_t a[panels][Tokens][pitch];
   };
-  constexpr std::size_t result_bytes = []() -> std::size_t {
-    if constexpr (stage) {
-      static_assert(Tile::kStorePitch >= Rows);
-      return sizeof(float) * stage * Tile::kStorePitch;
-    }
-    return 0;
+  constexpr std::size_t storage_bytes = [] {
+    if constexpr (stage)
+      return std::max(sizeof(Panels),
+                      sizeof(float) * stage * Tile::kStorePitch);
+    return sizeof(Panels);
   }();
-  alignas(16) __shared__ unsigned char
-      storage[result_bytes > sizeof(Panels) ? result_bytes : sizeof(Panels)];
+  alignas(16) __shared__ unsigned char storage[storage_bytes];
   auto& [w, a] = *reinterpret_cast<Panels*>(storage);
   const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const unsigned wr = (wave % RowWaves) * nr * 16,
@@ -301,7 +296,8 @@ __global__ __launch_bounds__(32 * RowWaves *
       }
   }
   if constexpr (stage) {
-    static_assert(stage % 16 == 0 && Tokens % stage == 0);
+    static_assert(stage % 16 == 0 && Tokens % stage == 0 &&
+                  Tile::kStorePitch >= Rows);
     // The contraction's last barrier retires the input panels. Reuse those
     // LDS bytes for groups of full projected rows.
     auto* result = reinterpret_cast<float*>(storage);
@@ -330,27 +326,6 @@ __global__ __launch_bounds__(32 * RowWaves *
   }
 }
 
-template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
-         int Terms = 1, class Map>
-void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
-                    std::size_t activation_row_bytes, hipStream_t stream,
-                    unsigned batches = 1) {
-  if (!map.rows || !map.tokens || !batches)
-    return;
-  const unsigned rows = (map.rows - 1) / Rows + 1;
-  const unsigned tokens = (map.tokens - 1) / Tokens + 1;
-  const std::size_t activation = Tokens * Terms * activation_row_bytes;
-  const std::size_t weights = Rows * weight_row_bytes;
-  const auto fit = weights && activation < kGfx1151L2Budget
-                       ? (kGfx1151L2Budget - activation) / weights
-                       : 0;
-  const TileRaster raster{rows, tokens,
-                          unsigned(std::clamp<std::size_t>(fit, 1, rows))};
-  TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms>
-      <<<dim3(rows * tokens, 1, batches), 32 * RowWaves * TokenWaves, 0,
-         stream>>>(map, k, raster);
-}
-
 template<class T>
 struct LinearOutput {
   T* y;
@@ -368,6 +343,35 @@ struct LinearOutput {
     }
   }
 };
+
+template<bool BF16, int Rows, int Tokens, int RowWaves, int TokenWaves,
+         int Terms = 1, class Map>
+void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
+                    std::size_t activation_row_bytes, hipStream_t stream,
+                    unsigned batches = 1) {
+  if (!map.rows || !map.tokens || !batches)
+    return;
+  const unsigned rows = (map.rows - 1) / Rows + 1;
+  const unsigned tokens = (map.tokens - 1) / Tokens + 1;
+  const std::size_t activation = Tokens * Terms * activation_row_bytes;
+  const std::size_t weights = Rows * weight_row_bytes;
+  const auto fit = weights && activation < kGfx1151L2Budget
+                       ? (kGfx1151L2Budget - activation) / weights
+                       : 0;
+  const TileRaster raster{rows, tokens,
+                          unsigned(std::clamp<std::size_t>(fit, 1, rows))};
+  // K640 fits L2; K6144 exceeds it. K32 + routed uses 40.25 of 64 KiB LDS.
+  constexpr unsigned lanes = 32 * RowWaves * TokenWaves;
+  constexpr bool compact = !BF16 && Terms == 1 && TokenWaves > 1 &&
+                           Rows >= lanes && requires { requires Map::kQ8Fp32; };
+  constexpr unsigned fit_panels = compact ? 1 : 2;
+  const auto kernel =
+      fit ? TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms, Map,
+                      fit_panels>
+          : TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms, Map>;
+  hipLaunchKernelGGL(kernel, dim3(rows * tokens, 1, batches), dim3(lanes), 0,
+                     stream, map, k, raster);
+}
 
 template<bool BF16, class W, class X, class Output = LinearOutput<float>>
 struct LinearTile {
@@ -395,13 +399,12 @@ struct LinearTile {
       uint4 bits;
       __builtin_memcpy(&bits, p, sizeof(bits));
       return bits;
-    } else {
-      std::uint16_t bits[8];
-#pragma unroll
-      for (unsigned i = 0; i < 8; ++i)
-        bits[i] = MatrixBits<BF16>(p[i]);
-      return __builtin_bit_cast(uint4, bits);
     }
+    std::uint16_t bits[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+      bits[i] = MatrixBits<BF16>(p[i]);
+    return __builtin_bit_cast(uint4, bits);
   }
   __device__ uint4 Weight8(unsigned row, unsigned c) const {
     return Strip(w + size_t(row) * ldw + c);
@@ -416,16 +419,18 @@ struct LinearTile {
 
 // Wide prompts amortize K-panel fetches across 128 tokens. A small
 // output needs narrower workgroups to expose enough independent tiles.
-template<class Launch>
+template<bool BF16 = false, class Launch>
 void DispatchHalfPrefill(unsigned tokens, unsigned rows, Launch launch) {
   if (tokens <= 32 || rows < 64)
     launch.template operator()<64, 32, 4, 2>();
-  else if (tokens < 96)
+  else if (BF16 || tokens < 96)
     launch.template operator()<128, 64, 4, 2>();
-  else if (rows <= 512)
-    launch.template operator()<64, 128, 2, 4>();
-  else
-    launch.template operator()<256, 128, 4, 2>();
+  else if constexpr (!BF16) {
+    if (rows <= 512)
+      launch.template operator()<64, 128, 2, 4>();
+    else
+      launch.template operator()<256, 128, 4, 2>();
+  }
 }
 
 template<bool BF16, class W, class X>
@@ -438,12 +443,6 @@ void LaunchTiled(const W* w, const X* x, float* y, unsigned tokens,
         LaunchTileGemm<BF16, Rows, Tokens, RowWaves, TokenWaves>(
             map, k, sizeof(W) * k, sizeof(X) * k, stream);
       };
-  if constexpr (!BF16) {
-    DispatchHalfPrefill(tokens, rows, launch);
-  } else if (tokens <= 32 || rows < 64) {
-    launch.template operator()<64, 32, 4, 2>();
-  } else {
-    launch.template operator()<128, 64, 4, 2>();
-  }
+  DispatchHalfPrefill<BF16>(tokens, rows, launch);
 }
 }  // namespace gufo::hip::gemm
