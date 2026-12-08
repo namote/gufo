@@ -44,41 +44,47 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   return dot;
 }
 
-// A wave streams one Q8_0 row against several Q8_1 inputs. Two lanes
-// own a K32 block and each reads a contiguous strip of sixteen codes.
-template<unsigned Tokens>
+// Two lanes own a K32 block and share each Q8_1 strip across the output rows.
+template<unsigned Rows = 1, unsigned Count>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
-    unsigned active, unsigned blocks, float (&sums)[Tokens],
+    unsigned active, unsigned blocks, float (&sums)[Count],
     const PackedWeight* prefetched = nullptr) {
+  static_assert(Count % Rows == 0);
+  constexpr unsigned Tokens = Count / Rows;
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
 #pragma unroll
-  for (unsigned t = 0; t < Tokens; ++t)
-    sums[t] = 0;
-  const auto accumulate = [&](unsigned b, const PackedWeight& weight) {
+  for (auto& sum : sums)
+    sum = 0;
+  const auto accumulate = [&](unsigned b, const PackedWeight* ahead) {
+    PackedWeight w[Rows];
 #pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t) {
-      if (t >= active)
-        break;
+    for (unsigned r = 0; r < Rows; ++r)
+      w[r] =
+          ahead ? ahead[r] : FetchPackedWeight(weights[r * blocks + b], half);
+#pragma unroll
+    for (unsigned t = 0; t < Tokens && t < active; ++t) {
       const auto q = input.Codes(0, first + t, b, 0, half);
       const float dx = input.Scale(0, first + t, b, 0, 0);
-      sums[t] += (__half2float(__ushort_as_half(weight.scale_bits)) * dx) *
-                 PackedDot16(weight.codes, q);
+#pragma unroll
+      for (unsigned r = 0; r < Rows; ++r)
+        sums[r * Tokens + t] +=
+            (__half2float(__ushort_as_half(w[r].scale_bits)) * dx) *
+            PackedDot16(w[r].codes, q);
     }
   };
   unsigned b = lane / 2;
   if (prefetched && b < blocks)
-    accumulate(b, *prefetched);
-#pragma clang loop unroll_count(Tokens == 1 ? 2 : 1)
+    accumulate(b, prefetched);
+#pragma clang loop unroll_count(Tokens == 1 && Rows == 1 ? 2 : 1)
   for (b += prefetched ? 16 : 0; b < blocks; b += 16)
-    accumulate(b, FetchPackedWeight(weights[b], half));
+    accumulate(b, nullptr);
 #pragma unroll
-  for (unsigned t = 0; t < Tokens; ++t) {
-    if (t >= active)
-      break;
-    for (int d = 16; d; d /= 2)
-      sums[t] += XorLane(sums[t], d);
-  }
+  for (unsigned t = 0; t < Tokens && t < active; ++t)
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r)
+      for (int d = 16; d; d /= 2)
+        sums[r * Tokens + t] += XorLane(sums[r * Tokens + t], d);
 }
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };

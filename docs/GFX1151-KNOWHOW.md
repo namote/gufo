@@ -8599,3 +8599,49 @@ down 160×1 1.33 → 5.03 ms (48 KiB LDS, now runs into routed down). EXL3 c03
 +24.7 ms: output projection HalfPrefillGemm 8×10 1.777 → 2.025 (+11.5, same
 template and grid), ActivateExpertRows vs RestoreActivateScaleBuckets +6.5,
 wide in-proj/QKV +4.9, GDN +3.5, router −3.3.
+
+### 11p fused decode HC up-row pairs (compile screen)
+
+The archived GGUF P16/N64 concurrent traces `gd-base` and `gd-cand`
+report 41.1 → 47.8 µs per steady-state HC launch, about 0.64 ms/token
+across 96 launches. The one-token ISA matches the linked `1700ab736` and
+`gufo-11o` trace binaries. The base is the Flash-Next mixer in
+`hc.hip.cpp`. Each down-loop iteration stages four strips of eight K32
+blocks and the up-row loop reuses its low-rank input. Shared decode uses
+two lanes per K32 block and reloads low-rank input in each up-row dot.
+The singleton already folds the MoE ticket and padded rank mirror
+quotients. Stream, wave and block factors use shifts or masks.
+
+Pinned ROCm 10.1 Clang 24, gfx1151. Static sites by source attribution,
+including the entire out-of-line combine function. Some compiler-generated
+instructions lack phase attribution and are included in the total.
+
+| Singleton | `1700ab736` | `gufo-11o` | Two-row candidate |
+| --- | ---: | ---: | ---: |
+| Combine instructions | 1,388 | 1,865 | 1,866 |
+| Down instructions | 122 | 198 | 195 |
+| Up/mix instructions | 1,253 | 1,863 | 840 |
+| Up/mix LDS instructions | 24 | 111 | 15 |
+| Total instructions | 3,961 | 4,390 | 3,385 |
+| VGPR / SGPR | 157 / 78 | 117 / 83 | 117 / 72 |
+| Eight-token VGPR / SGPR | 159 / 86 | 151 / 81 | 143 / 73 |
+
+The shared packed dot uses each input strip for two up rows in the
+same iteration. Two weight rows prefetch ahead of the down wait, down
+from eight for the singleton. This reduces weight lookahead. A trial
+using the larger 8/4-row groups reached 205 VGPR at eight tokens and
+3,836 singleton instructions. Inlining combine added 10 singleton and
+20 eight-token SGPRs relative to the scalar-ticket trial. That trial
+took 4,397 singleton instructions. Scalar tickets and token-fast MoE
+indexing remove the runtime part divisor at multi-token widths.
+The padded rank mirror keeps its multi-token quotient. Four packed
+GGML/W8A8 RowGemm instances have incidental scheduling differences with
+equal instruction, load, wait and register counts. The singleton HC
+builds have zero spills and scratch.
+
+The CPU packed dot matches independent F32 across 3,392 cases covering
+token widths 1–8, 1–212 K32 blocks, padded input strides, inactive tokens
+and lanes, and early and ordinary weight loads. The working estimate is
+a gain of 1 µs/launch against `gufo-11o`, with zero quality loss accepted.
+Device timing, operator quality and net gain against `1700ab736` are
+pending the combined pass.

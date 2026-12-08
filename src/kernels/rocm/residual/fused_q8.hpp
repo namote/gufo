@@ -12,7 +12,6 @@ using w8a8::Q8_1Block;
 static_assert(sizeof(Q8_1Block) == kPackedRankBytes);
 constexpr unsigned kFusedMaxTokens =
     kFusedWaves;  // one epilogue wave per token
-constexpr unsigned kFusedMoeSlots = kHcMixFusedMoeSlots;
 
 struct HcFusedState {
   unsigned taken[5];  ///< items taken: combine rows, down tiles, mix units,
@@ -23,7 +22,7 @@ struct HcFusedState {
   unsigned parts[kRegisterChunks];
 };
 
-/// The next item of a phase, for the whole block.
+/// Broadcast the block's next item as a scalar within each wave.
 __device__ __forceinline__ unsigned FusedTake(unsigned* counter,
                                               unsigned* item) {
   __syncthreads();  // readers of the previous item
@@ -31,7 +30,7 @@ __device__ __forceinline__ unsigned FusedTake(unsigned* counter,
     *item = atomicAdd(counter, 1u);
   }
   __syncthreads();
-  return *item;
+  return __builtin_amdgcn_readfirstlane(*item);
 }
 
 template<int kTokens>
@@ -63,8 +62,8 @@ __launch_bounds__(kThreads) __global__
   if (a.moe_out != nullptr) {
     for (unsigned e;
          (e = FusedTake(&st->taken[4], &item)) < kTokens * kFusedParts;) {
-      const std::uint32_t t = e / kFusedParts;
-      const std::uint32_t i = (e % kFusedParts) * kThreads + threadIdx.x;
+      const std::uint32_t t = e % kTokens;
+      const std::uint32_t i = (e / kTokens) * kThreads + threadIdx.x;
       const std::uint32_t k = a.moe_k;
       const float* rows = a.moe_out + std::size_t{t} * k * hidden + i;
       float acc[1];
@@ -114,7 +113,7 @@ __launch_bounds__(kThreads) __global__
     FusedWait(&st->done[0], kRows);
     // Start the up reads while the down phase produces their activations.
     const unsigned b = unsigned(lane) / 2;
-    q8::PackedWeight first[kTokens <= 4 ? 8 : 4]{};
+    q8::PackedWeight first[2]{};
     if (b < rank_blocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
@@ -158,21 +157,16 @@ __launch_bounds__(kThreads) __global__
       lo_ready = true;
     }
     const q8::PackedInput low{lo_s, rank_blocks};
-    const auto mix_row = [&](unsigned r, q8::PackedWeight* prefetched) {
-      if (prefetched)
-        asm volatile("" : "+v"(prefetched->scale_bits));
-      float sums[kTokens];
-      q8::PackedRowDot(rows + r * rank_blocks, low, 0, kTokens, rank_blocks,
-                       sums, prefetched);
+    for (unsigned r = 0; r < 16; r += std::size(first)) {
+      float sums[std::size(first) * kTokens];
+      q8::PackedRowDot<std::size(first)>(rows + r * rank_blocks, low, 0,
+                                         kTokens, rank_blocks, sums,
+                                         r == 0 ? first : nullptr);
       if (!lane)
-        for (int t = 0; t < kTokens; ++t)
-          gate_s[t][s][e0 + r] = sums[t];
-    };
-#pragma unroll
-    for (unsigned r = 0; r < std::size(first); ++r)
-      mix_row(r, &first[r]);
-    for (unsigned r = std::size(first); r < 16; ++r)
-      mix_row(r, nullptr);
+        for (unsigned j = 0; j < std::size(first); ++j)
+          for (int t = 0; t < kTokens; ++t)
+            gate_s[t][s][e0 + r + j] = sums[j * kTokens + t];
+    }
     __syncthreads();
     if (wave < kTokens) {
       const std::uint32_t t = wave;
