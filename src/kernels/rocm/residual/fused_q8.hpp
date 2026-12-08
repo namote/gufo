@@ -89,6 +89,8 @@ __launch_bounds__(kThreads) __global__
   }
 
   namespace q8 = ::gufo::hip::w8a8;
+  constexpr unsigned token_lanes = q8::kPackedTokenLanes<kTokens>;
+  const unsigned token = lane / token_lanes;
   for (unsigned tile;
        (tile = FusedTake(&st->taken[1], &item)) < kFusedDownTiles;) {
     FusedWait(&st->done[0], kRows);
@@ -96,13 +98,12 @@ __launch_bounds__(kThreads) __global__
         __builtin_amdgcn_readfirstlane(tile * kFusedWaves + wave);
     const q8::PackedInput input{static_cast<const Q8_1Block*>(a.xn_q8),
                                 kFusedDimBlocks};
-    float sums[kTokens];
+    float sums[1];
     // Each residual chunk supplies a full pair of wave strips.
-    q8::PackedRowDot<1, true>(down + row * kFusedDimBlocks, input, 0, kTokens,
-                              kFusedDimBlocks, sums);
-    if (!lane)
-      for (int t = 0; t < kTokens; ++t)
-        down_scratch[t * rank + row] = sums[t];
+    q8::PackedRowDot<kTokens, 1, true>(down + row * kFusedDimBlocks, input, 0,
+                                       kTokens, kFusedDimBlocks, sums);
+    if (lane % token_lanes == 0 && token < kTokens)
+      down_scratch[token * rank + row] = sums[0];
     FusedDone(&st->done[1]);
   }
 
@@ -160,14 +161,12 @@ __launch_bounds__(kThreads) __global__
     }
     const q8::PackedInput low{lo_s, rank_blocks};
     for (unsigned r = 0; r < 16; r += std::size(first)) {
-      float sums[std::size(first) * kTokens];
-      q8::PackedRowDot<std::size(first)>(rows + r * rank_blocks, low, 0,
-                                         kTokens, rank_blocks, sums,
-                                         r == 0 ? first : nullptr);
-      if (!lane)
+      float sums[std::size(first)];
+      q8::PackedRowDot<kTokens>(rows + r * rank_blocks, low, 0, kTokens,
+                                rank_blocks, sums, r == 0 ? first : nullptr);
+      if (lane % token_lanes == 0 && token < kTokens)
         for (unsigned j = 0; j < std::size(first); ++j)
-          for (int t = 0; t < kTokens; ++t)
-            gate_s[t][s][e0 + r + j] = sums[j * kTokens + t];
+          gate_s[token][s][e0 + r + j] = sums[j];
     }
     __syncthreads();
     if (wave < kTokens) {

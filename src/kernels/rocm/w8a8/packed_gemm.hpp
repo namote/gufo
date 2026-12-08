@@ -1,4 +1,6 @@
 #pragma once
+#include <bit>
+
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
@@ -26,12 +28,12 @@ struct PackedInput {
 
 struct PackedWeight {
   Words codes;
-  std::uint32_t scale_bits;
+  float scale;
 };
 
 __device__ __forceinline__ PackedWeight
 FetchPackedWeight(const Q8_0Block& block, unsigned half) {
-  PackedWeight weight{{}, __half_as_ushort(block.d)};
+  PackedWeight weight{{}, __half2float(block.d)};
   __builtin_memcpy(&weight.codes, block.qs + half * 16, sizeof(Words));
   return weight;
 }
@@ -44,25 +46,28 @@ __device__ __forceinline__ int PackedDot16(Words w, Words x) {
   return dot;
 }
 
-// Two lanes own a K32 block and share each Q8_1 strip across output rows.
-// WholeStrips requires a complete strip group at each step and no prefetch.
-template<unsigned Rows = 1, bool WholeStrips = false, unsigned Count>
+template<unsigned Tokens>
+inline constexpr unsigned kPackedTokenLanes = 32 / std::bit_ceil(Tokens);
+
+// Two lanes own a K32 block. Each token's sum ends in its contiguous lane
+// group, with the same wave butterfly order and one writer per token.
+template<unsigned Tokens, unsigned Rows = 1, bool WholeStrips = false>
 __device__ __forceinline__ void PackedRowDot(
     const Q8_0Block* weights, PackedInput input, unsigned first,
-    unsigned active, unsigned blocks, float (&sums)[Count],
-    const PackedWeight* prefetched = nullptr) {
-  static_assert(Count % Rows == 0);
-  constexpr unsigned Tokens = Count / Rows;
+    unsigned active, unsigned blocks, float (&result)[Rows],
+    const PackedWeight* prefetched = nullptr,
+    const Q8_0Block* paired = nullptr) {
+  static_assert(Tokens > 0 && Tokens <= 32);
+  constexpr unsigned lanes = kPackedTokenLanes<Tokens>;
   const unsigned lane = threadIdx.x % 32, half = lane % 2;
-#pragma unroll
-  for (auto& sum : sums)
-    sum = 0;
+  float sums[Rows][std::bit_ceil(Tokens)]{};
   const auto accumulate = [&](unsigned b, const PackedWeight* ahead) {
     PackedWeight w[Rows];
 #pragma unroll
-    for (unsigned r = 0; r < Rows; ++r)
-      w[r] =
-          ahead ? ahead[r] : FetchPackedWeight(weights[r * blocks + b], half);
+    for (unsigned r = 0; r < Rows; ++r) {
+      const auto* row = r == 1 && paired ? paired : weights + r * blocks;
+      w[r] = ahead ? ahead[r] : FetchPackedWeight(row[b], half);
+    }
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) {
       if (t >= active)
@@ -71,9 +76,7 @@ __device__ __forceinline__ void PackedRowDot(
       const float dx = input.Scale(0, first + t, b, 0, 0);
 #pragma unroll
       for (unsigned r = 0; r < Rows; ++r)
-        sums[r * Tokens + t] +=
-            (__half2float(__ushort_as_half(w[r].scale_bits)) * dx) *
-            PackedDot16(w[r].codes, q);
+        sums[r][t] += (w[r].scale * dx) * PackedDot16(w[r].codes, q);
     }
   };
   constexpr unsigned kStep = 16, kGroup = WholeStrips && Tokens == 1 ? 2 : 1;
@@ -90,11 +93,23 @@ __device__ __forceinline__ void PackedRowDot(
     for (unsigned j = 0; j < kGroup; ++j)
       accumulate(b + j * kStep, nullptr);
 #pragma unroll
-  for (unsigned t = 0; t < Tokens; ++t)
-    if (t < active)
+  for (unsigned r = 0; r < Rows; ++r) {
 #pragma unroll
-      for (unsigned r = 0; r < Rows; ++r)
-        sums[r * Tokens + t] = WaveSum(sums[r * Tokens + t]);
+    for (unsigned d = 16; d; d >>= 1) {
+      if (d < lanes) {
+        sums[r][0] += XorLane(sums[r][0], d);
+      } else {
+        const unsigned middle = d / lanes;
+#pragma unroll
+        for (unsigned t = 0; t < middle; ++t) {
+          const float low = sums[r][t], high = sums[r][t + middle];
+          sums[r][t] =
+              (lane & d ? high : low) + XorLane(lane & d ? low : high, d);
+        }
+      }
+    }
+    result[r] = sums[r][0];
+  }
 }
 
 enum class PackedOutput { kPlain, kSwiGlu, kSiluQ8 };
@@ -114,26 +129,22 @@ struct PackedProjection {
   template<unsigned Tokens>
   __device__ void Project(unsigned row, unsigned first, unsigned count,
                           unsigned blocks, float* group = nullptr) const {
-    float value[Tokens], gate_value[Tokens];
+    const unsigned lane = threadIdx.x % 32,
+                   t = lane / kPackedTokenLanes<Tokens>;
+    float dots[Output == PackedOutput::kSwiGlu ? 2 : 1];
     const auto offset = std::size_t{row} * blocks;
-    PackedRowDot(weights + offset, input, first, count, blocks, value);
-    if constexpr (Output == PackedOutput::kSwiGlu)
-      PackedRowDot(gate + offset, input, first, count, blocks, gate_value);
-    if (threadIdx.x % 32 != 0)
+    PackedRowDot<Tokens>(weights + offset, input, first, count, blocks, dots,
+                         nullptr, gate ? gate + offset : nullptr);
+    if (lane % kPackedTokenLanes<Tokens> || t >= count)
       return;
-#pragma unroll
-    for (unsigned t = 0; t < Tokens; ++t) {
-      if (t >= count)
-        break;
-      float v = value[t];
-      if constexpr (Output == PackedOutput::kSwiGlu)
-        v *= activation::GatedValue<true>(gate_value[t], gate_value[t]);
-      if constexpr (Output == PackedOutput::kSiluQ8) {
-        v = activation::GatedValue<true>(scale * v, scale * v);
-        group[t * 32 + row % 32] = v;
-      }
-      out[std::size_t{first + t} * rows + row] = v;
+    float v = dots[0];
+    if constexpr (Output == PackedOutput::kSwiGlu)
+      v *= activation::GatedValue<true>(dots[1], dots[1]);
+    if constexpr (Output == PackedOutput::kSiluQ8) {
+      v = activation::GatedValue<true>(scale * v, scale * v);
+      group[t * 32 + row % 32] = v;
     }
+    out[std::size_t{first + t} * rows + row] = v;
   }
 
   template<unsigned Tokens>

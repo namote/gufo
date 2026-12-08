@@ -8991,3 +8991,23 @@ submits have no explicit intervening host synchronization in MtpHead.
 The argmax and candidates are downloaded at the end, where the stream
 wait allows the host confidence rule to select the next input. This
 kernel-only capture does not identify why the 23 ms dispatch stalled.
+
+### 11z packed Q8 verification reductions (2026-12-08)
+
+Dense Q8 already loaded each weight strip once per token tile. The slow
+per-row tail repeated a complete wave butterfly and sent every output
+through lane zero. The shared packed contraction now converts each weight
+scale on load, shares activation reads across SwiGLU's two products and
+partitions the same butterfly across token lane groups. Every packed
+consumer, including fused HC and indexed Q8_0, uses the new reduction;
+all four callers of the old result layout were changed. The reduction
+uses 6 instead of 20 XOR exchanges per bank at tile width four, and 9
+instead of 40 at width eight, with lane selects on the split stages.
+
+The width-eight plain/SwiGLU instances use 62/77 VGPRs versus 36/68;
+fused HC changes by 0–2 VGPRs at widths one through eight. The inspected
+instances all have zero scratch and spills. Host emulation preserved the
+FP32 butterfly result in 152,000 comparisons, including ragged token
+tiles. The four reported dense roles account for about 55 µs per GDN step
+of the matched four-row gap. The estimate here is 20–55 µs per step;
+GPU throughput and greedy parity are pending.
