@@ -8772,3 +8772,16 @@ and decode lower and noisier (the activation change raised scaled-assigned
 decode VGPR 24 → 32). Reverted both. Static ISA: activation 733 → 695
 instructions, vmcnt(0) 13 → 3; the +6.5 ms concurrent activation loss and
 the GDN +5.7/+3.5 ms are not explained by these instruction counts.
+
+### DeltaNet ATT and gate-constant hoist (rejected)
+
+ATT pp2048 (build/rocprof101/att4): GGUF GDN 1,898 → 2,143 µs per call
+(base → current), EXL3 2,226 → 2,195 (not slower in that run). Per 8 tokens:
+GGUF VM wait 10 → 689 cycles, SALU 236 → 541 instructions (per-token
+frame/slot/boundary/checkpoint tests vs base's fixed-trip nested loops),
+VALU already cheaper; EXL3 conv-at-fetch waits ~3,030 cycles/window (base
+fetches three windows ahead and convolves at commit; deferring needs ~262
+VGPR). Hoisting decay_weights[h]/time_bias[h] (reloaded and waited every
+window) out of the token loop: bench alternating with 11t, GGUF pp2048
+1,878/1,874 → 1,882/1,878 (+0.2%), c03 1,421/1,419 → 1,414/1,414 (−0.4%),
+tg equal. Net loss on the main model; reverted.
