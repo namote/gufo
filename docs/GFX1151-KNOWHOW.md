@@ -8389,3 +8389,20 @@ cycles 1.166 → 1.144. VALU instructions stay ×1.5, SALU ×1.77. Serial
 pp2048 RoutedF16Product 876 → 876 ms (pair 481, down 297). The waits move
 to VMEM: removing LGKM/barrier stalls does not shorten the kernel, which is
 now bound by its memory stream plus the ×1.5 VALU work per wave.
+
+### Routed ATT (thread trace) and early activation fetch (rejected on wall time)
+
+ATT (rocprofv3 --att, one CU, one mid-prefill dispatch each,
+build/rocprof101/att): per wave per K64, base → current, pair 4,201 → 4,626
+cycles (×1.10), down 5,630 → 5,703. Pair: VM wait before the activation
+LDS store 77 → 601 (the one-ahead activation load is issued only after
+the decode/exchange block below the barrier: ~300 cycles of cover vs ~1,500
+in base), barrier +184, K16 exchange select/perm/mov 55 → 102 instructions
+(+238 cycles), SALU 85 → 149; weight waits equal. Down is weight-stream
+bound in both builds. Issuing the activation right after its LDS store
+(sched_barrier) for the paired product only: serial RoutedF16Product
+876 → 865 ms (pair 481 → 470; doing it for down too made down 297 → 313).
+Bench GGUF pp2048 alternating with 11j: 1,832/1,828 vs 1,833/1,830 —
+neutral (routed kernels overlap other streams in the real run), +11 src
+lines. Rejected under the net-deletion rule. Open lead: the 16 v_cndmask
+per K32 step for `first_half == h ? bits : other`.
