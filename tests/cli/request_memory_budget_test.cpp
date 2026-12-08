@@ -178,15 +178,16 @@ int main() {
   // 65,536 patches: whole-image Q/K/V, residual and attention output stay;
   // row-local stages are chunked and attention tiles shrink to 16 rows.
   assert(large.scratch_bytes == 1179590656);
+  // Native staging uses a 4608-wide FP32 projection output per chunk.
   assert(EstimateImageMemory(4096, 4096, 2560, true).scratch_bytes ==
-         1505304576);
+         1496915968);
   // Typical screenshots, native EXL3 (production K8 vision): 1600x900 and
   // 4K resize to 1600x896 and 3840x2176.
-  assert(EstimateImageMemory(1600, 896, 2560, true).scratch_bytes == 586907648);
+  assert(EstimateImageMemory(1600, 896, 2560, true).scratch_bytes == 578519040);
   assert(EstimateImageMemory(3840, 2176, 2560, true).scratch_bytes ==
-         1024966656);
+         1016578048);
   assert(EstimateImageMemory(2560, 1440, 2560, true).scratch_bytes ==
-         785825792);
+         777437184);
   for (const auto width : {0U, 31U, 8192U}) {
     try {
       (void)EstimateImageMemory(width, 4096, 2560);
