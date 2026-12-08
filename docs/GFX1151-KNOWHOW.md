@@ -9177,3 +9177,11 @@ acceptance): fng 52.99 (70.8%) → 48.91 (73.9%), Qwen4 88.74 (65.1%) →
 The single-prompt MTP bench is unusable for comparison when the greedy
 text changes (acceptance moved 89/110 → 65/101 between builds); judge MTP
 on the multi-prompt server numbers.
+
+### MTP draft vocabulary 98,304 → 65,536 (rejected)
+
+Idea from a public fork (draft head over the first 65,536 rows, reported
++4–6% served decode). Ours already drafts over a 98,304-row prefix with a
+sketch and exact rescore. Ten greedy server prompts, production args:
+fng 48.91 → 49.13 tok/s (acceptance 73.9% → 72.9%), Qwen4 79.63 → 79.16
+(65.7% → 65.2%). Noise; reverted.
