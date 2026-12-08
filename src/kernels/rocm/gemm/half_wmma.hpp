@@ -400,10 +400,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         if (t_block + ((idx / BK) / 16) * 16 >= batch)
           continue;
       }
-      // Supported EXL3 K is a multiple of 128: stages dividing eight K16
-      // steps have no K tail. This does not make token rows complete.
-      if (idx < BN * BK &&
-          (FullTile || (Batching == 3 && 8 % BK == 0) || kk < ksteps)) {
+      // Trellis K is 128-aligned. Token rows can still have a tail.
+      if (idx < BN * BK && (FullTile || Trellis || kk < ksteps)) {
         const auto packed = [&]() {
           if constexpr (Plain)
             return ReadHalfK16<WholeK16>(x_row[p], kk * 16, k);

@@ -8193,3 +8193,75 @@ to k ≥ 4096. Non-split shapes in this tool vary ±10-28% run to run (same
 ISA). End to end (bench, alternating rounds): EXL3 tg128 30.79/30.82,
 pp2048 1,413/1,411; GGUF pp2048 1,823/1,820, tg128 31.04/31.03 — neutral for
 AR decode and prefill (the AR path does not hit hc_down at few rows).
+
+### EXL3 prefill K alignment and output restore (11i compile screen)
+
+The archived serial `xa-base` (`1700ab736`) and `qkx-cand` traces
+record 1,923.74 ms in HalfPrefill plus 63.91 ms in DenseF16 versus
+2,008.66 ms in the shared HalfPrefill kernel. In the isolated pp2048 window
+the 6-bit, 256×256, Batching=1 store at grid (8, 10, 1) and 1,024 threads
+takes 85.37 → 98.62 ms over 48 launches on queue 1. The tile and batching
+mode match. The host can also vary the group order within that grid.
+The shared shape rule selects the base's weight-first order for
+K=6144, N=2560, R=2048 with 40 compute units. The trace exposes geometry
+and kernel symbols. The group-order argument remains unobserved.
+
+The retained change uses the existing EXL3 K-alignment contract in the
+shared WMMA input fetch. K is a positive multiple of 128 and stage size is
+32 or 64, so no extra K check is needed. Ragged token rows retain their
+bounds. On the 6-bit symbol, base / pre-change / candidate code size is
+12,736 / 5,308 / 5,236 B, VGPR 187 / 187 / 186, vector waits
+15 / 10 / 9, and full vector waits 12 / 7 / 6. There are 32 WMMA sites and
+zero scratch in all three. The candidate removes two branch sites.
+Across 705 EXL3 HalfPrefill symbols, VGPR falls in 304 and rises by one in
+three. LDS and scratch allocations match for all symbols.
+
+The base unrolls the eight output restore stages. Explicitly unrolling
+those stages in the current body grows its 6-bit text to 13,972 B and
+raises static full VM waits from 6 to 34 (the base has 12), including
+extra waits in the expanded output stages. The unroll candidate was
+removed. The simpler K check removal is a compile-tested candidate.
+The historical 13.26 ms difference is still open. Timing and model
+quality for the candidate are pending.
+
+### HC and EXL3 archived trace attribution (11i compile screens)
+
+The largest `ser-base` / `qk-cand` windows give 146.85 → 165.25 ms at
+3,008 HcMix launches. In that window 2,821 graph nodes account for
+137.59 → 154.59 ms and 187 direct launches for 9.27 → 10.66 ms.
+The isolated pp2048 window has zero HcMixQ8Fused launches. All visible
+direct and captured HC launches are one-token 120×1×1 grids.
+The base loads the 16 up rows early and hoists the low-rank strip
+outside the dot chain. The shared two-lane strip reads the low operand
+through LDS for each dot and loads up rows 8–15 immediately before
+their dots. In the pinned base and post-revert code objects, one traced
+load-to-dot def-use pair spans 2,944 versus 44 bytes of disassembly
+respectively. These are static distances. Dynamic LDS moves from 0 to
+360 B while static LDS moves from 1,008 to 648 B.
+Base / 11e one-strip reuse / current control static instruction sites
+are VM waits 84 / 123 / 126 and LDS 40 / 100 / 121. The late grouped
+prefetch trial raised the current control's full VM waits from 57 to
+102, LDS sites from 121 to 208 and scratch from 0 to 272 B on the
+singleton. It was removed. The existing 11e archive records the
+measured one-strip reuse loss.
+
+In `xa-base` / `qkx-cand`, the corresponding packed activation grid
+(20480,1,1) accounts for 22.80 → 28.72 ms over 47 launches in the isolated
+prefill. The base producer and current shared producer both have 14
+vector loads and 76 LDS instructions. Full vector waits rise 8 → 13.
+The total 60.98 → 66.93 ms comparison also includes the old separate
+SiLU launches. The offset and scale calculations remain shared.
+
+RMSNorm comparison across both base symbols is
+7.54 + 1.17 → 11.15 ms, at 245 launches on each side. Five grid-8192
+launches in the isolated prefill account for 3.96 → 4.74 ms. The base
+cached ten input values per thread. The generic large-batch route streams
+each short row twice. Selecting the existing sixteen-value cached
+instance for large batches raises VGPR 27 → 42 and static full VM waits
+8 → 49, with scratch unchanged at 0 B. This route trial was removed.
+
+DeltaNet fused convolution has 108 matched launches and
+154.72 → 162.10 ms overall, with 76.76 → 80.35 ms in the isolated
+prefill. In the archived base and 11h code objects, VGPR is 213 → 226,
+LDS 22,688 → 24,896 B, global loads 56 → 68 and LDS waits 56 → 89.
+The higher resource counts do not isolate a single cause.
