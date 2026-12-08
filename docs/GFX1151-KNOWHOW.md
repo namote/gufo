@@ -8327,3 +8327,15 @@ sites stay at 8 / 1, as do VGPR counts and scratch. The eight host
 reference cases still pass. Whether fewer invalidates reduce L2 hits
 or wave stalls, and whether the epilogue needs fewer barriers, requires
 a matched device run.
+
+### 11j: routed LDS conflicts and per-barrier L0 invalidation removed (kept)
+
+1eb934448 (whole-word output staging) and 4e22f9d38 (LDS-only K-loop
+barriers, no buffer_gl0_inv). Counters vs base (ratio before → after):
+pair LDS bank conflicts ×995,000 → ×2 (≈0), GL2C hits 1.26 → 0.99, LGKM
+1.14 → 0.92, barrier 1.26 → 1.28, wave cycles 1.10 → 1.11; down LDS
+conflicts 0.79 → 0, GL2C hits 1.98 → 1.51, LGKM 2.88 → 2.59, barrier 1.36 →
+1.29, wave cycles 1.19 → 1.17. Serial pp2048 RoutedF16Product 886 → 876 ms
+(down 308 → 298, pair 480 → 478). Bench GGUF alternating with 11i:
+pp2048 1,829/1,817 vs 1,824/1,822, tg128 noisy (neutral). Remaining: pair
+barrier waits +28% with VALU instructions +47%; down LGKM waits ×2.6.
