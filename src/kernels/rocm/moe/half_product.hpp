@@ -6,7 +6,7 @@
 
 #include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/gemm/tiled.hpp"
-#include "src/kernels/rocm/w8a8/tiled_q8.hpp"
+#include "src/kernels/rocm/sync.hpp"
 
 namespace gufo::hip::moe {
 
@@ -96,7 +96,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
 #pragma unroll
           for (unsigned i = 0; i < 8; ++i)
             other[i] = XorLane(bits[i], 16);
-          __syncthreads();
+          SyncLds();
           if (step == blocks - 1 && group + 1 < groups)
             next_w = load.Fetch(weight_row, group + 1, first_half);
           if (step < blocks - 1 || group + 1 < groups) {

@@ -8310,3 +8310,20 @@ Eight host-emulated cases match their rounded F32 reference, including
 odd K32, ragged channels, and all epilogue modes. The output conversion
 schedule changes in the pair ISA. Device quality and how much of the
 aggregate conflict counter this removes are pending.
+
+### 11j routed K-loop LDS-only synchronization (compile screen)
+
+The 408 B kernarg segment contains 152 B of explicit arguments. Both
+128-row symbols have nine static scalar loads outside the K loop, zero
+inside it. Q5_1 reads the bucket item with a vector load and then
+scalarizes uniform fields. Gather indices become input pointers before
+the contraction and scatter indices are read in the epilogue.
+
+The routed K loop now uses the shared LDS-only barrier. In Q4_K pair /
+Q5_1 down, static K-loop GL0 invalidates are 8 / 1 → 0 / 0, and
+combined full VM and LGKM waits are 2 / 2 → 1 / 1. Standalone LDS
+waits increase, and total full VM waits stay at 23 / 3. K-loop barrier
+sites stay at 8 / 1, as do VGPR counts and scratch. The eight host
+reference cases still pass. Whether fewer invalidates reduce L2 hits
+or wave stalls, and whether the epilogue needs fewer barriers, requires
+a matched device run.
