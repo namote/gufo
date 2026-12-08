@@ -8378,3 +8378,14 @@ barrier and activation load/store counts, and zero FLAT instructions.
 The ten host-emulated cases pass. A CPU enumeration confirms full LDS
 coverage and equal per-wave store counts for all 208 live row counts
 across the 16-, 64- and 128-row instantiations.
+
+### 11j follow-up: global activation gathers, balanced panel gathers (kept, time neutral)
+
+bee4c9edc (activation prefetch as global loads, one fewer epilogue fence)
+and 239688a32 (panel gathers spread over 8 waves). Counters vs base (11j →
+now): pair LGKM 0.92 → 0.66, barrier 1.28 → 1.18, VMVS 1.01 → 1.16, wave
+cycles 1.107 → 1.107; down LGKM 2.59 → 0.73, barrier 1.29 → 1.08, wave
+cycles 1.166 → 1.144. VALU instructions stay ×1.5, SALU ×1.77. Serial
+pp2048 RoutedF16Product 876 → 876 ms (pair 481, down 297). The waits move
+to VMEM: removing LGKM/barrier stalls does not shorten the kernel, which is
+now bound by its memory stream plus the ×1.5 VALU work per wave.
