@@ -7,6 +7,7 @@
 #include <iterator>
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
@@ -1015,6 +1016,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
             static_cast<int>(kVecBatch), static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
+  for (float*& slot : s.f16_split)
+    slot = f32(gufo::hip::kF16SplitPartialFloats);
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
         a,

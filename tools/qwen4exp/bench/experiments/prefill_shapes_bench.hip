@@ -7,6 +7,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -23,6 +24,17 @@ using gufo::quant::exl3::Codebook;
 using gufo::quant::exl3::DeviceLinear;
 
 namespace {
+// The stream's F16 split-K scratch, as the executor holds one per lane.
+float* F16SplitPartials() {
+  static float* const partials = [] {
+    float* p = nullptr;
+    if (hipMalloc(&p, gufo::hip::kF16SplitPartialFloats * sizeof(float)) !=
+        hipSuccess)
+      throw std::runtime_error("F16 split-K scratch allocation failed");
+    return p;
+  }();
+  return partials;
+}
 
 void Check(hipError_t e) {
   if (e != hipSuccess) {
@@ -155,7 +167,8 @@ int main(int argc, char** argv) {
     const float wmma = TimeIt(
         [&] {
           gufo::hip::UnquantizedF16Gemm(w, reinterpret_cast<const __half*>(xh),
-                                        y, rows, n, k, nullptr);
+                                        y, rows, n, k, nullptr,
+                                        F16SplitPartials());
         },
         reps);
     std::printf(
@@ -215,7 +228,8 @@ int main(int argc, char** argv) {
     const float f16 = TimeIt(
         [&] {
           gufo::hip::UnquantizedF16Gemm(wf, reinterpret_cast<const __half*>(xh),
-                                        y, rows, s.n, s.k, nullptr);
+                                        y, rows, s.n, s.k, nullptr,
+                                        F16SplitPartials());
         },
         reps);
     std::printf(

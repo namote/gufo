@@ -397,10 +397,10 @@ void PlainPrefillHalf() {
       const auto project = [&](unsigned chunk) {
         Check(hipMemset(y, 0xA5, (rows * n + 8) * sizeof(float)));
         for (unsigned first = 0; first < rows; first += chunk)
-          Require(
-              gemm(w, reinterpret_cast<const __half*>(half + first * k),
-                   y + first * n, std::min(chunk, rows - first), n, k, nullptr),
-              "plain FP16 WMMA shape supported");
+          Require(gemm(w, reinterpret_cast<const __half*>(half + first * k),
+                       y + first * n, std::min(chunk, rows - first), n, k,
+                       nullptr, nullptr),
+                  "plain FP16 WMMA shape supported");
         const auto guard = Access::Read<std::uint32_t>(y + rows * n, 8);
         Require(
             std::ranges::all_of(guard, [](auto v) { return v == 0xA5A5A5A5U; }),

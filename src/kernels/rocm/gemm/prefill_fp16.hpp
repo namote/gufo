@@ -48,9 +48,20 @@ inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up) {
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 namespace gufo::hip {
+/// UnquantizedF16Gemm's split rule: fewer than kF16SplitMaxBlocks / 2 output
+/// tiles of kF16SplitTile squared split K into at most kF16SplitMaxBlocks
+/// blocks in all, so their partial sums fit kF16SplitPartialFloats.
+inline constexpr std::size_t kF16SplitMaxBlocks = 80, kF16SplitTile = 64;
+inline constexpr std::size_t kF16SplitPartialFloats =
+    kF16SplitMaxBlocks * kF16SplitTile * kF16SplitTile;
+/// Deep-K, few-tile shapes split K over `split_partials`
+/// (kF16SplitPartialFloats, private to the stream) and add the slices in
+/// slice order, so a call's bits never depend on block scheduling. Without
+/// that scratch the unsplit kernel runs.
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
                         std::size_t rows, std::size_t m, std::size_t k,
-                        hipStream_t stream, std::size_t input_stride = 0,
+                        hipStream_t stream, float* split_partials,
+                        std::size_t input_stride = 0,
                         std::size_t output_stride = 0);
 // The half buffers contain IEEE FP16, not BF16. Callers reuse the existing
 // scratch allocations after their BF16 contents are no longer live.

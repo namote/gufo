@@ -127,7 +127,8 @@ struct Executor::DenseRun {
   }
   bool hgemm() {
     return hip::UnquantizedF16Gemm(w.data, launch.input.half, out, rows, w.rows,
-                                   w.cols, launch.stream);
+                                   w.cols, launch.stream,
+                                   e.F16SplitScratch(launch.stream));
   }
   bool bgemm() {
     return DenseBf16Gemm(w.data, launch.input.half, out, rows, w.rows, w.cols,
@@ -145,8 +146,9 @@ struct Executor::DenseRun {
           const bool ok =
               Bfloat ? DenseBf16Gemm(w.data, input, output, count, w.rows,
                                      w.cols, launch.stream)
-                     : hip::UnquantizedF16Gemm(w.data, input, output, count,
-                                               w.rows, w.cols, launch.stream);
+                     : hip::UnquantizedF16Gemm(
+                           w.data, input, output, count, w.rows, w.cols,
+                           launch.stream, e.F16SplitScratch(launch.stream));
           if (!ok)
             throw std::runtime_error("native 16-bit projection failed");
         }
@@ -959,11 +961,16 @@ bool Executor::Exl3FastGroup(
       p.FastWorkspace());
 }
 
+float* Executor::F16SplitScratch(hipStream_t stream) const {
+  return s_.f16_split[stream == runtime_.projection.stream()];
+}
+
 bool Executor::PlainDensePrefill(hipStream_t stream, const DeviceTensor& w,
                                  PlainPrefillLaunch gemm, const __half* x,
                                  float* out, unsigned rows,
                                  std::string* error) {
-  if (!gemm(w.data, x, out, rows, w.rows, w.cols, stream)) {
+  if (!gemm(w.data, x, out, rows, w.rows, w.cols, stream,
+            F16SplitScratch(stream))) {
     AssignError(error, "plain half prefill GEMM failed");
     return false;
   }

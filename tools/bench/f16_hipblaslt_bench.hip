@@ -30,6 +30,17 @@
 #endif
 
 namespace {
+// The stream's F16 split-K scratch, as the executor holds one per lane.
+float* F16SplitPartials() {
+  static float* const partials = [] {
+    float* p = nullptr;
+    if (hipMalloc(&p, gufo::hip::kF16SplitPartialFloats * sizeof(float)) !=
+        hipSuccess)
+      throw std::runtime_error("F16 split-K scratch allocation failed");
+    return p;
+  }();
+  return partials;
+}
 
 constexpr int kCandidates = 32;
 constexpr int kSamples = 20;
@@ -202,7 +213,8 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
   const auto native = [&] {
     return gufo::hip::UnquantizedF16Gemm(dw.value,
                                          static_cast<const __half*>(dx.value),
-                                         y, rows, p.m, p.k, stream);
+                                         y, rows, p.m, p.k, stream,
+                                         F16SplitPartials());
   };
   const auto gufo_time = timer.MedianUs(y, output_bytes, native);
   if (!gufo_time)

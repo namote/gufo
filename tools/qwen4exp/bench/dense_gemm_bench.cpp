@@ -30,6 +30,17 @@
 #include "tests/core/dense_reference.hpp"
 
 namespace {
+// The stream's F16 split-K scratch, as the executor holds one per lane.
+float* F16SplitPartials() {
+  static float* const partials = [] {
+    float* p = nullptr;
+    if (hipMalloc(&p, gufo::hip::kF16SplitPartialFloats * sizeof(float)) !=
+        hipSuccess)
+      throw std::runtime_error("F16 split-K scratch allocation failed");
+    return p;
+  }();
+  return partials;
+}
 
 namespace q = gufo::models::qwen4exp::rocm;
 
@@ -233,7 +244,8 @@ int main(int argc, char** argv) try {
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
     const double ms = MedianMs(
         [&] {
-          if (!gufo::hip::UnquantizedF16Gemm(w, x, y, tokens, m, k, nullptr))
+          if (!gufo::hip::UnquantizedF16Gemm(w, x, y, tokens, m, k, nullptr,
+                                             F16SplitPartials()))
             throw std::runtime_error("UnquantizedF16Gemm");
         },
         reps);

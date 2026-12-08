@@ -64,9 +64,11 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
 namespace {
 template<WeightType Plain>
 bool PlainPrefill(const void* w, const __half* x, float* out, std::size_t batch,
-                  std::size_t m, std::size_t k, hipStream_t stream) {
+                  std::size_t m, std::size_t k, hipStream_t stream,
+                  [[maybe_unused]] float* split_partials) {
   if constexpr (Plain == WeightType::kF16) {
-    return hip::UnquantizedF16Gemm(w, x, out, batch, m, k, stream);
+    return hip::UnquantizedF16Gemm(w, x, out, batch, m, k, stream,
+                                   split_partials);
   } else {
     if (m == 0 || batch == 0 || k == 0)
       return false;

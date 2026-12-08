@@ -519,7 +519,7 @@ struct Encoder::Impl {
                                      std::size_t{linear.k} * linear.n, stream);
         if (!gufo::hip::UnquantizedF16Gemm(
                 scratch->inner_half.As<__half>(), scratch->rotated.As<__half>(),
-                target, rows, linear.n, linear.k, stream))
+                target, rows, linear.n, linear.k, stream, nullptr))
           throw std::runtime_error("EXL3 vision projection failed");
         quant::exl3::LaunchReferenceRotateRows(target, linear.n, rows, linear.n,
                                                nullptr, linear.svh, target,
@@ -539,7 +539,7 @@ struct Encoder::Impl {
     if (exl3) {
       if (!gufo::hip::UnquantizedF16Gemm(w, static_cast<const __half*>(input),
                                          output, rows, out, weight_in, stream,
-                                         in, output_stride))
+                                         nullptr, in, output_stride))
         throw std::runtime_error("native F16 vision projection failed");
     } else
       dense->RunPreparedBf16(w, input, output, rows, out, in, stream);

@@ -8502,3 +8502,40 @@ bound by launch ramp and tail (an empty launch costs 2.4 µs; 1.3 MB at
 240 GB/s is 5.5 µs). Lead: fuse the k, v and shared-expert launches with
 neighbours, or run them on the side stream (already overlapped in
 production), and the same packed hash in moe/exl3.hip routed decode.
+
+### C05 c03 MTP != AR was prefill nondeterminism: F16 split-K now sums slices in order
+
+The C04 c03 "MTP != AR" defect was not a verify-row order. AR alone was
+nondeterministic: three identical `gufo prompt -t 0 -n 200` runs of the
+Fibonacci prompt gave three different texts (one equal to an MTP run).
+Per-layer residual dumps (temporary patch, not kept) of two identical AR
+runs already differed inside the prompt prefill, first at a layer-1 HC mix
+output. Forcing `UnquantizedF16Gemm` never to split K made AR repeatable
+and MTP == AR. Cause: the 11h deep-K split (k >= 4096, < 40 output tiles,
+token tiles <= 2, e.g. HC down m 320 k 10240 at prefill passes of <= 128
+rows) cleared y with a memset and added the K slices with float
+`atomicAdd`, so the sum order followed block scheduling. Not flag-dependent
+(default HC/KV flags differ too). Verify rows never take this path
+(MatrixRows), which is why the verify-row-order tests passed.
+
+Fix (shared kernel): each K slice stores its tile into
+`partials[slice][token][row]` and `SumSplitPartials` adds the slices in
+slice order into y (replaces the memset launch: launch count unchanged).
+The split rule's limits are defined once (`kF16SplitMaxBlocks` 80,
+`kF16SplitTile` 64), which bounds the scratch at 80 x 64 x 64 floats
+(1.25 MiB); the qwen4exp executor holds one per lane like `x_q8`. A caller
+without scratch (the vision encoder) runs the unsplit kernel.
+Simpler alternative, deleting the split: hc_down at few rows 21-71 us ->
+136-140 us (11h), 96 launches per prefill pass, rejected.
+
+Evidence (candidate build, c03 with q8-calibrated HC and k8v8 KVarN,
+`--raw -t 0 -n 200`): spec == AR EQUAL on sky, Fibonacci, "Once upon a
+time" and the merge_sort prompt; Fibonacci AR repeated EQUAL; default
+flags Fibonacci spec == AR EQUAL; fng and Qwen4 spec == AR EQUAL on the two
+correct.sh prompts. Speed, c03 bench alternated HEAD/candidate x2: pp32
+246.92/246.16 -> 246.50/246.54 t/s, pp128 531.02/534.11 -> 535.22/535.50
+(neutral). Test: blaslt_ops gains the deep-K case (m 320, k 10240, rows
+1-128): nine repeated split calls are bit-identical and match the unsplit
+F32 dot. Pre-existing, identical on the HEAD test binary:
+exl3_wide_verification ("deferred budget unbalanced") and
+exl3_prefill_executor ("bucket capacities differ") fail.

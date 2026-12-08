@@ -100,7 +100,7 @@ int main() {
         return type == HIP_R_16BF
                    ? q::DenseBf16Gemm(a.data, src, dst, tokens, m, k, nullptr)
                    : gufo::hip::UnquantizedF16Gemm(a.data, src, dst, tokens, m,
-                                                   k, nullptr);
+                                                   k, nullptr, nullptr);
       };
       if (k == 2560) {
         for (const auto [total, boundary] :
@@ -148,8 +148,65 @@ int main() {
         }
       }
     }
+    {
+      // Deep-K split (hc_down, m 320, k 10240): slices add in slice order,
+      // so repeated calls give the same bits; the sum stays an F32 dot.
+      constexpr int m = 320, k = 10240, max_rows = 128;
+      std::vector<std::uint16_t> weights(std::size_t{m} * k),
+          input(std::size_t{max_rows} * k);
+      unsigned rng = 977;
+      for (auto* values : {&weights, &input})
+        for (auto& v : *values) {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          v = std::bit_cast<std::uint16_t>(__float2half_rn(
+              static_cast<float>(int(rng % 8193) - 4096) / 4096.0F));
+        }
+      Buffer a(weights.size() * sizeof(__half)),
+          b(input.size() * sizeof(__half));
+      Buffer c(std::size_t{m} * max_rows * sizeof(float));
+      Buffer partials(gufo::hip::kF16SplitPartialFloats * sizeof(float));
+      Check(hipMemcpy(a.data, weights.data(), weights.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+      Check(hipMemcpy(b.data, input.data(), input.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+      for (int rows : {1, 7, 13, 16, 17, 64, 128}) {
+        const auto run = [&](float* scratch) {
+          std::vector<float> out(std::size_t{m} * rows);
+          Check(hipMemset(c.data, 0xff, out.size() * sizeof(float)));
+          Check(hipMemset(partials.data, 0x7f,
+                          gufo::hip::kF16SplitPartialFloats * sizeof(float)));
+          Require(
+              gufo::hip::UnquantizedF16Gemm(
+                  a.data, static_cast<const __half*>(b.data),
+                  static_cast<float*>(c.data), rows, m, k, nullptr, scratch),
+              "deep-K F16 GEMM rejected");
+          Check(hipMemcpy(out.data(), c.data, out.size() * sizeof(float),
+                          hipMemcpyDeviceToHost));
+          return out;
+        };
+        const auto first = run(static_cast<float*>(partials.data));
+        for (int pass = 0; pass < 8; ++pass)
+          Require(std::memcmp(first.data(),
+                              run(static_cast<float*>(partials.data)).data(),
+                              first.size() * sizeof(float)) == 0,
+                  "split-K F16 GEMM is not deterministic at rows " +
+                      std::to_string(rows));
+        gufo::test::CheckDenseProjection(
+            run(nullptr), first, m, k,
+            [&](std::size_t row, std::size_t j) {
+              return __half2float(std::bit_cast<__half>(weights[row * k + j]));
+            },
+            [&](std::size_t t, std::size_t j) {
+              return __half2float(std::bit_cast<__half>(input[t * k + j]));
+            },
+            "split-K F16 projection");
+      }
+    }
     std::cout << "PASS: F16/BF16 prepared projection replay, F16/BF16 "
-                 "chunk boundaries, ragged shapes and F32 dots\n";
+                 "chunk boundaries, ragged shapes, F32 dots and deterministic "
+                 "deep-K split\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';
     return 1;

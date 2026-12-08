@@ -33,6 +33,17 @@
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
+// The stream's F16 split-K scratch, as the executor holds one per lane.
+float* F16SplitPartials() {
+  static float* const partials = [] {
+    float* p = nullptr;
+    if (hipMalloc(&p, gufo::hip::kF16SplitPartialFloats * sizeof(float)) !=
+        hipSuccess)
+      throw std::runtime_error("F16 split-K scratch allocation failed");
+    return p;
+  }();
+  return partials;
+}
 
 void CheckHip(hipError_t e, const char* what) {
   if (e != hipSuccess)
@@ -101,7 +112,8 @@ int main(int argc, char** argv) {
     CheckHip(hipStreamCreateWithFlags(&sb, hipStreamNonBlocking), "stream");
     const auto dense = [&](hipStream_t s) {
       if (!gufo::hip::UnquantizedF16Gemm(w_dense, x_dense, y_dense, tokens,
-                                         kDenseOut, kHidden, s))
+                                         kDenseOut, kHidden, s,
+                                         F16SplitPartials()))
         throw std::runtime_error("plain F16 prefill GEMM failed");
     };
     const auto down = [&](hipStream_t s) {

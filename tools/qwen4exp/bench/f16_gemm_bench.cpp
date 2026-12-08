@@ -28,6 +28,17 @@
 #include "tests/core/dense_reference.hpp"
 
 namespace {
+// The stream's F16 split-K scratch, as the executor holds one per lane.
+float* F16SplitPartials() {
+  static float* const partials = [] {
+    float* p = nullptr;
+    if (hipMalloc(&p, gufo::hip::kF16SplitPartialFloats * sizeof(float)) !=
+        hipSuccess)
+      throw std::runtime_error("F16 split-K scratch allocation failed");
+    return p;
+  }();
+  return partials;
+}
 
 void CheckHip(hipError_t e, const char* what) {
   if (e != hipSuccess)
@@ -136,12 +147,13 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(2);
         // Our kernels.
         bool ok =
-            gufo::hip::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k, nullptr);
+            gufo::hip::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k, nullptr,
+                                          F16SplitPartials());
         if (ok) {
           const double ms = TimeMs(
               [&] {
                 (void)gufo::hip::UnquantizedF16Gemm(dw, dx, dy, m, s.n, s.k,
-                                                    nullptr);
+                                                    nullptr, F16SplitPartials());
               },
               7);
           std::cout << "  ours UnquantizedF16Gemm " << ms << " ms " << tf(ms)

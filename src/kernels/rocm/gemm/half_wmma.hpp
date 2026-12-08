@@ -553,9 +553,9 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // Add only after the dot product, preserving the FP32 residual link.
       y[index] = __fadd_rn(y[index], value);
     } else if constexpr (SplitK) {
-      // Output can come from managed memory. Use the HIP atomic that supports
-      // both coarse- and fine-grained allocations.
-      atomicAdd(y + index, value);
+      // y holds one [batch][m] partial per K slice; the caller adds them in
+      // slice order.
+      y[std::size_t{blockIdx.z} * std::size_t(batch) * m + index] = value;
     } else
       y[index] = value;
   };

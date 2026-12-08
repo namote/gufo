@@ -84,10 +84,25 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
   if (!DispatchHalfWeights<kIQ4_NL, kQ8_0, kQ3_K, kIQ3_S>(type, launch))
     throw std::runtime_error("unexpected half prefill weight format");
 }
+namespace {
+// Slice partials [slice][token][row] summed in slice order.
+__global__ void SumSplitPartials(const float* __restrict__ partials,
+                                 float* __restrict__ y, unsigned slices,
+                                 std::size_t n) {
+  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  float sum = partials[i];
+  for (unsigned z = 1; z < slices; ++z)
+    sum = __fadd_rn(sum, partials[z * n + i]);
+  y[i] = sum;
+}
+}  // namespace
+
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
                         std::size_t rows, std::size_t m, std::size_t k,
-                        hipStream_t stream, std::size_t input_stride,
-                        std::size_t output_stride) {
+                        hipStream_t stream, float* split_partials,
+                        std::size_t input_stride, std::size_t output_stride) {
   input_stride = input_stride ? input_stride : k;
   output_stride = output_stride ? output_stride : m;
   if (!w || !x || !y || !rows || !m || !k || input_stride < k ||
@@ -99,29 +114,33 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
                           HalfEpilogue Epilogue = kStore>(dim3 grid) {
     HalfPrefillGemmKernel<BM, BN, 4, WN, core::GgmlType::kF16, Epilogue, Whole>
         <<<grid, 4 * WN * 32, 0, stream>>>(
-            w, reinterpret_cast<const short*>(x), y, rows, m, k, nullptr,
+            w, reinterpret_cast<const short*>(x),
+            Epilogue == kSplitKStore ? split_partials : y, rows, m, k, nullptr,
             nullptr, nullptr, 3, input_stride, output_stride);
   };
   const dim3 grid((rows + 63) / 64, (m + 127) / 128);
   const bool skinny = rows <= 16, aligned = k % 16 == 0;
-  dim3 split_grid(grid.x, (m + 63) / 64);
+  dim3 split_grid(grid.x, (m + kF16SplitTile - 1) / kF16SplitTile);
   const auto tiles = std::size_t(split_grid.x) * split_grid.y;
-  // Only deep K pays for the clear and the atomic sums (KNOWHOW 11h).
-  if (aligned && k >= 64 * 64 && output_stride == m && grid.x <= 2 &&
-      tiles < 40)
-    split_grid.z =
-        std::min(80 / tiles, k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
+  // Only deep K pays for the slice partials and their sum (KNOWHOW 11h).
+  if (split_partials && aligned && k >= 64 * 64 && output_stride == m &&
+      grid.x <= 2 && tiles < kF16SplitMaxBlocks / 2)
+    split_grid.z = std::min(kF16SplitMaxBlocks / tiles,
+                            k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
   const bool split = split_grid.z > 1;
   if (!split && aligned)
     launch.template operator()<128, 64, 2, true>(grid);
   else if (!split)
     launch.template operator()<128, 64, 2, false>(grid);
-  else if (hipMemsetAsync(y, 0, rows * m * sizeof(float), stream) != hipSuccess)
-    return false;
-  else if (skinny)
+  if (!split)
+    return hipGetLastError() == hipSuccess;
+  if (skinny)
     launch.template operator()<64, 16, 1, true, kSplitKStore>(split_grid);
   else
     launch.template operator()<64, 64, 2, true, kSplitKStore>(split_grid);
+  const std::size_t n = rows * m;
+  SumSplitPartials<<<(n + 255) / 256, 256, 0, stream>>>(split_partials, y,
+                                                        split_grid.z, n);
   return hipGetLastError() == hipSuccess;
 }
 

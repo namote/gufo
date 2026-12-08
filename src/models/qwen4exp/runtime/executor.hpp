@@ -1432,6 +1432,8 @@ private:
                         std::uint32_t cols) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
+  /// The F16 split-K scratch of the lane that owns `stream`.
+  float* F16SplitScratch(hipStream_t stream) const;
   /// Whether both stacked SSM projections of a linear layer read only the
   /// wide mixer's F16 input, so the mixer writes no F32/Q8 copies of mixed.
   bool HalfOnlyMixer(const DeviceLayer& l, std::uint32_t n_tokens) const;
@@ -1723,6 +1725,8 @@ private:
     std::int32_t* tokens;
     void* x_half;   ///< activations narrowed to the weight's 16-bit type
     void* x_q8[2];  ///< Q8_1 activation scratch for the main and side lanes
+    /// F16 split-K partials (hip::kF16SplitPartialFloats) per lane, as x_q8.
+    float* f16_split[2];
     /// Q8_1 rows of a decode batch written by the kernel that produces
     /// them: xn by HcCombine, lo by SiluScale, mixed by the mix epilogue.
     void* xn_q8_1;
