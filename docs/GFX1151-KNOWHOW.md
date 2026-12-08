@@ -8485,3 +8485,12 @@ dependent instruction. Collect `SQ_WAVE_CYCLES`, `SQ_WAVES`,
 `SQ_INSTS_VALU`, `SQ_INSTS_LDS` and `LDSBankConflict`. These distinguish
 barrier and operand stalls from decode/exchange. Load/store instruction
 counts and L2/DRAM traffic can resolve raster or output-store effects.
+
+### Shared-expert fork before routing (426653c31): kept, neutral
+
+Bench GGUF pp2048 alternating with 11j: 1,801(noisy)/1,825 vs 1,827/1,825,
+tg128 equal; src −1 line, kept for structure (the fork follows its input).
+Concurrent trace: router segment −18 ms vs base (was −16), but MoE up
+still +26 ms per prefill and MoE down +15: the routed kernels themselves,
+run concurrently (up 5.49 ms vs base 5.1–5.3; grid is the capacity 668
+rows vs base's read-back bucket count 446–474), remain the main wall loss.
