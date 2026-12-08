@@ -8086,3 +8086,52 @@ Both existing native F16 kernels are byte-identical to c08983c9d under the
 same compiler flags. Of 81 previous symbols in the projection object, 74
 are byte-identical and the seven IQ4_XS differences are PC-relative
 constant-address immediates.
+
+### 11h follow-up: benchmark binary provenance
+
+The two standalone timing logs dated 2026-12-08 contain 24 cases and omit
+`gufo_cpu_rel_l2`. The benchmark in 3dae61eac emits 54 cases with that field.
+The older standalone binary under `build/merge` has neither the field nor
+the split-store symbols. The 3dae61eac standalone binary has both. The
+execution path was not recorded by the timing logs. The GPU-capable CMake
+build of Gufo does not rebuild that standalone binary.
+
+| Projection | Rows | First run (us) | Second run (us) | Lt in second run (us) |
+| --- | ---: | ---: | ---: | ---: |
+| HC down | 1 | 135.9 | 136.1 | 25.2 |
+| Router + gate | 1 | 37.4 | 37.2 | 15.1 |
+| GDN alpha/beta | 1 | 37.2 | 37.0 | 10.6 |
+| HC up | 1 | 32.7 | 24.2 | |
+| PLE key | 1 | 337 | 355 | 272 |
+| HC down | 16 | 136.7 | 136.4 | |
+| Router + gate | 16 | 37.7 | 37.6 | |
+| GDN alpha/beta | 16 | 37.2 | 37.3 | |
+| PLE key | 16 | 391 | 414 | |
+| HC down | 128 | 137.6 | 138.0 | 59.6 |
+| GDN alpha/beta | 128 | 37.4 | 38.1 | 13.2 |
+| PLE key | 128 | 434 | 463 | |
+| HC up | 2048 | 596 | 608 | |
+| PLE key | 2048 | 3512 | 3554 | |
+
+Treat the logs as old-benchmark controls pending binary identification.
+The 3dae61eac launcher
+calculates split counts of 16/8/20 at one or 16 rows for HC down / router /
+GDN and 8/4/5 at 128 rows. PLE key has at least 160 tiles in the eligibility
+calculation, so it uses grid.z=1. Its reported drift gives no evidence of a
+split-store regression. The two approximately 37 us controls have 40 K64
+stages each and one kernel launch, with no timed output clear in that path.
+The launch-gap calibration was approximately 2 us. Time in the K loop, time
+in dispatch and the candidate's clear require separate activity records.
+In the archived `x5-cand` EXL3 tg32 trace, matching HIP launch IDs to GPU
+activity gives unsplit native F16 kernel medians of 43.24 us (36 calls at
+1×1×1), 41.06 us (48 calls at 1×5×1) and 272.15 us (96 calls at 1×3×1).
+These are model-trace device durations grouped by grid. The standalone
+microbenchmark has different operands and cache history.
+
+The standalone bench now prints the build revision and a digest of the
+bench sources and projection kernel headers. `--build-info` does this before
+HIP initialization. `--diagnose ROWS OP` times the normal eager route for a
+single shape and then lists the graph nodes captured from the same call.
+Use the pinned roctracer HIP activity to separate the zero clear, GEMM and
+GPU gap. The candidate stays pending its first valid matched GPU timing and
+quality pass. The 30/12/16 us targets remain unverified.

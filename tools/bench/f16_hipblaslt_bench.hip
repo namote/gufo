@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <hipblaslt/hipblaslt-ext.hpp>
@@ -12,6 +13,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -19,6 +21,13 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+
+#ifndef GUFO_F16_BENCH_REVISION
+#define GUFO_F16_BENCH_REVISION "unknown"
+#endif
+#ifndef GUFO_F16_BENCH_SOURCE_DIGEST
+#define GUFO_F16_BENCH_SOURCE_DIGEST "unknown"
+#endif
 
 namespace {
 
@@ -57,6 +66,39 @@ struct Resource {
 
 using Allocation = Resource<void*, hipFree>;
 using Event = Resource<hipEvent_t, hipEventDestroy>;
+
+void PrintDispatch(hipStream_t stream, auto launch) {
+  Resource<hipGraph_t, hipGraphDestroy> graph;
+  HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+  const bool launched = launch();
+  HIP_CHECK(hipStreamEndCapture(stream, &graph.value));
+  if (!launched)
+    throw std::runtime_error("could not capture native F16 GEMM");
+  std::size_t count = 0;
+  HIP_CHECK(hipGraphGetNodes(graph.value, nullptr, &count));
+  std::vector<hipGraphNode_t> nodes(count);
+  HIP_CHECK(hipGraphGetNodes(graph.value, nodes.data(), &count));
+  for (const auto node : nodes) {
+    hipGraphNodeType type;
+    HIP_CHECK(hipGraphNodeGetType(node, &type));
+    if (type == hipGraphNodeTypeKernel) {
+      hipKernelNodeParams args{};
+      HIP_CHECK(hipGraphKernelNodeGetParams(node, &args));
+      std::cout << "captured_kernel grid=" << args.gridDim.x << 'x'
+                << args.gridDim.y << 'x' << args.gridDim.z
+                << " block=" << args.blockDim.x << 'x' << args.blockDim.y << 'x'
+                << args.blockDim.z << '\n';
+    } else if (type == hipGraphNodeTypeMemset) {
+      hipMemsetParams args{};
+      HIP_CHECK(hipGraphMemsetNodeGetParams(node, &args));
+      std::cout << "captured_memset bytes="
+                << args.width * args.height * args.elementSize
+                << " value=" << args.value << '\n';
+    } else {
+      std::cout << "captured_node_type=" << static_cast<int>(type) << '\n';
+    }
+  }
+}
 
 struct Timer {
   Resource<hipStream_t, hipStreamDestroy> stream;
@@ -157,11 +199,12 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
   const auto copy_output = [&](std::span<float> host) {
     HIP_CHECK(hipMemcpy(host.data(), y, output_bytes, hipMemcpyDeviceToHost));
   };
-  const auto gufo_time = timer.MedianUs(y, output_bytes, [&] {
+  const auto native = [&] {
     return gufo::hip::UnquantizedF16Gemm(dw.value,
                                          static_cast<const __half*>(dx.value),
                                          y, rows, p.m, p.k, stream);
-  });
+  };
+  const auto gufo_time = timer.MedianUs(y, output_bytes, native);
   if (!gufo_time)
     throw std::runtime_error("UnquantizedF16Gemm launch failed");
   copy_output(gufo_output);
@@ -177,6 +220,16 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
   if (!std::isfinite(gufo_error) || error2 > 1e-8 * reference2)
     throw std::runtime_error("native F16 GEMM exceeds F32 reference bound");
 
+  std::cout << "op=" << p.op << " rows=" << rows << " m=" << p.m << " k=" << p.k
+            << " stride_w/x/y=" << p.k << '/' << p.k << '/' << p.m
+            << " gufo_us=" << *gufo_time << " gufo_cpu_rel=" << gufo_error
+            << " gufo_cpu_rel_l2=" << std::sqrt(error2 / reference2);
+  if (handle == nullptr) {
+    std::cout << std::endl;
+    PrintDispatch(stream, native);
+    return;
+  }
+
   gufo::core::hip::BlasLtPlan plan;
   HIPBLAS_CHECK(plan.CreateOperation());
   HIPBLAS_CHECK(plan.TransposeWeights());
@@ -191,11 +244,7 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
   std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
   const auto query = gemm.algoGetHeuristic(kCandidates, preference, candidates);
 
-  std::cout << "op=" << p.op << " rows=" << rows << " m=" << p.m << " k=" << p.k
-            << " stride_w/x/y=" << p.k << '/' << p.k << '/' << p.m
-            << " gufo_us=" << *gufo_time << " gufo_cpu_rel=" << gufo_error
-            << " gufo_cpu_rel_l2=" << std::sqrt(error2 / reference2)
-            << " rel_floor=" << kRelativeFloor
+  std::cout << " rel_floor=" << kRelativeFloor
             << " lt_workspace_cap=" << kWorkspaceBytes
             << " lt_heuristics=" << candidates.size() << '/' << kCandidates
             << " lt_query_status=" << static_cast<int>(query);
@@ -266,8 +315,31 @@ void Bench(const Projection& p, std::size_t rows, const Timer& timer,
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    std::cout << "build_revision=" << GUFO_F16_BENCH_REVISION
+              << " benchmark_sources_sha256=" << GUFO_F16_BENCH_SOURCE_DIGEST
+              << std::endl;
+    const std::string_view option = argc > 1 ? argv[1] : "";
+    if (argc == 2 && option == "--build-info")
+      return EXIT_SUCCESS;
+    if (argc == 4 && option == "--diagnose") {
+      int rows = 0;
+      const std::string_view extent = argv[2], op = argv[3];
+      const auto* end = extent.data() + extent.size();
+      const auto number = std::from_chars(extent.data(), end, rows);
+      const auto projection = std::ranges::find_if(
+          kProjections, [&](const Projection& p) { return p.op == op; });
+      if (number.ec != std::errc{} || number.ptr != end || rows <= 0 ||
+          projection == std::end(kProjections))
+        throw std::invalid_argument(
+            "expected a positive row count and a benchmark op");
+      Bench(*projection, rows, Timer{}, nullptr, nullptr);
+      return EXIT_SUCCESS;
+    }
+    if (argc != 1)
+      throw std::invalid_argument(
+          "usage: f16_hipblaslt_bench [--build-info | --diagnose ROWS OP]");
     Timer timer;
     gufo::core::hip::BlasLtCache<int> lt;
     HIPBLAS_CHECK(lt.Open());

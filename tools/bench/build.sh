@@ -62,10 +62,14 @@ for t in "${targets[@]}"; do
   wave32_sources=()
   cpu_sources=()
   if [[ "$src" -ef tools/bench/f16_hipblaslt_bench.hip ]]; then
-    compile+=(-DENGINE_ENABLE_HIP=1)
     wave32_sources+=(src/kernels/rocm/gemm/prefill_fp16.hip
       src/kernels/rocm/activation/swiglu.hip)
     cpu_sources+=(src/core/quant/ggml_dequant.cpp src/core/quant/ggml_gemm.cpp)
+    revision="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    digest="$(sha256sum "$relative_src" "${wave32_sources[@]}" "${cpu_sources[@]}" \
+      src/kernels/rocm/gemm/{prefill_fp16,half_wmma}.hpp | sha256sum)"
+    compile+=(-DENGINE_ENABLE_HIP=1 "-DGUFO_F16_BENCH_REVISION=\"$revision\""
+      "-DGUFO_F16_BENCH_SOURCE_DIGEST=\"${digest%% *}\"")
   fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ]]; then
