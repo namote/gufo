@@ -8552,3 +8552,55 @@ without -> with rule): 33.06/33.09 -> 33.06/33.05 tok/s (noise, as the C04
 estimate of ~0.13 ms/token predicted). exl3_invariance,
 exl3_shared_invariance, exl3_dense_prefill, exl3_plain_prefill,
 exl3_decode_side_branches, mtp_kv_executor pass.
+
+### C02: prefill HC combine reads issued before the first store (2026-12-09)
+
+`HcCombineVec4Kernel` waited on every load in turn: the routed F16 sum
+looped over the runtime slot count with one wait per slot, each chunk's
+residual load sat behind the previous chunk's store (possible alias) or a
+per-lane branch, and the inject partials were summed one load at a time.
+Now every read of a token's update is issued first. Lanes past the row
+read clamped in-bounds addresses. `HalfExpertRows::Read` loads four slots
+of all column groups per batch, and `HcStreamWeights` loads four partials
+per stream per batch. Summation order is unchanged. Standalone bench
+(build/c02/bench.hip, 2048 rows, old kernel copy against new, same
+binary; % of 240 GB/s, copy ceiling 215 GB/s = 90%):
+
+| instance | q4 (H 2048, K 8) | fng/c03 (H 2560, K 10) |
+|---|---|---|
+| MoE combine F16 + inject + Q8 | 1890 -> 1510 us (63 -> 79%) | 2022 -> 1990 us (78 -> 80%) |
+| attention combine defer + inject | 757 -> 710 us (75 -> 80%) | 1004 -> 941 us (71 -> 76%) |
+| MoE combine F32 norm (verify rows) | 1723 -> 1492 us | 1976 -> 1932 us |
+| F32 combine + prior | 955 -> 922 us | 1209 -> 1150 us |
+| c03 defer F32 (C2) | 477 -> 478 us (90%) | 607 -> 596 us (90%) |
+| c03 EXL3 MoE combine (C1) | 1466 -> 1398 us | 1698 -> 1705 us (83%, neutral) |
+| c03 mix epilogue from res (C3) | – | 751 / 841 us (87 / 88%, untouched) |
+
+Serialized pp2048 traces (rocprofv3, ceiling/run.sh; before = 5346aea29
+traces in ceiling/tr-before, after = this change on 493803aa9), 2048-row
+combine glue per pass: q4 102.2 -> 87.1 ms (-14.7%); MoE combine
+1812 -> 1467 us, attention combine 780 -> 735 us. fng 137.3 -> 134.7 ms
+(-1.9%); 1957 -> 1938 and 932 -> 895 us. c03 198.9 -> 200.2 ms (the c03
+trace is not serialized: overlap noise; the kernels are bit-identical and
+the bench is neutral). Traced bench pp2048: q4 3281 -> 3409, fng 1763 ->
+1778, c03 1451 -> 1490 t/s. These include commits between the two
+builds.
+
+Bits: every non-expert instance is bit-identical to HEAD (bench compares
+all outputs). On the expert route the residual is identical. The
+per-stream sum of squares is now an explicit `__fmaf_rn` chain in channel
+order. Before, fast-math let the schedule pick the association, and it
+changed with the restructure. The norm's last bits differ.
+
+Left, per the bench: the Q8 tile store costs 150-210 us per MoE combine
+(16-byte scattered pieces per token, 19-24 MB written at ~120 GB/s
+marginal). Inject costs 20-50 us (per-token re-read of the 4 x 4H inject
+weights from L2). Both need multi-token blocks. fng's MoE combine stays at
+80%. The c03 C2/C3 kernels are already at 87-90% (about the copy
+ceiling); C1 at 83%.
+
+Checks: fng, q4 and c03 (q8-calibrated HC, k8v8) on the two correct.sh
+prompts (`--raw -t 0 -n 200`): AR repeated EQUAL and MTP == AR EQUAL for
+all six. Op tests hc_mix_ops, qwen4_ops, glue_ops (Q8_1 scale checks),
+exl3_ops, exl3_moe_kernel and exl3_prefill_executor also fail on the HEAD
+binaries, with the same messages (pre-existing).

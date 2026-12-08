@@ -430,19 +430,86 @@ __global__ __launch_bounds__(kThreads) void HcCombineKernel(
                       hidden, streams, eps, blockIdx.x, blockIdx.y,
                       1.0f / static_cast<float>(hidden), shared);
 }
+/// The four streams' inject weights 2 * sigmoid(sum / 4), each sum ordered
+/// from zero as OrderedInjectSum adds it. Four partials of every stream are
+/// read at once (clamped indices, in bounds) before any is added, so the
+/// reads do not wait one by one.
+__device__ __forceinline__ void HcStreamWeights(const float* inject, unsigned t,
+                                                unsigned parts, float (&w)[4]) {
+  constexpr unsigned kStreams = 4, kBatch = 4;
+  float total[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+  const float* row = inject + std::size_t{t} * kStreams * parts;
+  for (unsigned base = 0; base < parts; base += kBatch) {
+    float p[kStreams][kBatch];
+#pragma unroll
+    for (unsigned s = 0; s < kStreams; ++s)
+#pragma unroll
+      for (unsigned j = 0; j < kBatch; ++j)
+        p[s][j] = row[s * parts + min(base + j, parts - 1)];
+#pragma unroll
+    for (unsigned s = 0; s < kStreams; ++s)
+#pragma unroll
+      for (unsigned j = 0; j < kBatch; ++j)
+        if (base + j < parts)
+          total[s] = __fadd_rn(total[s], p[s][j]);
+  }
+#pragma unroll
+  for (unsigned s = 0; s < kStreams; ++s)
+    w[s] = 2.0f * SigmoidF(total[s] / kStreams);
+}
+
 // Reads the weighted expert output directly into a lane's four channels.
 struct HalfExpertRows {
   const __half* experts;
   const float *weights, *shared, *gate;
   unsigned gate_stride, used;
-  __device__ float4 Read(unsigned t, unsigned i, unsigned hidden,
-                         float g) const {
+  /// Token t's routed sum plus the gated shared expert for the lane's
+  /// kCols column groups (channel(c) < hidden; `weights` is required), in
+  /// moe::CombineRow's expression and slot order. Four slots of every column
+  /// are read before any is added (clamped slot and channel, in bounds), so
+  /// the reads of one token overlap instead of waiting slot by slot.
+  template<unsigned kCols, class Channel>
+  __device__ void Read(unsigned t, unsigned hidden, float g, Channel channel,
+                       float4 (&out)[kCols]) const {
+    constexpr unsigned kBatch = 4;
     const auto pair = size_t(t) * used;
-    float sum[4];
-    ::gufo::hip::moe::CombineRow(experts + pair * hidden + i, weights + pair,
-                                 used, hidden, sum);
-    ::gufo::hip::moe::AddShared(sum, shared + size_t(t) * hidden + i, g);
-    return {sum[0], sum[1], sum[2], sum[3]};
+    const __half* rows = experts + pair * hidden;
+    unsigned at[kCols];
+    float sum[kCols][4];
+#pragma unroll
+    for (unsigned c = 0; c < kCols; ++c) {
+      at[c] = channel(c) < hidden ? channel(c) : 0;
+#pragma unroll
+      for (unsigned k = 0; k < 4; ++k)
+        sum[c][k] = 0.f;
+    }
+    for (unsigned base = 0; base < used; base += kBatch) {
+      __half h[kBatch][kCols][4];
+      float weight[kBatch];
+#pragma unroll
+      for (unsigned j = 0; j < kBatch; ++j) {
+        const unsigned slot = min(base + j, used - 1);
+        weight[j] = weights[pair + slot];
+#pragma unroll
+        for (unsigned c = 0; c < kCols; ++c)
+          __builtin_memcpy(h[j][c], rows + size_t(slot) * hidden + at[c],
+                           sizeof(h[j][c]));
+      }
+#pragma unroll
+      for (unsigned j = 0; j < kBatch; ++j)
+        if (base + j < used)
+#pragma unroll
+          for (unsigned c = 0; c < kCols; ++c)
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k)
+              sum[c][k] += weight[j] * static_cast<float>(h[j][c][k]);
+    }
+#pragma unroll
+    for (unsigned c = 0; c < kCols; ++c) {
+      ::gufo::hip::moe::AddShared(sum[c], shared + size_t(t) * hidden + at[c],
+                                  g);
+      out[c] = {sum[c][0], sum[c][1], sum[c][2], sum[c][3]};
+    }
   }
 };
 /// HcCombineKernel over one token's whole hyper-connection row (all streams,
@@ -453,6 +520,10 @@ struct HalfExpertRows {
 /// four-code store. Rows of four streams up to 2,560 wide.
 /// A reduced F16 expert row stays in registers for all four residual streams.
 /// EXL3 restores 128-channel segments into LDS for the same update.
+/// Every global read of the update (residual, update rows, deferred prior)
+/// is issued before the first store: lanes past the row read in-bounds
+/// clamped addresses and discard them, so no read waits behind a branch or
+/// a possibly aliasing store.
 template<typename XnT, bool kDefer = false, bool kInject = false,
          class Input = const float*>
 __global__ void HcCombineVec4Kernel(
@@ -469,6 +540,8 @@ __global__ void HcCombineVec4Kernel(
       kHalfExperts ? kHalfExpertChunks : kRegisterChunks;
   constexpr unsigned kRowChunks = (kMaxChunks + kStreams - 1) / kStreams;
   constexpr std::uint32_t kMaxHidden = kMaxChunks * kThreads;
+  // The deferred prior is reapplied by the expert and F32 routes.
+  constexpr bool kPrior = kHalfExperts || std::is_same_v<XnT, float>;
   __shared__ float shared[kStreams][kThreads / 32];
   __shared__ float s_moe[kExl3 ? kMaxHidden : 1];
   // The F16 norm row, regathered for the next mixer's inject partials.
@@ -477,12 +550,7 @@ __global__ void HcCombineVec4Kernel(
   const std::uint32_t t = blockIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   float w[kStreams];
-#pragma unroll
-  for (std::uint32_t s = 0; s < kStreams; ++s) {
-    const float* parts =
-        inject + (std::size_t{t} * kStreams + s) * inject_parts;
-    w[s] = 2.0f * SigmoidF(OrderedInjectSum(parts, inject_parts) / kStreams);
-  }
+  HcStreamWeights(inject, t, inject_parts, w);
   // A deferred update leaves the residual as it was and keeps the stream
   // weights; the next combine reapplies it.
   if constexpr (kDefer) {
@@ -518,74 +586,111 @@ __global__ void HcCombineVec4Kernel(
     else
       return channel(c);
   };
+  // Chunk c's stream, channel and liveness in the order the loop visits it.
+  const auto chunk_at = [&](unsigned step) {
+    return kHalfExperts ? (step % kStreams) * kRowChunks + step / kStreams
+                        : step;
+  };
+  const auto live_chunk = [&](unsigned c) {
+    return kHalfExperts ? channel(c % kRowChunks) < hidden : offset(c) < hc_dim;
+  };
+  const bool has_prior = kPrior && prior.block_out != nullptr;
+  // Update vectors held per lane: one per column group (shared by the four
+  // streams) for expert rows, one per chunk for global rows; the EXL3 sum
+  // is read from LDS where it is used.
+  constexpr unsigned kUpdates =
+      kHalfExperts ? kRowChunks : (kExl3 ? 1 : kMaxChunks);
+  constexpr unsigned kPriors =
+      kHalfExperts ? kRowChunks : (kPrior ? kMaxChunks : 1);
+  // An update's channel; lanes past the row read the row's first element.
+  const auto update_channel = [&](unsigned u) -> unsigned {
+    if constexpr (kHalfExperts)
+      return channel(u) < hidden ? channel(u) : 0;
+    else
+      return live_chunk(u) ? offset(u) % hidden : 0;
+  };
+  // Residual first, then the prior and update rows (see above).
   float4 v[kMaxChunks];
+#pragma unroll
+  for (unsigned c = 0; c < kMaxChunks; ++c)
+    v[c] =
+        *reinterpret_cast<const float4*>(dst + (live_chunk(c) ? offset(c) : 0));
+  float prior_w[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+  float4 previous[kPriors];
+  if (has_prior) {
+#pragma unroll
+    for (unsigned s = 0; s < kStreams; ++s)
+      prior_w[s] = prior.w[size_t(t) * kStreams + s];
+#pragma unroll
+    for (unsigned u = 0; u < kPriors; ++u)
+      previous[u] = *reinterpret_cast<const float4*>(
+          prior.block_out + size_t(t) * hidden + update_channel(u));
+  }
+  float4 update[kUpdates];
+  if constexpr (kHalfExperts) {
+    const float gate =
+        SigmoidF(block_out.gate[size_t(t) * block_out.gate_stride]);
+    block_out.template Read<kRowChunks>(t, hidden, gate, channel, update);
+  } else if constexpr (!kExl3) {
+#pragma unroll
+    for (unsigned u = 0; u < kUpdates; ++u)
+      update[u] = *reinterpret_cast<const float4*>(src + update_channel(u));
+  }
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
-  float4 expert{}, previous{};
-  float gate = 0.0F;
-  if constexpr (kHalfExperts)
-    gate = SigmoidF(block_out.gate[size_t(t) * block_out.gate_stride]);
 #pragma unroll
   for (unsigned step = 0; step < kMaxChunks; ++step) {
-    // Keep the current expert and deferred vectors live for all four
-    // streams, then advance to the next group of hidden channels.
-    const unsigned c =
-        kHalfExperts ? (step % kStreams) * kRowChunks + step / kStreams : step;
+    const unsigned c = chunk_at(step);
+    if (!live_chunk(c)) {
+      v[c] = float4{};
+      continue;
+    }
     const unsigned e = offset(c);
     const unsigned s = kHalfExperts ? step % kStreams : e / hidden;
-    const unsigned i = kHalfExperts ? channel(step / kStreams) : e - s * hidden;
-    v[c] = float4{};
-    if (kHalfExperts ? i < hidden : e < hc_dim) {
-      const float ws = w[s];
-      float4 r = *reinterpret_cast<const float4*>(dst + e);
-      if constexpr (kHalfExperts) {
-        if (s == 0) {
-          expert = block_out.Read(t, i, hidden, gate);
-          if (prior.block_out != nullptr)
-            previous = *reinterpret_cast<const float4*>(prior.block_out +
-                                                        size_t(t) * hidden + i);
-        }
-        if (prior.block_out != nullptr)
-          r = CombineAdd(r, previous, prior.w[size_t(t) * kStreams + s]);
-        v[c] = CombineAdd(r, expert, ws);
+    const unsigned u = kHalfExperts ? step / kStreams : c;
+    float4 b;
+    if constexpr (kExl3)
+      b = *reinterpret_cast<const float4*>(src + e - s * hidden);
+    else
+      b = update[u];
+    const float ws = w[s];
+    float4 r = v[c];
+    if constexpr (kPrior) {
+      if (has_prior)
+        r = CombineAdd(r, previous[u], prior_w[s]);
+      v[c] = CombineAdd(r, b, ws);
+    } else {
+      v[c] = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
+                    r.w + b.w * ws};
+    }
+    if constexpr (!kDefer) {
+      if (std::is_same_v<XnT, float> && gridDim.x >= 512) {
+        // Wide FP32 prefill: a streaming store (one block per token). The
+        // residual (168 MB at 4,096 tokens) is next read after the mixer's
+        // two projections, long after it would have left the caches, and
+        // dirty lines would otherwise be written back under those
+        // projections' reads. Short chunks keep it cached.
+        using Float4Bits = float __attribute__((ext_vector_type(4)));
+        __builtin_nontemporal_store(Float4Bits{v[c].x, v[c].y, v[c].z, v[c].w},
+                                    reinterpret_cast<Float4Bits*>(dst + e));
       } else {
-        const float4 b = *reinterpret_cast<const float4*>(src + i);
-        if constexpr (std::is_same_v<XnT, float>) {
-          if (prior.block_out != nullptr)
-            r = CombineAdd(r,
-                           *reinterpret_cast<const float4*>(
-                               prior.block_out + size_t(t) * hidden + i),
-                           prior.w[size_t(t) * kStreams + s]);
-          v[c] = CombineAdd(r, b, ws);
-        } else {
-          v[c] = float4{r.x + b.x * ws, r.y + b.y * ws, r.z + b.z * ws,
-                        r.w + b.w * ws};
-        }
+        *reinterpret_cast<float4*>(dst + e) = v[c];
       }
-      if constexpr (!kDefer) {
-        if (std::is_same_v<XnT, float> && gridDim.x >= 512) {
-          // Wide FP32 prefill: a streaming store (one block per token). The
-          // residual (168 MB at 4,096 tokens) is next read after the mixer's
-          // two projections, long after it would have left the caches, and
-          // dirty lines would otherwise be written back under those
-          // projections' reads. Short chunks keep it cached.
-          using Float4Bits = float __attribute__((ext_vector_type(4)));
-          __builtin_nontemporal_store(
-              Float4Bits{v[c].x, v[c].y, v[c].z, v[c].w},
-              reinterpret_cast<Float4Bits*>(dst + e));
-        } else {
-          *reinterpret_cast<float4*>(dst + e) = v[c];
-        }
-      }
-      if (gamma != nullptr) {
-        const float sq = v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z +
-                         v[c].w * v[c].w;
-        if constexpr (kHalfExperts) {
-          ss[s] += sq;
-        } else {
+    }
+    if (gamma != nullptr) {
+      const float sq =
+          v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z + v[c].w * v[c].w;
+      if constexpr (kHalfExperts) {
+        // The stream's energy in channel order, one FMA per element: an
+        // explicit chain, so the order does not follow the schedule.
+        float e2 = ss[s];
+        e2 = __fmaf_rn(v[c].x, v[c].x, e2);
+        e2 = __fmaf_rn(v[c].y, v[c].y, e2);
+        e2 = __fmaf_rn(v[c].z, v[c].z, e2);
+        ss[s] = __fmaf_rn(v[c].w, v[c].w, e2);
+      } else {
 #pragma unroll
-          for (unsigned k = 0; k < kStreams; ++k)
-            ss[k] += k == s ? sq : 0.0F;
-        }
+        for (unsigned k = 0; k < kStreams; ++k)
+          ss[k] += k == s ? sq : 0.0F;
       }
     }
   }
