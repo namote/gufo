@@ -7943,3 +7943,26 @@ reference for 1, 2, 8 and 35 tokens, with maximum absolute error
 1.49e-8 across state and output. Expected saving 2 ms EXL3 pp2048,
 against the 28.4 ms control kernel (25.4 ms at 1700ab736). Device
 speed and model quality are pending.
+
+### 11e routed full-tile extent (rejected at compile screen)
+
+Pinned gfx1151 Q4_K pair, 128 rows, against `4e21f3b9a`. The K
+window starts at the first WMMA and ends at the last static WMMA.
+The scalar compare column counts the emitted `s_cmp_lg …,1`
+pattern. These are static sites, not executed counts for a tile.
+
+| Schedule | VGPR | Private B | VGPR spills | Scalar compare sites | K-window vmcnt(0) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 155 | 0 | 0 | 209 | 21 |
+| K16 panel fallthrough | 214 | 0 | 0 | 145 | 21 |
+| Full unrolled and partial rolled | 100 | 288 | 0 | 47 | 164 |
+| Full and partial unrolled | 219 | 0 | 0 | 128 | 21 |
+| K32 panel fallthrough | 222 | 0 | 0 | 56 | 24 |
+| Shared SGPR extent | 157 | 0 | 0 | 233 | 21 |
+
+The rolled loop makes the accumulator array addressable and uses
+scratch despite the zero spill-count metadata. Scalarizing the extent
+alone leaves tests inside the full tile. The fallthrough variants
+keep live accumulator copies and lower to predicate branches. The
+current K32 schedule remains the sole source path. Estimated saving
+0 ms with the unchanged path. No device execution.
