@@ -8942,3 +8942,17 @@ updates. The new synchronization uses the shared BlockMax. The per-row F32
 products, score mask and Q4_K rescore stay on the same arithmetic. The
 gfx1151 instance uses 23 VGPRs and zero private scratch/spills in both builds.
 Estimated saving is 8–20 us per GDN step. GPU timing and parity are pending.
+
+### MTP verify attribution by role (rocprofv3 kernel trace, serialized)
+
+After 11y (GDN/Router verify fixes kept: serial GdnDecodeFused 66 → 47,
+RouterFused 48 → 26 µs per step; bench fng MTP 51.9 → 52.9). Matched 4-row
+verify pass, µs base → current: routed down Q5_1 6,325 → 9,930 (one wave
+per output row, 8× the waves of base's 8 rows per wave, float Sub16Dot vs
+int dot4 on Q8_1, K=640 second sub-block loop 8/32 lanes; the 4-slot
+expert sharing rarely fires for down), routed gate/up 11,511 → 14,793
+(parity at 2 rows, base cheaper per slot from 3 rows), dense Q8 projections
+flat in base (+0.6%/row) vs ~+7%/row current (in-proj 7,111 → 7,933 at 4
+rows, 10,510 at 8). Draft step: sketch+rescore 299 → 731 µs (SketchScores
+3.1M threads vs base 786K), idle between kernels 194 → 574 µs; step span
+1,394 → 2,283 µs. Data: build/combined5-20261207/prof/kt/.
