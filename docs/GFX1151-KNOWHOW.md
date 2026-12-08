@@ -8006,3 +8006,15 @@ timed: serial pp2048 RoutedF16Product 886 → 913 ms (Q4_K pair 480 → 487,
 Q5_1 down 308 → 327). Removing the per-WMMA liveness tests does not help;
 the earlier 2026-11-02 live-subtile screen (cloned loops raise registers)
 applies. The remaining routed gap is not instruction or branch count.
+
+### Hardware counters over the pinned runtime (not available)
+
+rocprofv3 7.2.4 from the image lists gfx1151 counters (GL2C hit/miss,
+FETCH_SIZE, SQ_WAVE_CYCLES/BUSY, SQC_LDS_BANK_CONFLICT, occupancy, TA busy;
+no SQ stall counters). Run under the Nix 10.1 HIP runtime with the Nix
+libdrm/numa/elfutils/sqlite paths and Nix aqlprofile-10.1, the tool
+initializes (HSA 1.21.0) but every application fails at its first
+`hipHostMalloc` ("weight upload staging allocation failed"), even in plain
+kernel-trace mode. A rocprofiler-sdk 10.1 build is needed; the store holds
+only its derivation and the host has no nix. roctracer 10.1 remains the
+only working tracer.
