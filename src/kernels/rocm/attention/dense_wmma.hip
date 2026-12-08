@@ -351,39 +351,9 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         }
         const v16h p_frag = LoadFragment(p_lds[rb * 16 + sub]);
         v8f next = Wmma(p_frag, v_frag, o_acc[rb][t]);
-        // Like Flash-Next, sum a query's final partial tile over visible
-        // keys only. WMMA can round differently when a zero probability
-        // multiplies a populated future value instead of chunk padding.
-        // Complete tiles keep the matrix-core path and its original order.
-        if (key_start + 15 > start_pos + query_start) {
-          v8f tail = o_acc[rb][t];
-          // Keep the position difference uniform across the wave; only the
-          // even/odd row owner varies between its two half-waves.
-          const int relative_key =
-              static_cast<int>(key_start) -
-              static_cast<int>(start_pos + query_start + row_block_offset(rb));
-#pragma unroll
-          for (std::uint32_t key = 0; key < 16; ++key) {
-            const float value = static_cast<float>(v_frag[key]);
-#pragma unroll
-            for (std::uint32_t i = 0; i < 8; ++i) {
-              if (static_cast<int>(half_id) <
-                      relative_key + 15 - static_cast<int>(2 * i) &&
-                  static_cast<int>(half_id) >= relative_key +
-                                                   static_cast<int>(key) -
-                                                   static_cast<int>(2 * i)) {
-                tail[i] =
-                    fmaf(__half2float(p_lds[rb * 16 + 2 * i + half_id][key]),
-                         value, tail[i]);
-              }
-            }
-          }
-#pragma unroll
-          for (std::uint32_t i = 0; i < 8; ++i)
-            if (static_cast<int>(half_id) <
-                relative_key + 15 - static_cast<int>(2 * i))
-              next[i] = tail[i];
-        }
+        attention::CausalWmmaTail(
+            next, o_acc[rb][t], v_frag, p_lds + rb * 16, key_start,
+            start_pos + query_start + row_block_offset(rb), half_id);
         o_acc[rb][t] = next;
 #if __clang_major__ >= 24
         // Bound overlapping LDS fragments in the unpacked tail. LLVM 24

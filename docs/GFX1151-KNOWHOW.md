@@ -7839,3 +7839,20 @@ An initial four-strip candidate using width eight needed 12 loads and
 four-element strips and the existing full/tail body. Split/non-split host
 cases use independently accumulated F32 dots. Nine host cases pass,
 with maximum absolute error 3.46e-6. GPU timing is pending.
+
+### 11d shared causal PV tail fragments (compile screen)
+
+Dense and selected WMMA now share their visible-key FMA correction. Each
+partial query row reads a contiguous probability fragment once, then
+applies the original causal predicate in arithmetic. Complete key tiles
+keep their matrix-core result. From the pinned gfx1151 objects at
+34b4ad24f, dense 16 × 16 reduced scalar half LDS reads 480 → 0, whole-symbol
+`saveexec` 926 → 90 and VGPR 189 → 182. Packed 32 × 16 changed 960 → 0,
+1818 → 146 and 228 → 226. The unmasked selected KVarN 4/6/8-bit variants
+each changed 64 → 0 half reads and used 226/232/231 VGPR versus
+234/240/239 in `gufo-fm`, with the same LDS footprint. These five instances
+have zero spills before and after. The dense
+480 sites and the 1700ab736 selected 64 sites come from different symbols.
+The dense host reference checks contiguous, paged, packed and ragged
+inputs, with maximum absolute F32 output error 2.04e-4. GPU timing is
+pending.

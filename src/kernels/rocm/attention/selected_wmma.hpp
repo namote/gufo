@@ -642,35 +642,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
           const Fragment p_frag =
               LoadFragment(&p_lds[(rb * 16) + sub][kb * 16]);
           Accumulator next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
-          if constexpr (!kPackHeads) {
-            const std::uint32_t first_key = tile.block[0] * ratio;
-            // WMMA's dot accumulation can change its last bits when zero
-            // probabilities multiply populated future values instead of the
-            // zero padding at a chunk boundary. Accumulate each query's final
-            // partial tile over its visible keys only. Earlier complete tiles
-            // retain the matrix-core path.
-            if (first_key + kKeys - 1 > start_pos + query_start) {
-#pragma unroll
-              for (std::uint32_t i = 0; i < 8; ++i) {
-                const std::uint32_t row = (2 * i) + half_id;
-                const std::uint32_t absolute_query =
-                    start_pos + row_query(rb, row);
-                if (absolute_query < first_key + kKeys - 1) {
-                  float acc = o_acc[rb][t][i];
-                  for (std::uint32_t key = 0;
-                       key < kKeys && first_key + key <= absolute_query;
-                       ++key) {
-                    acc = fmaf(
-                        __half2float(p_lds[(rb * 16) + row][key]),
-                        __half2float(
-                            v_lds[((dim_tile * 16) + sub) * kVtStride + key]),
-                        acc);
-                  }
-                  next[i] = acc;
-                }
-              }
-            }
-          }
+          if constexpr (!kPackHeads)
+            CausalWmmaTail(next, o_acc[rb][t], v_frag[kb], p_lds + rb * 16,
+                           tile.block[0] * ratio, start_pos + row_query(rb, 0),
+                           half_id);
           o_acc[rb][t] = next;
         }
       }

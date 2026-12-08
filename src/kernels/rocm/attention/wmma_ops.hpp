@@ -24,6 +24,35 @@ __device__ __forceinline__ Fragment LoadFragment(const __half* p) {
   return cvt.f;
 }
 
+// A causal tail uses the visible keys in order. Full tiles keep the WMMA
+// result. Load each partial row's probabilities before applying its mask.
+template<unsigned Stride>
+__device__ __forceinline__ void CausalWmmaTail(
+    Accumulator& next, Accumulator prior, Fragment values,
+    const __half (*probability)[Stride], unsigned first_key,
+    unsigned first_query, int half) {
+  constexpr int keys = sizeof(Fragment) / sizeof(_Float16);
+  if (first_key + keys - 1 <= first_query)
+    return;
+  const int relative_key =
+      static_cast<int>(first_key) - static_cast<int>(first_query);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int row = 2 * i + half;
+    const int visible = row - relative_key + 1;
+    if (visible >= keys)
+      continue;
+    auto p = LoadFragment(probability[row]);
+    asm("" : "+v"(p));
+    float tail = prior[i];
+#pragma unroll
+    for (int key = 0; key < keys; ++key)
+      if (key < visible)
+        tail = fmaf(float(p[key]), float(values[key]), tail);
+    next[i] = tail;
+  }
+}
+
 template<unsigned Steps, bool LimitLive = false>
 __device__ __forceinline__ Accumulator QkTile(const Fragment* query,
                                               const __half* key,
