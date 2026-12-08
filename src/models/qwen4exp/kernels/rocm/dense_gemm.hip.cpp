@@ -48,7 +48,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
       !up || !low_rank || !xn || (!mixed && !mixed_half && !mixed_q8) ||
       (inject_w && !inject))
     return false;
-  gemm::LaunchQ8Half<256, 128, 8, 1, true>(
+  gemm::LaunchQ8Half<256, 64, 8, 1, true>(
       up, low_rank, n_tokens, 4 * hidden, rank, rank,
       dense_gemm::MixEpilogue{
           {}, xn, mixed, mixed_half, mixed_q8, n_tokens, hidden},
@@ -135,12 +135,12 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
   const dense_gemm::ConvEpilogue epilogue{{},   conv_w,    history,
                                           qkvz, convolved, n_tokens,
                                           m,    channels,  checkpoint_tokens};
-  gemm::LaunchQ8Half<256, 128, 8, 1>(w, x, n_tokens, m, k, k, epilogue, stream);
+  gemm::LaunchQ8Half<256, 64, 4, 2>(w, x, n_tokens, m, k, k, epilogue, stream);
   return hipGetLastError() == hipSuccess;
 }
 
 const CodeObjectAnchor kCodeObject{
-    gemm::TiledGemm<false, 256, 128, 8, 1, 1,
+    gemm::TiledGemm<false, 256, 64, 4, 2, 1,
                     gemm::Q8HalfTile<dense_gemm::ConvEpilogue>>};
 
 }  // namespace gufo::models::qwen4exp::rocm

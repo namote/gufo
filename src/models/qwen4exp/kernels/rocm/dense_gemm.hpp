@@ -33,10 +33,10 @@ template<unsigned Tokens, unsigned Rows>
 struct ProjectedTile {
   static_assert(Rows % 32 == 0);
   static constexpr unsigned kStoreTokens = Tokens, kStoreRows = Rows;
-  // The two half waves write adjacent tokens into disjoint LDS banks.
-  static constexpr unsigned kStorePitch = Rows + 16;
+  static constexpr unsigned kStorePitch = Rows;
   __device__ static constexpr unsigned Index(unsigned token, unsigned row) {
-    return token * kStorePitch + row;
+    // Adjacent tokens use disjoint half-wave bank sets without padding.
+    return token * kStorePitch + (row ^ ((token & 1) * 16));
   }
   __device__ void Write(gemm::Fragment acc, unsigned t, unsigned r,
                         float* values) const {
