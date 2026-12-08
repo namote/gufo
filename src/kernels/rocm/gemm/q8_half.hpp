@@ -7,7 +7,6 @@
 namespace gufo::hip::gemm {
 template<class Output, bool Interleave = false>
 struct Q8HalfTile : Output {
-  static constexpr bool kQ8Fp32 = std::is_same_v<Output, LinearOutput<float>>;
   const Q8_0Block* w;
   const __half* x;
   unsigned rows, tokens, blocks, first_row;

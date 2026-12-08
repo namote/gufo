@@ -8740,31 +8740,3 @@ EXL3 c03 tg128 30.81/30.79 → 31.01/30.96 (+0.6%); pp2048 GGUF 1,882/1,876
 shared down 4×2 160×1 stays 5.0 ms (11n 1.3): its 48 KiB K64 tile cannot
 co-reside with the routed kernel, which eats the main-lane gain. Quality vs
 base: mean top-20 KL GGUF 0.0024, c03 0.0020; long-prompt greedy 8/8.
-
-### 11s: K panels for cooperative Q8 FP32 projections (compile screen)
-
-The shared tiled launch uses one K32 panel when a cooperative FP32-output
-tile's operands fit the existing gfx1151 L2 raster budget. For 256×128,
-K640 uses 337,920 B and K6144 uses 3,244,032 B against 2,064,384 B, selecting
-K32 for shared down and K64 for GDN out. L2 fit is a shape-derived proxy
-for short K. The measured crossover is still open. Against 11q
-(`c5552e338`), this changes panel grouping within one launch and keeps the
-K16 accumulation order. A universal K32 tile would need zero dispatch
-branches and still one launch, but would give up the traced K64 GDN out
-gain (0.85 → 0.71 ms). The earlier shared-down trace went 1.31 → 5.01 ms
-with K64 under concurrent routed work.
-
-| 256×128 Q8 FP32 instance | VGPR | LDS (B) | LDS with routed (B) |
-| --- | ---: | ---: | ---: |
-| K32 | 214 | 24,576 | 41,216 |
-| K64 | 236 | 49,152 | 65,792 |
-
-Pinned ROCm 10.1 compiled both with zero spills. K32 fits alongside one
-16,640 B routed workgroup under the 65,536 B LDS ceiling. K64 exceeds it
-by 256 B. The archived 0.235 ms of extra routed-down overlap per shared
-launch gives about 11 ms across 47 layers as an estimate within the
-10–20 ms/prefill target. The 3.7 ms side-kernel duration gap includes
-overlap with routed up and cannot be summed as a wall-time saving.
-Existing tiled objects also have ISA differences after the raster
-arithmetic was simplified. Candidate GPU timing and quality remain
-pending. Accepted quality loss is zero.
