@@ -61,6 +61,12 @@ for t in "${targets[@]}"; do
   native_sources=()
   wave32_sources=()
   cpu_sources=()
+  if [[ "$src" -ef tools/bench/f16_hipblaslt_bench.hip ]]; then
+    compile+=(-DENGINE_ENABLE_HIP=1)
+    wave32_sources+=(src/kernels/rocm/gemm/prefill_fp16.hip
+      src/kernels/rocm/activation/swiglu.hip)
+    cpu_sources+=(src/core/quant/ggml_dequant.cpp src/core/quant/ggml_gemm.cpp)
+  fi
   if [[ "$src" -ef tools/qwen27b/dflash_gemm_bench.hip ||
         "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ]]; then
     native_sources+=(src/kernels/rocm/w8a8/direct_wave64.hip)
