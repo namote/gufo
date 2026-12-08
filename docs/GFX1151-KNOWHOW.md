@@ -8275,3 +8275,21 @@ Bench alternating with the 11h build: with both, EXL3 tg128 30.85/30.78 →
 (06d620c5d): tg128 30.79/30.80, pp2048 1,412/1,410 — neutral. The rotate
 change costs decode ~1.4%; reverted. a2ef713d7 kept (trace gain, bench
 neutral).
+
+### Routed kernel hardware counters, base vs current (rocprofiler-sdk 10.1)
+
+rocprofiler-sdk 1.4.1 built from the Nix recipe source over the Nix 10.1
+runtime (build/rocprof101/run.sh; recipe patch 0009 reverted: it needs an
+unlinked glog symbol). gfx1151 exposes 412 counters, including SQ wait
+counters. GGUF pp2048 -n 1, all routed half dispatches summed, base
+1700ab736 / current d1ae10265:
+- Q4_K pair: SQ_WAVE_CYCLES +10.3%; SQ_WAIT_BARRIER 1.35e11 → 1.70e11
+  (+26%), SQ_WAIT_CNT_LGKM +14%, SQ_WAIT_INST_VALU +7%, SQ_WAIT_CNT_VMVS
+  −12%; SQC_LDS_BANK_CONFLICT 219 → 2.18e8; GL2C hits +25%, misses and
+  FETCH_SIZE equal; VALU insts +45%, SALU +76%; SQ_WAVES +67% (capacity
+  grid early exits).
+- Down: SQ_WAVE_CYCLES +18.6%; SQ_WAIT_CNT_LGKM 5.2e10 → 1.49e11 (×2.9),
+  SQ_WAIT_BARRIER +36%, SQ_WAIT_CNT_VMVS +14%; GL2C hits 0.93e9 → 1.84e9
+  (×2.0), misses/FETCH equal; LDS bank conflicts 3.6e8 → 2.9e8.
+DRAM traffic and L2 misses are identical: the gap is LGKM waits (LDS and
+scalar/K$ loads), barrier waits and new LDS bank conflicts in the pair.
