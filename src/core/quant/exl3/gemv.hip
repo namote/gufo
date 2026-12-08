@@ -360,13 +360,18 @@ struct LaunchShape {
 // From the xb2/xb3 sweeps: launches of 352 to
 // 511 two-tile blocks (q, q + k + v) run best with four tiles per wave and four
 // waves; otherwise two tiles per wave, with more waves for narrow outputs
-// and long K.
+// and long K. 64 to 111 blocks (outputs of 2048 to 3583) take eight waves
+// (C04: k 640 / n 2560 10.5 -> 9.4 us, k 4096 / n 2048 41.9 -> 32.9 us;
+// at n 3072 3% faster; n 3840 is 3% slower, so 120 blocks stay out).
 LaunchShape PickShape(unsigned k_tiles, unsigned blocks_two_tiles) {
   if (blocks_two_tiles >= 352 && blocks_two_tiles < 512) {
     return {4, 4};
   }
   if (blocks_two_tiles < 64) {
     return {2, 16};
+  }
+  if (blocks_two_tiles < 112) {
+    return {2, 8};
   }
   if (k_tiles >= 384) {
     return {2, 8};

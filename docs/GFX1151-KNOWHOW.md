@@ -8539,3 +8539,16 @@ correct.sh prompts. Speed, c03 bench alternated HEAD/candidate x2: pp32
 F32 dot. Pre-existing, identical on the HEAD test binary:
 exl3_wide_verification ("deferred budget unbalanced") and
 exl3_prefill_executor ("bucket capacities differ") fail.
+
+### C05 follow-up: C04 eight-wave GEMV rule adopted
+
+With the C05 split-K fix, the held C04 rule (`PickShape`: 64-111 two-tile
+blocks take two tiles x eight waves) keeps c03 spec == AR EQUAL on the four
+prompts (sky, Fibonacci, "Once upon a time", merge_sort; `--raw -t 0 -n
+200`, q8-calibrated HC, k8v8 KVarN). The shape depends on K and n only, so
+verify rows keep the 1-row order. Kernel gain as measured in C04 (n
+2048-3072: 10-25 %); c03 AR tg128 (bench -p 16, alternated twice,
+without -> with rule): 33.06/33.09 -> 33.06/33.05 tok/s (noise, as the C04
+estimate of ~0.13 ms/token predicted). exl3_invariance,
+exl3_shared_invariance, exl3_dense_prefill, exl3_plain_prefill,
+exl3_decode_side_branches, mtp_kv_executor pass.
