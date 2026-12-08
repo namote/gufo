@@ -7824,3 +7824,18 @@ range contains 8 `vmcnt(0)` sites versus 21 in the control. The 1700ab736
 pair has 63/63/21 and 3 full waits in the same counting window. Neither
 the 165-VGPR screen nor the zero-EXEC screen passed. Left only the
 existing K32 implementation. No new GPU timing was taken.
+
+### 11d full-K split row dots (compile screen)
+
+The shared row GEMM resolves whole groups once. On the EXL3 HC singleton
+F16/F32 split-K projection (320 × 10240, each wave sees K=5120), the old
+`gufo-fm` inner-loop listing has 8 load sites, 14 branches and 8 EXEC saves
+including its tail blocks. The full candidate loop has four b64/b128 pairs,
+one backedge and zero EXEC saves. All eight loads precede the first
+`vmcnt(3)`, and the code object uses 53 VGPR versus 26, with zero spills or
+scratch in either. The 1700ab736 ten-step HC projection unrolled its loads.
+An initial four-strip candidate using width eight needed 12 loads and
+95 VGPR, with a runtime token-count branch. The candidate uses four
+four-element strips and the existing full/tail body. Split/non-split host
+cases use independently accumulated F32 dots. Nine host cases pass,
+with maximum absolute error 3.46e-6. GPU timing is pending.

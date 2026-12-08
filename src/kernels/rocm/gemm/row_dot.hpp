@@ -38,28 +38,27 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
                                         unsigned k, size_t stride,
                                         unsigned count, float (&sums)[Tokens]) {
   constexpr unsigned wave_strip = 32 * Width;
-  if constexpr (!Whole && Tokens == 1 && Strips > 1 && ChainAcrossStrips)
+  if constexpr (!Whole && Tokens == 1 && Strips > 1)
     if (k % (Strips * wave_strip) == 0)
       return RowDots<Tokens, Strips, Width, ChainAcrossStrips, true>(
           weights, input, k, stride, count, sums);
   const unsigned lane = threadIdx.x % 32;
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
-  for (unsigned col = lane * Width; col < k; col += Strips * wave_strip) {
-    W w[Strips][Width];
-#pragma unroll
-    for (unsigned s = 0; s < Strips; ++s)
-      if (Whole || s == 0 || s * wave_strip < k - col)
-        ReadDotStrip<W, Width, Whole>(weights, col + s * wave_strip, k, w[s]);
-    for (unsigned tok = 0; tok < Tokens; ++tok) {
-      if (tok >= count)
-        break;
-      const X* x = input + tok * stride;
-      X values[Strips][Width];
+  for (unsigned base = Whole ? 0 : lane * Width; base < k;
+       base += Strips * wave_strip) {
+    const unsigned col = Whole ? base + lane * Width : base;
+    const auto read = [&]<class T>(const T* row, T(&parts)[Strips][Width]) {
 #pragma unroll
       for (unsigned s = 0; s < Strips; ++s)
         if (Whole || s == 0 || s * wave_strip < k - col)
-          ReadDotStrip<X, Width, Whole>(x, col + s * wave_strip, k, values[s]);
+          ReadDotStrip<T, Width, Whole>(row, col + s * wave_strip, k, parts[s]);
+    };
+    W w[Strips][Width];
+    read(weights, w);
+    for (unsigned tok = 0; tok < count; ++tok) {
+      X values[Strips][Width];
+      read(input + tok * stride, values);
       if constexpr (Strips > 1)
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -88,7 +87,7 @@ __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                                unsigned rows, unsigned k) {
   constexpr unsigned channels = RowChannels<Map>() / (SplitK ? 2 : 1);
   const unsigned row = blockIdx.x * channels, t = blockIdx.y * Tokens;
-  const auto count = min(Tokens, tokens - t);
+  const auto count = SplitK ? 1u : min(Tokens, tokens - t);
   if constexpr (requires { Map::kIndexed; }) {
     map.ProjectIndexed(blockIdx.y * (blockDim.x / 32), blockIdx.x, k);
   } else if constexpr (SplitK) {
@@ -123,8 +122,9 @@ struct LinearRows {
     const bool leader = threadIdx.x % 32 == 0;
     float sums[Tokens]{};
     if (!SplitK || r < rows)
-      RowDots(w + size_t(r) * k + offset, x + size_t(t) * ldx + offset, depth,
-              ldx, n, sums);
+      RowDots<Tokens, SplitK ? 4 : 1, SplitK ? 4 : 8>(
+          w + size_t(r) * k + offset, x + size_t(t) * ldx + offset, depth, ldx,
+          n, sums);
     if constexpr (SplitK) {
       if (leader && part)
         other[threadIdx.x / 64] = sums[0];
