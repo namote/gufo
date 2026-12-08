@@ -8762,3 +8762,13 @@ reported units (kCompact 2×, kWeightReuse 4× = at most four block
 generations). Bench alternating with 11q: c03 pp2048 1,413/1,410 →
 1,420/1,418 (+0.55%), tg equal (one noisy 30.35 ± 0.80 run); GGUF equal.
 Quality vs base: c03 mean top-20 KL 0.0019, greedy 8/8. src ±0.
+
+### EXL3 activation sign loads (1532fe628) and DeltaNet register Q/K scales (97da05bca): rejected
+
+Together, bench alternating with 11t: c03 pp2048 1,422/1,418 → 1,424/1,421
+(+0.15%, noise), c03 tg128 30.94/31.03 → 30.75 ± 0.52/30.64 ± 0.50; GGUF
+pp 1,880/1,872 → 1,878/1,874, tg 31.18/31.20 → 31.14/31.02. No prefill gain
+and decode lower and noisier (the activation change raised scaled-assigned
+decode VGPR 24 → 32). Reverted both. Static ISA: activation 733 → 695
+instructions, vmcnt(0) 13 → 3; the +6.5 ms concurrent activation loss and
+the GDN +5.7/+3.5 ms are not explained by these instruction counts.
