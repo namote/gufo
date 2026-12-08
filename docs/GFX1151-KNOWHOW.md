@@ -9185,3 +9185,18 @@ Idea from a public fork (draft head over the first 65,536 rows, reported
 sketch and exact rescore. Ten greedy server prompts, production args:
 fng 48.91 → 49.13 tok/s (acceptance 73.9% → 72.9%), Qwen4 79.63 → 79.16
 (65.7% → 65.2%). Noise; reverted.
+
+### MTP attribution after 11ac (serialized kernel trace, matched rows)
+
+Verify pass busy base → current: 2 rows 35.9 → 38.0 ms (+5.9%), 4 rows
+45.0 → 49.5 (+10%). Routed down Q5_1 per layer 92 → 116 µs (2 rows),
+147 → 200 (4 rows; StripeDot carries the 8 row sums serially in AR order,
+one token per wave, so tokens sharing an expert decode the rows again);
+routed gate/up 4 rows 241 → 275 per layer (gate and up in one wave, ballot
+grouping in every wave); Q8 row GEMMs ~3% slower; GdnDecodeFused/Router
++190–420 µs per verify. Draft step busy 1,232 → 1,477 µs: sketch 320 → 460
+µs per launch at 65,536 rows (float FMA per 2-bit code, exp2f per row group
+per lane; base used Q8_1 activations), plain Normalize 26 µs vs 2.6 µs
+cached RmsNorm; the routed 1-row path is a gain (−171). Host gaps between
+passes unchanged (~0.3–0.4 ms per cycle in both). Per cycle 2 rows 39.5 →
+41.7 ms, 4 rows 52.0 → ~56 ms.
