@@ -7989,3 +7989,11 @@ Estimated saving 2 ms EXL3 pp2048 against the 27.6 ms control kernel
 (21.0 ms at 1700ab736). Device speed and model quality are pending.
 HcCombine's plain symbol has the same 36 vector loads and eight LDS
 sites as 1700ab736, with 18 → 16 vector waits. Its current source stays.
+
+### 11e: GDN raw keys and inline router grouping kept; HC singleton operand reverted
+
+Serial pp2048 vs 11d: EXL3 GdnKernel 28.1 → 24.8 ms (base 25.4),
+RouterTopKTiles 26.4 → 22.6 (base 21.0); GGUF HcMixQ8Fused 163.7 → 165.3
+(edb699aec, singleton packed HC operand) → reverted. Bench alternating
+11d / 11e (two rounds): EXL3 tg128 30.63, 30.55 / 30.76, 30.82, pp2048
+1,409 / 1,409; GGUF pp2048 1,824 / 1,816 (the HC change), tg128 30.9 / 31.0.

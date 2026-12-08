@@ -114,12 +114,12 @@ __launch_bounds__(kThreads) __global__
     FusedWait(&st->done[0], kRows);
     // Start the up reads while the down phase produces their activations.
     const unsigned b = unsigned(lane) / 2;
-    q8::PackedStrip first[kTokens <= 4 ? 8 : 4]{};
+    q8::PackedWeight first[kTokens <= 4 ? 8 : 4]{};
     if (b < rank_blocks) {
 #pragma unroll
       for (unsigned r = 0; r < std::size(first); ++r)
-        first[r] = q8::PackedStrip::Fetch(rows[r * rank_blocks + b],
-                                          unsigned(lane) % 2 * 16);
+        first[r] = q8::FetchPackedWeight(rows[r * rank_blocks + b],
+                                         unsigned(lane) % 2);
       __builtin_amdgcn_sched_barrier(0);
     }
     // The epilogue's operands: wave t's norm and inject weights.
@@ -158,13 +158,12 @@ __launch_bounds__(kThreads) __global__
       lo_ready = true;
     }
     const q8::PackedInput low{lo_s, rank_blocks};
-    q8::PackedStrip first_input;
-    if (kTokens == 1 && b < rank_blocks)
-      first_input = low.Fetch(0, b, unsigned(lane) % 2);
-    const auto mix_row = [&](unsigned r, const q8::PackedStrip* prefetched) {
+    const auto mix_row = [&](unsigned r, q8::PackedWeight* prefetched) {
+      if (prefetched)
+        asm volatile("" : "+v"(prefetched->scale_bits));
       float sums[kTokens];
       q8::PackedRowDot(rows + r * rank_blocks, low, 0, kTokens, rank_blocks,
-                       sums, prefetched, kTokens == 1 ? &first_input : nullptr);
+                       sums, prefetched);
       if (!lane)
         for (int t = 0; t < kTokens; ++t)
           gate_s[t][s][e0 + r] = sums[t];
