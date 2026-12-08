@@ -8265,27 +8265,3 @@ DeltaNet fused convolution has 108 matched launches and
 prefill. In the archived base and 11h code objects, VGPR is 213 → 226,
 LDS 22,688 → 24,896 B, global loads 56 → 68 and LDS waits 56 → 89.
 The higher resource counts do not isolate a single cause.
-
-### Paired EXL3 expert input rotation (11i compile screen)
-
-In the archived serial window, 1,536 decode rotation launches take
-14.50 → 18.35 ms. The base launches one gate or up projection per
-workgroup using grid Z. The shared pre-change workgroup uses one wave
-for both rotations serially. The candidate launches one wave per
-projection within that workgroup, using the same input and expert for
-two separate output slabs. This preserves one kernel launch per
-assignment grid. The normal raw prefill uses RotateGateUpTokens.
-
-On the assigned-row wave, base / pre-change / candidate static sites
-are 231 / 334 / 225 instructions, 20 / 40 / 20 LDS operations, and
-5 / 10 / 6 full vector waits. VGPR is 22 / 29 / 20 and scratch is zero.
-Each candidate workgroup uses two waves. Both can read the activation
-and metadata, so per-wave counts alone leave the workgroup cost open.
-The qualification-only packed pair changes from 381 to 259 instructions,
-VGPR 28 → 18 and full vector waits 13 → 8. The single-bank symbol
-adds one instruction and has the same resource counts. The EXL3
-combine body has matching candidate and control code hashes.
-The working estimate is a 2 ms reduction in the full serial window,
-within the 3.85 ms historical rotation difference.
-The CPU address check covers 32 cases. Device speed and model quality
-are pending.
