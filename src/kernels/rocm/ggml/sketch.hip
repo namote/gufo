@@ -82,16 +82,13 @@ __global__ __launch_bounds__(kSketchThreads) void SketchScores(
     unsigned rows, unsigned k) {
   const unsigned lane = threadIdx.x % 32, groups = k / 32;
   const unsigned row = blockIdx.x * (kSketchThreads / 32) + threadIdx.x / 32;
-  if (row >= rows)
-    return;
   const auto first = std::size_t(row) * groups;
-  const float row_scale = row_scales[row];
+  const auto* packed = reinterpret_cast<const std::uint8_t*>(codes);
   float sum = 0;
   // Each lane owns the four codes stored in one byte of a K32 group.
-  for (unsigned g = lane / 8; g < groups; g += 4) {
-    const unsigned word =
-        codes[first + g].words[(lane % 8) / 4] >> (8 * (lane % 4));
-    const float scale = row_scale * exp2f(-float(scales[first + g]) / 16);
+  for (unsigned g = lane / 8; row < rows && g < groups; g += 4) {
+    const unsigned word = packed[sizeof(SketchGroup) * (first + g) + lane % 8];
+    const float scale = row_scales[row] * exp2f(-float(scales[first + g]) / 16);
     const auto* values = x + 32 * g + 16 * ((lane % 8) / 4) + lane % 4;
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j)
@@ -99,12 +96,14 @@ __global__ __launch_bounds__(kSketchThreads) void SketchScores(
                  sum);
   }
   sum = WaveSum(sum);
-  if (!lane) {
+  if (!lane && row < rows)
     scores[row] = sum;
-    if (isfinite(sum)) {
-      const unsigned bits = __float_as_uint(sum);
-      atomicMax(maximum, bits ^ (bits >> 31 ? ~0U : 0x80000000U));
-    }
+  __shared__ float waves[kSketchThreads / 32];
+  const float best =
+      attention::BlockMax(row < rows && isfinite(sum) ? sum : -INFINITY, waves);
+  if (!threadIdx.x && best > -INFINITY) {
+    const unsigned bits = __float_as_uint(best);
+    atomicMax(maximum, bits ^ (bits >> 31 ? ~0U : 0x80000000U));
   }
 }
 __global__ void Rescore(const void* weights, const float* x, float* scores,

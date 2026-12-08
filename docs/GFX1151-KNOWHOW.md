@@ -8931,3 +8931,14 @@ for expert WMMA outside prompt phase, with the existing final-row rewrite.
 The saved MTP trace supplies no decode evidence for changing those bounds.
 The packed-pair fixture now covers 129 assignments across three tiles.
 GPU parity, timing and the resource impact on AR are pending.
+
+### 11y draft sketch maximum (2026-12-08)
+
+Serial `sm-cand` averages 754 us per sketch versus 320 us for the packed
+integer control. The F32 sketch now reads each interleaved byte directly and
+publishes one finite maximum per workgroup, down from one per output row.
+At 98,304 prefix rows the maximum receives at most 12,288 instead of 98,304
+updates. The new synchronization uses the shared BlockMax. The per-row F32
+products, score mask and Q4_K rescore stay on the same arithmetic. The
+gfx1151 instance uses 23 VGPRs and zero private scratch/spills in both builds.
+Estimated saving is 8–20 us per GDN step. GPU timing and parity are pending.
