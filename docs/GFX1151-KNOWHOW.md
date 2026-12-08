@@ -8600,47 +8600,6 @@ down 160×1 1.33 → 5.03 ms (48 KiB LDS, now runs into routed down). EXL3 c03
 template and grid), ActivateExpertRows vs RestoreActivateScaleBuckets +6.5,
 wide in-proj/QKV +4.9, GDN +3.5, router −3.3.
 
-### 11v DeltaNet Q/K reduction (compile screen)
-
-The main-lane prefill B traces (`cc-base`/`cq-cand` and
-`ce-base`/`ce-cand`) attribute 5.7 ms GGUF and 3.5 ms EXL3 c03 to GDN.
-`1700ab736` uses four-token windows with a three-window register prefetch.
-The shared kernel stages eight tokens with one window prefetched. Both use
-one LDS barrier per window after the initial publish and keep the FP32 state
-in registers between the initial load and final store, with an optional
-checkpoint store. The 48×1 and 1×48 grids both launch 48 blocks of 256
-threads, one per value head. All four instances have zero WMMA instructions.
-GGUF consumes convolved rows with boundary repairs in the shared kernel.
-Both EXL3 instances fuse the convolution. The old EXL3 window rolls raw
-samples through registers and reduces Q/K inside the token loop. The shared
-fetch reads the taps' input rows and reduces Q/K once at stage time.
-
-ROCm 10.1 Clang 24 gfx1151, using the traced binaries and a matched object
-build of the candidate. Counts are static sites across the whole symbol.
-
-| Format | `1700ab736` VGPR / LDS B / LDS permutes | Traced shared | Candidate |
-| --- | ---: | ---: | ---: |
-| GGUF FP32 state, half output | 204 / 22,688 / 0 | 196 / 24,896 / 50 | 196 / 24,896 / 20 |
-| EXL3 c03 FP32 state and output | 213 / 22,688 / 0 | 226 / 24,896 / 50 | 226 / 24,896 / 20 |
-
-All six instances have zero spills and scratch. The common Q/K butterfly
-used 15 `ds_bpermute_b32` instructions per active wave and window. Using
-the existing register shuffle removes those instructions from both stage
-sites while preserving the lane pairing and sum order. The other LDS
-permutes belong to output quantization. Full `lgkmcnt(0)` waits fall
-from 56 to 48 in GGUF and from 65 to 54 in EXL3. The old kernels also
-differ in memory scheduling and dual issue, so the trace difference cannot
-be assigned to the butterfly alone.
-
-Estimated savings against the traced shared build are 0.1–0.4 ms per
-pp2048 in each format. This assumes 25–100 cycles saved on the critical
-wave per eight-token window at 2.4 GHz across 34–35 launches. Overlap and
-actual wait latency are unmeasured. The change reuses one helper in three
-lines with zero net source growth. Changing the staging depth would also
-change the live inputs and LDS schedule. The focused HIP object build and
-CPU GDN reference and route policy tests pass. Device quality and net speed
-against production are pending.
-
 ### 11q lane-weight panel scheduling (compile screen)
 
 Matched ROCm 10.1 objects for 11n and 11o show four `s_cbranch_execz`
