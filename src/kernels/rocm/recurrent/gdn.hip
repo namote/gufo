@@ -619,7 +619,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     float* out, void* out_q8_1, RollbackRows state_snapshots,
     RollbackRows conv_snapshots, std::uint32_t tokens, std::uint32_t k_heads,
     std::uint32_t v_heads, float eps, GdnFusedState* st, GdnChain chain) {
-  const auto n_tokens = ab_tokens == 1 ? 1u : tokens;
+  const auto n_tokens = ab_tokens ? ab_tokens : tokens;
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t kWaves = kThreads / 32;
   constexpr std::uint32_t kGdnBlocksPerHead = d * kGdnLanes / kThreads;
@@ -637,8 +637,8 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     if (block < ab_blocks) {
       const std::uint32_t row = block * kWaves + threadIdx.x / warpSize;
       if (row < 2 * v_heads) {
-        ProjectRow<ab_type, ab_tokens, 4, 4>(ab_w, ab_x, ab_out, 2 * v_heads,
-                                             ab_k, row, threadIdx.x % warpSize);
+        ProjectRow<ab_type, ab_tokens, ab_tokens == 1 ? 4 : 2, 4>(
+            ab_w, ab_x, ab_out, 2 * v_heads, ab_k, row, threadIdx.x % warpSize);
       }
       FusedDone(&st->ab_done);
       return;

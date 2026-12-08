@@ -37,6 +37,7 @@ __device__ inline float BlockSum(float v, float* shared) {
   return total;
 }
 
+// The caller provides fresh scratch or synchronizes its previous readers.
 __device__ inline float BlockMax(float v, float* shared) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -44,7 +45,6 @@ __device__ inline float BlockMax(float v, float* shared) {
   }
   const int lane = threadIdx.x % warpSize;
   const int warp = threadIdx.x / warpSize;
-  __syncthreads();
   if (lane == 0) {
     shared[warp] = v;
   }

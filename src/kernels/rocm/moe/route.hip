@@ -25,7 +25,6 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
   for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
     mx = fmaxf(mx, row[e]);
   mx = BlockMax(mx, scratch);
-  __syncthreads();
   float exp_sum = 0;
   for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
     scores[e] = __expf(row[e] - mx);
@@ -45,7 +44,7 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
     rank[j] = e < experts ? scores[e] : -INFINITY;
   }
   const auto base = std::size_t(token) * used;
-  float sum = 0.f;
+  float sum = 0.f, choice = 0.f;
   unsigned selected = 0;
   for (unsigned s = 0; s < used; ++s) {
     float best = -INFINITY;
@@ -54,7 +53,7 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
     for (unsigned j = 0; j < Capacity / 32; ++j) {
       unsigned e = lane + 32 * j;
       float r = rank[j];
-      if (e < experts && !(selected & (1u << j)) && r > best) {
+      if (!(selected & (1u << j)) && r > best) {
         best = r;
         id = e;
       }
@@ -68,7 +67,6 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
         id = i;
       }
     }
-    float weight = 0;
     if (id == ~0u) {
       // An undefined score cannot select an out-of-range ID. Marked slots
       // are excluded even when all probabilities are nonfinite.
@@ -81,19 +79,18 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
 #pragma unroll
       for (int d = 16; d; d >>= 1)
         id = min(id, XorLane(id, d));
-    } else
-      weight = scores[id];
+      best = 0.f;
+    }
     if (!lane)
       ids[base + s] = int(id);
-    if (lane == s % 32)
-      weights[base + s] = weight;
+    if (lane == s)
+      choice = best;
     if (lane == id % 32)
       selected |= 1u << (id / 32);
-    sum += weight;
+    sum += best;
   }
-  const float denom = fmaxf(sum, 6.103515625e-5f);
-  for (unsigned s = lane; s < used; s += 32)
-    weights[base + s] = weights[base + s] / denom;
+  if (lane < used)
+    weights[base + lane] = choice / fmaxf(sum, 6.103515625e-5f);
 }
 template<unsigned Capacity>
 __global__ void RouterTopKKernel(const float* logits, unsigned stride, int* ids,

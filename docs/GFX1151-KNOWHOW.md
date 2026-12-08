@@ -8885,5 +8885,27 @@ grouped per expert up to 4 slots, SketchScores 4 K32 groups per wave, src
 +67): fng MTP 47.7 → 52.8 (+10.5%), Qwen4 MTP 69.4 → 73.4 (+5.8%), base
 69.7 / 81.4. Serial trace after 11x (us per GDN step, base → current): all
 matvecs 959 → 1,322 (RowGemm), GdnDecodeFused 35 → 66, RouterFused 21 → 48,
-sketch 20 → 62, new RoutedF16Product 44 and TiledGemm/W8A8 37 per step;
-total 1,219 → 1,776.
+sketch 20 → 62. The reported total was 1,219 → 1,776. Its matrix attribution
+mixed prompt and decode work. All 288 RoutedF16Product, 726 TiledGemm and 612
+W8A8BlockedWmma launches in `sm-cand` precede the first decode GDN kernel.
+The 612 blocked W8A8 launches in `sm-base` also precede it.
+
+### 11y fused verification projections (2026-12-08)
+
+In matched eager four-row launches in `prof/sm-*`, GDN averages 34.9 →
+67.9 us and Router 15.9 → 38.1 us. Both builds submit one GDN and one router
+per layer for all rows. The GDN recurrence walks tokens in order in both
+builds, and Router runs one selection CTA per token. The candidate had
+specialized complete dot strips only for singleton inputs. The shared dot
+now uses complete strips and explicit unrolling for its aligned multi-row
+instantiations. The Router keeps each selected weight in its owning lane
+and removes two redundant CTA barriers.
+
+ROCm 10.1/gfx1151 F16 Router with four input rows uses 66 VGPRs versus 87 at
+11x. Its static instruction count grows from 1,538 to 2,348 with complete and
+ragged strip bodies. For GDN alpha/beta, the four-strip experiment peaked
+at 164 VGPRs on eight inputs; two strips keep three to eight inputs at 117
+VGPRs, the 11x level. The kernel uses the existing launch's exact input
+count when alpha/beta is fused. Both changes have zero private scratch and
+VGPR spills on the inspected instances. Estimated saving is 8–18 us per
+GDN step in the router and 4–12 us in GDN. Timing and GPU parity are pending.

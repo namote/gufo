@@ -38,11 +38,12 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
                                         unsigned k, size_t stride,
                                         unsigned count, float (&sums)[Tokens]) {
   constexpr unsigned wave_strip = 32 * Width;
-  if constexpr (!Whole && Tokens == 1 && Strips > 1)
+  if constexpr (!Whole && Strips > 1)
     if (k % (Strips * wave_strip) == 0)
       return RowDots<Tokens, Strips, Width, ChainAcrossStrips, true>(
           weights, input, k, stride, count, sums);
   const unsigned lane = threadIdx.x % 32;
+#pragma unroll
   for (unsigned tok = 0; tok < Tokens; ++tok)
     sums[tok] = 0;
   for (unsigned base = Whole ? 0 : lane * Width; base < k;
@@ -56,7 +57,10 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
     };
     W w[Strips][Width];
     read(weights, w);
-    for (unsigned tok = 0; tok < count; ++tok) {
+#pragma unroll
+    for (unsigned tok = 0; tok < Tokens; ++tok) {
+      if (tok >= count)
+        continue;
       X values[Strips][Width];
       read(input + tok * stride, values);
       if constexpr (Strips > 1)
@@ -71,8 +75,10 @@ __device__ __forceinline__ void RowDots(const W* weights, const X* input,
         }
     }
   }
-  for (unsigned t = 0; t < count; ++t)
-    sums[t] = WaveSum(sums[t]);
+#pragma unroll
+  for (unsigned t = 0; t < Tokens; ++t)
+    if (t < count)
+      sums[t] = WaveSum(sums[t]);
 }
 
 template<class Map>
