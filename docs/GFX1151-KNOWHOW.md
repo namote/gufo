@@ -9510,3 +9510,64 @@ No kernel or production change, so no speed or c03 run. Full
 119/120, only exl3_prefill_overlap failing. With the bound removed,
 exl3_moe_kernel (0.0154) and exl3_format_matrix (0.0022) fail again:
 117/120 (build/codex/f5/after-revert.log).
+
+### Q4 MTP served-decode attribution vs pre-refactor base; draft sketch at 74 % of DRAM (2026-12-10)
+Production q4 MTP (s1 10 prompts) was 83.2 tok/s vs 88.8 for the
+pre-refactor base (combined5 base/obj), same 65.1 % acceptance, while
+bench spec p16 was equal (81.4); so the loss is per cycle, not per draft.
+Serialized rocprofv3 traces of `serve` (q4.args, greedy code-think and
+code-nothink, `build/codex/q4mtp/tr/{base,head,cand}-s1`, scripts in
+`build/codex/q4mtp/{sc,an}`; unserialized rocprofv3 hangs in queue
+interposition, as for c03). Per round (one verify + 2.6 drafts, mean
+R 3.6): kernel busy base 25.26 ms, HEAD 28.16 ms, trace wall 29.8 / 32.6.
+Untraced served rounds (server log duration / draft_rounds, code-think):
+base 27.5 ms, HEAD 30.6 ms; host gaps (wall - busy) are the same in both,
+so the 3 ms is kernel time. Role table, us per pass:
+
+| role | base | HEAD | note |
+|---|---:|---:|---|
+| draft step (all) | 875 | 1235 | sketch 283 -> 582, rescore 12 -> 46 |
+| verify R=4 total | 23908 | 25811 | |
+| routed down (Q8_0 x24, Q5_K x16) | 4003 | 4786 | 107.7 -> 124.4, 88.7 -> 112.6 us/launch |
+| routed gate/up | 5588 | 5750 | |
+| dense | 7390 | 7746 | 65536-row Q8 24.8 -> 27.8; F16 LinearRows 4096 7.9 -> 17.6 |
+| HC mix | 3070 | 3298 | 39.4 -> 42.3 |
+| GDN fused | 939 | 1164 | 31.3 -> 38.8 per layer |
+| lm head (Q6_K) | 1838 | 2032 | |
+| router | 303 | 442 | 7.6 -> 11.0; base flat in R, HEAD +0.8 us/row |
+| glue (quantize, act) | 327 | 120 | |
+
+Kept: `SketchScores` reads a K32 group pair per lane as one 16-byte code
+load and a two-byte scale load per row (8 rows per wave per pass, two
+passes per block), inputs in LDS stripes padded to 68 floats (conflict-free
+float4 reads), scale levels from an LDS table of the same exp2f, and sums
+`scale * (dot(codes, x) - 1.5 sum(x))` per group. `Rescore` runs one wave
+per 32 rows: a ballot of the rows within the margin, then the unchanged
+one-row `QuantWarpBlockDot<Q4_K>` per survivor (rescored logits identical).
+Sketch scores are a screen only (order change can move a row at the margin;
+drafts were identical here: 1268/826 both arms). Serialized: sketch
+600.8 -> 318.6 us (56.6 MB of codes+scales: 94 -> 178 GB/s, 74 % of 240),
+rescore 47.0 -> 11.1 us, draft step 1235 -> 928 us (base 875); 140 VGPRs,
+no scratch. Served, H C C H after host preflight: q4 MTP 83.26/82.97 ->
+85.14/85.19 tok/s (+2.5 %, drafts 1268 accepted 826 in every run), fng MTP
+47.69/47.65 -> 48.21/48.38 (+1.3 %, 1209/878 every run); q4 pp2048
+3529/3534 -> 3531/3526, tg128 56.14*/58.17 -> 57.51/58.14 (* noisy run; the
+sketch runs only in drafts). MTP == AR (greedy, 200 tokens short and code
+prompts, 64 after a ~2,400-token prompt; q4 also 1,100): q4, fng, c03 all
+EQUAL; q4 AR repeat EQUAL; mtp_ops, gdn_ops, verify_row_order pass.
+Rejected (serialized, us per launch HEAD -> candidate, R = 2/3/4/5):
+- GDN verify prefetch (token t+1's k/q/v/alpha/beta loaded during token t,
+  compile-time for multi-token instances only, same arithmetic): VGPRs
+  116 -> 194 for the fused grid, 29.0/33.3/38.8/44.3 -> 30.9/35.3/40.5/44.6.
+  Occupancy of the whole fused grid (conv/prep/epilogue share the count)
+  outweighs the hidden latency. Patch: build/codex/q4mtp/rejected-gdn-prefetch.patch.
+- Router inputs staged in LDS per projection block (tokens x k <= 48 KB,
+  same values and order): 8.6/9.8/11.0/12.8 -> 9.8/11.5/13.1/15.6. The
+  staging copy and barrier cost more than the L2 input rereads; the
+  per-row growth is elsewhere (32 blocks of one row per wave). Patch:
+  build/codex/q4mtp/rejected-router-staging.patch.
+Open, by size per verify pass: routed down (+0.8 ms at R=4; base runs
+several output rows per wave with integer dots, ours one wave per row in
+the one-row order: needs a strip order shared with AR, see 11z/C05),
+dense Q8 and F16 LinearRows (+0.45 ms), HC mix (+0.23), GDN (+0.23),
+lm head (+0.19), router (+0.14); the draft step is 53 us over base.
