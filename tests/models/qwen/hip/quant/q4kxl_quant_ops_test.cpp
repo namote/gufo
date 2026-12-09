@@ -307,8 +307,14 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
   HIP_CHECK(hipFree(d_y));
 }
 
-/// Score direct Q8_0 scalar and batched projections against decoded CPU
-/// weights. Other formats keep their existing dispatch regression checks.
+// A verification row must equal the AR row bit for bit: greedy draft output
+// equal to AR is a definition check, not a byte-identity gate.
+bool SameBits(float a, float b) {
+  return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+/// Score scalar and batched projections: equal bits, then decoded CPU
+/// weights.
 void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
                              std::size_t rows = 64, std::size_t columns = kK) {
   const auto weights = MakeWeights(format.type, rows, columns, 0x2468ACE0U);
@@ -361,10 +367,12 @@ void TestSmallBatchExactness(const FormatCase& format, std::size_t batch,
                         hipMemcpyDeviceToHost));
     for (std::size_t row = 0; row < rows; ++row) {
       const float actual = batched[(token * rows) + row];
-      mismatches += !gufo::test::Q8DotMatchesCpu(
-          format.type, weights.data() + row * row_bytes,
-          std::span(x).subspan(token * columns, columns), decoded, single[row],
-          actual, row, rows, token);
+      // A verification row is the AR row: equal bits, then the F32 bound.
+      mismatches += !SameBits(single[row], actual) ||
+                    !gufo::test::Q8DotMatchesCpu(
+                        format.type, weights.data() + row * row_bytes,
+                        std::span(x).subspan(token * columns, columns), decoded,
+                        single[row], actual, row, rows, token);
     }
   }
 
@@ -444,6 +452,11 @@ void TestFusedSwiGLU(gufo::core::GgmlType gate_type,
   const auto gate_bytes = gufo::quant::QuantizedRowBytes(gate_type, columns),
              up_bytes = gufo::quant::QuantizedRowBytes(up_type, columns);
   for (std::size_t index = 0; index < actual.size(); ++index) {
+    if (!SameBits(actual[index], expected[index]) ||
+        !SameBits(actual[index], packed[index])) {
+      ++mismatches;
+      continue;
+    }
     {
       const auto row = index % rows, token = index / rows;
       const auto input_row = std::span(x).subspan(token * columns, columns);
@@ -503,7 +516,8 @@ void TestPackedProjectionSwiGLU(const FormatCase& format) {
     std::size_t mismatches = 0;
     for (std::size_t index = 0; index < batch * rows; ++index) {
       const auto row = index % rows, token = index / rows;
-      if (!std::isfinite(actual[index]) || !std::isfinite(expected[index])) {
+      if (!std::isfinite(actual[index]) || !std::isfinite(expected[index]) ||
+          !SameBits(actual[index], expected[index])) {
         ++mismatches;
         continue;
       }
@@ -932,10 +946,11 @@ void TestGroupedVerification(const FormatCase& format, std::size_t rows,
     std::size_t mismatches = 0;
     for (std::size_t index = 0; index < batch * rows; ++index) {
       const auto row = index % rows, token = index / rows;
-      mismatches += !gufo::test::Q8DotMatchesCpu(
-          format.type, host_weights.data() + row * row_bytes,
-          std::span(x).subspan(token * columns, columns), decoded,
-          actual[index], expected[index], row, rows, token);
+      mismatches += !SameBits(actual[index], expected[index]) ||
+                    !gufo::test::Q8DotMatchesCpu(
+                        format.type, host_weights.data() + row * row_bytes,
+                        std::span(x).subspan(token * columns, columns), decoded,
+                        actual[index], expected[index], row, rows, token);
     }
     for (std::size_t index = batch * rows; index < actual.size(); ++index)
       mismatches += std::bit_cast<std::uint32_t>(actual[index]) != 0xA5A5A5A5U;

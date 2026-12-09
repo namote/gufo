@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/w8a8/direct_gemm_kernel.hpp"
 
 namespace gufo::hip {
@@ -47,14 +48,26 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
                                              std::size_t wide_m,
                                              std::size_t wide_k,
                                              std::size_t valid_rows = 0) {
+#pragma clang fp reassociate(off) contract(off)
   static_assert(TokensPerStep > 0 && Batch % TokensPerStep == 0);
   static_assert(HardwareWaveSize == 32 || HardwareWaveSize == 64);
   static_assert(LogicalLanes == 16 || LogicalLanes == 32);
   static_assert(LogicalLanes == 32 || TilesPerStage == 1);
   static_assert(!FusedSwiGLU || (DistributedOutput && RowsPerWave % 2 == 0));
-  // Sixteen-lane groups keep both original lane partials independently, then
-  // combine them in the same descending butterfly order as scalar decoding.
-  // Only the occupancy hint counts hardware waves.
+  // Formats whose one-row dot is a sequence of K16 steps (AffineSub16Step,
+  // ScaledSub16Step); not Q5_1's carried chain, Q8_0's or Q8_K's block dots.
+  static_assert(
+      WType == core::GgmlType::kQ4_K || WType == core::GgmlType::kQ5_K ||
+      WType == core::GgmlType::kQ6_K || WType == core::GgmlType::kQ3_K ||
+      WType == core::GgmlType::kIQ4_XS || WType == core::GgmlType::kIQ4_NL ||
+      WType == core::GgmlType::kQ5_0 || WType == core::GgmlType::kIQ3_S);
+  // Verification row i equals the AR row (QuantWarpBlockDot) bit for bit:
+  // logical lane L takes the one-row GEMV's sub-blocks in its order
+  // (LaneSub16), forms each K16 dot as the same explicit FMA chain (affine
+  // formats then subtract min * sum(x), AddAffineSub16), adds it to the lane
+  // sum and reduces the lanes in the wave sum's butterfly. Sixteen-lane groups
+  // keep both original lane partials independently, then combine them in that
+  // order. Only the occupancy hint counts hardware waves.
   using Index = std::conditional_t<NarrowIndex, std::uint32_t, std::size_t>;
   const Index m = static_cast<Index>(wide_m);
   const Index k = static_cast<Index>(wide_k);
@@ -85,6 +98,14 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
   constexpr Index kTileStride = kSubsPerTile * kStride;
   constexpr bool kHasOffset =
       WType == core::GgmlType::kQ4_K || WType == core::GgmlType::kQ5_K;
+  constexpr Sub16Order kOrder = Sub16OrderOf(WType);
+  // The sub-block at stage position `pos` (phase-major, then tile, then
+  // lane) of the 32 * TilesPerStage sub-blocks from `tile_base`.
+  const auto sub_at = [](Index tile_base, Index pos) {
+    return static_cast<Index>(
+        LaneSub16(kOrder, static_cast<unsigned>(tile_base / 32 + pos / 32),
+                  static_cast<unsigned>(pos % 32)));
+  };
   __shared__ float staged_x[Batch * kTileStride];
   // Affine formats use the same activation sum for every output row.
   // Compute it once during staging, in the decode GEMV's left-to-right order.
@@ -97,18 +118,26 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
   const Index num_sub = k / kSubElems;
   const Index row_bytes = QuantRowBytes(WType, k);
   float sums[kPhases][RowsPerWave][Batch] = {};
+  // A strip lane's second sub-block (LaneSub16 at the next, odd step).
+  constexpr Index kSecondSub =
+      LaneSub16(kOrder, 1, 0) - LaneSub16(kOrder, 0, 0);
+  QuantSub16 carry[kPhases][kOrder == Sub16Order::kLinear ? 1 : RowsPerWave];
 
-  for (Index tile_base = 0; tile_base < num_sub;
+  // A strip lane's second sub-block lies in the next 32-sub step: finish a
+  // partial final 64-sub group.
+  const Index sub_end =
+      kOrder == Sub16Order::kLinear ? num_sub : (num_sub + 63) / 64 * 64;
+  for (Index tile_base = 0; tile_base < sub_end;
        tile_base += 32 * TilesPerStage) {
 #pragma unroll
     for (Index phase = 0; phase < kPhases; ++phase) {
-      // One thread stages a whole (token, sub-block) so it can accumulate that
-      // sub-block's activation sum sequentially while it has the values.
+      // Slot `sub` holds the sub-block that the lane computing that slot
+      // reads in the one-row order.
       for (Index flat = threadIdx.x; flat < Batch * kSubsPerTile;
            flat += blockDim.x) {
         const Index token = flat / kSubsPerTile;
         const Index sub = flat % kSubsPerTile;
-        const Index source_sub = tile_base + phase * LogicalLanes + sub;
+        const Index source_sub = sub_at(tile_base, phase * LogicalLanes + sub);
         float* dst = staged_x + (token * kTileStride) + (sub * kStride);
         float total = 0.0F;
 #pragma unroll
@@ -123,22 +152,25 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
           const Index group = kCompact ? vector ^ ((sub >> 1U) & 3U) : vector;
           *reinterpret_cast<float4*>(dst + (group * 4)) = value;
           if constexpr (kHasOffset) {
-            // Left to right, term by term, matching the GEMV's scalar loop.
+            // Left to right, term by term, as AffineSub16Step.
             total += value.x;
             total += value.y;
             total += value.z;
             total += value.w;
           }
         }
-        if constexpr (kHasOffset) {
+        if constexpr (kHasOffset)
           staged_sums[(token * kSubsPerTile) + sub] = total;
-        }
       }
       SyncKQuantTile();
 
       for (Index tile = 0; tile < TilesPerStage; ++tile) {
         const Index slot = tile * 32 + lane;
-        const Index sub = tile_base + phase * LogicalLanes + slot;
+        const Index sub = sub_at(tile_base, phase * LogicalLanes + slot);
+        // A strip lane's two sub-blocks share their packed bytes: decode
+        // both in the even step and keep the second for the odd step.
+        const bool carried =
+            kOrder != Sub16Order::kLinear && (tile_base / 32 + tile) % 2 != 0;
         if (sub < num_sub) {
           QuantSub16 decoded[RowsPerWave];
 #pragma unroll
@@ -148,10 +180,17 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
                     ? (row_base + r) / 2 + ((row_base + r) % 2) * output_rows
                     : row_base + r;
             const Index safe_row = row < m ? row : m - 1;
-            DecodeQuantSub16<NarrowIndex>(
-                WType,
-                static_cast<const std::uint8_t*>(w) + (safe_row * row_bytes),
-                sub, decoded[r]);
+            const auto* weights =
+                static_cast<const std::uint8_t*>(w) + (safe_row * row_bytes);
+            if constexpr (kOrder == Sub16Order::kLinear) {
+              DecodeQuantSub16<NarrowIndex>(WType, weights, sub, decoded[r]);
+            } else if (carried) {
+              decoded[r] = carry[phase][r];
+            } else {
+              DecodeQuantSub16<NarrowIndex>(WType, weights, sub, decoded[r]);
+              DecodeQuantSub16<NarrowIndex>(WType, weights, sub + kSecondSub,
+                                            carry[phase][r]);
+            }
           }
           // Group independent token dots without reordering an output's sums.
 #pragma unroll
@@ -228,10 +267,11 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
 #pragma unroll
                   for (Index r = 0; r < RowsPerWave; ++r) {
                     const std::int8_t* q = decoded[r].q + (group * 4);
-                    dots[r][local_token] += static_cast<float>(q[0]) * xv.x;
-                    dots[r][local_token] += static_cast<float>(q[1]) * xv.y;
-                    dots[r][local_token] += static_cast<float>(q[2]) * xv.z;
-                    dots[r][local_token] += static_cast<float>(q[3]) * xv.w;
+                    float& dot = dots[r][local_token];
+                    dot = __builtin_fmaf(static_cast<float>(q[0]), xv.x, dot);
+                    dot = __builtin_fmaf(static_cast<float>(q[1]), xv.y, dot);
+                    dot = __builtin_fmaf(static_cast<float>(q[2]), xv.z, dot);
+                    dot = __builtin_fmaf(static_cast<float>(q[3]), xv.w, dot);
                   }
                 }
               }
@@ -242,18 +282,15 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
               for (Index local_token = 0; local_token < TokensPerStep;
                    ++local_token) {
                 const Index token = token_base + local_token;
-                if constexpr (kHasOffset) {
-                  sums[phase][r][token] +=
-                      (decoded[r].scale * dots[r][local_token]) -
-                      (decoded[r].offset *
-                       staged_sums[(token * kSubsPerTile) + slot]);
-                } else {
-                  // Decode rounds the scaled dot before accumulating it. Keep
-                  // its explicit rounding local to that product.
-                  const float contribution =
-                      __fmul_rn(decoded[r].scale, dots[r][local_token]);
-                  sums[phase][r][token] += contribution;
-                }
+                // The one-row GEMV's K16 step (AffineSub16Step or
+                // ScaledSub16Step).
+                if constexpr (kHasOffset)
+                  sums[phase][r][token] = AddAffineSub16(
+                      sums[phase][r][token], decoded[r], dots[r][local_token],
+                      staged_sums[(token * kSubsPerTile) + slot]);
+                else
+                  sums[phase][r][token] = AddScaledSub16(
+                      sums[phase][r][token], decoded[r], dots[r][local_token]);
                 if constexpr (Batch == 16 && HardwareWaveSize == 64)
                   asm volatile("" : "+v"(sums[phase][r][token]));
               }
@@ -281,6 +318,8 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
         }
       }
       final[r] = ReduceKQuantColumns<kColumns, LogicalLanes / 2>(values);
+      // WaveSum's +0 normalization: a -0 sum stores +0, as one-row decode.
+      asm("v_add_f32 %0, 0, %0" : "+v"(final[r]));
     }
     const Index token = lane / kLanesPerToken;
     if (lane % kLanesPerToken == 0 && token < Batch &&
@@ -292,8 +331,7 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
           if (row < output_rows) {
             const float gate = final[2 * r];
             const float up = final[2 * r + 1];
-            const float sigmoid = activation::GatedValue(1.0F, gate);
-            y[token * output_rows + row] = (gate * sigmoid) * up;
+            y[token * output_rows + row] = activation::SiluF(gate, up);
           }
         }
       } else {
@@ -316,6 +354,7 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
         }
         sums[0][r][token] =
             ReduceKQuantWave<LogicalLanes / 2>(sums[0][r][token]);
+        asm("v_add_f32 %0, 0, %0" : "+v"(sums[0][r][token]));
       }
     }
     if (lane == 0) {

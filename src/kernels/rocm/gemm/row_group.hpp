@@ -72,7 +72,7 @@ struct SwiGluRows {
     gate.Dots(input, row, 1, k, g);
     up.Dots(input, row, 1, k, u);
     if (threadIdx.x % 32 == 0)
-      output[row] = activation::GatedValue(g[0], g[0]) * u[0];
+      output[row] = activation::SiluF(g[0], u[0]);
   }
 };
 }  // namespace gufo::hip::gemm

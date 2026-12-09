@@ -9331,3 +9331,58 @@ timeout 1200 s): 105/120 pass. The 15 failures are the open items above,
 plus qwen4exp.attention_ops and qwen_q4kxl_quant_ops_test (timeout). The
 affected tests passed again after the final head_gate/SiluF edit
 (regress-post.log).
+
+### F3 27B verification == AR: grouped GEMM on the one-row lane order, -2.3 % DFlash2 accepted (2026-12-09)
+Closes the open "27B verification != AR" item above (F1, F2) for the
+projections. Per-op dumps (decode vs width-2 verify, row 0 of every row
+buffer after each op) found three diverging ops: dense Q4_K/Q5_K/Q6_K/IQ4_XS
+projections (decode `QuantWarpBlockDot` walks strips, lane = strip, while
+`SmallBatchKQuantExactFp32GEMMKernel` gave lane = K16 sub-block, other
+arithmetic), Q8_0 (implicit mul+add fused differently) and SwiGLU (three
+spellings). Kept:
+- `lane_order.hpp` `LaneSub16`: the decode lane order (Q4_K/Q5_K: per 64
+  sub-blocks lane L takes 2L - L%2, then +2; Q6_K the ForQ6Strips map;
+  others linear). The grouped kernel stages and decodes in it, carries a
+  strip's second decoded sub-block to the odd step and rounds the stage
+  loop to whole 64-sub groups (without it a partial last group lost its
+  second sub-blocks). Width 4 strip formats use TilesPerStage 2.
+- One K16 step shared by both: `AffineSub16Step` (dot(q,x), sum(x), then
+  `sum + fma(scale, dot, -(min*sum(x)))`, grouped with staged sum(x)) and
+  `ScaledSub16Step` (`fma(scale, dot, sum)`); explicit FMAs, because device
+  fast math contracts regardless of `contract(off)`.
+- `QuantWarpBlockDot` `reassociate(off)`: fast math had reassociated the two
+  strip adds per lane, so no batched order could match.
+- Q8_0 explicit FMA chains in `Q8BlockLaneDot` and the small-batch Q8_0 GEMM;
+  SwiGLU `SiluF(g, u)` in decode rows, batched rows and the fused gate.
+- +0 normalization after the grouped reductions, as WaveSum.
+Definition checks: verify widths 2..16 equal AR logits bit for bit (F3
+dump driver, removed); `qwen_q4kxl_quant_ops_test` now requires batched ==
+scalar bits (and skips the slow CPU dot on mismatch); `verify_row_order_test`
+models the lane order, the carry distance and the 16-lane phases.
+`qwen27b_kvarn_decode_test` and `inference_backend_gpu_test` pass again.
+AR output bits change for Q4_K/Q5_K/Q6_K/IQ4_XS/Q8_0 rows and SwiGLU.
+
+Speed, gufo bench -r 1 alternated twice, base = a530a1a4d build:
+| | 27B pp2048 | 27B tg128 | 27B DFlash2 tg128 | fng tg128 | q4 tg128 |
+|---|---|---|---|---|---|
+| base | 730.2/724.5 | 12.63/12.62 | 23.66/23.72 | 31.21/31.26 | 58.19/58.13 |
+| kept | 726.6/722.8 | 12.65/12.64 | 23.14/23.16 | 31.24/31.29 | 58.06/58.14 |
+fng/q4 pp2048 within noise. Trade: DFlash2 -2.3 %, accepted by the user
+2026-12-09 because verification == AR is a definition check (the old
+"no speed loss" gate for this fix is waived; old value 0 %, new -2.3 %).
+Serialized DFlash2 trace (-p 16 -n 64; verification uses widths 4 and 8),
+grouped kernel ms by (type, width), base / affine-weight form fma(scale,
+q, -min) (rejected) / strip carry + sum(x) form / linear-order timing
+control (wrong numerics): Q4 w4 78/86/83/76, Q4 w8 216/230/236/221,
+Q5 w4 325/365/332/322, Q5 w8 841/936/914/841, Q6 w4 201/231/200/203,
+Q6 w8 298/311/285/283, IQ4 w4 170/161/163/164, IQ4 w8 452/429/428/429.
+The strip order itself costs Q4_K/Q5_K at width 8 (+9 %); width 4
+recovers with TilesPerStage 2 (Q4 76, Q5 318). Rejected at width 8:
+TilesPerStage 2 (Q5 995, Q4 258), no compact staging (Q5 912), no
+coefficient-first schedule (Q5 919). Rejected earlier (F3 first pass):
+verify -> decode order through RowGemm (DFlash2 -57 %), decode -> grouped
+linear order (AR tg -3.4 %).
+Still open: `qwen27b_target_test` verification after a 2048-token prefill
+differs from ForwardToken (shorter depths pass); `qwen_dflash_gpu_test`
+shared drafter context normalization differs between batched and single
+requests.

@@ -133,21 +133,20 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
 #pragma unroll
             for (Index r = 0; r < RowsPerWave; ++r) {
               const std::uint32_t p = packed[r][kPreloadWeights ? group : 0];
-              block_dots[r][local_token] +=
-                  static_cast<float>(static_cast<std::int8_t>(p & 0xFFU)) *
-                  xv.x;
-              block_dots[r][local_token] +=
-                  static_cast<float>(
-                      static_cast<std::int8_t>((p >> 8U) & 0xFFU)) *
-                  xv.y;
-              block_dots[r][local_token] +=
-                  static_cast<float>(
-                      static_cast<std::int8_t>((p >> 16U) & 0xFFU)) *
-                  xv.z;
-              block_dots[r][local_token] +=
-                  static_cast<float>(
-                      static_cast<std::int8_t>((p >> 24U) & 0xFFU)) *
-                  xv.w;
+              // The one-row Q8BlockLaneDot chain: explicit FMAs, in order.
+              float& dot = block_dots[r][local_token];
+              dot = __builtin_fmaf(
+                  static_cast<float>(static_cast<std::int8_t>(p & 0xFFU)), xv.x,
+                  dot);
+              dot = __builtin_fmaf(
+                  static_cast<float>(static_cast<std::int8_t>(p >> 8U)), xv.y,
+                  dot);
+              dot = __builtin_fmaf(
+                  static_cast<float>(static_cast<std::int8_t>(p >> 16U)), xv.z,
+                  dot);
+              dot = __builtin_fmaf(
+                  static_cast<float>(static_cast<std::int8_t>(p >> 24U)), xv.w,
+                  dot);
             }
           }
         }
@@ -156,8 +155,9 @@ __launch_bounds__(WavesPerBlock * 32, 1) __global__
 #pragma unroll
           for (Index local_token = 0; local_token < TokensPerStep;
                ++local_token) {
-            sums[r][token_base + local_token] +=
-                scale[r] * block_dots[r][local_token];
+            sums[r][token_base + local_token] =
+                __builtin_fmaf(scale[r], block_dots[r][local_token],
+                               sums[r][token_base + local_token]);
             if constexpr (Batch == 16 && HardwareWaveSize == 64)
               asm volatile("" : "+v"(sums[r][token_base + local_token]));
           }

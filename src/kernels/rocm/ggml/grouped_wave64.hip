@@ -12,10 +12,14 @@ void Project(const void* w, const float* x, float* y, std::size_t tokens,
   constexpr unsigned lanes = iq4 && Width <= 4 ? 16 : 32;
   constexpr unsigned rows = Width == 16 ? (iq4 ? 2 : 6) : 4;
   constexpr unsigned waves = 8;
+  // A strip lane's two sub-blocks share one stage (LaneSub16).
+  constexpr unsigned tiles =
+      Sub16OrderOf(Type) != Sub16Order::kLinear && Width <= 4 ? 2 : 1;
   constexpr unsigned rows_per_block = waves * rows * (32 / lanes);
   const dim3 grid((outputs + rows_per_block - 1) / rows_per_block,
                   (tokens + Width - 1) / Width);
-  SmallBatchKQuantExactFp32GEMMKernel<waves, Width, rows, Type, 1, 4, 0, !Gate,
+  SmallBatchKQuantExactFp32GEMMKernel<waves, Width, rows, Type, tiles, 4, 0,
+                                      !Gate,
                                       1, 64, lanes, Width >= 8, Gate, true>
       <<<grid, waves * 32, 0, stream>>>(w, x, y, outputs, k, tokens);
 }
@@ -62,7 +66,7 @@ bool Run(core::GgmlType type, const void* w, const float* x, float* y,
 hipError_t PrepareGroupedProjection() {
   // Project<4,kQ4_K> is in the separately compiled wave64 code object.
   const auto kernel =
-      SmallBatchKQuantExactFp32GEMMKernel<8, 4, 4, core::GgmlType::kQ4_K, 1, 4,
+      SmallBatchKQuantExactFp32GEMMKernel<8, 4, 4, core::GgmlType::kQ4_K, 2, 4,
                                           0, true, 1, 64, 32, false, false,
                                           true>;
   hipFuncAttributes attributes{};

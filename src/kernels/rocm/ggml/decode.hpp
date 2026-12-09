@@ -15,6 +15,7 @@
 
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/iq3s_grid.hpp"
+#include "src/kernels/rocm/ggml/lane_order.hpp"
 #include "src/kernels/rocm/sync.hpp"
 #include "src/kernels/rocm/w8a8/block_dot.hpp"
 
@@ -685,6 +686,45 @@ __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x,
   return Affine ? dot : weight.scale * dot;
 }
 
+// A K16 sub-block's step of a lane sum: dot(q, x) (and for Q4_K/Q5_K sum(x)),
+// each left to right from zero, then scale * dot (- min * sum(x)) added to
+// `sum`. The batched verification rows share the Add* steps. Explicit FMAs:
+// device fast math contracts regardless of `contract(off)`.
+__device__ inline float AddAffineSub16(float sum, const QuantSub16& weight,
+                                       float dot, float xsum) {
+#pragma clang fp reassociate(off)
+  return sum + __builtin_fmaf(weight.scale, dot, -(weight.offset * xsum));
+}
+__device__ inline float AddScaledSub16(float sum, const QuantSub16& weight,
+                                       float dot) {
+  return __builtin_fmaf(weight.scale, dot, sum);
+}
+
+template<class X>
+__device__ inline float AffineSub16Step(float sum, const QuantSub16& weight,
+                                        const X* x) {
+#pragma clang fp reassociate(off) contract(off)
+  float dot = 0.0F, xsum = 0.0F;
+#pragma unroll
+  for (unsigned j = 0; j < 16; ++j) {
+    const float v = static_cast<float>(x[j]);
+    dot = __builtin_fmaf(static_cast<float>(weight.q[j]), v, dot);
+    xsum += v;
+  }
+  return AddAffineSub16(sum, weight, dot, xsum);
+}
+
+template<class X>
+__device__ inline float ScaledSub16Step(float sum, const QuantSub16& weight,
+                                        const X* x) {
+  float dot = 0.0F;
+#pragma unroll
+  for (unsigned j = 0; j < 16; ++j)
+    dot = __builtin_fmaf(static_cast<float>(weight.q[j]),
+                         static_cast<float>(x[j]), dot);
+  return AddScaledSub16(sum, weight, dot);
+}
+
 template<core::GgmlType Type, class Apply>
 __device__ inline void ForQuantSub16(const void* row, unsigned k, unsigned lane,
                                      Apply apply) {
@@ -696,12 +736,24 @@ __device__ inline void ForQuantSub16(const void* row, unsigned k, unsigned lane,
   }
 }
 
+// The lane order QuantWarpBlockDot walks for `Type` (strips for Q4_K, Q5_K
+// and Q6_K); batched verification instances take their sub-blocks from it.
+constexpr Sub16Order Sub16OrderOf(core::GgmlType type) {
+  if (type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K)
+    return Sub16Order::kAffineStrips;
+  return type == core::GgmlType::kQ6_K ? Sub16Order::kQ6Strips
+                                       : Sub16Order::kLinear;
+}
+
 // One wave owns the entire row. Keep the format out of the K loop, including
 // for mixed-format groups, so its scales and byte extraction are constants.
 template<core::GgmlType Type, class X>
 __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
                                           const X* x, unsigned k,
                                           unsigned lane) {
+  // Each lane adds its K16 dots in order (LaneSub16): the batched
+  // verification rows reproduce exactly this sequence.
+#pragma clang fp reassociate(off)
   using core::GgmlType;
   if constexpr (Type == GgmlType::kQ8_0) {
     return Q8BlockLaneDot(base, row_idx, x, k, lane);
@@ -714,14 +766,14 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
       for (unsigned b = 0; b < k / kQ8KBlockSize; ++b)
         sum += Q8KBlockPartial(blocks[b], x + b * kQ8KBlockSize, lane);
     } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
-      ForAffineStrips<Type>(row, k, lane,
-                            [&](unsigned j, const auto& low, const auto& high) {
-                              sum += Sub16Dot<true>(low[0], x + j * 16);
-                              sum += Sub16Dot<true>(high[0], x + (j + 2) * 16);
-                            });
+      ForAffineStrips<Type>(
+          row, k, lane, [&](unsigned j, const auto& low, const auto& high) {
+            sum = AffineSub16Step(sum, low[0], x + j * 16);
+            sum = AffineSub16Step(sum, high[0], x + (j + 2) * 16);
+          });
     } else if constexpr (Type == GgmlType::kQ6_K) {
       ForQ6Strips(row, k, lane, [&](const QuantSub16& weight, unsigned j) {
-        sum += Sub16Dot<false>(weight, x + j * 16);
+        sum = ScaledSub16Step(sum, weight, x + j * 16);
       });
     } else {
       ForQuantSub16<Type>(row, k, lane, [&](unsigned sub, const auto& weight) {
@@ -729,7 +781,7 @@ __device__ inline float QuantWarpBlockDot(const void* base, std::size_t row_idx,
         if constexpr (Type == GgmlType::kQ5_1)
           sum = Sub16Dot<true>(weight, x + sub * 16, sum);
         else
-          sum += Sub16Dot<false>(weight, x + sub * 16);
+          sum = ScaledSub16Step(sum, weight, x + sub * 16);
       });
     }
     return WaveSum(sum);

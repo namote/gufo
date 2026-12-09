@@ -83,12 +83,14 @@ __device__ inline float Q8BlockLaneDot(const void* weights, std::size_t row,
   const auto* w = static_cast<const Q8_0Block*>(weights) + row * blocks;
   float sum = 0;
   for (std::size_t b = warp * 32 + lane; b < blocks; b += warps * 32) {
+    // Explicit FMAs: every Q8_0 dot instance (one-row and batched) rounds
+    // the same way under device fast math.
     float dot = 0;
 #pragma unroll
     for (unsigned i = 0; i < kQ8_0BlockSize; ++i)
-      dot += static_cast<float>(w[b].qs[i]) *
-             static_cast<float>(x[b * kQ8_0BlockSize + i]);
-    sum += __half2float(w[b].d) * dot;
+      dot = __builtin_fmaf(static_cast<float>(w[b].qs[i]),
+                           static_cast<float>(x[b * kQ8_0BlockSize + i]), dot);
+    sum = __builtin_fmaf(__half2float(w[b].d), dot, sum);
   }
   for (int off = 16; off > 0; off >>= 1)
     sum += __shfl_xor(sum, off, 32);

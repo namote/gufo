@@ -10,7 +10,8 @@ static __global__ void SwiGluRows(const float* gate, const float* up,
     return;
   const size_t src = blockIdx.y * input_stride + col;
   const size_t dst = blockIdx.y * width + col;
-  const float y = SiluF(gate[src]) * up[src];
+  // AR and verification rows share this one expression (SiLU-gated up).
+  const float y = SiluF(gate[src], up[src]);
   if (out)
     out[dst] = y;
   if (bf16)

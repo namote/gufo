@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 #include "src/kernels/rocm/gemm/row_shape.hpp"
+#include "src/kernels/rocm/ggml/lane_order.hpp"
 
 namespace {
 using Wave = std::array<float, 32>;
@@ -382,9 +384,133 @@ bool PackedOrder() {
   }
   return true;
 }
+// The one-row GEMV's sub-block sequence per lane (QuantWarpBlockDot):
+// ForAffineStrips, ForQ6Strips, or ForQuantSub16.
+using gufo::hip::Sub16Order;
+using Lanes = std::array<std::vector<unsigned>, 32>;
+Lanes DecodeSubs(Sub16Order order, unsigned subs) {
+  Lanes lanes;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    if (order == Sub16Order::kLinear) {
+      for (unsigned sub = lane; sub < subs; sub += 32)
+        lanes[lane].push_back(sub);
+      continue;
+    }
+    for (unsigned strip = lane; strip < subs / 2; strip += 32) {
+      const unsigned sub = strip % 8;
+      for (unsigned half = 0; half < 2; ++half)
+        lanes[lane].push_back(order == Sub16Order::kAffineStrips
+                                  ? strip * 2 - sub % 2 + half * 2
+                                  : strip / 8 * 16 + sub / 4 * 8 + sub % 4 +
+                                        half * 4);
+    }
+  }
+  return lanes;
+}
+
+// SmallBatchKQuantExactFp32GEMMKernel's walk: stages of 32 * Tiles
+// sub-blocks, Phases = 32 / logical lanes, slot = tile * 32 + lane, and the
+// sub-block LaneSub16 assigns to stage position phase * lanes + slot.
+template<unsigned LogicalLanes, unsigned Tiles>
+Lanes GroupedSubs(Sub16Order order, unsigned subs) {
+  constexpr unsigned phases = 32 / LogicalLanes;
+  Lanes lanes;
+  const unsigned end =
+      order == Sub16Order::kLinear ? subs : (subs + 63) / 64 * 64;
+  for (unsigned base = 0; base < end; base += 32 * Tiles)
+    for (unsigned phase = 0; phase < phases; ++phase)
+      for (unsigned tile = 0; tile < Tiles; ++tile)
+        for (unsigned lane = 0; lane < LogicalLanes; ++lane) {
+          const unsigned pos = phase * LogicalLanes + tile * 32 + lane;
+          const unsigned sub =
+              gufo::hip::LaneSub16(order, base / 32 + pos / 32, pos % 32);
+          // The logical lane of the one-row wave this slot reproduces.
+          if (sub < subs)
+            lanes[pos % 32].push_back(sub);
+        }
+  return lanes;
+}
+
+// The per-lane K16 steps (AffineSub16Step, ScaledSub16Step), then the wave
+// sum. Sixteen-lane groups
+// keep the two halves apart and add them as the butterfly's first step.
+float LaneDot(Sub16Order order, const std::vector<unsigned>& subs,
+              unsigned row) {
+  float sum = 0.0F;
+  for (unsigned sub : subs) {
+    const float scale = 0.0072021484375F * float(1 + (sub + row) % 61);
+    const float minimum = 0.0030670166015625F * float((sub * 3 + row) % 9);
+    float dot = 0.0F, xsum = 0.0F;
+    for (unsigned j = 0; j < 16; ++j) {
+      const float q = float((sub * 7 + j * 5 + row) % 32);
+      const float x = Sample(sub * 16 + j + row * 13);
+      dot = std::fma(q, x, dot);
+      xsum += x;
+    }
+    sum = order == Sub16Order::kAffineStrips
+              ? sum + std::fma(scale, dot, -(minimum * xsum))
+              : std::fma(scale, dot, sum);
+  }
+  return sum;
+}
+
+template<unsigned LogicalLanes, unsigned Tiles>
+bool GroupedRow(Sub16Order order, unsigned subs) {
+  const auto decode = DecodeSubs(order, subs);
+  const auto grouped = GroupedSubs<LogicalLanes, Tiles>(order, subs);
+  if (decode != grouped)
+    return false;
+  for (unsigned row = 0; row < 3; ++row) {
+    Wave scalar, phases[2]{};
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      scalar[lane] = LaneDot(order, decode[lane], row);
+      phases[lane / LogicalLanes % 2][lane % LogicalLanes] =
+          LaneDot(order, grouped[lane], row);
+    }
+    Butterfly(scalar, 16);
+    Wave tile = phases[0];
+    if (LogicalLanes == 16)
+      for (unsigned lane = 0; lane < 16; ++lane) {
+        tile[lane] = phases[0][lane] + phases[1][lane];
+        tile[lane + 16] = phases[1][lane] + phases[0][lane];
+      }
+    Butterfly(tile, LogicalLanes == 16 ? 8 : 16);
+    if (!Same(scalar[0], tile[0]))
+      return false;
+  }
+  return true;
+}
+
+bool GroupedOrder() {
+  // The grouped kernel carries a strip's second sub-block from the even step
+  // to the odd one: that sub-block is the even one plus a fixed distance.
+  for (auto order : {Sub16Order::kAffineStrips, Sub16Order::kQ6Strips}) {
+    const unsigned second =
+        gufo::hip::LaneSub16(order, 1, 0) - gufo::hip::LaneSub16(order, 0, 0);
+    for (unsigned step = 0; step < 8; step += 2)
+      for (unsigned lane = 0; lane < 32; ++lane)
+        if (gufo::hip::LaneSub16(order, step + 1, lane) !=
+            gufo::hip::LaneSub16(order, step, lane) + second)
+          return false;
+  }
+  // K is a multiple of 256: 16 sub-blocks per super-block, partial stages.
+  for (unsigned blocks : {1U, 3U, 4U, 5U, 16U, 21U}) {
+    const unsigned subs = blocks * 16;
+    for (auto order : {Sub16Order::kLinear, Sub16Order::kAffineStrips,
+                       Sub16Order::kQ6Strips})
+      if (!GroupedRow<32, 1>(order, subs) || !GroupedRow<32, 2>(order, subs) ||
+          !GroupedRow<32, 4>(order, subs) || !GroupedRow<16, 1>(order, subs))
+        return false;
+  }
+  return true;
+}
 }  // namespace
 
 int main() {
+  if (!GroupedOrder()) {
+    std::fputs("grouped GGML verification row order differs\n", stderr);
+    return 1;
+  }
   if (!RoutedAndLinear() || !SplitOrder() || !Recurrent()) {
     std::fputs("routed, linear, or GDN verification row order differs\n",
                stderr);
