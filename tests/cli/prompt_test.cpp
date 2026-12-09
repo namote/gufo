@@ -22,6 +22,7 @@ void TestDefaultOptions() {
   assert(!opt->verbose);
   assert(opt->draft_tokens == 7);
   assert(opt->min_draft_tokens == 1);
+  assert(opt->context == 4096);
 }
 
 void TestExplicitFlags() {
@@ -38,6 +39,8 @@ void TestExplicitFlags() {
   assert(!opt->use_chat_template);
   assert(opt->verbose);
   assert(opt->prompt_text == "Test prompt");
+  const std::array<const char*, 3> long_context = {"--context", "16384", "x"};
+  assert(gufo::cli::ParsePromptOptions(long_context)->context == 16384);
   const char* neutral[] = {"--temperature=0", "--top-k=0",
                            "--presence-penalty=0", "-s=0", "Hello"};
   const auto zero = gufo::cli::ParsePromptOptions(neutral);

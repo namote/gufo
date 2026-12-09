@@ -36,6 +36,8 @@ struct PromptOptions : TextDraftOptions<> {
   bool use_chat_template = true;
   bool verbose = false;
   bool force_cpu = false;
+  // GPU context capacity in tokens (prompt plus output).
+  std::uint32_t context = 4096;
   // Empty: the model default.
   std::optional<KvCacheType> kv_cache_type;
   std::map<std::string, std::string> model_options;

@@ -109,6 +109,10 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
   // Speculative & Hardware
   RegisterDraftOptions(parser, opt, DraftCommand::kPrompt);
 
+  parser.AddOption("-c", "--context", "N",
+                   "GPU context tokens, prompt plus output (default: 4096; 0 = "
+                   "model native context)",
+                   "Model", &opt.context);
   RegisterKvCacheTypeOption(parser, &opt.kv_cache_type, "Model");
   RegisterModelOptions(parser, opt.model_options);
   RegisterLoraOption(parser, &opt.lora, "Model");
@@ -214,7 +218,7 @@ bool LoadPromptModel(PromptOptions& opt, PromptModel& model) {
 #endif
   model.cpu = cpu;
   server::TextModelSpec spec{.path = opt.model_path,
-                             .max_context = cpu ? 0u : 4096u,
+                             .max_context = cpu ? 0u : opt.context,
                              .speculative_config = StandaloneDraft(opt),
                              .vision_model_path = opt.vision_model_path,
                              .kv_cache_type = opt.kv_cache_type,
