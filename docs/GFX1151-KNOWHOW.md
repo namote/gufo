@@ -6950,6 +6950,8 @@ rounds), GGUF tg128 30.97 → 30.92 (neutral), GGUF pp2048 1,795 → 1,812;
 serial RoutedF16Product 898 → 886 ms. CPU ctest: the same 3 pre-existing
 failures. Quality vs 1700ab736 (top-20 KL mean): c03 0.0017, GGUF 0.0027,
 Qwen4 0.0184 (0.0238 before).
+Remeasured 2026-12-09 against strict device math: still kept (see "Strict
+device math measured" below).
 
 ### 11a EXL3 prefill attribution and convolution reciprocal candidate
 
@@ -9219,3 +9221,113 @@ Open (real defects, not fixed here; diagnostics added to the tests):
   (TestSmallBatchExactness at 17408x5120 and up).
 - Bench `qwen4exp_experiment_prefill_tile_variants` builds at HEAD; hist mode
   not rerun.
+
+
+### Strict device math measured: loses pp, device fast math stays (2026-12-09)
+
+User asked to drop device fast math (`-Xarch_device -ffast-math
+-Xarch_device -fno-finite-math-only` in cmake/Numerics.cmake) if it cost no
+speed beyond noise. Same preflighted window, old = b8609e811 (fast math),
+new = strict device math (plus the MulRn change below), `gufo bench -p 2048
+-n 128 -r 1`, alternated twice:
+
+| model | pp2048 old | pp2048 strict | tg128 old | tg128 strict |
+|---|---|---|---|---|
+| c03 EXL3 | 1496.7 / 1492.9 | 1483.6 / 1483.2 (-0.8 %) | 33.14 / 33.17 | 32.90 / 33.23 |
+| Flash-Next GGUF | 1876.2 / 1877.9 | 1850.8 / 1852.9 (-1.4 %) | 31.24 / 31.25 | 31.11 / 30.82 |
+| Qwen4 35B-A3B | 3546.8 / 3535.6 | 3518.8 / 3516.7 (-0.6 %) | 58.14 / 58.11 | 57.95 / 57.81 |
+| 27B GGUF | 722.1 / 719.3 | 711.3 / 708.8 (-1.4 %) | 12.63 / 12.62 | 12.61 / 12.61 |
+
+Repeat spread of the old arm is at most 0.3 %, so strict device math costs
+0.6-1.4 % pp2048 on every model (tg within noise except Flash-Next r2).
+Rejected by the "no speed for regression fixes" rule: device fast math
+stays and the broken spots are fixed locally (next entry). Logs:
+build/codex/f2/speed-strict.log.
+
+### F2 fast-math regressions: local fixes kept, pins rejected for speed (2026-12-09)
+
+Bisect between combined4 (275ef501a, all GPU tests passing) and 84ef66d6b
+in a test-target worktree (build/codex/f2/bisect.sh). At 0a99eb5de, just
+before c9d46b116 restored device fast math, the sampling, MTP candidate,
+verification top-k, RoPE and producer-rotation tests pass. c9d46b116 broke
+them. The fixes below keep device fast math and were measured as one set
+(build/codex/f2/speed-minimal.log). Old = b8609e811, alternated twice,
+`-p 2048 -n 128 -r 1`. pp2048: c03 1493.8/1489.7 -> 1492.8/1488.9,
+Flash-Next GGUF 1865.8/1868.6 -> 1864.4/1869.6, 27B 726.3/721.1 ->
+723.5/717.8 (-0.4 %, inside the 0.7 % repeat spread of the old arm). tg128
+unchanged on all three. Kept:
+
+- +-0 sort ties. Fast math assumes no signed zeros, so it folds
+  `v == 0 ? 0 : v`, both in `CandidateKey` and inside hipcub's radix float
+  codec. CandidateKey and PrepareSamplingKernel now map -0 to +0 on the bits.
+  Fixes qwen_sampling_hip_test (size 1025: id 723 came before id 1),
+  qwen4exp.mtp_ops and qwen4exp.verification_sampling.
+- SiLU/sigmoid tails. v_rcp_f32 and v_exp_f32 flush subnormal results, so
+  silu(-87.5) gave -0, and gates below -1.7e38 gave NaN. Gates below -80
+  now take e^(g + 64 ln 2) * numerator * 2^-64. Above -80 the bits are
+  unchanged. qwen_image_21_kernel_test's CPU reference moved to FP64,
+  because FP32 exp overflows past 88.7 and gave -0 at x = -89, where the
+  true value is -1.98e-37.
+- GDN gated head. GatedHeadValues is compiled strict (epilogue.hip) and fast
+  (gdn.hip, delta_rows.hip). rsqrtf, the width division and Beta's
+  exp/division rounded differently (exl3_producer_rotation, 1 ulp apart).
+  It now uses an explicit fmaf with the hardware rcp/rsq and SigmoidF. The
+  mean's bits change only for non-power-of-two widths (none in use: d = 128).
+
+Measured and rejected (combined set, build/codex/f2/speed-localfix.log;
+patch kept in build/codex/f2/localfix/full-localfix.patch). On top of the
+kept set:
+(a) `-Xarch_device -ffp-contract=fast-honor-pragmas`. `-ffast-math` sets
+`-ffp-contract=fast`, which ignores every `#pragma clang fp contract(off)`
+(a probe compile still turned a pinned mul + add into v_fma_f32). So the
+pins in mapped_dot, rule.hpp, gdn.hip, ggml/projection.hip and decode.hpp
+are dead today.
+(b) `gufo::hip::MulRn/AddRn/SubRn` in place of HIP's `__fmul_rn` and
+related intrinsics, which are plain operators here and fuse.
+(c) An FP64 exponent for the RoPE pair frequency. Fast-math powf is
+exp2(e * log2 theta) in FP32, about 1e-6 relative at theta 1e7.
+pp2048 with (a)-(c): c03 1496.2/1491.1 -> 1471.5/1470.0 (-1.5 %),
+27B 724.6/720.5 -> 707.1/702.0 (-2.5 %), Flash-Next -0.5 %, Qwen4 0. Not
+attributed per part. Strict device math, measured before, costs 0.6-1.4 %.
+Left open: qwen4exp.attention_ops (RoPE bound 4 eps * pos * freq).
+Speed-neutral idea: compute log2(theta)/width on the host, one FP32 exp2
+per pair.
+
+Open (culprits found, no speed-neutral fix yet):
+- 27B verification != AR (definition check). 407f8215d replaced the
+  small-batch GEMM's `contract(off)` with `__fmul_rn`. 407f8215d fails, and
+  passes again with the pragma restored. With (b) applied, 4a04b84be passes
+  and 65bfed498 ("replace imported GGML matrix products") fails. Its weight
+  loader rejects F32 norms until 9e8ef752f; the bisect patched that
+  locally. At HEAD + (b), row 0 of width 2 differs from scalar decode in
+  245541 of 248320 logits (max 4.3e-5). It also differs in all five
+  DFlash feature slices, so the divergence starts in an early layer, not
+  at lm_head.
+  Static reading of 65bfed498: decode uses gemm::SwiGluRows
+  (`GatedValue(g, g) * u`), widths 2-8 use activation::SwiGlu
+  (`SiluF(g) * u`), widths 9+ use grouped (`(g * GatedValue(1, g)) * u`).
+  Unifying all three on `SiluF(g) * u` left the counts unchanged.
+  The verify in-proj also moved from RowGroup to projection.hip Direct.
+  Next: dump per-layer hidden states for decode vs width-2 verify. Covers
+  qwen27b_kvarn_decode_test, qwen_dflash_gpu_test and
+  inference_backend_gpu_test, which compare the same paths.
+- qwen_q4kxl_quant_ops_test "stall" is the same mismatch. When the batched
+  result differs from the scalar GEMV, Q8DotMatchesCpu computes a CPU dot
+  for every row, which takes about 20+ minutes at 17408x5120 x batch 42.
+- qwen_prefill_quant_gemm_ops_test fused SwiGLU: first bad tile is token 4,
+  block 0, GPU scale*127 1410.73 vs CPU peak 1411.93. The CPU reference
+  requantizes the BF16 activations itself, so its codes can differ from the
+  GPU Q8_1 codes.
+- gdn_ops "GDN Q8 scale" (block 54: scale*127 0.097983 vs peak 0.097811),
+  routed_wmma_ops "routed expert rows depend on the pass route",
+  exl3_moe_kernel (routed CPU L2 0.0154 vs 2e-3), exl3_format_matrix
+  (down rotation 0.00235), exl3_prefill_executor, exl3_gdn_prefill and
+  exl3_prefill_overlap (residual 0.149 vs 0.0088). All fail inside
+  57..109, the same window as 65bfed498. abliteration_ops (deferred
+  combine 0.5 vs 0.148) fails inside 0..56.
+
+Full `ctest -L gpu` with the kept set (build/codex/f2/ctest-gpu-final.log,
+timeout 1200 s): 105/120 pass. The 15 failures are the open items above,
+plus qwen4exp.attention_ops and qwen_q4kxl_quant_ops_test (timeout). The
+affected tests passed again after the final head_gate/SiluF edit
+(regress-post.log).

@@ -91,7 +91,9 @@ void Conversion() {
   image::Check(hipMemcpy(actual.data(), y.data, actual.size() * 2,
                          hipMemcpyDeviceToHost));
   for (unsigned i = 0; i < actual.size(); ++i) {
-    const float v = Float(i), ref = v / (1.F + std::exp(-v));
+    // FP64 reference: FP32 exp overflows past 88.7 and would give -0.
+    const float v = Float(i),
+                ref = float(double(v) / (1. + std::exp(-double(v))));
     const float got = Float(actual[i]);
     if (std::isnan(ref))
       assert(std::isnan(got));

@@ -215,7 +215,9 @@ void CheckQ8Rows(std::span<const float> ref,
     int codes = 0;
     const auto epsilon = std::ldexp(1.F, -24);
     if (!(std::abs(127 * scale - peak) <= .001F * peak + 127 * epsilon))
-      throw std::runtime_error("GDN Q8 scale");
+      throw std::runtime_error("GDN Q8 scale: block " + std::to_string(i / 32) +
+                               " scale*127 " + std::to_string(127 * scale) +
+                               " peak " + std::to_string(peak));
     for (unsigned j = 0; j < 32; ++j) {
       const int code = std::bit_cast<std::int8_t>(payload[offset + 4 + j]);
       codes += code;

@@ -17,7 +17,16 @@ __device__ __forceinline__ void GatedHeadValues(
     values[j] = c < width ? raw[c] : 0.0F;
     squared = fmaf(values[j], values[j], squared);
   }
+  // epilogue.hip compiles strict and gdn.hip / delta_rows.hip fast: an
+  // explicit FMA and the hardware reciprocal, reciprocal square root and
+  // sigmoid round alike in every instance. A constant width folds rcpf, which
+  // matches the runtime reciprocal only for powers of two (d = 128 today).
+#if defined(__HIP_DEVICE_COMPILE__)
+  const float inv = __builtin_amdgcn_rsqf(fmaf(
+      WaveSum(squared), __builtin_amdgcn_rcpf(static_cast<float>(width)), eps));
+#else
   const float inv = rsqrtf(WaveSum(squared) / width + eps);
+#endif
 #pragma unroll
   for (unsigned j = 0; j < Values; ++j) {
     const auto c = 32 * j + lane;
@@ -26,7 +35,7 @@ __device__ __forceinline__ void GatedHeadValues(
       const auto i = Preloaded ? j : c;
       float v = values[j] * inv * (weight ? weight[i] : 1.0F);
       if (gate && use_gate) {
-        const float g = gate[i], sigmoid = Beta(g);
+        const float g = gate[i], sigmoid = activation::SigmoidF(g);
         v *= activation == GateActivation::kSilu ? g * sigmoid : sigmoid;
       }
       values[j] = v;

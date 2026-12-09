@@ -86,7 +86,11 @@ __global__ void PrepareSamplingKernel(const float* __restrict__ logits,
   if (index >= vocab_size) {
     return;
   }
-  adjusted_logits[index] = isfinite(logits[index]) ? logits[index] : -INFINITY;
+  // Store -0 as +0 on the bits: under device fast math the radix sort's own
+  // float -0 folding is optimized away, splitting +-0 ties out of ID order.
+  const float value = isfinite(logits[index]) ? logits[index] : -INFINITY;
+  const auto bits = __float_as_uint(value);
+  adjusted_logits[index] = __uint_as_float(bits << 1 ? bits : 0U);
   token_ids[index] = static_cast<std::uint32_t>(index);
 }
 

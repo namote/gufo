@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -604,8 +605,33 @@ std::vector<Case> Capture(const char* path, bool check_replay,
               suffix.first(width), prompt_size, true);
           Expect(predictions.size() == width, "verification width mismatch");
           for (std::size_t index = 0; index < width; ++index) {
-            Expect(ByteEqual(executor->CopyVerificationLogits(index),
-                             row.logits[index + 1]),
+            const auto got = executor->CopyVerificationLogits(index);
+            const std::span<const float> want = row.logits[index + 1];
+            if (!ByteEqual(got, want)) {
+              std::size_t differ = 0;
+              float worst = 0;
+              for (std::size_t i = 0; i < std::min(got.size(), want.size());
+                   ++i) {
+                differ += std::bit_cast<std::uint32_t>(got[i]) !=
+                          std::bit_cast<std::uint32_t>(want[i]);
+                worst = std::max(worst, std::abs(got[i] - want[i]));
+              }
+              std::cerr << "verification width=" << width << " row=" << index
+                        << ": " << differ << " of " << want.size()
+                        << " logits differ, max |diff| " << worst << '\n';
+              const auto features = executor->GetVerificationHiddenStates();
+              const auto& scalar = expected_features[index];
+              const std::size_t hidden = executor->GetConfig().hidden_size;
+              for (std::size_t part = 0; part * hidden < scalar.size(); ++part)
+                std::cerr << "  feature slice " << part << " differs="
+                          << !ByteEqual(features.subspan(index * scalar.size() +
+                                                             part * hidden,
+                                                         hidden),
+                                        std::span(scalar).subspan(part * hidden,
+                                                                  hidden))
+                          << '\n';
+            }
+            Expect(ByteEqual(got, want),
                    "adaptive-width verification changed target logits");
           }
           CheckVerificationFeatures(*executor,

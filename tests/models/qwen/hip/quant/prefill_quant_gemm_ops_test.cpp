@@ -322,6 +322,26 @@ void CheckTiledResult(const std::vector<std::uint8_t>& bytes,
   const std::size_t padded = (batch + 15) / 16 * 16;
   const auto blocks = m / 32;
   if (!gufo::test::Q8TilesMatchCpu(bytes, expected, batch, m)) {
+    for (std::size_t t = 0; t < batch; ++t)
+      for (std::size_t b = 0; b < blocks; ++b) {
+        const auto values = std::span(expected).subspan(t * m + b * 32, 32);
+        if (gufo::test::Q8TileMatchesCpu(bytes, batch, m, t, b, values))
+          continue;
+        const auto tile = t / 16 * blocks + b, slot = t % 16;
+        float scale;
+        std::memcpy(&scale, bytes.data() + tile * 576 + 512 + 4 * slot, 4);
+        float peak = 0;
+        for (const float x : values)
+          peak = std::max(peak, std::abs(x));
+        std::cerr << "first bad tile token " << t << " block " << b
+                  << " scale*127 " << scale * 127 << " CPU peak " << peak
+                  << " payload ok "
+                  << gufo::test::Q8TileMatchesCpu(bytes, batch, m, t, b, values,
+                                                  false)
+                  << "\n";
+        t = batch;
+        break;
+      }
     std::cerr << "tiled Q8_1 result differs from CPU, batch=" << batch
               << " m=" << m << "\n";
     std::abort();

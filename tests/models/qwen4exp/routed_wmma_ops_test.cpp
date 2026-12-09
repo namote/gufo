@@ -1323,8 +1323,12 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
       auto ref =
           gufo::test::Q8SwiGLU(HalfDot(gate_type, gate, wr, input, decoded),
                                HalfDot(gate_type, up, wr, input, decoded));
-      if (!HalfCovers(ref, full) || !HalfCovers(ref, part[i]))
+      if (!HalfCovers(ref, full) || !HalfCovers(ref, part[i])) {
+        std::cerr << name << " gate CPU disagreement at slot " << slot
+                  << " row " << row << ": paired " << __half2float(full)
+                  << " part " << __half2float(part[i]) << '\n';
         return false;
+      }
     }
     return true;
   };

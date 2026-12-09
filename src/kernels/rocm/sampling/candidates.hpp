@@ -12,7 +12,10 @@ inline constexpr unsigned kCandidateThreads = 256;
 inline constexpr unsigned kCandidateTile = 4 * kCandidateThreads;
 
 __device__ inline std::uint64_t CandidateKey(float value, std::uint32_t id) {
-  const auto bits = __float_as_uint(value == 0.0F ? 0.0F : value);
+  // Map -0 to +0 on the bits: device fast math drops signed zeros, so a float
+  // `value == 0 ? 0 : value` folds to `value` and splits the +-0 ties.
+  auto bits = __float_as_uint(value);
+  bits = (bits & 0x7FFFFFFFU) == 0 ? 0U : bits;
   const auto ordered = bits & 0x80000000U ? ~bits : bits ^ 0x80000000U;
   return (static_cast<std::uint64_t>(ordered) << 32) |
          (UINT32_MAX - static_cast<std::uint32_t>(id));
