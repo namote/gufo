@@ -161,8 +161,19 @@ struct MappedProjection {
         if (other)
           sums[1][0] = input.Dot(format, other, row, k, pair.input, map.ldx);
       } else if constexpr (kPair<Tokens>) {
-        input.template Dots<2>(format, w, other, row, k, source, count, map.ldx,
-                               sums);
+        // In a verify wider than this instance, an expert group with one
+        // token takes the one-token instance, which loads only that token's
+        // input (measured: a gain from 5 tokens, a loss at 2-3; KNOWHOW).
+        if (count == 1 && map.pairs > Tokens * map.used) {
+          float one[2][1]{};
+          input.template Dots<2>(format, w, other, row, k, {pair.input}, 1,
+                                 map.ldx, one);
+          sums[0][0] = one[0][0];
+          sums[1][0] = one[1][0];
+        } else {
+          input.template Dots<2>(format, w, other, row, k, source, count,
+                                 map.ldx, sums);
+        }
       }
     }
     if (threadIdx.x % 32 == 0) {

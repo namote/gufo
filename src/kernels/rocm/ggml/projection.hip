@@ -244,7 +244,7 @@ struct DirectRows {
         }
       }
     };
-    if (units <= 16)
+    if (moe::HalfWaveRowStripe(k))
       project.template operator()<16>();
     else
       project.template operator()<32>();
@@ -453,7 +453,9 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       using Mapping = MappedProjection<Weight, decltype(input)>;
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     std::is_same_v<Weight, WeightFormat<Type::kQ5_1>>) {
-        const MappedProjection<Weight, decltype(input), 8> strip{
+        // Four output rows per wave (K=640 verify at 2/4/8 tokens: 126/211/
+        // 419 us with eight rows, 112/184/333 with four; KNOWHOW).
+        const MappedProjection<Weight, decltype(input), 4> strip{
             w, other, input, out, second, m, map, weight};
         const auto blocks =
             1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
@@ -468,15 +470,20 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       }
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     kRowStripe<Weight>) {
-        const MappedProjection<Weight, decltype(input), 4> strip{
-            w, other, input, out, second, m, map, weight};
-        const auto blocks =
-            1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
-        if (!other && m >= strip.kRowsPerWave &&
-            moe::RoutedRowStripeGrid(map.entries, blocks, k, compute_units)) {
+        const auto stripe = [&]<unsigned Rows>() {
+          const MappedProjection<Weight, decltype(input), Rows> strip{
+              w, other, input, out, second, m, map, weight};
+          const auto blocks =
+              1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
+          if (other || m < strip.kRowsPerWave ||
+              !moe::RoutedRowStripeGrid(map.entries, blocks, k, compute_units))
+            return false;
           gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
+          return true;
+        };
+        if (moe::HalfWaveRowStripe(k) ? stripe.template operator()<4>()
+                                      : stripe.template operator()<2>())
           return;
-        }
       }
       const Mapping projection{w, other, input, out, second, m, map, weight};
       if constexpr (Mapping::template kRows<4>)

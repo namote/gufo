@@ -9761,3 +9761,85 @@ wmma prefill, qwen4exp hc_mix/gdn/attention/mtp/projection/...).
 Open: GDN prefill +14 % at 8K; HC mix decode +0.23 ms and GDN decode
 +0.23 ms per R=4 verify; lm head Q6_K +0.20 ms; HalfPrefillGemmKernel and
 W8A8 blocked tile orders still outside `TileRaster` (not folded).
+
+### fng MTP verify: routed singletons, Q5_1 four-row stripe, full-wave rows two per wave; GDN probes rejected (2026-12-10)
+fng MTP (s1 10 prompts) was ~48.5 tok/s against 53.0 for the pre-refactor
+base. Serialized `serve` traces, greedy code prompts, fng.args
+(`build/codex/fng/tr`, scripts `build/codex/fng/{sc,an}`; roles as in the
+q4mtp entry). Per round (one verify + 3.8 drafts, mean R 5.0): kernel busy
+base 54.7 ms, HEAD b4aad3210 65.2 ms; host idle equal (5.3 / 5.5 ms), so
+the gap is kernel time. Per verify pass, us (base / HEAD / bundle):
+| role | R=2 | R=4 | R=8 |
+|---|---|---|---|
+| total | 36913 / 39859 / 39001 | 45979 / 52171 / 50816 | 62187 / 81323 / 70437 |
+| routed gate/up (Q4_K pair) | 7018 / 7866 / 7680 | 11889 / 14581 / 14695 | 20486 / 30944 / 24313 |
+| routed down (Q5_1 x43, Q8_0 x5) | 4919 / 6341 / 5543 | 7690 / 10657 / 9148 | 12931 / 20590 / 16358 |
+| dense | 14164 / 14747 | 14414 / 15044 | 14882 / 16016 |
+| HC mix | 4804 / 4899 | 5347 / 5114 | 6615 / 5974 |
+| GDN (GdnDecodeFused per launch) | 32.0 / 36.5 | 40.0 / 48.2 | 49.8 / 72.6 |
+| lm head Q8, router, attention | equal within 0.1 ms | | |
+Draft step 1182 / 1338 / 1310 (routed down Q8_0 167 -> 142). AR (bench -p 16
+-n 64 trace, busy per token): base 31346, HEAD 31845; gate/up 86.2 vs 91.8
+us per launch (Q4_K pair at ~200 GB/s, 83 % of DRAM), Q8_0 down 82.1 vs
+108.4, HC mix 48.8 vs 50.3, Q5_1 down equal (60.6 / 61.3).
+Kept (each output still the one-row instance's value, verify row == AR):
+- Routed gate/up, packed Q8_1 pair (`MappedProjection` token sharing,
+  RowGemm<4>): a ballot group with one token runs the one-token `Dots<2>`
+  instance (the AR instance; only that token's input is loaded) when the
+  map is wider than the instance (pairs > 4 x used). Per launch at R=8
+  644 -> 504 us; R=4 302 -> 305 (neutral). Without the width condition q4
+  lost at R=2/3 (+39/+157 us per pass, served 89.62 -> 88.90 tok/s); with it
+  q4 is unchanged (served 89.73 -> 89.59, noise).
+- Routed Q5_1 short-K down (`DirectRows::StripeDots`): 4 output rows per
+  wave instead of 8. Per launch R=2/3/4/5/8 126/172/211/233/419 ->
+  112/150/184/204/333 us.
+- Routed row stripe (Q8_0/Q4_K/Q5_K by K32 unit): shape rule
+  `moe::HalfWaveRowStripe(k)` (k <= 512, a row fits half a wave): 4 rows per
+  wave, else 2. Q8_0 K=640 AR 108.4 -> 88.9 us (base 82.1), verify R=2/4/8
+  186/315/513 -> 140/245/410 (base 188/236/387). K=512 shapes keep 4 rows
+  (Q5_K two rows measured 84.8 vs 75.4 us at R=4).
+- `gufo prompt/chat -c/--context N` (default 4096): the LONG CLI check in
+  q4b/q4pp printed nothing because a ~9K-token prompt exceeded the fixed
+  4096 context (the error went to /dev/null).
+Rejected (serialized serve trace, us per launch):
+- Whole-map token sharing (one leader per expert over all pairs, members
+  in chunks of 4 by the same wave): gate/up R=8 644 -> 625, down R=4 211 ->
+  231. Weight rereads already hit the caches; the cost is per pair.
+- Q5_1 down without token sharing (one-slot stripe only): R=2/4/8 124/223/
+  431 vs 126/211/419. Neutral; sharing kept.
+- Count==2 groups on a two-token instance inside RowGemm<4>: R=8 504 -> 535,
+  R=4 305 -> 316.
+- GDN fused decode, 6/7/8-token alpha/beta projection split in two halves:
+  VGPRs 151/178/197 -> 116, but R=8 72.6 -> 75.7 us. Not occupancy.
+- GDN recurrence token loop without `unroll(disable)` and the
+  `sched_barrier` after the key load (base's form): 72.6 -> 72.7 at R=8,
+  neutral at R=2/4/5.
+Served and bench, H C C H after host preflight (HEAD b4aad3210 vs bundle):
+| metric | HEAD | bundle |
+|---|---|---|
+| fng MTP s1 10 prompts | 48.41 / 48.66 | 50.52 / 50.34 (+3.9 %, base 53.0; drafts 1220/887 every run); final rule 50.54 / 50.65 |
+| fng tg128 | 30.89 / 30.93 | 31.01 / 30.98 (+0.3 %, base 31.6) |
+| fng pp2048 | 1828.6 / 1818.9 | 1823.4 / 1820.8 (neutral) |
+| fng pp8192 | 1893.6 / 1869.2 | 1890.6 / 1886.0 (neutral) |
+| q4 MTP s1 (final rule, separate H C C H) | 89.67 / 89.79 | 89.58 / 89.60 (noise; 1261/833 every run) |
+| q4 tg128 | 58.98 / 59.10 | 58.89 / 58.93 (noise) |
+| q4 pp2048 | 3601.3 / 3587.8 | 3595.4 / 3602.0 (neutral) |
+| q4 pp8192 | 3663.1 / 3669.4 | 3660.7 / 3666.8 (neutral) |
+| c03 pp8192 | 1558.6 / 1558.0 | 1556.5 / 1557.4 (neutral) |
+| 27B pp8192 | 686.8 / 695.6 | 678.6 / 684.5 (inside the HEAD spread; no changed kernel runs in 27B) |
+| 27B DFlash2 s1 | 28.66 / 28.57 | 28.61 / 28.54 (neutral) |
+Definition checks (bundle before the width condition; that condition only
+chooses between two instances with the same per-token order): MTP == AR
+(200 tokens short and code, 64 after a ~2,400-token prompt; 27B code 1,100)
+q4, fng, c03 and 27B DFlash2 all EQUAL; q4 AR repeat EQUAL; long CLI check
+(~7.4K-token raw prompt, --context 16384): q4 AR repeat and MTP == AR EQUAL;
+fng emits end-of-text as the first token on that raw prompt (0 tokens), so
+it checks nothing for fng; fng served greedy text of all 10 prompts (two
+7,732-token) equal across HEAD and bundle (same drafts). Op tests 18/18
+(ggml_indexed, verify_row_order, ggml_gemm_parity, qwen4exp projection/
+qwen4/mtp/routed_wmma/gdn/hc_mix/attention/moe_ids/glue, prompt_cli).
+Open (fng R=8 per pass vs base): routed gate/up +3.8 ms and routed down
++3.4 ms (per-pair cost; base used integer dots on Q8_1 activations for the
+down, ours decodes Q5_1 to F32 per pair), dense +1.1, GDN +0.85 (R growth
+not explained by registers or loop scheduling). Qwen4 GDN prefill epilogue,
+lm head Q6_K verify rows: not attempted this round.
