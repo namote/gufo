@@ -632,9 +632,11 @@ void ExecutorPrefillExperts() {
   using Access = gpu::ExecutorTestAccess;
   const auto& pp = Access::PrefillScratch(exec);
   const auto assignments = rows * c.num_experts_used;
+  // One bucket per nonempty expert, plus one per further full 64-row tile;
+  // the maximum puts every extra assignment in one expert.
+  const auto active = std::min(assignments, c.num_experts);
   Require(pp.max_assignments == assignments &&
-              pp.max_buckets ==
-                  std::min(assignments, c.num_experts + assignments / 64),
+              pp.max_buckets == active + (assignments - active) / 64,
           "executor bucket capacities differ from production 64-row plan");
   Require(exec.exl3_prefill_scratch_bytes() ==
               gpu::Executor::EstimateExl3PrefillScratchBytes(c, rows),

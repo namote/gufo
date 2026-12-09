@@ -781,6 +781,16 @@ void TestExactCandidatePrefix() {
       CheckHip(hipMemcpy(reference_ids.data(), workspace.sorted_token_ids,
                          64 * sizeof(std::uint32_t), hipMemcpyDeviceToHost),
                "full sort ids");
+      if (!std::equal(reference_ids.begin(), reference_ids.end(),
+                      expected.begin())) {
+        const auto at = std::mismatch(reference_ids.begin(),
+                                      reference_ids.end(), expected.begin());
+        const auto i = at.first - reference_ids.begin();
+        std::cerr << "size=" << size << " fixture=" << fixture
+                  << " position=" << i << " id=" << *at.first
+                  << " (logit " << logits[*at.first] << ") expected "
+                  << *at.second << " (logit " << logits[*at.second] << ")\n";
+      }
       Expect(std::equal(reference_ids.begin(), reference_ids.end(),
                         expected.begin()),
              "full sort independent ordering");

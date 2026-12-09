@@ -9157,3 +9157,65 @@ WMMA) with its weight stream, and the down's stream efficiency (167 vs
 240 GB/s, about 1.1 ms per fng layer). Strip-contiguous expert weights
 are worth taking only as part of an upload re-encoding that the decode
 readers also gain from.
+
+### F1 GPU test triage at 78796b3b6: stale tests corrected, regressions open (2026-12-09)
+
+Full `ctest -L gpu` (build/merge, RelWithDebInfo, 27B and DFlash2 model paths
+set): 120 selected, 26 failed, 2385 s; `qwen_q4kxl_quant_ops_test` was killed
+after 1639 s (it took 11 s on 12-06). The same set already fails at 84ef66d6b
+(12-08 morning) except the six EXL3 items below that are stale tests; the
+qwen27b/qwen4exp regressions date from the 12-06/12-07 refactor waves (all of
+them passed on combined4, 12-06 11:28).
+
+Stale tests corrected (contract changed on purpose; no tolerance widened):
+- `qwen27b_exl3_kernel_test` TestNormFusion: counters sized hidden/128; the
+  q+k+v group needs sum(n)/128 (4096 outputs) at hidden 2176. Passes.
+- `qwen4exp.exl3_ops` input rounding control: core `HadamardBlocks(float)`
+  now scales in FP32 (4d01ebe2a), so the "legacy double-scaled" control is
+  gone; the control asserts core == FP32 producer bin (6) and the explicit
+  double scale still gives bin 7. The legacy E2E oracle equals the ideal one
+  and is replaced by it.
+- `qwen4exp.exl3_wide_verification`: the reserved-bytes formula now counts the
+  mapped rollback pointer tables that DeferredScratchBytes counts. Passes.
+- `qwen4exp.exl3_prefill_executor`: bucket capacity is BucketCapacity
+  (active experts + extra pairs / 64), not min(pairs, experts + pairs / 64).
+- `qwen4exp.qwen4_ops`: the "zero KV heads" negative case passed 24/2 heads,
+  which the group-12 shape rule now accepts; it passes kv_heads 0. Passes.
+- `qwen_q4kxl_quant_ops_test` prefill GEMM: the CPU re-quantization (d =
+  max/127, round) differs from the device quantizer by one code at ties
+  (prefill_quant_gemm_ops_test: max_code_delta 1), giving 3.3-6.8e-5 against
+  the 1e-6 bar on all 11 formats. The reference now takes the device's tiled
+  Q8_1 codes after checking them against the F32 input (half a code); worst
+  2-8e-8, bar unchanged.
+- `qwen_ssm_ops_test` BF16 state: the CPU model rounded the state to BF16 after
+  every row; measured device error vs the exact F32 recurrence 0.0017-0.0031,
+  vs the row-rounded model 0.004-0.0103 (budget 0.01). The concurrent test now
+  compares every storage to the F32 recurrence; the fork test rounds BF16 at
+  each pass end like FP16 (old fork error 0.0199). Budgets unchanged. Passes.
+
+Open (real defects, not fixed here; diagnostics added to the tests):
+- 27B verification != AR: `qwen27b_target_test` "adaptive-width verification
+  changed target logits", `qwen27b_kvarn_decode_test` rejection state != cold
+  AR replay (KL 2e-8, 112/117 components), `qwen_dflash_gpu_test` shared
+  context differs, `inference_backend_gpu_test` cancel/continue changed decode
+  arithmetic.
+- Candidate sort tie order: `qwen_sampling_hip_test` (size 1025, +-0 logits:
+  id 723 at position 1, CPU stable order wants id 1), `qwen4exp.mtp_ops`
+  candidate IDs, `qwen4exp.verification_sampling` top-k order.
+- EXL3/GDN numerics: `exl3_moe_kernel` routed CPU L2 0.0154 at K3 (limit
+  2e-3), `exl3_format_matrix` down rotation 0.00235 (mcg), `exl3_prefill_
+  executor` full expert prefill and `exl3_prefill_overlap` residual exceed the
+  CPU bound, `exl3_producer_rotation` GDN rows 1 ulp apart with/without the
+  rotation epilogue, `exl3_gdn_prefill` grouping, `gdn_ops` "GDN Q8 scale",
+  `attention_ops` prepared query vs CPU RoPE, `routed_wmma_ops` rows depend on
+  the pass route, `abliteration_ops` deferred combine (stream 0 got 0.5,
+  expected 0.1484).
+- Shared SiLU tail under device fast math: `qwen_image_21_kernel_test`
+  silu(-87.5) = -0 (CPU -8.7e-37: the reciprocal of 1 + e^87.5 flushes) and
+  `minimax_h3_dit_analytic` returns NaN for gates below about -1.7e38.
+- `qwen_prefill_quant_gemm_ops_test` fused SwiGLU tiled Q8_1 differs from CPU
+  (batch 128, m 256).
+- `qwen_q4kxl_quant_ops_test` stalls after the grouped verification shapes
+  (TestSmallBatchExactness at 17408x5120 and up).
+- Bench `qwen4exp_experiment_prefill_tile_variants` builds at HEAD; hist mode
+  not rerun.

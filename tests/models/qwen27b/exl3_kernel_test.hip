@@ -579,9 +579,10 @@ void TestNormFusion(std::mt19937& rng, std::size_t hidden_size) {
                         rate,
                         Codebook::kMul1};
   };
-  const DeviceLinear q = make(hidden_size, 2048);
-  const DeviceLinear k = make(hidden_size, 1024);
-  const DeviceLinear v = make(hidden_size, 1024);
+  constexpr std::size_t kQ = 2048, kKv = 1024;
+  const DeviceLinear q = make(hidden_size, kQ);
+  const DeviceLinear k = make(hidden_size, kKv);
+  const DeviceLinear v = make(hidden_size, kKv);
   const DeviceLinear gate = make(hidden_size, kInter);
   const DeviceLinear up = make(hidden_size, kInter);
   const DeviceLinear down = make(kInter, hidden_size);
@@ -609,7 +610,9 @@ void TestNormFusion(std::mt19937& rng, std::size_t hidden_size) {
   gufo::hip::Exl3FastWorkspace ws;
   ws.input_elements = 3 * 8 * hidden_size;
   Check(hipMalloc(&ws.input, ws.input_elements * sizeof(std::uint16_t)));
-  ws.counter_count = hidden_size / 128;
+  // One counter per 128 outputs: the q + k + v group's (4096) or the down
+  // projection's (hidden_size), whichever is wider.
+  ws.counter_count = std::max(hidden_size, kQ + 2 * kKv) / 128;
   Check(hipMalloc(&ws.counters, ws.counter_count * sizeof(std::uint32_t)));
   Check(hipMemset(ws.counters, 0, ws.counter_count * sizeof(std::uint32_t)));
   ws.down_input_elements = 8 * kInter;

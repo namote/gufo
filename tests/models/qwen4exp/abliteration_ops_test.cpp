@@ -8,6 +8,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "src/core/adapt/abliteration.hpp"
@@ -100,7 +101,10 @@ struct ExecutorTestAccess {
         if (!std::isfinite(result[c * 4 + h]) ||
             std::abs(result[c * 4 + h] - expected) > 2e-6)
           throw std::runtime_error(
-              "deferred attention/MoE projection order mismatch");
+              "deferred attention/MoE projection order mismatch: stream " +
+              std::to_string(c) + " channel " + std::to_string(h) + " got " +
+              std::to_string(result[c * 4 + h]) + " expected " +
+              std::to_string(expected));
       }
   }
 };

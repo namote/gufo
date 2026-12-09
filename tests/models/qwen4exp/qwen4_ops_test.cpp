@@ -495,7 +495,7 @@ double CheckWmmaAttention(std::uint32_t n_tokens, std::uint32_t start_pos,
   if (worst > 1e-2)
     throw std::runtime_error("WMMA attention exceeds its tolerance");
   if (q::WmmaCausalAttention(d_q, d_gate, d_k, d_v, mask_ptr, mask_words, out,
-                             n_tokens, start_pos, 24, kKvHeads, kDim, kRatio,
+                             n_tokens, start_pos, kHeads, 0, kDim, kRatio,
                              nullptr))
     throw std::runtime_error("WmmaCausalAttention accepted zero KV heads");
   return worst;

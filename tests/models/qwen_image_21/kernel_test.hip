@@ -97,8 +97,11 @@ void Conversion() {
       assert(std::isnan(got));
     else if (std::isinf(ref))
       assert(got == ref);
-    else
+    else if (!(std::abs(got - ref) <= 0x1p-133F + std::abs(ref) / 256.F)) {
+      std::cerr << "silu bits=" << i << " x=" << v << " ref=" << ref
+                << " got=" << got << '\n';
       assert(std::abs(got - ref) <= 0x1p-133F + std::abs(ref) / 256.F);
+    }
   }
 }
 

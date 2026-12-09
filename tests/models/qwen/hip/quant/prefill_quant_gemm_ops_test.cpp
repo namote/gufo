@@ -321,11 +321,17 @@ void CheckTiledResult(const std::vector<std::uint8_t>& bytes,
                       std::size_t m, std::uint8_t guard) {
   const std::size_t padded = (batch + 15) / 16 * 16;
   const auto blocks = m / 32;
-  if (!gufo::test::Q8TilesMatchCpu(bytes, expected, batch, m))
+  if (!gufo::test::Q8TilesMatchCpu(bytes, expected, batch, m)) {
+    std::cerr << "tiled Q8_1 result differs from CPU, batch=" << batch
+              << " m=" << m << "\n";
     std::abort();
+  }
   if (!std::all_of(bytes.begin() + padded * blocks * 40, bytes.end(),
-                   [guard](auto value) { return value == guard; }))
+                   [guard](auto value) { return value == guard; })) {
+    std::cerr << "tiled Q8_1 result wrote past its tiles, batch=" << batch
+              << " m=" << m << "\n";
     std::abort();
+  }
 }
 
 void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
@@ -562,6 +568,8 @@ void RunFusedNormQuantizeCase(std::size_t batch, std::size_t dim,
 #endif  // defined(ENGINE_ENABLE_HIP)
 
 int main() {
+  // Flush every line, so an abort keeps the earlier results.
+  std::cout << std::unitbuf;
 #if defined(ENGINE_ENABLE_HIP)
   const int device_status =
       gufo::test::GateHipDevice(gufo::test::HipDeviceRequirement::kOptional,

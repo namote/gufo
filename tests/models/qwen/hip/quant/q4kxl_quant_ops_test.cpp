@@ -196,7 +196,8 @@ void TestDecodeGemv(const FormatCase& format) {
 }
 
 /// The prefill GEMM quantizes the activation to Q8_1 per 32 elements, so the
-/// reference must apply the same activation quantization before comparing.
+/// reference takes the device's codes and scales (checked against the CPU
+/// values to half a code) before comparing.
 void TestPrefillGemm(const FormatCase& format, std::size_t batch,
                      std::size_t kM = 128) {
   const auto weights = MakeWeights(format.type, kM, kK, 0x1BADB002U);
@@ -207,28 +208,6 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
     value = static_cast<float>(static_cast<int>(NextRandom(state) & 0xFFFFU) -
                                32768) /
             32768.0F;
-  }
-
-  // CPU model of the device arithmetic: quantize each 32-element activation
-  // block to int8 exactly as QuantizeActivationToQ8_1Kernel does, then take the
-  // dot with the dequantized weight row.
-  std::vector<float> x_requantized(x.size());
-  for (std::size_t token = 0; token < batch; ++token) {
-    for (std::size_t block = 0; block < kK / 32; ++block) {
-      float max_abs = 0.0F;
-      for (std::size_t j = 0; j < 32; ++j) {
-        max_abs =
-            std::max(max_abs, std::abs(x[(token * kK) + (block * 32) + j]));
-      }
-      const float d = max_abs / 127.0F;
-      const float inverse = (d != 0.0F) ? (1.0F / d) : 0.0F;
-      for (std::size_t j = 0; j < 32; ++j) {
-        const std::size_t at = (token * kK) + (block * 32) + j;
-        x_requantized[at] =
-            d *
-            static_cast<float>(static_cast<int>(std::round(x[at] * inverse)));
-      }
-    }
   }
 
   void* d_w = nullptr;
@@ -248,6 +227,29 @@ void TestPrefillGemm(const FormatCase& format, std::size_t batch,
 
   gufo::hip::LaunchQuantizeActivationQ8_1FromFp32(
       static_cast<const float*>(d_x), d_q8, batch, kK, nullptr);
+  // The dot with the dequantized weight row uses the device's tiled Q8_1
+  // activation (scale per token and 32-element block, codes in two K16
+  // halves), so the GEMM is judged apart from the quantizer's tie rounding.
+  std::vector<std::uint8_t> q8(act_bytes);
+  HIP_CHECK(hipMemcpy(q8.data(), d_q8, act_bytes, hipMemcpyDeviceToHost));
+  if (!gufo::test::Q8TilesMatchCpu(q8, x, batch, kK)) {
+    std::cout << "[FAIL] prefill Q8_1 activation " << format.name
+              << " differs from CPU by more than half a code\n";
+    g_failed = true;
+  }
+  std::vector<float> x_requantized(x.size());
+  for (std::size_t token = 0; token < batch; ++token) {
+    for (std::size_t block = 0; block < kK / 32; ++block) {
+      const std::uint8_t* tile =
+          q8.data() + (token / 16 * (kK / 32) + block) * 576;
+      float d = 0.0F;
+      std::memcpy(&d, tile + 512 + 4 * (token % 16), sizeof(d));
+      for (std::size_t j = 0; j < 32; ++j)
+        x_requantized[token * kK + block * 32 + j] =
+            d * static_cast<float>(static_cast<std::int8_t>(
+                    tile[(j / 16) * 256 + (token % 16) * 16 + j % 16]));
+    }
+  }
   gufo::hip::LaunchBatchedQuantGEMMPreQuantized(
       format.type, d_w, d_q8, static_cast<float*>(d_y), batch, kM, kK, nullptr);
   HIP_CHECK(hipDeviceSynchronize());
@@ -987,6 +989,8 @@ void TestRaggedFfnProjections() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Flush every line, so a killed run keeps the earlier results.
+  std::cout << std::unitbuf;
   const FormatCase q4{gufo::core::GgmlType::kQ4_K, "Q4_K"};
   if (argc == 2 && std::string_view(argv[1]) == "--verify-projections") {
     TestDecodeGemv(q4);

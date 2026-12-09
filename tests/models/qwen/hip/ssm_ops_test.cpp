@@ -184,10 +184,10 @@ void TestConcurrentSsmRecurrence() {
                   std::span(ctrl).subspan((2 * row + 1) * heads, heads), aa,
                   bias, state, std::span(out).subspan(row * inner, inner), true,
                   gamma, std::span(z).subspan(row * inner, inner));
-              if (storage == Storage::kBf16)
-                for (auto& x : state)
-                  x = gufo::test::Bf16BitsToFloat(
-                      gufo::test::FloatToBf16Bits(x));
+              // Every storage is judged against the F32 recurrence from the
+              // decoded initial state (the definition); a CPU model that
+              // rounds to BF16 after each row is not the device's storage
+              // order and adds its own rounding error.
             }
           }
           expect_equal(history, conv_state.CopyToHost());
@@ -200,7 +200,10 @@ void TestConcurrentSsmRecurrence() {
                   std::span(expected_state)
                       .subspan(i * state_elems, state_elems),
                   std::span(actual).subspan(i * state_elems, state_elems),
-                  StateBudget(storage), "ragged state");
+                  StateBudget(storage),
+                  storage == Storage::kFp32   ? "ragged FP32 state"
+                  : storage == Storage::kFp16 ? "ragged FP16 state"
+                                              : "ragged BF16 state");
             else if (std::memcmp(
                          result.data() + i * state_elems * element_bytes,
                          state_bytes.data() + i * state_elems * element_bytes,
@@ -555,14 +558,15 @@ void TestRecurrentForkPingPong() {
                                  ? .02
                                  : StateBudget(shape.storage),
                              "forked output");
-                if (shape.storage == Storage::kBf16)
-                  for (auto& v : r)
-                    v = gufo::test::Bf16BitsToFloat(
-                        gufo::test::FloatToBf16Bits(v));
               }
+              // Each pass keeps the state in F32 and stores it once.
               if (shape.storage == Storage::kFp16)
                 for (auto& v : r)
                   v = static_cast<_Float16>(v);
+              if (shape.storage == Storage::kBf16)
+                for (auto& v : r)
+                  v = gufo::test::Bf16BitsToFloat(
+                      gufo::test::FloatToBf16Bits(v));
             }
             cpu::Error(r, std::span(actual).subspan(l * r.size(), r.size()),
                        StateBudget(shape.storage), "forked state");

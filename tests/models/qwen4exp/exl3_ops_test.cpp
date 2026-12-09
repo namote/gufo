@@ -8,19 +8,25 @@
 
 namespace {
 
+// The core HadamardBlocks(float) helper scales in FP32 like the producer: an
+// impulse whose double-scaled value rounds to the neighbouring FP16 bin (7)
+// must land in the FP32 producer's bin (6).
 void InputRoundingControl() {
   BeginCase("input rounding control k=128 n=128 K=5 rows=1 suh=1");
   const float impulse = std::bit_cast<float>(std::uint32_t{0x36931406});
-  std::vector<float> legacy(128);
-  legacy[0] = impulse;
-  ex::HadamardBlocks(legacy);
+  std::vector<float> core(128);
+  core[0] = impulse;
+  ex::HadamardBlocks(core);
   volatile float matched = impulse * 0.0883883461356163F;
-  const auto old_bits = ex::HalfFromDouble(legacy[0]);
+  const auto core_bits = ex::HalfFromDouble(core[0]);
   const auto matched_bits = ex::HalfFromDouble(matched);
-  std::cout << "CONTROL " << current_case << " : legacy_FP16=" << old_bits
-            << " matched_FP16=" << matched_bits << '\n';
-  Require(old_bits == 7 && matched_bits == 6,
-          "double vs FP32 scale crosses an FP16 rounding boundary");
+  const auto double_bits = ex::HalfFromDouble(
+      static_cast<float>(impulse * (1.0 / std::sqrt(128.0))));
+  std::cout << "CONTROL " << current_case << " : core_FP16=" << core_bits
+            << " matched_FP16=" << matched_bits
+            << " double_scaled_FP16=" << double_bits << '\n';
+  Require(core_bits == 6 && matched_bits == 6 && double_bits == 7,
+          "core rotation helper differs from the FP32 producer scale");
 }
 
 template<int K>
@@ -72,26 +78,16 @@ void Projection(unsigned k, unsigned n, int bits,
     BeginCase(Shape("projection fast", k, n, bits, rows));
     Check(hipMemset(y, 0x7F, (65 * n + 16) * sizeof(float)));
     gpu::Exl3Projection(weight.weight, dx, y, rows, scratch, nullptr);
-    std::vector<float> actual(rows * n), expected, legacy;
-    std::size_t legacy_changes = 0;
+    std::vector<float> actual(rows * n), expected;
     Check(hipMemcpy(actual.data(), y, actual.size() * sizeof(float),
                     hipMemcpyDeviceToHost));
     for (unsigned r = 0; r < rows; ++r) {
       const auto input = weight.RotatedInput(0, x.data() + r * k, true);
-      const auto old_input =
-          weight.LegacyRotatedInput(0, x.data() + r * k, true);
-      for (unsigned i = 0; i < k; ++i)
-        legacy_changes += input[i] != old_input[i];
       const auto reference = weight.ProjectRotated(0, input);
-      const auto old_reference =
-          input == old_input ? reference : weight.ProjectRotated(0, old_input);
       expected.insert(expected.end(), reference.begin(), reference.end());
-      legacy.insert(legacy.end(), old_reference.begin(), old_reference.end());
     }
     std::cout << "CONTROL " << current_case
-              << " : legacy_reference_L2=" << RelativeL2(actual, legacy)
-              << " corrected_reference_L2=" << RelativeL2(actual, expected)
-              << " changed_input_values=" << legacy_changes << '\n';
+              << " : reference_L2=" << RelativeL2(actual, expected) << '\n';
     Near(actual, expected, 1e-5, "projection vs FP64 with matched input");
     std::uint32_t canary;
     Check(hipMemcpy(&canary, y + rows * n, 4, hipMemcpyDeviceToHost));
@@ -231,7 +227,7 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
   std::vector<float> expected_gate, expected_up, expected_activation,
       expected_down;
   std::vector<float> restored_down;
-  std::vector<float> ideal, legacy, matched;
+  std::vector<float> ideal, matched;
   std::size_t producer_mismatches = 0, down_mismatches = 0,
               ideal_down_changes = 0;
   const auto compare_half = [&](std::uint16_t expected, std::uint16_t observed,
@@ -265,21 +261,6 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
     for (unsigned j = 0; j < ff; ++j)
       gv[j] = (gv[j] / (1.0F + std::exp(-gv[j]))) * uv[j];
     expected_activation.insert(expected_activation.end(), gv.begin(), gv.end());
-    const auto old_gate_input = gate.LegacyRotatedInput(expert, input, true);
-    const auto old_up_input = up.LegacyRotatedInput(expert, input, true);
-    std::vector<float> old_activation;
-    if (old_gate_input == gate_rotated && old_up_input == up_rotated) {
-      old_activation = gv;
-    } else {
-      old_activation = gate.ProjectRotated(expert, old_gate_input);
-      const auto old_up = up.ProjectRotated(expert, old_up_input);
-      for (unsigned j = 0; j < ff; ++j)
-        old_activation[j] =
-            (old_activation[j] / (1.0F + std::exp(-old_activation[j]))) *
-            old_up[j];
-    }
-    const auto old_down_input =
-        down.LegacyRotatedInput(expert, old_activation.data(), true);
     const auto ideal_rotated = down.RotatedInput(expert, gv.data(), true);
     const auto actual_rotated = down.RotatedInput(
         expert, activation.data() + std::size_t{slot} * ff, true);
@@ -292,11 +273,6 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
       frozen[j] = static_cast<float>(ex::HalfToDouble(observed));
     }
     const auto ideal_result = down.ProjectRotated(expert, ideal_rotated);
-    const auto legacy_result =
-        old_down_input == ideal_rotated
-            ? ideal_result
-            : down.ProjectRotated(expert, old_down_input);
-    legacy.insert(legacy.end(), legacy_result.begin(), legacy_result.end());
     const auto matched_result = down.ProjectRotated(expert, frozen, &raw);
     expected_down.insert(expected_down.end(), raw.begin(), raw.end());
     const auto actual_inner =
@@ -327,16 +303,15 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
     ideal.insert(ideal.end(), ideal_result.begin(), ideal_result.end());
     matched.insert(matched.end(), matched_result.begin(), matched_result.end());
   }
-  // Preserve the old oracle as a measured control, not a relaxed bar. A
+  // Keep the ideal oracle as a measured control, not a relaxed bar. A
   // separately accumulated FP64 gate/up oracle can cross a different down
   // FP16 bin. Freeze that boundary and require 1e-5 at each projection,
   // plus the FP16 storage spacing at each producer. No tolerance grows with K.
-  const double frozen_input_control = RelativeL2(matched, legacy);
+  const double frozen_input_control = RelativeL2(matched, ideal);
   const double e2e_bound = frozen_input_control * 1.05 + 1e-5;
   std::cout << "CONTROL " << current_case
-            << " : legacy_E2E_L2=" << RelativeL2(actual, legacy)
-            << " matched_control_bound=" << e2e_bound
-            << " corrected_ideal_E2E_L2=" << RelativeL2(actual, ideal)
+            << " : matched_control_bound=" << e2e_bound
+            << " ideal_E2E_L2=" << RelativeL2(actual, ideal)
             << " frozen_input_control_L2=" << frozen_input_control
             << " actual_vs_frozen_FP64_L2=" << RelativeL2(actual, matched)
             << " down_FP16_changes=" << ideal_down_changes
@@ -357,7 +332,7 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
   // independently accumulated FP64 gate/up results. An absolute 2e-4 E2E
   // bar therefore does not apply. Bound the measured displacement by its
   // matched frozen-input control, while retaining the strict stage checks.
-  Near(actual, legacy, e2e_bound, "E2E vs frozen-input matched-control bound");
+  Near(actual, ideal, e2e_bound, "E2E vs frozen-input matched-control bound");
   if (rows == 3) {
     hipStream_t stream;
     Check(hipStreamCreate(&stream));
@@ -372,7 +347,7 @@ void Routed(bool shared, unsigned rows, unsigned k = 128, unsigned ff = 128,
     std::vector<float> replay(actual.size());
     Check(
         hipMemcpy(replay.data(), y, replay.size() * 4, hipMemcpyDeviceToHost));
-    Near(replay, legacy, e2e_bound, "routed graph replay against CPU");
+    Near(replay, ideal, e2e_bound, "routed graph replay against CPU");
     Check(hipGraphExecDestroy(executable));
     Check(hipGraphDestroy(graph));
     Check(hipStreamDestroy(stream));

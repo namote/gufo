@@ -398,8 +398,13 @@ void CheckAdaLnGateAndSwiGlu() {
       else if (std::isinf(expected) || std::isinf(ToFloat(ToBf16(expected))))
         CHECK(actual ==
               std::copysign(std::numeric_limits<float>::infinity(), expected));
-      else
+      else if (!NearBf16(bits, expected)) {
+        if (failures < 16)
+          std::cerr << "swiglu lookup i=" << i << " gate=" << gate
+                    << " up=" << up << " expected=" << expected
+                    << " actual=" << actual << '\n';
         CHECK(NearBf16(bits, expected));
+      }
     }
   }
 }

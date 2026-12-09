@@ -256,7 +256,9 @@ struct ExecutorTestAccess {
                       exec.verification_penalty_capacity_);
   }
   /// Device bytes ReserveDecodeScratch moves out of DeferredScratchBytes:
-  /// the batch logits and the wide segments past the first and their state.
+  /// the batch logits and the wide segments past the first (rollback rows and
+  /// their mapped per-row pointer tables, one per recurrent state, convolution
+  /// history and PLE history) and their state.
   static std::size_t ReservedDecodeBytes(const Executor& exec) {
     const auto segments =
         (exec.max_copy_rows() + Executor::kWideSegmentRows - 1) /
@@ -266,10 +268,14 @@ struct ExecutorTestAccess {
         c.LinearLayerCount() * (2 * exec.GdnStateBytes() +
                                 c.ConvHistoryElements() * sizeof(float)) +
         c.PleHistoryElements() * sizeof(float);
+    const auto tables = (2 * std::size_t{c.LinearLayerCount()} +
+                         (c.PleHistoryElements() != 0)) *
+                        (Executor::kWideSegmentRows - 1) * sizeof(float*);
     return std::size_t{8} * std::min(8U, exec.options_.max_logit_rows) *
                exec.config().vocab_size * sizeof(float) +
            (segments > 1
-                ? (segments - 1) * exec.WideSegmentFloats() * sizeof(float) +
+                ? (segments - 1) *
+                          (exec.WideSegmentFloats() * sizeof(float) + tables) +
                       history
                 : 0);
   }
@@ -433,9 +439,9 @@ struct Bank {
     weight.device_exl3 = buffers.Copy(descriptors);
   }
 
-  // Match the specified FP32 producer before the FP16 boundary. The core
-  // HadamardBlocks(float) helper multiplies by a double scale, which can
-  // select the neighbouring FP16 bin and is not this arithmetic contract.
+  // Match the specified FP32 producer before the FP16 boundary (the core
+  // HadamardBlocks(float) helper scales the same way; exl3_ops_test's
+  // input rounding control checks it).
   std::vector<float> RotatedInput(unsigned expert, const float* x,
                                   bool rounded) const {
     std::vector<float> rotated(k);
@@ -462,20 +468,6 @@ struct Bank {
                                     : value;
       }
     }
-    return rotated;
-  }
-
-  // Diagnostic control reproducing the original test's double-scaled input.
-  std::vector<float> LegacyRotatedInput(unsigned expert, const float* x,
-                                        bool rounded) const {
-    std::vector<float> rotated(k);
-    for (unsigned i = 0; i < k; ++i)
-      rotated[i] =
-          x[i] * static_cast<float>(ex::HalfToDouble(suh[expert * k + i]));
-    ex::HadamardBlocks(rotated);
-    if (rounded)
-      for (auto& value : rotated)
-        value = static_cast<float>(ex::HalfToDouble(ex::HalfFromDouble(value)));
     return rotated;
   }
 
