@@ -9399,3 +9399,60 @@ Still open: `qwen27b_target_test` verification after a 2048-token prefill
 differs from ForwardToken (shorter depths pass); `qwen_dflash_gpu_test`
 shared drafter context normalization differs between batched and single
 requests.
+
+### F4 verify == AR at depth and batched DFlash2 context: two reassociation fixes, speed neutral (2026-12-09)
+Closes the two items F3 left open.
+- `qwen27b_target_test` (verification after a 2048-token prefill != AR):
+  FP16 split-K decode attention from depth 512 shares KV across the six
+  query heads; one row runs the 32-lane head, verification rows the 16-lane
+  head (wave64 kernel for even KV heads). Their source orders match, but
+  device fast math regrouped the 16-lane head's four products. Fix:
+  `#pragma clang fp reassociate(off)` in `SplitKAttentionHead::Partial`
+  (split_half.hpp). `kv_storage_ops_test` now requires verification rows to
+  equal single-row decode bit for bit (failed at start 511 before; passes
+  for 1/2/4 KV heads, FP16/FP32, starts up to 65536). Shorter depths used
+  the plain 32-lane kernel on both sides, so they always passed.
+- `qwen_dflash_gpu_test` (shared drafter context differs, batched vs single
+  request): the drafter's fc projection is BF16 on device (25600 -> 5120);
+  `gemm::ProjectFp32` sends groups of 16 rows to `StagedBf16`, narrower
+  ones to RowDots, so a request's context changed once the batched set
+  reached 16 rows (width 3: 27 rows). `StagedBf16` now uses RowDots'
+  strip (`DotStrip<8>` FMA chain, `sums += strip`, reassociation off) and
+  WaveSum's +0, its column tree already being WaveSum's; every width now
+  equals width 1 (`qwen_gpu_ops_test` checks it, incl. 18x5120x25600).
+  The test's `max_draft_tokens = 8` was stale (block 8 allows 7 proposals).
+- Stale tests corrected: `qwen_prefill_quant_gemm_ops_test` fused SwiGLU
+  epilogue: the CPU reference requantized the activations, one code off
+  the device codes at ties (SwiGLU peak 1411.93 vs 1410.73); it now uses
+  the device Q8_1 codes after checking them within one code.
+  `qwen4exp.gdn_ops` "GDN Q8 scale": the per-block 1e-3 scale bound was
+  taken against CPU rows whose own bound is 1e-3 of the output RMS; block
+  54 (peak 0.0978) is far below the RMS. The Q8 payload is now checked
+  against the rows it quantized (those rows stay checked against the CPU).
+Speed, gufo bench -r 1 alternated twice, old = baad9e0bd build (gufo-f3j),
+new = these fixes (build/codex/f4/speed-f4a.log):
+| | old | new |
+|---|---|---|
+| 27B pp2048 | 729.2/723.9 | 726.2/722.7 |
+| 27B tg128 | 12.64/12.65 | 12.65/12.64 |
+| 27B DFlash2 tg128 (-p 16) | 23.33/23.32 | 23.33/23.33 |
+| 27B DFlash2 pp2048 | 652.0/650.8 | 661.5/661.5 (+1.5 %) |
+| 27B DFlash2 tg64 after 2048 | 19.65/19.66 | 19.63/19.68 |
+| fng pp2048 | 1789.5*/1867.3 | 1863.5/1869.0 |
+| fng tg128 | 31.26/31.24 | 30.93/31.24 |
+| q4 pp2048 | 3538.7/3528.0 | 3519.1/3516.1 |
+(* outlier.) Qwen4 does not run either kernel, so its -0.4 % is noise.
+The FMA-chain strip makes the 16-token BF16 context projection faster,
+which shows as +1.5 % DFlash2 pp2048. AR bits change for depth >= 512
+FP16 split-K decode attention; no output check depends on them.
+Definition checks after the fixes: build/codex/f4/correct.sh greedy spec
+== AR for 27B DFlash2 (kvarn-k4v4 and default FP16 KV; 200, 1100 tokens,
+and a 64-token continuation of a ~2,400-token prompt) and fng/q4/c03 MTP
+(200 tokens, plus the same long prompt): all EQUAL. Full `ctest -L gpu`:
+112/120 (was 107/120). Still open, unchanged: qwen4exp.abliteration_ops,
+exl3_moe_kernel, exl3_format_matrix, attention_ops (RoPE at 300,000 with
+YaRN: an FP32 exponent alone bounds the pair frequency to about 8 eps
+relative at |y| = 23, above the test's 4 eps; a double-float log2(theta)
+from the host is needed, which touches every rope launcher), routed_wmma_ops,
+exl3_prefill_executor, exl3_gdn_prefill (dense diagnostic counts),
+exl3_prefill_overlap.

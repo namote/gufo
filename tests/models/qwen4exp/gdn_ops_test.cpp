@@ -1729,11 +1729,13 @@ void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
                                          "launch");
       CheckHip(hipDeviceSynchronize(), "fused decode GDN");
     }
-    CheckValues(ref.out, Download(&d_out, kOut), "decode rows");
+    const auto rows_out = Download(&d_out, kOut);
+    CheckValues(ref.out, rows_out, "decode rows");
     CheckValues(controls, Download(&d_ab, kAb), "projected controls");
     const auto bytes = DownloadBytes(d_q8.get(), d_q8.bytes());
+    // The Q8 payload quantizes the rows just checked against the CPU.
     CheckQ8Rows(
-        q8_1 ? std::span<const float>(ref.out) : std::span<const float>{},
+        q8_1 ? std::span<const float>(rows_out) : std::span<const float>{},
         bytes);
     if (Download(&d_conv_state, kConvState) != ref.conv)
       throw std::runtime_error("decode history");
@@ -2023,7 +2025,11 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
       const auto output = DecodeState(
           DownloadBytes(d_out.get(), std::size_t{n} * kZ * 4), false);
       CheckValues(full.out, output, "chained rows");
-      CheckQ8Rows(full.out, DownloadBytes(d_q8.get(), d_q8.bytes()));
+      // Quantizer contract against the rows it quantized. The CPU bound of
+      // those rows is relative to the output RMS; a block far below the RMS
+      // (block 54: peak 0.0978) cannot hold the 1e-3 per-block scale bound
+      // against the CPU values.
+      CheckQ8Rows(output, DownloadBytes(d_q8.get(), d_q8.bytes()));
       if (project)
         CheckValues(
             std::span(controls).first(n * 2 * kVHeads),

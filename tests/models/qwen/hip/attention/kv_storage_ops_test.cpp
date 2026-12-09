@@ -114,6 +114,24 @@ void TestCausalDecodeRows(unsigned kv_heads) {
                 batch, context, heads, kv_heads, dim, nullptr,
                 {scratch.data(), capacity});
             const auto result = actual.CopyToHost();
+            // Verification row r is decode at start + r: the same reduction
+            // order, bit for bit (MTP and DFlash greedy output == AR).
+            const auto equal_bits = [&](std::size_t offset) {
+              return std::memcmp(result.data() + offset,
+                                 reference.data() + offset,
+                                 dim * sizeof(float)) == 0;
+            };
+            for (unsigned row = 0; row < batch; ++row)
+              for (unsigned head = 0; head < heads; ++head)
+                if (!equal_bits(std::size_t{row} * width + head * dim)) {
+                  std::cerr << "fp16=" << fp16 << " gated=" << gated
+                            << " batch=" << batch << " start=" << start
+                            << " capacity=" << capacity << " row=" << row
+                            << " head=" << head << '\n';
+                  Expect(false,
+                         "verification attention row differs from "
+                         "single-row decode");
+                }
             // Sample a head on each row. Compare any other head on which
             // the schedules differ as well, against the same F32 definition.
             for (unsigned row = 0; row < batch; ++row)

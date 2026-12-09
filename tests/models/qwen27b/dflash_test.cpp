@@ -1057,7 +1057,7 @@ int main(int argc, const char* const* argv) {
 
     gufo::hip::QwenDFlashGpuDraftConfig config{
         .max_context = 512,
-        .max_draft_tokens = 8,
+        .max_draft_tokens = 7,  // proposals after the anchor of a block of 8
         .policy = gufo::core::speculative::WidthMode::kAdaptive,
     };
     auto backend = gufo::hip::QwenDFlashGpuDraftBackend::Create(dflash_model,

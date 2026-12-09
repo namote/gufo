@@ -257,6 +257,26 @@ void TestExactBf16SmallBatchGEMM(std::size_t batch, std::size_t M = 65,
             "BF16 dense projection differs from CPU dot");
     }
 
+  // Batch composition must not change a row: every width, including the
+  // sixteen-token staged groups, equals the one-token projection bits.
+  for (std::size_t token = 0; token < batch; ++token)
+    gufo::hip::LaunchExactBf16GEMMFp32SmallBatch(
+        d_A, d_X + token * K, d_sequential + token * M, 1, M, K);
+  HIP_CHECK(hipDeviceSynchronize());
+  HIP_CHECK(hipMemcpy(h_sequential.data(), d_sequential,
+                      h_sequential.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+  std::size_t differ = 0;
+  for (std::size_t i = 0; i < h_batched.size(); ++i)
+    differ += std::bit_cast<std::uint32_t>(h_batched[i]) !=
+              std::bit_cast<std::uint32_t>(h_sequential[i]);
+  if (differ)
+    std::cerr << "BF16 batch " << batch << " M " << M << " K " << K << ": "
+              << differ << " of " << h_batched.size()
+              << " rows differ from one-token projections\n";
+  gufo::test::Expect(differ == 0,
+                     "BF16 dense projection row depends on the batch width");
+
   HIP_CHECK(hipFree(d_sequential));
   HIP_CHECK(hipFree(d_batched));
   HIP_CHECK(hipFree(d_X));
@@ -445,6 +465,7 @@ int main() {
     TestExactBf16SmallBatchGEMM(batch, 1024, 5120);
   TestExactBf16SmallBatchGEMM(135, 5120, 6144);
   TestExactBf16SmallBatchGEMM(135, 12288, 5120);
+  TestExactBf16SmallBatchGEMM(18, 5120, 25600);  // DFlash2 context features
   TestHipblasGEMM();
   TestHipblasLtGEMM();
   std::cout << "Qwen dense GEMM and BLAS ops test passed on gfx1151.\n";

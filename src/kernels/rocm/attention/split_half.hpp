@@ -146,6 +146,9 @@ struct SplitKAttentionHead {
   // This lane's partial of q . k, ready for the score tree.
   __device__ __forceinline__ float Partial(const __half* key,
                                            std::uint32_t lane) const {
+    // Device fast math may otherwise regroup the four products of a 16-lane
+    // head (a + b) + (c + d) and break the 32-lane order.
+#pragma clang fp reassociate(off)
     if constexpr (Lanes == 32) {
       float score = 0.0F;
 #pragma unroll

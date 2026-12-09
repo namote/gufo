@@ -1,6 +1,7 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/kernels/rocm/gemm/row_dot.hpp"
 #include "src/kernels/rocm/quant/wave_reduce.hpp"
 
 namespace gufo::hip::gemm {
@@ -11,6 +12,9 @@ constexpr unsigned WavesPerBlock = 16, Batch = 16, RowsPerWave = 3;
 __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
     const hip_bfloat16* __restrict__ A, const float* __restrict__ X,
     float* __restrict__ Y, std::size_t M, std::size_t K) {
+  // Keep RowDots' order: fast math may otherwise fold the strip sum into the
+  // running total.
+#pragma clang fp reassociate(off)
   const auto row_block = blockIdx.y;
   X += std::size_t(blockIdx.x) * Batch * K;
   Y += std::size_t(blockIdx.x) * Batch * M;
@@ -62,18 +66,13 @@ __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
             staged_x + (token * kTileStride) + (lane * kStride);
         const float4 x0 = *reinterpret_cast<const float4*>(input);
         const float4 x1 = *reinterpret_cast<const float4*>(input + 4);
+        const float values[8] = {x0.x, x0.y, x0.z, x0.w,
+                                 x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
         for (std::size_t r = 0; r < RowsPerWave; ++r) {
-          const auto* weights =
-              reinterpret_cast<const hip_bfloat16*>(&packed[r]);
-          sums[r][token] += (static_cast<float>(weights[0]) * x0.x) +
-                            (static_cast<float>(weights[1]) * x0.y) +
-                            (static_cast<float>(weights[2]) * x0.z) +
-                            (static_cast<float>(weights[3]) * x0.w) +
-                            (static_cast<float>(weights[4]) * x1.x) +
-                            (static_cast<float>(weights[5]) * x1.y) +
-                            (static_cast<float>(weights[6]) * x1.z) +
-                            (static_cast<float>(weights[7]) * x1.w);
+          // RowDots' strip: one FMA chain per eight columns, then the add.
+          sums[r][token] += DotStrip<8>(
+              reinterpret_cast<const hip_bfloat16*>(&packed[r]), values, 0.F);
         }
       }
     }
@@ -82,7 +81,10 @@ __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
 
 #pragma unroll
   for (std::size_t r = 0; r < RowsPerWave; ++r) {
-    const float value = ReduceKQuantColumns<Batch, 16>(sums[r]);
+    // WaveSum's descending tree and +0, so each token row equals the
+    // narrow-batch RowDots result bit for bit.
+    float value = ReduceKQuantColumns<Batch, 16>(sums[r]);
+    asm("v_add_f32 %0, 0, %0" : "+v"(value));
     const std::size_t row = row_base + r;
     if ((lane & 1U) == 0 && row < M)
       Y[(lane / 2) * M + row] = value;

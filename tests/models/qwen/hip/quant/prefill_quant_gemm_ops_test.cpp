@@ -441,11 +441,25 @@ void RunFusedSwiGluEpilogueCase(gufo::core::GgmlType type, std::size_t batch,
   HIP_CHECK(hipMemcpy(ref.data(), d_ref, q8_bytes, hipMemcpyDeviceToHost));
   HIP_CHECK(hipMemcpy(got.data(), d_got, q8_bytes, hipMemcpyDeviceToHost));
 
-  std::vector<float> input(h_x_bf16.size()), scales;
+  // Both routes consume the device's Q8_1 activation codes, which may sit
+  // one code from the CPU rounding at ties (checked here). Requantizing on
+  // the CPU moved the projections by a code's product and the SwiGLU peak
+  // by about 1e-3 relative, which is no property of the epilogue.
+  std::vector<float> input(h_x_bf16.size()), scales, cpu_scales;
   std::transform(h_x_bf16.begin(), h_x_bf16.end(), input.begin(),
                  gufo::test::Bf16BitsToFloat);
-  std::vector<std::int8_t> codes;
-  QuantizeReference(input, batch, k, scales, codes);
+  std::vector<std::int8_t> codes, cpu_codes;
+  {
+    std::vector<std::uint8_t> act(act_bytes);
+    HIP_CHECK(hipMemcpy(act.data(), d_act, act_bytes, hipMemcpyDeviceToHost));
+    DecodeTiledActivations(act, batch, k_blocks, scales, codes);
+  }
+  QuantizeReference(input, batch, k, cpu_scales, cpu_codes);
+  for (std::size_t i = 0; i < codes.size(); ++i)
+    if (std::abs(int(codes[i]) - int(cpu_codes[i])) > 1) {
+      std::cerr << "device Q8_1 activation deviates by more than one code\n";
+      std::abort();
+    }
   auto gate = ReferenceGemm(h_gate, scales, codes, batch, m, k);
   const auto up = ReferenceGemm(h_up, scales, codes, batch, m, k);
   for (std::size_t i = 0; i < gate.size(); ++i)
