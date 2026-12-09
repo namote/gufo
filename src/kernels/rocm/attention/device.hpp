@@ -67,14 +67,15 @@ using DenseWeight = std::conditional_t<
 
 // The fused consumers reserve one wave per output row.
 template<WeightType Type, unsigned Tokens, unsigned Strips = 1,
-         unsigned Width = 8>
+         unsigned Width = 8, bool Staged = false>
 __device__ void ProjectRow(const void* weights, const float* x, float* out,
                            unsigned m, unsigned k, unsigned row,
                            unsigned lane) {
   const auto* w =
       static_cast<const DenseWeight<Type>*>(weights) + std::size_t{row} * k;
   float sums[Tokens];
-  ::gufo::hip::gemm::RowDots<Tokens, Strips, Width>(w, x, k, k, Tokens, sums);
+  ::gufo::hip::gemm::RowDots<Tokens, Strips, Width, Width == 4, false, Staged>(
+      w, x, k, k, Tokens, sums);
   if (!lane)
     for (unsigned t = 0; t < Tokens; ++t)
       out[std::size_t{t} * m + row] = sums[t];

@@ -1,5 +1,6 @@
 #pragma once
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/gemm/raster.hpp"
 #include "src/kernels/rocm/w8a8/blocked_gemm.hpp"
 
 namespace gufo::hip {
@@ -97,7 +98,8 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
 template<int BM, int BN, int BK, int WM, int WN, bool FusedSwiGluQuant = false,
          bool StoreActivationSum = false, bool SiluHalf = false>
 __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
-    const void* __restrict__ w, const void* __restrict__ x_blocks,
+    gemm::TileRaster raster, const void* __restrict__ w,
+    const void* __restrict__ x_blocks,
     std::conditional_t<SiluHalf, __half, float>* __restrict__ y,
     std::size_t batch, std::size_t m, std::size_t k,
     const float* __restrict__ swiglu_gate = nullptr,
@@ -139,8 +141,9 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
   const int wave_row = wave_id / WN;
   const int wave_tok = wave_id % WN;
 
-  const std::size_t r_block = static_cast<std::size_t>(blockIdx.y) * BM;
-  const std::size_t t_block = static_cast<std::size_t>(blockIdx.x) * BN;
+  const auto coords = raster.Get(blockIdx.x);
+  const std::size_t r_block = static_cast<std::size_t>(coords.x) * BM;
+  const std::size_t t_block = static_cast<std::size_t>(coords.y) * BN;
   const std::size_t tt_block = t_block / kQ8ActTileTokens;
 
   float acc[kWaveRowTiles][kWaveTokTiles][8];
@@ -379,5 +382,21 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     }
   }
 }
+
+/// Launch geometry of W8A8BlockedWmmaGEMMKernel: one workgroup per output
+/// tile, ordered by gemm::TileRaster.
+template<int BM, int BN>
+struct BlockedLaunch {
+  dim3 grid;
+  gemm::TileRaster raster;
+  static BlockedLaunch For(std::size_t tokens, std::size_t m, std::size_t k) {
+    const auto rows = unsigned((m + BM - 1) / BM);
+    const auto token_tiles = unsigned((tokens + BN - 1) / BN);
+    const auto raster = gemm::TileRaster::For(
+        rows, token_tiles, BM * (k / 32) * sizeof(Q8_0Block),
+        BN / kQ8ActTileTokens * (k / 32) * kQ8ActTileBytes);
+    return {dim3(rows * token_tiles), raster};
+  }
+};
 
 }  // namespace gufo::hip

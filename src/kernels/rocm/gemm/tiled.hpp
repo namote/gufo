@@ -10,27 +10,10 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "src/kernels/rocm/gemm/raster.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::gemm {
-// Leave 32 KiB of the 2 MiB gfx1151 L2 for results and other traffic.
-inline constexpr std::size_t kGfx1151L2Budget = (2048 - 32) * 1024;
-
-struct TileRaster {
-  unsigned rows, tokens, group_rows;
-
-  __host__ __device__ constexpr uint2 Get(unsigned index) const {
-    if (tokens == 1)
-      return {index, 0};
-    const unsigned span = group_rows * tokens;
-    const unsigned group = index / span;
-    const unsigned first = group * group_rows;
-    const unsigned width = std::min(group_rows, rows - first);
-    const unsigned offset = index - group * span;
-    return {first + offset % width, offset / width};
-  }
-};
-
 using Fragment = float __attribute__((ext_vector_type(8)));
 using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
 using Bf16Fragment = short __attribute__((ext_vector_type(16)));
@@ -339,13 +322,8 @@ void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
     return;
   const unsigned rows = (map.rows - 1) / Rows + 1;
   const unsigned tokens = (map.tokens - 1) / Tokens + 1;
-  const std::size_t activation = Tokens * Terms * activation_row_bytes;
-  const std::size_t weights = Rows * weight_row_bytes;
-  const auto fit = weights && activation < kGfx1151L2Budget
-                       ? (kGfx1151L2Budget - activation) / weights
-                       : 0;
-  const TileRaster raster{rows, tokens,
-                          unsigned(std::clamp<std::size_t>(fit, 1, rows))};
+  const auto raster = TileRaster::For(rows, tokens, Rows * weight_row_bytes,
+                                      Tokens * Terms * activation_row_bytes);
   TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms>
       <<<dim3(rows * tokens, 1, batches), 32 * RowWaves * TokenWaves, 0,
          stream>>>(map, k, raster);

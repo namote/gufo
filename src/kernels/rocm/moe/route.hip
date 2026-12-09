@@ -114,7 +114,8 @@ __launch_bounds__(kThreads) __global__
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
   if (row < m && blockIdx.x < blocks)
-    ProjectRow<type, tokens, 4, 4>(w, x, logits, m, k, row, threadIdx.x % 32);
+    ProjectRow<type, tokens, 4, 4, true>(w, x, logits, m, k, row,
+                                         threadIdx.x % 32);
   auto* st = static_cast<RouterFusedState*>(state);
   if (blockIdx.x < blocks) {
     FusedDone(&st->done);

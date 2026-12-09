@@ -278,10 +278,11 @@ is created when its first kernel moves in:
 | `epilogue/` | The add-term (section 5) |
 | `sampling/` | Argmax, penalties, candidate ranking, categorical and speculative sampling |
 
-Tiled WMMA projections share a launch raster that groups weight rows by
-operand bytes and maps logical row and token tiles before each tile's reads
-and epilogue. Projection plan entries and add-term handling are independent
-of the raster.
+Tiled WMMA projections (the F16 `TiledGemm` and the W8A8 blocked GEMM)
+share one launch raster (`gemm/raster.hpp`): token tiles in bands sized by
+cache bytes, and in a band groups of weight rows that fit L2. It maps logical
+row and token tiles before each tile's reads and epilogue. Projection plan
+entries and add-term handling are independent of the raster.
 
 FP16 prefill activations have a named slot format, `kF16Fragments`
 (`gemm/half_fragments.hpp`): 16-row by K16 WMMA operands stored

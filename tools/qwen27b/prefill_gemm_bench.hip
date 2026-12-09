@@ -128,8 +128,10 @@ void RunQuant(std::size_t m, std::size_t k, std::size_t batch,
   const auto control = [&] {
     const dim3 grid((batch + 127) / 128, (m + 127) / 128);
     if constexpr (Type == GgmlType::kQ8_0) {
-      W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2><<<grid, 256>>>(
-          weights.data(), act.data(), reference.data(), batch, m, k);
+      const auto launch = BlockedLaunch<128, 128>::For(batch, m, k);
+      W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2><<<launch.grid, 256>>>(
+          launch.raster, weights.data(), act.data(), reference.data(), batch,
+          m, k);
     } else {
       WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, Type><<<grid, 256>>>(
           weights.data(), act.data(), reference.data(), batch, m, k);

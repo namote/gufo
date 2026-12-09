@@ -9624,3 +9624,81 @@ equal to the HEAD run. verify_row_order (new half-wave and wide-row specs),
 ggml_indexed (stripe == one-row launch, K 256/512/768/1024, AR and verify
 maps), ggml_gemm_parity, qwen4exp projection/mtp/routed_wmma/select/glue
 ops pass.
+
+### Long prefill: tile raster bands, W8A8 on the shared raster, indexer score pin; q4 pp8192 above base (2026-12-10)
+q4 pp8192 was 3166 against 3414 for the pre-refactor base (-7.3 %, pp2048
+level); fng 1736 against 1878. Serialized `bench -p 8192 -n 1` and `-p 2048`
+traces, base vs HEAD c8bf08597 (`build/codex/q4pp/tr`, `an/cmp.py`,
+`an/grid.py`): kernel busy q4 8192 5048 -> 5445 ms (+397, two prefills),
+2048 1301 -> 1307. Per launch, 2048 -> 8192 tokens, HEAD vs base:
+| kernel (q4 shape) | HEAD 2048 | HEAD 8192 | base 8192 |
+|---|---:|---:|---:|
+| TiledGemm ConvEpilogue (GDN in, 12288x2048) | 2768 | 16545 (6.0x) | 16722 (3 GEMMs) |
+| TiledGemm AttentionEpilogue (9216x2048) | 2392 | 14450 (6.0x) | 10350 |
+| W8A8 64x128, 256 rows (K 8192) | 350 | 1706 | 1321 |
+| W8A8 128x128, 2048 rows | 1145 | 5200 | 4541 |
+| SelectScoreKernel, 8 score blocks | - | 381 | 137 |
+Cause 1: the shared `TileRaster` swept every token tile per L2 weight group,
+so at 8192 tokens the 32 MB F16 activation (larger than the 32 MiB MALL with
+weights and results streaming) came from DRAM once per group (24 groups);
+at 2048 tokens (8 MB) the rereads hit the MALL. Cause 2: the W8A8 blocked
+GEMM had no raster at all (token tiles fastest over all 64, then the next
+row tile). Cause 3: `SelectScoreKernel` lost `#pragma clang fp
+reassociate(off)` in the move to `attention/selection.hip`; device fast math
+then keeps several heads' query scalars live and spills them to VGPR lanes
+(354 v_readlane vs 18, 2.8x slower, grows with context).
+Kept:
+- `gemm/raster.hpp` `TileRaster` (shared by `TiledGemm` and
+  `W8A8BlockedWmmaGEMMKernel`, now on a 1D grid through `BlockedLaunch`):
+  token tiles in bands; inside a band the old L2 weight groups. Rule
+  `TileRaster::For`: all activation tiles <= 16 MiB (half the MALL) -> one
+  band (the old order, pp2048 unchanged); else band = L2 budget / activation
+  tile bytes. Outputs bit-identical (same tiles, other dispatch order).
+  Standalone bench (`build/codex/q4pp/bench/raster_bench.hip`, Q8 x F16
+  256x128, us): 12288x2048 at 2048 / 4096 / 6144 / 8192 / 16384 tokens
+  2853 / 6041 / 10945 / 18461 / 38397 -> 2904 / 6022 / 8895 / 11680 / 22650
+  (8192: 22.3 -> 35.3 TF); 9216x2048 at 8192 13942 -> 9022; 4096x2048 6542
+  -> 4581; 2048x4096 7476 -> 4339 (4096 tokens 3075 -> 2535). Band sweep at
+  8192 (12288x2048): 32/16/8/4/2/1 MiB 18.4/12.7/12.7/12.1/11.7/11.9 ms, 0.5
+  MiB 12.7; group 4 or 8 with 2 MiB bands within 1 %. W8A8 bench
+  (`w8_bench.hip`, old order vs rule, us, 8192 tokens): 256x8192 1672 ->
+  1270, 512x8192 3643 -> 2405, 256x2048 356 -> 325, 512x2048 719 -> 636,
+  2048x512 2420 -> 753, 2048x2048 2854 -> 2349; 2048 tokens all within 2 %.
+- `SelectScoreKernel` pinned with `fp reassociate(off)` again (163 VGPRs,
+  no lane spills).
+- MTP verify router (B): `RouterFusedKernel` grew 0.8 us per verify row
+  (7.6 -> 11.0 us at R=4, base flat). `RowDots<..., Staged>` loads every
+  token's input strips before the first token's dots (no per-token
+  sched_barrier); each token keeps the one-token order and AR uses the same
+  instance. Only the router sets it (VGPRs 52/96/161 at 1/4/8 rows, no
+  spills).
+Served and bench, H C C H after host preflight (HEAD c8bf08597 vs bundle):
+| metric | HEAD | bundle |
+|---|---|---|
+| q4 pp8192 | 3168.7 / 3165.0 | 3570.9 / 3568.5 (+12.7 %, base 3414) |
+| q4 pp2048 | 3544.3 / 3538.8 | 3541.9 / 3531.3 (-0.2 %, noise) |
+| q4 tg128 | 58.94 / 58.46 | 58.32 / 58.99 (noise) |
+| q4 MTP s1 10 prompts | 88.57 / 88.08 | 89.79 / 89.60 (+1.6 %) |
+| fng pp8192 | 1754.7 / 1752.4 | 1854.3 / 1852.5 (+5.7 %, base 1878) |
+| fng MTP s1 | 48.07 / 48.43 | 48.42 / 48.60 (+0.5 %) |
+| c03 pp8192 | 1526.3 / 1527.7 | 1549.6 / 1550.4 (+1.5 %) |
+| 27B pp8192 | 696.6 / 681.0 | 685.1 / 679.7 (-0.9 %, inside the 2.3 % HEAD spread; serialized trace: the only changed kernel, W8A8 128x64, is 21 of 24,032 ms, untouched kernels all +0.6 %) |
+| 27B DFlash2 s1 | 28.68 / 28.51 | 28.59 / 28.56 (neutral) |
+q4 MTP drafts 1268/826 -> 1261/833: only the two long prompts (7,732
+tokens, indexer selection active) change text, from the pinned score order;
+every other prompt is equal to HEAD and the bundle repeats exactly. The fng
+MTP -0.5 % of the previous entry was noise (now +0.5 %); the
+`RoutedRowStripeGrid` rule stays.
+Definition checks on the bundle (greedy, 200 tokens short and code prompts,
+64 after a ~2,400-token prompt; 27B code prompt 1,100): MTP == AR for q4,
+fng, c03 and 27B DFlash2 == AR, all EQUAL; q4 AR repeat EQUAL; served q4
+greedy repeats exactly across both bundle runs, including the 7,732-token
+prompts (banded rasters, prefill deterministic). Op tests: verify_row_order,
+ggml_gemm_parity, ggml_indexed, qwen_prefill_quant_gemm_ops, qwen4exp
+projection/qwen4/mtp/hc_mix/gdn/attention/moe_ids/routed_wmma/glue ops,
+route_policy, config: 17/17 pass. Logs: build/codex/q4pp/{speed,correct,
+ops.log,final.log}.
+Not done (open): HC mix decode +0.23 ms and GDN +0.23 ms per R=4 verify vs
+base; HC Mix prefill GEMM (K 256, MixEpilogue) 1.48x base per launch at 2048
+and 8192 tokens (+119 ms per two 8K prefills); q4 sparse attention
+`WmmaCausalAttentionKernel<8,...>` +10 % vs base at 8K; GDN prefill +7 %.

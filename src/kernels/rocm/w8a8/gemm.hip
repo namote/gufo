@@ -19,11 +19,11 @@ template<int Rows, int Tokens, int KBlocks, int WaveRows, class Output>
 void Blocked(const void* w, const void* x, Output* out, std::size_t tokens,
              std::size_t m, std::size_t k, hipStream_t stream,
              float scale = 1.0F) {
-  const dim3 grid((tokens + Tokens - 1) / Tokens, (m + Rows - 1) / Rows);
+  const auto launch = BlockedLaunch<Rows, Tokens>::For(tokens, m, k);
   W8A8BlockedWmmaGEMMKernel<Rows, Tokens, KBlocks, WaveRows, 8 / WaveRows,
                             false, false, std::is_same_v<Output, __half>>
-      <<<grid, 256, 0, stream>>>(w, x, out, tokens, m, k, nullptr, nullptr,
-                                 scale);
+      <<<launch.grid, 256, 0, stream>>>(launch.raster, w, x, out, tokens, m, k,
+                                        nullptr, nullptr, scale);
 }
 
 std::size_t FullTiles(std::size_t tokens) {
@@ -78,9 +78,10 @@ bool SiluHalfGemm(const void* w, const void* x, __half* out, std::size_t tokens,
 void SwiGluTiledGemm(const void* up, const void* x, const float* gate,
                      void* output, std::size_t tokens, std::size_t m,
                      std::size_t k, hipStream_t stream) {
-  const dim3 grid((tokens + 127) / 128, m / 128);
+  const auto launch = BlockedLaunch<128, 128>::For(tokens, m, k);
   W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, true, true>
-      <<<grid, 256, 0, stream>>>(up, x, nullptr, tokens, m, k, gate, output);
+      <<<launch.grid, 256, 0, stream>>>(launch.raster, up, x, nullptr, tokens,
+                                        m, k, gate, output);
   LaunchZeroQ8ActTail<true>(output, tokens, m, stream);
 }
 bool PackedGemm(const void* weights, const void* gate, const void* x,
