@@ -157,6 +157,26 @@ std::array<float, Tokens> SplitLinear(unsigned first, unsigned count,
   return result;
 }
 
+// Wide unsplit LinearRows (WideRowShape) read eight strips per lane step in the
+// one-strip column order: each token equals the one-strip, one-token row.
+bool WideOrder() {
+  using gufo::hip::gemm::WideRowShape;
+  static_assert(WideRowShape(2048) && WideRowShape(8192));
+  static_assert(!WideRowShape(1024) && !WideRowShape(3072) && !WideRowShape(0));
+  for (unsigned k : {2048U, 4096U}) {
+    for (unsigned count = 1; count <= 4; ++count) {
+      const auto wide = Linear<8, 4, 8, false>(3, count, k);
+      for (unsigned t = 0; t < count; ++t) {
+        const auto narrow = Linear<8, 1, 1, false>(t + 3, 1, k);
+        for (unsigned lane = 0; lane < 32; ++lane)
+          if (!Same(wide[t][lane], narrow[0][lane]))
+            return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool SplitOrder() {
   using gufo::hip::gemm::SplitF16RowShape;
   static_assert(SplitF16RowShape(16, 512));
@@ -276,6 +296,39 @@ bool RoutedAndLinear() {
             return Linear<4, 1, 4, true>(t + 3, 1, k)[0];
           }))
         return false;
+    }
+  }
+  return true;
+}
+
+// The routed row stripe (Q8_0, Q4_K, Q5_K by K32 unit) runs a row of at
+// most 16 units in half a wave: lanes 16-31 hold the next row, each half adds
+// the +0 the one-row sum adds from its empty upper lanes, then sums its 16
+// lanes. Each half equals the one-row sum of its row bit for bit.
+bool HalfWaveRows() {
+  for (unsigned seed = 0; seed < 64; ++seed) {
+    for (unsigned units : {1U, 8U, 16U}) {
+      Wave even{}, odd{}, halves{};
+      for (unsigned lane = 0; lane < units; ++lane) {
+        even[lane] = Sample(lane * 13 + seed);
+        odd[lane] = Sample(lane * 29 + seed * 7 + 3);
+      }
+      if (seed % 4 == 1)
+        even[0] = -0.0F;
+      if (seed % 4 == 2) {
+        odd.fill(0.0F);
+        odd[units - 1] = -0.0F;
+      }
+      for (unsigned lane = 0; lane < 16; ++lane) {
+        halves[lane] = even[lane] + 0.0F;
+        halves[lane + 16] = odd[lane] + 0.0F;
+      }
+      Butterfly(even, 16);
+      Butterfly(odd, 16);
+      Butterfly(halves, 8);
+      for (unsigned lane = 0; lane < 16; ++lane)
+        if (!Same(halves[lane], even[0]) || !Same(halves[lane + 16], odd[0]))
+          return false;
     }
   }
   return true;
@@ -511,7 +564,8 @@ int main() {
     std::fputs("grouped GGML verification row order differs\n", stderr);
     return 1;
   }
-  if (!RoutedAndLinear() || !SplitOrder() || !Recurrent()) {
+  if (!RoutedAndLinear() || !HalfWaveRows() || !SplitOrder() || !WideOrder() ||
+      !Recurrent()) {
     std::fputs("routed, linear, or GDN verification row order differs\n",
                stderr);
     return 1;

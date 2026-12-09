@@ -117,7 +117,10 @@ struct Identity {
   __device__ float operator()(float v) const { return v; }
 };
 
-template<class W, class X, class Output = Identity, class Y = float>
+// Wide rows (WideRowShape) read kWideRowStrips strips per lane step, in the
+// one-strip column order; a separate instance keeps the narrow registers.
+template<class W, class X, class Output = Identity, class Y = float,
+         bool Wide = false>
 struct LinearRows {
   static constexpr unsigned kChannels = 4;
   const W* w;
@@ -133,10 +136,17 @@ struct LinearRows {
     const unsigned depth = SplitK ? k / 2 : k, offset = part * depth;
     const bool leader = threadIdx.x % 32 == 0;
     float sums[Tokens];
-    if (!SplitK || r < rows)
-      RowDots<Tokens, SplitK ? 4 : 1, SplitK ? 4 : 8>(
-          w + size_t(r) * k + offset, x + size_t(t) * ldx + offset, depth, ldx,
-          n, sums);
+    const W* row = w + size_t(r) * k + offset;
+    const X* input = x + size_t(t) * ldx + offset;
+    if constexpr (SplitK) {
+      if (r < rows)
+        RowDots<Tokens, 4, 4>(row, input, depth, ldx, n, sums);
+    } else if constexpr (Wide) {
+      RowDots<Tokens, kWideRowStrips, 8, false, true>(row, input, k, ldx, n,
+                                                      sums);
+    } else {
+      RowDots<Tokens, 1, 8>(row, input, k, ldx, n, sums);
+    }
     if constexpr (SplitK) {
       if (leader && part && r < rows)
         for (unsigned j = 0; j < n; ++j)
@@ -193,6 +203,10 @@ void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
       return;
     }
   }
-  LaunchRowMap(map, tokens, rows, k, stream);
+  if (WideRowShape(k))
+    LaunchRowMap(LinearRows<W, X, Output, Y, true>{w, x, y, ldx, ldy, output},
+                 tokens, rows, k, stream);
+  else
+    LaunchRowMap(map, tokens, rows, k, stream);
 }
 }  // namespace gufo::hip::gemm

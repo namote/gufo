@@ -437,35 +437,45 @@ __device__ inline void DecodeAffineSub16(const void* row, std::size_t sub16,
   out.offset = __half2float(block.dmin) * static_cast<float>(minimum);
 }
 
+// The first K16 sub-block of a Q4_K/Q5_K strip; the strip's second
+// fragment is the sub-block two after it (32 elements apart).
+constexpr unsigned AffineStripFirst(unsigned strip) {
+  return strip * 2 - strip % 8 % 2;
+}
+
+// Both K16 fragments of one Q4_K/Q5_K strip from one load of its bytes.
+template<core::GgmlType Type>
+__device__ inline void DecodeAffineStrip(const void* row, unsigned strip,
+                                         QuantSub16& low, QuantSub16& high) {
+  constexpr bool kFiveBit = Type == core::GgmlType::kQ5_K;
+  using Block = std::conditional_t<kFiveBit, Q5KBlock, Q4KBlock>;
+  const auto& block = static_cast<const Block*>(row)[strip / 8];
+  const unsigned sub = strip % 8, first = AffineStripFirst(strip);
+  RawWeights<Type> raw;
+  __builtin_memcpy(&raw.header, &block, sizeof(raw.header));
+  LoadQuantWords16(block.qs + sub * 16, raw.low);
+  if constexpr (kFiveBit)
+    LoadQuantWords16(block.qh + (sub % 2) * 16, raw.high);
+  raw.sub = first;
+  low = DecodeRaw<Type, true>(raw);
+  raw.sub = first + 2;
+  high = DecodeRaw<Type, true>(raw);
+}
+
 template<core::GgmlType Type, unsigned Products = 1, class Apply>
 __device__ inline void ForAffineStrips(const void* row, unsigned k,
                                        unsigned lane, Apply apply,
                                        const void* paired = nullptr) {
-  constexpr bool kFiveBit = Type == core::GgmlType::kQ5_K;
-  using Block = std::conditional_t<kFiveBit, Q5KBlock, Q4KBlock>;
   static_assert(Products == 1 || Products == 2);
-  const Block* rows[]{static_cast<const Block*>(row),
-                      static_cast<const Block*>(paired)};
+  const void* rows[]{row, paired};
   // Two K16 fragments (32 elements apart) share the same packed strip.
   const unsigned strips = k / kQ4KBlockSize * (kQ4KBlockSize / 32);
   for (unsigned strip = lane; strip < strips; strip += 32) {
-    const unsigned sub = strip % 8, first = strip * 2 - sub % 2;
     QuantSub16 weights[2][Products];
 #pragma unroll
-    for (unsigned p = 0; p < Products; ++p) {
-      const auto& block = rows[p][strip / 8];
-      RawWeights<Type> raw;
-      __builtin_memcpy(&raw.header, &block, sizeof(raw.header));
-      LoadQuantWords16(block.qs + sub * 16, raw.low);
-      if constexpr (kFiveBit)
-        LoadQuantWords16(block.qh + (sub % 2) * 16, raw.high);
-#pragma unroll
-      for (unsigned half = 0; half < 2; ++half) {
-        raw.sub = first + half * 2;
-        weights[half][p] = DecodeRaw<Type, true>(raw);
-      }
-    }
-    apply(first, weights[0], weights[1]);
+    for (unsigned p = 0; p < Products; ++p)
+      DecodeAffineStrip<Type>(rows[p], strip, weights[0][p], weights[1][p]);
+    apply(AffineStripFirst(strip), weights[0], weights[1]);
   }
 }
 

@@ -94,15 +94,38 @@ __device__ __forceinline__ void PackedRowDot(
   if constexpr (WholeStrips)
     __builtin_assume(prefetched == nullptr && blocks % (kStep * kGroup) == 0);
   const unsigned lane_block = lane / 2;
-  if (prefetched && lane_block < blocks)
-    accumulate(lane_block, prefetched);
+  // Multi-token rows of at least eight lane steps (K >= 4096) load a lane's
+  // next weight half while the current one is dotted: the same block order,
+  // so each token's sum equals the one-token instance. Shorter rows lose to
+  // the extra live registers (4 tokens: 2048x4096 50.0 -> 43.8 us,
+  // 9216x2048 88.2 -> 89.6 us).
+  constexpr unsigned kPipelinedBlocks = 8 * kStep;
+  bool pipelined = false;
+  if constexpr (!WholeStrips && Tokens > 1 && Rows == 1) {
+    pipelined = !prefetched && !paired && blocks >= kPipelinedBlocks;
+    if (pipelined) {
+      PackedWeight next[1]{};
+      if (lane_block < blocks)
+        next[0] = FetchPackedWeight(weights[lane_block], half);
+      for (unsigned b = lane_block; b < blocks; b += kStep) {
+        const PackedWeight current[1]{next[0]};
+        if (b + kStep < blocks)
+          next[0] = FetchPackedWeight(weights[b + kStep], half);
+        accumulate(b, current);
+      }
+    }
+  }
+  if (!pipelined) {
+    if (prefetched && lane_block < blocks)
+      accumulate(lane_block, prefetched);
 #pragma clang loop unroll_count(!WholeStrips && Tokens == 1 && Rows == 1 ? 2 \
                                                                          : 1)
-  for (unsigned b = (prefetched ? kStep : 0) + lane_block;
-       (WholeStrips ? b - lane_block : b) < blocks; b += kStep * kGroup)
+    for (unsigned b = (prefetched ? kStep : 0) + lane_block;
+         (WholeStrips ? b - lane_block : b) < blocks; b += kStep * kGroup)
 #pragma unroll
-    for (unsigned j = 0; j < kGroup; ++j)
-      accumulate(b + j * kStep, nullptr);
+      for (unsigned j = 0; j < kGroup; ++j)
+        accumulate(b + j * kStep, nullptr);
+  }
 #pragma unroll
   for (unsigned r = 0; r < Rows; ++r) {
     auto* row = sums + r * slots;

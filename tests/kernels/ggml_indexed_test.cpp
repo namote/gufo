@@ -25,11 +25,12 @@ constexpr float poison = -17393.F;
 
 // Deterministic bytes span every code and sign plane. Constrain the scale
 // fields to exactly representable signed powers of two.
-std::vector<std::uint8_t> Weights(Type type) {
-  const auto bytes = quant::QuantizedRowBytes(type, k);
+std::vector<std::uint8_t> Weights(Type type, unsigned cols = k,
+                                  unsigned rows = experts * m) {
+  const auto bytes = quant::QuantizedRowBytes(type, cols);
   const auto block =
       quant::QuantizedRowBytes(type, quant::QuantizedBlockElements(type));
-  std::vector<std::uint8_t> w(experts * m * bytes);
+  std::vector<std::uint8_t> w(rows * bytes);
   std::uint32_t state = 19;
   for (auto& b : w) {
     state = state * 1664525U + 1013904223U;
@@ -184,9 +185,54 @@ void Check(Type type) {
       }
   }
 }
+// Routed F32 rows by expert id (the decode and verify down map): the row
+// stripe (several output rows per wave, half-wave rows up to K512) must equal
+// the one-row launch bit for bit, for AR (pairs == used) and verify maps.
+void CheckRowStripe(Type type) {
+  constexpr unsigned used = 3, rows = 37;
+  for (const unsigned cols : {256U, 512U, 768U, 1024U}) {
+    for (const unsigned tokens_used : {1U, 4U}) {
+      const unsigned pairs = tokens_used * used;
+      const auto w = Weights(type, cols, experts * rows);
+      std::vector<float> x(pairs * cols);
+      for (unsigned i = 0; i < x.size(); ++i)
+        x[i] =
+            std::ldexp(float(int((i * 97 + 13) % 251) - 125), -int(5 + i % 7));
+      x[3] = -0.F;
+      std::vector<int> ids(pairs);
+      for (unsigned i = 0; i < pairs; ++i)
+        ids[i] = int((i * 5 + i / used) % experts);
+      DeviceBuffer<std::uint8_t> dw(w);
+      DeviceBuffer<float> dx(x);
+      DeviceBuffer<int> di(ids);
+      const ggml::Rows map{.pairs = pairs,
+                           .experts = experts,
+                           .used = used,
+                           .ids_stride = used,
+                           .ids = di.data(),
+                           .zero_invalid = true};
+      std::vector<float> results[2];
+      for (const unsigned units : {1U, std::numeric_limits<unsigned>::max()}) {
+        DeviceBuffer<float> out(std::vector<float>(pairs * rows, poison));
+        if (!ggml::ProjectIndexed(type, dw.data(), nullptr, dx.data(),
+                                  out.data(), nullptr, rows, cols, map,
+                                  ggml::Input::kF32, nullptr, units))
+          throw std::runtime_error("routed stripe rejected");
+        results[units == 1 ? 0 : 1] = out.CopyToHost();
+      }
+      if (std::memcmp(results[0].data(), results[1].data(),
+                      results[0].size() * sizeof(float)))
+        throw std::runtime_error(
+            std::string(gufo::core::ToString(type)) +
+            " routed stripe differs from one row, k=" + std::to_string(cols));
+    }
+  }
+}
 }  // namespace
 int main() {
   try {
+    for (auto type : {Type::kQ8_0, Type::kQ4_K, Type::kQ5_K})
+      CheckRowStripe(type);
     for (auto type : {Type::kQ5_0, Type::kQ5_1, Type::kQ8_0, Type::kQ8_K,
                       Type::kQ4_K, Type::kQ5_K, Type::kQ6_K, Type::kQ3_K,
                       Type::kIQ4_NL, Type::kIQ4_XS, Type::kIQ3_S})

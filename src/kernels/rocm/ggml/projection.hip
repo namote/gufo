@@ -26,6 +26,13 @@ struct WeightFormat {
 
 using moe::MappedProjection;
 
+// Formats whose one-row lane order walks K32 units (DirectRows::StripeDots).
+template<class Weight>
+constexpr bool kRowStripe = false;
+template<Type Format>
+constexpr bool kRowStripe<WeightFormat<Format>> =
+    Format == Type::kQ8_0 || Format == Type::kQ4_K || Format == Type::kQ5_K;
+
 struct PackedRows {
   const w8a8::Q8_1Block* x;
   template<class Format>
@@ -79,8 +86,8 @@ struct PackedRows {
 #pragma unroll
           for (unsigned p = 0; p < Products; ++p) {
             const auto& weight = decoded[h][p];
-            const int dot = w8a8::PackedDot16(
-                __builtin_bit_cast(Words, weight.w), v[t][h]);
+            const int dot =
+                w8a8::PackedDot16(__builtin_bit_cast(Words, weight.w), v[t][h]);
             auto& sum = sums[p][t];
             sum = __builtin_fmaf(weight.scale * scale, dot, sum);
             if (j % 2 == 0 && weight.offset != 0)
@@ -172,6 +179,75 @@ struct DirectRows {
       project.template operator()<Tokens>();
     else
       project.template operator()<1>();
+  }
+  // Formats whose one-row lane order (QuantWarpBlockDot) walks K32 units:
+  // Q8_0 blocks, Q4_K/Q5_K strips. A wave owns Stripe output rows of one
+  // input row; each lane loads its unit's inputs once for all of them and
+  // adds every row's unit in the one-row order. With at most 16 units a row
+  // fits in half a wave: lanes 16-31 take the odd rows, and the half-wave
+  // sum first adds the +0 the empty upper lanes add in the one-row sum.
+  template<unsigned Stripe, class Format, unsigned Tokens>
+    requires(kRowStripe<Format>)
+  __device__ void StripeDots(Format type, const void* w, std::size_t row,
+                             unsigned k, const unsigned (&token)[Tokens],
+                             unsigned, std::size_t ldx, unsigned count,
+                             float (&sums)[Stripe * Tokens]) const {
+    static_assert(Tokens == 1 && Stripe % 2 == 0);
+    const auto stride = QuantRowBytes(type, k);
+    const auto* weights = static_cast<const char*>(w) + row * stride;
+    const auto* input = x + std::size_t(token[0]) * ldx;
+    const unsigned lane = threadIdx.x % 32, units = k / 32;
+    const auto project = [&]<unsigned Span>() {
+#pragma clang fp reassociate(off) contract(off)
+      constexpr unsigned rows = Stripe * Span / 32;
+      const unsigned group = lane / Span;
+      float acc[rows]{};
+      for (unsigned unit = lane % Span; unit < units; unit += Span) {
+        X v[32];
+        const unsigned first =
+            Format{} == Type::kQ8_0 ? 2 * unit : AffineStripFirst(unit);
+        const unsigned next = first + (Format{} == Type::kQ8_0 ? 1 : 2);
+        __builtin_memcpy(v, input + first * 16, sizeof(X) * 16);
+        __builtin_memcpy(v + 16, input + next * 16, sizeof(X) * 16);
+#pragma unroll
+        for (unsigned i = 0; i < rows; ++i) {
+          const auto* source =
+              weights + min(i * (32 / Span) + group, count - 1) * stride;
+          if constexpr (Format{} == Type::kQ8_0) {
+            acc[i] = Q8BlockStep(static_cast<const Q8_0Block*>(
+                                     static_cast<const void*>(source))[unit],
+                                 v, acc[i]);
+          } else {
+            QuantSub16 low, high;
+            DecodeAffineStrip<Format{}>(source, unit, low, high);
+            acc[i] = AffineSub16Step(acc[i], low, v);
+            acc[i] = AffineSub16Step(acc[i], high, v + 16);
+          }
+        }
+      }
+#pragma unroll
+      for (unsigned i = 0; i < rows; ++i) {
+        float sum = acc[i];
+        if constexpr (Span == 16)
+          asm("v_add_f32 %0, 0, %0" : "+v"(sum));
+        if constexpr (Format{} == Type::kQ8_0) {
+          for (int offset = Span / 2; offset > 0; offset >>= 1)
+            sum += __shfl_xor(sum, offset, 32);
+        } else {
+          sum = WaveSum<Span>(sum);
+        }
+        if constexpr (Span == 16) {
+          sums[2 * i] = sum;
+          sums[2 * i + 1] = __shfl(sum, 16, 32);
+        } else {
+          sums[i] = sum;
+        }
+      }
+    };
+    if (units <= 16)
+      project.template operator()<16>();
+    else
+      project.template operator()<32>();
   }
   template<class Format>
   __device__ float Dot(Format, const void* w, std::size_t row, unsigned k,
@@ -387,6 +463,18 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
             gemm::LaunchRowMap<2>(strip, map.entries, m, k, stream);
           else
             gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
+          return;
+        }
+      }
+      if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
+                    kRowStripe<Weight>) {
+        const MappedProjection<Weight, decltype(input), 4> strip{
+            w, other, input, out, second, m, map, weight};
+        const auto blocks =
+            1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
+        if (!other && m >= strip.kRowsPerWave &&
+            moe::RoutedRowStripeGrid(map.entries, blocks, k, compute_units)) {
+          gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
           return;
         }
       }

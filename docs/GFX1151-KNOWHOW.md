@@ -9571,3 +9571,56 @@ several output rows per wave with integer dots, ours one wave per row in
 the one-row order: needs a strip order shared with AR, see 11z/C05),
 dense Q8 and F16 LinearRows (+0.45 ms), HC mix (+0.23), GDN (+0.23),
 lm head (+0.19), router (+0.14); the draft step is 53 us over base.
+
+### Q4 MTP verify: routed down row stripe and wide dense rows, bundle at base speed (2026-12-10)
+Bundle against HEAD a0c215ba6 (production MTP args, s1 10 prompts, H C C H
+after host preflight). Every change keeps each output bit-identical to the
+one-row instance, so verify row i equals AR and AR outputs do not change.
+- Routed down, F32 input (`DirectRows::StripeDots` for Q8_0, Q4_K, Q5_K by
+  K32 unit): one wave owns 4 output rows of a (token, expert) pair, each lane
+  loads its K32 unit of the input once for all of them and adds each row's
+  unit in the one-row order (`Q8BlockStep`, `DecodeAffineStrip` +
+  `AffineSub16Step`, now shared with the one-row path). With <= 16 units a
+  row fits half a wave: lanes 16-31 take the odd rows and add the +0 the
+  empty upper lanes add in the one-row sum before the 16-lane sum. Shape rule
+  `RoutedRowStripeGrid`: K <= 1024 (one unit per lane, the measured range)
+  and entries x row blocks >= compute units; AR and verify use it.
+  Serialized serve trace, us per launch (q4, R=4 verify / AR bench):
+  | rows per wave | Q8_0 R=4 | Q5_K R=4 | Q8_0 AR | Q5_K AR |
+  |---|---:|---:|---:|---:|
+  | 1 (HEAD) | 124.3 | 112.3 | 42.2 | 32.2 |
+  | 2 | 106.5 | 84.8 | 42.0 | 29.1 |
+  | 4 (kept) | 108.3 | 75.4 | 43.1 | 29.1 |
+  | 8 | 114.5 | 84.3 | 48.7 | 31.5 |
+  Base (pre-refactor, integer dots) 107.7 / 88.7. Routed down per R=4 pass
+  4780 -> 3806 us (base 4003); per AR token 1529 -> 1500 us. Stripe 2 would
+  save 27 us more per AR token but needs a second instance; one instance kept.
+- Dense (shared `LinearRows`, `PackedRowDot`): shape rule `WideRowShape(k)`
+  (K a multiple of 2048) runs a `Wide` LinearRows instance that reads eight
+  strips per lane step in the one-strip column order with the same unchained
+  adds (a runtime branch in one kernel lost: 2048x512 at 64 tokens 99 -> 118
+  us, registers). Multi-token `PackedRowDot` rows with >= 128 blocks
+  (K >= 4096) load the lane's next weight block during the current dot (at
+  K=2048 it loses, 9216x2048 88.1 -> 89.6 us; unroll 2/2, 2/4, 4/4 all lost
+  at R=4). Standalone bench (weights rotated over 384 MB), AR / R=4 us:
+  ple_key F16 8192x2048 264 -> 141 / 510 -> 148 (65 -> 227 GB/s); ple_value
+  2048x2048 105 -> 38 / 168 -> 45; indexer k 128x2048 5.9 -> 3.4 / 9.0 ->
+  4.0; Q8 2048x4096 41.8 / 50.0 -> 43.7; other LinearRows shapes (F16, BF16,
+  F32, K 300..8192, 1..64 tokens) unchanged or faster.
+- Rejected: Q6_K head strip prefetch (next strip's codes loaded before the
+  current dots, same order): lm head R=4 2040 -> 2434 us, AR 1758 -> 2109 us.
+Served (tok/s, HEAD H1/H4 -> bundle C2/C3): q4 MTP 85.13/85.12 ->
+88.70/88.61 (+4.1 %, at the pre-refactor base 88.8; drafts 1268 accepted 826
+in every run); q4 tg128 58.18/58.08 -> 58.96/58.95 (+1.4 %), pp2048
+3541/3525 -> 3544/3535; controls fng MTP 48.30/48.36 -> 48.20/47.98 (-0.5 %,
+within the run-to-run spread seen before, 48.21-48.38; accepted, 1209/878
+every run), 27B DFlash2 28.68/28.57 -> 28.59/28.57 (neutral).
+Open (per R=4 pass vs base): HC mix +0.23 ms, GDN +0.23, lm head +0.20,
+router +0.13, Q8 dense K=4096/512 small residue.
+Definition checks on the bundle (greedy, 200 tokens short and code prompts,
+64 after a ~2,400-token prompt; 27B code prompt 1,100): MTP == AR for q4,
+fng, c03 and 27B DFlash2 == AR, all EQUAL; q4 AR repeat EQUAL and q4 AR text
+equal to the HEAD run. verify_row_order (new half-wave and wide-row specs),
+ggml_indexed (stripe == one-row launch, K 256/512/768/1024, AR and verify
+maps), ggml_gemm_parity, qwen4exp projection/mtp/routed_wmma/select/glue
+ops pass.

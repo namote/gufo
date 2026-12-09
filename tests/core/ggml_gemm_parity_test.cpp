@@ -19,6 +19,10 @@ using gufo::hip::moe::RoutedStripeGrid;
 static_assert(!RoutedStripeGrid(4, 4, 32, 40));
 static_assert(!RoutedStripeGrid(8, 4, 4, 40));
 static_assert(RoutedStripeGrid(8, 4, 5, 40));
+using gufo::hip::moe::RoutedRowStripeGrid;
+static_assert(RoutedRowStripeGrid(8, 64, 512, 40));
+static_assert(!RoutedRowStripeGrid(8, 64, 2048, 40));
+static_assert(!RoutedRowStripeGrid(1, 32, 512, 40));
 
 bool DotMatches(float actual, std::span<const float> weights,
                 std::span<const float> x) {

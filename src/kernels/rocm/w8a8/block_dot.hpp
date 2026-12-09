@@ -73,6 +73,20 @@ __device__ inline float Q8KBlockPartial(const Q8KBlock& weight, const Input* x,
   return weight.d * dot;
 }
 
+// One lane's K32 block step: the in-order dot from zero, then d * dot added
+// to `sum`. Explicit FMAs: every Q8_0 dot instance (one-row, batched and the
+// routed row stripe) rounds the same way under device fast math.
+template<class Input>
+__device__ __forceinline__ float Q8BlockStep(const Q8_0Block& block,
+                                             const Input* x, float sum) {
+  float dot = 0;
+#pragma unroll
+  for (unsigned i = 0; i < kQ8_0BlockSize; ++i)
+    dot = __builtin_fmaf(static_cast<float>(block.qs[i]),
+                         static_cast<float>(x[i]), dot);
+  return __builtin_fmaf(__half2float(block.d), dot, sum);
+}
+
 // Each lane accumulates whole K32 blocks; the wave then combines its partials.
 template<class Input>
 __device__ inline float Q8BlockLaneDot(const void* weights, std::size_t row,
@@ -82,16 +96,8 @@ __device__ inline float Q8BlockLaneDot(const void* weights, std::size_t row,
   const auto blocks = k / kQ8_0BlockSize;
   const auto* w = static_cast<const Q8_0Block*>(weights) + row * blocks;
   float sum = 0;
-  for (std::size_t b = warp * 32 + lane; b < blocks; b += warps * 32) {
-    // Explicit FMAs: every Q8_0 dot instance (one-row and batched) rounds
-    // the same way under device fast math.
-    float dot = 0;
-#pragma unroll
-    for (unsigned i = 0; i < kQ8_0BlockSize; ++i)
-      dot = __builtin_fmaf(static_cast<float>(w[b].qs[i]),
-                           static_cast<float>(x[b * kQ8_0BlockSize + i]), dot);
-    sum = __builtin_fmaf(__half2float(w[b].d), dot, sum);
-  }
+  for (std::size_t b = warp * 32 + lane; b < blocks; b += warps * 32)
+    sum = Q8BlockStep(w[b], x + b * kQ8_0BlockSize, sum);
   for (int off = 16; off > 0; off >>= 1)
     sum += __shfl_xor(sum, off, 32);
   return sum;
