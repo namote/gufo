@@ -6,6 +6,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/exl3/wmma_operand.hpp"
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/gemm/prefill_tile.hpp"
 #include "src/kernels/rocm/gemm/row_dot.hpp"
@@ -130,36 +131,25 @@ __device__ __forceinline__ HalfWeights LoadIqHalf(const void* row,
 }
 
 enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kSplitKStore };
-
-// Row-major FP16 [rows][stride] -> fragment-major [ceil(rows/16)][k/16][2]
-// [16][8]: one 16-token x K16 WMMA operand is 512 contiguous bytes, K0-7 of
-// its 16 rows, then K8-15. Rows past `rows` in the last fragment are left
-// unwritten; they only feed masked output tokens. k % 16 == 0.
-__global__ void HalfTokenFragmentsKernel(const uint4* __restrict__ x,
-                                         uint4* __restrict__ out, unsigned rows,
-                                         unsigned k16, std::size_t stride16,
-                                         std::size_t chunks) {
-  const std::size_t c = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (c >= chunks)
-    return;
-  const unsigned row_in = c % 16, half = (c / 16) % 2;
-  const std::size_t kb = (c / 32) % k16, frag = c / (32 * std::size_t{k16});
-  const std::size_t row = frag * 16 + row_in;
-  if (row < rows)
-    out[c] = x[row * stride16 + kb * 2 + half];
-}
+// Token operand layout. kRows: row-major FP16 [tokens][k] (or input_stride).
+// kFragments: fragment-major (half_fragments.hpp), staged through LDS like
+// kRows. kRegisters: fragment-major, each wave holds its token fragments in
+// registers. With either fragment-major input, FP16 epilogue outputs (kSwiGLU,
+// kGateUp) are written fragment-major too.
+enum class HalfTokens { kRows, kFragments, kRegisters };
 
 // FP32 accumulation over FP16 operands in K16 order. EXL3 replaces the GGUF
 // producer with trellis [k/16][m/16][TileDwords], one weight subtile per entry.
 // Its epilogue applies svh * H(acc) by 128-channel segment in the dead LDS.
 // Complete covers K for plain FP16 and the full tiles for quantized weights.
-// TokenFragments: x is fragment-major (HalfTokenFragments) and each wave holds
-// its WTS token fragments in registers, loaded one stage ahead; only weights
-// pass through LDS, double-buffered with one LDS-only barrier per stage.
+// kRegisters: each wave holds its WTS token fragments in registers, loaded one
+// stage ahead; only weights pass through LDS, double-buffered with one
+// LDS-only barrier per stage.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
          gufo::core::GgmlType UpType = Type, int TrellisBits = 0,
-         int Batching = 0, int StageK = 4, bool TokenFragments = false>
+         int Batching = 0, int StageK = 4,
+         HalfTokens Tokens = HalfTokens::kRows>
 __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const void* __restrict__ w, const short* __restrict__ x,
     float* __restrict__ y, int batch, int m, int k,
@@ -177,9 +167,11 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   constexpr bool UpRaw = UpType == gufo::core::GgmlType::kQ4_K ||
                          UpType == gufo::core::GgmlType::kQ5_K;
   static_assert(StageK == 2 || StageK == 4);
+  constexpr bool TokenFragments = Tokens == HalfTokens::kRegisters;
+  constexpr bool FragmentInput = Tokens != HalfTokens::kRows;
+  static_assert(!FragmentInput || (!Trellis && !Plain && Batching == 0));
   static_assert(!TokenFragments ||
-                (WM == 1 && !Trellis && Batching == 0 && !SplitK &&
-                 Type != gufo::core::GgmlType::kIQ3_S));
+                (WM == 1 && !SplitK && Type != gufo::core::GgmlType::kIQ3_S));
   constexpr int BK = StageK, WaveSize = 32;
   // A 256-weight Q5 block spans four K64 iterations. Keep its header in
   // registers for the 256x256 Q5 kernels that benefit from this reuse.
@@ -310,10 +302,11 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
 #pragma unroll
   for (int p = 0; p < PFB; ++p) {
     const int t = t_block + (((p * kThreads) + tid) / BK);
-    x_row[p] =
-        x +
-        (static_cast<std::size_t>((FullTile || t < batch) ? t : (batch - 1)) *
-         (Plain ? input_stride : k));
+    const auto row =
+        static_cast<std::size_t>((FullTile || t < batch) ? t : (batch - 1));
+    // A fragment-major row starts at its fragment, lane row times 8 halves.
+    x_row[p] = x + (FragmentInput ? HalfFragmentOffset(row, 0, k)
+                                  : row * (Plain ? input_stride : k));
   }
 
   uint4 ra[PFA][2], rb[PFB][2], headers[PFA];
@@ -431,6 +424,11 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         const auto packed = [&]() {
           if constexpr (Plain)
             return ReadHalfK16<WholeK16>(x_row[p], kk * 16, k);
+          if constexpr (FragmentInput) {
+            const auto* src = reinterpret_cast<const uint4*>(
+                x_row[p] + std::size_t(kk) * 256);
+            return HalfWeights{src[0], src[16]};
+          }
           const auto* src =
               reinterpret_cast<const uint4*>(x_row[p] + std::size_t(kk) * 16);
           return HalfWeights{src[0], src[1]};
@@ -632,11 +630,18 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   // Orient WMMA output as [token][row] for coalesced direct stores. IQ3_S
   // keeps the original orientation and LDS transpose, which is faster for
   // its decoder's register schedule.
-  const auto store = [&](std::size_t index, float value) {
+  // FP16 outputs are the next GEMM's tokens, in this launch's token layout.
+  const auto half_index = [&](int token, int row) {
+    return FragmentInput ? HalfFragmentOffset(token, row, m)
+                         : std::size_t(token) * m + row;
+  };
+  const auto store = [&](int token, int row, float value) {
+    const std::size_t index =
+        std::size_t(token) * (Plain ? output_stride : m) + row;
     if constexpr (Epilogue == HalfEpilogue::kSwiGLU) {
       const float g = gate[index];
       const float sig = activation::GatedValue(1.0F, g);
-      reinterpret_cast<__half*>(y)[index] =
+      reinterpret_cast<__half*>(y)[half_index(token, row)] =
           RoundActivation(__fmul_rn(g * sig, value));
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
       // Add only after the dot product, preserving the FP32 residual link.
@@ -764,7 +769,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           if (FullTile || (row < m && token < batch)) {
             const float g = acc[i][j][l], u = acc[i + 1][j][l];
             const float sig = activation::GatedValue(1.0F, g);
-            reinterpret_cast<__half*>(y)[std::size_t(token) * m + row] =
+            reinterpret_cast<__half*>(y)[half_index(token, row)] =
                 RoundActivation(__fmul_rn(g * sig, u));
           }
         }
@@ -781,8 +786,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         for (int l = 0; l < 8; ++l) {
           const int token = t0 + 2 * l + hi;
           if (FullTile || (row < m && token < batch))
-            store(std::size_t(token) * (Plain ? output_stride : m) + row,
-                  acc[i][j][l]);
+            store(token, row, acc[i][j][l]);
         }
       }
     }
@@ -808,14 +812,10 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
         const int r0 = r_block + (((wr * WRS) + i) * 16);
         const int t0 = t_block + (((wt * WTS) + j) * 16);
         if (t0 + 16 <= batch && r0 + 16 <= m) {
-          const std::size_t base =
-              (static_cast<std::size_t>(t0) * m) + static_cast<std::size_t>(r0);
 #pragma unroll
           for (int s = 0; s < 256 / WaveSize; ++s) {
             const int flat = (s * WaveSize) + lane;
-            store(
-                base + (static_cast<std::size_t>(flat >> 4) * m) + (flat & 15),
-                scratch[flat]);
+            store(t0 + (flat >> 4), r0 + (flat & 15), scratch[flat]);
           }
         } else {
 #pragma unroll
@@ -823,9 +823,8 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             const int flat = (s * WaveSize) + lane;
             const int tok = t0 + (flat >> 4);
             const int r = r0 + (flat & 15);
-            if (tok < batch && r < m) {
-              store((static_cast<std::size_t>(tok) * m) + r, scratch[flat]);
-            }
+            if (tok < batch && r < m)
+              store(tok, r, scratch[flat]);
           }
         }
         __builtin_amdgcn_wave_barrier();

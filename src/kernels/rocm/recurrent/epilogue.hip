@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "src/core/hip/detail/hadamard.hpp"
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 #include "src/kernels/rocm/recurrent/epilogue.hpp"
 #include "src/kernels/rocm/recurrent/head_gate.hpp"
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
@@ -46,6 +47,9 @@ __global__ void GatedHeads(const float* raw, const float* weight,
                            sample.code);
     } else if constexpr (Format == HeadOutput::kHalf)
       static_cast<__half*>(output)[dest + c] = __float2half_rn(values[j]);
+    else if constexpr (Format == HeadOutput::kHalfFragments)
+      static_cast<__half*>(output)[HalfFragmentOffset(
+          t, h * width + c, math.output_stride)] = __float2half_rn(values[j]);
     else
       static_cast<float*>(output)[dest + c] = values[j];
   }
@@ -77,6 +81,9 @@ void StoreGatedHeads(const float* raw, const float* weight, const float* gate,
       break;
     case HeadOutput::kHalf:
       launch.template operator()<HeadOutput::kHalf>();
+      break;
+    case HeadOutput::kHalfFragments:
+      launch.template operator()<HeadOutput::kHalfFragments>();
       break;
     case HeadOutput::kTiledQ8:
       launch.template operator()<HeadOutput::kTiledQ8>();

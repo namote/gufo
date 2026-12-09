@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 #include "src/kernels/rocm/recurrent/storage.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -131,7 +132,8 @@ void LaunchBatchedSSMConvRecurrence(
 /// then normalized and gated in place. When `q8_out` is non-null the epilogue
 /// writes the tiled Q8_1 activation there instead of the FP32 row, which is
 /// valid only when nothing else reads the FP32 form. Alternatively, `fp16_out`
-/// receives the gated row as FP16. Only one activation destination may be set.
+/// receives the gated row as FP16 in `fp16_layout`. Only one activation
+/// destination may be set.
 /// Non-null `out_signs` (val_dim 128) rotates the gated row for a rotated
 /// ssm_out input before it reaches any destination.
 void LaunchBatchedSSMConvRecurrenceRowSplit(
@@ -143,7 +145,8 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim, hipStream_t stream = nullptr,
     RecurrentStateStorage state_storage = RecurrentStateStorage::kFp32,
-    void* fp16_out = nullptr, const std::uint32_t* out_signs = nullptr);
+    void* fp16_out = nullptr, const std::uint32_t* out_signs = nullptr,
+    HalfLayout fp16_layout = HalfLayout::kRowMajor);
 
 namespace recurrent {
 struct DeltaRowsOutput {

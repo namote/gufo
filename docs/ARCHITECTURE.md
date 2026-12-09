@@ -283,6 +283,16 @@ operand bytes and maps logical row and token tiles before each tile's reads
 and epilogue. Projection plan entries and add-term handling are independent
 of the raster.
 
+FP16 prefill activations have a named slot format, `kF16Fragments`
+(`gemm/half_fragments.hpp`): 16-row by K16 WMMA operands stored
+contiguously. Their producers (norm, conversion, the recurrent gated-head
+epilogue, SwiGLU and the FP16 GEMM epilogues) write it, and every FP16 GGUF
+prefill projection reads it, through LDS or held in registers by the shape
+rule `HalfRegisterTokens`. Why: row-major token rows cost 2-16 % in each
+projection's loads, and a separate permute pass cost more than the
+register-held operand saved. A plan list whose add-terms read these rows
+keeps `kF16`, because the adapter kernels index rows directly.
+
 - **One kernel per piece of math.** Head count, hidden size, rank and channel
   count are run-time arguments by default. A compile-time instance is one
   line in a shape-keyed table of the family, added only with a measured gain

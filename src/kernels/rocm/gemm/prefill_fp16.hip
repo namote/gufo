@@ -12,24 +12,27 @@ namespace gufo::hip {
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
                               std::size_t batch, std::size_t dim, float eps,
-                              hipStream_t stream, const std::uint32_t* signs) {
+                              hipStream_t stream, const std::uint32_t* signs,
+                              HalfLayout layout) {
   norm::RmsRows(x, dim, weight, nullptr, dim, dim, batch, eps, stream,
                 static_cast<_Float16*>(out), nullptr, 1, signs, residual,
-                sum_out);
+                sum_out, nullptr, layout);
 }
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
                                    void* out_fp16, std::size_t batch,
                                    std::size_t k, const std::uint32_t* signs,
-                                   hipStream_t stream) {
+                                   hipStream_t stream, HalfLayout layout) {
   auto* out = static_cast<_Float16*>(out_fp16);
+  const bool fragments = layout == HalfLayout::kFragments;
   elementwise::RotateSegments(
       k, batch, signs,
       [gate, up] __device__(std::size_t i) {
         const float g = gate[i];
         return (g * activation::GatedValue(1.F, g)) * up[i];
       },
-      [out] __device__(std::size_t i, float v) {
-        out[i] = static_cast<_Float16>(v);
+      [out, k, fragments] __device__(std::size_t i, float v) {
+        out[fragments ? HalfFragmentOffset(i / k, i % k, k) : i] =
+            static_cast<_Float16>(v);
       },
       stream);
 }
@@ -37,12 +40,39 @@ void LaunchFloatToFp16(const float* x, void* y, std::size_t n,
                        hipStream_t stream) {
   elementwise::Convert(x, static_cast<_Float16*>(y), n, stream);
 }
+namespace {
+// One thread per 8 consecutive values of a row: one 16-byte fragment store.
+__global__ void FloatToHalfFragmentsKernel(const float4* __restrict__ x,
+                                           uint4* __restrict__ y,
+                                           std::size_t k, std::size_t chunks) {
+  const std::size_t c = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (c >= chunks)
+    return;
+  const float4 lo = x[2 * c], hi = x[2 * c + 1];
+  const _Float16 h[8] = {
+      static_cast<_Float16>(lo.x), static_cast<_Float16>(lo.y),
+      static_cast<_Float16>(lo.z), static_cast<_Float16>(lo.w),
+      static_cast<_Float16>(hi.x), static_cast<_Float16>(hi.y),
+      static_cast<_Float16>(hi.z), static_cast<_Float16>(hi.w)};
+  const std::size_t row = c / (k / 8), col = (c % (k / 8)) * 8;
+  y[HalfFragmentOffset(row, col, k) / 8] = __builtin_bit_cast(uint4, h);
+}
+}  // namespace
+void LaunchFloatToHalfFragments(const float* x, void* y, std::size_t rows,
+                                std::size_t k, hipStream_t stream) {
+  if (!HalfFragmentWidth(k))
+    throw std::invalid_argument("fragment-major FP16 rows need k % 16 == 0");
+  const std::size_t chunks = rows * k / 8;
+  if (chunks)
+    FloatToHalfFragmentsKernel<<<(chunks + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(x), static_cast<uint4*>(y), k, chunks);
+}
 void LaunchBatchedSwiGLUFp16(const float* gate, const float* up, void* out,
                              std::size_t n, hipStream_t stream) {
   activation::SwiGlu(gate, up, nullptr, nullptr, 1, n, n, stream,
                      static_cast<__half*>(out));
 }
-template<HalfEpilogue Epilogue>
+template<HalfEpilogue Epilogue, HalfTokens Tokens>
 void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
                 float* y, std::size_t batch, std::size_t m, std::size_t k,
                 const float* gate, hipStream_t stream) {
@@ -51,8 +81,30 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
                                  Type == gufo::core::GgmlType::kQ5_K ||
                                  Type == gufo::core::GgmlType::kQ6_K ||
                                  Type == gufo::core::GgmlType::kQ8_0;
+    constexpr bool Q45 = Type == gufo::core::GgmlType::kQ4_K ||
+                         Type == gufo::core::GgmlType::kQ5_K;
+    if constexpr (Tokens == HalfTokens::kFragments &&
+                  Type != gufo::core::GgmlType::kIQ3_S) {
+      // Tokens in registers, weights alone through LDS (KNOWHOW "C07").
+      // IQ3_S keeps its own operand orientation on the LDS-fed loop.
+      if (HalfRegisterTokens(m, k)) {
+        const auto tile = [&]<bool Full>() {
+          HalfPrefillGemmKernel<128, 256, 1, 8, Type, Epilogue, Full, Type, 0,
+                                0, 4, HalfTokens::kRegisters>
+              <<<dim3((batch + 255) / 256, (m + 127) / 128), 256, 0,
+                 stream>>>(w, static_cast<const short*>(x), y, batch, m, k,
+                           gate);
+        };
+        if (Q45 && m % 128 == 0 && batch % 256 == 0)
+          tile.template operator()<Q45>();
+        else
+          tile.template operator()<false>();
+        return;
+      }
+    }
     const auto large = [&]<bool Full>() {
-      HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, Full>
+      HalfPrefillGemmKernel<256, 256, 8, 4, Type, Epilogue, Full, Type, 0, 0,
+                            4, Tokens>
           <<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0, stream>>>(
               w, static_cast<const short*>(x), y, batch, m, k, gate);
     };
@@ -70,11 +122,13 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       large.template operator()<false>();
     } else if constexpr (Epilogue != HalfEpilogue::kSwiGLU) {
       if (m >= 1024) {
-        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
+        HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue, false, Type, 0,
+                              0, 4, Tokens>
             <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
                 w, static_cast<const short*>(x), y, batch, m, k, nullptr);
       } else {
-        HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue>
+        HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue, false, Type, 0, 0,
+                              4, Tokens>
             <<<dim3((batch + 63) / 64, (m + 31) / 32), 128, 0, stream>>>(
                 w, static_cast<const short*>(x), y, batch, m, k, nullptr);
       }
@@ -83,6 +137,21 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
   using enum core::GgmlType;
   if (!DispatchHalfWeights<kIQ4_NL, kQ8_0, kQ3_K, kIQ3_S>(type, launch))
     throw std::runtime_error("unexpected half prefill weight format");
+}
+template<HalfEpilogue Epilogue>
+void LayoutGemm(HalfLayout layout, gufo::core::GgmlType type, const void* w,
+                const void* x, float* y, std::size_t batch, std::size_t m,
+                std::size_t k, const float* gate, hipStream_t stream) {
+  if (layout == HalfLayout::kFragments &&
+      (!HalfFragmentWidth(k) ||
+       (Epilogue == HalfEpilogue::kSwiGLU && !HalfFragmentWidth(m))))
+    throw std::invalid_argument("fragment-major FP16 rows need k % 16 == 0");
+  if (layout == HalfLayout::kFragments)
+    DirectGemm<Epilogue, HalfTokens::kFragments>(type, w, x, y, batch, m, k,
+                                                 gate, stream);
+  else
+    DirectGemm<Epilogue, HalfTokens::kRows>(type, w, x, y, batch, m, k, gate,
+                                            stream);
 }
 namespace {
 // Slice partials [slice][token][row] summed in slice order.
@@ -147,47 +216,45 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
 void LaunchBatchedQuantGEMMFp16(gufo::core::GgmlType type, const void* w,
                                 const void* x, float* y, std::size_t batch,
                                 std::size_t m, std::size_t k,
-                                hipStream_t stream) {
-  DirectGemm<HalfEpilogue::kStore>(type, w, x, y, batch, m, k, nullptr, stream);
+                                hipStream_t stream, HalfLayout layout) {
+  LayoutGemm<HalfEpilogue::kStore>(layout, type, w, x, y, batch, m, k, nullptr,
+                                   stream);
 }
 void LaunchBatchedQuantGEMMSwiGLUFp16(gufo::core::GgmlType type, const void* w,
                                       const void* x, const float* gate, void* y,
                                       std::size_t batch, std::size_t m,
-                                      std::size_t k, hipStream_t stream) {
-  DirectGemm<HalfEpilogue::kSwiGLU>(type, w, x, static_cast<float*>(y), batch,
-                                    m, k, gate, stream);
+                                      std::size_t k, hipStream_t stream,
+                                      HalfLayout layout) {
+  LayoutGemm<HalfEpilogue::kSwiGLU>(layout, type, w, x, static_cast<float*>(y),
+                                    batch, m, k, gate, stream);
 }
 
 void LaunchBatchedQuantGEMMResidualFp16(gufo::core::GgmlType type,
                                         const void* w, const void* x,
                                         float* residual, std::size_t batch,
                                         std::size_t m, std::size_t k,
-                                        hipStream_t stream) {
-  DirectGemm<HalfEpilogue::kResidual>(type, w, x, residual, batch, m, k,
-                                      nullptr, stream);
+                                        hipStream_t stream, HalfLayout layout) {
+  LayoutGemm<HalfEpilogue::kResidual>(layout, type, w, x, residual, batch, m,
+                                      k, nullptr, stream);
 }
 
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     gufo::core::GgmlType gate_type, gufo::core::GgmlType up_type,
     const void* gate_weights, const void* up_weights, const void* x, void* y,
-    std::size_t batch, std::size_t m, std::size_t k, void* token_fragments,
-    hipStream_t stream) {
-  if (!SupportsDualHalfGate(gate_type, up_type, k) || !batch || !m || !k)
+    std::size_t batch, std::size_t m, std::size_t k, hipStream_t stream) {
+  if (!SupportsDualHalfGate(gate_type, up_type, k) || !HalfFragmentWidth(m) ||
+      !batch || !m || !k)
     return false;
   // Tokens in registers from fragment-major tiles, weights alone through LDS:
-  // 3-7 % faster than the LDS-fed 256x256 tile at 512-2048 rows, permute
-  // included (KNOWHOW "C01c").
-  const std::size_t chunks = HalfTokenFragmentBytes(batch, k) / 16;
-  HalfTokenFragmentsKernel<<<(chunks + 255) / 256, 256, 0, stream>>>(
-      static_cast<const uint4*>(x), static_cast<uint4*>(token_fragments),
-      batch, k / 16, k / 8, chunks);
+  // 3-7 % faster than the LDS-fed 256x256 tile at 512-2048 rows (KNOWHOW
+  // "C01c").
   const auto launch =
       [&]<gufo::core::GgmlType Type, gufo::core::GgmlType UpType = Type>() {
         const auto tile = [&]<bool Full>() {
           HalfPrefillGemmKernel<128, 256, 1, 8, Type, HalfEpilogue::kGateUp,
-                                Full, UpType, 0, 0, 4, true>
+                                Full, UpType, 0, 0, 4, HalfTokens::kRegisters>
               <<<dim3((batch + 255) / 256, (m + 63) / 64), 256, 0, stream>>>(
-                  gate_weights, static_cast<const short*>(token_fragments),
+                  gate_weights, static_cast<const short*>(x),
                   static_cast<float*>(y), batch, m, k, nullptr, up_weights);
         };
         if constexpr ((Type == gufo::core::GgmlType::kQ4_K ||

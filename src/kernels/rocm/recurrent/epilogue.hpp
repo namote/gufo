@@ -18,7 +18,9 @@ void LaunchBatchedFusedSSMPostNormGateQuantizeQ8_1(
     hipStream_t stream = nullptr, const std::uint32_t* signs = nullptr);
 
 namespace recurrent {
-enum class HeadOutput { kFloat, kHalf, kTiledQ8 };
+// kHalfFragments: FP16 rows in the fragment-major prefill GEMM layout
+// (gemm/half_fragments.hpp) over the output row width.
+enum class HeadOutput { kFloat, kHalf, kTiledQ8, kHalfFragments };
 enum class GateActivation { kSigmoid, kSilu };
 struct HeadGate {
   GateActivation activation{GateActivation::kSilu};

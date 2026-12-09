@@ -45,6 +45,21 @@ bool HalfPromptWeights(const models::QwenModelWeights& weights) {
 }
 using namespace models::qwen;
 using namespace core::plan;
+// The FP16 layout of an activation slot, as the plan formats it.
+HalfLayout Layout(const Buffer& slot) {
+  if (slot.format == Format::kF16Fragments)
+    return HalfLayout::kFragments;
+  if (slot.format != Format::kF16)
+    throw std::logic_error("prompt FP16 slot has no FP16 format");
+  return HalfLayout::kRowMajor;
+}
+// The FP16 token operand of a projection launch.
+HalfLayout InputLayout(const BoundLaunch& op) {
+  for (const auto& b : op.reads)
+    if (b.format == Format::kF16 || b.format == Format::kF16Fragments)
+      return Layout(b);
+  throw std::logic_error("prompt FP16 projection has no FP16 input");
+}
 struct PromptCall {
   QwenGpuArena& a;
   const models::QwenModelWeights& weights;
@@ -103,13 +118,14 @@ struct PromptCall {
   void half_gemm(const BoundLaunch& op) {
     const auto v = view(op);
     LaunchBatchedQuantGEMMFp16(v.weight.type, v.weight.data, v.packed, v.y, v.n,
-                               op.shape.cols, op.shape.inner, stream);
+                               op.shape.cols, op.shape.inner, stream,
+                               InputLayout(op));
   }
   void half_residual(const BoundLaunch& op) {
     const auto v = view(op);
     LaunchBatchedQuantGEMMResidualFp16(v.weight.type, v.weight.data, v.packed,
                                        v.residual, v.n, op.shape.cols,
-                                       op.shape.inner, stream);
+                                       op.shape.inner, stream, InputLayout(op));
   }
   QwenProjectionRows projection(const BoundLaunch& op) {
     const auto v = view(op);
@@ -134,6 +150,8 @@ struct PromptCall {
              op.shape.inner, {{v.y, h}}, v.n, v.first);
   }
   void half_writer_terms(const BoundLaunch& op) {
+    if (InputLayout(op) != HalfLayout::kRowMajor)
+      throw std::logic_error("adapter terms read row-major FP16 rows");
     const auto v = view(op);
     lora.Run(op.shape.range >= Wd ? QwenSite::kDown : QwenSite::kWriter, l,
              static_cast<const __half*>(v.packed), op.shape.inner,
@@ -171,7 +189,8 @@ struct PromptCall {
             x, residual, weight, sum, a.d_scratch_q8_act, n, h, 1e-6F, stream);
     } else if constexpr (format == NormFormat::Half) {
       LaunchBatchedRMSNormFp16(x, nullptr, weight, nullptr, a.d_scratch_bf16, n,
-                               h, 1e-6F, stream, rotated ? signs : nullptr);
+                               h, 1e-6F, stream, rotated ? signs : nullptr,
+                               Layout(op.writes.front()));
     } else
       LaunchBatchedRMSNorm(x, weight, a.d_normed, a.d_scratch_bf16, n, h, 1e-6F,
                            stream, rotated ? signs : nullptr);
@@ -248,7 +267,9 @@ struct PromptCall {
         c.ssm_group_count, c.ssm_time_step_rank, c.ssm_state_size,
         c.SsmValueSize(), stream, a.GetRecurrentStateStorage(),
         (op.shape.range & 2) ? a.d_scratch_bf16 : nullptr,
-        w().rotation.ssm_out_in);
+        w().rotation.ssm_out_in,
+        (op.shape.range & 2) ? Layout(op.writes.back())
+                             : HalfLayout::kRowMajor);
   }
   void recur() {
     LaunchBatchedSSMConvRecurrence(
@@ -261,26 +282,34 @@ struct PromptCall {
         c.ssm_time_step_rank, c.ssm_state_size, c.SsmValueSize(), stream,
         a.GetRecurrentStateStorage());
   }
-  void half_rotate_swiglu() {
+  void half_rotate_swiglu(const BoundLaunch& op) {
     LaunchBatchedSwiGLURotateFp16(a.d_ffn_gate, a.d_ffn_up, a.d_scratch_bf16,
                                   out_rows(), m, w().rotation.ffn_down_in,
-                                  stream);
+                                  stream, Layout(op.writes.front()));
   }
-  void half_swiglu() {
+  void half_swiglu(const BoundLaunch& op) {
+    if (Layout(op.writes.front()) != HalfLayout::kRowMajor)
+      throw std::logic_error("half_swiglu writes row-major FP16 rows");
     LaunchBatchedSwiGLUFp16(a.d_ffn_gate, a.d_ffn_up, a.d_scratch_bf16,
                             std::size_t{out_rows()} * m, stream);
   }
-  void half_pair() {
-    if (!TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+  void half_pair(const BoundLaunch& op) {
+    if (InputLayout(op) != HalfLayout::kFragments ||
+        Layout(op.writes.front()) != HalfLayout::kFragments ||
+        !TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
             w().ffn_gate.type, w().ffn_up.type, w().ffn_gate.data,
             w().ffn_up.data, a.d_scratch_bf16, a.d_ffn_up, out_rows(), m, h,
-            a.d_token_fragments, stream))
+            stream))
       throw std::logic_error("bound half_pair shape rejected");
   }
-  void half_up_swiglu() {
+  void half_up_swiglu(const BoundLaunch& op) {
+    // The FP16 output takes the input's layout.
+    const auto layout = InputLayout(op);
+    if (Layout(op.writes.front()) != layout)
+      throw std::logic_error("half_up_swiglu layouts differ");
     LaunchBatchedQuantGEMMSwiGLUFp16(w().ffn_up.type, w().ffn_up.data,
                                      a.d_scratch_bf16, a.d_ffn_gate, a.d_ffn_up,
-                                     out_rows(), m, h, stream);
+                                     out_rows(), m, h, stream, layout);
   }
   void pair_q8_swiglu() {
     LaunchBatchedDualQuantGEMMSwiGLUQuantizeQ8_1(
@@ -327,6 +356,15 @@ struct PromptCall {
   void convert_context(const BoundLaunch& op) {
     const auto v = view(op);
     Convert(v.x, a.d_scratch_bf16, std::size_t{v.n} * op.shape.inner, stream);
+  }
+  void half_context(const BoundLaunch& op) {
+    const auto v = view(op);
+    if (Layout(op.writes.front()) == HalfLayout::kFragments)
+      LaunchFloatToHalfFragments(v.x, a.d_scratch_bf16, v.n, op.shape.inner,
+                                 stream);
+    else
+      LaunchFloatToFp16(v.x, a.d_scratch_bf16,
+                        std::size_t{v.n} * op.shape.inner, stream);
   }
   void rotate_writer(const BoundLaunch& op) {
     const auto v = view(op);
@@ -416,7 +454,7 @@ struct PromptCall {
         {"image", FamilyKernel<&F::image_rows>},
         {"quantize", FamilyKernel<&F::quantize>},
         {"rotate_writer", FamilyKernel<&F::rotate_writer>},
-        {"half_context", FamilyKernel<&F::convert_context<LaunchFloatToFp16>>},
+        {"half_context", FamilyKernel<&F::half_context>},
         {"q8_context", FamilyKernel<&F::q8_context>},
         {"bf16_context",
          FamilyKernel<&F::convert_context<LaunchFloatToBfloat16>>},

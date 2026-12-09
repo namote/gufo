@@ -21,7 +21,9 @@ struct PassShape {
   PassKind kind;
   std::uint32_t rows, sessions, context;
 };
-enum class Format { kF32, kF16, kBF16, kQ8, kI32, kBytes };
+// kF16Fragments: FP16 rows in the fragment-major prefill GEMM token layout
+// (kernels/rocm/gemm/half_fragments.hpp).
+enum class Format { kF32, kF16, kBF16, kQ8, kI32, kBytes, kF16Fragments };
 // Slot and kernel names refer to static names from the model or kernel family.
 struct Buffer {
   std::string_view slot{};

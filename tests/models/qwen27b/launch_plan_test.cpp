@@ -74,6 +74,7 @@ constexpr auto names = std::to_array<std::string_view>({"embed",
                                                         "half_context",
                                                         "half_gate_terms",
                                                         "half_swiglu",
+                                                        "half_up_swiglu",
                                                         "half_writer_terms",
                                                         "q8_norm",
                                                         "pair_q8_swiglu",
@@ -289,12 +290,26 @@ void CheckSingle() {
   w.ffn_gate.type = T::kQ4_K;
   w.ffn_up.type = T::kQ5_K;
   w.ffn_down.type = T::kQ8_0;
-  Check(PromptFfn(c, w, 3, Half, rules),
-        {"half_norm", "half_pair", "half_residual", "residual_direction"});
-  Check(PromptFfn(c, w, 3, Half | GateTerms | DownTerms | Direction, rules),
-        {"half_norm", "half_gemm", "half_gemm", "half_gate_terms",
-         "half_swiglu", "half_gemm", "half_writer_terms", "writer_direction",
-         "residual", "residual_direction"});
+  // FP16 prefill rows are fragment-major unless an add-term reads them.
+  using core::plan::Format;
+  const auto half_ffn =
+      Check(PromptFfn(c, w, 3, Half, rules),
+            {"half_norm", "half_pair", "half_residual", "residual_direction"});
+  if (half_ffn[0].writes.front().format != Format::kF16Fragments ||
+      half_ffn[1].reads.front().format != Format::kF16Fragments ||
+      half_ffn[2].reads.front().format != Format::kF16Fragments)
+    throw std::runtime_error("half prompt rows are not fragment-major");
+  const auto adapted =
+      Check(PromptFfn(c, w, 3, Half | GateTerms | DownTerms | Direction, rules),
+            {"half_norm", "half_gemm", "half_gemm", "half_gate_terms",
+             "half_swiglu", "half_gemm", "half_writer_terms",
+             "writer_direction", "residual", "residual_direction"});
+  if (adapted[0].writes.front().format != Format::kF16 ||
+      adapted[6].reads.front().format != Format::kF16)
+    throw std::runtime_error("adapted half prompt rows are not row-major");
+  Check(PromptFfn(c, w, 3, Half | DownTerms, rules),
+        {"half_norm", "half_gemm", "half_up_swiglu", "half_residual",
+         "half_writer_terms", "residual_direction"});
   const auto gates = Check(
       DecodeFfn(c, w, 3, false, true, true, terms),
       {"ffn_norm", "gemv", "gemv", "gate_terms", "swiglu", "gemv", "down_terms",

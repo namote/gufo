@@ -8955,3 +8955,104 @@ neighbours (one half ulp, same sign; ±0 equal). Reason: at a round-to-even
 tie the device's fast-math `amax / 127` lands on the other neighbour
 (q4 shape, token 5, column 1248: 6.5859 vs 6.5898). The fused bench now
 completes T=1..8 at q4's shape; hc_mix_ops passes.
+
+### C07 fragment-major FP16 prefill activations: producers write the WMMA operand layout (2026-12-09)
+
+C01c held paired gate/up tokens in registers behind a permute pass. C07
+removes the permute: the plan gives the q27 FP16 prefill slots (`normed`,
+`context`, `activation`) the named format `kF16Fragments`
+([ARCHITECTURE.md](ARCHITECTURE.md) section 4), the producers write it and
+every FP16 GGUF projection reads it.
+
+Producer/consumer map (q27 half prompt lists, `src/models/qwen/prompt_plan.hpp`):
+
+| slot | producers | consumers |
+|---|---|---|
+| normed | `half_norm`/`half_rot_norm` (norm::RmsRows FP16 store) | `half_gemm` q/k/v, qkv/z/alpha/beta, gate (unpaired); `half_pair`; `half_up_swiglu`; LoRA `half_qkv/ssm/gate_terms` |
+| context | `row_split` gated-head epilogue (fused DeltaRows or GatedHeads); `half_context` (F32 attention/recur output -> FP16) | `half_residual` Wo/Ws; LoRA `half_writer_terms` |
+| activation | `half_pair` (kGateUp epilogue), `half_up_swiglu` (kSwiGLU epilogue), `half_rotate_swiglu`, `half_swiglu` | `half_residual` Wd; LoRA `half_writer_terms` |
+
+No other reader of these buffers exists. Lists whose LoRA terms read a slot
+keep row-major `kF16` (the adapter kernels index rows; a fragment-aware
+LoRA shrink, chunking and decode path were the larger alternative). Rows
+past the pass in the last 16-row fragment stay unwritten; they feed only
+masked token columns. `d_scratch_bf16` is sized for whole fragments; the
+`d_token_fragments` workspace and `HalfTokenFragmentsKernel` are deleted.
+Fragment-major rows need k % 16 (`HalfFragmentWidth`); the plan checks the
+model widths, and the paired kernel rejects other output widths.
+
+Standalone bench (`build/c07/bench.hip`: production instance on row-major
+tokens vs the same instance reading fragments through LDS vs the register
+token instance 128x256 1x8; random sane K-quant blocks, M = 2048 tokens,
+median of 6, pinned ROCm 10.1, HEAD 82fd8c433). Every variant's output is
+bit-identical to the row-major instance.
+
+| shape (rows x k) | row-major | fragments, LDS | fragments, registers |
+|---|---:|---:|---:|
+| qkv Q5_K 10240x5120 | 5709 us 37.6 TF | 5516 us 38.9 TF (+3.4 %) | **5470 us 39.3 TF (+4.2 %)** |
+| qkv Q4_K | 5684 us 37.8 TF | 5421 39.6 (+4.6 %) | **5352 40.1 (+5.8 %)** |
+| qkv IQ4_XS | 5771 37.2 | 5540 38.8 (+4.0 %) | **5354 40.1 (+7.2 %)** |
+| z Q5_K 6144x5120 | 3554 36.3 | 3474 37.1 (+2.2 %) | **3342 38.6 (+6.0 %)** |
+| z Q4_K | 3559 36.2 | 3415 37.7 (+4.1 %) | **3265 39.5 (+8.3 %)** |
+| q Q5_K 12288x5120 | 7099 36.3 | 6721 38.3 (+5.3 %) | **6559 39.3 (+7.6 %)** |
+| q IQ4_XS | 7150 36.0 | 6745 38.2 (+5.7 %) | **6299 40.9 (+11.9 %)** |
+| k Q6_K 1024x5120 | 707 30.4 | **641 33.5 (+9.3 %)** | 764 28.1 (-8.2 %) |
+| v Q8_0 1024x5120 | 638 33.6 | **625 34.3 (+2.0 %)** | 689 31.2 (-7.9 %) |
+| alpha/beta Q8_0 48x5120 | 131 7.7 | **76 13.3 (+42 %)** | 179 5.6 |
+| out Q5_K 5120x6144 (residual) | 3801 33.9 | **3499 36.8 (+7.9 %)** | 3601 35.8 (+5.3 %) |
+| out Q6_K (residual) | 4110 31.3 | **3471 37.1 (+15.6 %)** | 3752 34.3 (+8.7 %) |
+| down Q5_K 5120x17408 | 9449 38.6 | **9239 39.5 (+2.2 %)** | 9706 37.6 (-2.7 %) |
+| down IQ4_XS | 9388 38.9 | **9288 39.3 (+1.1 %)** | 9308 39.2 (+0.9 %) |
+| down IQ4_NL | 10309 35.4 | 9187 39.7 (+10.9 %) | 9131 40.0 (+11.4 %) |
+| down Q6_K | 10118 36.1 | **9515 38.4 (+6.0 %)** | 10371 35.2 (-2.5 %) |
+
+Rule screen (Q5_K unless noted, store epilogue unless noted, LDS vs
+registers): m 5120 k 6144 38.9 / 38.8; m 5120 k 5120 38.2 / 38.1; m 5120
+k 17408 39.8 / 38.2; residual m 10240 k 5120 36.2 / 36.2; residual m 6144
+35.0 / 34.8; m 6144 k 6144 37.7 / 39.0; m 4096 36.6 / 37.7; m 2048 32.4 /
+33.7; m 1536 33.6 / 34.3; m 10240 k 8192 39.1 / 39.1; m 10240 k 12288
+39.8 / 38.9; m 6144 k 8192 37.3 / 38.1; m 6144 k 12288 38.2 / 38.7 (IQ4_XS
+38.8 / 40.1). Rule `HalfRegisterTokens`: registers at m >= 6144 and
+k <= 8192 (K64-aligned), otherwise LDS-fed fragments. Simpler alternative,
+LDS-fed fragments everywhere: loses 1-7 % on the qkv/z/q projections
+(about 15 ms of a q27 pass); the register instance already exists for the
+paired projection, so the rule costs one predicate.
+
+Why fragments help even through LDS: a wave's token loads cover four
+128-byte segments per instruction instead of half-used 32-byte row strips.
+Producer stores are 16-byte pieces (8 columns of one row) at 256-byte
+stride; conversion writes one 16-byte piece per thread.
+
+Rejected: a layout branch in the fused DeltaRows head epilogue for every
+instance. The convolution-fused instance qwen4exp's GDN uses (c03) went
+from 162 to 229 ms per pp2048 pass (serialized trace, +41 %) and c03 pp2048
+fell 2.2 % (1481.9 / 1484.5 -> 1449.9 / 1452.5 t/s) with no fragments
+written. Taking the separate GatedHeads store for fragments instead cost
+q27 1.6 points of its gain (705.8 / 708.6 vs 721.1 / 722.7). Kept: the
+fragment store only in the instance without convolution fusion (q27's
+row-split path), and a host check that the fused-convolution path is never
+asked for fragments.
+
+End to end (`gufo bench -p 2048 -n 1 -r 2`, HEAD 82fd8c433 build vs
+candidate, alternated twice, same container, tok/s):
+
+| model | HEAD 82fd8c433 | C07 | change |
+|---|---:|---:|---:|
+| q27 (FP16 path) | 698.47 / 698.10 | 721.02 / 718.53 | +3.2 % / +2.9 % |
+| c03 | 1481.50 / 1486.12 | 1485.30 / 1486.30 | +0.3 % / 0.0 % (noise) |
+| q4 | 3535.54 / 3538.28 | 3532.59 / 3535.41 | -0.1 % (noise; first build) |
+| fng | 1748.04 / 1809.78 | 1802.45 / 1813.85 | +0.2 % on the steady pair (first build) |
+
+q4 and fng were measured on the build before the DeltaRows fix (they run no
+code it changed). Checks: q27 greedy (`--raw -t 0 -n 120`, two 1000+-token prompts
+that take the FP16 path and one short one) candidate AR equals HEAD AR on
+all three, AR repeat equal, DFlash2 spec == AR; c03, q4, fng (one long, one
+short prompt) AR equal to HEAD and MTP spec == AR. qwen_q4kxl_quant_ops_test
+FP16 cases (norm, all formats with fragment-major inputs bit-equal to
+row-major, register instance at 6144/6160 rows, SwiGLU and paired outputs,
+mixed pairs) pass; its W8A8 "prefill GEMM" FAIL lines (3-7e-5 vs 1e-6) are
+pre-existing (C01c). qwen27b_launch_plan_test checks the slot formats.
+Mixed pairs now use 272 rows (whole fragments with a 64-row tile tail) and
+check that a non-16 row count is refused. Reviewer notes left open: no host
+`HalfFragmentWidth` check in `StoreGatedHeads` (all callers pass heads x 128);
+`d_ffn_up` sizing below 8 rows is unreachable on the FP16 path (batch >= 1024).

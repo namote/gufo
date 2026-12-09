@@ -5,6 +5,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 namespace gufo::hip {
 template<core::GgmlType... Extra, class Launch>
 bool DispatchHalfWeights(core::GgmlType type, Launch launch) {
@@ -14,11 +15,15 @@ bool DispatchHalfWeights(core::GgmlType type, Launch launch) {
             ...);
   }.template operator()<kQ4_K, kQ5_K, kQ6_K, kIQ4_XS, Extra...>();
 }
-/// The paired gate/up kernel reads its input as fragment-major token tiles
-/// (HalfTokenFragmentBytes of workspace) in K64 stages: k % 64 == 0.
+/// The register-token instance (paired gate/up and wide projections) holds
+/// fragment-major token tiles in K64 stages: k % 64 == 0.
 inline constexpr std::size_t kHalfTokenFragmentK = 64;
-constexpr std::size_t HalfTokenFragmentBytes(std::size_t rows, std::size_t k) {
-  return (rows + 15) / 16 * 16 * k * 2;
+/// Shape rule for the register-token instance of an unpaired projection:
+/// at least 6144 weight rows and at most 8192 inner, K64-aligned. Below or
+/// past that the LDS-fed instance reading the same fragments is as fast or
+/// faster (KNOWHOW "C07").
+constexpr bool HalfRegisterTokens(std::size_t m, std::size_t k) {
+  return m >= 6144 && k <= 8192 && k % kHalfTokenFragmentK == 0;
 }
 template<class Launch>
 bool DispatchDualHalfGate(core::GgmlType gate_type, core::GgmlType up_type,
@@ -75,6 +80,10 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
 // scratch allocations after their BF16 contents are no longer live.
 void LaunchFloatToFp16(const float* input, void* output, std::size_t elements,
                        hipStream_t stream);
+/// FP32 [rows][k] as FP16 fragment-major rows (HalfFragmentBytes), k % 16 == 0.
+void LaunchFloatToHalfFragments(const float* input, void* output,
+                                std::size_t rows, std::size_t k,
+                                hipStream_t stream);
 // silu(gate) * up of `elements` FP32 values as FP16 (an adapted FFN's
 // gate and up rows, kept apart for their LoRA deltas). Same per-element
 // arithmetic as LaunchBatchedSwiGLURotateFp16 before its rotation.
@@ -87,43 +96,46 @@ void LaunchBatchedRMSNormFp16(const float* input, const float* residual,
                               const float* weight, float* sum_out, void* output,
                               std::size_t batch, std::size_t dim, float eps,
                               hipStream_t stream,
-                              const std::uint32_t* signs = nullptr);
+                              const std::uint32_t* signs = nullptr,
+                              HalfLayout layout = HalfLayout::kRowMajor);
 // Packed GGUF weights are scaled in FP32, rounded to FP16 inside the kernel,
 // then multiplied by FP16 activations with FP32 accumulation in K16 order.
-// K must be divisible by 256 for K-quant weights.
+// K must be divisible by 256 for K-quant weights. FP16 inputs and FP16
+// outputs are in `layout`; FP32 outputs and the FP32 gate are row-major.
 void LaunchBatchedQuantGEMMFp16(core::GgmlType type, const void* weights,
                                 const void* input, float* output,
                                 std::size_t batch, std::size_t m, std::size_t k,
-                                hipStream_t stream);
+                                hipStream_t stream,
+                                HalfLayout layout = HalfLayout::kRowMajor);
 // Fuses the up projection and SwiGLU. gate is FP32; output is FP16 and must
 // not alias input. Its storage may reuse the otherwise dead FP32 up buffer.
-void LaunchBatchedQuantGEMMSwiGLUFp16(core::GgmlType type, const void* weights,
-                                      const void* input, const float* gate,
-                                      void* output, std::size_t batch,
-                                      std::size_t m, std::size_t k,
-                                      hipStream_t stream);
+void LaunchBatchedQuantGEMMSwiGLUFp16(
+    core::GgmlType type, const void* weights, const void* input,
+    const float* gate, void* output, std::size_t batch, std::size_t m,
+    std::size_t k, hipStream_t stream,
+    HalfLayout layout = HalfLayout::kRowMajor);
 // Adds the completed FP32 dot product to residual in place. Input and residual
 // must not alias; accumulation starts at zero, as in the standalone GEMM.
-void LaunchBatchedQuantGEMMResidualFp16(core::GgmlType type,
-                                        const void* weights, const void* input,
-                                        float* residual, std::size_t batch,
-                                        std::size_t m, std::size_t k,
-                                        hipStream_t stream);
+void LaunchBatchedQuantGEMMResidualFp16(
+    core::GgmlType type, const void* weights, const void* input,
+    float* residual, std::size_t batch, std::size_t m, std::size_t k,
+    hipStream_t stream, HalfLayout layout = HalfLayout::kRowMajor);
 // Qualified gate/up weight pairs share a kernel that emits FP16 SwiGLU
 // directly. Returns false without launching for pairs or k that
-// SupportsDualHalfGate rejects. The input is first permuted into
-// `token_fragments` (HalfTokenFragmentBytes(batch, k), private to the stream).
-// All buffers are disjoint; the output may reuse the dead FP32 up allocation.
+// SupportsDualHalfGate rejects or an m that is not a HalfFragmentWidth. Input
+// and output are fragment-major (HalfFragmentBytes); the output may reuse the
+// dead FP32 up allocation.
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     core::GgmlType gate_type, core::GgmlType up_type, const void* gate_weights,
     const void* up_weights, const void* input, void* output, std::size_t batch,
-    std::size_t m, std::size_t k, void* token_fragments, hipStream_t stream);
-/// SiLU(gate) * up, rotated, then rounded to FP16 [batch, k] (the half
-/// prefill ffn_down input).
+    std::size_t m, std::size_t k, hipStream_t stream);
+/// SiLU(gate) * up, rotated, then rounded to FP16 [batch, k] in `layout` (the
+/// half prefill ffn_down input).
 void LaunchBatchedSwiGLURotateFp16(const float* gate, const float* up,
                                    void* out_fp16, std::size_t batch,
                                    std::size_t k, const std::uint32_t* signs,
-                                   hipStream_t stream = nullptr);
+                                   hipStream_t stream = nullptr,
+                                   HalfLayout layout = HalfLayout::kRowMajor);
 
 }  // namespace gufo::hip
 #endif

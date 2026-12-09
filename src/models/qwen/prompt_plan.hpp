@@ -35,15 +35,34 @@ struct PromptFragment : Fragment {
   unsigned key;
   PromptRules rules;
   bool half() const { return key & Half; }
+  // FP16 prefill activations are fragment-major, the token layout every
+  // FP16 projection reads fastest (KNOWHOW "C07"). A list whose add-terms
+  // read them keeps row-major rows: the adapter kernels index rows directly.
+  bool fragments() const {
+    using hip::HalfFragmentWidth;
+    return half() &&
+           !(key & (InputTerms | WriterTerms | GateTerms | DownTerms)) &&
+           HalfFragmentWidth(c.hidden_size) &&
+           HalfFragmentWidth(c.intermediate_size) &&
+           HalfFragmentWidth(c.AttentionSize()) &&
+           HalfFragmentWidth(c.ssm_inner_size);
+  }
+  // An activation slot, in this list's FP16 layout when the pass is half.
+  core::plan::Buffer Act(std::string_view slot) const {
+    using core::plan::Format;
+    if (!half())
+      return {slot};
+    return {slot, 0, fragments() ? Format::kF16Fragments : Format::kF16};
+  }
   static constexpr std::string_view slots[] = {"qg", "k",     "v",    "qkv",
                                                "z",  "alpha", "beta", "ao",
                                                "so", "gate",  "up",   "down"};
   core::plan::Launch Matrix(TextMatrix r, unsigned m, unsigned k) {
     const auto& weight = PromptWeight(w, r);
     const bool input = r <= Wb || r == Wg || r == Wu;
-    const auto x = core::plan::Buffer{input                ? "normed"
-                                      : r == Wo || r == Ws ? "context"
-                                                           : "activation"};
+    const auto x = Act(input                ? "normed"
+                       : r == Wo || r == Ws ? "context"
+                                            : "activation");
     const auto y = core::plan::Buffer{slots[r == WdPacked ? Wd : r]};
     // Weights have their own immutable slots, separate from the activation.
     const core::plan::Buffer resident{"matrix", static_cast<unsigned>(r),
@@ -81,12 +100,12 @@ struct PromptFragment : Fragment {
     const auto kind = half()  ? (rotated ? "half_rot_norm" : "half_norm")
                       : quant ? (rotated ? "q8_rot_norm" : "q8_norm")
                               : (rotated ? "rot_norm" : "norm");
-    Add(kind, {{"hidden"}}, {{"normed"}}, c.hidden_size, 0, ffn);
+    Add(kind, {{"hidden"}}, {Act("normed")}, c.hidden_size, 0, ffn);
   }
   void Writer(TextMatrix r, unsigned k) {
     const bool mlp = r == Wd || r == WdPacked;
-    const auto x = core::plan::Buffer{mlp ? "activation" : "context"},
-               y = core::plan::Buffer{slots[r == WdPacked ? Wd : r]};
+    const auto x = Act(mlp ? "activation" : "context");
+    const auto y = core::plan::Buffer{slots[r == WdPacked ? Wd : r]};
     const bool folded = half() && !(key & Direction);
     const auto target = folded ? core::plan::Buffer{"hidden"} : y;
     auto matrix = folded ? Op("half_residual", {x, {"hidden"}}, {target},
@@ -140,7 +159,8 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
         if (key & InputTerms)
           f.Term(true, adapt::AddTerm::kLora,
                  f.half() ? "half_qkv_terms" : "qkv_terms",
-                 {{"normed"}, {"qg"}, {"k"}, {"v"}}, {{"qg"}, {"k"}, {"v"}});
+                 {f.Act("normed"), {"qg"}, {"k"}, {"v"}},
+                 {{"qg"}, {"k"}, {"v"}});
         f.Add("unpack", {{"qg"}}, {{"q"}, {"z"}});
         Buffer cache{"kv", c.Decoder().AttentionBefore(l)};
         f.list.inputs.push_back(cache);
@@ -171,7 +191,7 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
         if (key & InputTerms)
           f.Term(true, adapt::AddTerm::kLora,
                  f.half() ? "half_ssm_terms" : "ssm_terms",
-                 {{"normed"}, {"qkv"}, {"z"}, {"alpha"}, {"beta"}},
+                 {f.Act("normed"), {"qkv"}, {"z"}, {"alpha"}, {"beta"}},
                  {{"qkv"}, {"z"}, {"alpha"}, {"beta"}});
         f.Add("capture_ssm", {{"qkv"}, {"alpha"}, {"beta"}}, {});
         Buffer state{"state", c.SsmLayerIndex(l)};
@@ -182,11 +202,13 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
                      rules.epilogue_q8
                  ? 1u
                  : 0u);
+        // The row-split epilogue writes the FP16 writer input directly.
         families::decoder::AppendRecurrent(
             f.list,
             f.Op(rules.split_ssm ? "row_split" : "recur",
                  {{"qkv"}, {"z"}, {"alpha"}, {"beta"}}, {}, 0, 0, epilogue),
-            state, {}, {}, {{"context"}});
+            state, {}, {},
+            {rules.split_ssm ? f.Act("context") : Buffer{"context"}});
         if (!rules.split_ssm && w.rotation.ssm_out_in)
           f.Add("rotate_writer", {{"context"}}, {{"context"}}, 0, width, Ws);
       });
@@ -199,7 +221,7 @@ inline core::plan::LaunchList PromptMixer(const ModelConfig& c,
     f.Add(f.half()       ? "half_context"
           : quant_writer ? "q8_context"
                          : "bf16_context",
-          {{"context"}}, {{"context"}}, 0, width, writer);
+          {{"context"}}, {f.Act("context")}, 0, width, writer);
     if (!f.half() && !quant_writer)
       f.Add("quantize", {{"context"}}, {{"context"}}, width);
   }
@@ -228,7 +250,8 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
     f.Add("quantize", {{"normed"}}, {{"normed"}}, c.hidden_size);
   const bool rotated = w.rotation.ffn_down_in;
   using core::plan::Buffer;
-  const Buffer in{"normed"}, gate{"gate"}, up{"up"}, act{"activation"};
+  const Buffer in = f.Act("normed"), gate{"gate"}, up{"up"},
+               act = f.Act("activation");
   families::decoder::Mlp mlp{};
   bool packed = false, convert_activation = false;
   const auto matrix = [&](TextMatrix role) {
@@ -236,8 +259,9 @@ inline core::plan::LaunchList PromptFfn(const ModelConfig& c,
   };
   if (f.half() && !(rotated || (key & GateTerms))) {
     packed = true;
-    if (hip::SupportsDualHalfGate(w.ffn_gate.type, w.ffn_up.type,
-                                  c.hidden_size))
+    // The paired kernel holds fragment-major tokens in registers.
+    if (f.fragments() && hip::SupportsDualHalfGate(
+                             w.ffn_gate.type, w.ffn_up.type, c.hidden_size))
       mlp.gate = f.Op("half_pair", {in}, {act});
     else {
       mlp.gate = matrix(Wg);

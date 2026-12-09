@@ -3,12 +3,14 @@
 #include <hip/hip_bfloat16.h>
 
 #include "src/core/hip/detail/hadamard.hpp"
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 #include "src/kernels/rocm/norm/rms.hpp"
 
 namespace gufo::hip::norm {
 
-// All strides count elements. Half-width outputs are contiguous, while
-// grouped weights repeat every weight_rows rows.
+// All strides count elements. Half-width outputs are contiguous (the FP16
+// one optionally fragment-major), while grouped weights repeat every
+// weight_rows rows.
 struct Rows {
   const float *input, *weight;
   float* output;
@@ -18,6 +20,7 @@ struct Rows {
   float* sum;
   std::size_t input_stride, output_stride, width, weight_rows;
   float epsilon;
+  bool half_fragments{};
 };
 
 // Keep short rows in registers. With staged supplied the streaming variant
@@ -89,7 +92,9 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
     if (Plain || rows.output)
       rows.output[row * rows.output_stride + c] = v;
     if (!Plain && rows.half)
-      rows.half[row * width + c] = static_cast<_Float16>(v);
+      rows.half[rows.half_fragments ? HalfFragmentOffset(row, c, width)
+                                    : row * width + c] =
+          static_cast<_Float16>(v);
     if (!Plain && rows.bf16)
       rows.bf16[row * width + c] = hip_bfloat16(v);
   };
@@ -136,11 +141,23 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
                     std::size_t groups = 1,
                     const std::uint32_t* signs = nullptr,
                     const float* residual = nullptr, float* sum = nullptr,
-                    void* packed = nullptr) {
+                    void* packed = nullptr,
+                    HalfLayout half_layout = HalfLayout::kRowMajor) {
   if (!rows || !dim)
     return;
-  Rows args{x,   weight, out, half, bf16,   residual,
-            sum, ldx,    ldo, dim,  groups, eps};
+  Rows args{x,
+            weight,
+            out,
+            half,
+            bf16,
+            residual,
+            sum,
+            ldx,
+            ldo,
+            dim,
+            groups,
+            eps,
+            half_layout == HalfLayout::kFragments};
   const auto lds = signs || packed ? dim * sizeof(float) : 0;
   if (packed) {
     Normalize<0, true, StoreSum>

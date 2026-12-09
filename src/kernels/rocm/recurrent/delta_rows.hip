@@ -422,6 +422,13 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
                                  lane, sample);
           } else if (output.format == recurrent::HeadOutput::kHalf) {
             static_cast<__half*>(output.rows)[i] = __float2half_rn(v);
+          } else if (!FuseConv &&
+                     output.format == recurrent::HeadOutput::kHalfFragments) {
+            // Not in the convolution-fused instance: the extra store there
+            // cost +41 % (KNOWHOW "C07"); its callers write no fragments.
+            static_cast<__half*>(output.rows)[HalfFragmentOffset(
+                token, head + c, output.math.output_stride)] =
+                __float2half_rn(v);
           } else {
             static_cast<float*>(output.rows)[i] = v;
             if (output.packed)
@@ -542,6 +549,10 @@ void LaunchDeltaRows(const float* conv_out, float* kq_scales,
   // apart in the token index that halving the k/q traffic with a second row
   // matters more than the extra registers.
   if (output.rows) {
+    if (output.raw_conv &&
+        output.format == recurrent::HeadOutput::kHalfFragments)
+      throw std::invalid_argument(
+          "the convolution-fused recurrence writes no fragment-major rows");
     if (output.raw_conv)
       launch_tile.template operator()<2, false, true, true>();
     else
@@ -566,7 +577,7 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim, hipStream_t stream,
     RecurrentStateStorage state_storage, void* fp16_out,
-    const std::uint32_t* out_signs) {
+    const std::uint32_t* out_signs, HalfLayout fp16_layout) {
   if (!batch_size)
     return;
   if (!IsDeltaNetRowSplitSupported(key_dim, val_dim)) {
@@ -595,9 +606,12 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
       qkv_in, conv_layer_in, conv_layer_state, batch_size, qkv_size);
 
   const std::size_t inner_size = static_cast<std::size_t>(num_heads) * val_dim;
-  const auto format = fp16_out ? recurrent::HeadOutput::kHalf
-                      : q8_out ? recurrent::HeadOutput::kTiledQ8
-                               : recurrent::HeadOutput::kFloat;
+  const auto format =
+      fp16_out ? (fp16_layout == HalfLayout::kFragments
+                      ? recurrent::HeadOutput::kHalfFragments
+                      : recurrent::HeadOutput::kHalf)
+      : q8_out ? recurrent::HeadOutput::kTiledQ8
+               : recurrent::HeadOutput::kFloat;
   void* const output = fp16_out ? fp16_out : q8_out ? q8_out : out_buf;
   const bool fuse = !out_signs && recurrent::FusedDeltaRowsShape(batch_size);
   LaunchDeltaRows(

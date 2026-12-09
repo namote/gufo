@@ -1178,27 +1178,27 @@ void TimeFfnChain(Timer& timer, int reps) {
     const float gguf = timer.Median(
         [&](int i) {
           if (half) {
-            gufo::hip::LaunchBatchedRMSNormFp16(hidden, nullptr, norm_w,
-                                                nullptr, xin_g, tokens, kHidden,
-                                                1e-6F, nullptr);
+            // The production chain: fragment-major FP16 rows throughout (the
+            // token counts are multiples of 16).
+            constexpr auto kFragments = gufo::hip::HalfLayout::kFragments;
+            gufo::hip::LaunchBatchedRMSNormFp16(
+                hidden, nullptr, norm_w, nullptr, xin_g, tokens, kHidden, 1e-6F,
+                nullptr, nullptr, kFragments);
             const bool paired =
                 gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
                     kIQ4XS.type, kQ5K.type, gg.At(i), gu.At(i), xin_g, xdown,
-                    // xin_u (unused here) holds HalfTokenFragmentBytes: the
-                    // token counts are multiples of 16.
-                    tokens, kInter, kHidden, /*token_fragments=*/xin_u,
-                    nullptr);
+                    tokens, kInter, kHidden, nullptr);
             if (!paired) {
-              gufo::hip::LaunchBatchedQuantGEMMFp16(kIQ4XS.type, gg.At(i),
-                                                    xin_g, gate, tokens, kInter,
-                                                    kHidden, nullptr);
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  kIQ4XS.type, gg.At(i), xin_g, gate, tokens, kInter, kHidden,
+                  nullptr, kFragments);
               gufo::hip::LaunchBatchedQuantGEMMSwiGLUFp16(
                   kQ5K.type, gu.At(i), xin_g, gate, xdown, tokens, kInter,
-                  kHidden, nullptr);
+                  kHidden, nullptr, kFragments);
             }
             gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
                 kQ5K.type, gd.At(i), xdown, hidden, tokens, kHidden, kInter,
-                nullptr);
+                nullptr, kFragments);
           } else {
             gufo::hip::LaunchBatchedFusedRMSNormQuantizeQ8_1(
                 hidden, nullptr, norm_w, nullptr, xq8, tokens, kHidden, 1e-6F,

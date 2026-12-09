@@ -566,9 +566,23 @@ bool CheckEpilogue(const std::vector<T>& candidate,
   return true;
 }
 
+// Fragment-major FP16 rows (gemm/half_fragments.hpp) back to row-major.
+std::vector<std::uint16_t> FromFragments(
+    const gufo::test::DeviceBuffer<std::uint16_t>& fragments, std::size_t rows,
+    std::size_t k) {
+  const auto bits = fragments.CopyToHost();
+  std::vector<std::uint16_t> out(rows * k);
+  for (std::size_t r = 0; r < rows; ++r)
+    for (std::size_t c = 0; c < k; ++c)
+      out[r * k + c] = bits[gufo::hip::HalfFragmentOffset(r, c, k)];
+  return out;
+}
+
 // Compare against independently decoded weights and FP64 dot products, not
 // against the quantized activation that the implementation itself produces.
 // Every format shares this test; large and ragged tiles exercise both stores.
+// Fragment-major tokens (every layout-selected instance) must reproduce the
+// row-major results bit for bit: same operands, same K16 order.
 void TestFp16Prefill(const FormatCase& format, std::size_t rows,
                      std::size_t batch) {
   using gufo::test::DeviceBuffer;
@@ -645,6 +659,23 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
         dot.error += 0x1p-23 * (std::abs(dot.value) + dot.error);
         return dot;
       });
+  using gufo::hip::HalfLayout;
+  DeviceBuffer<std::uint16_t> d_frag_x(gufo::hip::HalfFragmentBytes(batch, kK) /
+                                       2);
+  gufo::hip::LaunchFloatToHalfFragments(d_x.data(), d_frag_x.data(), batch, kK,
+                                        nullptr);
+  passed &= FromFragments(d_frag_x, batch, kK) == d_half_x.CopyToHost();
+  {
+    DeviceBuffer<float> d_frag_y(batch * rows), d_frag_residual(gate);
+    gufo::hip::LaunchBatchedQuantGEMMFp16(
+        format.type, d_weights.data(), d_frag_x.data(), d_frag_y.data(), batch,
+        rows, kK, nullptr, HalfLayout::kFragments);
+    gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+        format.type, d_weights.data(), d_frag_x.data(), d_frag_residual.data(),
+        batch, rows, kK, nullptr, HalfLayout::kFragments);
+    passed &= d_frag_y.CopyToHost() == actual &&
+              d_frag_residual.CopyToHost() == residual;
+  }
 
   if (rows >= 4096) {
     // This is the production alias epoch: the up buffer holds the half
@@ -670,6 +701,15 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
                             });
     passed &= std::ranges::all_of(
         fused, [](std::uint16_t bits) { return (bits & 0x7C00U) != 0x7C00U; });
+    if (rows % 16 == 0) {
+      DeviceBuffer<std::uint16_t> d_frag_fused(
+          gufo::hip::HalfFragmentBytes(batch, rows) / 2);
+      gufo::hip::LaunchBatchedQuantGEMMSwiGLUFp16(
+          format.type, d_weights.data(), d_frag_x.data(), d_gate.data(),
+          d_frag_fused.data(), batch, rows, kK, nullptr,
+          HalfLayout::kFragments);
+      passed &= FromFragments(d_frag_fused, batch, rows) == fused;
+    }
 
     // Independent gate and up matrices catch swapped fragments. Compare the
     // paired kernel with two standalone projections and the activation.
@@ -694,21 +734,22 @@ void TestFp16Prefill(const FormatCase& format, std::size_t rows,
                                              batch * rows, nullptr);
     gufo::hip::LaunchFloatToFp16(d_activation.data(), d_expected.data(),
                                  batch * rows, nullptr);
-    DeviceBuffer<std::uint8_t> d_fragments(
-        gufo::hip::HalfTokenFragmentBytes(batch, kK));
+    gufo::hip::LaunchFloatToHalfFragments(d_x.data(), d_frag_x.data(), batch,
+                                          kK, nullptr);
+    DeviceBuffer<std::uint16_t> d_paired(
+        gufo::hip::HalfFragmentBytes(batch, rows) / 2);
     const bool paired = gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
         format.type, format.type, d_gate_weights.data(), d_weights.data(),
-        d_half_x.data(), d_up_storage.data(), batch, rows, kK,
-        d_fragments.data(), nullptr);
-    const bool supported = format.type == gufo::core::GgmlType::kQ4_K ||
-                           format.type == gufo::core::GgmlType::kQ5_K ||
-                           format.type == gufo::core::GgmlType::kQ6_K ||
-                           format.type == gufo::core::GgmlType::kIQ4_XS;
+        d_frag_x.data(), d_paired.data(), batch, rows, kK, nullptr);
+    // Fragment-major output rows need whole K16 operands.
+    const bool supported = (format.type == gufo::core::GgmlType::kQ4_K ||
+                            format.type == gufo::core::GgmlType::kQ5_K ||
+                            format.type == gufo::core::GgmlType::kQ6_K ||
+                            format.type == gufo::core::GgmlType::kIQ4_XS) &&
+                           rows % 16 == 0;
     passed &= paired == supported;
     if (paired) {
-      HIP_CHECK(hipMemcpy(fused.data(), d_up_storage.data(),
-                          fused.size() * sizeof(std::uint16_t),
-                          hipMemcpyDeviceToHost));
+      fused = FromFragments(d_paired, batch, rows);
       passed &= CheckEpilogue(
           fused, d_expected.CopyToHost(), rows, [&](auto t, auto r) {
             const auto in = std::span(paired_input).subspan(t * kK, kK);
@@ -759,15 +800,20 @@ void TestFp16MixedPair(gufo::core::GgmlType gate_type,
                                            batch * rows, nullptr);
   gufo::hip::LaunchFloatToFp16(activation.data(), expected.data(), batch * rows,
                                nullptr);
-  DeviceBuffer<std::uint8_t> fragments(
-      gufo::hip::HalfTokenFragmentBytes(batch, kK));
+  DeviceBuffer<std::uint16_t> fragments(
+      gufo::hip::HalfFragmentBytes(batch, kK) / 2),
+      paired(gufo::hip::HalfFragmentBytes(batch, rows) / 2);
+  gufo::hip::LaunchFloatToHalfFragments(x.data(), fragments.data(), batch, kK,
+                                        nullptr);
   bool passed = gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
-      gate_type, up_type, gate_weights.data(), up_weights.data(), half_x.data(),
-      output.data(), batch, rows, kK, fragments.data(), nullptr);
-  std::vector<std::uint16_t> actual(batch * rows);
-  HIP_CHECK(hipMemcpy(actual.data(), output.data(),
-                      actual.size() * sizeof(std::uint16_t),
-                      hipMemcpyDeviceToHost));
+      gate_type, up_type, gate_weights.data(), up_weights.data(),
+      fragments.data(), paired.data(), batch, rows, kK, nullptr);
+  // A fragment-major output needs whole 16-row operands; other widths are
+  // refused rather than overlapping the next fragment.
+  passed &= !gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+      gate_type, up_type, gate_weights.data(), up_weights.data(),
+      fragments.data(), paired.data(), batch, rows - 9, kK, nullptr);
+  const auto actual = FromFragments(paired, batch, rows);
   const auto reference = expected.CopyToHost();
   std::vector<float> decoded(kK);
   const auto gate_bytes = gufo::quant::QuantizedRowBytes(gate_type, kK);
@@ -803,7 +849,7 @@ void TestFp16Norm() {
   for (float& item : weight)
     item = value();
   DeviceBuffer<float> d_input(input), d_residual(residual), d_weight(weight);
-  DeviceBuffer<std::uint16_t> d_actual(elements);
+  DeviceBuffer<std::uint16_t> d_actual(elements), d_fragments(elements);
   for (bool add_residual : {false, true}) {
     d_input.CopyFrom(input);
     gufo::hip::LaunchBatchedRMSNormFp16(
@@ -811,11 +857,17 @@ void TestFp16Norm() {
         d_weight.data(), add_residual ? d_input.data() : nullptr,
         d_actual.data(), batch, dim, 1e-6F, nullptr);
     const auto actual = d_actual.CopyToHost();
+    // The fragment-major store holds the same values. With the residual the
+    // input now holds the sums, so normalize them without a residual.
+    gufo::hip::LaunchBatchedRMSNormFp16(
+        d_input.data(), nullptr, d_weight.data(), nullptr, d_fragments.data(),
+        batch, dim, 1e-6F, nullptr, nullptr, gufo::hip::HalfLayout::kFragments);
     auto sums = input;
     if (add_residual)
       for (std::size_t i = 0; i < elements; ++i)
         sums[i] += residual[i];
     bool passed = !add_residual || d_input.CopyToHost() == sums;
+    passed &= FromFragments(d_fragments, batch, dim) == actual;
     for (std::size_t t = 0; t < batch; ++t) {
       const auto row = std::span(sums).subspan(t * dim, dim);
       const float inv = gufo::test::ProjectionInvRms(row, 1e-6F);
@@ -957,6 +1009,10 @@ int main(int argc, char** argv) {
       TestFp16Prefill(format, 4096, 256);
     }
   }
+  // Wide projections hold fragment-major tokens in registers
+  // (HalfRegisterTokens); whole and ragged token tiles.
+  TestFp16Prefill({gufo::core::GgmlType::kQ5_K, "Q5_K"}, 6144, 512);
+  TestFp16Prefill({gufo::core::GgmlType::kIQ4_XS, "IQ4_XS"}, 6160, 257);
   TestFp16Prefill({gufo::core::GgmlType::kQ8_0, "Q8_0"}, 48, 129);
   TestFp16Prefill({gufo::core::GgmlType::kQ6_K, "Q6_K"}, 1057, 129);
   TestFp16Prefill({gufo::core::GgmlType::kIQ4_NL, "IQ4_NL"}, 48, 129);
@@ -1053,9 +1109,10 @@ int main(int argc, char** argv) {
   for (const auto& [gate, up] : fused_formats) {
     TestFusedSwiGLU(gate, up, 66, 768);
     if (gate != up) {
-      // Different byte strides, full tiles, and both row and token tails.
+      // Different byte strides, full tiles, and both row and token tails
+      // (fragment-major outputs keep whole 16-row operands).
       TestFp16MixedPair(gate, up, 256, 256);
-      TestFp16MixedPair(gate, up, 263, 259);
+      TestFp16MixedPair(gate, up, 272, 259);
     }
   }
   // Additional FP16 pairs cover the remaining FFN layers in this checkpoint.
@@ -1067,7 +1124,7 @@ int main(int argc, char** argv) {
                                  std::pair{Type::kIQ4_NL, Type::kQ5_K},
                                  std::pair{Type::kQ5_K, Type::kIQ4_NL}}) {
     TestFp16MixedPair(gate, up, 256, 256);
-    TestFp16MixedPair(gate, up, 263, 259);
+    TestFp16MixedPair(gate, up, 272, 259);
   }
   TestFusedSwiGLU(Type::kQ4_K, Type::kQ5_K, 65, 768);
   TestFusedSwiGLU(Type::kQ8_0, Type::kQ8_0, 17408, 5120);
