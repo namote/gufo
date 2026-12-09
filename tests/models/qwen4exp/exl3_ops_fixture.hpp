@@ -187,13 +187,19 @@ struct ExecutorTestAccess {
     // CreateSession saw the valid two-layer geometry and allocated its KV
     // plane. Stop this test's public prefill after layer0 to observe GDN
     // before attention; all production dispatch/phase handling stays active.
+    // The trunk program is bound from the layer count at load: rebind it.
     auto& model = const_cast<DeviceModel&>(*exec.model_);
     struct Restore {
+      Executor& exec;
       std::uint32_t& layers;
       std::uint32_t value;
-      ~Restore() { layers = value; }
-    } restore{model.config_.num_layers, model.config_.num_layers};
+      ~Restore() {
+        layers = value;
+        exec.BindTrunk();
+      }
+    } restore{exec, model.config_.num_layers, model.config_.num_layers};
     model.config_.num_layers = 1;
+    exec.BindTrunk();
     return exec.Forward(session, tokens, 0, nullptr,
                         Executor::ForwardMode::kPrefill, error);
   }
@@ -886,12 +892,24 @@ struct ExecutorOracle {
     if (actual.size() != expected.size() || !width || actual.size() % width)
       throw std::runtime_error(name + " shape");
     double worst = 0;
-    for (std::size_t r = 0; r < actual.size(); r += width)
-      worst = std::max(worst, RelativeL2(actual.subspan(r, width),
-                                         expected.subspan(r, width)));
+    std::size_t worst_row = 0, over = 0;
     const double budget = std::ldexp(4 * weights.config.num_layers + 1, -10);
+    for (std::size_t r = 0; r < actual.size(); r += width) {
+      const double e =
+          RelativeL2(actual.subspan(r, width), expected.subspan(r, width));
+      if (e > budget && over < 8)
+        std::cout << name << " row " << r / width << " relative L2 " << e
+                  << '\n';
+      over += e > budget;
+      if (e > worst) {
+        worst = e;
+        worst_row = r / width;
+      }
+    }
     std::cout << name << " worst row relative L2 vs F32 CPU " << worst
-              << " budget " << budget << '\n';
+              << " (row " << worst_row << ", " << over << " of "
+              << actual.size() / width << " rows over) budget " << budget
+              << '\n';
     Require(worst <= budget, name + " exceeds scalar CPU bound");
   }
 };

@@ -136,8 +136,15 @@ struct PreparedQueries {
           const float frequency =
               std::pow(1e7F, -2.F * j / rotary) *
               (yarn.enabled ? qfn::YarnPairMultiplier(yarn, j) : 1.F);
+          // Device powf is exp2 of an FP32 exponent y = -2j/rotary *
+          // log2(theta). Rounding y and log2(theta) leaves up to about
+          // 1.5 * ln2 * |y| eps of relative frequency error on top of the
+          // 4 eps of exp2 and the YaRN multiply. The extra absolute phase it
+          // allows, |y| * 2^-|y| * pos * eps, peaks at 0.53 * pos * eps: the
+          // size of the reference's own FP32 angle rounding (0.5 ulp).
+          const float exponent = 2.F * j / rotary * std::log2(1e7F);
           const float phase_error =
-              j ? 4.F * eps * (start + t) * frequency : 0.F;
+              j ? (4.F + exponent) * eps * (start + t) * frequency : 0.F;
           tolerance[offset + j] = tolerance[offset + j + half] =
               (1.F + norm) * 32.F * eps + norm * phase_error;
         }

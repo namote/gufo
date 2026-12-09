@@ -1346,8 +1346,25 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
       const auto slot = first_slot + i / k, row = i % k;
       const float actual = __half2float(output[i]),
                   wide = __half2float(wide_down[slot * k + row]);
-      if (!std::isfinite(actual) || !std::isfinite(wide))
+      if (!std::isfinite(actual) || !std::isfinite(wide)) {
+        // Random K-quant scales can push a dot past the FP16 range, where
+        // IEEE rounding gives inf. Accept inf only when the reference band
+        // reaches the FP16 overflow threshold (65520).
+        const auto expected =
+            HalfDot(down_type, down, std::size_t(ids[slot]) * k + row,
+                    std::span(paired).subspan(slot * m, m), decoded);
+        const auto overflow = [&](float value) {
+          return std::isinf(value) &&
+                 std::signbit(value) == std::signbit(expected.value) &&
+                 std::abs(expected.value) + expected.error >= 65520.0F;
+        };
+        if (overflow(actual) && overflow(wide))
+          continue;
+        std::cerr << label << " non-finite row at slot " << slot << " row "
+                  << row << ": " << actual << " wide " << wide << " CPU "
+                  << expected.value << '\n';
         return false;
+      }
       if (actual == wide && row != slot % k && row != 0 && row + 1 != k)
         continue;
       auto expected = HalfDot(down_type, down, std::size_t(ids[slot]) * k + row,

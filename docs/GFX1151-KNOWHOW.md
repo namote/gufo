@@ -9456,3 +9456,57 @@ relative at |y| = 23, above the test's 4 eps; a double-float log2(theta)
 from the host is needed, which touches every rope launcher), routed_wmma_ops,
 exl3_prefill_executor, exl3_gdn_prefill (dense diagnostic counts),
 exl3_prefill_overlap.
+
+### F5 qwen4exp GPU test triage: stale tests and fixture magnitudes, no kernel change (2026-12-09)
+Remaining qwen4exp failures after F4. Bisect (build/codex/f5/bisect.sh):
+the EXL3 expert checks pass at 65bfed498 and fail at 4d01ebe2a, which
+replaced bitwise chunk checks with F32 CPU checks that never passed; the
+kernels' arithmetic did not change there. Each case:
+- `abliteration_ops` (stale): the test set `abliteration_directions_` by
+  hand, but the row-term plan is bound in `ReserveAbliteration`, so no
+  projection ran (0.5 vs 0.1484). The test now reserves like the loader.
+- `attention_ops` (tolerance): device powf is exp2 of an FP32 exponent
+  y = -2j/rotary * log2(theta); rounding y and log2(theta) leaves about
+  1.5 ln2 |y| eps of relative frequency error (|y| up to 22.5 at theta
+  1e7). The phase bar was 4 eps * pos * freq; old 4 eps, new (4 + |y|) eps
+  (about 1.04 |y| expected; the 4 eps covers the rest).
+  The extra absolute phase, |y| 2^-|y| pos eps, peaks at 0.53 pos eps, the
+  size of the FP32 oracle's own angle rounding. A double-float log2(theta)
+  from the host (13 rope call sites) was not taken: no precision gain
+  above the oracle's own rounding.
+- `exl3_gdn_prefill` (stale): the test's linear-only helper set
+  num_layers = 1, but the trunk program is bound at load, so both layers
+  ran (rows/rotations/GEMMs 975/10/12 vs 390/4/5). It rebinds the trunk.
+- `routed_wmma_ops` (fixture): Qwen4-shaped Q5_K down rows with random
+  K-quant scale bytes give dots of 65520-77514, past the FP16 range, so the
+  device stores inf (IEEE); the check returned false without a message.
+  inf is now accepted only when the CPU band reaches 65520 with the same
+  sign. Passes (270 s; the early failure took 125 s).
+- `exl3_moe_kernel`, `exl3_format_matrix` (fixture, open): fixture
+  activations are FP16 subnormals (down input rms 1.4e-7, 27105 of 32640
+  subnormal; the bank scales suh/svh are 0.03-0.13). The down input is
+  rounded to FP16 and then renormalized by an exact power of two, so CPU and
+  device differ by one subnormal unit and a 2e-3 relative L2 fails (0.00235
+  down halves, 0.0022 down dots, 0.0154 routed raw rows). Kept: down halves
+  now use CheckExl3Half (one unit, subnormals included; tighter than 2e-3
+  for normal values). Rejected in review: a one-unit-per-input dot bound,
+  which came out about 9x the reference norm (an all-zero output would
+  pass). Open: the dot checks need model-scale fixture banks or the
+  device's own FP16 down input as the reference.
+- `exl3_prefill_executor` "full expert prefill" (stale): it ran the
+  non-raw `Exl3PrefillExperts` (tests and benches only) on Input() rows
+  scaled 1/32, all activations subnormal (0.29 vs F32). It now runs the
+  production `Exl3PrefillExpertsRaw` + `Exl3PrefillCombine` on model-like
+  rows (|x| <= 1): worst 6.7e-4 against the 4.9e-3 budget.
+Still open: `exl3_prefill_overlap` residual, rows 82 (0.149) and 1023
+(0.049) of 1025 exceed 8.8e-3; every other row, the GDN history and state
+are within bound. Isolated rows point at a discrete choice (router top 2 of
+4 experts, or indexer top 2 blocks with ReLU scores) flipping on a near
+tie; not confirmed. Possible quality gain left: renormalize the EXL3 down
+input before its FP16 rounding (same reduction, production numerics
+change; needs c03 checks).
+No kernel or production change, so no speed or c03 run. Full
+`ctest -L gpu` (build/codex/f5/ctest-gpu.log, with the rejected dot bound):
+119/120, only exl3_prefill_overlap failing. With the bound removed,
+exl3_moe_kernel (0.0154) and exl3_format_matrix (0.0022) fail again:
+117/120 (build/codex/f5/after-revert.log).

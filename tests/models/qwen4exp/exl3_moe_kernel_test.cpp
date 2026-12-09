@@ -487,8 +487,9 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
             Activation(gate, up, e, gate.Dot(e, gate.Rotate(e, row).data()),
                        up.Dot(e, up.Rotate(e, row).data()));
         const auto raw = down.Dot(e, down.Rotate(e, active.data()).data());
-        Near(std::span(a).subspan(slot * k, k), raw, "routed CPU", 2e-3);
-        Near(std::span(b).subspan(slot * k, k), raw, "fused routed CPU", 2e-3);
+        Near(std::span(a).subspan(slot * k, k), raw, "routed raw CPU", 2e-3);
+        Near(std::span(b).subspan(slot * k, k), raw, "fused routed raw CPU",
+             2e-3);
       }
     }
   }
@@ -1185,13 +1186,12 @@ void CheckRun(const ExpertRun& cpu, const ExpertRun& got, unsigned k,
     const auto n = first_token_only ? used * width : ref.size();
     Near(std::span(output).first(n), std::span(ref).first(n), label, limit);
   };
+  // Both sides round the same rotation to FP16: allow one unit in the last
+  // place, subnormals included (most fixture activations are subnormal).
   const auto halves = [&](std::span<const std::uint16_t> ref,
                           std::span<const std::uint16_t> output,
                           const char* label) {
-    std::vector<float> a(ref.size()), b(output.size());
-    std::ranges::transform(ref, a.begin(), ex::HalfToDouble);
-    std::ranges::transform(output, b.begin(), ex::HalfToDouble);
-    Near(b, a, label, 2e-3);
+    gufo::test::CheckExl3Half(ref, output, label);
   };
   const auto down_count = first_token_only ? used * ff : cpu.down.size();
   halves(std::span(cpu.down).first(down_count),

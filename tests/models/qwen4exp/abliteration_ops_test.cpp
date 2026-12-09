@@ -73,12 +73,17 @@ struct ExecutorTestAccess {
       down[i] = __float2half(down_float[i]);
     Check(hipMemcpy(executor.s_.down_e, down.data(), sizeof(down),
                     hipMemcpyHostToDevice));
-    executor.abliteration_directions_ = alloc({.5f, .5f, .5f, .5f});
+    // Reserve as the loader does: it binds the row-term plan with the table.
+    std::string error;
+    if (!executor.ReserveAbliteration(1, false, false, &error))
+      throw std::runtime_error(error);
+    const std::array<float, 4> direction{.5f, .5f, .5f, .5f};
+    Check(hipMemcpy(executor.abliteration_directions_, direction.data(),
+                    sizeof(direction), hipMemcpyHostToDevice));
     // One layer: direction row 0, attention strength .75.
     const float* settings = alloc(Settings(0, .75f, 0.f));
     executor.PrepareCombinePlans();
     HcNorm norm{};
-    std::string error;
     if (!executor.Combine(
             norm, &error, executor.s_.res, 1, nullptr, 1, false,
             {settings, 0, false}, false, {Executor::MoeOutput::kHalf, nullptr},

@@ -761,7 +761,12 @@ void ExecutorPrefillExperts() {
 
   // Isolate the actual production X3 operator from the other transformer
   // stages, using the very same persistent executor allocations and tile.
+  // Model-like expert inputs (normalized rows, |x| up to 1). At Input()'s
+  // 1/32 scale most activations are FP16 subnormals, which the FP16 down
+  // input stores before its power-of-two renormalization.
   auto input = Input(rows * c.hidden_size);
+  for (auto& value : input)
+    value *= 32;
   auto* x = f.buffers.Copy(input);
   auto* y = f.buffers.Make<float>(std::size_t{assignments} * c.hidden_size + 8);
   for (bool shared : {false, true}) {
@@ -770,48 +775,61 @@ void ExecutorPrefillExperts() {
       for (unsigned j = 0; j < c.num_experts_used; ++j)
         ids[r * c.num_experts_used + j] = shared ? j : (r + j) % c.num_experts;
     auto* id = f.buffers.Copy(ids);
+    // Production prefill keeps the raw down dots packed and restores them in
+    // the weighted combine (Exl3PrefillExpertsRaw + Exl3PrefillCombine).
+    // Distinct slot weights keep each assignment visible in its token row;
+    // the shared expert adds zero.
+    std::vector<float> weights(assignments);
+    for (unsigned slot = 0; slot < assignments; ++slot)
+      weights[slot] = float(slot % c.num_experts_used + 1) / c.num_experts_used;
+    auto* w = f.buffers.Copy(weights);
+    auto* zeros = f.buffers.Copy(std::vector<float>(rows * c.hidden_size));
+    auto* gates = f.buffers.Copy(std::vector<float>(rows));
     const auto project = [&](unsigned chunk) {
       // NaN payload poison catches omitted writes; the separate finite
-      // bit-pattern guard detects writes past the assignment allocation.
-      Check(hipMemset(
-          y, 0xFF, std::size_t{assignments} * c.hidden_size * sizeof(float)));
-      Check(hipMemset(y + std::size_t{assignments} * c.hidden_size, 0x7F,
+      // bit-pattern guard detects writes past the token rows.
+      Check(hipMemset(y, 0xFF,
+                      std::size_t{rows} * c.hidden_size * sizeof(float)));
+      Check(hipMemset(y + std::size_t{rows} * c.hidden_size, 0x7F,
                       8 * sizeof(float)));
-      for (unsigned first = 0; first < rows; first += chunk)
-        gpu::Exl3PrefillExperts(
-            f.model->layers()[0], x + first * c.hidden_size,
-            id + first * c.num_experts_used,
-            y + std::size_t{first} * c.num_experts_used * c.hidden_size,
-            std::min(chunk, rows - first), c.num_experts_used, 64, pp,
-            exec.stream());
+      for (unsigned first = 0; first < rows; first += chunk) {
+        const auto count = std::min(chunk, rows - first);
+        const auto slot = std::size_t{first} * c.num_experts_used;
+        gpu::Exl3PrefillExpertsRaw(f.model->layers()[0],
+                                   x + first * c.hidden_size, id + slot, count,
+                                   c.num_experts_used, 64, pp, exec.stream());
+        gpu::Exl3PrefillCombine(
+            f.model->layers()[0], pp, id + slot, count, c.num_experts_used,
+            w + slot, zeros + first * c.hidden_size, gates + first, 1,
+            y + std::size_t{first} * c.hidden_size, exec.stream());
+      }
       Check(hipStreamSynchronize(exec.stream()));
       const auto output =
-          Access::Read<float>(y, std::size_t{assignments} * c.hidden_size);
+          Access::Read<float>(y, std::size_t{rows} * c.hidden_size);
       Require(std::ranges::all_of(
                   output, [](float value) { return std::isfinite(value); }),
-              "X3 assignment output is not finite");
+              "X3 expert output is not finite");
       Require(
           std::ranges::any_of(output, [](float value) { return value != 0; }),
-          "X3 assignment fixture must produce nonzero output");
-      Require(Access::Read<std::uint32_t>(
-                  y + std::size_t{assignments} * c.hidden_size, 1)[0] ==
-                  0x7F7F7F7FU,
-              "X3 assignment output overwrote its guard");
+          "X3 expert fixture must produce nonzero output");
+      Require(Access::Read<std::uint32_t>(y + std::size_t{rows} * c.hidden_size,
+                                          1)[0] == 0x7F7F7F7FU,
+              "X3 expert output overwrote its guard");
       return output;
     };
     const auto& l = oracle.weights.layers[0];
-    std::vector<float> reference(assignments * c.hidden_size),
-        gate(c.expert_ff), up(c.expert_ff);
+    std::vector<float> reference(rows * c.hidden_size), gate(c.expert_ff),
+        up(c.expert_ff), down(c.hidden_size);
     for (unsigned slot = 0; slot < assignments; ++slot) {
-      auto row = std::span(input).subspan(
-          (slot / c.num_experts_used) * c.hidden_size, c.hidden_size);
+      const auto token = slot / c.num_experts_used;
+      auto row = std::span(input).subspan(token * c.hidden_size, c.hidden_size);
       q::cpu::MatVec(l.ffn_gate_exps, ids[slot], row, gate);
       q::cpu::MatVec(l.ffn_up_exps, ids[slot], row, up);
       for (unsigned j = 0; j < c.expert_ff; ++j)
         gate[j] = q::cpu::Silu(gate[j]) * up[j];
-      q::cpu::MatVec(
-          l.ffn_down_exps, ids[slot], gate,
-          std::span(reference).subspan(slot * c.hidden_size, c.hidden_size));
+      q::cpu::MatVec(l.ffn_down_exps, ids[slot], gate, down);
+      for (unsigned j = 0; j < c.hidden_size; ++j)
+        reference[token * c.hidden_size + j] += weights[slot] * down[j];
     }
     oracle.CheckRows(project(rows), reference, c.hidden_size,
                      "full expert prefill");
@@ -929,7 +947,13 @@ void ExecutorGdnPrefillCase(bool linear_only) {
     Require(d.prefill_dense_rows == dense_rows &&
                 d.prefill_dense_rotation_groups == rotations &&
                 d.prefill_dense_gemm_groups == gemms,
-            "GDN QKV/Z grouping or output X3 dispatch was reverted");
+            "GDN QKV/Z grouping or output X3 dispatch was reverted: rows " +
+                std::to_string(d.prefill_dense_rows) + "/" +
+                std::to_string(dense_rows) + " rotations " +
+                std::to_string(d.prefill_dense_rotation_groups) + "/" +
+                std::to_string(rotations) + " GEMMs " +
+                std::to_string(d.prefill_dense_gemm_groups) + "/" +
+                std::to_string(gemms));
     Require(d.prefill_expert_rows == rows * (linear_only ? 1 : c.num_layers) &&
                 d.prefill_plain_rows != 0 && d.scaled_down_rows == 0,
             "GDN fixture must retain the prefill phase through both layers");
