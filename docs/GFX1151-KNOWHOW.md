@@ -9056,3 +9056,104 @@ Mixed pairs now use 272 rows (whole fragments with a 64-row tile tail) and
 check that a non-16 row count is refused. Reviewer notes left open: no host
 `HalfFragmentWidth` check in `StoreGatedHeads` (all callers pass heads x 128);
 `d_ffn_up` sizing below 8 rows is unreachable on the FP16 path (batch >= 1024).
+
+### C06 routed prefill experts: ablation and six structural screens, no net gain (2026-12-09)
+
+Goal was the GGUF `RoutedF16Product` pair/down and the c03 bucketed
+`HalfPrefillGemmKernel` from 42-52 % toward 75 % of 55 TF. Standalone bench
+`build/c06/bench.hip`: the production source compiled in (single TU), timed
+as a source copy (`Variant<128, 0>`) next to the variant kernels, 2048 tokens, 128-row tiles, random sane blocks, median of
+10, pinned ROCm 10.1, HEAD cf5125e6f, no other GPU user. Shapes: fng (512
+experts top-10, 2560 -> 640, Q4_K pair, Q5_1 down), uniform and skewed
+(1/(rank+16)) routing; q4 (256 experts top-8, 2048 -> 512, Q4_K pair with
+Q8_0 down, Q5_K pair with Q5_K down). These are the hot instances of the
+pp2048 traces (fng pair Q4_K 456 ms and down Q5_1 292 ms per two passes; q4
+pair Q4_K 95 / Q5_K 72, down Q8_0 79 / Q5_K 43).
+
+Baseline (source copy of the production kernel, TF of useful FLOPs, GB/s of
+expert weights):
+
+| instance | ms | TF | % of 55 | weight GB/s |
+|---|---:|---:|---:|---:|
+| fng pair Q4_K, uniform | 5.58 | 24.1 | 44 % | 169 |
+| fng down Q5_1, uniform | 3.77 | 17.8 | 32 % | 167 |
+| fng pair / down, skewed | 5.84 / 3.96 | 23.0 / 17.0 | 42 / 31 % | 161 / 159 |
+| q4 pair Q4_K / down Q8_0 | 2.37 / 1.84 | 29.0 / 18.6 | 53 / 34 % | 127 / 155 |
+| q4 pair Q5_K / down Q5_K | 2.60 / 1.54 | 26.4 / 22.3 | 48 / 41 % | 142 / 120 |
+
+Ablation (same kernel with parts removed; fng uniform pair / down, q4 Q4_K
+pair / Q8_0 down, ms):
+
+| removed | fng pair | fng down | q4 pair | q4 down |
+|---|---:|---:|---:|---:|
+| nothing | 5.58 | 3.77 | 2.37 | 1.84 |
+| WMMA | 4.98 | 3.69 | 1.97 | 1.84 |
+| decode | 5.12 | 3.88 | 2.13 | 1.86 |
+| WMMA + decode (partial memory, see caveat) | 4.34 | 3.73 | 1.62 | 1.87 |
+| activation gather | 4.64 | 3.48 | 1.91 | 1.70 |
+| weight reloads | 5.59 | 2.45 | 2.42 | 1.19 |
+| gather + reloads (compute only) | 4.61 | 2.01 | 2.03 | 0.93 |
+| all four (barriers, LDS, swizzles, epilogue) | 1.08 | 1.38 | 0.47 | 0.72 |
+
+Caveat on the ablation: removed work lets the compiler drop loads whose
+values die. ISA static `global_load` counts (pair Q4_K / down Q5_1): full
+34 / 61, no WMMA 34 / 57, no decode 28 / 59, both 26 / 57, so "WMMA +
+decode" is not a clean memory-only floor for the pair (it skips part of
+each Q4_K block); read it as a lower bound.
+
+Weight-stream bound at the 240 GB/s read ceiling: the fng pair moves
+944 MB of expert weights per layer, 3.93 ms = 34 TF (62 % of 55); the fng
+Q5_1 down 629 MB, 2.6 ms = 26 TF; the q4 Q8_0 down 285 MB, 1.19 ms = 29 TF.
+At 40 rows per expert (fng) and 64 (q4 Q8_0 down) these instances cannot reach
+75 % whatever the core does. The q4 Q4_K pair (302 MB, 1.26 ms, 99 %), Q5_K
+pair and Q5_K down (81 %) are not capped by the stream; they are core-bound
+(compute alone 2.03 ms for the Q4_K pair, 34 TF). The pair's compute alone
+(4.6 ms) and its partial-memory run (4.3 ms) are both below the full 5.6 ms,
+so better overlap is the remaining lever.
+Per wave and K32 step, the core does 6 WMMAs (3 live panels; 16-row
+padding adds 19 % at 40 rows), about 45 decode VALU, 16 `ds_swizzle` and
+16 selects: about 3.8 ms ideal against 4.6 measured. The down is
+weight-stream bound (167 GB/s): compute alone takes 2.0 ms.
+
+Rejected screens (ms; every variant that keeps the layout is bit-identical
+to the source copy; output hashes were compared in the runs but are not kept in `build/c06/results.txt`). Copies of the production
+source with no semantic change measure -2 to +9 % against each other (down
+most sensitive), so differences below about 5 % are within code-layout
+noise:
+1. Deeper prefetch rings: weights DW groups ahead, activations DA steps
+   ahead. DW2 slows the fng pair 5.63 -> 5.77 and down 4.09 -> 4.18 (DW1
+   copy as base); q4 neutral to worse. DW4 is valid only where the group
+   count divides by 4 (the screen had no tail guard): q4 Q4_K pair
+   2.40 -> 4.36-5.68 ms; fng down -2..-5 % against the DW1 copy, which is
+   itself 9 % above the other copy. Latency is not the down's limit.
+2. Strip-contiguous expert weights: each product's 16-row strip x K block
+   contiguous, simulated by addressing. fng down -6 % (3.75 -> 3.51), pair
+   -1..-3 %; q4 Q8_0 down -5 %, Q4_K pair -2.5 %, Q5_K pair -4.8 %, Q5_K down
+   -4 %. Below the bar for an expert-weight upload format, which every
+   decode/verify reader (MappedProjection RowGemm) would also have to take.
+3. 64-row tiles (one launch, more tiles for hot experts): fng uniform pair
+   -5 % (5.31) but skewed -2.4 % and down +4..+7 %; q4 pair +1.5..+6 %,
+   down +2..+10 %.
+4. Two 16-column fragments per wave, half the activation re-reads per FLOP:
+   64-row tiles pair 5.55 (0 %), down 4.18 (+11 %); q4 +7..+11 %; 32-row
+   tiles worse.
+5. Live-panel LDS fragments loaded in batches of up to 4 before their WMMAs
+   (removes the per-WMMA `lgkmcnt(0)`): 180-203 VGPRs, pair +8..+12 %,
+   down +1..+19 %.
+6. 16-wave blocks (128 output columns per block, half the gather per FLOP):
+   pair +2..+3 %, down +1..+10 %.
+
+Not screened, with reason: fragment-major gathered pair inputs (a gather
+pass writes 105 MB per fng layer, about 0.5 ms, against the 0.94 ms the
+ablation gives for removing the gather entirely); register-held tokens
+(the weight operand is already register-held, decoded per wave, and
+swapping roles needs more live panels per wave than fng's ~3); c03 EXL3
+buckets (time box; `qwen4exp_experiment_prefill_tile_variants` no longer
+compiles against `TiledGemm(map, k, raster)`. With the launch fixed, its
+`hist` mode throws "EXL3 output exceeds CPU reference", so the bench needs
+repair before it can screen anything). No kernel change, no end-to-end run.
+Remaining leads: overlap of the pair's in-core work (decode + exchange +
+WMMA) with its weight stream, and the down's stream efficiency (167 vs
+240 GB/s, about 1.1 ms per fng layer). Strip-contiguous expert weights
+are worth taking only as part of an upload re-encoding that the decode
+readers also gain from.
