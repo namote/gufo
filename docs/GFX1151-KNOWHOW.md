@@ -9348,8 +9348,9 @@ spellings). Kept:
   second sub-blocks). Width 4 strip formats use TilesPerStage 2.
 - One K16 step shared by both: `AffineSub16Step` (dot(q,x), sum(x), then
   `sum + fma(scale, dot, -(min*sum(x)))`, grouped with staged sum(x)) and
-  `ScaledSub16Step` (`fma(scale, dot, sum)`); explicit FMAs, because device
-  fast math contracts regardless of `contract(off)`.
+  `ScaledSub16Step` (`sum + scale * dot`, rounded product). An explicit
+  `fma(scale, dot, sum)` here (review suggestion, robust to contraction)
+  failed `inference_backend_gpu_test` concurrent-fork replay; rejected.
 - `QuantWarpBlockDot` `reassociate(off)`: fast math had reassociated the two
   strip adds per lane, so no batched order could match.
 - Q8_0 explicit FMA chains in `Q8BlockLaneDot` and the small-batch Q8_0 GEMM;
@@ -9382,6 +9383,18 @@ TilesPerStage 2 (Q5 995, Q4 258), no compact staging (Q5 912), no
 coefficient-first schedule (Q5 919). Rejected earlier (F3 first pass):
 verify -> decode order through RowGemm (DFlash2 -57 %), decode -> grouped
 linear order (AR tg -3.4 %).
+Follow-up kept: `DecodeStripPair` decodes both sub-blocks of a strip from
+one load of the shared bytes (the grouped kernel had issued them twice:
+52 vs 28 global loads in the Q5_K width-8 instance). Trace grouped total
+2641 -> 2611 ms (Q5 w8 914 -> 909, Q5 w4 332 -> 318, Q4 w4 83 -> 74).
+27B DFlash2 tg128 23.41/23.40 vs base 23.49/23.76 (-0.3/-1.5 %, from
+-2.3 %); 27B tg128 12.65/12.65 vs 12.63/12.63, pp2048 722.9/719.5 vs
+724.6/721.5. Remaining loss: Q4_K/Q5_K width 8 (strip order, cause not
+found; their ISA has no spills, VGPR 192 vs 152 for Q5).
+Full `ctest -L gpu` at fd4d17c34: 107/120 (was 105/120): its
+inference_backend_gpu_test failure came from the explicit scaled fma and
+passes with this follow-up; the others are the two below,
+qwen_prefill_quant_gemm_ops_test and the qwen4exp items listed above.
 Still open: `qwen27b_target_test` verification after a 2048-token prefill
 differs from ForwardToken (shorter depths pass); `qwen_dflash_gpu_test`
 shared drafter context normalization differs between batched and single

@@ -449,7 +449,7 @@ float LaneDot(Sub16Order order, const std::vector<unsigned>& subs,
     }
     sum = order == Sub16Order::kAffineStrips
               ? sum + std::fma(scale, dot, -(minimum * xsum))
-              : std::fma(scale, dot, sum);
+              : sum + scale * dot;
   }
   return sum;
 }

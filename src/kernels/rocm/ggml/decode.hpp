@@ -508,6 +508,45 @@ __device__ inline void ForQ6Strips(const void* row, unsigned k, unsigned lane,
   }
 }
 
+// Both K16 sub-blocks of a Q4_K/Q5_K/Q6_K strip (LaneSub16's even step
+// `sub16` and the odd step after it) from one load of the shared bytes;
+// each equals DecodeQuantSub16 of that sub-block.
+template<core::GgmlType Type, bool SharedScales>
+__device__ inline void DecodeStripPair(const void* __restrict__ row,
+                                       std::size_t sub16, QuantSub16& first,
+                                       QuantSub16& second) noexcept {
+  if constexpr (Type == core::GgmlType::kQ6_K) {
+    const auto& blk = static_cast<const Q6KBlock*>(row)[sub16 / 16];
+    const unsigned half = sub16 / 8 % 2, segment = sub16 / 2 % 2,
+                   lane0 = (sub16 % 2) * 16;
+    std::uint32_t low[4], high[4];
+    LoadQuantWords16(blk.ql + half * 64 + segment * 32 + lane0, low);
+    LoadQuantWords16(blk.qh + half * 32 + lane0, high);
+    DecodeQ6Sub16(blk, sub16 % 16, low, high, first);
+    DecodeQ6Sub16(blk, sub16 % 16 + 4, low, high, second);
+  } else {
+    static_assert(Type == core::GgmlType::kQ4_K ||
+                  Type == core::GgmlType::kQ5_K);
+    constexpr bool kFiveBit = Type == core::GgmlType::kQ5_K;
+    using Block = std::conditional_t<kFiveBit, Q5KBlock, Q4KBlock>;
+    const auto& block = static_cast<const Block*>(row)[sub16 / 16];
+    const unsigned sb32 = (sub16 / 2) % 8, lane = (sub16 % 2) * 16;
+    std::uint32_t low[4], high[4];
+    LoadQuantWords16(block.qs + (sb32 / 2) * 32 + lane, low);
+    if constexpr (kFiveBit)
+      LoadQuantWords16(block.qh + lane, high);
+    QuantSub16* out[]{&first, &second};
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+      DecodeAffineCodes<kFiveBit>(sb32 + i, low, high, *out[i]);
+      std::uint8_t scale, minimum;
+      GetQKScaleMin<SharedScales>(sb32 + i, block.scales, scale, minimum);
+      out[i]->scale = __half2float(block.d) * static_cast<float>(scale);
+      out[i]->offset = __half2float(block.dmin) * static_cast<float>(minimum);
+    }
+  }
+}
+
 template<bool SharedScales = false, class Format>
 __device__ inline void DecodeQuantSub16(Format type,
                                         const void* __restrict__ row,
@@ -688,16 +727,18 @@ __device__ inline float Sub16Dot(const QuantSub16& weight, const X* x,
 
 // A K16 sub-block's step of a lane sum: dot(q, x) (and for Q4_K/Q5_K sum(x)),
 // each left to right from zero, then scale * dot (- min * sum(x)) added to
-// `sum`. The batched verification rows share the Add* steps. Explicit FMAs:
-// device fast math contracts regardless of `contract(off)`.
+// `sum`. The batched verification rows share the Add* steps. An explicit
+// fma(scale, dot, sum) for the scaled step changed a concurrent-fork
+// replay (inference_backend_gpu_test); the rounded product stays.
 __device__ inline float AddAffineSub16(float sum, const QuantSub16& weight,
                                        float dot, float xsum) {
-#pragma clang fp reassociate(off)
+#pragma clang fp reassociate(off) contract(off)
   return sum + __builtin_fmaf(weight.scale, dot, -(weight.offset * xsum));
 }
 __device__ inline float AddScaledSub16(float sum, const QuantSub16& weight,
                                        float dot) {
-  return __builtin_fmaf(weight.scale, dot, sum);
+#pragma clang fp reassociate(off) contract(off)
+  return sum + weight.scale * dot;
 }
 
 template<class X>

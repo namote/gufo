@@ -118,9 +118,8 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
   const Index num_sub = k / kSubElems;
   const Index row_bytes = QuantRowBytes(WType, k);
   float sums[kPhases][RowsPerWave][Batch] = {};
-  // A strip lane's second sub-block (LaneSub16 at the next, odd step).
-  constexpr Index kSecondSub =
-      LaneSub16(kOrder, 1, 0) - LaneSub16(kOrder, 0, 0);
+  // A strip lane's second sub-block (LaneSub16 at the next, odd step),
+  // decoded with the first (DecodeStripPair).
   QuantSub16 carry[kPhases][kOrder == Sub16Order::kLinear ? 1 : RowsPerWave];
 
   // A strip lane's second sub-block lies in the next 32-sub step: finish a
@@ -187,9 +186,8 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
             } else if (carried) {
               decoded[r] = carry[phase][r];
             } else {
-              DecodeQuantSub16<NarrowIndex>(WType, weights, sub, decoded[r]);
-              DecodeQuantSub16<NarrowIndex>(WType, weights, sub + kSecondSub,
-                                            carry[phase][r]);
+              DecodeStripPair<WType, NarrowIndex>(weights, sub, decoded[r],
+                                                  carry[phase][r]);
             }
           }
           // Group independent token dots without reordering an output's sums.
