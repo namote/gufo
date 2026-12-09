@@ -15,10 +15,12 @@
 
 namespace {
 
-using gufo::hip::moe::RoutedStripeGrid;
-static_assert(!RoutedStripeGrid(4, 4, 32, 40));
-static_assert(!RoutedStripeGrid(8, 4, 4, 40));
-static_assert(RoutedStripeGrid(8, 4, 5, 40));
+using gufo::hip::moe::RoutedRowBand;
+static_assert(RoutedRowBand(2) == 16 && RoutedRowBand(4) == 8);
+static_assert(RoutedRowBand(16) == 1 && RoutedRowBand(32) == 1);
+using gufo::hip::moe::StagedRowShape;
+static_assert(StagedRowShape(640) && StagedRowShape(2048));
+static_assert(!StagedRowShape(2080) && !StagedRowShape(48));
 using gufo::hip::moe::RoutedRowStripeGrid;
 static_assert(RoutedRowStripeGrid(8, 64, 512, 40));
 static_assert(!RoutedRowStripeGrid(8, 64, 2048, 40));

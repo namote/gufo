@@ -60,6 +60,7 @@ struct MappedProjection {
   unsigned m;
   Rows map;
   Weight format{};
+  unsigned band = 1;  // row blocks per job and band (RowGemm raster)
   unsigned Channels(unsigned k) const {
     return other && map.ids && !map.offsets && k / 4 >= m ? 2 : 8;
   }
@@ -104,7 +105,11 @@ struct MappedProjection {
     const unsigned lead = grouped ? job * Tokens : job;
     const Pair pair = Locate(map, lead);
     const unsigned r = (base + threadIdx.x / 32) * Stripe;
-    if (r >= m || pair.output >= map.pairs || pair.input >= map.source_rows)
+    // A staged input is written by every wave of the block (one job per
+    // block) before any wave dots it; a wave past the last row still stages.
+    constexpr bool staged = requires { InputRows::kStaged; };
+    if ((!staged && r >= m) || pair.output >= map.pairs ||
+        pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
     if (!valid && (map.offsets || !map.zero_invalid))
@@ -150,8 +155,9 @@ struct MappedProjection {
       }
       const auto row = std::size_t(pair.expert) * m + r;
       if constexpr (Stripe > 1) {
-        input.template StripeDots<Stripe>(format, w, row, k, source, count,
-                                          map.ldx, min(Stripe, m - r), sums[0]);
+        input.template StripeDots<Stripe>(
+            format, w, row, k, source, count, map.ldx,
+            r < m ? min(Stripe, m - r) : 0, sums[0]);
       } else if (kRows<Tokens> && !other) {
         if constexpr (kRows<Tokens>)
           input.template Dots<1>(format, w, nullptr, row, k, source, count,
@@ -176,7 +182,7 @@ struct MappedProjection {
         }
       }
     }
-    if (threadIdx.x % 32 == 0) {
+    if (threadIdx.x % 32 == 0 && r < m) {
       const float scale = map.scale && valid ? map.scale[pair.expert] : 1.F;
 #pragma unroll
       for (unsigned i = 0; i < Width; ++i) {

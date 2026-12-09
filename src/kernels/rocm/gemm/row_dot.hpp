@@ -116,8 +116,19 @@ __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
   const unsigned row = blockIdx.x * channels, t = blockIdx.y * Tokens;
   const auto count = Tokens == 1 ? 1U : min(Tokens, tokens - t);
   if constexpr (requires { Map::kIndexed; }) {
-    map.template ProjectIndexed<Tokens>(blockIdx.y * (blockDim.x / 32),
-                                        blockIdx.x, k);
+    // Banded launches (map.band > 1) run jobs in bands of map.band row
+    // blocks on a 1D grid: inside a band each job's row blocks are
+    // consecutive (moe::RoutedRowBand). Otherwise x is the job, y the block.
+    unsigned block = blockIdx.y, job = blockIdx.x;
+    if (map.band > 1) {
+      const unsigned blocks = gridDim.x / tokens, width = min(map.band, blocks),
+                     band = blockIdx.x / (width * tokens),
+                     within = blockIdx.x % (width * tokens),
+                     span = min(width, blocks - band * width);
+      block = band * width + within % span;
+      job = within / span;
+    }
+    map.template ProjectIndexed<Tokens>(block * (blockDim.x / 32), job, k);
   } else if constexpr (SplitK) {
     __shared__ float tail[channels][Tokens];
     const unsigned channel = threadIdx.x / (32 * waves);
@@ -198,8 +209,12 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
     channels /= 2;
   const unsigned blocks = 1 + (rows - 1) / channels;
   if constexpr (requires { Map::kIndexed; })
-    RowGemm<Tile>
-        <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
+    if (map.band > 1)
+      RowGemm<Tile>
+          <<<tokens * blocks, threads, 0, stream>>>(map, tokens, rows, k);
+    else
+      RowGemm<Tile>
+          <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
   else if (tokens == 1)
     RowGemm<1, Map, SplitK>
         <<<blocks, threads, 0, stream>>>(map, tokens, rows, k);

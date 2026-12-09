@@ -129,57 +129,6 @@ struct PackedRows {
 template<class X>
 struct DirectRows {
   const X* x;
-  template<unsigned Stripe, class Format, unsigned Tokens>
-    requires(Format{} == Type::kQ5_1)
-  __device__ void StripeDots(Format type, const void* w, std::size_t row,
-                             unsigned k, const unsigned (&token)[Tokens],
-                             unsigned active, std::size_t ldx, unsigned count,
-                             float (&sums)[Stripe * Tokens]) const {
-    static_assert(Stripe % 4 == 0 && Tokens <= 2);
-    const auto stride = QuantRowBytes(type, k);
-    const auto* weights = static_cast<const char*>(w) + row * stride;
-    const auto project = [&]<unsigned Active>() {
-#pragma clang fp reassociate(off) contract(off)
-      constexpr unsigned interleave = 4 / Active;
-      for (unsigned sub = threadIdx.x % 32; sub < k / 16; sub += 32) {
-        X input[Active][16];
-#pragma unroll
-        for (unsigned t = 0; t < Active; ++t)
-          __builtin_memcpy(input[t], x + std::size_t(token[t]) * ldx + sub * 16,
-                           sizeof(input[t]));
-#pragma unroll
-        for (unsigned base = 0; base < Stripe; base += interleave) {
-          QuantSub16 parts[interleave];
-#pragma unroll
-          for (unsigned r = 0; r < interleave; ++r)
-            DecodeQuantSub16(type, weights + min(base + r, count - 1) * stride,
-                             sub, parts[r]);
-          // The output channels interleave independent ascending K16 chains.
-#pragma unroll
-          for (unsigned j = 0; j < 16; ++j) {
-#pragma unroll
-            for (unsigned r = 0; r < interleave; ++r) {
-              const float weight = AffineSub16Weight(parts[r], j);
-#pragma unroll
-              for (unsigned t = 0; t < Active; ++t) {
-                auto& sum = sums[(base + r) * Tokens + t];
-                sum = __builtin_fmaf(weight, input[t][j], sum);
-              }
-            }
-          }
-        }
-      }
-#pragma unroll
-      for (unsigned r = 0; r < Stripe; ++r)
-#pragma unroll
-        for (unsigned t = 0; t < Active; ++t)
-          sums[r * Tokens + t] = WaveSum(sums[r * Tokens + t]);
-    };
-    if (Tokens > 1 && active == Tokens)
-      project.template operator()<Tokens>();
-    else
-      project.template operator()<1>();
-  }
   // Formats whose one-row lane order (QuantWarpBlockDot) walks K32 units:
   // Q8_0 blocks, Q4_K/Q5_K strips. A wave owns Stripe output rows of one
   // input row; each lane loads its unit's inputs once for all of them and
@@ -254,6 +203,124 @@ struct DirectRows {
                        unsigned token, std::size_t ldx) const {
     return QuantWarpBlockDot<Format{}>(w, row, x + std::size_t(token) * ldx, k,
                                        threadIdx.x % 32);
+  }
+};
+
+// Routed Q5_1 rows with F32 input (the down projection). The block owns one
+// (token, expert) pair: it quantizes the pair's input once into LDS as K32
+// int8 codes with an absmax/127 scale and the F32 sum of the 32 inputs
+// (staging), then every wave dots its Stripe output rows against them with
+// sudot4: per K32 block d * dx * dot(q, codes) + min * sum(x). A lane walks
+// K32 units (the 16-lane half wave up to K512: lanes 16-31 take the odd
+// rows); its first unit's weights load before the staging barrier. A row's
+// sum does not depend on the stripe or the block, and AR and verify run this
+// instance, so a verify row equals its AR row.
+struct StagedRows {
+  static constexpr bool kStaged = true;
+  const float* x;
+  template<unsigned Stripe, class Format, unsigned Tokens>
+    requires(Format{} == Type::kQ5_1 && Tokens == 1)
+  __device__ void StripeDots(Format type, const void* w, std::size_t row,
+                             unsigned k, const unsigned (&token)[Tokens],
+                             unsigned, std::size_t ldx, unsigned count,
+                             float (&sums)[Stripe]) const {
+#pragma clang fp reassociate(off) contract(off)
+    static_assert(Stripe % 2 == 0);
+    __shared__ Words codes[moe::kStagedUnits][2];
+    __shared__ float2 scales[moe::kStagedUnits];
+    const unsigned lane = threadIdx.x % 32, units = k / 32;
+    const float* input = x + std::size_t(token[0]) * ldx;
+    const auto stage = [&] {
+      // One wave quantizes one K32 unit per step; a wave's first kAhead
+      // units load before the first is reduced.
+      constexpr unsigned kAhead = 4;
+      const unsigned waves = blockDim.x / 32, wave = threadIdx.x / 32;
+      const auto quantize = [&](unsigned unit, float v) {
+        v = w8a8::Materialize(v);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+          amax = fmaxf(amax, XorLane(amax, offset));
+        const float d = amax / 127.F;
+        const float q =
+            d == 0.F ? 0.F : fminf(127.F, fmaxf(-127.F, roundf(v / d)));
+        const float sum = WaveSum(v);
+        reinterpret_cast<std::int8_t*>(codes[unit])[lane] = std::int8_t(q);
+        if (lane == 0)
+          scales[unit] = make_float2(d, sum);
+      };
+      float ahead[kAhead];
+#pragma unroll
+      for (unsigned i = 0; i < kAhead; ++i)
+        if (wave + i * waves < units)
+          ahead[i] = input[(wave + i * waves) * 32 + lane];
+#pragma unroll
+      for (unsigned i = 0; i < kAhead; ++i)
+        if (wave + i * waves < units)
+          quantize(wave + i * waves, ahead[i]);
+      for (unsigned unit = wave + kAhead * waves; unit < units; unit += waves)
+        quantize(unit, input[unit * 32 + lane]);
+      __syncthreads();
+    };
+    const auto stride = QuantRowBytes(type, k);
+    const auto* weights = static_cast<const char*>(w) + row * stride;
+    const auto project = [&]<unsigned Span>() {
+      constexpr unsigned rows = Stripe * Span / 32;
+      const unsigned group = lane / Span;
+      quant::block_q5_1 blocks[rows];
+      const auto load = [&](unsigned unit) {
+#pragma unroll
+        for (unsigned i = 0; i < rows; ++i)
+          blocks[i] = reinterpret_cast<const quant::block_q5_1*>(
+              weights + min(i * (32 / Span) + group, count - 1) * stride)[unit];
+      };
+      unsigned unit = lane % Span;
+      if (count && unit < units)
+        load(unit);
+      stage();
+      float acc[rows]{};
+      while (count && unit < units) {
+        QuantSub16 parts[rows][2];
+#pragma unroll
+        for (unsigned i = 0; i < rows; ++i) {
+          DecodeFiveBitRow(blocks[i], 0, parts[i][0]);
+          DecodeFiveBitRow(blocks[i], 1, parts[i][1]);
+        }
+        const unsigned current = unit;
+        unit += Span;
+        if (unit < units)
+          load(unit);
+        const float2 s = scales[current];
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+          const Words q = codes[current][h];
+#pragma unroll
+          for (unsigned i = 0; i < rows; ++i) {
+            const auto& part = parts[i][h];
+            const int dot =
+                w8a8::PackedDot16(__builtin_bit_cast(Words, part.w), q);
+            acc[i] = __builtin_fmaf(part.scale * s.x, float(dot), acc[i]);
+            // DecodeFiveBitRow's offset is -min.
+            if (h == 0)
+              acc[i] = __builtin_fmaf(-part.offset, s.y, acc[i]);
+          }
+        }
+      }
+#pragma unroll
+      for (unsigned i = 0; i < rows; ++i) {
+        const float sum = WaveSum<Span>(acc[i]);
+        if constexpr (Span == 16) {
+          sums[2 * i] = sum;
+          sums[2 * i + 1] = __shfl(sum, 16, 32);
+        } else {
+          sums[i] = sum;
+        }
+      }
+    };
+    if (moe::HalfWaveRowStripe(k))
+      project.template operator()<16>();
+    else
+      project.template operator()<32>();
   }
 };
 
@@ -378,6 +445,20 @@ bool Tiled(Type type, const void* w, const void* other, const void* x,
   return hipGetLastError() == hipSuccess;
 }
 
+// The RowGemm raster of a routed launch: row blocks of Channels *
+// kRowsPerWave rows, moe::RoutedRowBand rows per job and band.
+template<class Projection>
+Projection Raster(Projection p, unsigned jobs, unsigned m, unsigned k) {
+  const unsigned channels = p.Channels(k), rows = channels * p.kRowsPerWave;
+  p.band = moe::RoutedRowBand(rows);
+  // The banded raster is one grid dimension of 32 * channels lanes a block.
+  const std::uint64_t lanes =
+      std::uint64_t{jobs} * (1 + (m - 1) / rows) * 32 * channels;
+  if (lanes >= std::uint64_t{1} << 32)
+    p.band = 1;
+  return p;
+}
+
 template<class X>
 bool Direct(Type type, const void* w, const X* x, float* y, std::size_t t,
             std::size_t m, std::size_t k, std::size_t ldx, std::size_t ldy,
@@ -449,30 +530,27 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       (!map.ids && !map.offsets && map.experts != 1))
     return false;
   return moe::Dispatch(map, m, k, [&](const Rows& map) {
+    // Routed rows (by expert id or sorted offsets) run in row bands.
+    const auto raster = [&](auto p) {
+      return map.ids || map.offsets ? Raster(p, map.entries, m, k) : p;
+    };
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
       using Mapping = MappedProjection<Weight, decltype(input)>;
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     std::is_same_v<Weight, WeightFormat<Type::kQ5_1>>) {
-        // Four output rows per wave (K=640 verify at 2/4/8 tokens: 126/211/
-        // 419 us with eight rows, 112/184/333 with four; KNOWHOW).
-        const MappedProjection<Weight, decltype(input), 4> strip{
-            w, other, input, out, second, m, map, weight};
-        const auto blocks =
-            1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
-        if (!other && k / 16 <= 2 * 32 && m >= strip.kRowsPerWave &&
-            moe::RoutedStripeGrid(map.pairs, map.used, blocks, compute_units)) {
-          if (strip.template Shares<2>())
-            gemm::LaunchRowMap<2>(strip, map.entries, m, k, stream);
-          else
-            gemm::LaunchRowMap<1>(strip, map.entries, m, k, stream);
+        using Staged = MappedProjection<Weight, StagedRows, 4>;
+        if (!other && moe::StagedRowShape(k) && m >= Staged::kRowsPerWave) {
+          gemm::LaunchRowMap<1>(
+              raster(Staged{w, other, {input.x}, out, second, m, map, weight}),
+              map.entries, m, k, stream);
           return;
         }
       }
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     kRowStripe<Weight>) {
         const auto stripe = [&]<unsigned Rows>() {
-          const MappedProjection<Weight, decltype(input), Rows> strip{
-              w, other, input, out, second, m, map, weight};
+          const auto strip = raster(MappedProjection<Weight, decltype(input), Rows>{
+              w, other, input, out, second, m, map, weight});
           const auto blocks =
               1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
           if (other || m < strip.kRowsPerWave ||
@@ -485,7 +563,8 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
                                       : stripe.template operator()<2>())
           return;
       }
-      const Mapping projection{w, other, input, out, second, m, map, weight};
+      const auto projection =
+          raster(Mapping{w, other, input, out, second, m, map, weight});
       if constexpr (Mapping::template kRows<4>)
         if (projection.template Groups<4>()) {
           // One wave decodes a weight row once for up to eight input rows.

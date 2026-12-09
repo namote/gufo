@@ -219,6 +219,11 @@ void CheckRowStripe(Type type) {
                                   ggml::Input::kF32, nullptr, units))
           throw std::runtime_error("routed stripe rejected");
         results[units == 1 ? 0 : 1] = out.CopyToHost();
+        // Every row block of every pair is written, the banded raster's
+        // short last band included.
+        for (const float value : results[units == 1 ? 0 : 1])
+          if (value == poison)
+            throw std::runtime_error("routed stripe left a row unwritten");
       }
       if (std::memcmp(results[0].data(), results[1].data(),
                       results[0].size() * sizeof(float)))
@@ -228,11 +233,143 @@ void CheckRowStripe(Type type) {
     }
   }
 }
+// The paired routed gate/up by expert id (two-row blocks) runs the banded
+// raster: 37 rows make 19 blocks, a band of 16 and a short band of 3. Every
+// row of both products must match the F32 dot of its Q8-exact input.
+void CheckBandedPair() {
+  constexpr unsigned used = 3, rows = 37, count = 4, pairs = count * used;
+  const auto type = Type::kQ4_K;
+  const auto gate = Weights(type, k, experts * rows),
+             up = Weights(type, k, experts * rows + 1);
+  const auto bytes = quant::QuantizedRowBytes(type, k);
+  std::vector<float> dg(experts * rows * k), du(experts * rows * k),
+      x(count * k);
+  for (unsigned r = 0; r < experts * rows; ++r) {
+    quant::Dequantize(type, gate.data() + r * bytes, dg.data() + r * k, k);
+    quant::Dequantize(type, up.data() + (r + 1) * bytes, du.data() + r * k, k);
+  }
+  for (unsigned i = 0; i < x.size(); ++i) {
+    const int code = i % 32 == 0 ? 127 : int((i * 53 + 7) % 253) - 126;
+    x[i] = std::ldexp(float(code), -int(6 + i / 32 % 3));
+  }
+  std::vector<int> ids(pairs);
+  for (unsigned i = 0; i < pairs; ++i)
+    ids[i] = int((i % used + i / used) % experts);
+  DeviceBuffer<std::uint8_t> dw(gate), dv(up);
+  DeviceBuffer<float> dx(x), y(std::vector<float>(pairs * rows, poison)),
+      z(std::vector<float>(pairs * rows, poison));
+  DeviceBuffer<int> di(ids);
+  DeviceBuffer<std::uint8_t> packed(ggml::PackedRowsBytes(count, k));
+  HIP_CHECK(ggml::PackRows(dx.data(), packed.data(), count, k, nullptr));
+  const ggml::Rows map{.pairs = pairs,
+                       .experts = experts,
+                       .used = used,
+                       .ids_stride = used,
+                       .input_divisor = used,
+                       .ids = di.data()};
+  if (!ggml::ProjectIndexed(type, dw.data(), dv.data() + bytes, packed.data(),
+                            y.data(), z.data(), rows, k, map,
+                            ggml::Input::kPackedQ8, nullptr))
+    throw std::runtime_error("banded routed pair rejected");
+  const auto first = y.CopyToHost(), second = z.CopyToHost();
+  for (unsigned p = 0; p < pairs; ++p)
+    for (unsigned r = 0; r < rows; ++r) {
+      const auto row = (std::size_t(ids[p]) * rows + r) * k;
+      CheckDot(type, first[p * rows + r], dg.data() + row,
+               x.data() + p / used * k, 1.F);
+      CheckDot(type, second[p * rows + r], du.data() + row,
+               x.data() + p / used * k, 1.F);
+    }
+}
+// Routed Q5_1 F32 rows by expert id (the decode and verify down map) run the
+// staged int8 rows: each block quantizes its pair's input to K32 codes. With
+// inputs exact in those codes the result must match the F32 dot; with any
+// input a verify row (several tokens sharing experts) must equal its AR row
+// (one token) bit for bit.
+void CheckStaged(Type type) {
+  constexpr unsigned used = 3, rows = 37, verify = 4;
+  for (const unsigned cols : {256U, 512U, 640U, 768U, 1024U, 2048U}) {
+    const auto w = Weights(type, cols, experts * rows);
+    const auto bytes = quant::QuantizedRowBytes(type, cols);
+    std::vector<float> decoded(std::size_t(experts) * rows * cols);
+    for (unsigned r = 0; r < experts * rows; ++r)
+      quant::Dequantize(type, w.data() + r * bytes, decoded.data() + r * cols,
+                        cols);
+    DeviceBuffer<std::uint8_t> dw(w);
+    const auto run = [&](const std::vector<float>& x,
+                         const std::vector<int>& ids, unsigned pairs) {
+      DeviceBuffer<float> dx(x);
+      DeviceBuffer<int> di(ids);
+      DeviceBuffer<float> out(std::vector<float>(pairs * rows, poison));
+      const ggml::Rows map{.pairs = pairs,
+                           .experts = experts,
+                           .used = used,
+                           .ids_stride = used,
+                           .ids = di.data(),
+                           .zero_invalid = true};
+      if (!ggml::ProjectIndexed(type, dw.data(), nullptr, dx.data(), out.data(),
+                                nullptr, rows, cols, map, ggml::Input::kF32,
+                                nullptr))
+        throw std::runtime_error("staged routed rows rejected");
+      return out.CopyToHost();
+    };
+    const auto name =
+        std::string(gufo::core::ToString(type)) + " k=" + std::to_string(cols);
+    for (const bool exact : {true, false}) {
+      const unsigned pairs = verify * used;
+      std::vector<float> x(pairs * cols);
+      for (unsigned i = 0; i < x.size(); ++i) {
+        if (exact) {
+          // A full-scale code per K32 makes the row exact in int8 codes.
+          const int code = i % 32 == 0 ? 127 : int((i * 53 + 7) % 253) - 126;
+          x[i] = std::ldexp(float(code), -int(6 + i / 32 % 3));
+        } else {
+          x[i] = std::ldexp(float(int((i * 97 + 13) % 251) - 125),
+                            -int(5 + i % 7));
+        }
+      }
+      x[3] = -0.F;
+      // Tokens 0 and 1 share expert 1 in some slot; token 3 repeats token 2.
+      std::vector<int> ids(pairs);
+      for (unsigned i = 0; i < pairs; ++i)
+        ids[i] = int((i % used + (i / used == 3 ? 2 : i / used)) % experts);
+      const auto many = run(x, ids, pairs);
+      for (unsigned t = 0; t < verify; ++t) {
+        const std::vector<float> xt(x.begin() + t * used * cols,
+                                    x.begin() + (t + 1) * used * cols);
+        const std::vector<int> it(ids.begin() + t * used,
+                                  ids.begin() + (t + 1) * used);
+        const auto one = run(xt, it, used);
+        if (std::memcmp(one.data(), many.data() + t * used * rows,
+                        one.size() * sizeof(float)))
+          throw std::runtime_error(name + " verify row differs from AR row");
+      }
+      if (!exact)
+        continue;
+      for (unsigned p = 0; p < pairs; ++p)
+        for (unsigned r = 0; r < rows; ++r) {
+          const float* wr =
+              decoded.data() + (std::size_t(ids[p]) * rows + r) * cols;
+          double ref = 0, mag = 0;
+          for (unsigned i = 0; i < cols; ++i) {
+            ref += double(wr[i]) * x[p * cols + i];
+            mag += std::abs(double(wr[i]) * x[p * cols + i]);
+          }
+          const float got = many[p * rows + r];
+          if (!std::isfinite(got) || std::abs(got - ref) > 1e-5 * mag)
+            throw std::runtime_error(name + " GPU " + std::to_string(got) +
+                                     " CPU " + std::to_string(ref));
+        }
+    }
+  }
+}
 }  // namespace
 int main() {
   try {
     for (auto type : {Type::kQ8_0, Type::kQ4_K, Type::kQ5_K})
       CheckRowStripe(type);
+    CheckStaged(Type::kQ5_1);
+    CheckBandedPair();
     for (auto type : {Type::kQ5_0, Type::kQ5_1, Type::kQ8_0, Type::kQ8_K,
                       Type::kQ4_K, Type::kQ5_K, Type::kQ6_K, Type::kQ3_K,
                       Type::kIQ4_NL, Type::kIQ4_XS, Type::kIQ3_S})

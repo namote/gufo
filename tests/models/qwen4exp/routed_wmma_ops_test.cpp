@@ -20,6 +20,7 @@
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "tests/core/quant/q8_reference.hpp"
 
@@ -319,6 +320,22 @@ const char* TypeName(q::WeightType type) {
                                         : "Q8_0";
 }
 
+/// The routed down's staged activations (`StagedRows`): each 32-wide block
+/// becomes its F32 scale amax / 127 times the rounded codes. The Q5_1
+/// minimum multiplies the unquantized block sum.
+std::vector<float> StagedActivations(const std::vector<float>& x) {
+  std::vector<float> out(x.size());
+  for (std::size_t b = 0; b < x.size(); b += 32) {
+    float amax = 0.0F;
+    for (std::size_t i = b; i < b + 32; ++i)
+      amax = std::max(amax, std::abs(x[i]));
+    const float d = amax / 127.0F;
+    for (std::size_t i = b; i < b + 32; ++i)
+      out[i] = amax == 0.0F ? 0.0F : d * std::round(x[i] / d);
+  }
+  return out;
+}
+
 /// Measures indexed and F16 projections against the F32 weight dot.
 Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
            std::size_t experts, std::size_t m, std::size_t k,
@@ -604,26 +621,55 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
 
   Result r{0.0, 0.0, 0.0, 0.0};
+  // The staged Q5_1 down (`StagedRows`) takes 8-bit activations with an F32
+  // block scale for the codes and the F32 block sum for the minimum; its
+  // indexed output is held to that dot, with either code near a tie.
+  const bool staged = type == q::WeightType::kQ5_1 &&
+                      ::gufo::hip::moe::StagedRowShape(k) && m >= 4;
+  const std::vector<float> xs = staged ? StagedActivations(x) : x;
   for (std::size_t s = 0; s < slots; ++s) {
     const std::size_t t = s / used;
     const std::int32_t e = ids[s];
     for (std::size_t row = 0; row < m; ++row) {
       float ref = 0.0F;
-      double magnitude = 0.0;
+      double magnitude = 0.0, staged_ref = 0.0, ties = 0.0;
+      float d = 0.0F;  // staged block scale
       const float* wr = w.values.data() + (e * m + row) * k;
       const float* xr = x.data() + t * k;
+      const float* xsr = xs.data() + t * k;
       for (std::size_t i = 0; i < k; ++i) {
         ref = std::fma(wr[i], xr[i], ref);
         magnitude += std::abs(double(wr[i]) * xr[i]);
+        if (!staged)
+          continue;
+        __half mn;
+        std::memcpy(
+            &mn, w.packed.data() + ((e * m + row) * (k / 32) + i / 32) * 24 + 2,
+            sizeof(mn));
+        const double lo = __half2float(mn);
+        staged_ref += (wr[i] - lo) * xsr[i] + lo * xr[i];
+        if (i % 32 == 0) {
+          float peak = 0.0F;
+          for (std::size_t j = i; j < i + 32; ++j)
+            peak = std::max(peak, std::abs(xr[j]));
+          d = peak / 127.0F;
+        }
+        const float code = d == 0.0F ? 0.0F : xr[i] / d;
+        if (std::abs(std::abs(code - std::round(code)) - .5F) <=
+            8 * std::numeric_limits<float>::epsilon() * std::abs(code))
+          ties += std::abs(wr[i] - lo) * d;
       }
+      const double expected = staged ? staged_ref : double(ref);
       const float f = f16[s * m + row];
       if (!std::isfinite(f)) {
         throw std::runtime_error("routed F16 output is not finite");
       }
       const float v = indexed[s * m + row];
       const double bound = (1 + (k + 15) / 16) *
-                           std::numeric_limits<float>::epsilon() * magnitude;
-      if (!std::isfinite(v) || std::abs(double(v) - ref) > bound)
+                               std::numeric_limits<float>::epsilon() *
+                               magnitude +
+                           ties;
+      if (!std::isfinite(v) || std::abs(double(v) - expected) > bound)
         throw std::runtime_error("routed indexed output differs from F32 CPU");
       r.vs_indexed =
           std::max(r.vs_indexed, std::abs(static_cast<double>(v - f)));
@@ -736,21 +782,61 @@ void ReportVectorAccuracy() {
           throw std::runtime_error("vector accuracy launch failed");
         const auto out = Download(dout, ids.size() * rows);
         const auto xq = Q8_1Activations(x);
+        // The staged Q5_1 down quantizes its activations once to 8 bits for
+        // the codes (the minimum takes the F32 block sum), so it is held to
+        // that dot; the rest to the F32 dot.
+        const bool staged = down && type == q::WeightType::kQ5_1 &&
+                            ::gufo::hip::moe::StagedRowShape(cols);
+        const auto xs = staged ? StagedActivations(x) : x;
+        double error_s = 0.0;
         double worst = 0.0, error = 0.0, norm = 0.0;
         double worst_q = 0.0, error_q = 0.0;
         for (std::size_t s = 0; s < ids.size(); ++s) {
           const float* xr = x.data() + (s / used) * cols;
           const float* xqr = xq.data() + (s / used) * cols;
+          const float* xsr = xs.data() + (s / used) * cols;
           for (int row = 0; row < rows; ++row) {
             const float* wr =
                 w.values.data() +
                 (static_cast<std::size_t>(ids[s]) * rows + row) * cols;
             float ref = 0.0F;
-            double ref_q = 0.0;
+            double ref_q = 0.0, ref_s = 0.0, tie = 0.0;
+            float d = 0.0F;  // staged block scale
             for (int i = 0; i < cols; ++i) {
               ref = std::fma(wr[i], xr[i], ref);
               ref_q += static_cast<double>(wr[i]) * xqr[i];
+              if (staged) {
+                // Codes times the 8-bit activations; the block minimum
+                // times the F32 activation sum.
+                __half mn;
+                std::memcpy(
+                    &mn,
+                    w.packed.data() +
+                        ((static_cast<std::size_t>(ids[s]) * rows + row) *
+                             (cols / 32) +
+                         i / 32) *
+                            24 +
+                        2,
+                    2);
+                const double lo = __half2float(mn);
+                ref_s += (wr[i] - lo) * xsr[i] + lo * xr[i];
+                // Under fast math the device may take the other code at a
+                // rounding tie.
+                if (i % 32 == 0) {
+                  float peak = 0.0F;
+                  for (int j = i; j < i + 32; ++j)
+                    peak = std::max(peak, std::abs(xr[j]));
+                  d = peak / 127.0F;
+                }
+                const float code = d == 0.0F ? 0.0F : xr[i] / d;
+                if (std::abs(std::abs(code - std::round(code)) - .5F) <=
+                    8 * std::numeric_limits<float>::epsilon() * std::abs(code))
+                  tie += std::abs(wr[i] - lo) * d;
+              }
             }
+            const double es =
+                std::max(0.0, std::abs(ref_s - out[s * rows + row]) - tie);
+            error_s += es * es;
             const double e = ref - out[s * rows + row];
             const double eq = ref_q - out[s * rows + row];
             worst = std::max(worst, std::abs(e));
@@ -760,13 +846,20 @@ void ReportVectorAccuracy() {
             norm += ref * ref;
           }
         }
-        if (!std::isfinite(error) || error > norm * 1.e-8)
-          throw std::runtime_error("indexed GEMV exceeds F32 reference NMSE");
+        if (!std::isfinite(error) || (staged ? error_s : error) > norm * 1.e-8)
+          throw std::runtime_error(
+              "indexed GEMV exceeds reference NMSE: " +
+              std::to_string((staged ? error_s : error) / norm) + " (F32 " +
+              std::to_string(error / norm) + ")");
         std::cout << TypeName(type) << (quantized ? " quantized" : "")
                   << " vector n=" << n << " m=" << rows << " k=" << cols
                   << ": worst |vector - F32 CPU| " << worst << ", NMSE "
                   << error / norm << "; against the q8_1 activations: worst "
-                  << worst_q << ", NMSE " << error_q / norm << '\n';
+                  << worst_q << ", NMSE " << error_q / norm;
+        if (staged)
+          std::cout << "; against the staged activations: NMSE "
+                    << error_s / norm;
+        std::cout << '\n';
         for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
                         static_cast<void*>(di), static_cast<void*>(dout)})
           (void)hipFree(p);
@@ -872,6 +965,11 @@ void CheckVectorGrouping(bool down = false) {
       // Q8 compares both launch shapes to the CPU projection. Cache the
       // sampled rows across grouping widths, including every differing row.
       std::unordered_map<std::size_t, gufo::test::Q8Reference> cpu[2][2];
+      // The staged Q5_1 down (`StagedRows`) multiplies the codes by 8-bit
+      // activations with an F32 block scale and the minimum by the F32
+      // block sum, on every width.
+      const bool staged = down && formats[f] == q::WeightType::kQ5_1 &&
+                          ::gufo::hip::moe::StagedRowShape(cols);
       const auto cpu_dot = [&](int bank, std::size_t i, bool packed) {
         auto [iter, need] = cpu[bank][packed].try_emplace(i);
         if (need) {
@@ -891,7 +989,20 @@ void CheckVectorGrouping(bool down = false) {
             float peak = 0;
             for (int j = b; j < b + 32; ++j)
               peak = std::max(peak, std::abs(x_row[j]));
-            const float d = peak / 127, dh = __half2float(__float2half(d));
+            const float d = peak / 127,
+                        dh = staged ? d : __half2float(__float2half(d));
+            float lo = 0;
+            if (staged) {
+              __half mn;
+              std::memcpy(
+                  &mn,
+                  (bank ? paired_weights[f] : weights[f]).packed.data() +
+                      ((std::size_t(e) * rows + row) * (cols / 32) + b / 32) *
+                          24 +
+                      2,
+                  sizeof(mn));
+              lo = __half2float(mn);
+            }
             float sum = 0;
             for (int j = b; j < b + 32; ++j) {
               sum = std::fma(w[j], x_row[j], sum);
@@ -901,22 +1012,32 @@ void CheckVectorGrouping(bool down = false) {
               const float code = d == 0 ? 0 : x_row[j] / d;
               const float q = dh * std::round(code);
               magnitude += std::abs(double(w[j]) * q);
-              bias += double(w[j]) * (double(q) - x_row[j]);
-              // An F32 divide can select either adjacent code near a tie.
+              bias += (double(w[j]) - lo) * (double(q) - x_row[j]);
+              // An F32 divide can select either adjacent code near a tie;
+              // the staged divide runs under device fast math (reciprocal).
               if (std::abs(std::abs(code - std::round(code)) - .5F) <=
-                  2 * std::numeric_limits<float>::epsilon() * std::abs(code))
-                tie_error += std::abs(w[j]) * dh;
+                  (staged ? 8 : 2) * std::numeric_limits<float>::epsilon() *
+                      std::abs(code))
+                tie_error += std::abs(w[j] - lo) * dh;
             }
             value += sum;
           }
-          iter->second = {value, std::abs(bias) + tie_error + 1e-6 * magnitude};
+          // Staged rows are centered on the staged dot (F32 dot plus its
+          // quantization bias); packed rows keep the F32 dot with the bias
+          // as their envelope.
+          iter->second =
+              packed && staged
+                  ? gufo::test::Q8Reference{value + bias,
+                                            tie_error + 1e-6 * magnitude}
+                  : gufo::test::Q8Reference{
+                        value, std::abs(bias) + tie_error + 1e-6 * magnitude};
         }
         return iter->second;
       };
       const auto matches = [&](const std::vector<float>& baseline,
                                const std::vector<float>& output, int n,
                                int bank, bool gated = false,
-                               bool packed = false) {
+                               bool packed = false, bool paired = false) {
         const auto size = std::size_t(n) * used * rows;
         for (std::size_t i = 0; i < size; ++i) {
           const auto row = i % rows, token = i / rows / used;
@@ -930,8 +1051,8 @@ void CheckVectorGrouping(bool down = false) {
             return gated ? gufo::test::Q8SwiGLU(dot, cpu_dot(1, i, quantized))
                          : dot;
           };
-          const auto scalar_cpu = expected(false),
-                     grouped_cpu = expected(packed);
+          const auto scalar_cpu = expected(staged),
+                     grouped_cpu = expected(packed || (staged && !paired));
           if (!scalar_cpu.Covers(scalar_value) || !grouped_cpu.Covers(value)) {
             std::cerr << "slot/row=" << i << " scalar=" << scalar_value
                       << " CPU=" << scalar_cpu.value
@@ -972,7 +1093,9 @@ void CheckVectorGrouping(bool down = false) {
           throw std::runtime_error("paired vector projection failed");
         const auto gate = check_output(batch, n);
         const auto up = check_output(paired_batch, n);
-        if (!matches(reference, gate, n, 0) || !matches(reference_b, up, n, 1))
+        // A paired launch takes the F32 path, never the staged one.
+        if (!matches(reference, gate, n, 0, false, false, true) ||
+            !matches(reference_b, up, n, 1, false, false, true))
           throw std::runtime_error(
               "paired vector differs from separate projections");
       }

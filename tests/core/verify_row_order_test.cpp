@@ -90,31 +90,6 @@ Tile<Rows> PackedHead(unsigned first, unsigned count, unsigned strips) {
   return sums;
 }
 
-// The indexed Q5_1 down stripe shares the input across output channels;
-// the scalar version reaches the same sub16 dot via QuantWarpBlockDot.
-template<unsigned Channels>
-Tile<Channels> RoutedDown(unsigned token, unsigned first, unsigned count) {
-  Tile<Channels> sums{};
-  for (unsigned lane = 0; lane < 32; ++lane) {
-    for (unsigned sub = lane; sub < 40; sub += 32) {
-      std::array<float, 16> x;
-      for (unsigned j = 0; j < 16; ++j)
-        x[j] = Sample(sub * 16 + j + token * 71);
-      for (unsigned r = 0; r < count; ++r) {
-        const unsigned row = first + r;
-        float& sum = sums[r][lane];
-        for (unsigned j = 0; j < 16; ++j) {
-          const float w =
-              std::fma(0.03778076171875F, float((sub + row * 7 + j) % 32),
-                       -0.1337890625F);
-          sum = std::fma(w, x[j], sum);
-        }
-      }
-    }
-  }
-  return sums;
-}
-
 template<unsigned Width, unsigned Tokens, unsigned Strips, bool Chain>
 Tile<Tokens> Linear(unsigned first, unsigned count, unsigned k,
                     unsigned offset = 0) {
@@ -214,38 +189,6 @@ bool Match(Tile<Rows> multi, unsigned count, Singleton singleton) {
   return true;
 }
 
-bool RoutedDownTileOrder(unsigned count) {
-  constexpr unsigned channels = 8, first = 21;
-  constexpr std::array<unsigned, 2> slots{4, 39};
-  for (unsigned active = 1; active <= slots.size(); ++active) {
-    const unsigned stripe = 4 / active;
-    Tile<channels * slots.size()> sums{};
-    for (unsigned lane = 0; lane < 32; ++lane)
-      for (unsigned sub = lane; sub < 40; sub += 32)
-        for (unsigned base = 0; base < channels; base += stripe)
-          for (unsigned j = 0; j < 16; ++j)
-            for (unsigned r = base; r < base + stripe; ++r) {
-              const unsigned row = first + std::min(r, count - 1);
-              const float w =
-                  std::fma(0.03778076171875F, float((sub + row * 7 + j) % 32),
-                           -0.1337890625F);
-              for (unsigned t = 0; t < active; ++t) {
-                auto& sum = sums[r * slots.size() + t][lane];
-                sum = std::fma(w, Sample(sub * 16 + j + slots[t] * 71), sum);
-              }
-            }
-    for (unsigned t = 0; t < active; ++t) {
-      const auto single = RoutedDown<channels>(slots[t], first, count);
-      Tile<channels> tiled{};
-      for (unsigned r = 0; r < count; ++r)
-        tiled[r] = sums[r * slots.size() + t];
-      if (!Match<channels>(tiled, count, [&](unsigned r) { return single[r]; }))
-        return false;
-    }
-  }
-  return true;
-}
-
 bool RoutedAndLinear() {
   Wave zeros;
   zeros.fill(-0.0F);
@@ -283,10 +226,6 @@ bool RoutedAndLinear() {
                       return PackedHead<1>(t + 5, 1, strips)[0];
                     }))
         return false;
-    if (!RoutedDownTileOrder(count) ||
-        !Match<8>(RoutedDown<8>(4, 21, count), count,
-                  [](unsigned r) { return RoutedDown<1>(4, r + 21, 1)[0]; }))
-      return false;
     for (unsigned k : {653U, 768U, 1024U}) {
       if (!Match<8>(Linear<8, 8, 1, false>(3, count, k), count,
                     [k](unsigned t) {

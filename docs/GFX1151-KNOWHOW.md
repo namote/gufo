@@ -9790,8 +9790,8 @@ Kept (each output still the one-row instance's value, verify row == AR):
   644 -> 504 us; R=4 302 -> 305 (neutral). Without the width condition q4
   lost at R=2/3 (+39/+157 us per pass, served 89.62 -> 88.90 tok/s); with it
   q4 is unchanged (served 89.73 -> 89.59, noise).
-- Routed Q5_1 short-K down (`DirectRows::StripeDots`): 4 output rows per
-  wave instead of 8. Per launch R=2/3/4/5/8 126/172/211/233/419 ->
+- Routed Q5_1 short-K down (`DirectRows::StripeDots`, replaced by
+  `StagedRows` in the next entry): 4 output rows per wave instead of 8. Per launch R=2/3/4/5/8 126/172/211/233/419 ->
   112/150/184/204/333 us.
 - Routed row stripe (Q8_0/Q4_K/Q5_K by K32 unit): shape rule
   `moe::HalfWaveRowStripe(k)` (k <= 512, a row fits half a wave): 4 rows per
@@ -9843,3 +9843,91 @@ Open (fng R=8 per pass vs base): routed gate/up +3.8 ms and routed down
 down, ours decodes Q5_1 to F32 per pair), dense +1.1, GDN +0.85 (R growth
 not explained by registers or loop scheduling). Qwen4 GDN prefill epilogue,
 lm head Q6_K verify rows: not attempted this round.
+
+### Routed int8 staged down (Q5_1) and banded routed raster (kept), fng MTP 50.7 -> 52.8 (2026-12-10)
+Attribution (fng R=8 per pass vs base, previous entry): routed gate/up
++3.8 ms, routed down +3.4 ms. Both are per-launch costs of the indexed
+projection (`MappedProjection` in `RowGemm`), not of routing.
+Kept:
+- `StagedRows` (projection.hip): the routed Q5_1 down quantizes each
+  token's 32-wide input block once per workgroup into LDS: 8-bit codes,
+  F32 scale amax / 127, and the F32 block sum. The Q5_1 codes take
+  `PackedDot16` integer dots; the minimum multiplies the F32 sum. Shape
+  rule `moe::StagedRowShape(k)`: K a multiple of 32 with at most 64 units
+  (`kStagedUnits`, the LDS capacity). Rows per wave: 4 if
+  `HalfWaveRowStripe(k)`, else 2. AR and verify run the same one-token
+  instance, so a verify row equals its AR row bit for bit
+  (ggml_indexed_test memcmp; error against a CPU double reference of the
+  staged dot <= 1e-5 x magnitude). It replaces the F32 `DirectRows`
+  Q5_1 stripe and `moe::RoutedStripeGrid`.
+- Banded routed raster (`moe::RoutedRowBand`, `Projection::band`,
+  `RowGemm`): blocks of at most 4 rows (2-row blocks give band 16, 4-row
+  blocks band 8) visit `band` row blocks of every job before the next
+  band, so a weight row block is reused across the jobs while it is still
+  cached. Wider blocks keep the old 2D grid (x = job, y = row block). If
+  the 1D grid would overflow 2^32 threads, the band falls back to 1.
+Per launch, serialized rocprofv3 (us, HEAD -> bundle, AR / R=2 / R=4 / R=8):
+| kernel | AR | R=2 | R=4 | R=8 | base (combined) |
+|---|---|---|---|---|---|
+| fng gate/up Q4_K packed pair (band) | 91.8 -> 91.1 | 159 -> 154.5 | 305 -> 248 | 505 -> 415 | AR 86.2, R=4 245, R=8 423 |
+| fng down Q5_1 (staged) | 61.1 -> 63.4 | 112.6 -> 101.6 | 184 -> 160.7 | 333 -> 271 | R=4 151, R=8 256 |
+| q4 gate/up Q5_K packed (band) | | | 178 -> 146 | | |
+| q4 down Q5_K / Q8_0 (band only) | | | 76.5 -> 73.6 / 108.4 -> 106.9 | | |
+Accepted loss: fng AR Q5_1 down +2.3 us per launch (about +0.1 ms per
+token). It is not visible in tg128 (below).
+Rejected (measured):
+- Staged int8 inputs for Q8_0, Q5_K and Q4_K downs: q4 R=4 Q5_K 85.9 vs
+  76.5 and Q8_0 114 vs 108; fng Q8_0 neutral. These keep F32 inputs.
+- Two tokens per wave (`Shares<2>`) on the staged path: fng Q5_1 R=8 282
+  vs 272, q4 Q5_K R=4 90.9 vs 85.9.
+- Staged stripe of 2 rows (Span 32 for every K): fng R=8 345 vs 283.
+- Job-major raster (all row blocks of a job first): fng Q5_1 R=8 354 vs
+  283.
+- A 1D grid with band 1 for every block: lm head +8 %, gate/up 543 vs 508.
+  The 2D grid stays for band 1.
+- Band 2 on 16-row Q8_0 blocks: R=8 435 vs 410. Hence only blocks of at
+  most 4 rows are banded; the other band sizes swept are in the
+  `RoutedRowBand` comment.
+- Note: R=8 traces vary by about 10 % between identical runs; the
+  decisions above use differences larger than that, or the served numbers.
+Served and bench, H C C H (HEAD 5dccd8494 vs bundle, same image):
+| metric | HEAD | bundle |
+|---|---|---|
+| fng MTP s1 10 prompts | 50.74 / 50.76 | 52.80 / 52.75 (+4.0 %, base 53.0; drafts 1220/887 -> 1213/886) |
+| fng tg128 | 30.96 / 30.78 | 31.00 / 30.96 (neutral) |
+| fng pp2048 | 1827.6 / 1818.6 | 1819.9 / 1817.5 (neutral, -0.2 %) |
+| fng pp8192 | 1892.0 / 1864.2 | 1888.6 / 1883.1 (neutral) |
+| q4 MTP s1 | 89.61 / 89.66 | 91.09 / 91.01 (+1.6 %; 1261/833 every run) |
+| q4 tg128 | 58.65 / 58.77 | 58.94 / 59.09 (+0.4 %) |
+| q4 pp2048 | 3588.8 / 3589.7 | 3603.6 / 3601.2 (+0.4 %) |
+| q4 pp8192 | 3668.1 / 3665.1 | 3666.7 / 3675.1 (neutral) |
+Quality: fng output bits change, because the Q5_1 down now takes 8-bit
+activations. Logprobs over 5 prompts of 2.1K-3.3K tokens, 8 positions each,
+HEAD vs bundle: greedy token equal 40/40, KL max 0.0062, mean 0.0007. q4:
+greedy 40/40, KL 0 (the band only reorders whole rows).
+Definition checks (bundle): MTP == AR, 200 tokens on short and code
+prompts and 64 tokens after a ~2,400-token prompt; 27B DFlash2 code 1,100
+tokens. q4, fng, c03 and 27B are all EQUAL. q4 AR repeat EQUAL. Long CLI
+check (--context 16384; for fng, a 30,000-character source prompt on
+which fng emits text): q4 and fng AR repeat EQUAL and MTP == AR EQUAL.
+Op tests: ggml_indexed_test (row stripe, staged, banded pair),
+verify_row_order, ggml_gemm_parity, qwen4exp projection/qwen4/mtp/gdn/
+hc_mix/attention/moe_ids/glue/config/route_policy/routed_wmma, prompt
+CLI: 17/17 once routed_wmma_ops held the staged down to its own dot (it
+first failed against the F32 dot, as expected).
+Tolerance changes (routed_wmma_ops_test):
+- Where the staged Q5_1 down runs, the test now holds the down to the dot
+  over the staged activations, not the F32 dot. It keeps the same bounds:
+  NMSE 1e-8 (measured 6e-15 to 2e-14), and the F32 bound for the indexed
+  run. Against F32 the NMSE is now 1.0e-5 to 6.9e-5, the same order as
+  the Q8_1 gate/up path (1.4e-5).
+- The grouping check centers staged rows on the staged dot; before, it
+  used the F32 dot with the Q8 bias as an envelope. Paired launches take
+  the F32 path and keep the tight F32 bound.
+- Near-tie code window: 2 -> 8 F32 epsilon on that path, plus a tie
+  allowance in the NMSE check, because the device divide runs under fast
+  math. The other formats keep the F32 dot and the window of 2.
+Open: fng dense +1.1 ms, GDN verify +0.85 ms, Qwen4 GDN prefill epilogue
+and lm head Q6_K verify rows were not attempted. c03 (EXL3 routed experts)
+and 27B (dense) do not take the changed GGUF routed launches; their speed
+was not re-measured, only their MTP/DFlash2 == AR checks.
