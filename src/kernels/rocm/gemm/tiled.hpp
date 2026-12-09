@@ -79,6 +79,14 @@ __device__ __forceinline__ auto MatrixStrip(const Tile& tile, unsigned term,
   }
 }
 
+// A staged tile that reads its own per-token inputs for each result group
+// (epilogue operands beside the contraction).
+template<class Tile>
+concept StagedInputs = requires(const Tile& tile) {
+  Tile::kStoreTokens;
+  tile.Inputs(0u, 0u);
+};
+
 // A weight panel serves all token waves and residual activation planes.
 // Native BF16 uses a fresh partial every K64 to avoid the bias of a long
 // WMMA accumulator chain.
@@ -202,6 +210,18 @@ __global__ __launch_bounds__(32 * RowWaves *
       fetch.template operator()<false>(next_a[p], at, 0);
     }
   };
+  // A staged tile may read its own inputs for each result group (Inputs).
+  // The first group's reads are issued before the contraction and each next
+  // group's before the current group's barriers (K 256, 8192 tokens, all
+  // row tiles grouped: 1774 -> 1680 us).
+  constexpr bool staged_inputs = StagedInputs<Tile>;
+  const auto stage_inputs = [&](unsigned base) {
+    if constexpr (staged_inputs)
+      return tile.Inputs(t0 + base, r0);
+    else
+      return NoWeightPanel{};
+  };
+  auto inputs = stage_inputs(0);
   if (prefetch && k)
     fetch_panels(0);
   for (unsigned k0 = 0; k0 < k; k0 += 32 * panels) {
@@ -290,6 +310,9 @@ __global__ __launch_bounds__(32 * RowWaves *
     auto* result = reinterpret_cast<float*>(storage);
 #pragma unroll
     for (unsigned base = 0; base < Tokens; base += stage) {
+      decltype(inputs) next{};
+      if (base + stage < Tokens)
+        next = stage_inputs(base + stage);
 #pragma unroll
       for (int t = 0; t < nt; ++t) {
         const unsigned local = wt + t * 16;
@@ -300,7 +323,11 @@ __global__ __launch_bounds__(32 * RowWaves *
           tile.Write(sums[t][r], local - base, wr + r * 16, result);
       }
       __syncthreads();
-      tile.Finish(t0 + base, r0, result);
+      if constexpr (staged_inputs)
+        tile.Finish(t0 + base, r0, result, inputs);
+      else
+        tile.Finish(t0 + base, r0, result);
+      inputs = next;
       if (base + stage < Tokens)
         __syncthreads();
     }
@@ -322,8 +349,14 @@ void LaunchTileGemm(Map map, unsigned k, std::size_t weight_row_bytes,
     return;
   const unsigned rows = (map.rows - 1) / Rows + 1;
   const unsigned tokens = (map.tokens - 1) / Tokens + 1;
-  const auto raster = TileRaster::For(rows, tokens, Rows * weight_row_bytes,
-                                      Tokens * Terms * activation_row_bytes);
+  auto raster = TileRaster::For(rows, tokens, Rows * weight_row_bytes,
+                                Tokens * Terms * activation_row_bytes);
+  // Staged inputs are each token's row, sliced by row tile: one group of
+  // all row tiles reads every row whole while it is open (32 row tiles,
+  // K 256, 8192 tokens: group 28 2320 us, 32 1673 us; token tiles first
+  // 11822 us).
+  if constexpr (StagedInputs<Map>)
+    raster.group_rows = rows;
   TiledGemm<BF16, Rows, Tokens, RowWaves, TokenWaves, Terms>
       <<<dim3(rows * tokens, 1, batches), 32 * RowWaves * TokenWaves, 0,
          stream>>>(map, k, raster);

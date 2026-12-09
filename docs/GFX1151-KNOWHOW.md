@@ -9702,3 +9702,62 @@ Not done (open): HC mix decode +0.23 ms and GDN +0.23 ms per R=4 verify vs
 base; HC Mix prefill GEMM (K 256, MixEpilogue) 1.48x base per launch at 2048
 and 8192 tokens (+119 ms per two 8K prefills); q4 sparse attention
 `WmmaCausalAttentionKernel<8,...>` +10 % vs base at 8K; GDN prefill +7 %.
+
+### HC mix prefill: whole-row raster and staged epilogue inputs; WMMA softmax on exp2; GDN decode LDS keys rejected (2026-12-10)
+Bundle against HEAD fd7e7b85f (`build/codex/q4b`, traces `tr/`, bench
+`bench/mix_bench.hip`). Serialized 8K trace, HEAD vs pre-refactor base, per
+launch: HC mix prefill GEMM (`TiledGemm{MixEpilogue}`, 32 row tiles, K 256)
+2405 vs 1633 us; q4 sparse `WmmaCausalAttentionKernel<8,4,16,0>` 16441 vs
+14962 us (same VGPRs and LDS); GDN prefill `BatchedDeltaNetRowSplitKernel`
+4216 vs 3431 (+ 266 boundary) us.
+- HC mix prefill. Standalone (8192 x 256 Q8 x F16, F16 + tiled Q8 out, us,
+  2048 / 8192 tokens): HEAD 614 / 2426 (77 GB/s); GEMM alone (no epilogue)
+  211 / 868; GEMM + norm reads 346 / 1902. Raster group (row tiles per
+  token tile) at 8192: 1/2/4/8/16/28(rule)/32 = 11822/11702/6161/3470/
+  2185/2320/1661 us: the epilogue reads each token's 4 x 2048 norm row in
+  64-channel slices per row tile, so it is efficient only while all 32 row
+  tiles of a token tile are in flight; the L2-budget rule (28) left a
+  4-tile tail sweeping every token tile. Token tiles 64/32 at group 32 lost
+  (1914 / 2310). Kept: `StagedInputs` tiles (`Inputs(t0, r0)` +
+  `Finish(..., inputs)`) get `group_rows = rows` in `LaunchTileGemm`, and
+  `TiledGemm` issues group 0's input reads before the K loop and each next
+  group's before the current group's barriers (group 32: 1774 -> 1680 us).
+  `MixEpilogue` is the only such tile; outputs bit-identical (same
+  checksums). Result 614 -> 452 us (2048), 2426 -> 1677 us (8192), base
+  459 / 1633. 128 tokens 40 -> 45 us (one token tile, prefetch only).
+- WMMA prefill softmax: `expf` with device fast math but finite math off
+  keeps the denormal-range rescale (41 extra compare/subtract/select per
+  tile vs base's `__expf`). New `FastSoftmaxScale` (attention/online.hpp,
+  device only) for the selected WMMA kernel, whose weights are rounded to
+  F16. Output text equal to HEAD on every served prompt (incl. 7,732-token).
+- Rejected: GDN fused decode with q/k of all tokens staged in LDS once
+  (padded slices) and v/alpha/beta one token ahead (same arithmetic, VGPRs
+  116 -> 98): serialized serve trace R=2/3/4 28.9/33.2/38.9 -> 29.3/33.9/
+  39.3 us. The per-token global latency is not the R growth. Patch:
+  build/codex/q4b/rejected-gdn-lds-keys.patch. Note: `GdnDecodeFusedKernel`
+  instances for 6/7/8 tokens already use 151/178/197 VGPRs at HEAD (above
+  the 128 that keeps the fused grid resident).
+Measured with the GDN change still in (bit-identical, reverted after), H C C
+H after host preflight:
+| metric | HEAD | bundle |
+|---|---|---|
+| q4 pp8192 | 3588.7 / 3562.0 | 3679.4 / 3681.1 (+2.9 %) |
+| q4 pp2048 | 3541.0 / 3537.2 | 3622.0 / 3607.7 (+2.1 %) |
+| q4 tg128 | 58.87 / 58.94 | 58.99 / 58.95 (neutral) |
+| q4 MTP s1 10 prompts | 89.61 / 89.78 | 89.75 / 89.91 (+0.2 %, 1261/833 every run) |
+| fng pp8192 | 1862.9 / 1854.4 | 1884.9 / 1878.3 (+1.2 %) |
+| fng MTP s1 | 47.87 / 48.42 | 48.50 / 48.69 (+0.8 %, noisy) |
+| c03 pp8192 | 1550.1 / 1551.3 | 1555.3 / 1554.1 (+0.3 %) |
+| 27B pp8192 | 697.3 / 681.4 | 686.0 / 680.6 (inside the HEAD spread) |
+| 27B DFlash2 s1 | 28.68 / 28.53 | 28.62 / 28.56 (neutral) |
+Definition checks: MTP == AR (200 tokens short and code, 64 after a
+~2,400-token prompt; 27B code 1,100) q4, fng, c03, 27B DFlash2 all EQUAL;
+q4 AR repeat EQUAL; served greedy text of all 10 prompts (two 7,732-token)
+equal across both HEAD and both bundle runs for q4, fng, 27B (tool prompts
+differ only in random call ids, also HEAD vs HEAD). The LONG CLI check of
+`sc/correct.sh` prints empty output for both arms (also in q4pp): it checks
+nothing. Op tests 31/31 (verify_row_order, ggml_gemm_parity, attention incl.
+wmma prefill, qwen4exp hc_mix/gdn/attention/mtp/projection/...).
+Open: GDN prefill +14 % at 8K; HC mix decode +0.23 ms and GDN decode
++0.23 ms per R=4 verify; lm head Q6_K +0.20 ms; HalfPrefillGemmKernel and
+W8A8 blocked tile orders still outside `TileRaster` (not folded).

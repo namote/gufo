@@ -100,41 +100,56 @@ struct AttentionEpilogue : ProjectedTile<16, 256> {
 };
 
 struct MixEpilogue : ProjectedTile<16, 256> {
+  using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+  // One thread mixes four hidden channels of one token: 16 tokens x 64
+  // channels for the 256 threads of the HC mix launch.
+  static constexpr unsigned kThreads = 16 * 64 / 4;
   const __half* norm;
   float* out;
   __half* half;
   void* tiled;
   unsigned tokens, hidden;
-  __device__ void Finish(unsigned t0, unsigned r0, const float* values) const {
-    using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+  struct Streams {
+    Half4 n[4];
+  };
+  // The thread's four normed stream values, read ahead of the gates.
+  __device__ Streams Inputs(unsigned t0, unsigned r0) const {
+    Streams in{};
+    const unsigned i = threadIdx.x * 4, t = t0 + i / 64, h = r0 / 4 + i % 64;
+    if (t >= tokens || h >= hidden)
+      return in;
+    const auto* row = norm + std::size_t(t) * 4 * hidden + h;
+#pragma unroll
+    for (unsigned s = 0; s < 4; ++s)
+      __builtin_memcpy(&in.n[s], row + std::size_t(s) * hidden, sizeof(Half4));
+    return in;
+  }
+  __device__ void Finish(unsigned t0, unsigned r0, const float* values,
+                         const Streams& in) const {
     using Float4 = float __attribute__((ext_vector_type(4)));
-    for (unsigned i = threadIdx.x * 4; i < 16 * 64; i += blockDim.x * 4) {
-      const unsigned t = t0 + i / 64, col = i % 64, h = r0 / 4 + col;
-      if (t >= tokens || h >= hidden)
-        continue;
-      const auto* row = norm + std::size_t(t) * 4 * hidden + h;
-      Float4 v{};
+    const unsigned i = threadIdx.x * 4, t = t0 + i / 64, col = i % 64,
+                   h = r0 / 4 + col;
+    if (t >= tokens || h >= hidden)
+      return;
+    Float4 v{};
 #pragma unroll
-      for (unsigned s = 0; s < 4; ++s) {
-        Half4 n;
-        __builtin_memcpy(&n, row + std::size_t(s) * hidden, sizeof(n));
+    for (unsigned s = 0; s < 4; ++s)
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-          v[j] = __fmaf_rn(
-              n[j], SigmoidF(values[Index(i / 64, (col + j) * 4 + s)]), v[j]);
-      }
-      v *= .25F;
-      const auto at = std::size_t(t) * hidden + h;
-      if (out)
-        __builtin_memcpy(out + at, &v, sizeof(v));
-      if (half) {
-        const auto narrowed = __builtin_convertvector(v, Half4);
-        __builtin_memcpy(half + at, &narrowed, sizeof(narrowed));
-      }
-      if (tiled)
-        ::gufo::hip::StoreQ8Four(__builtin_bit_cast(float4, v), tiled, t, h,
-                                 hidden / 32);
+      for (unsigned j = 0; j < 4; ++j)
+        v[j] =
+            __fmaf_rn(in.n[s][j],
+                      SigmoidF(values[Index(i / 64, (col + j) * 4 + s)]), v[j]);
+    v *= .25F;
+    const auto at = std::size_t(t) * hidden + h;
+    if (out)
+      __builtin_memcpy(out + at, &v, sizeof(v));
+    if (half) {
+      const auto narrowed = __builtin_convertvector(v, Half4);
+      __builtin_memcpy(half + at, &narrowed, sizeof(narrowed));
     }
+    if (tiled)
+      ::gufo::hip::StoreQ8Four(__builtin_bit_cast(float4, v), tiled, t, h,
+                               hidden / 32);
   }
 };
 

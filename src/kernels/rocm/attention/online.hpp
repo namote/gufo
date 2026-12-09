@@ -14,6 +14,16 @@ GUFO_ATTENTION_INLINE float SoftmaxScale(float previous, float maximum) {
   return previous == -INFINITY ? 0.F : expf(previous - maximum);
 }
 
+#if defined(__HIPCC__)
+// SoftmaxScale on the hardware exp2, without expf's denormal-range rescale
+// (a compare, subtract and select per weight): scales below 2^-126 flush to
+// zero. For weights rounded to F16 afterwards.
+__device__ __forceinline__ float FastSoftmaxScale(float previous,
+                                                  float maximum) {
+  return previous == -INFINITY ? 0.F : __expf(previous - maximum);
+}
+#endif
+
 GUFO_ATTENTION_INLINE float SoftmaxUpdate(float score, float& maximum,
                                           float& denominator,
                                           float& correction) {

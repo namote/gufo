@@ -571,12 +571,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
       const float prev_max = running_max;
       const float next_max = fmaxf(prev_max, part_max);
-      const float prior_scale = SoftmaxScale(prev_max, next_max);
+      const float prior_scale = FastSoftmaxScale(prev_max, next_max);
       float part_sum = 0.0F;
       __half p[kPerLane];
 #pragma unroll
       for (std::uint32_t m = 0; m < kPerLane; ++m) {
-        const float w = SoftmaxScale(vals[m], next_max);
+        const float w = FastSoftmaxScale(vals[m], next_max);
         part_sum += w;
         p[m] = static_cast<__half>(w);
         if constexpr (!kVectorSoftmax)
