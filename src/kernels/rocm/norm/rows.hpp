@@ -32,13 +32,19 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
   float values[Cached ? Cached : 1];
   float energy = 0;
   if constexpr (Cached) {
+    // Issue every load before the first dependent FMA: a load and its FMA in
+    // one guarded step serialized the row's loads (Normalize<32> on a
+    // 5120-wide row took 11.7 us instead of about 3). Same FMA order.
 #pragma unroll
     for (unsigned j = 0; j < Cached; ++j) {
       const auto c = j * 256 + threadIdx.x;
-      if (c < width) {
+      if (c < width)
         values[j] = read(c);
+    }
+#pragma unroll
+    for (unsigned j = 0; j < Cached; ++j) {
+      if (j * 256 + threadIdx.x < width)
         energy = __fmaf_rn(values[j], values[j], energy);
-      }
     }
   } else {
     for (std::size_t c = threadIdx.x; c < width; c += blockDim.x) {
@@ -99,12 +105,29 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
       rows.bf16[row * width + c] = hip_bfloat16(v);
   };
   float* staged = (!Plain && (Q8 || signs)) ? scratch : nullptr;
+  // A cached row also loads its weights before the reduction, so their
+  // latency overlaps the inputs' instead of following the block sum.
+  float cached_weight[Cached ? Cached : 1];
+  if constexpr (Cached) {
+    if (weight) {
+#pragma unroll
+      for (unsigned j = 0; j < Cached; ++j) {
+        const auto c = j * 256 + threadIdx.x;
+        if (c < width)
+          cached_weight[j] = weight[c];
+      }
+    }
+  }
   NormalizeValues<Cached, false>(
       width, rows.epsilon, staged, waves, read,
       [&](std::size_t c, float raw, float unit) {
         if (!Plain && rows.sum)
           rows.sum[base + c] = raw;
-        const float v = weight ? __fmul_rn(unit, weight[c]) : unit;
+        // NormalizeValues stores cached element j at column j * 256 + tid.
+        float scale = 1.F;
+        if (weight)
+          scale = Cached ? cached_weight[(c - threadIdx.x) / 256] : weight[c];
+        const float v = weight ? __fmul_rn(unit, scale) : unit;
         if (staged)
           staged[c] = v;
         else

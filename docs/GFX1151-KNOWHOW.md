@@ -10146,3 +10146,60 @@ CLI (`--context 16384`, ~9K-token prompts) AR repeat and spec == AR for q4,
 fng, 27B and c03: all EQUAL. Op tests: `qwen_q4kxl_quant_ops_test`,
 `qwen_gpu_ops_test` pass. Output bits unchanged by construction; no
 tolerance changed.
+
+### Cached norm rows load before they reduce; narrow BF16 staged outputs one row per wave; Q5_K width-8 verify probes rejected (2026-12-10)
+Attribution (b7 serialized traces, 27B DFlash2 verify per cycle, HEAD
+0149b9c89): `norm::Normalize<32>` (Plain, 5120 wide) 11.7 us per launch vs
+base `BatchedRMSNormKernel` 3.6 us, same launch count (~128 per cycle), so
+the +1 ms was the kernel, not extra launches. Its cached loop did each
+guarded load and its FMA in one step, so a thread's 20 loads were
+serialized, and the weight was read only after the block sum.
+Kept (`build/codex/b8`, standalone wave32 bench `normbench.hip`, us per
+launch, back to back):
+- `NormalizeValues` cached path issues all loads, then the energy FMAs in
+  the same j order; `Normalize` preloads its cached weights before the
+  reduction. Bits unchanged. 8 x 5120 6.58 -> 3.98, 1 x 5120 6.51 -> 3.87,
+  4 x 4096 5.56 -> 3.39, 1 x 2048 3.98 -> 3.33, 8 x 2048 4.04 -> 3.15.
+  VGPR 140 (Cached 32), no scratch. Every model's decode norms use it.
+- `StagedBf16` templated on rows per wave: outputs with fewer than 32
+  48-row tiles (gfx1151 40 CUs) run one row per wave (three times the
+  blocks). Rows equal the 3-row bits (`bf16bench.hip` memcmp 0;
+  `qwen_gpu_ops_test` 8 x 1024 x 5120 vs RowDots). m 1024, k 5120, 16
+  tokens 106 -> 93 us, 9 tokens 114 -> 94 us (2-row 97/113). The wide
+  25600 -> 5120 fc keeps 3 rows (1-row 1462 vs 1187 us).
+Rejected (Q5_K width-8 grouped verify, standalone `q5bench.hip`, every
+candidate bit-equal to production; us, prod per shape m x k: 5120x17408
+330, 5120x6144 123, 6144x5120 136, 10240x5120 198, 17408x5120 326,
+34816x5120 630, 72-81 % of 240 GB/s):
+- Probes: no FMAs 318/120/109/172/289/570 (memory pattern bound); weights
+  cache-resident 161/65/67/95/160/313; weight stream only (no staging, no
+  barriers) 315 (32-row blocks) / 283 (64-row blocks) at 5120x17408. The
+  strip loads alone reach only 80-90 % of DRAM.
+- Next-group raw prefetch: 256 VGPR with spills, +30 %; at the odd step
+  +76 %; 16 waves x 2 rows +10 %, with prefetch +34 %; half the rows
+  prefetched at the odd step (234 VGPR, 3 waves/SIMD) -2.5/+3.6/-3.7/
+  +2.4/-4.3/-5.4 % (about -0.9 ms per DFlash2 cycle, mixed per shape, not
+  adopted); 4-wave blocks +1..+25 %; barrier-free direct input loads
+  (x hoisted to 128 VGPR, spills) +46..+98 %.
+Not attempted: GDN prefill window structure (item B, no standalone bench for
+the fused Qwen4 instance in this round); padding 5-7 verify rows to 8
+(kernel is memory bound: no-FMA probe within 3-10 %).
+Served and bench, H C C H with host preflight before every run (HEAD
+0149b9c89 binary vs bundle, `b8/speed.log`):
+| metric | HEAD | bundle |
+|---|---|---|
+| 27B DFlash2 s1 10 prompts | 30.20 / 30.01 | 30.36 / 30.31 (+0.8 %; 1020/2052 every run) |
+| 27B DFlash2 tg128 (-p 16) | 24.27 / 24.23 | 24.46 / 24.46 (+0.9 %) |
+| 27B tg128 | 12.65 / 12.65 | 12.78 / 12.78 (+1.0 %) |
+| 27B pp2048 / pp8192 | 720.9 / 705.4, 696.4 / 684.8 | 712.3 / 707.0, 689.8 / 687.1 (inside the HEAD spread; prefill rows take the uncached path) |
+| q4 MTP s1 | 91.99 / 91.99 | 92.38 / 92.31 (+0.4 %) |
+| q4 tg128 / pp2048 / pp8192 | 58.97 / 58.94, 3571.8 / 3590.6, 3655.4 / 3668.4 | 59.01 / 59.01, 3584.1 / 3588.9, 3659.3 / 3663.5 (neutral) |
+| fng MTP s1 (H C) | 53.22 | 53.16 (noise) |
+| c03 MTP s1 (H C) | 57.33 | 57.08 (-0.4 %, c03's known bimodal host noise) |
+Output bits unchanged by construction; no tolerance changed.
+Definition checks (bundle, `b8/correct.log`): 27B DFlash2 == AR (200,
+1,100, 64 after ~2,400 tokens), q4/fng/c03 MTP == AR, q4 AR repeat, long
+CLI (`--context 16384`) AR repeat and spec == AR for q4, fng, 27B, c03: all
+EQUAL; every AR text equals the HEAD run's (b7). Op tests
+`qwen_gpu_ops_test`, `qwen_q4kxl_quant_ops_test`, `qwen_l1_norm_module_test`,
+`verify_row_order_test`, `qwen4exp.qwen4_ops`, `qwen4exp.glue_ops` pass.

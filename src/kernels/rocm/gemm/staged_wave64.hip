@@ -6,11 +6,12 @@
 
 namespace gufo::hip::gemm {
 namespace {
-constexpr unsigned WavesPerBlock = 16, Batch = 16, RowsPerWave = 3;
+constexpr unsigned WavesPerBlock = 16, Batch = 16;
 // Sixteen tokens share a cached BF16 weight vector while FP32 inputs for
 // neighboring output rows are staged in LDS. The last group may be partial:
 // its missing token rows stage zeros and store nothing, and every live row
 // keeps the full group's order.
+template<unsigned RowsPerWave>
 __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
     const hip_bfloat16* __restrict__ A, const float* __restrict__ X,
     float* __restrict__ Y, std::size_t M, std::size_t K, std::size_t tokens) {
@@ -95,17 +96,32 @@ __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
 }
 }  // namespace
 
+// Three rows per wave share each staged input read. An output narrower
+// than 32 such 48-row tiles leaves CUs idle (m 1024, k 5120: 22 blocks on
+// 40 CUs); one row per wave gives it three times the blocks (16 tokens 106
+// -> 93 us, KNOWHOW). Each row keeps the same order in both.
+// gfx1151 occupancy threshold (40 CUs).
+constexpr std::size_t kWideTiles = 32;
+constexpr unsigned kWideRowsPerWave = 3;
+
 std::size_t StagedBf16Tiles(std::size_t m) {
-  constexpr std::size_t rows = WavesPerBlock * RowsPerWave;
+  constexpr std::size_t rows = WavesPerBlock * kWideRowsPerWave;
   return (m + rows - 1) / rows;
 }
 
 void StageBf16(const hip_bfloat16* w, const float* x, float* y,
                std::size_t tokens, std::size_t m, std::size_t k,
                hipStream_t stream) {
-  constexpr unsigned rows = WavesPerBlock * RowsPerWave;
   const auto groups = static_cast<unsigned>((tokens + Batch - 1) / Batch);
-  StagedBf16<<<dim3(groups, (m + rows - 1) / rows), WavesPerBlock * 32, 0,
-               stream>>>(w, x, y, m, k, tokens);
+  const auto launch = [&]<unsigned RowsPerWave>() {
+    constexpr unsigned rows = WavesPerBlock * RowsPerWave;
+    StagedBf16<RowsPerWave>
+        <<<dim3(groups, (m + rows - 1) / rows), WavesPerBlock * 32, 0,
+            stream>>>(w, x, y, m, k, tokens);
+  };
+  if (StagedBf16Tiles(m) >= kWideTiles)
+    launch.template operator()<kWideRowsPerWave>();
+  else
+    launch.template operator()<1>();
 }
 }  // namespace gufo::hip::gemm

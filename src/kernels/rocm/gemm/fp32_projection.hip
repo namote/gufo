@@ -9,7 +9,8 @@
 namespace gufo::hip::gemm {
 void StageBf16(const hip_bfloat16*, const float*, float*, std::size_t,
                std::size_t, std::size_t, hipStream_t);
-// Output-row tiles (blocks per token group) of the staged kernel.
+// 48-row output tiles of the staged kernel (its wide instance); narrow
+// outputs launch one-row-per-wave blocks, three per tile.
 std::size_t StagedBf16Tiles(std::size_t m);
 void ProjectFp32(core::GgmlType type, const void* w, const float* x, float* y,
                  std::size_t tokens, std::size_t m, std::size_t k,
