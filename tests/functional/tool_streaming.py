@@ -179,7 +179,11 @@ def check_tool_streaming(client, model, checks, chat_result):
             assert len(result["arguments"]) == 1, result
             assert json.loads(result["arguments"][0]) == EXPECTED, result
             assert not result["content"].strip(), result
-            assert bool(result["reasoning"].strip()) == thinking, result
+            # Thinking off must not reason. Thinking on may still answer
+            # directly: the Qwen4 card states the model can judge a task
+            # simple enough to skip thinking at any effort above off.
+            if not thinking:
+                assert not result["reasoning"].strip(), result
             assert len(result["fragments"]) > 3, ("tool arguments were buffered", result)
             assert result["fragments"][0]["ms"] < result["fragments"][-1]["ms"] < result["terminal_ms"], result
 
