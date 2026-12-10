@@ -61,20 +61,24 @@ inline bool SupportsDualHalfGate(core::GgmlType gate, core::GgmlType up,
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 namespace gufo::hip {
-/// UnquantizedF16Gemm's split rule: fewer than kF16SplitMaxBlocks / 2 output
-/// tiles of kF16SplitTile squared split K into at most kF16SplitMaxBlocks
-/// blocks in all, so their partial sums fit kF16SplitPartialFloats.
-inline constexpr std::size_t kF16SplitMaxBlocks = 80, kF16SplitTile = 64;
-inline constexpr std::size_t kF16SplitPartialFloats =
-    kF16SplitMaxBlocks * kF16SplitTile * kF16SplitTile;
-/// Only passes of at most this many rows (two 64-row token tiles) split K:
-/// a row's projection depends on whether its pass is this short, so a pass
-/// that must keep a longer pass's row arithmetic keeps more rows.
-inline constexpr std::size_t kF16SplitMaxRows = 2 * 64;
+/// Plain F16 projections of deep K (k >= kF16DeepK, k % 16 == 0) sum K in
+/// slices of kF16SliceK, set by k alone: each slice accumulates from zero
+/// and the slices add in slice order, whether one block walks all of K or
+/// a split launch gives each slice its own block. A row's bits therefore
+/// depend on neither the pass's row count nor the split.
+inline constexpr std::size_t kF16DeepK = 64 * 64, kF16SliceK = 640;
+constexpr std::size_t F16Slices(std::size_t k) {
+  return k >= kF16DeepK && k % 16 == 0 ? (k + kF16SliceK - 1) / kF16SliceK : 1;
+}
+/// Split rule (speed only): passes of at most kF16SplitMaxRows rows with
+/// fewer than kF16SplitMaxTiles output tiles of kF16SplitTile squared run
+/// one block per slice when the slice partials fit kF16SplitPartialFloats.
+inline constexpr std::size_t kF16SplitMaxRows = 2 * 64, kF16SplitTile = 64,
+                             kF16SplitMaxTiles = 40;
+inline constexpr std::size_t kF16SplitPartialFloats = std::size_t{1} << 20;
 /// Deep-K, few-tile shapes split K over `split_partials`
 /// (kF16SplitPartialFloats, private to the stream) and add the slices in
-/// slice order, so a call's bits never depend on block scheduling. Without
-/// that scratch the unsplit kernel runs.
+/// slice order. Without that scratch the unsplit kernel runs, same bits.
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
                         std::size_t rows, std::size_t m, std::size_t k,
                         hipStream_t stream, float* split_partials,

@@ -10421,6 +10421,8 @@ Kept (committed):
   fused, and the GDN unfused fallback uses it in place of `ProjectFp32`.
 - `kF16SplitMaxRows` (128) names the split rule; the AR last-layer tail keeps
   more than that (`kTailRows` 129), so tail and full pass share the route.
+  (Superseded 2026-12-11: the split no longer depends on rows; `kTailRows`
+  is back to 96.)
 - `ScoreFrame` fills `embed`.
 - Checks (fix build): op tests gdn_ops, moe_epilogue_ops, hc_mix_ops,
   blaslt_ops, gdn_stable_route_quality, launcher_checks_ops, mtp_ops,
@@ -10572,3 +10574,97 @@ Open:
   unsplit give the same bits for any rows.
 - fng full session test: "image prefill requires its encoder and four
   image tokens" (fng has no vision encoder; test harness).
+
+### Deep-K F16 split made row-count free; MTP cohort split and LoRA plan base measured (2026-12-11)
+
+Base for comparison: HEAD 1e014600f (`build/merge/split/gufo`). Evidence:
+`build/batchfix3/` (speed-fin, speed-fng2, final.txt, fin-*.log).
+
+Kept (committed):
+- Deep-K F16 split (`UnquantizedF16Gemm`, K >= 4096): the slice is 640 K
+  (40 K16 steps) set by `k` alone (`F16Slices`), and the unsplit Plain
+  kernel keeps a per-slice accumulator added to the total at each slice
+  boundary (`slice_steps` argument, `contract(off) reassociate(off)`), as
+  does `SumSplitPartials`. Split and unsplit give the same bits for any
+  row count. The simpler alternative, dropping the split, costs the
+  decode-sized passes the split was added for (z 8-16 on <= 128 rows);
+  the old rule (z = k / (8 * clamp(rows,16,64))) changed bits with rows.
+  `blaslt_ops` checks k 10240 and 4176 (short last slice, K16 tail) over
+  rows {1,7,13,16,17,64,65,128,192}: split == unsplit == the 192-row run.
+  The vision encoder's F16 GEMMs with K >= 4096 change numerics with it.
+  Cost: about +32 VGPR in the Plain 128x64 kernel.
+- Speed, ABBA HEAD / cand / cand / HEAD after preflight (`bench -r 3`):
+
+| model | test | HEAD | cand | mean delta |
+| --- | --- | --- | --- | --- |
+| q4 | pp128 | 1326.5 / 1328.2 | 1329.2 / 1325.4 | 0.0 % |
+| q4 | pp300 | 2046.5 / 2048.8 | 2040.8 / 2026.3 | -0.6 % |
+| q4 | pp2048 | 3621.3 / 3571.1 | 3584.8 / 3573.0 | -0.3 % |
+| q4 | pp8192 | 3677.8 / 3646.4 | 3652.2 / 3651.1 | -0.3 % |
+| fng | pp128 | 611.7 / 613.2 | 612.0 / 613.1 | 0.0 % |
+| fng | pp300 | 955.8 / 950.8 | 955.1 / 948.6 | -0.2 % |
+| fng | pp2048 | 1818.6 / 1804.2 | 1762.8 / 1801.3 | -1.6 % (one run) |
+| fng | pp8192 | 1874.9 / 1865.3 | 1863.3 / 1862.8 | -0.4 % |
+| c03 | pp128 | 532.1 / 529.7 | 533.5 / 531.3 | +0.2 % |
+| c03 | pp300 | 852.3 / 846.0 | 854.5 / 847.5 | +0.2 % |
+| c03 | pp2048 | 1490.3 / 1481.7 | 1485.6 / 1479.9 | -0.2 % |
+| c03 | pp8192 | 1558.8 / 1551.9 | 1554.7 / 1553.2 | -0.1 % |
+| q27 | pp128 | 427.1 / 424.8 | 426.5 / 425.5 | 0.0 % |
+| q27 | pp300 | 393.1 / 391.0 | 391.8 / 392.1 | 0.0 % |
+| q27 | pp2048 | 719.1 / 710.9 | 714.1 / 712.4 | -0.2 % |
+| q27 | pp8192 | 687.9 / 675.6 | 681.1 / 679.9 | -0.2 % |
+
+  The host drifts down through the window (HEAD first > HEAD last in
+  every row); deltas are inside it. The fng pp2048 outlier re-run
+  C/H/H/C/C/H: cand 1829.8 / 1815.9 / 1817.1, HEAD 1825.1 / 1819.5 /
+  1812.9 (pp2048 +0.1 %); pp8192 cand 1889.6 / 1876.4 / 1868.7, HEAD
+  1882.6 / 1875.5 / 1866.5 (+0.2 %). Decision: adopted, no measured loss.
+- LoRA model test: a body adapter's change is measured from the adapted
+  plan at scale 0 (`gpu_hooked`; each term adds exactly 0), not from the
+  production plan. An adapter session runs the plain GEMM plus the
+  standalone add-term (ARCHITECTURE section 5), which is not bit-equal to
+  the fused production kernels (KL 1.9e-4 on q4 row 0 here; base build
+  0). Judging against the production plan mixed that plan gap into every
+  adapter's effect: the earlier q4 run (batchfix2/loramodel-cand.log) failed attn_q, attn_v, attn_output, attn_qkv,
+  attn_gate, ssm_out (cos down to -0.27). With the same-plan base two
+  remain: blk.39 attn_q (KL adapted 8e-5 against the bound 7.4e-5; base
+  build 7e-5) and attn_k (scale projection 0.688 against 0.75, direction
+  judged loosely; base build 0.925). Open, criteria not relaxed.
+
+Measured, not kept:
+- MTP batched cohorts split to <= 8 rows (as ForwardBatch's verify split,
+  with the compact MTP tail deleted): removes the ~1-ulp draft K/V row
+  differences in the batched snapshot, but served MTP at 4 concurrent
+  clients (conc.py, 6720 tokens) drops q4 144.7 / 143.8 -> 129.4 / 129.1
+  tok/s (-10.4 %) and c03 82.4 / 81.5 -> 73.9 / 73.7 (-9.9 %). Saved as
+  `build/batchfix3/mtp-cohort-split.patch`; needs approval for the loss.
+- All MTP sessions through the one-session `MtpForward` (no batched MTP):
+  q4 `--batch-only` passes everything including "batched snapshot state",
+  at 126.5 / 126.6 tok/s against 128.7 / 128.6 for the 8-row split (-1.7 %
+  on top of it). Not kept.
+- Routed F16 epilogue (1eb934448, whole-word LDS staging): `git bisect`
+  over 1700ab736..1e014600f on "LoRA base row 0" named it first bad, but
+  restoring the scalar staging in the current tree gives 0.1025 against
+  0.1026, and the kernel's lane pairing (lane ^ 1 holds col + 1, same
+  rows) reproduces the scalar stores. The bisect metric moves 0.071-0.096
+  across unrelated commits; the q4 production-plan drift (base row 0
+  0.0852 -> 0.1026, KL 3e-5 -> 3.2e-4, deterministic over 3 runs each) is
+  route noise accumulated over several commits, not one precision bug.
+
+Open:
+- q4/fng `--batch-only` C4 cycle 1: passes on the current code (the old
+  failures predate the 1e014600f binary). "batched snapshot state
+  differs: 0" remains: deterministic (graphs off, device sync per pass
+  change nothing); the differing bytes are MTP draft state only (draft K/V
+  rows, indexer tail rows, draft residual), from the batched MTP pass's
+  multi-row arithmetic against the one-session pass (see above).
+- q4 and c03 session test "prefill chunking changed logits: length=136
+  boundary=94" and q4 cache-concurrency `GAMMA.` vs `GAMMA` (chunks of 512
+  against one 1564-row pass), legacy-tool-cancel and
+  thinking-tool-cancel-disk third turns: still fail with the F16 split
+  row-count free, so another row-count dependent route causes them
+  (candidates: hipBLASLt row bands in prepared_gemm). Not resolved.
+- kernel_resources_test: 11 over budget on HEAD too (same list); the
+  HalfPrefillGemmKernel allowance names a kernel that no longer exists.
+- fng session test image case needs an encoder fng lacks (harness).
+

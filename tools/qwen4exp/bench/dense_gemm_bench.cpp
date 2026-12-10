@@ -2,7 +2,8 @@
 // (diagnostic): the Q8_0 2560 x 6144 output projection, the 2560 x 640
 // shared-expert down projection, the fused SSM projection (16384 x 2560 with
 // its convolution), the stacked attention projection (13312 x 2560 with norms
-// and RoPE), and the F16 router (513 x 2560) and recurrent gates (96 x 2560).
+// and RoPE), the F16 router (513 x 2560), recurrent gates (96 x 2560) and
+// HC down (320 x 10240).
 //
 // dense_gemm_bench [tokens] [reps]
 //
@@ -236,9 +237,15 @@ int main(int argc, char** argv) try {
     CheckHip(hipFree(y), "hipFree");
   }
 
-  // F16 router and recurrent gates (unquantized weights).
-  for (const std::size_t m : {std::size_t{513}, std::size_t{96}}) {
-    constexpr std::size_t k = 2560;
+  // F16 router, recurrent gates and the deep-K HC down (unquantized
+  // weights).
+  struct F16Shape {
+    std::size_t m, k;
+    const char* name;
+  };
+  for (const auto& [m, k, name] : {F16Shape{513, 2560, "route"},
+                                   F16Shape{96, 2560, "gates"},
+                                   F16Shape{320, 10240, "hcdown"}}) {
     auto* w = Upload(Activations(m * k, 51U));
     auto* x = Upload(Activations(tokens * k, 52U));
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
@@ -249,7 +256,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("UnquantizedF16Gemm");
         },
         reps);
-    report(m == 513 ? "route" : "gates", ms, 2.0 * tokens * m * k,
+    report(name, ms, 2.0 * tokens * m * k,
            Hash(y, tokens * m * sizeof(float)));
     CheckHip(hipFree(w), "hipFree");
     CheckHip(hipFree(x), "hipFree");

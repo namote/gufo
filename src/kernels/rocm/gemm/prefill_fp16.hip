@@ -162,8 +162,10 @@ __global__ void SumSplitPartials(const float* __restrict__ partials,
   if (i >= n)
     return;
   float sum = partials[i];
-  for (unsigned z = 1; z < slices; ++z)
-    sum = __fadd_rn(sum, partials[z * n + i]);
+  for (unsigned z = 1; z < slices; ++z) {
+#pragma clang fp contract(off) reassociate(off)
+    sum = sum + partials[z * n + i];
+  }
   y[i] = sum;
 }
 }  // namespace
@@ -179,24 +181,26 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
       !std::in_range<int>(m) || !std::in_range<int>(k))
     return false;
   using enum HalfEpilogue;
+  const std::size_t slices = F16Slices(k);
+  const int slice_steps = slices > 1 ? int(kF16SliceK / 16) : 0;
   const auto launch = [&]<int BM, int BN, int WN, bool Whole,
                           HalfEpilogue Epilogue = kStore>(dim3 grid) {
     HalfPrefillGemmKernel<BM, BN, 4, WN, core::GgmlType::kF16, Epilogue, Whole>
         <<<grid, 4 * WN * 32, 0, stream>>>(
             w, reinterpret_cast<const short*>(x),
             Epilogue == kSplitKStore ? split_partials : y, rows, m, k, nullptr,
-            nullptr, nullptr, 3, input_stride, output_stride);
+            nullptr, nullptr, 3, input_stride, output_stride, slice_steps);
   };
   const dim3 grid((rows + 63) / 64, (m + 127) / 128);
   const bool skinny = rows <= 16, aligned = k % 16 == 0;
-  dim3 split_grid(grid.x, (m + kF16SplitTile - 1) / kF16SplitTile);
-  const auto tiles = std::size_t(split_grid.x) * split_grid.y;
+  const dim3 split_grid(grid.x, (m + kF16SplitTile - 1) / kF16SplitTile,
+                        slices);
   // Only deep K pays for the slice partials and their sum (KNOWHOW 11h).
-  if (split_partials && aligned && k >= 64 * 64 && output_stride == m &&
-      rows <= kF16SplitMaxRows && tiles < kF16SplitMaxBlocks / 2)
-    split_grid.z = std::min(kF16SplitMaxBlocks / tiles,
-                            k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
-  const bool split = split_grid.z > 1;
+  const bool split = split_partials && slices > 1 && output_stride == m &&
+                     rows <= kF16SplitMaxRows &&
+                     std::size_t(split_grid.x) * split_grid.y <
+                         kF16SplitMaxTiles &&
+                     slices * rows * m <= kF16SplitPartialFloats;
   if (!split && aligned)
     launch.template operator()<128, 64, 2, true>(grid);
   else if (!split)
@@ -208,8 +212,8 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
   else
     launch.template operator()<64, 64, 2, true, kSplitKStore>(split_grid);
   const std::size_t n = rows * m;
-  SumSplitPartials<<<(n + 255) / 256, 256, 0, stream>>>(split_partials, y,
-                                                        split_grid.z, n);
+  SumSplitPartials<<<(n + 255) / 256, 256, 0, stream>>>(
+      split_partials, y, unsigned(slices), n);
   return hipGetLastError() == hipSuccess;
 }
 

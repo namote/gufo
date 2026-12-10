@@ -748,6 +748,30 @@ int main(int argc, char** argv) {
     auto session = model->CreateSession(mode, context, &error);
     Require(session != nullptr, error);
     const auto gpu_base = GpuRows(*session, prompt, forced);
+    // A session with body adapters runs the adapted layers on the plain GEMM
+    // plus the standalone add-term (ARCHITECTURE.md section 5), whose
+    // arithmetic need not match the fused production kernels bit for bit.
+    // A body adapter's change is therefore measured from the same plan at
+    // scale 0 (each term adds exactly 0); head-only adapters keep the
+    // production plan.
+    Rows gpu_hooked = gpu_base;
+    for (const auto& t : targets)
+      if (t.field != nullptr) {
+        session->ConfigureLora(
+            std::make_shared<const gufo::adapt::SessionLoras>(
+                model->Loras()->Select(
+                    std::vector<gufo::adapt::LoraChoice>{{t.name, 0.0F}})));
+        gpu_hooked = GpuRows(*session, prompt, forced);
+        session->ConfigureLora(nullptr);
+        break;
+      }
+    const auto base_for = [&](const Target& t) -> const Rows& {
+      return t.field != nullptr ? gpu_hooked : gpu_base;
+    };
+    std::printf(
+        "     adapted plan at scale 0, row 0: KL to the production "
+        "plan %.2e\n",
+        SoftmaxKl(gpu_base[0], gpu_hooked[0]));
     // --no-reference: the scalar F32 reference of a large EXL3 model runs
     // for hours; the GPU-only checks below still run.
     if (args.no_reference) {
@@ -804,8 +828,9 @@ int main(int argc, char** argv) {
         // still exist (DeltaMatches).
         const bool unjudged_ok = t.name.starts_with("indexer.") ||
                                  t.name == "ssm_alpha" || t.name == "ssm_beta";
-        Expect(DeltaMatches(t.name, gpu_base, gpu, ref_base, ref, unjudged_ok),
-               "merged-weight match: " + t.name + " (" + t.tensor + ")");
+        Expect(
+            DeltaMatches(t.name, base_for(t), gpu, ref_base, ref, unjudged_ok),
+            "merged-weight match: " + t.name + " (" + t.tensor + ")");
       }
 
       // Stacking: the first two targets on one session.
@@ -819,7 +844,8 @@ int main(int argc, char** argv) {
         Field(merged, x) = Merge(Field(*weights, x), x.pair, 1.0F, storage);
         Field(merged, y) = Merge(Field(merged, y), y.pair, 1.0F, storage);
         const auto ref = ReferenceRows(merged, ngram.get(), prompt, forced);
-        Expect(DeltaMatches("stacked", gpu_base, gpu, ref_base, ref),
+        Expect(DeltaMatches("stacked", x.field ? base_for(x) : base_for(y), gpu,
+                            ref_base, ref),
                "stacked " + x.name + " + " + y.name);
       }
     }
@@ -838,7 +864,7 @@ int main(int argc, char** argv) {
       // saturating decay gate (ssm_alpha) are logged, not judged.
       const bool advisory =
           t.name.starts_with("indexer.") || t.name == "ssm_alpha";
-      Expect(ScaleLinear(t.name, gpu_base, at_one, at_two, advisory),
+      Expect(ScaleLinear(t.name, base_for(t), at_one, at_two, advisory),
              "run-time scale 2 doubles the change: " + t.name);
     }
 

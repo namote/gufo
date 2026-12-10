@@ -156,7 +156,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
     const float* __restrict__ gate, const void* __restrict__ up = nullptr,
     const std::int32_t* __restrict__ row_exponents = nullptr,
     unsigned group_shift = 3, std::size_t input_stride = 0,
-    std::size_t output_stride = 0) {
+    std::size_t output_stride = 0, int slice_steps = 0) {
   constexpr bool Trellis = TrellisBits > 0;
   constexpr bool Plain = !Trellis && Type == core::GgmlType::kF16;
   constexpr bool FullTile = Complete && !Plain, WholeK16 = !Plain || Complete;
@@ -253,14 +253,25 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   int ksteps = WholeK16 ? k / KS : 1 + (k - 1) / KS;
   int first_k = 0;
   if constexpr (SplitK) {
-    // Divide complete stages evenly, leaving any K16 tail in the final slice.
-    const unsigned stages = 1 + (ksteps - 1) / BK;
-    const unsigned slice = stages / gridDim.z, extra = stages % gridDim.z;
-    first_k = (blockIdx.z * slice + min(blockIdx.z, extra)) * BK;
-    ksteps = min(ksteps, first_k + int(slice + (blockIdx.z < extra)) * BK);
+    // One K slice of slice_steps K16 steps per blockIdx.z.
+    first_k = int(blockIdx.z) * slice_steps;
+    ksteps = min(ksteps, first_k + slice_steps);
   }
 
   Fragment acc[WRS][WTS] = {};
+  // Plain F16 sums K in slices of slice_steps K16 steps (0: one slice):
+  // each slice accumulates from zero and joins the running total at its end,
+  // in slice order. -0 + x == x for every x, so the first slice's sum passes
+  // unchanged, and a split launch (one slice per block, added in order by
+  // the caller) gives the same bits as one block over all of K.
+  [[maybe_unused]] Fragment total[Plain ? WRS : 1][Plain ? WTS : 1];
+  if constexpr (Plain) {
+#pragma unroll
+    for (int i = 0; i < WRS; ++i)
+#pragma unroll
+      for (int j = 0; j < WTS; ++j)
+        total[i][j] = Fragment(-0.F);
+  }
 
   // Hoisted 64-bit row bases, clamped so an out-of-range row reads row m-1 and
   // is masked out at the store instead of branching in the K loop.
@@ -624,7 +635,27 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       // WMMA without changing the per-output K16 accumulation order.
       __builtin_amdgcn_iglp_opt(0);
     }
+    if constexpr (Plain) {
+      const int next = ks0 + BK;
+      if (next >= ksteps || (slice_steps && next % slice_steps == 0)) {
+#pragma unroll
+        for (int i = 0; i < WRS; ++i)
+#pragma unroll
+          for (int j = 0; j < WTS; ++j) {
+#pragma clang fp contract(off) reassociate(off)
+            total[i][j] = total[i][j] + acc[i][j];
+            acc[i][j] = Fragment(0.F);
+          }
+      }
+    }
     __syncthreads();
+  }
+  if constexpr (Plain) {
+#pragma unroll
+    for (int i = 0; i < WRS; ++i)
+#pragma unroll
+      for (int j = 0; j < WTS; ++j)
+        acc[i][j] = total[i][j];
   }
 
   // Orient WMMA output as [token][row] for coalesced direct stores. IQ3_S
