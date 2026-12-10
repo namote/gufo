@@ -2,6 +2,7 @@
 // per-layer body, speculative commit and rollback, and output-head replay.
 
 #include "src/families/decoder/trunk_plan.hpp"
+#include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 #include "src/models/qwen4exp/runtime/target_plan.hpp"
 
@@ -360,9 +361,12 @@ struct Executor::TrunkCall : TargetOperands {
             : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and the checkpoint frontier consume the final layer's residual.
-    // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
-    const auto needed =
-        std::max({96U, n_logits, checkpoint ? n - checkpoint->tokens + 1 : 0U});
+    // Keep aligned tiles and enough rows to retain the wide arithmetic: at
+    // least 96 (the wide mixer) and more than a deep-K F16 split takes.
+    constexpr auto kTailRows =
+        std::max<unsigned>(96U, hip::kF16SplitMaxRows + 1);
+    const auto needed = std::max(
+        {kTailRows, n_logits, checkpoint ? n - checkpoint->tokens + 1 : 0U});
     // An all-rows observer reads every row of the last layer too.
     const auto skipped = prefill_phase && !session.mtp_enabled_ && !every_row &&
                                  il + 1 == c.num_layers && n > needed

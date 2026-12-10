@@ -193,7 +193,7 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* y,
   const auto tiles = std::size_t(split_grid.x) * split_grid.y;
   // Only deep K pays for the slice partials and their sum (KNOWHOW 11h).
   if (split_partials && aligned && k >= 64 * 64 && output_stride == m &&
-      grid.x <= 2 && tiles < kF16SplitMaxBlocks / 2)
+      rows <= kF16SplitMaxRows && tiles < kF16SplitMaxBlocks / 2)
     split_grid.z = std::min(kF16SplitMaxBlocks / tiles,
                             k / (8 * std::clamp<std::size_t>(rows, 16, 64)));
   const bool split = split_grid.z > 1;

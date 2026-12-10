@@ -1501,6 +1501,13 @@ private:
            PrefillCheckpoint* checkpoint = nullptr);
   struct GdnRun;
   void PrepareGdnPlans();
+  /// Alpha/beta rows of independent decode rows projected apart from their
+  /// recurrence (a packed batch): each row in the arithmetic of the layer's
+  /// one-session decode, which folds them into the recurrence when its plan
+  /// fuses them (ProjectDot's order) and projects them densely otherwise.
+  bool AlphaBetaRows(const DeviceLayer& l, const float* x, float* out,
+                     std::uint32_t rows, std::string* error,
+                     ConvertedRows mixed);
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                        const float* x, float* out, std::uint32_t n_tokens,
                        bool speculative, std::string* error_msg,

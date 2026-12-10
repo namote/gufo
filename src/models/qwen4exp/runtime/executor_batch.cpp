@@ -296,6 +296,9 @@ struct Executor::BatchCall {
   bool Project() {
     return e.DenseBatchImpl(l.*W, e.s_.mixed, e.s_.*Y, rows, error, mixed);
   }
+  bool AlphaBeta() {
+    return e.AlphaBetaRows(l, e.s_.mixed, e.s_.alpha_beta, rows, error, mixed);
+  }
   template<auto W, auto Y>
   bool ProjectHooked() {
     return e.DenseBatch(l.*W, e.s_.mixed, e.s_.*Y, rows, error, mixed);
@@ -503,24 +506,21 @@ void Executor::PrepareBatchPlans() {
                            BindTermWeight(l.ssm_alpha_beta)};
       plans.query_stride = 2 * c.AttentionQDim() + 2 * c.AttentionKvDim();
       plans.inputs_layout = BindRecurrentInputs(l);
-      bind(
-          route::kRecurrentInputs, packed, l.ssm_qkv.has_descriptor(),
-          terms & (route::kSsmInputTerms | route::kAlphaTerms), {"gdn"},
-          {{"packed",
-            FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>},
-           {"grouped", FamilyKernel<&B::GroupGdn>},
-           {"first",
-            FamilyKernel<&B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>},
-           {"second",
-            FamilyKernel<&B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>},
-           {"alpha_beta", FamilyKernel<&B::Project<&DeviceLayer::ssm_alpha_beta,
-                                                   &Scratch::alpha_beta>>},
-           {"terms", packed ? FamilyKernel<&B::GdnTerms<true>>
-                            : FamilyKernel<&B::GdnTerms<false>>},
-           {"recurrence", FamilyKernel<&B::Recurrence>},
-           {"output",
-            FamilyKernel<
-                &B::ProjectOutput<&DeviceLayer::ssm_out, &Scratch::gdn_out>>}});
+      bind(route::kRecurrentInputs, packed, l.ssm_qkv.has_descriptor(),
+           terms & (route::kSsmInputTerms | route::kAlphaTerms), {"gdn"},
+           {{"packed",
+             FamilyKernel<&B::Project<&DeviceLayer::ssm_in, &Scratch::qkvz>>},
+            {"grouped", FamilyKernel<&B::GroupGdn>},
+            {"first",
+             FamilyKernel<&B::Project<&DeviceLayer::ssm_qkv, &Scratch::qkv>>},
+            {"second",
+             FamilyKernel<&B::Project<&DeviceLayer::ssm_gate, &Scratch::z>>},
+            {"alpha_beta", FamilyKernel<&B::AlphaBeta>},
+            {"terms", packed ? FamilyKernel<&B::GdnTerms<true>>
+                             : FamilyKernel<&B::GdnTerms<false>>},
+            {"recurrence", FamilyKernel<&B::Recurrence>},
+            {"output", FamilyKernel<&B::ProjectOutput<&DeviceLayer::ssm_out,
+                                                      &Scratch::gdn_out>>}});
     };
     mixer.Select(attention, recurrent);
     const KernelTable moe_kernels{

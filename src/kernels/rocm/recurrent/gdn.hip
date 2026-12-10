@@ -970,10 +970,10 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   const bool fused_projection =
       fused_decode && projection.w != nullptr && projection.out == alpha_beta &&
       projection.type != WeightType::kQ8_0 && projection.x && projection.k;
-  if (projection.w != nullptr && !fused_projection)
-    gemm::ProjectFp32(static_cast<core::GgmlType>(projection.type),
-                      projection.w, projection.x, projection.out, n_tokens,
-                      2 * v_heads, projection.k, stream);
+  // Unfused, the same rows in the fused launch's order (GdnAlphaBetaRows).
+  if (projection.w != nullptr && !fused_projection &&
+      !GdnAlphaBetaRows(projection, n_tokens, 2 * v_heads, stream))
+    return false;
   if (!convolved && !fused_decode && !fuse_conv) {
     if (kernel == kSsmConvTaps) {
       const hip::recurrent::ConvRows rows{qkv,
@@ -1137,6 +1137,51 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                        out_q8_1_rows, rotate ? *out_slabs : Exl3InputSlabs{});
   }
   return true;
+}
+
+namespace {
+template<WeightType Type>
+__global__ void AlphaBetaRowsKernel(const void* w, const float* x,
+                                    std::uint32_t k, float* out,
+                                    std::uint32_t rows, std::uint32_t dots) {
+  const std::uint32_t dot =
+      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  if (dot >= dots)
+    return;
+  const std::uint32_t t = dot / rows, row = dot % rows;
+  const float value = ProjectDot<Type>(w, x + std::size_t{t} * k, k, row);
+  if (threadIdx.x % warpSize == 0)
+    out[std::size_t{t} * rows + row] = value;
+}
+}  // namespace
+
+bool GdnAlphaBetaRows(const GdnAlphaBeta& projection, std::uint32_t tokens,
+                      std::uint32_t rows, hipStream_t stream) {
+  if (!projection.w || !projection.x || !projection.out || !projection.k ||
+      !tokens || !rows)
+    return false;
+  const std::uint32_t dots = tokens * rows;
+  constexpr std::uint32_t waves = kThreads / 32;
+  const dim3 grid((dots + waves - 1) / waves);
+  const auto launch = [&]<WeightType Type>() {
+    hipLaunchKernelGGL(AlphaBetaRowsKernel<Type>, grid, dim3(kThreads), 0,
+                       stream, projection.w, projection.x, projection.k,
+                       projection.out, rows, dots);
+  };
+  switch (projection.type) {
+    case WeightType::kF16:
+      launch.template operator()<WeightType::kF16>();
+      break;
+    case WeightType::kBF16:
+      launch.template operator()<WeightType::kBF16>();
+      break;
+    case WeightType::kF32:
+      launch.template operator()<WeightType::kF32>();
+      break;
+    default:
+      return false;
+  }
+  return hipGetLastError() == hipSuccess;
 }
 
 bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,

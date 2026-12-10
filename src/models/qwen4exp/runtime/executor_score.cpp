@@ -167,9 +167,9 @@ bool Executor::ScorePacked(std::span<const LaneRequest> items,
   if (!EnsureScoreBuffers(error_msg))
     return false;
 
-  ScoreFrame operands{
-      {frame, *model_, s_, stream_, tokens_host_, score_controls_, error_msg},
-      items};
+  ScoreFrame operands{{frame, *model_, s_, stream_, tokens_host_,
+                       score_controls_, error_msg, embed_tokens_},
+                      items};
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& request = items[i];
     auto& session = *request.session;

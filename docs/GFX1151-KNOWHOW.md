@@ -10392,3 +10392,86 @@ q27 DFlash2.
   effects unjudgeable, which the test treats as a failure. Open: likely the
   same route difference.
 - Speed: "State after Q1-Q11" table in the Target section.
+
+### Batch-width and pass-split bit identity: first diverging ops, partial fix, MoE combine order held for its MTP cost (2026-12-10)
+
+Follow-up to the open defect in the cleanup pass above. A dump hook on the
+packed batch (`SubmitPackedTarget`) against the solo pass (`Sequence`) gave
+the first diverging op per model:
+
+- q4 "AR frontier changed resumed target logits": layer 1 MoE output. Router,
+  ids, weights, shared expert and expert down rows were equal; only the
+  epilogue sum differed: the batch runs the standalone `MoeEpilogue`
+  (`CombineRow`), solo the fused HC epilogue (`HalfExpertRows::Read`).
+  Device fast math reassociates the same source sum differently in the two
+  instantiations. Likely since the shared `CombineRow` unification
+  (644247c92 / d2f533afe), not bisected.
+- fng, same message: GDN alpha/beta. The fused decode kernel takes
+  `ProjectDot` (4-wide strips, 5eeee7e1d); the batch took DenseBatch
+  `LinearRows` (8-wide). State differed by about 1 ulp in every layer.
+- c03 "execution mode changes target prefill logits": last layer HC ffn
+  down (m 320, k 10240). The AR prefill skips last-layer rows down to a
+  96-row tail; a tail of at most 128 rows takes the deep-K F16 split-K, the
+  full pass does not.
+- Crash (rc 245) in scoring: `ScoreFrame` left `embed` null.
+
+Kept (committed):
+- `GdnAlphaBetaRows`: one wave per dot through `ProjectDot`, the fused
+  kernel's order; batch `alpha_beta` uses it when the plan's alpha layout is
+  fused, and the GDN unfused fallback uses it in place of `ProjectFp32`.
+- `kF16SplitMaxRows` (128) names the split rule; the AR last-layer tail keeps
+  more than that (`kTailRows` 129), so tail and full pass share the route.
+- `ScoreFrame` fills `embed`.
+- Checks (fix build): op tests gdn_ops, moe_epilogue_ops, hc_mix_ops,
+  blaslt_ops, gdn_stable_route_quality, launcher_checks_ops, mtp_ops,
+  exl3_moe_kernel, exl3_format_matrix, routed_wmma_ops pass;
+  `qwen4exp_session_test --batch-only` c03 passes (was failing);
+  MTP/DFlash2 greedy = AR on q27, fng, q4, c03 (`correct.sh`).
+
+Held, not committed: the MoE combine order. Pinning `CombineRow`,
+`AddShared` and `HalfExpertRows::Read` to one fmaf chain makes q4 batch and
+solo equal (q4 execution-only passes; LoRA cache identity pairs pass, were
+failing; q4 `cache` thinking-tool-cancel-disk passes), but it changes solo
+bits on q4 and fng, and the q4 MTP served speed falls. Speed, HEAD aae4ff9e9
+vs the full fix, order head fix fix head, `gufo bench -p 2048 -n 128` and the
+served greedy set (10 prompts, 200 tokens, sessions 4):
+
+| model | metric | HEAD | fix | change |
+|---|---|---|---|---|
+| q4 | pp2048 | 3609.6 | 3575.4 | -0.9 % |
+| q4 | tg128 | 58.87 | 59.02 | +0.3 % |
+| q4 | MTP served tok/s | 92.19 | 87.21 | -5.4 % |
+| fng | pp2048 | 1814.6 | 1807.2 | -0.4 % |
+| fng | tg128 | 31.12 | 31.08 | -0.1 % |
+| fng | MTP served tok/s | 52.77 | 52.54 | -0.4 % |
+| c03 | pp2048 | 1491.9 | 1489.8 | -0.1 % |
+| c03 | tg128 | 33.49 | 33.39 | -0.3 % |
+| c03 | MTP served tok/s | 56.26 | 55.42 | noise (same drafts) |
+| q27 | DFlash2 served tok/s | 30.33 | 30.32 | 0.0 % |
+
+The q4 MTP loss is acceptance, not kernel time: 66.1 % -> 63.6 % (fng 73.0 %
+-> 70.5 %), while q4 verify cycles got cheaper (24.3 -> 23.2 ms). The drafts
+differ even on a prompt whose text is equal. Ten prompts cannot tell a
+systematic acceptance loss from a different draw; the change is held for a
+decision with a larger acceptance set (patch kept in build/batchfix).
+Without it (the committed build) q4 MTP served is 92.34 tok/s at 66.1 %,
+HEAD's bits, and the q4 LoRA cache identity concurrent pairs fail again
+(3 pairs: same plan [1524, 1547], text differs; base and the full fix pass).
+
+Open:
+- Packed batches over 8 rows (4 MTP sessions, 9 rows) take matrix routes
+  (`HcMixBatch`, `BatchMoe` non-serial) whose first difference is the
+  layer-0 HC mix: q4 and fng `--batch-only` fail "batched MTP frontier
+  differs at C4 row 0 cycle 1"; functional `batch` fails on q4 and c03
+  (batched vs serial sampled replay). Fix: split verify cohorts to 8 rows,
+  or give every >8-row op the 8-row per-row order. Neither measured.
+- Pass-size dependence of the deep-K F16 split for passes of 128 rows or
+  fewer (cache-hit suffixes, prefill chunks), and its slice count varies with
+  rows 17..64. q4 LoRA cache identity plan [1524,1544] vs [1544] still
+  differs in text (base equal); q4 cache-concurrency cold vs warm differs
+  (`GAMMA.` vs `GAMMA`).
+- `qwen4exp_lora_model_test` q4: unchanged by this fix (same FAIL set and
+  KL 3.2e-4 base row 0 as HEAD) and still crashes at the end (rc 245). Base
+  build comparison not done, so regression vs stale expectation is open.
+- `fused_projection` in `GatedDeltaNet` still tests `type != kQ8_0`
+  (pre-existing negated identity test).

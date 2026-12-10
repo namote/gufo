@@ -163,6 +163,11 @@ struct GdnAlphaBeta {
   std::uint32_t k = 0;
   float* out = nullptr;
 };
+/// The fused decode launch's alpha/beta dots (`rows` weight rows per token,
+/// one wave per dot, ProjectDot's order) for `tokens` input rows of a pass
+/// that projects them on their own: a batched row equals the fused one.
+bool GdnAlphaBetaRows(const GdnAlphaBeta& projection, std::uint32_t tokens,
+                      std::uint32_t rows, hipStream_t stream);
 /// Bytes of the zeroed device state GatedDeltaNet's fused decode launch takes.
 std::size_t GdnFusedStateBytes();
 

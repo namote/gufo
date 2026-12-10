@@ -67,6 +67,10 @@ namespace gufo::hip {
 inline constexpr std::size_t kF16SplitMaxBlocks = 80, kF16SplitTile = 64;
 inline constexpr std::size_t kF16SplitPartialFloats =
     kF16SplitMaxBlocks * kF16SplitTile * kF16SplitTile;
+/// Only passes of at most this many rows (two 64-row token tiles) split K:
+/// a row's projection depends on whether its pass is this short, so a pass
+/// that must keep a longer pass's row arithmetic keeps more rows.
+inline constexpr std::size_t kF16SplitMaxRows = 2 * 64;
 /// Deep-K, few-tile shapes split K over `split_partials`
 /// (kF16SplitPartialFloats, private to the stream) and add the slices in
 /// slice order, so a call's bits never depend on block scheduling. Without
