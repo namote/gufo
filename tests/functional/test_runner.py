@@ -617,6 +617,26 @@ class FunctionalRunnerTest(unittest.TestCase):
             log.write_text(first + again + done)
             with self.assertRaises(AssertionError):
                 check_unchanged_retry("uri", retry, 17, log, 0, end)
+            # A retry that may not reuse its whole prompt (whole_prompt=0)
+            # restores a stable boundary: accepted within the suffix bound.
+            # whole_prompt=1, another length or an acquire before `end`: not.
+            log.write_text(first)
+            end = log.stat().st_size
+            excluded = again.split("\n")[0] + " whole_prompt=0\n"
+            log.write_text(first + excluded)
+            check_unchanged_retry("uri", retry, 8, log, 0, end)
+            with self.assertRaises(AssertionError):
+                check_unchanged_retry("uri", retry, 17, log, 0, end)
+            for text in (excluded.replace("=0\n", "=1\n"),
+                         excluded.replace("prompt_tokens=300", "prompt_tokens=301")):
+                log.write_text(first + text)
+                with self.subTest(text=text), patch("cache_growth.time.sleep"), \
+                        patch("cache_growth.time.monotonic", side_effect=[0.0, 99.0]), \
+                        self.assertRaises(AssertionError):
+                    check_unchanged_retry("uri", retry, 8, log, 0, end)
+            log.write_text(excluded + first)
+            with self.assertRaises(AssertionError):
+                check_unchanged_retry("uri", retry, 8, log, 0, len(excluded) + len(first))
             log.write_text("schema=component-cache-v1 event=capture_refused "
                            "reason=min_step tokens=300\n")
             end = log.stat().st_size

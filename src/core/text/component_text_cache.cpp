@@ -1124,7 +1124,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                      " selected_tokens=" + std::to_string(request.cached) +
                      " restored_bytes=" + std::to_string(request.restored) +
                      " prompt_tokens=" + std::to_string(prompt.size()) +
-                     " live_agreed=" + std::to_string(live_agreed));
+                     " live_agreed=" + std::to_string(live_agreed) +
+                     " whole_prompt=" + (whole_prompt ? "1" : "0"));
     return lease;
   } catch (...) {
     if (lease)

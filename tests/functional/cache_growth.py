@@ -16,10 +16,14 @@ def log_offset(server_log):
 
 def retry_copy_refused(server_log, start, end, prompt_tokens):
     """Whether pressure or component disk spacing refused a complete-prompt copy,
-    or the copy was a prompt-end checkpoint still pending when the retry was
-    admitted. Failed captures and unrelated token counts do not count."""
+    the copy was a prompt-end checkpoint still pending when the retry was
+    admitted, or the retry may not reuse its whole prompt (`whole_prompt=0`:
+    its last prompt token must run, as for a dynamic abliteration request).
+    Failed captures and unrelated token counts do not count."""
     if server_log is None:
         return False
+    if whole_prompt_excluded(server_log, end, prompt_tokens):
+        return True
     with server_log.open("rb") as log:
         log.seek(start)
         window = log.read(end - start).decode(errors="replace")
@@ -29,6 +33,17 @@ def retry_copy_refused(server_log, start, end, prompt_tokens):
                           rf"reason=(?:(?:byte|entry)_capacity|min_step) tokens={prompt_tokens}(?:\s|$)", window)
     return legacy is not None or component is not None or \
         prompt_end_pending(server_log, start, end, prompt_tokens)
+
+
+def whole_prompt_excluded(server_log, end, prompt_tokens):
+    """Whether the retry's acquire (the first of `prompt_tokens` at or after
+    `end`) reports that the request may not reuse its whole prompt."""
+    acquire = re.compile(r"schema=component-cache-v1 event=acquire .*"
+                         rf"prompt_tokens={prompt_tokens} (?:\S+ )*whole_prompt=(\d)(?:\s|$)")
+    with server_log.open("rb") as log:
+        log.seek(end)
+        retry = acquire.search(log.read().decode(errors="replace"))
+    return retry is not None and retry.group(1) == "0"
 
 
 def prompt_end_pending(server_log, start, end, prompt_tokens, wait_s=60.0):

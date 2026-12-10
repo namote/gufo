@@ -677,8 +677,10 @@ refusal),
 `event=rewind_persisted`, `event=rewind_persist_deferred` (the persistence
 queue refused the write; an idle write is not retried for 30 seconds),
 `event=rewind_persist_failed`, and `event=acquire reuse=rewind`.
-`event=acquire` also reports `prompt_tokens` and `live_agreed`, the longest
-agreement of the prompt with any slot's live frontier. It measures only that
+`event=acquire` also reports `prompt_tokens`, `live_agreed`, the longest
+agreement of the prompt with any slot's live frontier, and `whole_prompt`
+(0 when the request may not reuse a state of its whole prompt, such as a
+dynamic abliteration request whose last prompt token must run). It measures only that
 agreement: a reuse below it can come from a changed client history, a missing
 checkpoint, a different input identity or an unavailable slot.
 
