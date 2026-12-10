@@ -66,6 +66,43 @@ family's time excludes overlap; c03 decode overlaps side streams in production
 Spec tg128 uses bench's synthetic p16 prompt, so acceptance differs from the
 10-prompt production measure (scripts/s1.sh).
 
+#### State after Q1-Q11 against base (2026-12-10)
+
+Candidate e4474c78d (Q1-Q11 perf commits on 5346aea29), base 1700ab736
+(pre-refactor). One cand/base pair per cell, run back to back
+(build/cleanup-20261210/scripts/timing.sh and pp8k.sh: gufo bench, t 0,
+seed 42; served = the 10-prompt greedy MTP/DFlash2 run, tok/s summed over
+prompts). The preflight failed: another agent's EXL3 test was holding the CPU
+at load 15 when the window opened, so read differences under 2 % as noise.
+combined6 = the 2026-12-09 pass at the candidate before Q1
+(build/combined6-20261209, mean of two candidate runs). tok/s.
+
+| model | metric | base | combined6 | now | now vs base |
+|---|---|---:|---:|---:|---:|
+| q4 | pp2048 | 3553 | 3531 | 3621 | +1.9 % |
+| q4 | pp8192 | 3415 | 3166 | 3671 | +7.5 % |
+| q4 | tg128 AR | 58.57 | 58.16 | 58.79 | +0.4 % |
+| q4 | MTP served | 88.61 | 83.17 | 92.06 | +3.9 % |
+| fng | pp2048 | 1859 | 1806 | 1824 | -1.8 % |
+| fng | pp8192 | 1866 | 1736 | 1870 | +0.2 % |
+| fng | tg128 AR | 31.58 | 31.00 | 30.95 | -2.0 % |
+| fng | MTP served | 53.44 | 47.78 | 52.39 | -2.0 % |
+| c03 | pp2048 | 1529 | 1492 | 1508 | -1.3 % |
+| c03 | pp8192 | 1578 | 1524 | 1548 | -1.9 % |
+| c03 | tg128 AR | 33.27 | 33.43 | 32.81 | -1.4 % |
+| c03 | MTP served | 55.42 | 54.72 | 54.87 | -1.0 % |
+| q27 | pp2048 | 687 | 719 | 726 | +5.6 % |
+| q27 | pp8192 | 655 | 683 | 696 | +6.4 % |
+| q27 | tg128 AR | 12.12 | 12.65 | 12.76 | +5.3 % |
+| q27 | DFlash2 served | 33.74 | 28.51 | 30.31 | -10.2 % |
+
+Gaps still open against base: q27 DFlash2 served (-10 %; its draft
+acceptance is 49.7 % against base's 52.6 % on the same prompts, so part of
+the gap is the draft path, not only time per cycle), and fng/c03 MTP served
+(1-2 %). Bench spec tg128 (synthetic p16) for fng and c03 stays far below base
+(52.75 against 68.85, and 58.04 against 75.46). That gap was already in
+combined6 (-42 % and -24 %) and does not appear when served.
+
 #### Method
 
 - Families: kernel-name rules in ceiling.py `family()` (c03 decode:
@@ -10269,3 +10306,89 @@ the side-lane shared expert slowing the F16 router GEMM (426653c31 measured
 neutral); c03 `ActivateExpertRows` +18 %; fng AR gate/up at 84 % of DRAM vs
 base 89 %; Qwen4 GDN prefill (not attempted). Pre-existing:
 `qwen4exp.exl3_moe_kernel` routed CPU L2 0.0154 (F5, fixture).
+
+### F6 qwen4exp EXL3 test triage closed: model-scale MoE fixture, indexer near-tie rows (2026-12-10)
+The three tests F5 left open were test defects; no kernel or production
+change. Logs: build/codex/f6/{baseline,run2,run4,final,final2}.log.
+- `exl3_moe_kernel` (routed raw CPU 0.0154) and `exl3_format_matrix` (down
+  dot CPU 0.002214, mcg K6): FusedProducer and ExpertInvariance inputs were
+  |x| <= 1/32, which made the down input FP16 subnormal (rms 1.4e-7, one
+  storage unit about 40 % of the value). Inputs are now model scale
+  (|x| <= 1, normed rows); the down input is mostly normal and the
+  power-of-two down scaling still runs (FusedProducer now requires a
+  positive exponent). Criteria unchanged (2e-3 relative L2, one FP16 unit
+  for rotations). Both pass. DownFixtures keeps the explicit subnormal and
+  headroom rows.
+- `exl3_prefill_overlap` (rows 82: 0.149, 1023: 0.049 vs 8.8e-3): confirmed
+  indexer top-2 block near ties, not the router. Device scores, row 82:
+  kept block 6 = 43.43215, dropped block 11 = 43.42920 (relative gap
+  6.8e-5); row 1023 gap 1.07e-4. An F32 reference with only indexer_q
+  perturbed (feeds only the block ranking, up to 2^-7 relative) reproduces
+  the device rows to 7.3e-5 / 7.6e-5; the F16-storage (kDecode) reference
+  reproduces row 1023 (8.2e-5). Router weights perturbed by 3 % moved no
+  row over the bound. ±2^-11 indexer perturbations alone flip other rows
+  (91, 303) by 0.05-0.11, so the F32 definition itself is discontinuous at
+  that scale.
+  Old criterion: every residual row within 8.8e-3 of the F32 reference.
+  New: same for every row, except a row whose device gap (last kept vs
+  best dropped block score, relative) is below 2^-10 (two FP16 half units;
+  pooled keys are FP16) must instead match, within the same 8.8e-3, one
+  of 8 F32 references with indexer_q perturbed (seeds 1-8, the other
+  block choice). A row over the bound with a larger gap still fails.
+  Result: rows 82 and 1023 match the other choice (7.3e-5, 7.6e-5); worst
+  non-tie row 1.3e-4; history, state, logits unchanged.
+
+### Cleanup pass: functional suites, LoRA and batch-width variance (2026-12-10)
+Candidate 470b90422 plus e7d4b4a9b/e4474c78d, build/merge. Suites
+(build/cleanup-20261210, `run.py --tier pr`: discovery, responses, stops,
+conversation, structured, tools, tool-streaming, sampling-defaults, batch,
+state-edges, messages-count-tokens, long-context, cache, cache-concurrency),
+loaded production modes, all with actual drafts: fng MTP, c03 MTP, q4 MTP,
+q27 DFlash2.
+- Configuration: with the production fng/c03 args (`--kv-pool-bytes
+  26843545600 --sessions 8 --context 262144`), about 6.3 GB of host memory
+  stays free after load. Every snapshot arena is refused (`host_memory`;
+  `kDispatchReserve` 4 GiB), so no checkpoint is ever captured. Base and
+  candidate behave the same here (s1/b1): 15 cache-reuse failures. The suites
+  ran at `--sessions 4 --context 65536`, default pool. Open: on this host the
+  production serving config never reuses the cache across requests.
+- q27: all pass. fng: all pass.
+- c03: `state-edges` was a stale test, failing on base too. Dynamic
+  abliteration requests run their last prompt row (`ReusesWholePrompt`
+  false), so an unchanged retry restores the aligned 324 boundary of a
+  331-token prompt and prefills 7 tokens; the test demanded a logged refusal.
+  The acquire log now carries `whole_prompt=0|1` and the test accepts 0,
+  keeping the suffix bound (e7d4b4a9b). `discovery`: c03 and q4 serve images,
+  so the expected modalities are text,image. Both pass after the fix.
+- q4: cache-concurrency expected `ALPHA` and got `ALPHA.`, on base too. A
+  trailing full stop is now accepted (e4474c78d). tool-streaming: greedy
+  Qwen4 at effort low returns an empty reasoning before a required call, on
+  base too. That is model behaviour, left as is, open.
+- Defect, open: a session's bits depend on the batch width and the pass split
+  (q4, fng, c03; base is clean on every replay that shows it).
+  `qwen4exp_session_test --batch-only` fails "AR frontier changed resumed
+  target logits" on q4 and fng: a width-2 EvaluateBatch step differs from
+  width 1 in all 248320 logits, max 0.32, with an AR partner or an MTP
+  partner. On c03 it fails earlier: "execution mode changes target prefill
+  logits". Functional symptoms:
+  - q4 LoRA cache identity pairs: concurrent vs alone, different greedy text
+    (base equal);
+  - q4 plan [1524,1544] vs [1544]: text differs (base equal);
+  - q4 `cache` thinking-tool-cancel-disk: a fully restored prompt end gives
+    different sampled output (base passes);
+  - c03 `batch`: batched vs serial sampled replay (base passes);
+  - q4 `batch` cross-endpoint.
+  Forcing the per-session GDN route left the 0.32 gap unchanged. The gap is
+  too large for a lane-order difference and points to different arithmetic
+  in the packed batch (Q8 vs F32 activations in MoeBatch/DenseBatchImpl,
+  HcMix/Combine batch, batched attention segment). A smaller known
+  mismatch: the fused GDN decode alpha/beta `ProjectDot` (4-wide strips)
+  against DenseBatch `LaunchRows` (8-wide). Not bisected (246 commits in
+  kernels/qwen4exp since base).
+- `qwen4exp_lora_model_test` on q4 fails. Its decode-batch bit checks fail
+  (the same defect). The merged-weight and scale-2 checks fail because the
+  GPU base prompt row is now KL 3.2e-4 from the F32 reference (|d|/|ref|
+  0.10), where the test documents about 3e-5. That makes most adapter
+  effects unjudgeable, which the test treats as a failure. Open: likely the
+  same route difference.
+- Speed: "State after Q1-Q11" table in the Target section.

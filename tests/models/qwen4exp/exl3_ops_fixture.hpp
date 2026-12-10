@@ -135,6 +135,12 @@ struct ExecutorTestAccess {
                     hipMemcpyDeviceToHost));
     return values;
   }
+  // Block scores of the last sparse prefill pass ([rows][stride], scored
+  // blocks first), the ranking each query's top blocks were chosen from.
+  static std::vector<float> PrefillBlockScores(const Executor& exec,
+                                               unsigned rows, unsigned stride) {
+    return Read<float>(exec.s_.scores, std::size_t{rows} * stride);
+  }
   static std::vector<float> PrefillResiduals(const Executor& exec,
                                              unsigned rows) {
     return Read<float>(exec.s_.res, std::size_t{rows} * exec.config().HcDim());

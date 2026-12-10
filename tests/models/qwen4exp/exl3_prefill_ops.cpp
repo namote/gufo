@@ -2,6 +2,8 @@
 // plain and indexer projections, expert buckets and tail, GDN prefill, shared
 // overlap and the scratch estimate.
 
+#include <functional>
+
 #include "src/models/qwen4exp/cpu_ops.hpp"
 #include "tests/models/qwen4exp/exl3_ops_fixture.hpp"
 
@@ -1005,16 +1007,23 @@ void ExecutorSharedOverlap() {
     tokens[r] = 1 + (r * 17) % (c.vocab_size - 1);
   struct Result {
     std::vector<float> hidden, logits, conv, recurrent;
+    /// Per row: relative gap between the last chosen and the best dropped
+    /// indexer block score, as the device ranked them (infinity when every
+    /// block is visible or the pass kept no scores).
+    std::vector<double> gap;
   };
+  const unsigned budget_blocks = c.indexer_top_k / c.compress_ratio;
   std::string error;
   const auto run = [&](bool overlap) {
     auto session = exec.CreateSession(gufo::core::SessionMode::kAutoregressive,
                                       2048, &error);
     Require(session != nullptr, error);
-    Result result{std::vector<float>(std::size_t{rows} * c.HcDim()),
-                  std::vector<float>(c.vocab_size),
-                  {},
-                  {}};
+    Result result{
+        std::vector<float>(std::size_t{rows} * c.HcDim()),
+        std::vector<float>(c.vocab_size),
+        {},
+        {},
+        std::vector<double>(rows, std::numeric_limits<double>::infinity())};
     Require(exec.BeginMtpCycleDiagnostics(&error), error);
     for (unsigned first : {0U, 512U, 1024U}) {
       const auto count = std::min(512U, rows - first);
@@ -1025,6 +1034,26 @@ void ExecutorSharedOverlap() {
                   : Access::PrefillWithoutSharedWorkspace(exec, *session, part,
                                                           &error),
               error);
+      // A 512-row pass scores in one selection launch (the score scratch
+      // holds 512 rows at the full context), rows at stride max_blocks.
+      if (count == 512) {
+        const unsigned stride =
+            ((first + count + c.compress_ratio - 1) / c.compress_ratio + 31) /
+            32 * 32;
+        const auto scores = Access::PrefillBlockScores(exec, count, stride);
+        for (unsigned t = 0; t < count; ++t) {
+          const unsigned complete = (first + t + 1) / c.compress_ratio;
+          if (complete <= budget_blocks)
+            continue;
+          std::vector<float> v(
+              scores.begin() + std::size_t{t} * stride,
+              scores.begin() + std::size_t{t} * stride + complete);
+          std::ranges::sort(v, std::greater<>());
+          const double kept = v[budget_blocks - 1];
+          result.gap[first + t] =
+              (kept - v[budget_blocks]) / std::max(std::abs(kept), 1e-30);
+        }
+      }
       const auto hidden = Access::PrefillResiduals(exec, count);
       std::copy(hidden.begin(), hidden.end(),
                 result.hidden.begin() + std::size_t{first} * c.HcDim());
@@ -1052,12 +1081,73 @@ void ExecutorSharedOverlap() {
   const ExecutorOracle oracle(f);
   q::ReferenceModel scalar(oracle.weights, nullptr, tokens.size());
   const auto expected = oracle.Forward(scalar, tokens);
+  // The indexer keeps the top 2 blocks by a ReLU score sum; where the
+  // device's gap between the last kept and the best dropped block is below
+  // kTie (two FP16 half units: the pooled keys are FP16), FP32 rounding may
+  // pick the other block, and that row's attention differs by 0.05-0.15
+  // (measured: device gaps 6.8e-5 and 1.1e-4 flipped rows 82 and 1023).
+  // Such a row must instead match the definition with another choice: the
+  // F32 reference with only indexer_q perturbed (it feeds nothing but the
+  // block ranking; up to 2^-7 relative), one of kAlternates seeds. Every
+  // other row keeps the F32 bound.
+  constexpr double kTie = 0x1p-10;
+  constexpr unsigned kAlternates = 8;
+  std::vector<std::vector<float>> alternates;
+  const auto alternate_rows = [&] {
+    std::deque<std::vector<float>> store;
+    for (unsigned seed = 1; seed <= kAlternates; ++seed) {
+      auto w = oracle.weights;
+      for (auto& l : w.layers) {
+        if (l.linear)
+          continue;
+        const auto& t = l.indexer_q;
+        Require(t.type == gufo::core::GgmlType::kF32,
+                "indexer_q oracle is not dense F32");
+        const auto* data = static_cast<const float*>(t.data);
+        auto& v = store.emplace_back(data, data + std::size_t(t.rows) * t.cols);
+        std::mt19937 rng(seed);
+        for (auto& x : v)
+          x *= 1.0F + (int(rng() % 2001) - 1000) * 0x1p-17F;
+        l.indexer_q.data = v.data();
+      }
+      q::ReferenceModel ref(w, nullptr, tokens.size());
+      alternates.push_back(oracle.Forward(ref, tokens).hidden);
+    }
+  };
+  const double budget = std::ldexp(4 * c.num_layers + 1, -10);
+  const auto check_residual = [&](const Result& v) {
+    const auto row = [&](const std::vector<float>& h, unsigned r) {
+      return std::span(h).subspan(std::size_t{r} * c.HcDim(), c.HcDim());
+    };
+    double worst = 0;
+    for (unsigned r = 0; r < rows; ++r) {
+      const double e = RelativeL2(row(v.hidden, r), row(expected.hidden, r));
+      if (e <= budget) {
+        worst = std::max(worst, e);
+        continue;
+      }
+      std::cout << "overlap residual row " << r << " relative L2 " << e
+                << " device block gap " << v.gap[r] << '\n';
+      Require(v.gap[r] < kTie, "overlap residual row " + std::to_string(r) +
+                                   " exceeds scalar CPU bound off a tie");
+      if (alternates.empty())
+        alternate_rows();
+      double best = std::numeric_limits<double>::infinity();
+      for (const auto& a : alternates)
+        best = std::min(best, RelativeL2(row(v.hidden, r), row(a, r)));
+      std::cout << "  vs the other block choice " << best << '\n';
+      Require(best <= budget, "overlap residual tie row " + std::to_string(r) +
+                                  " matches neither block choice");
+    }
+    std::cout << "overlap residual worst non-tie row relative L2 " << worst
+              << " budget " << budget << '\n';
+  };
   for (const auto* v : {&serial, &concurrent}) {
     oracle.CheckRows(v->conv, scalar.ConvHistory(0), c.SsmConvChannels(),
                      "overlap history");
     oracle.CheckRows(v->recurrent, scalar.DeltaState(0),
                      c.ssm_head_dim * c.ssm_head_dim, "overlap state");
-    oracle.CheckRows(v->hidden, expected.hidden, c.HcDim(), "overlap residual");
+    check_residual(*v);
     oracle.CheckRows(v->logits, std::span(expected.logits).last(c.vocab_size),
                      c.vocab_size, "overlap logits");
   }

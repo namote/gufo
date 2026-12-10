@@ -341,9 +341,13 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
   layer.ffn_down_exps = down.weight;
   std::vector<float> input(rows * k);
   std::mt19937 rng(4);
+  // Model-scale normed rows (|x| <= 1): with these banks (suh/svh
+  // 0.03-0.13) the down input stays mostly normal FP16. At |x| <= 1/32 it was
+  // subnormal (rms 1.4e-7), where one storage unit is 40 % of the value and
+  // the F32 dot checks below measured that unit, not the kernels.
   for (auto& v : input)
-    v = (int(rng() % 2000) - 1000) * 0.00003125F;
-  // Include a genuinely zero token alongside small unsaturated activations.
+    v = (int(rng() % 2000) - 1000) * 0.001F;
+  // Include a genuinely zero token alongside unsaturated activations.
   if (rows > 1)
     std::fill_n(input.end() - k, k, 0.0F);
   std::vector<std::int32_t> ids(assignments);
@@ -369,6 +373,11 @@ void FusedProducer(unsigned rows, bool shared, int bits = 5, int up_bits = 0,
   trace.down_inner = buffers.Make<float>(assignments * k);
   trace.down_widened_inner = buffers.Make<float>(assignments * k);
   gpu::Exl3RoutedMlp(layer, dx, di, g, u, y, rows, used, s, nullptr, &trace);
+  {  // The model-scale rows must still take the power-of-two down scaling.
+    const auto exponents = Read(s.down_exponents, assignments);
+    Require(std::ranges::any_of(exponents, [](auto e) { return e > 0; }),
+            "fused producer fixture never scales the down input");
+  }
   const auto actual = Read(y, assignments * k);
   const auto frozen = Read(trace.down_input, assignments * ff);
   const auto down_inner = Read(trace.down_inner, assignments * k);
@@ -1187,7 +1196,7 @@ void CheckRun(const ExpertRun& cpu, const ExpertRun& got, unsigned k,
     Near(std::span(output).first(n), std::span(ref).first(n), label, limit);
   };
   // Both sides round the same rotation to FP16: allow one unit in the last
-  // place, subnormals included (most fixture activations are subnormal).
+  // place, subnormals included (a few small activations are subnormal).
   const auto halves = [&](std::span<const std::uint16_t> ref,
                           std::span<const std::uint16_t> output,
                           const char* label) {
@@ -1361,8 +1370,8 @@ void ExpertInvariance(bool prefill, gpu::Exl3BucketGemm gemm, int bits,
   std::vector<std::int32_t> ids(rows * used);
   std::vector<unsigned> order(rows);
   std::mt19937 rng(24);
-  for (auto& value : input)
-    value = (int(rng() % 2000) - 1000) * 0.00003125F;
+  for (auto& value : input)  // model scale, as FusedProducer
+    value = (int(rng() % 2000) - 1000) * 0.001F;
   for (unsigned r = 0; r < rows; ++r) {
     order[r] = r;
     for (unsigned j = 0; j < used; ++j)
