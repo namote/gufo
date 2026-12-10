@@ -36,9 +36,19 @@ constexpr std::size_t kRowSplitSmallBatch = 2048;
 
 __device__ __forceinline__ float3 DeltaKqScales(float4 q4, float4 k4,
                                                 float eps) {
-  float k_sq = (k4.x * k4.x) + (k4.y * k4.y) + (k4.z * k4.z) + (k4.w * k4.w);
-  float q_sq = (q4.x * q4.x) + (q4.y * q4.y) + (q4.z * q4.z) + (q4.w * q4.w);
-  float kq = (k4.x * q4.x) + (k4.y * q4.y) + (k4.z * q4.z) + (k4.w * q4.w);
+  // One operation order wherever this is inlined. Under device fast math the
+  // fused recurrence's prologue and in-loop staging copies were contracted
+  // differently, so a token's scales depended on its place in the pass and
+  // a prompt split across passes changed the state.
+#pragma clang fp contract(off) reassociate(off)
+  const auto dot = [](float4 a, float4 b) {
+    return __builtin_fmaf(
+        a.w, b.w,
+        __builtin_fmaf(a.z, b.z, __builtin_fmaf(a.y, b.y, a.x * b.x)));
+  };
+  float k_sq = dot(k4, k4);
+  float q_sq = dot(q4, q4);
+  float kq = dot(k4, q4);
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     k_sq += __shfl_xor(k_sq, offset);

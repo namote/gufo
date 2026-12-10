@@ -10668,3 +10668,109 @@ Open:
   HalfPrefillGemmKernel allowance names a kernel that no longer exists.
 - fng session test image case needs an encoder fng lacks (harness).
 
+
+### Chunk-invariant prefill tails and kernel scratch (batchfix4) (2026-12-11)
+
+HEAD 7a41ca83f failed qwen4exp_session_test "prefill chunking changed
+logits length=136 boundary=94" on q4 and c03. Per-layer dumps (whole pass
+against the same prompt split in two passes) found three sources. Each is
+fixed so a prompt row is computed to the same bits whatever pass carries it:
+
+- **GDN `DeltaKqScales`** (delta_rows.hip): the fused row-split recurrence
+  inlines it twice (prologue stage and in-loop stage). Under device fast math
+  the two copies contracted the K/Q norms and K.Q dot differently, so a
+  token's scales depended on whether it opened a pass. The order is now
+  pinned (contract/reassociate off, explicit fma chain). Compiling the whole
+  file IEEE also fixed it; the pin is the smaller change.
+- **W8A8 tails** (w8a8/gemm.hip): a tail of 16 or fewer tokens past the last
+  whole 128-token tile, and every pass of 8 or fewer tokens (`kShort`), ran
+  the K-split SplitQ8Gemm. It sums a row's K32 blocks in another order than
+  the blocked WMMA kernels. Blocked instances now take ragged counts
+  themselves. A wave64 launch sends its tail to Blocked<128,128,2,4>.
+  `kShort` and the Split helper are deleted. A 1-8 token pass now takes
+  kMedium. Only prompt passes reach w8a8::Gemm with 8 or fewer rows
+  (MatrixRows), so decode and verify are unchanged.
+- **Small prompt passes on vector routes**: prompt passes of 8 or fewer
+  rows took the MoE, GDN-input and attention vector routes (`rows >
+  kVecBatch`). The keys now use MatrixRows (prefill_phase or rows above 8),
+  so every prompt pass takes the matrix routes. Decode and verify keys are
+  unchanged.
+- **Result**: q4, fng and c03 are exact at 136:{94,103,104,127,128,135},
+  2048:1025 and 4096:2048; q4 also at 1564:512 and 1544:1524.
+
+**Speed**, against HEAD (cand3), A B B A, tools/bench/host_preflight.sh
+(build/batchfix4/speed-f5), pp t/s:
+
+| Model | pp128 | pp300 | pp2048 | pp8192 |
+|---|---:|---:|---:|---:|
+| q4 | -0.41 % | -0.86 % | -0.42 % | -0.45 % |
+| fng | +0.65 % | -0.30 % | -1.33 % | -0.33 % |
+| c03 | -0.01 % | -0.06 % | -0.13 % | -0.17 % |
+| q27 | -0.34 % | -0.33 % | +0.75 % | -0.04 % |
+
+- Most of these are inside the run-to-run spread of the HEAD arms. Example:
+  q4 pp300 HEAD 2062.8 / 2020.7, candidate 2024.6 / 2023.7.
+- fng pp2048 has one low candidate run (1775 against 1809).
+- Decode is equal: q4 tg64 58.7-59.0 on HEAD, the fix-only candidate and
+  this candidate.
+- A small (under 1 %) prefill cost is accepted for exact chunk invariance.
+  The prompt-cache and continuation paths depend on it.
+
+**Kernel scratch** (kernel_resources_test, 11 over budget on HEAD).
+Attribution and benches are in build/batchfix4/kr-attr, kr-grouped and
+kr-prefill.
+
+- **Grouped exact KQuant, width 16, Q4_K/Q5_K** (4 instances, 52-68 B,
+  introduced by fd4d17c34):
+  - 4 rows per wave instead of 6. Same per-row order, bit-identical output,
+    196-206 VGPR, no scratch.
+  - Kernel time -28 to -35 % at 12 and 16 tokens on 27B and Flash-Next
+    shapes (for example 34816x5120 gate Q4_K at n16: 1670 to 1152 us).
+- **Mixed gate/up HalfPrefill, 128x256 kRegisters tile** (5 instances,
+  12-20 B, introduced by 54e4451ec):
+  - The gate and up raw operands share one union per fetch slot. A thread's
+    rows are all gate or all up rows, and a static_assert guards that.
+  - 235-236 VGPR, no scratch.
+  - -2.9 to -5.8 % kernel time (m 17408, k 5120).
+- **Fragment-major SwiGLU HalfPrefill 256x256, Q4_K/Q5_K** (2 instances,
+  36 B, introduced by a530a1a4d):
+  - The spill is only in the epilogue: 8 per-token offsets are stored once
+    and reloaded.
+  - Recomputing them per fragment removes the scratch but measured
+    +0.3 / -0.03 / +0.4 / +1.05 %. That is no gain, so both are now in
+    tools/ci/kernel-resources.json at 36 B.
+- The stale 27B Q4_K/IQ4_XS gate/up allowance (old signature) is removed.
+- ctest: 313/313 pass.
+
+**Known, accepted difference (user decision)**: batched against solo MTP
+draft state ("batched snapshot state differs: 0", draft K/V about 1 ulp) is
+not fixed.
+
+- **Why it is accepted**: target output stays equal to AR (verified 12/12:
+  q27 DFlash2, fng, q4 and c03 MTP, 3 prompts each). Only draft proposals
+  and acceptance can vary.
+- **What equal draft state cost**:
+  - Concurrent q4 MTP serving 144.3 to 129.3 t/s (-10.4 %), c03 -9.9 %
+    (cohort split, build/batchfix3/mtp-cohort-split.patch).
+  - All-solo MTP a further -1.7 %.
+- **Test change**: the session test's batched snapshot comparison now
+  covers target state only. It zeroes `Session::SnapshotDraftRanges()` (the
+  MTP indexer, K/V and residual) on both sides. Size, layout and every
+  target region are still compared byte for byte.
+
+**Open**:
+- q4 and fng session test: after the batch check passes, "lookup changed
+  tokens, RNG or proposals with batch peers" fails at C2 cycle 3, row 1. That
+  row is sampled (temperature 0.7, top-k 20, top-p 0.8). Drafted 17 = 17,
+  accepted 8 serial against 10 batched, so its tokens and RNG differ. This is
+  the accepted draft-state difference reaching a seeded sampled row through
+  acceptance. Greedy rows are unaffected.
+  - Scoping it would exempt sampled rows from token/RNG/logit/snapshot
+    equality after a divergence, and re-sync them.
+  - That relaxes a sampled-output check, so it is left for a decision.
+  - The message now names width, cycle, row and accepted counts.
+- q4 functional cache suite `text-cancel` third-turn seeded replay still
+  differs ("third-turn snapshot changed seeded output"). The earlier
+  legacy-tool-cancel and thinking-tool-cancel-disk failures pass.
+- The fng session image case is skipped (text prompt only) because the fng
+  GGUF has no vision encoder.

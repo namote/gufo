@@ -206,6 +206,9 @@ struct PrefillPhase {
   }
   ~PrefillPhase() { prefill_phase = previous; }
 };
+/// Every prompt pass takes the matrix routes whatever its row count, so a
+/// prompt split into passes (chunks, cache-hit suffixes) computes each row
+/// to the same bits; decode and verification switch above a vector batch.
 inline bool MatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > kVecBatch;
 }

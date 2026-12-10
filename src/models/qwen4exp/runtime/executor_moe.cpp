@@ -515,7 +515,7 @@ struct Executor::MoeRun {
     using namespace decoder;
     const unsigned key =
         mode | (prefill_phase ? PrefillMoe : 0U) |
-        (rows > kVecBatch ? WideRows : 0U) |
+        (MatrixRows(rows) ? WideRows : 0U) |
         (ExpertMatrixRows(rows) ? MatrixExperts : 0U) |
         ((prefill_phase || slots > 4 * kVecBatch) && MatrixRows(rows)
              ? MatrixSlots

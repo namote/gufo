@@ -2,7 +2,7 @@
 #include <cstddef>
 
 namespace gufo::hip::w8a8 {
-enum class Tile { kShort, kNarrow, kWide, kWave64Square, kWave64Rows, kMedium };
+enum class Tile { kNarrow, kWide, kWave64Square, kWave64Rows, kMedium };
 
 // Wide, row-aligned projections amortize the wave64 staging. A deep reduction
 // on a long prompt uses four row groups to reuse each activation tile.
@@ -14,8 +14,6 @@ constexpr Tile SelectTile(std::size_t tokens, std::size_t rows, std::size_t k) {
     if (rows >= k)
       return Tile::kWave64Square;
   }
-  if (tokens <= 8)
-    return Tile::kShort;
   if (tokens < 96)
     return Tile::kMedium;
   return rows <= 512 ? Tile::kNarrow : Tile::kWide;

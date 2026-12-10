@@ -305,7 +305,7 @@ bool Executor::LinearAttention(
     GdnChain chain, const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
   const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
   const unsigned key = (prefill_phase ? kGdnPrefill : 0U) |
-                       (n_tokens > kVecBatch ? kGdnWide : 0U) |
+                       (MatrixRows(n_tokens) ? kGdnWide : 0U) |
                        (n_tokens >= 1024 ? kGdnPadded : 0U) |
                        (n_tokens <= scratch_rows_ ? kGdnFits : 0U) |
                        (speculative ? kGdnVerify : 0U) |

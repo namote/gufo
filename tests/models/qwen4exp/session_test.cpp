@@ -1459,15 +1459,30 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
           "batch test never mixed two KV-only catch-ups with proposals");
   std::cout << "batch mixed_kv_only_cohorts=" << mixed_kv_only << '\n'
             << std::flush;
-  // A complete state comparison catches recurrent/hidden differences that a
-  // short output comparison could miss.
+  // A complete target-state comparison catches recurrent/hidden differences
+  // that a short output comparison could miss. The draft model's own state
+  // (MTP K/V, indexer, residual) is excluded: batched drafting may round it
+  // by about one ulp against solo drafting. That only changes proposals and
+  // acceptance; the target output stays equal to AR. Equal draft state cost
+  // concurrent MTP serving about 10 % (q4 144.3 -> 129.3 tok/s, c03 -9.9 %),
+  // a known, accepted difference (docs/GFX1151-KNOWHOW.md).
   for (std::size_t i = 0; i < serial.size(); ++i) {
     const auto a = serial[i]->SaveSnapshot(&error);
     const auto b = batched[i]->SaveSnapshot(&error);
-    Require(a && b &&
-                std::equal(a->bytes().begin(), a->bytes().end(),
-                           b->bytes().begin(), b->bytes().end()),
-            "batched snapshot state differs: " + std::to_string(i));
+    Require(a && b && a->bytes().size() == b->bytes().size(),
+            "batched snapshot size differs: " + std::to_string(i));
+    const auto draft = serial[i]->SnapshotDraftRanges();
+    Require(draft == batched[i]->SnapshotDraftRanges(),
+            "batched snapshot layout differs: " + std::to_string(i));
+    std::vector<std::uint8_t> left(a->bytes().begin(), a->bytes().end());
+    std::vector<std::uint8_t> right(b->bytes().begin(), b->bytes().end());
+    for (const auto& [offset, bytes] : draft) {
+      Require(offset + bytes <= left.size(), "draft range past the snapshot");
+      std::fill_n(left.begin() + offset, bytes, std::uint8_t{0});
+      std::fill_n(right.begin() + offset, bytes, std::uint8_t{0});
+    }
+    Require(left == right,
+            "batched snapshot target state differs: " + std::to_string(i));
   }
   std::cout << "batch independent_state_exact=1\n" << std::flush;
 }
@@ -1535,13 +1550,17 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
       for (std::size_t i = 0; i < width; ++i) {
         const auto a = serial[i]->Statistics();
         const auto b = batched[i]->Statistics();
-        Require(expected[i].tokens == actual[i].tokens &&
-                    expected[i].stop == actual[i].stop &&
-                    samplers[i].rng_state() == twins[i].rng_state() &&
-                    a.drafted == b.drafted && a.accepted == b.accepted &&
-                    a.lookup == b.lookup &&
-                    a.lookup_accepted == b.lookup_accepted,
-                "lookup changed tokens, RNG or proposals with batch peers");
+        Require(
+            expected[i].tokens == actual[i].tokens &&
+                expected[i].stop == actual[i].stop &&
+                samplers[i].rng_state() == twins[i].rng_state() &&
+                a.drafted == b.drafted && a.accepted == b.accepted &&
+                a.lookup == b.lookup && a.lookup_accepted == b.lookup_accepted,
+            "lookup changed tokens, RNG or proposals with batch peers at C" +
+                std::to_string(width) + " cycle " + std::to_string(cycle) +
+                " row " + std::to_string(i) + " (accepted " +
+                std::to_string(a.accepted) + "/" + std::to_string(b.accepted) +
+                ")");
         RequireExact(serial[i]->Logits(), batched[i]->Logits(),
                      "lookup changed batched target logits");
         auto left = samplers[i], right = twins[i];
@@ -2278,9 +2297,16 @@ void CheckExecutionModes(const std::shared_ptr<qfn::Model>& model,
   std::vector<std::int32_t> prompt(prompt_tokens);
   for (std::size_t i = 0; i < prompt.size(); ++i)
     prompt[i] = pattern[i % pattern.size()];
+  // A model without a vision encoder (a text-only GGUF such as Flash-Next)
+  // cannot take image input at all: only the image case is skipped, the
+  // text execution modes below still run.
+  if (with_image && model->VisionEncoder() == nullptr) {
+    std::cout << "execution modes image case: model has no vision encoder, "
+                 "text prompt only\n";
+    with_image = false;
+  }
   if (with_image) {
-    Require(model->VisionEncoder() != nullptr && prompt_tokens >= 4,
-            "image prefill requires its encoder and four image tokens");
+    Require(prompt_tokens >= 4, "image prefill requires four image tokens");
     auto image = std::make_shared<vision::Prompt>();
     const vision::ImageGrid grid{0, 2, 2};
     std::fill_n(prompt.begin(), 4, vision::kImageToken);

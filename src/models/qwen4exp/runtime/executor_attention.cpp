@@ -603,7 +603,7 @@ bool Executor::Attention(
       AttentionMaskExtent(start_pos, n_tokens, config().indexer_top_k,
                           config().compress_ratio, mask_words_, sparse);
   const unsigned key =
-      prefill_phase * Prefill | (n_tokens > kVecBatch) * Wide |
+      prefill_phase * Prefill | MatrixRows(n_tokens) * Wide |
       (n_tokens <= 2) * Pair | staged * Staged | sparse * Sparse | mask_extent |
       split_checkpoint * Checkpoint | last_only * Last |
       projections_ready * Ready | project_output * Output | layer.term_key |

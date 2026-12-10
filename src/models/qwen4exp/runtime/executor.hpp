@@ -96,6 +96,8 @@ struct AbliterationSpan;
 struct AbliterationAddSpan;
 struct SnapshotHeader;
 using SnapshotRows = std::array<std::uint32_t, 4>;
+/// (payload offset, bytes) of one snapshot region.
+using SnapshotRange = std::pair<std::uint64_t, std::uint64_t>;
 struct PrefillCheckpoint;
 
 /// Sessions one batched pass packs (ForwardBatch, SubmitMtpBatch, a
@@ -885,6 +887,9 @@ public:
   };
   [[nodiscard]] std::uint64_t SnapshotBytes(const Session& session,
                                             std::uint32_t hidden_rows) const;
+  /// Executor-payload ranges of the draft model's own state.
+  [[nodiscard]] std::vector<SnapshotRange> SnapshotDraftRanges(
+      const Session& session, std::uint32_t hidden_rows) const;
   [[nodiscard]] std::uint64_t PrefillCheckpointBytes(
       const Session& session, std::uint32_t position) const;
   [[nodiscard]] bool SaveSnapshot(
@@ -1353,7 +1358,8 @@ private:
   static void BindSnapshotSlots(core::plan::BlockTable& bindings);
   template<class Visit>
   std::uint64_t WalkSnapshot(const SnapshotHeader& h, const Session* session,
-                             Visit&& visit) const;
+                             Visit&& visit,
+                             std::vector<SnapshotRange>* draft = nullptr) const;
 
   /// An activation batch quantized once for the decode GEMVs; `data` is
   /// null when the batch is wide enough for the tiled path.

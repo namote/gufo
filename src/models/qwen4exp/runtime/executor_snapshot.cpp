@@ -325,6 +325,10 @@ struct Executor::SnapshotSlots {
   const Session* session;
   const RegionVisitor& visit;
   std::uint64_t offset = sizeof(SnapshotHeader);
+  /// Collects the draft model's own regions (its indexer, K/V and residual),
+  /// when set.
+  std::vector<SnapshotRange>* draft_ranges = nullptr;
+  bool in_draft = false;
 
   bool Region(void* device, std::uint64_t bytes, const char* what,
               std::uint64_t row_bytes = 0, bool draft = false,
@@ -333,6 +337,8 @@ struct Executor::SnapshotSlots {
         !visit(device, offset, bytes, what, row_bytes, draft, pooled)) {
       return false;
     }
+    if (bytes != 0 && in_draft && draft_ranges != nullptr)
+      draft_ranges->push_back({offset, bytes});
     offset += bytes;
     return true;
   }
@@ -444,15 +450,16 @@ struct Executor::SnapshotSlots {
       return true;
     const auto width = std::uint64_t{h.kv_row} * sizeof(__half);
     const auto bytes = h.mtp_position * width;
-    return Index(0, h.mtp_position, h.mtp_blocks, true) &&
-           Slot(ContinuationPart::kDraftKey, 0, bytes, "draft K cache",
-                width) &&
-           Slot(ContinuationPart::kDraftValue, 0, bytes, "draft V cache",
-                width) &&
-           Slot(ContinuationPart::kDraftResidual, 0,
-                h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float)
-                                     : 0,
-                "draft residual") &&
+    in_draft = true;
+    const bool drafted =
+        Index(0, h.mtp_position, h.mtp_blocks, true) &&
+        Slot(ContinuationPart::kDraftKey, 0, bytes, "draft K cache", width) &&
+        Slot(ContinuationPart::kDraftValue, 0, bytes, "draft V cache", width) &&
+        Slot(ContinuationPart::kDraftResidual, 0,
+             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
+             "draft residual");
+    in_draft = false;
+    return drafted &&
            Slot(ContinuationPart::kKeptHidden, 0,
                 std::uint64_t{h.hidden_rows} * h.hc_dim * sizeof(float),
                 "kept trunk rows");
@@ -470,10 +477,11 @@ void Executor::BindSnapshotSlots(core::plan::BlockTable& bindings) {
 
 template<class Visit>
 std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
-                                     const Session* session,
-                                     Visit&& visit) const {
+                                     const Session* session, Visit&& visit,
+                                     std::vector<SnapshotRange>* draft) const {
   const RegionVisitor visitor = std::ref(visit);
   SnapshotSlots slots{config(), h, session, visitor};
+  slots.draft_ranges = draft;
   if (!runtime_.programs().sequence.VisitRegions(&slots))
     return 0;
   return slots.offset +
@@ -492,6 +500,24 @@ std::uint64_t Executor::SnapshotBytes(const Session& session,
   return WalkSnapshot(h, nullptr,
                       [](void*, std::uint64_t, std::uint64_t, const char*,
                          std::uint64_t, bool, bool) { return true; });
+}
+
+std::vector<SnapshotRange> Executor::SnapshotDraftRanges(
+    const Session& session, std::uint32_t hidden_rows) const {
+  SnapshotHeader h =
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+  h.blocks = session.blocks_;
+  h.mtp_blocks = session.mtp_.blocks;
+  h.mtp_position = session.mtp_.position;
+  h.mtp_residual_valid = session.mtp_.residual_valid;
+  h.hidden_rows = hidden_rows;
+  std::vector<SnapshotRange> ranges;
+  WalkSnapshot(
+      h, nullptr,
+      [](void*, std::uint64_t, std::uint64_t, const char*, std::uint64_t, bool,
+         bool) { return true; },
+      &ranges);
+  return ranges;
 }
 
 bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,

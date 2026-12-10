@@ -10,7 +10,12 @@ void Project(const void* w, const float* x, float* y, std::size_t tokens,
   // logical wave for wider token tiles to keep them in registers.
   constexpr bool iq4 = Type == core::GgmlType::kIQ4_XS;
   constexpr unsigned lanes = iq4 && Width <= 4 ? 16 : 32;
-  constexpr unsigned rows = Width == 16 ? (iq4 ? 2 : 6) : 4;
+  // Width-16 Q4_K/Q5_K holds each row's carried strip sub-block (one load
+  // decodes two steps); four rows keep that and the 16-token partials in
+  // registers.
+  constexpr bool q45 =
+      Type == core::GgmlType::kQ4_K || Type == core::GgmlType::kQ5_K;
+  constexpr unsigned rows = Width == 16 ? (iq4 ? 2 : (q45 ? 4 : 6)) : 4;
   constexpr unsigned waves = 8;
   // A strip lane's two sub-blocks share one stage (LaneSub16).
   constexpr unsigned tiles =

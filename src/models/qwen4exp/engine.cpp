@@ -1096,6 +1096,20 @@ std::uint64_t Session::SnapshotBytes() const {
          model_->executor_->SnapshotBytes(*session_, KeptHiddenRows());
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>>
+Session::SnapshotDraftRanges() const {
+  if (!valid_)
+    return {};
+  const std::uint64_t host = SessionSnapshotHostBytes(
+      static_cast<std::uint32_t>(tokens_.size()), model_->VocabSize(),
+      ContinuationIdentity(tokens_.size()).size());
+  auto ranges =
+      model_->executor_->SnapshotDraftRanges(*session_, KeptHiddenRows());
+  for (auto& range : ranges)
+    range.first += host;
+  return ranges;
+}
+
 std::uint64_t Session::PrefillCheckpointBytes(std::uint32_t position) const {
   if (!session_->VisionLayout().images.empty())
     return 0;

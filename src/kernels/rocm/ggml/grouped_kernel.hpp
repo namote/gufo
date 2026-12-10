@@ -195,10 +195,11 @@ __launch_bounds__(WavesPerBlock * 32, (MinWaves * 32 / HardwareWaveSize > 0
           for (Index token_base = 0; token_base < Batch;
                token_base += TokensPerStep) {
             if constexpr (LogicalLanes == 16 ||
-                          (RowsPerWave == 6 && HardwareWaveSize == 64 &&
+                          (HardwareWaveSize == 64 &&
                            ((Batch == 16 && (WType == core::GgmlType::kQ4_K ||
                                              WType == core::GgmlType::kQ5_K)) ||
-                            (WType == core::GgmlType::kQ6_K &&
+                            (RowsPerWave == 6 &&
+                             WType == core::GgmlType::kQ6_K &&
                              (Batch == 14 || Batch == 16))))) {
               // Bound live token loads to avoid spilling the output partials.
               // This fence preserves every dot and reduction order.

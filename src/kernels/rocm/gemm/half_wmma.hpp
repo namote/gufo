@@ -320,12 +320,28 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
                                   : row * (Plain ? input_stride : k));
   }
 
-  uint4 ra[PFA][2], rb[PFB][2], headers[PFA];
+  uint4 rb[PFB][2], headers[PFA];
   uint2 iq_headers[PFA];
   RawIqWeights raw_iq[PFA];
   struct NoRaw {};
-  std::conditional_t<DecodeStage == 2, RawWeights<Type>, NoRaw> raw[PFA];
-  std::conditional_t<Mixed && UpRaw, RawWeights<UpType>, NoRaw> raw_up[PFA];
+  using GateRaw = std::conditional_t<DecodeStage == 2, RawWeights<Type>, NoRaw>;
+  using UpRawWeights =
+      std::conditional_t<Mixed && UpRaw, RawWeights<UpType>, NoRaw>;
+  struct SplitOperand {
+    uint4 ra[2];
+    GateRaw raw;
+    UpRawWeights up;
+  };
+  // A thread's weight rows are all gate rows or all up rows: row % 32 is
+  // (tid / BK) % 32 for every p. Its gate and up operands share registers.
+  union SharedOperand {
+    __device__ SharedOperand() {}
+    uint4 ra[2];
+    GateRaw raw;
+    UpRawWeights up;
+  };
+  static_assert(!Mixed || (kThreads / BK) % 32 == 0);
+  std::conditional_t<Mixed, SharedOperand, SplitOperand> op[PFA];
   const auto fetch_iq = [&](int p, int kk) {
     if ((kk & 12) == 0)
       __builtin_memcpy(
@@ -348,19 +364,19 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
   const auto fetch_up = [&](int p, int kk) {
     if constexpr (Mixed) {
       if constexpr (UpRaw)
-        raw_up[p] = fetch_raw.template operator()<UpType>(p, kk);
+        op[p].up = fetch_raw.template operator()<UpType>(p, kk);
       else if constexpr (UpType == gufo::core::GgmlType::kIQ4_XS ||
                          UpType == gufo::core::GgmlType::kIQ4_NL) {
         const auto packed = LoadIqHalf<UpType>(w_row[p], unsigned(kk));
-        ra[p][0] = packed.low;
-        ra[p][1] = packed.high;
+        op[p].ra[0] = packed.low;
+        op[p].ra[1] = packed.high;
       } else {
         gufo::hip::QuantSub16 q;
         gufo::hip::DecodeQuantSub16<true>(UpType, w_row[p], kk, q);
         const auto packed =
             __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
-        ra[p][0] = packed.low;
-        ra[p][1] = packed.high;
+        op[p].ra[0] = packed.low;
+        op[p].ra[1] = packed.high;
       }
     }
   };
@@ -384,39 +400,39 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           if (Mixed && (idx / BK) % 32 >= 16)
             fetch_up(p, kk);
           else if constexpr (DecodeStage == 2)
-            raw[p] = fetch_raw.template operator()<Type>(p, kk);
+            op[p].raw = fetch_raw.template operator()<Type>(p, kk);
           else if constexpr (CacheIqHeader &&
                              Type == gufo::core::GgmlType::kIQ4_XS) {
             fetch_iq(p, kk);
           } else if constexpr (Type == gufo::core::GgmlType::kIQ4_XS ||
                                Type == gufo::core::GgmlType::kIQ4_NL) {
             const auto packed = LoadIqHalf<Type>(w_row[p], unsigned(kk));
-            ra[p][0] = packed.low;
-            ra[p][1] = packed.high;
+            op[p].ra[0] = packed.low;
+            op[p].ra[1] = packed.high;
           } else if constexpr (Plain) {
             const auto packed = ReadHalfK16<WholeK16>(
                 reinterpret_cast<const short*>(w_row[p]), kk * 16, k);
-            ra[p][0] = packed.low;
-            ra[p][1] = packed.high;
+            op[p].ra[0] = packed.low;
+            op[p].ra[1] = packed.high;
           } else {
             gufo::hip::QuantSub16 q;
             gufo::hip::DecodeQuantSub16<true>(Type, w_row[p], kk, q);
             const auto packed =
                 __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
-            ra[p][0] = packed.low;
-            ra[p][1] = packed.high;
+            op[p].ra[0] = packed.low;
+            op[p].ra[1] = packed.high;
           }
         } else {
           if constexpr (CacheIqHeader)
             raw_iq[p] = {};
-          ra[p][0] = make_uint4(0, 0, 0, 0);
-          ra[p][1] = make_uint4(0, 0, 0, 0);
-          if (Mixed && (idx / BK) % 32 >= 16)
+          op[p].ra[0] = make_uint4(0, 0, 0, 0);
+          op[p].ra[1] = make_uint4(0, 0, 0, 0);
+          if (Mixed && (idx / BK) % 32 >= 16) {
             fetch_up(p, kk);
-          else if constexpr (DecodeStage == 2)
-            raw[p] = {};
-          if constexpr (Mixed && UpRaw)
-            raw_up[p] = {};
+            if constexpr (Mixed && UpRaw)
+              op[p].up = {};
+          } else if constexpr (DecodeStage == 2)
+            op[p].raw = {};
         }
       }
     }
@@ -457,12 +473,12 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
       if constexpr (UpRaw) {
         const auto q =
             DecodeRaw<UpType, (CacheQ5Header &&
-                               UpType == core::GgmlType::kQ5_K)>(raw_up[p]);
+                               UpType == core::GgmlType::kQ5_K)>(op[p].up);
         const auto packed =
             __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
         StoreSwizzled(dst, packed.low, packed.high, row);
       } else {
-        StoreSwizzled(dst, ra[p][0], ra[p][1], row);
+        StoreSwizzled(dst, op[p].ra[0], op[p].ra[1], row);
       }
     }
   };
@@ -496,7 +512,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
           } else if constexpr (DecodeStage != 0) {
             const auto q =
                 DecodeRaw<Type, (CacheQ5Header &&
-                                 Type == core::GgmlType::kQ5_K)>(raw[p]);
+                                 Type == core::GgmlType::kQ5_K)>(op[p].raw);
             const auto packed =
                 __builtin_bit_cast(HalfWeights, DecodeHalfAffine<true>(q));
             StoreSwizzled(dst, packed.low, packed.high, row);
@@ -505,7 +521,7 @@ __launch_bounds__(WM * WN * 32) __global__ void HalfPrefillGemmKernel(
             const auto packed = DecodeIqRaw(raw_iq[p]);
             StoreSwizzled(dst, packed.low, packed.high, row);
           } else
-            StoreSwizzled(dst, ra[p][0], ra[p][1], row);
+            StoreSwizzled(dst, op[p].ra[0], op[p].ra[1], row);
         }
       }
     }

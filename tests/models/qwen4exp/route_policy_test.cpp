@@ -283,7 +283,7 @@ void CheckMeasuredTables() {
               SelectTile(1024, 1537, 3584) != Tile::kWave64Rows &&
               SelectTile(1024, 1536, 3072) != Tile::kWave64Rows &&
               SelectTile(96, 2048, 1024) == Tile::kWave64Square &&
-              SelectTile(8, 33, 32) == Tile::kShort &&
+              SelectTile(1, 33, 32) == Tile::kMedium &&
               SelectTile(9, 33, 32) == Tile::kMedium &&
               SelectTile(96, 512, 32) == Tile::kNarrow &&
               SelectTile(96, 513, 32) == Tile::kWide,

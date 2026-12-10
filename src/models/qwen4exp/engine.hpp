@@ -624,6 +624,12 @@ public:
   }
   /// Bytes a snapshot of the current context occupies.
   [[nodiscard]] std::uint64_t SnapshotBytes() const;
+  /// (offset, bytes) ranges of a snapshot of the current context that hold
+  /// the draft model's own state (MTP indexer, K/V and residual). Batched
+  /// and solo drafting may round these differently; the target state, the
+  /// output and its sampling never differ.
+  [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>>
+  SnapshotDraftRanges() const;
   [[nodiscard]] std::uint64_t PrefillCheckpointBytes(
       std::uint32_t position) const;
   /// Captures the whole context and speculative length controller. Mutable
