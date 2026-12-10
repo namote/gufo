@@ -10203,3 +10203,69 @@ CLI (`--context 16384`) AR repeat and spec == AR for q4, fng, 27B, c03: all
 EQUAL; every AR text equals the HEAD run's (b7). Op tests
 `qwen_gpu_ops_test`, `qwen_q4kxl_quant_ops_test`, `qwen_l1_norm_module_test`,
 `verify_row_order_test`, `qwen4exp.qwen4_ops`, `qwen4exp.glue_ops` pass.
+
+### fng/c03 AR and prefill vs base re-attributed; gate-first GateRotatedContext kept; routed prefill and AR gate/up screens rejected (2026-12-10)
+Attribution vs pre-refactor base 1700ab736, HEAD 1c129a9b2 (serialized
+`bench` traces, `build/codex/b9/tr`, scripts `b9/sc/tr.sh`, `b9/an/ppdiff.py`;
+AR roles with `build/codex/fng/an/ar.py`):
+- fng AR (-p 16 -n 64), busy per token base 31475 / HEAD 31819 us (+344).
+  Routed gate/up Q4_K pair 86.5 -> 91.1 us per launch (+220 us/token; 18.4 MB,
+  213 vs 202 GB/s), Q8_0 down ~85 -> 88.9 (x5), Q5_1 down ~60.6 -> 63.3
+  (x43, the accepted staged-int8 loss), HC mix 48.9 -> 50.2 (+120), GDN
+  +54; dense -107.
+- fng pp2048: serialized busy 1114.1 -> 1122.7 ms. Routed pair 220.9 ->
+  235.1 ms (48 launches), routed down 149.9 -> 158.5; dense -15.6. In the
+  concurrent trace (no serialization) the timed pass spans 1102.3 -> 1122.2
+  ms; per layer the main lane loses pair +0.09, down +0.26, GDN +0.16 and
+  router-ready +0.11 ms (the side-lane shared expert W8A8 now runs beside
+  the F16 router GEMM, 0.17 ms alone, 0.44 ms beside it; base started the
+  side lane after TopK). Base's overlap gained 12 ms over its serialized
+  sum, HEAD's about 1 ms.
+- c03 pp2048: serialized busy 1344.1 -> 1369.4 ms: GateRotatedContext
+  0.915 -> 1.476 ms per launch (+6.7 ms, 12 launches), EXL3
+  `HalfPrefillGemmKernel` tiles +12.6 ms with equal resources and launch
+  counts (256x256 +2.4 %, 128x256 +10 %; inside serialized trace noise),
+  `ActivateExpertRows` 23.0+2.6 -> 28.0+2.6 ms, GDN +4.1, attention equal.
+Kept:
+- `GateRotatedContextKernel`: the lane's gate strip is loaded before the
+  rotation. ISA before: each `global_load` of g[j] sat after channel j's
+  five `ds_bpermute` exchanges with `vmcnt(0)`. After: gate loads issued
+  up front, butterflies batched. Bits unchanged (same products in the same
+  order). c03 serialized pp2048: 17.71 -> 11.29 ms per pass (base 10.98).
+  The row strip keeps unaligned access (ctx is a float-aligned overlay slot,
+  so a 16-byte alignment promise would be false).
+Served and bench, H C C H after host preflight (`b9/speed.log`, HEAD
+1c129a9b2 binary vs bundle):
+| metric | HEAD | bundle |
+|---|---|---|
+| c03 pp2048 | 1492.2 / 1484.5 | 1492.0 / 1492.8 (+0.3 %, noise level) |
+| c03 pp8192 | 1562.7 / 1558.2 | 1565.1 / 1563.5 (+0.2 %) |
+| c03 tg128 | 33.29 / 33.32 | 33.30 / 33.43 |
+| c03 MTP s1 10 prompts | 52.76 / 54.47 | 52.66 / 53.31 (c03 bimodal host noise; drafts 1259/884 every run) |
+| fng pp2048 / pp8192 / tg128 (control, kernel not run) | 1817.9 / 1820.9, 1883.5 / 1883.9, 31.10 / 31.08 | 1818.4 / 1815.6, 1883.5 / 1883.4, 31.01 / 31.00 |
+The serialized -6.4 ms does not reach the wall: in the concurrent run the
+kernel shares the GPU with the side lane. Kept as a bit-identical kernel
+gain with no wall loss.
+Definition checks (bundle, `b9/correct.log`): MTP/DFlash2 == AR for q4,
+fng, c03 (200 tokens short and code, 64 after ~2,400 tokens) and 27B (200,
+1,100, 64); q4 AR repeat; long CLI (`--context 16384`) AR repeat and spec
+== AR for q4, fng, 27B, c03: all EQUAL; every AR text equals the b8 run.
+Op tests: qwen4exp attention/exl3_ops/glue pass. No tolerance changed.
+Rejected (each bit-identical to HEAD; measured):
+- Routed prefill weight exchange by `v_permlanex16` + selects instead of
+  16 `ds_swizzle` (standalone `b9/rb/rbench.hip`, production kernel, 2048
+  tokens): fng pair 5.72-5.85 -> 5.91-5.93 ms, q4 Q4_K pair 2.42 -> 2.47-2.53,
+  Q5_K pair 2.66-2.67 -> 2.67-2.70; downs neutral. Confirms the 11n move.
+- `ForAffineStrips` loading the next strip before the current strip's math
+  (AR gate/up Q4_K pair, serialized AR trace): 91.1 -> 93.5 us (reload on the
+  last strip) and 93.2 us (conditional load). Occupancy already hides it.
+- Paired routed AR rows in 8-wave blocks instead of 2 (`Channels`): 91.1 ->
+  91.9 us. The two-wave rule stays.
+- `BucketExpert` as a wave-cooperative 32-way search (2 dependent loads
+  instead of 9 for 512 experts): c03 `ActivateExpertRows` 27.97 -> 27.89 ms
+  per pass, neutral; the lookup is not its cost.
+Open: fng routed down (+0.26 ms per layer on the critical path) and pair;
+the side-lane shared expert slowing the F16 router GEMM (426653c31 measured
+neutral); c03 `ActivateExpertRows` +18 %; fng AR gate/up at 84 % of DRAM vs
+base 89 %; Qwen4 GDN prefill (not attempted). Pre-existing:
+`qwen4exp.exl3_moe_kernel` routed CPU L2 0.0154 (F5, fixture).

@@ -338,12 +338,15 @@ __launch_bounds__(256) __global__
   float* p = ctx + std::size_t{row} * d + channels * lane;
   const float* g = qg + std::size_t{row / heads} * qg_stride +
                    (row % heads * 2 + 1) * d + channels * lane;
-  float out[channels];
+  // Every gate load is issued before the butterflies; loaded inside the
+  // store loop, each one waited behind its channel's exchanges.
+  float gate[channels], out[channels];
+  __builtin_memcpy(gate, g, sizeof(gate));
   kv::RotateLane<channels>(p, out, lane);
 #pragma unroll
   for (unsigned j = 0; j < channels; ++j)
     p[j] = out[j] =
-        w8a8::Materialize(out[j]) * w8a8::Materialize(SigmoidF(g[j]));
+        w8a8::Materialize(out[j]) * w8a8::Materialize(SigmoidF(gate[j]));
   if constexpr (d == 2 * hip::exl3::kSegment) {
     if (slabs.count == 0)
       return;
