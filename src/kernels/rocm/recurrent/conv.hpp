@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 
@@ -40,10 +41,15 @@ __device__ __forceinline__ float Conv4Value(float4 w, float x0, float x1,
   return dot * attention::SigmoidF(dot);
 }
 
-template<bool Stable>
+// `Tile` > 0: at most Tile rows (end - first <= Tile). Every row's input and
+// snapshot address load is issued before the first row's math, so a decode
+// tile waits for one memory round trip instead of one per row; the values
+// and stores are the per-row loop's. A non-null `tile` also receives row r's
+// output at tile[r * blockDim.x + threadIdx.x] (the block's LDS rows).
+template<bool Stable, unsigned Tile = 0>
 __device__ void ConvolveChannel(ConvRows job, const float* weights,
                                 std::size_t channel, std::size_t first,
-                                std::size_t end) {
+                                std::size_t end, float* tile = nullptr) {
   if (channel >= job.channels || first >= end)
     return;
   const unsigned retained = job.channel_major ? 4 : 3;
@@ -62,8 +68,10 @@ __device__ void ConvolveChannel(ConvRows job, const float* weights,
               : float4{0, 0, 0, 1};
   const bool capture =
       job.replay && job.positions && job.capture && *job.capture;
-  for (auto t = first; t < end; ++t) {
-    const float x = job.input[t * job.input_stride + channel];
+  const auto snapshot_of = [&](std::size_t t) -> float* {
+    return job.snapshots && t + 1 < job.rows ? job.snapshots[t] : nullptr;
+  };
+  const auto step = [&](std::size_t t, float x, float* snapshot) {
     if (capture)
       job.replay[ReplaySlot(0, job.replay_capacity, job.positions[t]) *
                      job.channels +
@@ -72,15 +80,35 @@ __device__ void ConvolveChannel(ConvRows job, const float* weights,
     window[1] = window[2];
     window[2] = window[3];
     window[3] = x;
-    job.output[t * job.output_stride + channel] =
+    const float value =
         weights ? Conv4Value<Stable>(taps, window[0], window[1], window[2], x)
                 : x * attention::SigmoidF(x);
-    if (job.snapshots && t + 1 < job.rows) {
-      float* snapshot = job.snapshots[t];
+    job.output[t * job.output_stride + channel] = value;
+    if (tile)
+      tile[(t - first) * blockDim.x + threadIdx.x] = value;
+    if (snapshot) {
 #pragma unroll
       for (unsigned j = 0; j < 3; ++j)
         snapshot[j * job.channels + channel] = window[j + 1];
     }
+  };
+  if constexpr (Tile != 0) {
+    assert(end - first <= Tile);
+    float xs[Tile];
+    float* snapshots[Tile];
+#pragma unroll
+    for (unsigned r = 0; r < Tile; ++r)
+      if (first + r < end) {
+        xs[r] = job.input[(first + r) * job.input_stride + channel];
+        snapshots[r] = snapshot_of(first + r);
+      }
+#pragma unroll
+    for (unsigned r = 0; r < Tile; ++r)
+      if (first + r < end)
+        step(first + r, xs[r], snapshots[r]);
+  } else {
+    for (auto t = first; t < end; ++t)
+      step(t, job.input[t * job.input_stride + channel], snapshot_of(t));
   }
   if (job.next_history)
     for (unsigned j = 0; j < retained; ++j)

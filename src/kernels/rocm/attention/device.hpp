@@ -81,6 +81,19 @@ __device__ void ProjectRow(const void* weights, const float* x, float* out,
       out[std::size_t{t} * m + row] = sums[t];
 }
 
+/// One weight row's dot with one input row on the calling wave, every lane
+/// receiving the sum: ProjectRow's one-token instance (same strips, order).
+template<WeightType Type, unsigned Strips = 4, unsigned Width = 4>
+__device__ float ProjectDot(const void* weights, const float* x, unsigned k,
+                            unsigned row) {
+  const auto* w =
+      static_cast<const DenseWeight<Type>*>(weights) + std::size_t{row} * k;
+  float sum[1];
+  ::gufo::hip::gemm::RowDots<1, Strips, Width, Width == 4, false, false>(
+      w, x, k, k, 1, sum);
+  return sum[0];
+}
+
 /// Block-range fusion (one launch running consecutive phases as block
 /// ranges): a producer block publishes its writes, then counts itself done.
 __device__ __forceinline__ void FusedDone(unsigned* counter) {

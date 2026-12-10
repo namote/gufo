@@ -9931,3 +9931,76 @@ Open: fng dense +1.1 ms, GDN verify +0.85 ms, Qwen4 GDN prefill epilogue
 and lm head Q6_K verify rows were not attempted. c03 (EXL3 routed experts)
 and 27B (dense) do not take the changed GGUF routed launches; their speed
 was not re-measured, only their MTP/DFlash2 == AR checks.
+
+### GDN fused decode: conv/norm and gate ranges folded, alpha/beta per block; fng MTP above base (2026-12-10)
+Cause of the GDN verify growth (fng R=8 72.6 us per launch vs base 49.8,
+q4 R=4 38.9 vs 31.3). In-kernel phase timestamps (temporary
+`wall_clock64` probe per block range, printf from the last epilogue block,
+`build/codex/b5/an/probe.py`; not kept) at HEAD d89860a80, fng, us from
+the first block: the recurrence itself was 5-13 us; the R growth was in
+three serial hand-offs before it:
+- alpha/beta projection: one wave per row walked all R tokens with
+  `ProjectRow<T, R, 2, 4>` (a `sched_barrier` per token: one load round trip
+  per token and strip pass), on the critical path of the recurrence's wait.
+- convolution: each thread's token loop issued one input load and one
+  snapshot-pointer load (device pointer table) per token after the previous
+  token's stores (aliasing), so a pass waited ~R round trips: conv end 13 us
+  at R=2, 38 us at R=8.
+- the Q/K norm range waited for every conv block, then the recurrence waited
+  for every norm block (~10 us per hand-off).
+Also seen: every lane recomputed Decay/Beta per token (~130 of ~425 loop
+instructions); the 3.1 MB (fng) / 2 MB (q4) F32 state read per pass is the
+DRAM floor (~13 / ~9 us); verify passes are chained (~10 replayed ring
+rows), and a pass that takes the chain past 16 rows flushes the state
+(+~20 us, why R >= 6 jumps in base and HEAD alike).
+Kept (every output bit-identical to HEAD, AR and verify instances):
+- `ConvolveChannel<Stable, Tile>`: a compile-time tile issues every row's
+  input and snapshot-pointer load before the first row's math (same values
+  and stores) and can write its outputs to an LDS tile.
+- The conv blocks normalize their own q/k heads from that tile
+  (`GdnNormalizeRow`, the old `GdnPrepRow` split per row, same pinned
+  ops); the norm range and its counter are gone.
+- The alpha/beta range is gone: each recurrence block computes its head's
+  2R gate dots (`ProjectDot`, ProjectRow's one-token order; with Width 4
+  the strips chain in column order, so equal to HEAD's AR and verify rows),
+  one per wave, plus Decay/Beta into LDS, in a prologue after its state loads
+  are issued and before chain replay. `AdvanceStateRow` takes the gates as a
+  functor (the non-fused `GdnKernel` computes them inline as before).
+Serialized serve traces, us per launch (mean), HEAD -> bundle (base):
+| model | R=1 | R=2 | R=3 | R=4 | R=5 | R=8 |
+|---|---|---|---|---|---|---|
+| fng | 29.9 -> 30.5 (AR bench) | 35.7 -> 34.4 (32.0) | 42.9 -> 37.6 (36.3) | 47.2 -> 40.9 (40.0) | 55.6 -> 44.9 (48.2) | 70.4 -> 50.6 (49.8) |
+| q4 | | 28.9 -> 26.7 | 33.2 -> 27.8 | 38.6 -> 32.8 (31.3) | 43.5 -> 34.8 | 62.4 -> 48.4 |
+Accepted loss: fng AR +0.6 us per GDN layer (the two dots now wait behind
+the state loads; ~+20 us per 31.8 ms token, not visible in tg128).
+Rejected on the way (serialized trace, us per launch): `Staged` multi-token
+alpha/beta rows in their own range: fng R=8 72.6 -> 63.6, VGPRs 200 -> 184;
+the same with one strip for 5+ tokens (VGPRs 120): R=5 47.3 -> 57.0 med, worse;
+one wave per (token, row) in its own range: R=8 59.4, the 12R extra blocks
+delay the recurrence blocks' dispatch.
+Served and bench, H C C H after host preflight (HEAD d89860a80 vs bundle):
+| metric | HEAD | bundle |
+|---|---|---|
+| fng MTP s1 10 prompts | 52.69 / 53.08 | 53.43 / 53.42 (+0.8 %, base 53.0) |
+| fng tg128 / pp2048 | 31.06 / 31.08, 1817.7 / 1817.5 | 31.06 / 31.10, 1816.3 / 1818.1 (neutral) |
+| fng pp8192 | 1881.2 / 1876.3 | 1875.7 / 1873.9 (-0.3 %, noise) |
+| q4 MTP s1 | 90.97 / 90.90 | 91.33 / 91.43 (+0.5 %) |
+| q4 tg128 / pp2048 | 59.03 / 59.10, 3618.6 / 3596.6 | 59.02 / 59.03, 3604.3 / 3609.5 (neutral) |
+| q4 pp8192 | 3693.7 / 3667.3 | 3682.8 / 3677.4 (neutral) |
+| c03 MTP s1 / pp8192 | 55.24 / 54.85, 1556.8 / 1556.4 | 55.24 / 55.23, 1556.0 / 1556.5 (neutral) |
+| 27B DFlash2 s1 / pp8192 | 28.68 / 28.62, 692.6 / 683.2 | 28.63 / 28.60, 687.6 / 681.9 (neutral) |
+Drafts and accepted counts equal in every run; served greedy text of all
+10 prompts (two 7,732-token) equal across all HEAD and bundle runs for q4,
+fng, c03 and 27B (only call ids differ).
+Definition checks (bundle): MTP == AR (200 tokens short and code, 64 after
+a ~2,400-token prompt) for q4, fng, c03; 27B DFlash2 == AR incl. code 1,100;
+q4 AR repeat EQUAL; long CLI (--context 16384) q4 and fng AR repeat and
+MTP == AR EQUAL. Op tests 14/14 (verify_row_order, ggml_gemm_parity,
+ggml_indexed, qwen4exp gdn/launcher_checks/qwen4/mtp/projection/hc_mix/
+attention/routed_wmma/glue/config/route_policy). Logs: build/codex/b5.
+Open (not attempted this round): q4 lm head Q6_K verify rows (int8 staged
+input), Qwen4 GDN prefill +14 %, fng dense +1.1 ms per R=8 pass. GDN next:
+fold the epilogue into the second recurrence block of each head (per-head
+counters sized by v_heads) and move the convolution into the recurrence
+blocks (removes the conv range that holds fng's last 16 recurrence blocks
+until ~19 us); the state read stays the floor.

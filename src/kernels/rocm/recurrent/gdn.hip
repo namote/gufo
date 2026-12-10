@@ -22,7 +22,7 @@ using attention::FusedClear;
 using attention::FusedDone;
 using attention::FusedWait;
 using attention::kThreads;
-using attention::ProjectRow;
+using attention::ProjectDot;
 using attention::SigmoidF;
 using w8a8::Materialize;
 using w8a8::QuantizeQ8_1Lane;
@@ -49,37 +49,27 @@ __global__ void HistoryShiftKernel(const float* input, unsigned stride,
 /// carries no block-wide reductions. One wave per (token, head) row.
 constexpr unsigned kGdnDim = kDeltaHeadTile;
 
-/// GdnPrepKernel's normalization of one (token, key head) row for one lane
-/// of a wave32: qv/kv hold elements r * 32 + lane on entry and the scaled
-/// values on return. Every step is pinned to the sequence the original
-/// kernel compiled to under fast-math (product, then FMA chain, butterfly
-/// sum whose last step adds eps to the partner first, rsqrt, product).
+/// GdnPrepKernel's normalization of one q or k head row for one lane of a
+/// wave32: v holds elements r * 32 + lane on entry and the scaled values on
+/// return. Every step is pinned to the sequence the original kernel
+/// compiled to under fast-math (product, then FMA chain, butterfly sum
+/// whose last step adds eps to the partner first, rsqrt, product).
 /// Normalizing inside GdnKernel instead did not keep these bits: chunked
 /// decode calls and prefill checkpoints then differed in the last ulp.
-__device__ __forceinline__ void GdnPrepRow(float (&qv)[kGdnDim / 32],
-                                           float (&kv)[kGdnDim / 32],
-                                           float eps) {
-  float qs = Materialize(qv[0] * qv[0]);
-  float ks = Materialize(kv[0] * kv[0]);
+__device__ __forceinline__ void GdnNormalizeRow(float (&v)[kGdnDim / 32],
+                                                float eps) {
+  float s = Materialize(v[0] * v[0]);
 #pragma unroll
-  for (std::uint32_t r = 1; r < kGdnDim / 32; ++r) {
-    qs = Materialize(__builtin_fmaf(qv[r], qv[r], qs));
-    ks = Materialize(__builtin_fmaf(kv[r], kv[r], ks));
-  }
+  for (std::uint32_t r = 1; r < kGdnDim / 32; ++r)
+    s = Materialize(__builtin_fmaf(v[r], v[r], s));
 #pragma unroll
-  for (int offset = 16; offset > 1; offset >>= 1) {
-    qs = Materialize(qs + XorLane(qs, offset));
-    ks = Materialize(ks + XorLane(ks, offset));
-  }
-  qs = Materialize(Materialize(eps + XorLane(qs, 1)) + qs);
-  ks = Materialize(Materialize(eps + XorLane(ks, 1)) + ks);
-  qs = Materialize(rsqrtf(qs));
-  ks = Materialize(rsqrtf(ks));
+  for (int offset = 16; offset > 1; offset >>= 1)
+    s = Materialize(s + XorLane(s, offset));
+  s = Materialize(Materialize(eps + XorLane(s, 1)) + s);
+  s = Materialize(rsqrtf(s));
 #pragma unroll
-  for (std::uint32_t r = 0; r < kGdnDim / 32; ++r) {
-    qv[r] = Materialize(qv[r] * qs);
-    kv[r] = Materialize(kv[r] * ks);
-  }
+  for (std::uint32_t r = 0; r < kGdnDim / 32; ++r)
+    v[r] = Materialize(v[r] * s);
 }
 
 __device__ __forceinline__ void PrepareQkRow(const float* conv_out, float* qn,
@@ -100,7 +90,8 @@ __device__ __forceinline__ void PrepareQkRow(const float* conv_out, float* qn,
     qv[r] = conv[kh * d + i];
     kv[r] = conv[k_heads * d + kh * d + i];
   }
-  GdnPrepRow(qv, kv, eps);
+  GdnNormalizeRow(qv, eps);
+  GdnNormalizeRow(kv, eps);
   float* q_out = qn + static_cast<std::size_t>(row) * d;
   float* k_out = kn + static_cast<std::size_t>(row) * d;
 #pragma unroll
@@ -254,21 +245,23 @@ __device__ __forceinline__ float UpdateGatedRow(float (&row)[slice],
   return WaveSum<kGdnLanes>(acc);
 }
 
-template<bool StreamStore, typename StateT, class WaitForRows, class Publish>
+/// `gates(t)` returns token t's {decay, beta} of head h (Decay, Beta).
+/// `prologue` runs once the state row's loads are issued, before any chain
+/// replay, so its own reads overlap them.
+template<bool StreamStore, typename StateT, class Prologue, class WaitForRows,
+         class Gates, class Publish>
 __device__ __forceinline__ void AdvanceStateRow(
-    const float* conv_out, const float* qn, const float* kn,
-    const float* alpha_beta, const float* a, const float* dt, StateT* state,
+    const float* conv_out, const float* qn, const float* kn, StateT* state,
     float* raw, RollbackRows snapshots, unsigned n_tokens, unsigned k_heads,
     unsigned v_heads, unsigned h, unsigned j, GdnCheckpoint checkpoint,
-    GdnChain chain, WaitForRows wait_for_rows, Publish publish) {
+    GdnChain chain, Prologue prologue, WaitForRows wait_for_rows, Gates gates,
+    Publish publish) {
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t slice = d / kGdnLanes;
   const std::uint32_t kh = h % k_heads;
   const std::uint32_t lane = threadIdx.x % kGdnLanes;
   const std::uint32_t i0 = lane * slice;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
-  const float a_h = a[h];
-  const float dt_h = dt[h];
   StateT* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
   float row[slice];
   static_assert(slice % 4 == 0);
@@ -307,6 +300,7 @@ __device__ __forceinline__ void AdvanceStateRow(
       }
     }
   };
+  prologue();
   // A chained state (GdnChainWords): replay the rows the state in memory
   // lacks, and store the result only when the host flushes the chain.
   const bool chained = chain.words != nullptr && chain.ring != nullptr;
@@ -321,7 +315,7 @@ __device__ __forceinline__ void AdvanceStateRow(
   const float q_scale = rsqrtf(static_cast<float>(d));
   // The fused scheduler overlaps the loads and chain replay above with
   // convolution/projection, then acquires their writes before reading a row.
-  const auto gate_lane = wait_for_rows();
+  wait_for_rows();
   const bool deferred = !chained && snapshots.At(0) != nullptr && n_tokens > 1;
   // Keep the token body shared by the first token and the continuation.
 #pragma clang loop unroll(disable)
@@ -330,13 +324,12 @@ __device__ __forceinline__ void AdvanceStateRow(
     const float* k = kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
     const float vv = conv_out[static_cast<std::size_t>(t) * channels +
                               2 * k_heads * d + h * d + j];
-    const float alpha = alpha_beta[t * 2 * v_heads + h + gate_lane];
-    const float beta = alpha_beta[t * 2 * v_heads + v_heads + h + gate_lane];
+    const float2 gate = gates(t);
     float kr[slice], error;
     __builtin_memcpy(kr, k, sizeof(kr));
     __builtin_amdgcn_sched_barrier(0);
-    const float decay = ::gufo::hip::recurrent::Decay(alpha, a_h, dt_h);
-    const float b = ::gufo::hip::recurrent::Beta(beta);
+    const float decay = gate.x;
+    const float b = gate.y;
     const float acc = UpdateGatedRow(row, q, vv, decay, b, kr, error);
     if (lane == 0) {
       raw[static_cast<std::size_t>(t) * v_heads * d + h * d + j] =
@@ -396,10 +389,16 @@ __launch_bounds__(kGdnRowsPerBlock* kGdnLanes) __global__
     snapshots = item.state_snapshots;
   }
   const unsigned j = blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
-  AdvanceStateRow<false>(
-      conv_out, qn, kn, alpha_beta, a, dt, state, raw, snapshots, n_tokens,
-      k_heads, v_heads, blockIdx.x, j, checkpoint, chain, [] { return 0u; },
-      [] {});
+  const unsigned h = blockIdx.x;
+  const float a_h = a[h];
+  const float dt_h = dt[h];
+  const auto gates = [&](unsigned t) {
+    return float2{Decay(alpha_beta[t * 2 * v_heads + h], a_h, dt_h),
+                  Beta(alpha_beta[t * 2 * v_heads + v_heads + h])};
+  };
+  AdvanceStateRow<false>(conv_out, qn, kn, state, raw, snapshots, n_tokens,
+                         k_heads, v_heads, h, j, checkpoint, chain, [] {},
+                         [] {}, gates, [] {});
 }
 
 /// Commit of state element `i`: read from `src`
@@ -590,17 +589,18 @@ struct BatchConvRows {
 
 /// Counters of GdnDecodeFusedKernel, zero between launches.
 struct GdnFusedState {
-  unsigned done[3];  ///< convolution, norm and recurrence blocks finished
+  unsigned done[2];  ///< convolution (with the norms), recurrence blocks done
   unsigned exited;   ///< epilogue blocks finished
-  unsigned ab_done;  ///< alpha/beta projection blocks finished
 };
 
-/// Fused one-tile decode scheduler (upstream #1459). Consecutive grid
-/// ranges compute the convolution, normalize Q/K, advance the state and
-/// gate the result. Blocks dispatch in index order so a waiting range
-/// cannot occupy the slots needed by an earlier range. State loads and
-/// deferred-chain replay overlap convolution and optional alpha/beta
-/// projection. Non-temporal state stores reduce dirty cache evictions
+/// Fused one-tile decode scheduler (upstream #1459). Two producer ranges
+/// and the epilogue: the convolution blocks also normalize their own Q/K
+/// head rows from LDS (no norm range); the recurrence blocks load their
+/// state rows, compute their head's gates (and alpha/beta projection rows)
+/// once per block and replay any chain while the convolution runs, then
+/// advance the state; the epilogue gates the result. Blocks dispatch in
+/// index order so a waiting range cannot occupy the slots needed by an
+/// earlier range. Non-temporal state stores reduce dirty cache evictions
 /// during the next layer's expert reads.
 template<WeightType ab_type, unsigned ab_tokens, typename StateT>
 __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
@@ -618,27 +618,10 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   constexpr std::uint32_t kGdnBlocksPerHead = d * kGdnLanes / kThreads;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::uint32_t conv_blocks = channels / kThreads;
-  const std::uint32_t prep_blocks = (n_tokens * k_heads + kWaves - 1) / kWaves;
   const std::uint32_t gdn_blocks = v_heads * kGdnBlocksPerHead;
   const std::uint32_t epilogue_blocks =
       (n_tokens * v_heads + kWaves - 1) / kWaves;
   std::uint32_t block = blockIdx.x;
-  const std::uint32_t ab_blocks =
-      ab_tokens != 0 ? (2 * v_heads + kWaves - 1) / kWaves : 0;
-
-  if constexpr (ab_tokens != 0) {
-    if (block < ab_blocks) {
-      const std::uint32_t row = block * kWaves + threadIdx.x / warpSize;
-      if (row < 2 * v_heads) {
-        ProjectRow<ab_type, ab_tokens, ab_tokens == 1 ? 4 : 2, 4>(
-            ab_w, ab_x, ab_out, 2 * v_heads, ab_k, row, threadIdx.x % warpSize);
-      }
-      FusedDone(&st->ab_done);
-      return;
-    }
-    block -= ab_blocks;
-  }
-
   if (block < conv_blocks) {
     const ConvRows rows{
         qkv,        conv_state,
@@ -646,49 +629,83 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
         n_tokens,   channels,
         qkv_stride, channels,
         false,      conv_snapshots.At(0) ? conv_snapshots.device : nullptr};
-    ConvolveChannel<false>(rows, conv_w, block * kThreads + threadIdx.x, 0,
-                           n_tokens);
+    constexpr unsigned kTile = ab_tokens ? ab_tokens : kRecurrentTileRows;
+    __shared__ float tile[kTile * kThreads];
+    ConvolveChannel<false, kTile>(
+        rows, conv_w, block * kThreads + threadIdx.x, 0, n_tokens, tile);
+    __syncthreads();
+    // GdnPrepKernel's rows of this block's q/k heads (d channels each),
+    // one wave per (token, head), read from the tile.
+    static_assert(kThreads % d == 0);
+    constexpr std::uint32_t kHeads = kThreads / d;
+    for (std::uint32_t r = threadIdx.x / warpSize; r < n_tokens * kHeads;
+         r += kWaves) {
+      const std::uint32_t t = r / kHeads;
+      const std::uint32_t local = r % kHeads;
+      const std::uint32_t head = block * kHeads + local;
+      if (head >= 2 * k_heads)
+        continue;
+      float v[d / 32];
+#pragma unroll
+      for (std::uint32_t i = 0; i < d / 32; ++i)
+        v[i] = tile[t * kThreads + local * d + i * warpSize +
+                    threadIdx.x % warpSize];
+      GdnNormalizeRow(v, eps);
+      float* dest = (head < k_heads ? qn : kn) +
+                    (std::size_t{t} * k_heads + head % k_heads) * d;
+#pragma unroll
+      for (std::uint32_t i = 0; i < d / 32; ++i)
+        dest[i * warpSize + threadIdx.x % warpSize] = v[i];
+    }
     FusedDone(&st->done[0]);
     return;
   }
   block -= conv_blocks;
 
-  if (block < prep_blocks) {
-    // GdnPrepKernel<false>.
-    FusedWait(&st->done[0], conv_blocks);
-    const unsigned row = block * kWaves + threadIdx.x / warpSize;
-    if (row < n_tokens * k_heads)
-      PrepareQkRow(conv_out, qn, kn, row, k_heads, channels, eps);
-    FusedDone(&st->done[1]);
-    return;
-  }
-  block -= prep_blocks;
-
   if (block < gdn_blocks) {
     const unsigned h = block / kGdnBlocksPerHead;
     const unsigned j = (block % kGdnBlocksPerHead) * (kThreads / kGdnLanes) +
                        threadIdx.x / kGdnLanes;
-    const auto acquire = [&] {
-      FusedWait(&st->done[1], prep_blocks);
-      unsigned gate_lane = 0;
-      if constexpr (ab_tokens != 0) {
-        FusedWait(&st->ab_done, ab_blocks);
-        // The projection was written by this grid. Keep its loads on the
-        // vector path so they observe the acquired producer's stores.
-        asm volatile("" : "+v"(gate_lane));
+    // Head h's gates, computed once per block instead of by every lane in
+    // the loop: gate i of 2 * n_tokens (token i / 2; decay from alpha for
+    // even i, beta for odd i) by wave i % kWaves, with its projection row
+    // when this launch projects alpha/beta. Runs once the state loads are
+    // issued, overlapping them and the convolution.
+    __shared__ float gates[2 * (ab_tokens ? ab_tokens : kRecurrentTileRows)];
+    const auto project = [&] {
+      for (std::uint32_t i = threadIdx.x / warpSize; i < 2 * n_tokens;
+           i += kWaves) {
+        const std::uint32_t t = i / 2;
+        const std::uint32_t row = (i % 2) * v_heads + h;
+        float value;
+        if constexpr (ab_tokens != 0) {
+          value = ProjectDot<ab_type>(ab_w, ab_x + std::size_t{t} * ab_k, ab_k,
+                                      row);
+          if (threadIdx.x % warpSize == 0 && block % kGdnBlocksPerHead == 0)
+            ab_out[std::size_t{t} * 2 * v_heads + row] = value;
+        } else {
+          value = alpha_beta[t * 2 * v_heads + row];
+        }
+        if (threadIdx.x % warpSize == 0)
+          gates[i] = i % 2 == 0 ? Decay(value, a[h], dt[h]) : Beta(value);
       }
-      return gate_lane;
     };
-    AdvanceStateRow<true>(conv_out, qn, kn, alpha_beta, a, dt, state, raw,
-                          state_snapshots, n_tokens, k_heads, v_heads, h, j,
-                          GdnCheckpoint{}, chain, acquire,
-                          [&] { FusedDone(&st->done[2]); });
+    const auto acquire = [&] {
+      FusedWait(&st->done[0], conv_blocks);
+    };
+    AdvanceStateRow<true>(conv_out, qn, kn, state, raw, state_snapshots,
+                          n_tokens, k_heads, v_heads, h, j, GdnCheckpoint{},
+                          chain, project, acquire,
+                          [&](unsigned t) {
+                            return float2{gates[2 * t], gates[2 * t + 1]};
+                          },
+                          [&] { FusedDone(&st->done[1]); });
     return;
   }
   block -= gdn_blocks;
 
   // GdnEpilogueKernel<false>, F32 rows (and their Q8_1 rows).
-  FusedWait(&st->done[2], gdn_blocks);
+  FusedWait(&st->done[1], gdn_blocks);
   {
     const std::uint32_t lane = threadIdx.x % warpSize;
     const std::size_t row = block * kWaves + threadIdx.x / warpSize;
@@ -715,9 +732,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
                              __HIP_MEMORY_SCOPE_AGENT) == epilogue_blocks - 1) {
     FusedClear(&st->done[0]);
     FusedClear(&st->done[1]);
-    FusedClear(&st->done[2]);
     FusedClear(&st->exited);
-    FusedClear(&st->ab_done);
   }
 }
 
@@ -1000,15 +1015,13 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     shift_history();
   if (fused_decode) {
     const std::uint32_t blocks = channels / kThreads +
-                                 (n_tokens * k_heads + waves - 1) / waves +
                                  v_heads * (kGdnDim * kGdnLanes / kThreads) +
                                  (n_tokens * v_heads + waves - 1) / waves;
     const auto launch =
         [&]<WeightType type, unsigned tokens, typename StateT>() {
           hipLaunchKernelGGL(
               (GdnDecodeFusedKernel<type, tokens, StateT>),
-              dim3(blocks +
-                   (tokens != 0 ? (2 * v_heads + waves - 1) / waves : 0)),
+              dim3(blocks),
               dim3(kThreads), 0, stream, projection.w, projection.x,
               projection.k, projection.out, qkv, qkv_stride, z, z_stride,
               alpha_beta, conv_w, a, dt, norm_w, conv_state, conv_scratch, qn,
