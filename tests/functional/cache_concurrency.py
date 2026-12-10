@@ -116,7 +116,9 @@ def check_cache_concurrency(client, model, checks, chat_result, concurrency,
         return results
 
     def answer(result, code):
-        assert result["text"].strip() == code and not result["tools"] \
+        # Qwen4 ends the bare code with a full stop ("ALPHA."); the check is
+        # which conversation's code came back, not its punctuation.
+        assert result["text"].strip().removesuffix(".") == code and not result["tools"] \
             and result["finish"] == "stop", result
 
     def wait_ms(result):
