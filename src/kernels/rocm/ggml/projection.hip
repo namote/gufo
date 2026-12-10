@@ -39,6 +39,13 @@ struct PackedRows {
   static constexpr bool kAffine =
       Format{} == Type::kQ4_K || Format{} == Type::kQ5_K;
 
+  // Grouped multi-token rows (MappedProjection::StagedBytes) stage every
+  // token's input once per block in LDS (w8a8::StageInput).
+  template<unsigned Tokens>
+  __host__ __device__ static std::size_t StagedBytes(unsigned k) {
+    return w8a8::StagedInputLds(Tokens, k / 32);
+  }
+
   template<unsigned Products, class Format, unsigned Tokens>
     requires(Products == 1 ? Tokens == 1 || Format{} != Type::kQ8_0
                            : kAffine<Format>)
@@ -46,14 +53,49 @@ struct PackedRows {
                        std::size_t row, unsigned k,
                        const unsigned (&token)[Tokens], unsigned count,
                        std::size_t ldx, float (&sums)[2][Tokens]) const {
-    const auto lane = threadIdx.x % 32;
     const std::size_t stride = ldx / 32;
     if constexpr (Format{} == Type::kQ8_0) {
       w8a8::PackedRowDot<1>(static_cast<const Q8_0Block*>(w) + row * (k / 32),
                             w8a8::PackedInput{x, stride}, token[0], 1, k / 32,
                             sums[0]);
       return;
+    } else {
+      DotsFrom<Products>(
+          [&](unsigned t, unsigned b, unsigned half, Words& v, __half2& ds) {
+            const auto& block = x[std::size_t(token[t]) * stride + b];
+            __builtin_memcpy(&v, block.qs + half * 16, sizeof(v));
+            ds = block.ds;
+          },
+          type, w, paired, row, k, count, sums);
     }
+  }
+
+  // Dots over the token inputs (input row source(t) of slot t) staged by
+  // the whole block; a wave whose row is past the matrix (active false) only
+  // stages.
+  template<unsigned Products, class Format, unsigned Tokens, class Source>
+    requires(Products == 1 && Tokens > 1 && Format{} != Type::kQ8_0)
+  __device__ void StagedDots(Format type, const void* w, std::size_t row,
+                             unsigned k, Source source, unsigned count,
+                             std::size_t ldx, float (&sums)[2][Tokens],
+                             bool active) const {
+    const auto staged =
+        w8a8::StageInput<Tokens>(x, ldx / 32, source, count, k / 32);
+    if (active)
+      DotsFrom<Products>(
+          [&](unsigned t, unsigned b, unsigned half, Words& v, __half2& ds) {
+            v = staged.Codes(0, t, b, 0, half);
+            ds = staged.Ds(t, b);
+          },
+          type, w, nullptr, row, k, count, sums);
+  }
+
+  // load(t, b, half, codes, ds): token slot t's K32 block b, code half.
+  template<unsigned Products, class Format, unsigned Tokens, class Load>
+  __device__ void DotsFrom(Load load, Format type, const void* w,
+                           const void* paired, std::size_t row, unsigned k,
+                           unsigned count, float (&sums)[2][Tokens]) const {
+    const auto lane = threadIdx.x % 32;
     const auto offset = row * QuantRowBytes(type, k);
     const auto* weights = static_cast<const uint8_t*>(w) + offset;
     const auto add = [&](unsigned j, const auto&... weights) {
@@ -61,19 +103,15 @@ struct PackedRows {
       constexpr unsigned halves = sizeof...(weights);
       const QuantSub16* decoded[]{weights...};
       // Every slot loads before the first dot so the token reads overlap; a
-      // slot past count reads a valid row and skips its math.
+      // slot past count reads a valid row (staged: an unwritten in-bounds LDS
+      // slot) and skips its math.
       Words v[Tokens][halves];
       __half2 ds[Tokens][halves];
 #pragma unroll
-      for (unsigned t = 0; t < Tokens; ++t) {
-        const auto* input = x + std::size_t(token[t]) * stride;
+      for (unsigned t = 0; t < Tokens; ++t)
 #pragma unroll
-        for (unsigned h = 0; h < halves; ++h) {
-          const auto& block = input[j / 2 + h];
-          __builtin_memcpy(&v[t][h], block.qs + (j % 2) * 16, sizeof(v[t][h]));
-          ds[t][h] = block.ds;
-        }
-      }
+        for (unsigned h = 0; h < halves; ++h)
+          load(t, j / 2 + h, j % 2, v[t][h], ds[t][h]);
       if constexpr (halves == 2 || Tokens > 1)
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -549,8 +587,9 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     kRowStripe<Weight>) {
         const auto stripe = [&]<unsigned Rows>() {
-          const auto strip = raster(MappedProjection<Weight, decltype(input), Rows>{
-              w, other, input, out, second, m, map, weight});
+          const auto strip =
+              raster(MappedProjection<Weight, decltype(input), Rows>{
+                  w, other, input, out, second, m, map, weight});
           const auto blocks =
               1 + (m - 1) / (strip.Channels(k) * strip.kRowsPerWave);
           if (other || m < strip.kRowsPerWave ||

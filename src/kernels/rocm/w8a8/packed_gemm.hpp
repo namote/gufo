@@ -26,6 +26,70 @@ struct PackedInput {
   }
 };
 
+// Multi-token row dots: every wave of a block dots the same token inputs, so
+// the block copies them once from global memory into dynamic LDS and each
+// wave reads them there (codes and scales split, a lane's 16-byte code half
+// is one aligned read). The values are the same Q8_1 blocks, so every dot
+// keeps its one-token order and result. Shape rule StagedInputLds.
+struct StagedInput {
+  const Words* codes;  // two halves per block
+  const __half2* ds;
+  unsigned stride;  // blocks per staged token
+  static constexpr bool kHalfScales = false;
+  __device__ int planes() const { return 1; }
+  __device__ Words Codes(int, unsigned t, unsigned b, int,
+                         unsigned half) const {
+    return codes[2 * (std::size_t{t} * stride + b) + half];
+  }
+  __device__ __half2 Ds(unsigned t, unsigned b) const {
+    return ds[std::size_t{t} * stride + b];
+  }
+  __device__ float Scale(int, unsigned t, unsigned b, int, unsigned) const {
+    return __half2float(__low2half(Ds(t, b)));
+  }
+};
+
+// LDS budget per block: half the 64 KiB a workgroup may hold, so two
+// staging blocks still share a CU (an 8-token lm head at K=2048 stages
+// 18 KiB). Longer rows read their inputs from global memory.
+inline constexpr std::size_t kStagedInputBytes = 32 * 1024;
+__host__ __device__ constexpr std::size_t StagedInputBytes(unsigned tokens,
+                                                           unsigned blocks) {
+  return std::size_t{tokens} * blocks * (2 * sizeof(Words) + sizeof(__half2));
+}
+// Shape rule: the dynamic LDS bytes of a block staging `tokens` rows of
+// `blocks` K32 blocks, 0 when it does not stage (one token or over budget).
+__host__ __device__ constexpr std::size_t StagedInputLds(unsigned tokens,
+                                                         unsigned blocks) {
+  const auto bytes = StagedInputBytes(tokens, blocks);
+  return tokens > 1 && blocks && bytes <= kStagedInputBytes ? bytes : 0;
+}
+
+// Collective over the block: copies blocks K32 blocks of each of the first
+// count rows (row source(t) of rows, stride blocks apart, t < Tokens) into
+// the kernel's dynamic LDS, then waits for every wave.
+template<unsigned Tokens, class Source>
+__device__ StagedInput StageInput(const Q8_1Block* rows, std::size_t stride,
+                                  Source source, unsigned count,
+                                  unsigned blocks) {
+  extern __shared__ Words staged_q8_1[];
+  auto* ds = reinterpret_cast<__half2*>(staged_q8_1 + 2 * Tokens * blocks);
+  const unsigned total = min(count, Tokens) * blocks;
+  for (unsigned i = threadIdx.x; i < total; i += blockDim.x) {
+    const auto& block =
+        rows[std::size_t{source(i / blocks)} * stride + i % blocks];
+    Words low, high;
+    __builtin_memcpy(&low, block.qs, sizeof(low));
+    __builtin_memcpy(&high, block.qs + 16, sizeof(high));
+    const __half2 scale = block.ds;
+    staged_q8_1[2 * i] = low;
+    staged_q8_1[2 * i + 1] = high;
+    ds[i] = scale;
+  }
+  __syncthreads();
+  return {staged_q8_1, ds, blocks};
+}
+
 struct PackedWeight {
   Words codes;
   std::uint32_t scale_bits;
@@ -51,10 +115,11 @@ inline constexpr unsigned kPackedTokenLanes = 32 / std::bit_ceil(Tokens);
 
 // Two lanes own a K32 block. Each token's sum ends in its contiguous lane
 // group, with the same wave butterfly order and one writer per token.
-template<unsigned Tokens, unsigned Rows = 1, bool WholeStrips = false>
+template<unsigned Tokens, unsigned Rows = 1, bool WholeStrips = false,
+         class Input = PackedInput>
 __device__ __forceinline__ void PackedRowDot(
-    const Q8_0Block* weights, PackedInput input, unsigned first,
-    unsigned active, unsigned blocks, float (&result)[Rows],
+    const Q8_0Block* weights, Input input, unsigned first, unsigned active,
+    unsigned blocks, float (&result)[Rows],
     const PackedWeight* prefetched = nullptr,
     const Q8_0Block* paired = nullptr) {
 #pragma clang fp reassociate(off)
@@ -157,19 +222,44 @@ struct PackedProjection {
   unsigned rows, padded;
   float scale;
 
+  // Bytes of dynamic LDS a Tokens-row launch stages its inputs in (0: the
+  // waves read the inputs from global memory).
+  template<unsigned Tokens>
+  __host__ __device__ static std::size_t StagedBytes(unsigned blocks) {
+    return Output != PackedOutput::kSiluQ8 ? StagedInputLds(Tokens, blocks) : 0;
+  }
+  // Every wave of the block stages the inputs, then rows below `rows` dot
+  // them from LDS.
+  template<unsigned Tokens>
+  __device__ void ProjectStaged(unsigned row, unsigned first, unsigned count,
+                                unsigned blocks, unsigned rows_end) const {
+    const auto staged = StageInput<Tokens>(
+        input.rows, input.stride, [&](unsigned t) { return first + t; }, count,
+        blocks);
+    if (row < rows_end)
+      Project<Tokens>(row, first, count, blocks, nullptr, staged, 0);
+  }
+
   template<unsigned Tokens>
   __device__ void Project(unsigned row, unsigned first, unsigned count,
                           unsigned blocks, float* group = nullptr) const {
+    Project<Tokens>(row, first, count, blocks, group, input, first);
+  }
+  template<unsigned Tokens, class Input>
+  __device__ void Project(unsigned row, unsigned first, unsigned count,
+                          unsigned blocks, float* group, Input source,
+                          unsigned source_first) const {
 #pragma clang fp reassociate(off)
     const unsigned t = threadIdx.x % 32 / kPackedTokenLanes<Tokens>;
     constexpr bool gated = Output == PackedOutput::kSwiGlu;
     constexpr bool share = gated && Tokens > 1;
     float dots[share ? 2 : 1], gate_dot[1];
     const auto offset = std::size_t{row} * blocks;
-    PackedRowDot<Tokens>(weights + offset, input, first, count, blocks, dots,
-                         nullptr, share && gate ? gate + offset : nullptr);
+    PackedRowDot<Tokens>(weights + offset, source, source_first, count, blocks,
+                         dots, nullptr,
+                         share && gate ? gate + offset : nullptr);
     if constexpr (gated && !share)
-      PackedRowDot<Tokens>(gate + offset, input, first, count, blocks,
+      PackedRowDot<Tokens>(gate + offset, source, source_first, count, blocks,
                            gate_dot);
     if (threadIdx.x % kPackedTokenLanes<Tokens> || t >= count)
       return;

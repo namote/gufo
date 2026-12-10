@@ -10004,3 +10004,75 @@ fold the epilogue into the second recurrence block of each head (per-head
 counters sized by v_heads) and move the convolution into the recurrence
 blocks (removes the conv range that holds fng's last 16 recurrence blocks
 until ~19 us); the state read stays the floor.
+
+### Multi-token row inputs staged in LDS: q4 lm head verify below base; GDN prefill and fng dense attributed (2026-12-10)
+Attribution (serialized `serve` traces, greedy code prompt, `build/codex/b6`,
+scripts `b6/sc`, `b6/an`; HEAD 5eeee7e1d):
+- q4 lm head (Q6_K 248320 x 2048, 417 MB, `MappedProjection<Q6_K,
+  PackedRows>` grouped rows, RowGemm<4>/<8>), us per verify pass, R =
+  1/2/3/4/5/8: base 1785/1799/1816/1834/1899/2475, HEAD 1762/1819/1939/2069/
+  2069/2286. AR is at 98.6 % of the 240 GB/s DRAM floor (1738 us); the
+  verify growth is input traffic: all 8 waves of a block (8 rows) read the
+  same R tokens' Q8_1 blocks from global memory, 8x the weight bytes at
+  K=2048, R=8.
+- fng dense +1.1 ms per R=8 pass vs base, by matrix (Q8_0 `PackedProjection`
+  RowGemm<8> unless noted, us per launch base -> HEAD): 2560 x 6144 (o/out
+  projections, 48 per pass) 78 -> 87 (+0.43 ms); 16384 x 2560 (36) 202 ->
+  207 (+0.18); 2560 x 640 shared down (48) 12.6 -> 16.1 (+0.17); 13312 x
+  2560 (12) 161 -> 167 (+0.07); BF16 `LinearRows` 4096 rows (12) 8.3 -> 21.9
+  (+0.16, base used a small GEMM kernel); lm head Q8_0 equal.
+- Qwen4 GDN prefill (`BatchedDeltaNetRowSplitKernel` f32, FuseHead, 32
+  blocks of 8 waves), us per launch: 2048 tokens HEAD 1539 vs base 1310 +
+  136 (separate boundary conv); 8192 tokens 6278 vs 5116 + 398 (+14 %).
+  Probes at 2048 (compile-time, not kept): no epilogue 1364 (-175), no
+  next-window fetch 1362 (-177), no recurrence math 1104 (-435). The window
+  structure (8-token windows, fetch one window ahead, all waves in the
+  epilogue at once) costs as much as the gap; ISA: the loop header copies the
+  register gate strip (`current_gate = next.gate`) after an `s_waitcnt
+  vmcnt(0)`, so the token after the fetch waits for it.
+Kept:
+- `w8a8::StageInput` (packed_gemm.hpp): a block whose waves dot the same
+  token rows copies their Q8_1 blocks once into dynamic LDS (codes as two
+  aligned 16-byte halves, scales apart) and every wave reads them there.
+  Shape rule `StagedInputLds(tokens, blocks)`: more than one token and at
+  most 32 KiB (half a workgroup's 64 KiB, so two blocks share a CU); the
+  launch (`LaunchRowMap`, map `StagedBytes<Tile>`) sizes the LDS with the
+  same rule the kernel decides with. Users: `PackedProjection` (Q8_0 rows,
+  plain and SwiGLU) and ggml `PackedRows` grouped unmapped rows
+  (`MappedProjection::StagedBytes`, `PackedRows::StagedDots`; waves past the
+  last row stage only). Same bytes and order: every verify row stays equal
+  to its AR row (ggml_indexed grouped == one-row memcmp at 3 and 10 rows, m
+  19, so the tail-wave case runs); AR launches are unchanged.
+  q4 lm head per pass (R = 1/2/3/4/5/8): 1757/1769/1780/1795/1865/1999 us
+  (base 1785/1799/1816/1834/1899/2475; R=4 -274 us vs HEAD). q4 dense per R=4
+  pass 7315 -> 7299. fng: the 2560 x 640 down 16.1 -> 14.0 us at R=8; K=6144
+  and K=2560 rows exceed the budget at 8 tokens and keep global reads.
+Rejected (GDN prefill, us per launch at 2048 tokens, HEAD 1539):
+- Window-outer token loop (fetch heads the window, not frame 0): 1688.
+- Gate strips staged in LDS with q/k/v (no register-carried gate): 1700.
+  Both change the loop's code generation for the worse; the probes above
+  are the open lead (epilogue alternated across wave groups with three row
+  slots, deeper fetch), not attempted further this round.
+Served and bench, H C C H after host preflight (HEAD 5eeee7e1d vs bundle):
+| metric | HEAD | bundle |
+|---|---|---|
+| q4 MTP s1 10 prompts | 91.60 / 91.36 | 92.30 / 91.97 (+0.7 %; 1261/833 every run) |
+| q4 tg128 / pp2048 | 58.92 / 59.02, 3631.6 / 3594.4 | 58.87 / 58.89, 3616.8 / 3603.9 (neutral) |
+| q4 pp8192 | 3706.3 / 3672.2 | 3678.8 / 3672.7 (inside the HEAD spread) |
+| fng MTP s1 | 52.66 / 53.27 | 53.37 / 53.23 (+0.6 %, noisy; 1213/886 every run) |
+| fng tg128 / pp2048 | 30.89 / 31.07, 1821.0 / 1819.3 | 30.94 / 31.03, 1818.7 / 1813.7 (neutral) |
+| fng pp8192 | 1879.4 / 1878.7 | 1879.5 / 1874.2 (neutral) |
+| c03 MTP s1 / pp8192 | 55.18 / 55.16, 1555.8 / 1556.6 | 55.26 / 55.22, 1556.1 / 1555.8 (neutral) |
+| 27B DFlash2 s1 / pp8192 | 28.67 / 28.59, 684.0 / 693.8 | 28.61 / 28.58, 686.9 / 681.3 (neutral, inside the HEAD spread) |
+Served greedy text of all 10 prompts equal across all four runs for q4,
+fng and c03 (outputs bit-identical by construction).
+Definition checks (bundle): MTP == AR (200 tokens short and code, 64 after
+a ~2,400-token prompt) for q4, fng, c03; 27B DFlash2 == AR incl. code
+1,100; q4 AR repeat EQUAL; long CLI (--context 16384) q4 and fng AR repeat
+and MTP == AR EQUAL. Op tests 14/14 (verify_row_order, ggml_gemm_parity,
+ggml_indexed, qwen4exp projection/qwen4/mtp/gdn/hc_mix/attention/
+routed_wmma/glue/config/route_policy/launcher_checks). No tolerance changed.
+Open: GDN prefill window structure (above); fng dense K=6144/2560 rows at 8
+tokens (stage in K chunks of the budget, same lane order); BF16
+`LinearRows` 4096-row verify (+0.16 ms per R=8 pass); GDN decode epilogue
+and convolution into the state blocks (not attempted).

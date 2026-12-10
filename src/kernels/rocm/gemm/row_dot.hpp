@@ -136,6 +136,14 @@ __global__ __launch_bounds__(256) void RowGemm(Map map, unsigned tokens,
                                        tail[channel]);
   } else if constexpr (channels > 8) {
     map.template ProjectGroup<Tokens>(row, t, count, k);
+  } else if constexpr (requires { Map::template StagedBytes<Tokens>(k); }) {
+    // Every wave stages the block's shared inputs (LaunchRowMap sized the
+    // dynamic LDS with the same rule).
+    if (Map::template StagedBytes<Tokens>(k))
+      map.template ProjectStaged<Tokens>(row + threadIdx.x / 32, t, count, k,
+                                         rows);
+    else if (const unsigned r = row + threadIdx.x / 32; r < rows)
+      map.template Project<Tokens>(r, t, count, k);
   } else if (const unsigned r = row + threadIdx.x / 32; r < rows) {
     map.template Project<Tokens>(r, t, count, k);
   }
@@ -208,19 +216,23 @@ void LaunchRowMap(Map map, unsigned tokens, unsigned rows, unsigned k,
   if constexpr (SplitK)
     channels /= 2;
   const unsigned blocks = 1 + (rows - 1) / channels;
+  // Dynamic LDS of a map whose multi-token blocks stage shared inputs.
+  std::size_t staged = 0;
+  if constexpr (requires { map.template StagedBytes<Tile>(k); })
+    staged = map.template StagedBytes<Tile>(k);
   if constexpr (requires { Map::kIndexed; })
     if (map.band > 1)
       RowGemm<Tile>
-          <<<tokens * blocks, threads, 0, stream>>>(map, tokens, rows, k);
+          <<<tokens * blocks, threads, staged, stream>>>(map, tokens, rows, k);
     else
-      RowGemm<Tile>
-          <<<dim3(tokens, blocks), threads, 0, stream>>>(map, tokens, rows, k);
+      RowGemm<Tile><<<dim3(tokens, blocks), threads, staged, stream>>>(
+          map, tokens, rows, k);
   else if (tokens == 1)
     RowGemm<1, Map, SplitK>
         <<<blocks, threads, 0, stream>>>(map, tokens, rows, k);
   else
     RowGemm<Tile, Map, SplitK>
-        <<<dim3(blocks, 1 + (tokens - 1) / Tile), threads, 0, stream>>>(
+        <<<dim3(blocks, 1 + (tokens - 1) / Tile), threads, staged, stream>>>(
             map, tokens, rows, k);
 }
 

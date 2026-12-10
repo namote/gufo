@@ -82,11 +82,26 @@ struct MappedProjection {
   // Unmapped rows all read the one weight matrix: a job owns Tokens rows.
   template<unsigned Tokens>
     requires kRows<Tokens>
-  bool Groups() const {
+  __host__ __device__ bool Groups() const {
     return !other && Unmapped() && map.pairs > 1;
   }
   __host__ __device__ bool Unmapped() const {
     return !map.ids && !map.offsets && !map.source && !map.destination;
+  }
+  // Bytes of dynamic LDS a Tokens-row launch stages its shared inputs in:
+  // grouped rows (every wave of a block dots the same tokens) whose input
+  // stages them (InputRows::StagedBytes and StagedDots); 0 otherwise.
+  template<unsigned Tokens>
+  __host__ __device__ std::size_t StagedBytes(unsigned k) const {
+    if constexpr (kRows<Tokens> && requires(InputRows input, Weight type,
+                                            float (&sums)[2][Tokens]) {
+                    InputRows::template StagedBytes<Tokens>(k);
+                    input.template StagedDots<1>(
+                        type, nullptr, 0, 0, [](unsigned t) { return t; }, 0, 0,
+                        sums, true);
+                  })
+      return Groups<Tokens>() ? InputRows::template StagedBytes<Tokens>(k) : 0;
+    return 0;
   }
   template<unsigned Tokens>
     requires(Stripe > 1 || kPair<Tokens>)
@@ -108,7 +123,9 @@ struct MappedProjection {
     // A staged input is written by every wave of the block (one job per
     // block) before any wave dots it; a wave past the last row still stages.
     constexpr bool staged = requires { InputRows::kStaged; };
-    if ((!staged && r >= m) || pair.output >= map.pairs ||
+    // Grouped rows staging their shared inputs: every wave stages.
+    const bool stages = grouped && StagedBytes<Tokens>(k) != 0;
+    if ((!staged && !stages && r >= m) || pair.output >= map.pairs ||
         pair.input >= map.source_rows)
       return;
     const bool valid = unsigned(pair.expert) < map.experts;
@@ -159,9 +176,24 @@ struct MappedProjection {
             format, w, row, k, source, count, map.ldx,
             r < m ? min(Stripe, m - r) : 0, sums[0]);
       } else if (kRows<Tokens> && !other) {
-        if constexpr (kRows<Tokens>)
+        // Grouped slot t reads input row Source(map, lead + t).
+        const auto slot = [&](unsigned t) { return Source(map, lead + t); };
+        // StagedBytes is nonzero only where StagedDots exists.
+        if constexpr (requires {
+                        input.template StagedDots<1>(format, w, row, k, slot,
+                                                     count, map.ldx, sums,
+                                                     true);
+                      }) {
+          if (stages)
+            input.template StagedDots<1>(format, w, row, k, slot, count,
+                                         map.ldx, sums, r < m);
+          else
+            input.template Dots<1>(format, w, nullptr, row, k, source, count,
+                                   map.ldx, sums);
+        } else if constexpr (kRows<Tokens>) {
           input.template Dots<1>(format, w, nullptr, row, k, source, count,
                                  map.ldx, sums);
+        }
       } else if (!other || !kPair<Tokens>) {
         sums[0][0] = input.Dot(format, w, row, k, pair.input, map.ldx);
         if (other)
