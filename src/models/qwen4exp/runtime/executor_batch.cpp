@@ -213,8 +213,23 @@ struct Executor::BatchCall {
   float* out{};
   bool shared_fused{};
   ggml::PackedProjection shared_projection{};
+  /// Row runs of the routed sum, each in its sessions' decode arithmetic
+  /// (MoeSumJoinsMixer); empty: one contracted sum over every row.
+  std::span<const MoeSumRun> sum_runs{};
   bool MoeLayer() {
-    return e.Moe(l, x, out, rows, error, false, false, nullptr, nullptr, mixed);
+    if (sum_runs.empty())
+      return e.Moe(l, x, out, rows, error, false, false, nullptr, nullptr,
+                   mixed);
+    // The routed rows come back unsummed (a decode's deferred epilogue) and
+    // Sum adds each session's rows in its own decode's arithmetic.
+    MoeOutput produced{};
+    if (!e.Moe(l, x, out, rows, error, false, true, nullptr, &produced, mixed))
+      return false;
+    if (produced.kind == MoeOutput::kVector)
+      Sum();
+    else if (produced.kind != MoeOutput::kBlock)
+      return Fail(error, "batched MoE deferred rows the batch cannot sum");
+    return true;
   }
   bool PackMoe() {
     if (!e.QuantizeBatch(x, rows, e.config().hidden_size, error))
@@ -263,6 +278,14 @@ struct Executor::BatchCall {
           return false;
       }
     }
+    if constexpr (!Shared) {
+      // The slabs summed every row contracted; rows whose own decode adds
+      // in the fused mixer's arithmetic are summed again in that order.
+      e.s_ = scratch;
+      for (const auto run : sum_runs)
+        if (run.rounded)
+          SumRun(run);
+    }
     return true;
   }
   bool SharedDown() {
@@ -285,11 +308,21 @@ struct Executor::BatchCall {
            Fail(error, Down ? "batched routed down failed"
                             : "batched routed gate failed");
   }
-  void Sum() {
+  void SumRun(MoeSumRun run) {
     const auto& c = e.config();
-    MoeEpilogue(e.s_.down_e, e.s_.weights, e.s_.shexp_out,
-                e.s_.router + c.num_experts, c.num_experts + 1, out, rows,
-                c.num_experts_used, c.hidden_size, e.stream_);
+    const std::size_t used = c.num_experts_used, hidden = c.hidden_size;
+    (run.rounded ? MoeEpilogueRounded : MoeEpilogue)(
+        e.s_.down_e + run.first * used * hidden,
+        e.s_.weights + run.first * used, e.s_.shexp_out + run.first * hidden,
+        e.s_.router + run.first * (c.num_experts + 1) + c.num_experts,
+        c.num_experts + 1, out + run.first * hidden, run.count, used, hidden,
+        e.stream_);
+  }
+  void Sum() {
+    if (sum_runs.empty())
+      SumRun({0, rows, false});
+    for (const auto run : sum_runs)
+      SumRun(run);
   }
 
   template<auto W, auto Y>
@@ -1387,8 +1420,8 @@ bool Executor::ProjectBatchInputs(const DeviceLayer& l, std::uint32_t rows,
 }
 
 bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
-                        unsigned rows, std::string* error,
-                        ConvertedRows mixed) {
+                        unsigned rows, std::string* error, ConvertedRows mixed,
+                        std::span<const MoeSumRun> sum_runs) {
   const auto& plan = lora_pass_.plans->batch->layers[LayerIndex(l)];
   const unsigned key =
       unsigned(rows > kDecodeRows) | unsigned(mixed.q8 != nullptr) * 2;
@@ -1398,6 +1431,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   call.mixed = mixed;
   call.shared_fused = plan.shared_gate;
   call.shared_projection = plan.shared_projection;
+  call.sum_runs = sum_runs;
   return RunLayerPlan(plan.moe[key], &call, error);
 }
 
@@ -1433,7 +1467,32 @@ std::array<bool, kBatchSessions> Executor::BatchRowTerms(
 
 bool Executor::ForwardBatch(std::span<const LaneRequest> items,
                             std::string* error) {
-  return SubmitPackedTarget(items, nullptr, error);
+  // A pass of more than kDecodeRows rows takes the matrix routes, whose rows
+  // differ from a one-session verification's: consecutive sessions run in
+  // groups of at most kDecodeRows rows, each row in its own pass's
+  // arithmetic. Their logits and taps land at their batch rows.
+  if (items.size() > kBatchSessions)
+    return Fail(error, "decode batch must contain 1..8 sessions");
+  std::size_t first = 0;
+  std::uint32_t group_rows = 0, first_row = 0;
+  const auto submit = [&](std::size_t end) {
+    const bool ok = SubmitPackedTarget(items.subspan(first, end - first),
+                                       nullptr, error, first_row);
+    first = end;
+    first_row += group_rows;
+    group_rows = 0;
+    return ok;
+  };
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+    if (i > first && group_rows + n > kDecodeRows && !submit(i))
+      return false;
+    group_rows += n;
+  }
+  if (!submit(items.size()))
+    return false;
+  batch_rows_ = first_row;
+  return true;
 }
 
 bool Executor::ForwardWide(Session& session,
@@ -1479,7 +1538,8 @@ void Executor::AbandonWide(Session& session) {
 }
 
 bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
-                                  WideSlotFrame* wide, std::string* error) {
+                                  WideSlotFrame* wide, std::string* error,
+                                  std::uint32_t first_row) {
   static_assert(kWideSegmentRows == kDecodeRows);
   if (wide_lease_.owner &&
       (items.size() != 1 || items.front().session != wide_lease_.owner))
@@ -1487,7 +1547,8 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kTarget);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
-  dflash_tap_rows_ = 0;
+  if (first_row == 0)
+    dflash_tap_rows_ = 0;
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
       (wide && items.size() != 1)) {
@@ -1684,7 +1745,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
     // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
     // tap buffer; sessions find theirs at their batch offset.
     const bool taps =
-        dflash_taps_ != nullptr && rows <= options_.dflash_rows &&
+        dflash_taps_ != nullptr && first_row + rows <= options_.dflash_rows &&
         std::any_of(items.begin(), items.end(), [](const auto& item) {
           return item.session->dflash_taps_;
         });
@@ -1862,13 +1923,34 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
                       adapt::AbliterationPoint::kAttention, rows);
       return true;
     };
+    // Each session's routed sum in the arithmetic its own decode pass adds
+    // it with: consecutive sessions alike share one run.
+    std::array<MoeSumRun, std::tuple_size_v<decltype(segments)>> sum_runs;
+    const auto runs_at = [&](unsigned il) {
+      std::size_t count = 0;
+      bool rounded_any = false;
+      for (std::size_t i = 0; i < items.size(); ++i)
+        for (const auto& seg : segments_of(i)) {
+          const bool rounded =
+              MoeSumJoinsMixer(*items[i].session, il, seg.count);
+          rounded_any |= rounded;
+          if (count && sum_runs[count - 1].rounded == rounded)
+            sum_runs[count - 1].count += seg.count;
+          else
+            sum_runs[count++] = {seg.offset, seg.count, rounded};
+        }
+      return rounded_any ? std::span<const MoeSumRun>(sum_runs).first(count)
+                         : std::span<const MoeSumRun>{};
+    };
     const auto feed = [&](unsigned il) {
       const auto& l = layers[il];
+      s_ = base;
       xn_input = CombineBatch(base.res, mixed.inject_parts, &l.hc_ffn, rows);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error, xn_input, &mixed))
         return false;
-      if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed))
+      if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed,
+                    runs_at(il)))
         return false;
       const DeviceMixer* next = il + 1 == c.num_layers ? &model_->hc_head()
                                 : c.IsPleLayer(il + 1)
@@ -1908,7 +1990,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
       // tap buffer; sessions find theirs at their batch offset.
       if (taps) {
-        CaptureDFlashTaps(il, base.res, 0, rows);
+        CaptureDFlashTaps(il, base.res, 0, rows, first_row);
       }
       return true;
     };
@@ -1933,12 +2015,13 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       }
     }
     s_ = base;
+    float* const logits = batch_logits_ + std::size_t{first_row} * c.vocab_size;
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error, {}, &mixed) &&
-           DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error,
+           DenseBatch(model_->output(), base.mixed, logits, rows, error,
                       mixed) &&
            HeadLoraRows(std::span(lora_spans.data(), items.size()), 0,
-                        base.mixed, batch_logits_, rows, error) &&
+                        base.mixed, logits, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };
   if (!runtime_.RunPacked(
@@ -1966,14 +2049,14 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
     if (c.ple_layer >= 0)
       ple.Publish(session, i);
   }
-  batch_rows_ = rows;
+  batch_rows_ = first_row + rows;
   wide_rows_ = wide ? rows : 0;
-  if (dflash_taps_ != nullptr && rows <= options_.dflash_rows &&
+  if (dflash_taps_ != nullptr && first_row + rows <= options_.dflash_rows &&
       std::any_of(items.begin(), items.end(), [](const auto& item) {
         return item.session->dflash_taps_;
       })) {
     dflash_tap_first_ = 0;
-    dflash_tap_rows_ = rows;
+    dflash_tap_rows_ = first_row + rows;
   }
   work.drain = ple_pending_;
   return true;

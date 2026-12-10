@@ -191,7 +191,7 @@ __global__ void RouterTopKTilesKernel(const float* logits, std::uint32_t stride,
                                           tile_rows, n_experts);
 }
 
-template<class T, unsigned Width>
+template<class T, unsigned Width, SlotSum Order = SlotSum::kContracted>
 __global__ void CombineKernel(const T* experts, const float* weights,
                               const float* shared, const float* gate,
                               unsigned gate_stride, float* out, unsigned used,
@@ -202,7 +202,7 @@ __global__ void CombineKernel(const T* experts, const float* weights,
     return;
   const std::size_t row = std::size_t(token) * used;
   float sum[Width];
-  CombineRow<Width>(experts + row * dim + c, weights ? weights + row : nullptr,
+  CombineRow<Width, Order>(experts + row * dim + c, weights ? weights + row : nullptr,
                     used, dim, sum);
   const std::size_t dst = std::size_t(token) * dim + c;
   if (shared)
@@ -297,21 +297,40 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
     throw std::runtime_error(hipGetErrorString(status));
 }
 
-void MoeEpilogue(const float* x, const float* weights, const float* shared,
-                 const float* gate, unsigned pitch, float* out, unsigned rows,
-                 unsigned used, unsigned dim, hipStream_t stream) {
+namespace {
+template<SlotSum Order>
+void LaunchEpilogue(const float* x, const float* weights, const float* shared,
+                    const float* gate, unsigned pitch, float* out,
+                    unsigned rows, unsigned used, unsigned dim,
+                    hipStream_t stream) {
   if (!rows || !dim)
     return;
   if (dim % 4 == 0 &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out) |
         reinterpret_cast<uintptr_t>(shared)) %
        16) == 0)
-    CombineKernel<float, 4>
+    CombineKernel<float, 4, Order>
         <<<dim3(rows, Blocks(dim / 4)), kThreads, 0, stream>>>(
             x, weights, shared, gate, pitch, out, used, dim);
   else
-    CombineKernel<float, 1><<<dim3(rows, Blocks(dim)), kThreads, 0, stream>>>(
-        x, weights, shared, gate, pitch, out, used, dim);
+    CombineKernel<float, 1, Order>
+        <<<dim3(rows, Blocks(dim)), kThreads, 0, stream>>>(
+            x, weights, shared, gate, pitch, out, used, dim);
+}
+}  // namespace
+
+void MoeEpilogue(const float* x, const float* weights, const float* shared,
+                 const float* gate, unsigned pitch, float* out, unsigned rows,
+                 unsigned used, unsigned dim, hipStream_t stream) {
+  LaunchEpilogue<SlotSum::kContracted>(x, weights, shared, gate, pitch, out,
+                                       rows, used, dim, stream);
+}
+void MoeEpilogueRounded(const float* x, const float* weights,
+                        const float* shared, const float* gate, unsigned pitch,
+                        float* out, unsigned rows, unsigned used, unsigned dim,
+                        hipStream_t stream) {
+  LaunchEpilogue<SlotSum::kRoundedProducts>(x, weights, shared, gate, pitch,
+                                            out, rows, used, dim, stream);
 }
 void MoeEpilogueVec4(const float* x, const float* weights, const float* shared,
                      const float* gate, unsigned pitch, float* out,

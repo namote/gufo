@@ -554,6 +554,7 @@ using hip::kv::StoreKv;
 
 using hip::moe::ExpertCounts;
 using hip::moe::MoeEpilogue;
+using hip::moe::MoeEpilogueRounded;
 using hip::moe::MoeEpilogueVec4;
 using hip::moe::MoeEpilogueVec4F16;
 using hip::moe::RouterFused;

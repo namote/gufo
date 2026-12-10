@@ -558,6 +558,24 @@ Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
           layer.exl3 ? prefill_phase : adjacent && FusedMixer(*next, rows)};
 }
 
+bool Executor::MoeSumJoinsMixer(const Session& session, std::uint32_t il,
+                                std::uint32_t rows) const {
+  // TrunkCall::Feed's next_mixer: the next attention mixer, with no
+  // residual projection, observer, detector or DFlash tap in between.
+  const auto& l = model_->layers()[il];
+  const auto* next = NextMixer(il, ResidualAbliteration(session) != nullptr);
+  if (prefill_phase || next == nullptr || next->norm.empty() ||
+      session.activation_observer_ || Detects(session) ||
+      (session.dflash_taps_ && DFlashTapSlot(il).has_value()))
+    return false;
+  // MoeFinish::kReturnVec (F32 rows deferred to the combine), fused by the
+  // combine unless the MLP output is ablated (CombineKey::Ablate).
+  const auto& layer = lora_pass_.plans->moe->layers[LayerIndex(l)];
+  return !layer.exl3 && config().num_experts_used <= kFusedMoeEpilogueSlots &&
+         FfnRoutesFor(l, rows, next, true).defer_epilogue &&
+         !AbliterationAt(session, il, true).on();
+}
+
 void Executor::PrepareMoePlans() {
   using namespace route;
   using namespace decoder;

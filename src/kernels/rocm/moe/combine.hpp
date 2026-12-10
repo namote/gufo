@@ -15,9 +15,16 @@ __device__ __forceinline__ void AddShared(float (&sum)[Width],
     sum[i] += gate * values[i];
 }
 
+/// How a routed sum adds its slots. kContracted leaves the expression to
+/// the compiler (one fused multiply-add per slot where it contracts);
+/// kRoundedProducts rounds every weighted output before adding it in slot
+/// order, the arithmetic of the fused decode mixer's epilogue
+/// (HcMixQ8Fused), so a standalone epilogue can reproduce its rows.
+enum class SlotSum { kContracted, kRoundedProducts };
+
 // A reader returns the output columns of one assigned expert, optionally
 // restoring a quantized projection before applying its routing weight.
-template<unsigned Width, class Read>
+template<unsigned Width, SlotSum Order = SlotSum::kContracted, class Read>
 __device__ __forceinline__ void CombineRow(const float* weights, unsigned slots,
                                            Read read, float (&sum)[Width]) {
 #pragma unroll
@@ -28,16 +35,22 @@ __device__ __forceinline__ void CombineRow(const float* weights, unsigned slots,
     read(s, values);
     const float weight = weights ? weights[s] : 1.f;
 #pragma unroll
-    for (unsigned c = 0; c < Width; ++c)
-      sum[c] += weight * values[c];
+    for (unsigned c = 0; c < Width; ++c) {
+      if constexpr (Order == SlotSum::kRoundedProducts) {
+#pragma clang fp contract(off) reassociate(off)
+        const float product = weight * values[c];
+        sum[c] = sum[c] + product;
+      } else
+        sum[c] += weight * values[c];
+    }
   }
 }
-template<unsigned Width, class T>
+template<unsigned Width, SlotSum Order = SlotSum::kContracted, class T>
 __device__ __forceinline__ void CombineRow(const T* expert,
                                            const float* weights, unsigned slots,
                                            unsigned stride,
                                            float (&sum)[Width]) {
-  CombineRow(
+  CombineRow<Width, Order>(
       weights, slots,
       [&](unsigned slot, float (&values)[Width]) {
         T v[Width];

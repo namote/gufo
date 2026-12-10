@@ -65,6 +65,13 @@ void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
                  std::uint32_t k, std::uint32_t dim, hipStream_t stream);
+/// MoeEpilogue in the fused decode mixer's arithmetic (HcMixQ8Fused with
+/// `moe_out`, SlotSum::kRoundedProducts): its rows equal that launch's.
+void MoeEpilogueRounded(const float* expert_out, const float* weights,
+                        const float* shared, const float* gate,
+                        std::uint32_t gate_stride, float* out,
+                        std::uint32_t n_tokens, std::uint32_t k,
+                        std::uint32_t dim, hipStream_t stream);
 /// Same contract, four adjacent lanes per thread (`dim % 4 == 0`, else the
 /// scalar kernel runs).
 void MoeEpilogueVec4(const float* expert_out, const float* weights,

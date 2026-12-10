@@ -67,8 +67,9 @@ __launch_bounds__(kThreads) __global__
       const std::uint32_t k = a.moe_k;
       const float* rows = a.moe_out + std::size_t{t} * k * hidden + i;
       float acc[1];
-      ::gufo::hip::moe::CombineRow(rows, a.moe_weights + std::size_t{t} * k, k,
-                                   hidden, acc);
+      namespace moe = ::gufo::hip::moe;
+      moe::CombineRow<1, moe::SlotSum::kRoundedProducts>(
+          rows, a.moe_weights + std::size_t{t} * k, k, hidden, acc);
       const std::size_t idx = std::size_t{t} * hidden + i;
       const float g = a.moe_gate[std::size_t(t) * a.moe_gate_stride];
       ::gufo::hip::moe::AddShared(acc, a.moe_shared + idx, SigmoidF(g));

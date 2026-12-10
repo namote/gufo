@@ -10475,3 +10475,100 @@ Open:
   build comparison not done, so regression vs stale expectation is open.
 - `fused_projection` in `GatedDeltaNet` still tests `type != kQ8_0`
   (pre-existing negated identity test).
+
+### Batch identity: batched MoE sum in the fused mixer's order, verify cohorts split to 8 rows (2026-12-10)
+
+Follow-up to the entry above (its first two open items and the held MoE
+combine change).
+
+Kept:
+- MoE sum order. Solo decode adds the MoE slots inside `HcMixQ8Fused`
+  (rounded product, then add; the `weights ? w*v : v` branch keeps the
+  mul and add apart), the batch in `MoeEpilogue` (`v_fmac`, contracted).
+  `CombineRow` takes a `SlotSum` order: `kRoundedProducts` (a
+  `#pragma clang fp contract(off) reassociate(off)` block; `__fmul_rn` and
+  `__fadd_rn` were still contracted under device fast math) is what the
+  fused mixer now names explicitly, and `MoeEpilogueRounded` runs it.
+  `MoeSumJoinsMixer` is the solo deferral predicate (decode, next mixer
+  fused, no observer/detector/tap/ablation, slots <= fused cap, not EXL3);
+  the batch sums each run of rows whose solo pass would defer with the
+  rounded order, the rest contracted (also after the slab path). ISA: the
+  eight `HcMixQ8Fused<1..8>` instantiations differ from HEAD only by
+  commuted add/mul operands; contracted `CombineKernel`s are identical. So
+  solo bits are HEAD's, unlike the held change (which moved solo to the
+  batch order and cost q4 MTP acceptance).
+- Verify cohorts over 8 rows split. `ForwardBatch` submits consecutive
+  sessions in groups of at most `kDecodeRows` rows; logits, head LoRA and
+  DFlash taps land at each group's batch row. Option A (every >8-row route
+  in the 8-row per-row order: dense, HC mix, attention Wide, GDN wide,
+  combine, BatchMoe non-serial) is six kernel families; option B is one
+  function (+40 lines, a second packed pass and weight read only when a
+  cohort exceeds 8 rows). Measured B: q4 MTP, 4 concurrent greedy workers
+  x 8 prompts (`conc.py`, sessions 4), alternated HEAD/B/HEAD/B:
+  145.08 / 144.17 / 134.91 / 143.96 agg tok/s, i.e. no loss; prompts whose
+  text differed between the 4 workers: HEAD 8 of 8, B 0 of 8.
+  A failure in a later group leaves the earlier groups committed, so those
+  sessions get the shared error instead of a solo retry; the cohort's KV
+  rows are mapped before the batch (engine `EnsureKvRows`), so the
+  remaining failures are device or stale-submission errors.
+
+Results (candidate = HEAD 4598945d2 + this change):
+- q4 and fng `--batch-only`: C2 now passes (was "AR frontier changed
+  resumed target logits"); c03 passes.
+- q4 functional `batch` passes (failed on HEAD); c03 batch, cache,
+  cache-concurrency pass.
+- q4 LoRA cache identity: OK, concurrent pairs equal (HEAD failed 3).
+- Spec == AR: q27 DFlash2, fng, q4, c03 MTP, 3 prompts each, all EQUAL.
+- `--execution-only 4096`: q4, fng, c03 pass.
+- `qwen4exp_lora_model_test` q4: the rc 245 crash and the decode-batch
+  FAILs were a stale binary (the test is not in `all`; built 15:55, before
+  the `ScoreFrame` embed fix). Rebuilt: no crash, every decode-batch and
+  score-pack check passes; 17 checks fail (merged-weight match,
+  scale-2 doubling) at base row 0 |d|/|ref| 0.1026 and base KL 3.2e-4
+  (base-test build 0.0852, 3e-5, all pass). The base-row error grew, so
+  small adapter effects fall under the noise; not bisected.
+Speed control (host preflight, order HEAD / cand / cand / HEAD; HEAD =
+4598945d2 binary; served = greedy.py 10 prompts, one session):
+
+| model | metric | HEAD | candidate |
+|---|---|---|---|
+| q4 | pp2048 | 3600.95 / 3587.85 | 3572.67 / 3582.13 |
+| q4 | tg128 | 58.92 / 59.06 | 59.00 / 59.00 |
+| fng | pp2048 | 1821.34 / 1810.55 | 1804.65 / 1806.74 |
+| fng | tg128 | 31.07 / 31.14 | 30.97 / 30.94 |
+| c03 | pp2048 | 1497.56 / 1486.06 | 1489.06 / 1488.86 |
+| c03 | tg128 | 33.49 / 33.52 | 33.20 / 33.32 |
+| q4 | MTP served tok/s | 92.10 / 92.37 | 92.37 / 92.46 |
+| fng | MTP served tok/s | 52.89 / 52.81 | 52.77 / 52.79 |
+| c03 | MTP served tok/s | 57.75 / 57.54 | 55.05 / 52.23 |
+| q27 | DFlash2 served tok/s | 30.37 / 30.26 | 30.34 / 30.23 |
+
+Drafts and accepts equal HEAD in every served run (q4 1261/833, fng
+1213/886, c03 1259/884, q27 2052/1020); served texts equal HEAD (tool
+cases differ only by random call ids). AR within 1 % (pp -0.3..-0.9 %,
+tg -0.7..+0.1 %), noise level. The c03 served pair looked like -6.5 % with
+the same drafts, so it was re-run alternating cand / HEAD / fix1 (fix1 =
+MoE order only, no split) x 2: 58.94 / 58.94 / 52.75 / 46.30 / 48.56 /
+48.07. The first pair is equal; the host then drifts down for every
+binary (HEAD 58.94 -> 48.56), so no candidate loss is shown. Decision:
+adopted, no measured loss; c03 served on this host is noisy (drift up to
+18 % within one window, same as the fragmentation note).
+
+Open:
+- q4/fng `--batch-only` C4 cycle 1 still differs at row 0 with the split
+  (groups 6+3 rows). A per-layer dump of the same run (solo graphs off,
+  stream synchronized per layer) matched every layer and the logits, and
+  the C4..C8 comparisons passed; so the remaining difference is solo graph
+  replay or a stream race, not the packed arithmetic. Not resolved. Then
+  "batched snapshot state differs: 0" follows.
+- Deep-K F16 split pass-size dependence (q4 and c03 full session test
+  "prefill chunking changed logits: length=136 boundary=94"; q4
+  cache-concurrency `GAMMA.` vs `GAMMA`; q4 thinking-tool-cancel-disk
+  third turn; LoRA cache plan [1524,1544] vs [1544] text). `z` depends on
+  rows (`k / (8*clamp(rows,16,64))`) and only passes of <= 128 rows split.
+  Row-count-free design, not built: fix the slice length by k alone and
+  let the unsplit kernel keep a per-slice accumulator added to the total
+  at each slice boundary (one extra add per slice); then split and
+  unsplit give the same bits for any rows.
+- fng full session test: "image prefill requires its encoder and four
+  image tokens" (fng has no vision encoder; test harness).

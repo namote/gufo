@@ -1570,9 +1570,23 @@ private:
                          const DeviceMixer* next, bool adjacent) const;
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error);
+  /// Rows [first, first + count) of a packed batch whose routed sum takes
+  /// one arithmetic: `rounded` is the fused decode mixer's.
+  struct MoeSumRun {
+    std::size_t first, count;
+    bool rounded;
+  };
+  /// Whether `session`'s own decode or verification pass of `rows` rows adds
+  /// layer `il`'s routed sum inside the next attention mixer's fused launch
+  /// (HcMixQ8Fused, SlotSum::kRoundedProducts) instead of a standalone
+  /// epilogue: TrunkCall::Feed's adjacent mixer, a deferred F32 expert
+  /// result and a fused combine.
+  bool MoeSumJoinsMixer(const Session& session, std::uint32_t il,
+                        std::uint32_t rows) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error,
-                ConvertedRows mixed = {});
+                ConvertedRows mixed = {},
+                std::span<const MoeSumRun> sum_runs = {});
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&
@@ -2047,8 +2061,11 @@ private:
     std::size_t bytes{};
   };
   HistoryPlanes PlaceHistory(unsigned copies, void* base = nullptr) const;
+  /// `first_row`: the batch row of items' first row, where their logits and
+  /// DFlash taps land (a group of a split ForwardBatch).
   bool SubmitPackedTarget(std::span<const LaneRequest> items,
-                          WideSlotFrame* wide, std::string* error);
+                          WideSlotFrame* wide, std::string* error,
+                          std::uint32_t first_row = 0);
   struct SegmentedRecurrent {
     Executor& executor;
     Session& session;
@@ -2116,10 +2133,11 @@ private:
       std::uint32_t il) const noexcept;
   /// Writes the taps of tap layer `il` for pass rows [first, first + rows)
   /// of `res` (the materialized post-layer residual of every row) to buffer
-  /// rows [0, rows). Device work only: graph replays repeat it, so the pass
-  /// Target submissions record dflash_tap_*_.
+  /// rows [tap_row, tap_row + rows). Device work only: graph replays repeat
+  /// it, so the pass Target submissions record dflash_tap_*_.
   void CaptureDFlashTaps(std::uint32_t il, const float* res,
-                         std::uint32_t first, std::uint32_t rows) const;
+                         std::uint32_t first, std::uint32_t rows,
+                         std::uint32_t tap_row = 0) const;
   std::int32_t* score_targets_{nullptr};
   std::int32_t* score_targets_host_{nullptr};
   ScoredLogprob* score_results_{nullptr};
