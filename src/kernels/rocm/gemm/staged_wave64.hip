@@ -8,16 +8,19 @@ namespace gufo::hip::gemm {
 namespace {
 constexpr unsigned WavesPerBlock = 16, Batch = 16, RowsPerWave = 3;
 // Sixteen tokens share a cached BF16 weight vector while FP32 inputs for
-// neighboring output rows are staged in LDS.
+// neighboring output rows are staged in LDS. The last group may be partial:
+// its missing token rows stage zeros and store nothing, and every live row
+// keeps the full group's order.
 __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
     const hip_bfloat16* __restrict__ A, const float* __restrict__ X,
-    float* __restrict__ Y, std::size_t M, std::size_t K) {
+    float* __restrict__ Y, std::size_t M, std::size_t K, std::size_t tokens) {
   // Keep RowDots' order: fast math may otherwise fold the strip sum into the
   // running total.
 #pragma clang fp reassociate(off)
   const auto row_block = blockIdx.y;
   X += std::size_t(blockIdx.x) * Batch * K;
   Y += std::size_t(blockIdx.x) * Batch * M;
+  const std::size_t live = tokens - std::size_t(blockIdx.x) * Batch;
   constexpr std::size_t kValuesPerVector = 8;
   constexpr std::size_t kVectorsPerTile = 32;
   constexpr std::size_t kStride = kValuesPerVector + 4;
@@ -42,7 +45,7 @@ __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
       const std::size_t half = within & 1U;
       const std::size_t source_vector = tile_base + vector;
       float4 value = {0.0F, 0.0F, 0.0F, 0.0F};
-      if (source_vector < vector_count) {
+      if (source_vector < vector_count && token < live) {
         value = *reinterpret_cast<const float4*>(
             X + (token * K) + (source_vector * kValuesPerVector) + (half * 4));
       }
@@ -86,17 +89,23 @@ __global__ __launch_bounds__(WavesPerBlock * 32, 1) void StagedBf16(
     float value = ReduceKQuantColumns<Batch, 16>(sums[r]);
     asm("v_add_f32 %0, 0, %0" : "+v"(value));
     const std::size_t row = row_base + r;
-    if ((lane & 1U) == 0 && row < M)
+    if ((lane & 1U) == 0 && row < M && lane / 2 < live)
       Y[(lane / 2) * M + row] = value;
   }
 }
 }  // namespace
 
+std::size_t StagedBf16Tiles(std::size_t m) {
+  constexpr std::size_t rows = WavesPerBlock * RowsPerWave;
+  return (m + rows - 1) / rows;
+}
+
 void StageBf16(const hip_bfloat16* w, const float* x, float* y,
-               std::size_t groups, std::size_t m, std::size_t k,
+               std::size_t tokens, std::size_t m, std::size_t k,
                hipStream_t stream) {
   constexpr unsigned rows = WavesPerBlock * RowsPerWave;
+  const auto groups = static_cast<unsigned>((tokens + Batch - 1) / Batch);
   StagedBf16<<<dim3(groups, (m + rows - 1) / rows), WavesPerBlock * 32, 0,
-               stream>>>(w, x, y, m, k);
+               stream>>>(w, x, y, m, k, tokens);
 }
 }  // namespace gufo::hip::gemm

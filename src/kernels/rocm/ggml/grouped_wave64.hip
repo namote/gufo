@@ -57,6 +57,15 @@ bool Run(core::GgmlType type, const void* w, const float* x, float* y,
       if constexpr (!Gate)
         return launch.template operator()<T::kQ6_K>();
       return false;
+    // Linear-order K16 formats (QuantWarpBlockDot's ScaledSub16Step).
+    case T::kIQ4_NL:
+      if constexpr (!Gate)
+        return launch.template operator()<T::kIQ4_NL>();
+      return false;
+    case T::kQ3_K:
+      if constexpr (!Gate)
+        return launch.template operator()<T::kQ3_K>();
+      return false;
     default:
       return false;
   }

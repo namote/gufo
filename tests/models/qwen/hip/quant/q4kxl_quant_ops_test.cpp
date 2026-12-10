@@ -1109,6 +1109,10 @@ int main(int argc, char** argv) {
        {FormatCase{Type::kQ3_K, "Q3_K"}, FormatCase{Type::kIQ4_NL, "IQ4_NL"}}) {
     for (const std::size_t batch : {14U, 32U, 42U, 64U})
       TestSmallBatchExactness(format, batch, 17408, 5120);
+    // Verification widths (grouped four/eight-token tiles, ragged seven).
+    TestSmallBatchExactness(format, 7, 5120, 17408);
+    TestSmallBatchExactness(format, 8, 17408 + 5, 5120);
+    TestSmallBatchExactness(format, 3, 40, 1280);
   }
   // Individual gate/up matrices keep fourteen-row blocks intact, including
   // three concurrent groups that previously needed a separate short tail.

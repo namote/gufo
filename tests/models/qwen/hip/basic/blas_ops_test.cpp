@@ -466,6 +466,11 @@ int main() {
   TestExactBf16SmallBatchGEMM(135, 5120, 6144);
   TestExactBf16SmallBatchGEMM(135, 12288, 5120);
   TestExactBf16SmallBatchGEMM(18, 5120, 25600);  // DFlash2 context features
+  // Verification-width context rows and drafter projections: one partial
+  // staged group.
+  TestExactBf16SmallBatchGEMM(7, 5120, 25600);
+  TestExactBf16SmallBatchGEMM(8, 1024, 5120);
+  TestExactBf16SmallBatchGEMM(17, 5120, 5120);  // one group and one row
   TestHipblasGEMM();
   TestHipblasLtGEMM();
   std::cout << "Qwen dense GEMM and BLAS ops test passed on gfx1151.\n";

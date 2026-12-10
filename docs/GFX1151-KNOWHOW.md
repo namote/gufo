@@ -10076,3 +10076,73 @@ Open: GDN prefill window structure (above); fng dense K=6144/2560 rows at 8
 tokens (stage in K chunks of the budget, same lane order); BF16
 `LinearRows` 4096-row verify (+0.16 ms per R=8 pass); GDN decode epilogue
 and convolution into the state blocks (not attempted).
+
+### 27B DFlash2 verify: IQ4_NL/Q3_K grouped rows, ragged staged BF16 context; c03 MTP gap was host noise (2026-12-10)
+Attribution vs pre-refactor base 1700ab736 (serialized `serve` traces of
+the greedy code prompts, `build/codex/b7`, scripts `b7/sc`: `seg27.py`
+splits DFlash2 cycles into draft and verify, `vt.py` sums verify time per
+weight type). Per cycle, base / HEAD e9e11a8b5: verify 97.1 / 106.6 ms,
+draft 11.6 / 12.9 ms. Verify by part (ms per cycle): Q5_K rows 42.1 / 45.3
+(the accepted F3 strip order at width 8, plus widths 5-7 padded to the
+8-row tile), IQ4_NL 2.4 / 6.2 and Q3_K 0.4 / 1.2 (no grouped instance:
+the 27B GGUF has IQ4_NL ffn_down x4, ffn_gate x3, ffn_up x1, attn_qkv x1
+and one Q3_K ffn_up, and every verify row re-read those weights through
+RowGemm<1>), BF16 DFlash context projection 25600 -> 5120 for 8 rows 1.4 /
+4.4 (RowGemm<4> LinearRows reads the 262 MB weight once per four rows,
+about 4.3 ms per call, vs one 16-row staged pass 1.3 ms), norms +1.0 (more,
+separate launches), IQ4_XS -0.8. Draft: BF16 k/v (m 1024) 0.63 / 1.33.
+Acceptance (49.7 % vs 52.6 %, s1 10 prompts): the prompts whose greedy
+text is the same in both builds accept the same drafts (code-nothink
+171/182, ko-*, long-nothink, tool-*; en-think 109/232 vs 112/228). The
+loss comes from code-think, long-think and en-nothink, whose AR text
+diverges at character 195/44/10 because F3/F4 changed AR bits
+(verification == AR, kept). It is a trajectory difference, not a drafter
+regression; nothing to restore.
+Kept:
+- `ggml::TryProjectGrouped` also runs IQ4_NL and Q3_K (non-gate). Both walk
+  the linear K16 order with ScaledSub16Step, so the grouped kernel's kLinear
+  path is the one-row QuantWarpBlockDot sequence; `qwen_q4kxl_quant_ops_test`
+  checks batched == one-row bits (widths 1-8 at k 1024, 3 x 40 x 1280,
+  7 x 5120 x 17408, 8 x 17413 x 5120, 14-64 x 17408 x 5120). Verify IQ4_NL
+  6.2 -> 2.4 ms, Q3_K 1.19 -> 0.36 ms per cycle.
+- `gemm::ProjectFp32` BF16: full 16-row groups as before, and a partial
+  last group of two or more rows also runs `StagedBf16` (missing rows stage
+  zeros, store nothing) when the kernel's 48-row tiles reach 16 blocks
+  (`StagedBf16Tiles`, defined with the kernel); narrower outputs (GDN
+  alpha/beta, m ~64: 2 blocks on 40 CUs) keep RowDots. Simpler alternative
+  (always staged): rejected for those narrow outputs by block count. Rows
+  equal the one-token RowDots bits (`qwen_gpu_ops_test`, plus 7 x 5120 x
+  25600, 8 x 1024 x 5120, 17 x 5120 x 5120). Verify context 4.37 -> 1.72 ms,
+  draft k/v 1.33 -> 0.79 ms per cycle.
+After (cand trace): verify 98.8 ms, draft 12.3 ms per cycle (base 97.1 /
+11.6). Remaining: Q5_K strip order (+3 ms, F3 trade), padding of 5-7 rows,
+norm launches, drafter BF16 at m 1024 (22 blocks, 79 us vs base 62 us).
+Served and bench, H C C H after one host preflight (HEAD e9e11a8b5 vs
+bundle; `b7/speed.log`):
+| metric | HEAD | bundle |
+|---|---|---|
+| 27B DFlash2 s1 10 prompts | 28.79 / 28.58 | 30.08 / 30.03 (+4.8 %; base 33.77) |
+| 27B DFlash2 tg128 (-p 16) | 23.20 / 23.24 | 24.24 / 24.22 (+4.4 %) |
+| 27B tg128 / pp2048 | 12.65 / 12.64, 716.6 / 706.9 | 12.65 / 12.65, 708.2 / 707.8 (neutral) |
+| 27B pp8192 | 692.6 / 683.3 | 687.8 / 684.4 (inside the HEAD spread) |
+| c03 tg128 / pp2048 / pp8192 | 33.47 / 33.11, 1480.3 / 1486.5, 1554.5 / 1557.4 | 33.25 / 33.29, 1482.1 / 1483.9, 1556.5 / 1557.0 (neutral) |
+| q4 MTP s1 / tg128 / pp2048 / pp8192 | 91.97 / 92.03, 58.90 / 59.00, 3591.3 / 3594.2, 3664.6 / 3670.8 | 92.05 / 92.02, 59.03 / 58.96, 3602.7 / 3594.8, 3668.1 / 3666.0 (neutral) |
+| fng MTP s1 / tg128 / pp2048 / pp8192 | 53.50 / 53.13, 31.08 / 31.07, 1813.1 / 1811.6, 1878.4 / 1878.7 | 52.63 / 53.07, 31.06 / 31.12, 1812.8 / 1812.6, 1878.3 / 1878.3 |
+fng does not run either changed path: its serialized serve trace has the
+same kernels and launch counts in HEAD and bundle (5853 vs 5845 ms total),
+so its s1 spread is noise.
+c03 MTP served (item B, HEAD 55.2 vs base 56.8 in combined6): c03 runs
+neither path and the gap is host state. One window gave head 58.84 then
+48.39, bundle 50.49 / 50.36, base 59.08, with bench tg128 flat; with a host
+preflight before every run (`b7/sc/s1pf.sh`): base 55.23, HEAD 55.28,
+bundle 55.20 / 55.13, HEAD 55.25, base 55.62 (HEAD -0.3 % vs base mean, bundle -0.2 % vs HEAD: noise). combined6's base pair
+58.12 / 55.19 was the same bimodal state. No c03 gap to fix. rocprofv3
+hangs on the base binary's c03 MTP decode (serialized and not), so no
+base c03 trace.
+Definition checks (bundle, `b7/correct*.log`): 27B DFlash2 == AR (200,
+1,100 code tokens, 64 after the ~2,400-token prompt; AR text equal to the
+HEAD run), c03/fng/q4 MTP == AR (same three prompts), q4 AR repeat, long
+CLI (`--context 16384`, ~9K-token prompts) AR repeat and spec == AR for q4,
+fng, 27B and c03: all EQUAL. Op tests: `qwen_q4kxl_quant_ops_test`,
+`qwen_gpu_ops_test` pass. Output bits unchanged by construction; no
+tolerance changed.
