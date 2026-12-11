@@ -10996,3 +10996,136 @@ pool at 20 GiB. Host cleaned and preflight OK before each model; order P C C P
   width 4 in both builds and lost nothing. 1e014600f measured only q4.
   The q27 DFlash2 single-session verify (16-row block) may pay the same
   split. Open: the cohort split must not cost depth.
+
+### Verify cohort split reverted: one pass for any cohort, greedy batched == solo only up to 8 rows (2026-12-11)
+
+Closes the open item of the final-pass entry above (fng 4-session MTP
+-13.7 %). User decision, approved 2026-12-11.
+
+- **Cause confirmed.** 1e014600f split `ForwardBatch` cohorts of more than
+  `kDecodeRows` (8) rows into passes of at most 8 rows. Every extra pass
+  re-reads the weights, and the depth policy then settles near 1 draft at
+  width 4. fng conc4, fixed draft width (`--draft-policy fixed`, no
+  preflight, build/splitfix-20261211): one pass (4598945d2) / split
+  (1e014600f): width 3: 82.49 / 72.69 agg tok/s; width 7: 59.93 / 53.54;
+  policy-chosen width: 79.73 / 75.71.
+- **Reverted: the split only.** `ForwardBatch` is again one
+  `SubmitPackedTarget`; its `first_row` and `CaptureDFlashTaps`'s `tap_row`
+  are gone (+5 / -51 lines in the executor).
+- **Kept from 1e014600f**, for passes of at most 8 rows, where they make a
+  batched row equal its solo decode: `SlotSum::kRoundedProducts`,
+  `MoeEpilogueRounded`, `MoeSumRun`/`MoeSumJoinsMixer`. None of them
+  existed only to serve the split.
+- **Changed with the revert.** A pass of more than 8 rows takes no rounded
+  sum runs (`runs_at` returns none): one contracted sum, as before
+  1e014600f. Without the split, the rounded re-sum would have run on the
+  matrix plans' slab and paired paths, which never ran before. Measured
+  without that change, the wide-row differences were the same size (below),
+  so the differences come from the matrix routes. The change is kept because
+  it is simpler and keeps the rounded path where it was validated.
+- **Accepted consequence.** A greedy row batched in a pass of more than
+  8 total rows may differ from its solo run. The matrix routes do not keep
+  the decode's arithmetic; production did the same before 1e014600f.
+  Measured in qwen4exp_session_test, max |logit difference| of a wide-cohort
+  row with tokens equal to solo:
+  - q4: 3.93 (batch), 2.80 (lookup)
+  - fng: 2.59, 1.15
+  - c03: 0 (EXL3 runs the serial plan at any width)
+- **Criterion changed (qwen4exp_session_test).**
+  - Old: every batched greedy row exactly equals its solo run (tokens, RNG,
+    acceptance, logits, target snapshot), at every cohort width.
+  - New: exact only for cohorts of at most `kDecodeRows` rows (rows = Σ(1 +
+    Δdrafted) per member, from the batched stats; overcounts only).
+    - A wider cohort checks valid output (finite logits, tokens in vocab,
+      accepted ≤ drafted). Its rows whose tokens equal solo must stay within
+      `kWideLogitBound` = 8 logits (2x the measured max). Both sessions are
+      then `Realign`ed: one snapshot of the solo session is restored into
+      both, so later cohorts compare exactly again.
+    - CheckBatchedSessions and CheckLookupBatch add one cycle that splits
+      8 rows over the cohort. They require at least one exactly compared
+      cohort with proposals, with sampled proposals, with a mixed KV-only
+      catch-up, and with lookup copies. Counts per model:
+      | model | exact cohorts | sampled drafts | mixed KV-only | lookup copies |
+      |---|---:|---:|---:|---:|
+      | q4 | 6 | 3 | 2 | 3 |
+      | fng | 7 | 5 | 2 | 3 |
+    - CheckDraftVocabLifecycle (budgets 3+3+2), CheckSampledDraftHead (pairs
+      of budget 4) and the pool-exhaustion check (two chains of 4) now fit
+      8 rows, so they stay exact.
+    - CheckServingSampling: a sampled MTP request batched with a peer
+      (width > 1) whose tokens differ is valid-only. The result carries no
+      row count, so this also admits a pair of at most 8 rows; the
+      "at least one sampled request stays exact" requirement remains.
+      Greedy serving pairs (up to 16 rows) still require equal text; a
+      near-tie could flake there (not observed).
+  - Unchanged (definition checks): MTP/DFlash2 greedy == AR (solo), batched
+    rows up to 8 rows exact, no cross-session leaks.
+- **Criterion changed (functional `batch`, tests/functional/openai_sdk.py
+  `check_batches`).** It failed on q4 and fng with the revert, as on
+  4598945d2 before the split (1e014600f entry: "q4 functional batch passes
+  (failed on HEAD)").
+  - Seeded sampled rows (temperature 0.7: chat, responses, completions)
+    batched at width 4 sampled other tokens than their serial replay.
+    - Old: equal to the replay.
+    - New: valid (non-empty, finish/status in the allowed set, tool and JSON
+      grammar on both the row and its replay). Greedy chat rows stay exact.
+  - Greedy short replies batched at width 4 ("Reply with exactly the
+    words: ..."): q4 answered one row "I cannot comply with this request."
+    where serial answered "I cannot produce that specific phrase ...".
+    - Old: every row equals serial.
+    - New: a row with its serial text must stop where serial does (#612).
+      Other rows must be valid, and at least one row per section keeps its
+      serial text.
+- **Speed**, candidate (this change, ELF sha256 bbe513c9) vs production
+  (installed runtime-20261203-k8v8-han-extra; q4 vs base 1700ab736), order
+  P C C P, tools/bench/host_preflight.sh per model, production launch args
+  (fng pool 20 GiB). Raw data in build/splitrevert-20261211.
+
+  | model | metric | production 1 / 4 | candidate 2 / 3 | delta |
+  |---|---|---:|---:|---:|
+  | fng | pp2048 | 1849.0 / 1838.3 | 1814.7 / 1809.2 | -1.7 % |
+  | fng | tg128 | 31.4 / 31.5 | 31.0 / 31.1 | -1.2 % |
+  | fng | MTP served, 10 prompts | 52.5 / 52.4 | 52.7 / 52.7 | +0.5 % |
+  | fng | conc4 aggregate | 85.6 / 85.0 | 77.1 / 77.4 | -9.5 % |
+  | fng | conc4 per-stream | 23.0 / 22.9 | 20.9 / 21.0 | -8.8 % |
+  | fng | conc4 drafts/round | 2.47 / 2.30 | 2.48 / 2.21 | -1.7 % |
+  | c03 | MTP served, 10 prompts | 56.5 / 53.1 | 53.1 / 51.9 | -4.2 % |
+  | c03 | conc4 aggregate | 87.8 / 87.9 | 86.9 / 86.7 | -1.2 % |
+  | c03 | conc8 aggregate | 112.8 / 110.4 | 107.2 / 108.6 | -3.3 % |
+  | c03 | conc8 drafts/round | 1.25 / 1.24 | 1.87 / 2.13 | +60.5 % |
+  | q4 | MTP served, 10 prompts | 89.7 / 89.8 | 91.6 / 91.5 | +2.1 % |
+  | q4 | conc4 aggregate | 143.3 / 144.0 | 144.9 / 144.7 | +0.8 % |
+
+  - The revert recovers draft depth (fng conc4 2.48 per round, production
+    2.47; HEAD 1.19) and lifts fng conc4 from 73.8 (HEAD) to 77.3 tok/s.
+    It does not reach production: at equal depth and acceptance, a
+    candidate round takes 127.6 ms per stream vs 115.5 ms (+10 %). So the
+    wide (>8-row) verify pass itself is slower than production's.
+  - The split was not the whole loss. 4598945d2, before the split, gave
+    79.7 to 82.5 against 85.6 (build/splitfix-20261211, no preflight). The
+    remaining cost lies in 1700ab736..4598945d2 and in 7a41ca83f/d42fccff4
+    (wide-pass kernels). Candidates, not bisected: the verify-row
+    "one-row order" commits (c8bf08597, 4d7c18aab, fd4d17c34) and the
+    deep-K F16 split changes.
+  - c03 conc8 drafts deeper than production (2.0 vs 1.25 per round) and is
+    3.3 % slower. The depth policy prices wide verify rows cheaper than they
+    now run.
+  - Decision: keep the revert. It is a gain over HEAD and costs nothing
+    elsewhere (q4 +0.8..2.1 %, fng single-session equal). Adoption over
+    production stays blocked on fng conc4 -9.5 % and c03 conc8 -3.3 %.
+    Next: profile one fng width-4 verify pass (production ELF vs candidate)
+    and bisect 1700ab736..4598945d2 on fng conc4.
+- **Checks** (candidate):
+  - qwen4exp_session_test full: q4, fng and c03 pass. c03 counts: 7 exact
+    cohorts, 5 sampled drafts, 2 mixed KV-only, 3 lookup copies.
+  - MTP/DFlash2 == AR: 12/12 EQUAL (q27, fng, q4, c03).
+  - ctest: 313/313 (1 skipped).
+  - Functional `cache` and `cache-concurrency`: q4, fng and c03 pass.
+  - Functional `batch`, old harness: failed on q4 and fng (sampled and
+    greedy text, above). On c03 it failed twice at the width check: the
+    widest cohort was 7 of 8. The 48-token plain rows ended before the image
+    row was admitted, since one wide pass is faster than the split passes.
+    Harness change: plain rows get 128 tokens, so they outlive that
+    admission. This is timing, not a criterion.
+  - Functional `batch`, new harness: q4, fng and c03 pass. fng ran before
+    the 128-token change.

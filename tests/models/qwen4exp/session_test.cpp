@@ -1216,9 +1216,10 @@ void CheckPoolExhaustionInMtpCohort(const std::shared_ptr<qfn::Model>& model) {
   for (std::size_t i = 0; i < long_prompt.size(); ++i)
     long_prompt[i] = pattern[i % pattern.size()];
   const auto short_prompt = std::span(long_prompt).first(17);
-  constexpr std::size_t kTokens = 6;
-  // Greedy tokens do not depend on the verification width, so the peer's
-  // one batched step must be a prefix of the reference's tokens.
+  // Two chains of this budget fit one decode pass of kDecodeRows rows, whose
+  // greedy rows equal their solo runs, so the peer's one batched step must
+  // be a prefix of the reference's tokens.
+  constexpr std::size_t kTokens = qfn::rocm::kDecodeRows / 2;
   std::vector<std::int32_t> expected;
   {
     auto reference = model->CreateSession(mode, kContext, &error, pool);
@@ -1333,6 +1334,59 @@ void RequireSameTargetSnapshot(qfn::Session& serial, qfn::Session& batched,
   Require(left == right, what + " snapshot target state differs");
 }
 
+// A batched target pass of more than kDecodeRows rows takes the matrix
+// routes, whose reduction order differs from a solo pass's: its greedy rows
+// may differ from their solo runs by rounding (accepted 2026-12-11,
+// docs/GFX1151-KNOWHOW.md; splitting such cohorts re-read the weights per
+// group and cost fng 4-session MTP serving 13.7 %). Rows of such a cohort
+// are checked for valid output only; exactness holds up to kDecodeRows rows.
+constexpr std::size_t kExactCohortRows = qfn::rocm::kDecodeRows;
+
+// Rows a decode cohort verified in one pass: each member's chain (one row
+// plus its proposals), from its statistics before and after the cycle.
+std::size_t CohortRows(std::span<const qfn::Session::SpeculativeStats> before,
+                       std::span<const qfn::Session::SpeculativeStats> after) {
+  std::size_t rows = 0;
+  for (std::size_t i = 0; i < before.size(); ++i)
+    rows += 1 + (after[i].drafted - before[i].drafted);
+  return rows;
+}
+
+// A wide cohort's row whose tokens equal its solo run's: its frontier logits
+// differ only by the matrix routes' arithmetic. Measured 2026-12-11 (q4,
+// fng): up to 3.93 logits; past kWideLogitBound the arithmetic is wrong,
+// not reordered. The largest difference is returned so a run reports it.
+constexpr float kWideLogitBound = 8.0F;
+float RequireCloseRow(const qfn::Model& model, const qfn::Session& serial,
+                      const qfn::Session& batched, const std::string& where) {
+  if (!std::ranges::equal(serial.Tokens(), batched.Tokens()))
+    return 0.0F;
+  const auto vocab = model.config().GenerationVocabSize();
+  const auto a = serial.Logits().first(vocab),
+             b = batched.Logits().first(vocab);
+  float worst = 0.0F;
+  for (std::size_t i = 0; i < vocab; ++i)
+    worst = std::max(worst, std::abs(a[i] - b[i]));
+  Require(worst <= kWideLogitBound, "wide cohort row " + where +
+                                        " logits differ by " +
+                                        std::to_string(worst));
+  return worst;
+}
+
+// After a cohort wider than kExactCohortRows: the solo reference's state
+// becomes both sessions' state again (one snapshot restored into each, so
+// both drop the same caches), so later cohorts compare exactly.
+void Realign(qfn::Session& serial, qfn::Session& batched,
+             const sampling::SamplerState& serial_sampler,
+             sampling::SamplerState& batch_sampler, const std::string& what) {
+  std::string error;
+  const auto snapshot = serial.SaveSnapshot(&error);
+  Require(snapshot && serial.RestoreSnapshot(*snapshot, &error) &&
+              batched.RestoreSnapshot(*snapshot, &error),
+          what + " realign: " + error);
+  batch_sampler = serial_sampler;
+}
+
 void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
   std::string error;
   std::size_t sampled_rejections = 0;
@@ -1399,6 +1453,14 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
   }
   // Sampled rows that left the solo reference (DraftStatsDiffer).
   std::vector<bool> diverged(serial.size(), false);
+  // Cohorts that verified proposals within kExactCohortRows rows (compared
+  // exactly) and cohorts wider than that (valid output, then realigned).
+  std::size_t exact_draft_cohorts = 0, wide_cohorts = 0;
+  // Within exact cohorts: sampled proposals and cohorts mixing two KV-only
+  // catch-ups with proposals; across wide cohorts: the largest logit
+  // difference of a row with its solo tokens.
+  std::size_t exact_sampled_drafts = 0, exact_mixed_kv_only = 0;
+  float wide_worst = 0.0F;
   // Exercise the AR serving entrypoint, including a session crossing 4K.
   for (const std::size_t width : {2, 4, 6, 8}) {
     // Reuse cohorts with different tokens and positions in the same
@@ -1432,14 +1494,20 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
     // one only catches up the draft KV: rows 2 and 3 of cycle 0 both do, so
     // whenever a peer proposes, C4..C8 run a catch-up cohort mixing two
     // KV-only sessions with proposing ones (row 4 of cycle 1 adds one).
-    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    // Cycle 2 splits kExactCohortRows rows over the cohort, so its
+    // proposals are verified in one pass compared exactly.
+    for (unsigned cycle = 0; cycle < 3; ++cycle) {
       std::vector<qfn::Session::DecodeResult> expected(width), actual(width);
       std::vector<qfn::Session::DecodeRequest> requests;
-      std::vector<qfn::Session::SpeculativeStats> before;
+      std::vector<qfn::Session::SpeculativeStats> before, batch_before;
       for (std::size_t i = 0; i < width; ++i) {
         const std::size_t budget =
-            cycle == 0 && i == 2 ? 1 : 1 + (i * 3 + cycle * 5 + 7) % 8;
+            cycle == 2
+                ? kExactCohortRows / width + (i < kExactCohortRows % width)
+            : cycle == 0 && i == 2 ? 1
+                                   : 1 + (i * 3 + cycle * 5 + 7) % 8;
         before.push_back(serial[i]->Statistics());
+        batch_before.push_back(batched[i]->Statistics());
         // Unplanned greedy rows price drafts at the cohort width.
         Require(serial[i]->DecodeStep(budget, serial_samplers[i], &expected[i],
                                       &error, false,
@@ -1451,14 +1519,28 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
       if (cycle % 2 != 0) {
         std::reverse(requests.begin(), requests.end());
       }
+      const auto mixed_before = model->MixedKvOnlyCohorts();
       Require(qfn::Session::DecodeBatch(requests, &error), error);
+      const auto mixed_now = model->MixedKvOnlyCohorts() - mixed_before;
+      std::vector<qfn::Session::SpeculativeStats> batch_after;
+      for (std::size_t i = 0; i < width; ++i)
+        batch_after.push_back(batched[i]->Statistics());
+      const auto rows = CohortRows(batch_before, batch_after);
+      const bool exact = rows <= kExactCohortRows;
+      if (exact && rows > width)
+        ++exact_draft_cohorts;
+      wide_cohorts += !exact;
+      if (exact)
+        exact_mixed_kv_only += mixed_now;
       for (std::size_t i = 0; i < width; ++i) {
         const auto a = serial[i]->Statistics();
         const auto b = batched[i]->Statistics();
         const auto where = "C" + std::to_string(width) + " cycle " +
                            std::to_string(cycle) + " row " + std::to_string(i);
         const bool sampled = serial_samplers[i].config().uses_random_sampling();
-        if (sampled && !diverged[i] && DraftStatsDiffer(a, b)) {
+        if (sampled && exact)
+          exact_sampled_drafts += b.drafted - batch_before[i].drafted;
+        if (sampled && exact && !diverged[i] && DraftStatsDiffer(a, b)) {
           diverged[i] = true;
           std::cout << "batch " << where
                     << " sampled row left the solo reference: accepted "
@@ -1482,9 +1564,18 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
                     "sampled rejection lost its deferred correction");
           }
         }
-        if (diverged[i]) {
+        if (diverged[i] || !exact) {
           RequireValidRow(*model, *serial[i], expected[i].tokens, where);
           RequireValidRow(*model, *batched[i], actual[i].tokens, where);
+          // A wide cohort: rows close to the solo run, then both sessions
+          // back on the solo state.
+          if (!diverged[i]) {
+            wide_worst = std::max(
+                wide_worst,
+                RequireCloseRow(*model, *serial[i], *batched[i], where));
+            Realign(*serial[i], *batched[i], serial_samplers[i],
+                    batch_samplers[i], where);
+          }
           continue;
         }
         Require(expected[i].tokens == actual[i].tokens &&
@@ -1523,6 +1614,19 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
     std::cout << "batch C" << width << " AR_MTP_logits_RNG_exact=1\n"
               << std::flush;
   }
+  // At least one cohort verified proposals in one exactly compared pass.
+  Require(
+      !model->HasMtp() || (exact_draft_cohorts > 0 &&
+                           exact_sampled_drafts > 0 && exact_mixed_kv_only > 0),
+      "batch test never verified proposals, sampled proposals or a mixed "
+      "KV-only catch-up within " +
+          std::to_string(kExactCohortRows) + " rows");
+  std::cout << "batch exact_draft_cohorts=" << exact_draft_cohorts
+            << " exact_sampled_drafts=" << exact_sampled_drafts
+            << " exact_mixed_kv_only=" << exact_mixed_kv_only
+            << " wide_cohorts=" << wide_cohorts
+            << " wide_max_logit_diff=" << wide_worst << '\n'
+            << std::flush;
   Require(
       sampled_acceptances > 0 && sampled_rejections > 0,
       "batch test must exercise sampled acceptance and residual correction");
@@ -1607,12 +1711,26 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
   }
   // Sampled rows that left the solo reference (DraftStatsDiffer).
   std::vector<bool> diverged(serial.size(), false);
+  // Exactly compared cohorts that verified proposals, wider cohorts
+  // (kExactCohortRows), and accepted copies of the solo sessions.
+  std::size_t exact_draft_cohorts = 0, wide_cohorts = 0;
+  std::uint64_t sampled_copies = 0, greedy_copies = 0, exact_copies = 0;
+  float wide_worst = 0.0F;
   for (const std::size_t width : {2, 4, 6, 8}) {
-    for (unsigned cycle = 0; cycle < 4; ++cycle) {
+    // Cycle 4 splits kExactCohortRows rows over the cohort, so its
+    // proposals are verified in one pass compared exactly.
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
       std::vector<qfn::Session::DecodeResult> expected(width), actual(width);
       std::vector<qfn::Session::DecodeRequest> requests;
+      std::vector<qfn::Session::SpeculativeStats> before, batch_before;
       for (std::size_t i = 0; i < width; ++i) {
-        const std::size_t budget = cycle == 2 && i % 3 == 0 ? 3 : 8;
+        const std::size_t budget =
+            cycle == 4
+                ? kExactCohortRows / width + (i < kExactCohortRows % width)
+            : cycle == 2 && i % 3 == 0 ? 3
+                                       : 8;
+        before.push_back(serial[i]->Statistics());
+        batch_before.push_back(batched[i]->Statistics());
         // Unplanned greedy rows price drafts at the cohort width.
         Require(serial[i]->DecodeStep(budget, samplers[i], &expected[i], &error,
                                       false, static_cast<std::uint32_t>(width)),
@@ -1623,22 +1741,42 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
       if (cycle % 2)
         std::reverse(requests.begin(), requests.end());
       Require(qfn::Session::DecodeBatch(requests, &error), error);
+      std::vector<qfn::Session::SpeculativeStats> batch_after;
+      for (std::size_t i = 0; i < width; ++i)
+        batch_after.push_back(batched[i]->Statistics());
+      const auto rows = CohortRows(batch_before, batch_after);
+      const bool exact = rows <= kExactCohortRows;
+      if (exact && rows > width)
+        ++exact_draft_cohorts;
+      wide_cohorts += !exact;
       for (std::size_t i = 0; i < width; ++i) {
         const auto a = serial[i]->Statistics();
         const auto b = batched[i]->Statistics();
         const auto where = "C" + std::to_string(width) + " cycle " +
                            std::to_string(cycle) + " row " + std::to_string(i);
-        if (samplers[i].config().uses_random_sampling() && !diverged[i] &&
-            DraftStatsDiffer(a, b)) {
+        (i % 2 ? sampled_copies : greedy_copies) +=
+            a.lookup_accepted - before[i].lookup_accepted;
+        if (exact)
+          exact_copies += b.lookup - batch_before[i].lookup;
+        if (samplers[i].config().uses_random_sampling() && exact &&
+            !diverged[i] && DraftStatsDiffer(a, b)) {
           diverged[i] = true;
           std::cout << "lookup " << where
                     << " sampled row left the solo reference: accepted "
                     << a.accepted << "/" << b.accepted << " drafted "
                     << a.drafted << "/" << b.drafted << '\n';
         }
-        if (diverged[i]) {
+        if (diverged[i] || !exact) {
           RequireValidRow(*model, *serial[i], expected[i].tokens, where);
           RequireValidRow(*model, *batched[i], actual[i].tokens, where);
+          // A wide cohort: rows close to the solo run, then both sessions
+          // back on the solo state.
+          if (!diverged[i]) {
+            wide_worst = std::max(
+                wide_worst,
+                RequireCloseRow(*model, *serial[i], *batched[i], where));
+            Realign(*serial[i], *batched[i], samplers[i], twins[i], where);
+          }
           continue;
         }
         Require(expected[i].tokens == actual[i].tokens &&
@@ -1664,10 +1802,15 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
     std::cout << "lookup C" << width << " tokens_logits_RNG_exact=1\n"
               << std::flush;
   }
-  std::uint64_t sampled_copies = 0, greedy_copies = 0;
+  // At least one exactly compared cohort verified lookup copies.
+  Require(exact_draft_cohorts > 0 && exact_copies > 0,
+          "lookup test never verified copies within " +
+              std::to_string(kExactCohortRows) + " rows");
+  std::cout << "lookup exact_draft_cohorts=" << exact_draft_cohorts
+            << " exact_copies=" << exact_copies
+            << " wide_cohorts=" << wide_cohorts
+            << " wide_max_logit_diff=" << wide_worst << '\n';
   for (std::size_t i = 0; i < serial.size(); ++i) {
-    const auto stats = serial[i]->Statistics();
-    (i % 2 ? sampled_copies : greedy_copies) += stats.lookup_accepted;
     if (!diverged[i])
       RequireSameTargetSnapshot(*serial[i], *batched[i],
                                 "lookup batched row " + std::to_string(i));
@@ -2002,12 +2145,16 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
     std::vector<qfn::Session::DecodeResult> expected(3), actual(3);
     std::vector<qfn::Session::DecodeRequest> requests;
     for (std::size_t i = 0; i < 3; ++i) {
+      // Budgets 3 + 3 + 2 keep the cohort within kExactCohortRows rows, so
+      // every member is compared exactly.
+      const std::size_t budget = i < 2 ? 3 : 2;
+      static_assert(3 + 3 + 2 <= kExactCohortRows);
       // Unplanned greedy rows price drafts at the cohort width.
-      Require(serial[i]->DecodeStep(8, serial_samplers[i], &expected[i], &error,
-                                    false, 3),
+      Require(serial[i]->DecodeStep(budget, serial_samplers[i], &expected[i],
+                                    &error, false, 3),
               error);
       requests.push_back(
-          {batched[i].get(), 8, &batch_samplers[i], &actual[i], false});
+          {batched[i].get(), budget, &batch_samplers[i], &actual[i], false});
     }
     Require(qfn::Session::DecodeBatch(requests, &error), error);
     for (std::size_t i = 0; i < 3; ++i) {
@@ -2109,6 +2256,9 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
   Require(model->DecodeConcurrency() == 2,
           "the sampled draft-head check needs a two-session model");
   std::string error;
+  // A pair of this budget fits kExactCohortRows rows, so batched members
+  // compare exactly with their isolated runs.
+  constexpr std::size_t kPairBudget = kExactCohortRows / 2;
   const auto create = [&] {
     auto session = model->CreateSession(gufo::core::SessionMode::kSpeculative,
                                         6145, &error);
@@ -2194,13 +2344,14 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
     for (std::size_t g = 0; g < group.size(); ++g) {
       const auto i = group[g];
       before.push_back(run.sessions[i]->Statistics());
-      requests.push_back(
-          {run.sessions[i].get(), 8, &run.samplers[i], &results[g], false});
+      requests.push_back({run.sessions[i].get(), kPairBudget, &run.samplers[i],
+                          &results[g], false});
     }
     if (requests.size() == 1) {
-      Require(run.sessions[group[0]]->DecodeStep(8, run.samplers[group[0]],
-                                                 &results[0], &error, false),
-              error);
+      Require(
+          run.sessions[group[0]]->DecodeStep(
+              kPairBudget, run.samplers[group[0]], &results[0], &error, false),
+          error);
     } else {
       Require(qfn::Session::DecodeBatch(requests, &error), error);
     }
@@ -2339,10 +2490,11 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
     std::array<qfn::Session::DecodeResult, 2> expected, actual;
     std::vector<qfn::Session::DecodeRequest> requests;
     for (std::size_t k = 0; k < 2; ++k) {
-      Require(fresh[k]->DecodeStep(8, fresh_samplers[k], &expected[k], &error,
-                                   false),
+      Require(fresh[k]->DecodeStep(kPairBudget, fresh_samplers[k], &expected[k],
+                                   &error, false),
               error);
-      requests.push_back({used[k], 8, &used_samplers[k], &actual[k], false});
+      requests.push_back(
+          {used[k], kPairBudget, &used_samplers[k], &actual[k], false});
     }
     Require(qfn::Session::DecodeBatch(requests, &error), error);
     for (std::size_t k = 0; k < 2; ++k) {
@@ -2377,7 +2529,8 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
   std::vector<std::int32_t> alone_tokens, mixed_tokens;
   for (std::size_t c = 0; c < 4; ++c) {
     qfn::Session::DecodeResult alone;
-    Require(greedy[0]->DecodeStep(8, greedy_samplers[0], &alone, &error, false),
+    Require(greedy[0]->DecodeStep(kPairBudget, greedy_samplers[0], &alone,
+                                  &error, false),
             error);
     alone_tokens.insert(alone_tokens.end(), alone.tokens.begin(),
                         alone.tokens.end());
@@ -2394,8 +2547,9 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
   while (mixed_tokens.size() < alone_tokens.size()) {
     std::array<qfn::Session::DecodeResult, 2> results;
     std::array<qfn::Session::DecodeRequest, 2> requests{{
-        {greedy[2].get(), 8, &greedy_samplers[2], &results[0], false},
-        {sampled_peer.get(), 8, &sampled_peer_sampler, &results[1], false},
+        {greedy[2].get(), kPairBudget, &greedy_samplers[2], &results[0], false},
+        {sampled_peer.get(), kPairBudget, &sampled_peer_sampler, &results[1],
+         false},
     }};
     Require(qfn::Session::DecodeBatch(requests, &error), error);
     Require(!results[0].tokens.empty(), "mixed greedy step made no progress");
@@ -2416,8 +2570,8 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
   for (std::size_t c = 0; c < 4; ++c) {
     std::array<qfn::Session::DecodeResult, 2> results;
     std::array<qfn::Session::DecodeRequest, 2> requests{{
-        {greedy[1].get(), 8, &greedy_samplers[1], &results[0], false},
-        {peer.get(), 8, &peer_sampler, &results[1], false},
+        {greedy[1].get(), kPairBudget, &greedy_samplers[1], &results[0], false},
+        {peer.get(), kPairBudget, &peer_sampler, &results[1], false},
     }};
     Require(qfn::Session::DecodeBatch(requests, &error), error);
   }
@@ -2765,10 +2919,15 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
         const auto& expected = use_mtp ? saved.mtp : saved.ar;
         const auto actual = pending[row].get();
         // A sampled MTP request whose acceptance moved with its peer may
-        // take other draws (DraftStatsDiffer): only valid output is checked.
+        // take other draws (DraftStatsDiffer), and one batched in a pass
+        // wider than kExactCohortRows rows (two chains of up to eight rows)
+        // samples from logits that differ by rounding: only valid output is
+        // checked.
         if (use_mtp && saved.test.config.uses_random_sampling() &&
             (actual.draft_tokens != expected.draft_tokens ||
-             actual.draft_accepted_tokens != expected.draft_accepted_tokens)) {
+             actual.draft_accepted_tokens != expected.draft_accepted_tokens ||
+             (actual.physical_execution_width > 1 &&
+              actual.tokens != expected.tokens))) {
           const auto vocab = model->config().GenerationVocabSize();
           Require(!actual.tokens.empty() &&
                       actual.draft_accepted_tokens <= actual.draft_tokens &&

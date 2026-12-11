@@ -1431,17 +1431,16 @@ std::optional<std::uint32_t> Executor::DFlashTapSlot(
 }
 
 void Executor::CaptureDFlashTaps(std::uint32_t il, const float* res,
-                                 std::uint32_t first, std::uint32_t rows,
-                                 std::uint32_t tap_row) const {
+                                 std::uint32_t first,
+                                 std::uint32_t rows) const {
   const auto slot = DFlashTapSlot(il);
   if (!slot || rows == 0)
     return;
   const Config& c = config();
   const std::size_t width = options_.dflash_layers.size() * c.hidden_size;
   HcStreamMean(res + std::size_t{first} * c.HcDim(),
-               dflash_taps_ + std::size_t{tap_row} * width +
-                   std::size_t{*slot} * c.hidden_size,
-               rows, c.hidden_size, c.hc_count, width, stream_);
+               dflash_taps_ + std::size_t{*slot} * c.hidden_size, rows,
+               c.hidden_size, c.hc_count, width, stream_);
 }
 
 namespace {

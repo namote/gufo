@@ -741,8 +741,11 @@ public:
                                       std::span<float> logits,
                                       std::string* error_msg);
 
-  /// Packs independent decode chains for shared projections. Every chain
-  /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
+  /// Packs independent decode chains for shared projections, reading the
+  /// weights once. Every chain keeps its own recurrent/KV state. A pass of at
+  /// most kDecodeRows rows keeps each row's decode arithmetic; a wider pass
+  /// takes the matrix routes, whose rows may differ from a solo run by
+  /// rounding (accepted, docs/GFX1151-KNOWHOW.md 2026-12-11).
   /// Logit rows remain in batch order until SelectBatchLogits is called.
   [[nodiscard]] bool ForwardBatch(std::span<const LaneRequest> items,
                                   std::string* error_msg);
@@ -2067,11 +2070,8 @@ private:
     std::size_t bytes{};
   };
   HistoryPlanes PlaceHistory(unsigned copies, void* base = nullptr) const;
-  /// `first_row`: the batch row of items' first row, where their logits and
-  /// DFlash taps land (a group of a split ForwardBatch).
   bool SubmitPackedTarget(std::span<const LaneRequest> items,
-                          WideSlotFrame* wide, std::string* error,
-                          std::uint32_t first_row = 0);
+                          WideSlotFrame* wide, std::string* error);
   struct SegmentedRecurrent {
     Executor& executor;
     Session& session;
@@ -2139,11 +2139,10 @@ private:
       std::uint32_t il) const noexcept;
   /// Writes the taps of tap layer `il` for pass rows [first, first + rows)
   /// of `res` (the materialized post-layer residual of every row) to buffer
-  /// rows [tap_row, tap_row + rows). Device work only: graph replays repeat
-  /// it, so the pass Target submissions record dflash_tap_*_.
+  /// rows [0, rows). Device work only: graph replays repeat it, so the pass
+  /// Target submissions record dflash_tap_*_.
   void CaptureDFlashTaps(std::uint32_t il, const float* res,
-                         std::uint32_t first, std::uint32_t rows,
-                         std::uint32_t tap_row = 0) const;
+                         std::uint32_t first, std::uint32_t rows) const;
   std::int32_t* score_targets_{nullptr};
   std::int32_t* score_targets_host_{nullptr};
   ScoredLogprob* score_results_{nullptr};
