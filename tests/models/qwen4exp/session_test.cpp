@@ -1274,6 +1274,65 @@ void CheckPoolExhaustionInMtpCohort(const std::shared_ptr<qfn::Model>& model) {
   std::cout << "pool exhaustion inside an MTP cohort drops only that session\n";
 }
 
+// Batched MTP drafting may round the draft model's own state (MTP K/V,
+// indexer, residual) about one ulp off solo drafting: a known, accepted
+// difference (docs/GFX1151-KNOWHOW.md; equal draft state cost concurrent MTP
+// serving about 10 %). The target state and every greedy row stay exact. A
+// sampled row tests target against draft probabilities, so a draft that
+// differs by an ulp can change how many proposals it accepts, and with that
+// how many draws it takes from its RNG: from that cycle on its tokens, RNG,
+// logits and state legitimately differ from the solo reference. Such a row
+// leaves the exact comparison and is only checked for valid output.
+bool DraftStatsDiffer(const qfn::Session::SpeculativeStats& a,
+                      const qfn::Session::SpeculativeStats& b) {
+  return a.cycles != b.cycles || a.drafted != b.drafted ||
+         a.accepted != b.accepted ||
+         a.small_head_cycles != b.small_head_cycles || a.lookup != b.lookup ||
+         a.lookup_accepted != b.lookup_accepted;
+}
+
+void RequireValidRow(const qfn::Model& model, const qfn::Session& session,
+                     std::span<const std::int32_t> tokens,
+                     const std::string& where) {
+  const auto vocab = model.config().GenerationVocabSize();
+  Require(std::ranges::all_of(tokens,
+                              [&](std::int32_t token) {
+                                return token >= 0 &&
+                                       static_cast<std::size_t>(token) < vocab;
+                              }),
+          "sampled row produced a token outside the vocabulary at " + where);
+  Require(std::ranges::all_of(session.Logits().first(vocab),
+                              [](float v) { return std::isfinite(v); }),
+          "sampled row has non-finite logits at " + where);
+  const auto& stats = session.Statistics();
+  Require(stats.accepted <= stats.drafted && stats.lookup <= stats.drafted &&
+              stats.lookup_accepted <= stats.lookup &&
+              stats.lookup_accepted <= stats.accepted,
+          "sampled row accepted more than it drafted at " + where);
+}
+
+// Size, layout and every target byte of two snapshots; the draft model's
+// own ranges are excluded (see DraftStatsDiffer).
+void RequireSameTargetSnapshot(qfn::Session& serial, qfn::Session& batched,
+                               const std::string& what) {
+  std::string error;
+  const auto a = serial.SaveSnapshot(&error);
+  const auto b = batched.SaveSnapshot(&error);
+  Require(a && b && a->bytes().size() == b->bytes().size(),
+          what + " snapshot size differs");
+  const auto draft = serial.SnapshotDraftRanges();
+  Require(draft == batched.SnapshotDraftRanges(),
+          what + " snapshot layout differs");
+  std::vector<std::uint8_t> left(a->bytes().begin(), a->bytes().end());
+  std::vector<std::uint8_t> right(b->bytes().begin(), b->bytes().end());
+  for (const auto& [offset, bytes] : draft) {
+    Require(offset + bytes <= left.size(), "draft range past the snapshot");
+    std::fill_n(left.begin() + offset, bytes, std::uint8_t{0});
+    std::fill_n(right.begin() + offset, bytes, std::uint8_t{0});
+  }
+  Require(left == right, what + " snapshot target state differs");
+}
+
 void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
   std::string error;
   std::size_t sampled_rejections = 0;
@@ -1338,6 +1397,8 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
     serial_samplers.emplace_back(config, history);
     batch_samplers.emplace_back(config, history);
   }
+  // Sampled rows that left the solo reference (DraftStatsDiffer).
+  std::vector<bool> diverged(serial.size(), false);
   // Exercise the AR serving entrypoint, including a session crossing 4K.
   for (const std::size_t width : {2, 4, 6, 8}) {
     // Reuse cohorts with different tokens and positions in the same
@@ -1356,9 +1417,14 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
       }
       Require(qfn::Session::EvaluateBatch(advances, &error), error);
       for (std::size_t i = 0; i < width; ++i) {
+        const auto where =
+            "C" + std::to_string(width) + " row " + std::to_string(i);
+        if (diverged[i]) {
+          RequireValidRow(*model, *batched[i], {}, where);
+          continue;
+        }
         RequireExact(serial[i]->Logits(), batched[i]->Logits(),
-                     "batched AR frontier differs at C" +
-                         std::to_string(width) + " row " + std::to_string(i));
+                     "batched AR frontier differs at " + where);
       }
     }
     // Different budgets create ragged chains and include ordinary one-token
@@ -1389,6 +1455,38 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
       for (std::size_t i = 0; i < width; ++i) {
         const auto a = serial[i]->Statistics();
         const auto b = batched[i]->Statistics();
+        const auto where = "C" + std::to_string(width) + " cycle " +
+                           std::to_string(cycle) + " row " + std::to_string(i);
+        const bool sampled = serial_samplers[i].config().uses_random_sampling();
+        if (sampled && !diverged[i] && DraftStatsDiffer(a, b)) {
+          diverged[i] = true;
+          std::cout << "batch " << where
+                    << " sampled row left the solo reference: accepted "
+                    << a.accepted << "/" << b.accepted << " drafted "
+                    << a.drafted << "/" << b.drafted << '\n';
+        }
+        if (sampled) {
+          const auto drafted = a.drafted - before[i].drafted;
+          const auto accepted = a.accepted - before[i].accepted;
+          sampled_acceptances += accepted;
+          sampled_small_head +=
+              a.small_head_cycles - before[i].small_head_cycles;
+          if (accepted < drafted) {
+            ++sampled_rejections;
+            // stop_at_eos is false: a sampled rejection always defers its
+            // correction. Retrieving it must not draw again from p.
+            auto serial_next = serial_samplers[i];
+            (void)serial_next.Sample(serial[i]->Logits().first(
+                model->config().GenerationVocabSize()));
+            Require(serial_next.rng_state() == serial_samplers[i].rng_state(),
+                    "sampled rejection lost its deferred correction");
+          }
+        }
+        if (diverged[i]) {
+          RequireValidRow(*model, *serial[i], expected[i].tokens, where);
+          RequireValidRow(*model, *batched[i], actual[i].tokens, where);
+          continue;
+        }
         Require(expected[i].tokens == actual[i].tokens &&
                     expected[i].stop == actual[i].stop &&
                     serial_samplers[i].rng_state() ==
@@ -1404,9 +1502,7 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
                                batched[i]->Tokens().end()),
                 "batched decode tokens, RNG or acceptance differ");
         RequireExact(serial[i]->Logits(), batched[i]->Logits(),
-                     "batched MTP frontier differs at C" +
-                         std::to_string(width) + " row " + std::to_string(i) +
-                         " cycle " + std::to_string(cycle));
+                     "batched MTP frontier differs at " + where);
         Require(std::equal(serial_samplers[i].history().begin(),
                            serial_samplers[i].history().end(),
                            batch_samplers[i].history().begin(),
@@ -1422,20 +1518,6 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
                             model->config().GenerationVocabSize())) &&
                     serial_next.rng_state() == batch_next.rng_state(),
                 "batched next draw or deferred residual differs");
-        if (serial_samplers[i].config().uses_random_sampling()) {
-          const auto drafted = a.drafted - before[i].drafted;
-          const auto accepted = a.accepted - before[i].accepted;
-          sampled_acceptances += accepted;
-          sampled_small_head +=
-              a.small_head_cycles - before[i].small_head_cycles;
-          if (accepted < drafted) {
-            ++sampled_rejections;
-            // stop_at_eos is false: a sampled rejection always defers its
-            // correction. Retrieving it must not draw again from p.
-            Require(serial_next.rng_state() == serial_samplers[i].rng_state(),
-                    "sampled rejection lost its deferred correction");
-          }
-        }
       }
     }
     std::cout << "batch C" << width << " AR_MTP_logits_RNG_exact=1\n"
@@ -1460,30 +1542,22 @@ void CheckBatchedSessions(const std::shared_ptr<qfn::Model>& model) {
   std::cout << "batch mixed_kv_only_cohorts=" << mixed_kv_only << '\n'
             << std::flush;
   // A complete target-state comparison catches recurrent/hidden differences
-  // that a short output comparison could miss. The draft model's own state
-  // (MTP K/V, indexer, residual) is excluded: batched drafting may round it
-  // by about one ulp against solo drafting. That only changes proposals and
-  // acceptance; the target output stays equal to AR. Equal draft state cost
-  // concurrent MTP serving about 10 % (q4 144.3 -> 129.3 tok/s, c03 -9.9 %),
-  // a known, accepted difference (docs/GFX1151-KNOWHOW.md).
+  // that a short output comparison could miss (draft ranges excluded, see
+  // DraftStatsDiffer). A diverged sampled row has another history.
   for (std::size_t i = 0; i < serial.size(); ++i) {
-    const auto a = serial[i]->SaveSnapshot(&error);
-    const auto b = batched[i]->SaveSnapshot(&error);
-    Require(a && b && a->bytes().size() == b->bytes().size(),
-            "batched snapshot size differs: " + std::to_string(i));
-    const auto draft = serial[i]->SnapshotDraftRanges();
-    Require(draft == batched[i]->SnapshotDraftRanges(),
-            "batched snapshot layout differs: " + std::to_string(i));
-    std::vector<std::uint8_t> left(a->bytes().begin(), a->bytes().end());
-    std::vector<std::uint8_t> right(b->bytes().begin(), b->bytes().end());
-    for (const auto& [offset, bytes] : draft) {
-      Require(offset + bytes <= left.size(), "draft range past the snapshot");
-      std::fill_n(left.begin() + offset, bytes, std::uint8_t{0});
-      std::fill_n(right.begin() + offset, bytes, std::uint8_t{0});
-    }
-    Require(left == right,
-            "batched snapshot target state differs: " + std::to_string(i));
+    if (!diverged[i])
+      RequireSameTargetSnapshot(*serial[i], *batched[i],
+                                "batched row " + std::to_string(i));
   }
+  // At least one sampled row must keep the exact path, so a fault only
+  // sampled verification shows cannot hide behind divergence.
+  const auto sampled_rows = std::ranges::count_if(
+      serial_samplers,
+      [](const auto& s) { return s.config().uses_random_sampling(); });
+  Require(std::ranges::count(diverged, true) < sampled_rows,
+          "every sampled batch row left the solo reference");
+  std::cout << "batch sampled_rows_diverged="
+            << std::ranges::count(diverged, true) << '\n';
   std::cout << "batch independent_state_exact=1\n" << std::flush;
 }
 
@@ -1531,6 +1605,8 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
         config, std::vector<sampling::TokenId>(prompt.begin(), prompt.end()));
     twins.push_back(samplers.back());
   }
+  // Sampled rows that left the solo reference (DraftStatsDiffer).
+  std::vector<bool> diverged(serial.size(), false);
   for (const std::size_t width : {2, 4, 6, 8}) {
     for (unsigned cycle = 0; cycle < 4; ++cycle) {
       std::vector<qfn::Session::DecodeResult> expected(width), actual(width);
@@ -1550,17 +1626,30 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
       for (std::size_t i = 0; i < width; ++i) {
         const auto a = serial[i]->Statistics();
         const auto b = batched[i]->Statistics();
-        Require(
-            expected[i].tokens == actual[i].tokens &&
-                expected[i].stop == actual[i].stop &&
-                samplers[i].rng_state() == twins[i].rng_state() &&
-                a.drafted == b.drafted && a.accepted == b.accepted &&
-                a.lookup == b.lookup && a.lookup_accepted == b.lookup_accepted,
-            "lookup changed tokens, RNG or proposals with batch peers at C" +
-                std::to_string(width) + " cycle " + std::to_string(cycle) +
-                " row " + std::to_string(i) + " (accepted " +
-                std::to_string(a.accepted) + "/" + std::to_string(b.accepted) +
-                ")");
+        const auto where = "C" + std::to_string(width) + " cycle " +
+                           std::to_string(cycle) + " row " + std::to_string(i);
+        if (samplers[i].config().uses_random_sampling() && !diverged[i] &&
+            DraftStatsDiffer(a, b)) {
+          diverged[i] = true;
+          std::cout << "lookup " << where
+                    << " sampled row left the solo reference: accepted "
+                    << a.accepted << "/" << b.accepted << " drafted "
+                    << a.drafted << "/" << b.drafted << '\n';
+        }
+        if (diverged[i]) {
+          RequireValidRow(*model, *serial[i], expected[i].tokens, where);
+          RequireValidRow(*model, *batched[i], actual[i].tokens, where);
+          continue;
+        }
+        Require(expected[i].tokens == actual[i].tokens &&
+                    expected[i].stop == actual[i].stop &&
+                    samplers[i].rng_state() == twins[i].rng_state() &&
+                    a.drafted == b.drafted && a.accepted == b.accepted &&
+                    a.lookup == b.lookup &&
+                    a.lookup_accepted == b.lookup_accepted,
+                "lookup changed tokens, RNG or proposals with batch peers at " +
+                    where + " (accepted " + std::to_string(a.accepted) + "/" +
+                    std::to_string(b.accepted) + ")");
         RequireExact(serial[i]->Logits(), batched[i]->Logits(),
                      "lookup changed batched target logits");
         auto left = samplers[i], right = twins[i];
@@ -1579,17 +1668,23 @@ void CheckLookupBatch(const std::shared_ptr<qfn::Model>& model) {
   for (std::size_t i = 0; i < serial.size(); ++i) {
     const auto stats = serial[i]->Statistics();
     (i % 2 ? sampled_copies : greedy_copies) += stats.lookup_accepted;
-    const auto a = serial[i]->SaveSnapshot(&error);
-    const auto b = batched[i]->SaveSnapshot(&error);
-    Require(a && b && a->bytes().size() == b->bytes().size() &&
-                std::equal(a->bytes().begin(), a->bytes().end(),
-                           b->bytes().begin()),
-            "lookup batched snapshot state differs");
+    if (!diverged[i])
+      RequireSameTargetSnapshot(*serial[i], *batched[i],
+                                "lookup batched row " + std::to_string(i));
   }
   Require(sampled_copies != 0 && greedy_copies != 0,
           "lookup batch check did not accept sampled and greedy copies");
+  // At least one sampled row must keep the exact path (see the batch check).
+  Require(std::ranges::count(diverged, true) <
+              std::ranges::count_if(samplers,
+                                    [](const auto& s) {
+                                      return s.config().uses_random_sampling();
+                                    }),
+          "every sampled lookup row left the solo reference");
   std::cout << "lookup sampled_copies=" << sampled_copies
-            << " greedy_copies=" << greedy_copies << " snapshots_exact=1\n"
+            << " greedy_copies=" << greedy_copies
+            << " sampled_rows_diverged=" << std::ranges::count(diverged, true)
+            << " snapshots_exact=1\n"
             << std::flush;
   // Serving can reuse the entire prefix without another Sync. Resetting
   // request policy must skip lookup for exactly the first speculative step.
@@ -1897,6 +1992,11 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
     serial_samplers.emplace_back(config, history(serial[i]->Tokens()));
     batch_samplers.emplace_back(config, history(batched[i]->Tokens()));
   }
+  // Members whose draft statistics left the isolated twin's: batched
+  // drafting may round draft state an ulp off (DraftStatsDiffer), which can
+  // change a greedy member's acceptance and so where its steps end, not its
+  // tokens. Their streams are compared as they grow and at equal length below.
+  std::array<bool, 3> diverged{};
   for (unsigned cycle = 0; cycle < 3; ++cycle) {
     const auto tabled_before = batched[0]->Statistics();
     std::vector<qfn::Session::DecodeResult> expected(3), actual(3);
@@ -1913,13 +2013,41 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
     for (std::size_t i = 0; i < 3; ++i) {
       const auto& a = serial[i]->Statistics();
       const auto& b = batched[i]->Statistics();
+      const auto where = "mixed-head member " + std::to_string(i) + " cycle " +
+                         std::to_string(cycle);
+      if (!diverged[i] && DraftStatsDiffer(a, b)) {
+        diverged[i] = true;
+        std::cout << where << " left its isolated twin's acceptance: accepted "
+                  << a.accepted << "/" << b.accepted << " drafted " << a.drafted
+                  << "/" << b.drafted << '\n';
+      }
+      if (diverged[i]) {
+        RequireValidRow(*model, *serial[i], expected[i].tokens, where);
+        RequireValidRow(*model, *batched[i], actual[i].tokens, where);
+        if (!serial_samplers[i].config().uses_random_sampling()) {
+          const auto left = serial[i]->Tokens(), right = batched[i]->Tokens();
+          const auto n = std::min(left.size(), right.size());
+          Require(std::ranges::equal(left.first(n), right.first(n)),
+                  "greedy " + where + " tokens differ from its isolated twin");
+        }
+        continue;
+      }
       Require(
           expected[i].tokens == actual[i].tokens &&
               serial_samplers[i].rng_state() == batch_samplers[i].rng_state() &&
               a.drafted == b.drafted && a.accepted == b.accepted &&
               a.small_head_cycles == b.small_head_cycles,
           "mixed-head batch member " + std::to_string(i) +
-              " differs from its isolated session");
+              " differs from its isolated session at cycle " +
+              std::to_string(cycle) + ": tokens " +
+              std::to_string(expected[i].tokens == actual[i].tokens) + " rng " +
+              std::to_string(serial_samplers[i].rng_state() ==
+                             batch_samplers[i].rng_state()) +
+              " drafted " + std::to_string(a.drafted) + "/" +
+              std::to_string(b.drafted) + " accepted " +
+              std::to_string(a.accepted) + "/" + std::to_string(b.accepted) +
+              " small_head " + std::to_string(a.small_head_cycles) + "/" +
+              std::to_string(b.small_head_cycles));
       RequireExact(
           serial[i]->Logits(), batched[i]->Logits(),
           "mixed-head batch changed logits of member " + std::to_string(i));
@@ -1937,6 +2065,28 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
                   batched[2]->Statistics().small_head_cycles == 0,
               "the batch did not mix small-head and full-head members");
     }
+  }
+  // A diverged greedy member: bring the shorter side to the same length with
+  // one-token steps; tokens and target logits must then be equal.
+  for (std::size_t i = 0; i < 2; ++i) {
+    if (!diverged[i])
+      continue;
+    for (unsigned guard = 0;
+         serial[i]->Tokens().size() != batched[i]->Tokens().size(); ++guard) {
+      Require(guard < 64, "diverged greedy member did not catch up");
+      const bool serial_short =
+          serial[i]->Tokens().size() < batched[i]->Tokens().size();
+      auto& session = serial_short ? serial[i] : batched[i];
+      auto& sampler = serial_short ? serial_samplers[i] : batch_samplers[i];
+      qfn::Session::DecodeResult step;
+      Require(session->DecodeStep(1, sampler, &step, &error, false), error);
+    }
+    Require(std::ranges::equal(serial[i]->Tokens(), batched[i]->Tokens()),
+            "greedy mixed-head member " + std::to_string(i) +
+                " tokens differ from its isolated twin");
+    RequireExact(serial[i]->Logits(), batched[i]->Logits(),
+                 "greedy mixed-head member " + std::to_string(i) +
+                     " logits differ from its isolated twin at equal length");
   }
   std::cout << "draft table: small head returns after the window ("
             << tabled.small_head << "/" << tabled.drafting
@@ -2115,9 +2265,21 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
   for (const auto* schedule : {&overlapping, &reordered}) {
     const auto run = play(
         *schedule, schedule == &overlapping ? &overlap_use : &reordered_use);
+    std::size_t moved = 0;
     for (std::size_t i = 0; i < members.size(); ++i) {
       const auto& a = reference.sessions[i]->Statistics();
       const auto& b = run.sessions[i]->Statistics();
+      // A member whose acceptance moved with its peers takes other draws
+      // (DraftStatsDiffer): only valid output is checked.
+      if (DraftStatsDiffer(a, b)) {
+        const auto where = "overlap member " + std::to_string(i);
+        RequireValidRow(*model, *run.sessions[i], run.generated[i], where);
+        std::cout << where << " acceptance moved with its peers: accepted "
+                  << a.accepted << "/" << b.accepted << " drafted " << a.drafted
+                  << "/" << b.drafted << '\n';
+        ++moved;
+        continue;
+      }
       Require(reference.generated[i] == run.generated[i] &&
                   reference.samplers[i].rng_state() ==
                       run.samplers[i].rng_state() &&
@@ -2134,6 +2296,8 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
           reference.sessions[i]->Logits(), run.sessions[i]->Logits(),
           "overlap schedule changed logits of member " + std::to_string(i));
     }
+    Require(moved < members.size(),
+            "every sampled member's acceptance moved with its schedule");
   }
   // The small head served every sampled kind alone, the Thai member also
   // drafted over the full head, and batches of both kinds ran.
@@ -2584,7 +2748,7 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
   // Every strategy also runs with shared projections in a concurrent pair.
   for (const bool use_mtp : {false, true}) {
     auto& backend = use_mtp ? mtp : ar;
-    std::size_t batched_requests = 0;
+    std::size_t batched_requests = 0, sampled_left = 0;
     for (std::size_t offset = 0; offset < references.size(); offset += 2) {
       std::array<std::future<Backend::Result>, 2> pending;
       std::latch ready(pending.size());
@@ -2600,12 +2764,39 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
         const auto& saved = references[(offset + row) % references.size()];
         const auto& expected = use_mtp ? saved.mtp : saved.ar;
         const auto actual = pending[row].get();
-        Require(actual.tokens == expected.tokens &&
-                    (!saved.test.config.uses_random_sampling() ||
-                     (actual.draft_tokens == expected.draft_tokens &&
-                      actual.draft_accepted_tokens ==
-                          expected.draft_accepted_tokens)),
-                "interleaving changed serving sampling or acceptance");
+        // A sampled MTP request whose acceptance moved with its peer may
+        // take other draws (DraftStatsDiffer): only valid output is checked.
+        if (use_mtp && saved.test.config.uses_random_sampling() &&
+            (actual.draft_tokens != expected.draft_tokens ||
+             actual.draft_accepted_tokens != expected.draft_accepted_tokens)) {
+          const auto vocab = model->config().GenerationVocabSize();
+          Require(!actual.tokens.empty() &&
+                      actual.draft_accepted_tokens <= actual.draft_tokens &&
+                      std::ranges::all_of(actual.tokens,
+                                          [&](auto token) {
+                                            return static_cast<std::size_t>(
+                                                       token) < vocab;
+                                          }),
+                  "interleaved sampled request produced invalid output");
+          ++sampled_left;
+        } else
+          Require(actual.tokens == expected.tokens &&
+                      (!saved.test.config.uses_random_sampling() ||
+                       (actual.draft_tokens == expected.draft_tokens &&
+                        actual.draft_accepted_tokens ==
+                            expected.draft_accepted_tokens)),
+                  "interleaving changed serving sampling or acceptance: " +
+                      std::string(saved.test.name) + " mtp " +
+                      std::to_string(use_mtp) + " sampled " +
+                      std::to_string(saved.test.config.uses_random_sampling()) +
+                      " tokens " +
+                      std::to_string(actual.tokens == expected.tokens) +
+                      " drafted " + std::to_string(actual.draft_tokens) + "/" +
+                      std::to_string(expected.draft_tokens) + " accepted " +
+                      std::to_string(actual.draft_accepted_tokens) + "/" +
+                      std::to_string(expected.draft_accepted_tokens) +
+                      " width " +
+                      std::to_string(actual.physical_execution_width));
         if (actual.physical_execution_width > 1) {
           Require(actual.physical_execution_width == 2 &&
                       actual.execution_plan == "batched-w2",
@@ -2616,6 +2807,19 @@ void CheckServingSampling(const std::shared_ptr<qfn::Model>& model) {
     }
     Require(batched_requests > 0,
             "concurrent sampling checks did not report batched execution");
+    // At least one sampled request keeps the exact comparison.
+    Require(sampled_left == 0 ||
+                sampled_left <
+                    static_cast<std::size_t>(std::ranges::count_if(
+                        references,
+                        [](const auto& saved) {
+                          return saved.test.config.uses_random_sampling();
+                        })),
+            "every interleaved sampled request left its reference");
+    if (sampled_left != 0)
+      std::cout << "serving interleaved sampled requests whose acceptance "
+                   "moved with a peer: "
+                << sampled_left << '\n';
     // Greedy/AR prefixes are budget-independent. Sampled MTP consumes
     // proposal/rejection draws, so each budget must replay its own result.
     for (const auto index : {std::size_t{0}, references.size() - 2}) {

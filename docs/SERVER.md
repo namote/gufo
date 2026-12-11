@@ -1497,7 +1497,10 @@ checks must run in a separate authorized window, not beside live production.
 - `max_tokens` or `max_completion_tokens`
 - `temperature`
 - `top_p`
-- `seed`
+- `seed`: greedy output is reproducible, also under concurrency; seeded
+  sampling is reproducible for a request served alone, while under
+  concurrency with speculative decoding batch peers may change its sampled
+  output
 - `stop`: null, one string, or an array of up to four strings
 - `stream`
 - `stream_options.include_usage`

@@ -74,7 +74,11 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
   practice: prevents the filters from ever leaving just one choice, so the
   sampler keeps working as intended.
 - `seed` — fixed random seed. Same seed plus same prompt gives the same output,
-  which makes runs reproducible.
+  which makes runs reproducible. Greedy output (`temperature` 0) is
+  reproducible, also under concurrency. Seeded sampling is reproducible for a
+  session served alone; with speculative decoding under concurrency, batch
+  peers may change how many drafts a sampled request accepts, so its sampled
+  output may differ.
 - `repeatPenalty` — makes tokens that already appeared less likely. In
   practice: the anti-loop knob, stops "the the the the".
 - `repeatLastN` — how far back the repeat penalty looks. Larger windows catch

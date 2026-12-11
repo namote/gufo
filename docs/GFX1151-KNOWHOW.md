@@ -10715,6 +10715,12 @@ fixed so a prompt row is computed to the same bits whatever pass carries it:
   this candidate.
 - A small (under 1 %) prefill cost is accepted for exact chunk invariance.
   The prompt-cache and continuation paths depend on it.
+- **User-approved trade (2026-12-11, D1)**: adopted against HEAD 7a41ca83f
+  with q4 pp -0.4 to -0.9 % (pp128 -0.41, pp300 -0.86, pp2048 -0.42, pp8192
+  -0.45 %) and fng, c03, q27 inside run-to-run noise (table above). Reason:
+  a cache restore or a split prompt must give the same answer as the whole
+  prompt in one pass; before this change the q4 and c03 session tests showed
+  logits changing with the pass boundary (136:94).
 
 **Kernel scratch** (kernel_resources_test, 11 over budget on HEAD).
 Attribution and benches are in build/batchfix4/kr-attr, kr-grouped and
@@ -10758,19 +10764,89 @@ not fixed.
   MTP indexer, K/V and residual) on both sides. Size, layout and every
   target region are still compared byte for byte.
 
+**Sampled rows under batch peers (user decision 2026-12-11, D2)**: with
+temperature > 0, a session's sampled tokens may depend on its batch peers.
+
+- **Cause**: the accepted draft-state difference above. A sampled row
+  accepts a draft by comparing target against draft probabilities, so a draft
+  one ulp off can change how many proposals it accepts and with that how many
+  draws it takes from its RNG. q4 and fng session test, lookup batch, C2
+  cycle 3 row 1 (temperature 0.7, top-k 20, top-p 0.8): drafted 17 = 17,
+  accepted 8 solo against 10 batched, then tokens and RNG differ.
+- **Why accepted**: removing it means equal draft state, which costs
+  concurrent MTP serving about 10 % (q4 144.3 to 129.3 t/s, c03 -9.9 %).
+  Greedy rows, target state and the MTP/DFlash2 == AR check stay exact; a
+  sampled row still draws from the target distribution, only its exact
+  sequence for a seed changes.
+- **Test change** (qwen4exp_session_test, batch and lookup checks): a
+  sampled row whose draft statistics (cycles, drafted, accepted, small-head
+  cycles, lookup, lookup accepted) leave the solo reference is marked
+  diverged. From then on its tokens, RNG, logits and snapshot are not
+  compared; it is checked for valid output only: tokens in the generation
+  vocabulary, finite logits, accepted <= drafted, lookup <= drafted,
+  lookup accepted <= lookup and <= accepted. Greedy rows, non-diverged
+  sampled rows, target-state snapshot bytes (draft ranges excluded), size and
+  layout stay exact. At least one sampled row per check must stay on the
+  exact path, so a fault only sampled verification shows cannot hide behind
+  divergence. The lookup check's final snapshot comparison now also excludes
+  the draft ranges, greedy rows included, as the batch check's does (a
+  loosening of that greedy snapshot check, by the accepted draft-state
+  difference).
+- The same draft-state difference also moves a **greedy** row's acceptance
+  (q4 mixed-head draft-table batch, member 1, cycle 1: accepted 2 isolated
+  against 4 batched, drafted 4 = 4), so its steps end at other tokens while
+  its text stays the same. The mixed-head check now compares such a member's
+  token stream as it grows, then brings the shorter side to equal length
+  with one-token steps and requires equal tokens and bit-equal target
+  logits. Other members keep the exact per-step check.
+- Serving interleaving (fng presence-reward, MTP pair: drafted 6/7,
+  accepted 6/5, tokens equal) and the two-session overlap schedules (q4
+  sampled member 1): a sampled request whose acceptance moved is checked for
+  valid output only; AR and greedy requests stay token-exact, and not every
+  sampled request may move.
+- **Checks** (build/batchfix5, same src binaries as d42fccff4 plus this
+  test): qwen4exp_session_test full q4, fng, c03 pass (q4: 2 lookup rows,
+  1 greedy mixed-head member, overlap members 1 and 2 moved; fng: 1 lookup
+  row, 1 interleaved request; c03: none); ctest 313/313; LoRA cache identity
+  pass; functional batch, cache, cache-concurrency c03 pass, q4 all but
+  `text-cancel` (below); MTP/DFlash2 == AR 12/12 (q27, fng, q4, c03).
+- **Docs**: docs/CLI.md (`seed`) and docs/SERVER.md (`seed`): greedy is
+  reproducible; seeded sampling is reproducible for a session served alone;
+  under concurrency with speculative decoding sampled output may differ.
+
+**q4 functional cache suite `text-cancel` (investigated 2026-12-11)**:
+"content-preserve0-sampled0: third-turn snapshot changed seeded output".
+The case is greedy (temperature 0) and ran alone (physical_execution_width
+1), so it is not the D2 effect, and no restore changed state. Server log
+(build/batchfix2/f5-suites-q4/server.log, r128/r129) against the passing
+run (fin-suites-q4, r112/r113):
+
+- The third turn's first call continued the idle live frontier of the second
+  turn (198 prompt + 12 generated tokens). AlignToLiveFrontier rewrote the
+  prompt to those sampled tokens: 232 tokens, prefill 22.
+- Its repeat got another token sequence for the same text: 231 tokens
+  (canonical retokenization of the cut 12-token reply), live_agreed 209.
+  No idle frontier with the sampled reply was left: every request of the
+  case ran in slot 3, so its live frontier was now the third turn's own
+  (232 + 8 answer tokens), which the prompt does not cover. In the passing
+  run slots 1 and 2 still held the 210-token frontier, so the repeat was
+  aligned to 232 as well.
+- The 232-token held prompt end was gone too: its disk write was superseded
+  under queue pressure (persistence_incomplete reason=superseded, while a
+  5441-token checkpoint was writing), and a held prompt end is dropped when
+  its write ends. The repeat restored the 184-token rewind point and
+  prefilled 47 tokens of the other tokenization; the greedy answer differed.
+- So greedy output of an identical request depends on cache contents through
+  prompt alignment: which tokens the reply is written as, and whether the
+  state holding them survived. Not fixed here; it needs a design decision
+  (options: align to any idle frontier's covered prefix and to held/rewind
+  points, which keeps the sampled tokens while state exists; keep a held
+  prompt end in RAM when its disk write is superseded; or always use the
+  canonical tokenization, which re-prefills a reply that retokenizes
+  differently). Even with equal tokens, a re-prefilled reply runs prompt
+  routes where the first run had decode/verify routes, so bit equality
+  would also need those routes equal.
+
 **Open**:
-- q4 and fng session test: after the batch check passes, "lookup changed
-  tokens, RNG or proposals with batch peers" fails at C2 cycle 3, row 1. That
-  row is sampled (temperature 0.7, top-k 20, top-p 0.8). Drafted 17 = 17,
-  accepted 8 serial against 10 batched, so its tokens and RNG differ. This is
-  the accepted draft-state difference reaching a seeded sampled row through
-  acceptance. Greedy rows are unaffected.
-  - Scoping it would exempt sampled rows from token/RNG/logit/snapshot
-    equality after a divergence, and re-sync them.
-  - That relaxes a sampled-output check, so it is left for a decision.
-  - The message now names width, cycle, row and accepted counts.
-- q4 functional cache suite `text-cancel` third-turn seeded replay still
-  differs ("third-turn snapshot changed seeded output"). The earlier
-  legacy-tool-cancel and thinking-tool-cancel-disk failures pass.
 - The fng session image case is skipped (text prompt only) because the fng
   GGUF has no vision encoder.
