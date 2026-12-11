@@ -579,8 +579,8 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   // snapshots and capture staging share. Held prompt ends have their own
   // room (held_capture_bytes), a quarter of it at most per point, so a
   // deep prompt whose rows the device cannot retain is not copied whole.
-  // A held prompt end on the disk is the capture it replaces, held only
-  // while queued: it takes rewind arenas.
+  // A held prompt end on the disk is the capture it replaces, held while
+  // queued (and after an unpublished write ends): it takes rewind arenas.
   const bool in_memory = as_held && !on_disk;
   const auto budget =
       in_memory ? cache->HeldBudget() : cache->RewindArenaBudget();
@@ -655,11 +655,11 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
         reserved = reserve;
         return true;
       }
-      if (!in_memory)
-        return false;
       // Without room, the least recently used idle slot's held prompt end
-      // goes (only one whose arenas its drop returns: a queued disk write
-      // may still read the others).
+      // charged to the same room goes (only one whose arenas its drop
+      // returns: a queued disk write may still read the others). In the
+      // rewind room those are held prompt ends whose disk write ended
+      // unpublished (Completed).
       std::shared_ptr<RewindPoint> victim;
       std::size_t victim_slot = 0;
       {
@@ -676,7 +676,9 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
           for (const auto candidate :
                {&ComponentTextCache::Impl::Entry::previous,
                 &ComponentTextCache::Impl::Entry::prompt_end})
-            if (e.*candidate && (e.*candidate)->ReleasableArenaBytes()) {
+            if (const auto& point = e.*candidate;
+                point && point->ReleasableArenaBytes() &&
+                point->ChargedTo(charged_bytes)) {
               oldest = &e;
               field = candidate;
               victim_slot = i + 1;

@@ -10850,3 +10850,71 @@ run (fin-suites-q4, r112/r113):
 **Open**:
 - The fng session image case is skipped (text prompt only) because the fng
   GGUF has no vision encoder.
+
+### Greedy repeat no longer depends on a superseded prompt-end write: frontier-prefix alignment, unpublished held prompt ends kept (2026-12-11)
+
+Closes the q4 functional cache `text-cancel` defect recorded above
+(`content-preserve0-sampled0`, greedy, width 1: third turn r128 ran 232
+sampled tokens; its held prompt end's disk write was superseded and dropped;
+the repeat r129 ran 231 canonical tokens from the 184 point and answered
+differently).
+
+- **Base 1700ab736 behaves the same**: q4 `batch cache cache-concurrency`
+  (sessions 4, context 65536), 3 of 3 runs fail text-cancel with the same
+  path (r129: 231 tokens, disk restore at 184, prefill 47). The `cache` suite
+  alone passes on base (3 of 3), because there the other slots still hold the
+  210-token frontier and full alignment applies. Not a refactor regression.
+- **Choice**, options from the entry above:
+  - (a) Align also to restore points. Done as a fallback in
+    AlignToLiveFrontier: when no idle frontier's whole text is repeated, a
+    prompt whose whole text is an idle frontier's leading text takes that
+    prefix's tokens. Every in-memory point and the disk prompt ends of that
+    execution are prefixes of its frontier, so this covers queued, held and
+    published points of the lineage without scanning the disk catalog. Not when
+    the prompt is a token prefix of some idle frontier, nor when the stable
+    boundary falls inside the rewritten part. About 60 lines.
+  - (b) A held prompt end whose disk write ends unpublished (superseded or
+    failed) stays in memory, still charged to the rewind room. It is released
+    when its slot moves on or is reset, after idle, or when a capture in that
+    room needs it (admission may now evict such points, LRU, not of busy
+    slots). No new cap.
+  - (c) Always canonical: not taken. With (a)+(b) the speed cost is zero
+    (below). (c) re-prefills every retokenized reply on every turn (here 22 to
+    47 tokens; on agent turns, the whole reply).
+- **Bit identity**: in all 3 candidate runs the repeat restored the held
+  232-token state (`rewind_restored point=queued tokens=232`, prefill 0), a
+  copy of the state r128 decoded from, so its greedy continuation is the same
+  computation; output sha256 equal. The remaining caveat (a re-prefilled
+  reply runs prompt routes, the first run ran decode/verify routes) applies
+  only when neither the frontier nor any point of the lineage survives. Then
+  the prompt keeps its own tokenization and restores an earlier point
+  (documented limit in docs/KV-CACHE.md).
+- **Checks** (candidate = HEAD a2587bf43 + this change):
+  - q4 `batch cache cache-concurrency` 3 runs: text-cancel passes in all 3,
+    each through the superseded path.
+  - Run 1 also failed `text-cancel-disk` ("restart did not restore disk
+    state"). The 184/192/198 writes were all superseded under queue pressure,
+    so the restarted server had no checkpoint at or below 198.
+    Request-level cached/prefill totals before text-cancel equal the HEAD runs
+    (153275 prefill, 77401 cached, 80 misses), so this is disk-queue timing.
+    Runs 2 and 3 pass all. Noisy, not a pass.
+  - c03 same suites: pass.
+  - qwen4exp_session_test q4/fng/c03: pass.
+  - ctest 313/313; ctest `cache|kv` 35/35.
+  - LoRA cache identity: pass.
+  - MTP/DFlash2 == AR: 12/12.
+- **Speed** vs HEAD (tchead), A B B A, tools/bench/host_preflight.sh
+  (build/textcancel/speed):
+
+  | Arm | q4 MTP served greedy t/s | replay mean TTFT ms (first / retry) | replay wall s |
+  |---|---:|---:|---:|
+  | HEAD 1 | 90.70 | 234.2 / 86.7 | 54.65 |
+  | cand 2 | 90.31 | 227.1 / 87.1 | 54.47 |
+  | cand 3 | 90.73 | 229.9 / 84.7 | 54.52 |
+  | HEAD 4 | 90.63 | 229.4 / 86.4 | 54.54 |
+
+  - Replay: 3 conversations x 8 turns, round-robin, previous answers sent
+    back as text, each turn sent twice; q4 MTP with `--cache-disk`.
+  - Drafts 1235 and accepted 818 in every arm. Replay text is equal across
+    all arms; retries equal 24/24.
+  - No loss, inside noise.

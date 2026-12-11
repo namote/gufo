@@ -232,17 +232,24 @@ std::size_t ComponentTextCache::Lease::Commit(
     if (impl_->held_point) {
       auto& cache = *impl_->cache;
       auto& point = impl_->held_point;
-      // A disk one only while its write is still queued (Completed drops it
-      // once that write ends); one in memory only (no disk job) stays.
+      // A disk one while its write is still queued, or when that write
+      // ended unpublished (superseded or failed: Completed keeps it then);
+      // one the disk now holds goes. One in memory only (no disk job) stays.
       const bool ended =
           point->pending_checkpoint &&
           std::ranges::none_of(cache.pending_durable, [&](const auto& capture) {
             return capture && capture->manifest.checkpoint.value ==
                                   point->pending_checkpoint;
           });
-      dropped.push_back(
-          ended ? std::move(point)
-                : std::exchange(impl_->entry->prompt_end, std::move(point)));
+      const bool published =
+          ended && cache.index.HasCheckpoint(
+                       {cache.identity, point->tokens, point->inputs},
+                       point->tokens.size());
+      if (ended)
+        point->pending_checkpoint = 0;
+      dropped.push_back(published ? std::move(point)
+                                  : std::exchange(impl_->entry->prompt_end,
+                                                  std::move(point)));
       point.reset();
     }
     // A point the new frontier does not extend serves no prompt: its rows

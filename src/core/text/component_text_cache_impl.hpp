@@ -256,6 +256,11 @@ struct RewindPoint {
                ? arena_bytes
                : 0;
   }
+  // Whether its arenas are charged to `room` (rewind or held arena bytes).
+  [[nodiscard]] bool ChargedTo(const std::atomic<std::size_t>& room) const {
+    const auto holder = arenas.lock();
+    return holder && holder->charge.charged == &room;
+  }
   // False for a request that keeps its prompt off the disk.
   bool persist{true};
   // A prompt end captured after its first token (a held prompt end): it
@@ -1315,18 +1320,23 @@ struct ComponentTextCache::Impl {
                  const cache::TransferTiming& timing) {
     std::shared_ptr<DurableCapture> completed;
     const bool published = CompletedLocked(id, success, timing, completed);
-    // A held prompt end on the disk goes once its write ends: published (the
-    // index has it now), failed or superseded (replaced under queue pressure,
-    // as the ordinary capture it stands for would be). It is held only while
-    // queued, so it never keeps rewind arenas for a conversation's life.
-    // Released outside the lock.
+    // A held prompt end on the disk goes once its write publishes (the index
+    // has it now). One whose write failed or was superseded (replaced under
+    // queue pressure) stays in memory, so a repeat of its prompt still
+    // restores it: it keeps its rewind arenas until its slot moves on, idles
+    // past the snapshot idle period, or a capture needing the room evicts it
+    // (CaptureRewind). Released outside the lock.
     std::vector<std::shared_ptr<RewindPoint>> ended;
     {
       const std::lock_guard lock(mutex);
       for (auto& entry : entries)
         if (entry->prompt_end &&
-            entry->prompt_end->pending_checkpoint == id.value)
-          ended.push_back(std::exchange(entry->prompt_end, {}));
+            entry->prompt_end->pending_checkpoint == id.value) {
+          if (published)
+            ended.push_back(std::exchange(entry->prompt_end, {}));
+          else
+            entry->prompt_end->pending_checkpoint = 0;
+        }
     }
     ended.clear();
     if (!published)
@@ -2057,8 +2067,8 @@ struct ComponentTextCache::Impl {
   // written to disk first (unless covered), then dropped, so the retained
   // rows return to the backend with the slot's.
   // Its held prompt end goes too, not written: without a disk there is
-  // nowhere to; with one it is held only while its write is queued (the job
-  // keeps the pieces it reads).
+  // nowhere to; with one it is held while its write is queued (the job
+  // keeps the pieces it reads) or after that write ended unpublished.
   void DropRewind(Entry& entry, std::string_view reason) noexcept {
     std::shared_ptr<RewindPoint> point, held, kept;
     {

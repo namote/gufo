@@ -643,13 +643,51 @@ void RetokenizedAnswerContinuesTheLiveFrontier() {
   assert(unchanged({1, 2, 3, 22, 4, 30, 34, 5, 6}));
   // The prompt edits the frontier's last token.
   assert(unchanged({1, 2, 3, 22, 4, 30, 31, 9, 6}));
-  // The prompt ends before the frontier's text does.
-  assert(unchanged({1, 2, 3, 22, 4, 32}));
+  // The prompt ends inside a frontier token's text.
+  assert(unchanged({1, 2, 3, 22, 4, 30}));
+  // The prompt is a token prefix of the frontier: the tokens it ran.
+  assert(unchanged({1, 2, 3, 20, 21}));
+  // The prompt ends before the frontier's text does, and its stable
+  // boundary lies inside the tokens a prefix would replace.
+  assert(unchanged({1, 2, 3, 22, 4, 32}, 3));
   // The stable boundary lies inside the replaced tokens.
   assert(unchanged({1, 2, 3, 22, 4, 30, 31, 5, 6, 7}, 4));
   // The aligned prompt would reach the context limit.
   assert(unchanged({1, 2, 3, 22, 4, 30, 31, 5, 6, 7}, 0, 11));
 
+  {
+    // The whole prompt is the text of a frontier prefix (a repeat of the
+    // request that left the frontier): it takes that prefix's tokens, and
+    // its stable boundary moves with them.
+    Tokens repeat{1, 2, 3, 22, 4, 32};
+    std::size_t repeat_stable = 5;
+    assert(cache.AlignToLiveFrontier(repeat, repeat_stable, 0, 4096, true));
+    assert((repeat == Tokens{1, 2, 3, 20, 21, 4, 32}));
+    assert(repeat_stable == 6);
+    // A stable boundary at the last shared boundary moves too.
+    Tokens synced{1, 2, 3, 22, 4, 32};
+    std::size_t synced_stable = 4;
+    assert(cache.AlignToLiveFrontier(synced, synced_stable, 0, 4096, true));
+    assert(synced_stable == 5);
+    // Not when the prefix would reach the context limit.
+    assert(unchanged({1, 2, 3, 22, 4, 32}, 0, 7));
+  }
+  {
+    // A prompt that another idle frontier ran token for token keeps its
+    // tokens: no frontier prefix replaces them.
+    ComponentTextCache two(runner, 2, {});
+    commit(two, {1, 2, 3, 20, 21, 4, 32, 33, 5}, 3);
+    commit(two, {1, 2, 3, 22, 4, 32, 7}, 6);
+    // The sampled frontier is still live in the other slot.
+    Tokens next{1, 2, 3, 22, 4, 30, 31, 5, 6};
+    std::size_t next_stable = 0;
+    assert(two.AlignToLiveFrontier(next, next_stable, 0, 4096, true));
+    assert((next == Tokens{1, 2, 3, 20, 21, 4, 32, 33, 5, 6}));
+    Tokens executed{1, 2, 3, 22, 4, 32};
+    std::size_t executed_stable = 0;
+    assert(!two.AlignToLiveFrontier(executed, executed_stable, 0, 4096, true));
+    assert((executed == Tokens{1, 2, 3, 22, 4, 32}));
+  }
   Tokens prompt{1, 2, 3, 22, 4, 30, 31, 5, 6, 7};
   std::size_t stable = 8;
   assert(cache.AlignToLiveFrontier(prompt, stable, 0, 4096, true));
@@ -4813,11 +4851,11 @@ void IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot() {
   assert(log.find("event=rewind_restored slot=2 point=held tokens=192") !=
          std::string::npos);
 }
-void EndedPromptEndWriteReturnsItsPoint() {
-  // A held prompt end on the disk is kept only while its write is queued:
-  // when that write fails (or is superseded), the point goes at once, while
-  // the conversation's live frontier stays, so it holds no rewind arenas or
-  // retained rows for the rest of the session.
+void UnpublishedPromptEndWriteKeepsItsPoint() {
+  // A held prompt end on the disk whose write ends unpublished (failed here;
+  // superseded under queue pressure alike) stays in memory: a regenerate
+  // still restores it in place, and its retained rows return with the slot
+  // (reset, reassignment, idle release).
   struct FailingRunner final : Runner {
     std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
         cache::ResourceLedger& ledger) const override {
@@ -4846,21 +4884,119 @@ void EndedPromptEndWriteReturnsItsPoint() {
     auto first =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
     Prefill(first);
-    for (int i = 0; i < 5; ++i)
+    const auto token = Generate(first);
+    for (int i = 0; i < 4; ++i)
       (void)Generate(first);
     (void)first.Commit();
     assert(WaitWritten(pool));
-    assert(runner->adapter->RetainedChunks() == 0);
+    assert(runner->adapter->RetainedChunks() > 0);
     auto regenerate =
         pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
-    assert(regenerate.cached_prompt_tokens() == 0);
+    assert(regenerate.cached_prompt_tokens() == prompt.size());
+    assert(!regenerate.cache_disk_hit());
+    assert(Generate(regenerate) == token);
     regenerate.Invalidate();
+    assert(runner->adapter->RetainedChunks() == 0);
   }
   std::clog.rdbuf(previous_sink);
   Logger::SetLevel(previous_level);
   const auto log = output.str();
   assert(log.find("event=held_captured") != std::string::npos);
   assert(log.find("event=persistence_incomplete") != std::string::npos);
+}
+void RepeatOfARetokenizedTurnRestoresItsPromptEnd() {
+  // The text-cancel shape: a turn continues a frontier whose reply the
+  // prompt retokenizes (ský sampled as sk + ý, sent back as ský), so it runs
+  // the sampled tokens; its prompt end's disk write ends unpublished, and
+  // its own answer moves the live frontier past that prompt. An identical
+  // repeat, tokenized canonically again, takes the tokens the first run
+  // ran (a frontier prefix) and restores that prompt end, instead of
+  // restoring before the reply and prefilling another tokenization.
+  static const std::map<TextRunnerToken, std::string> pieces{
+      {20, "sk"}, {21, "\xC3\xBD"}, {22, "sk\xC3\xBD"}};
+  struct TextRunner final : Runner {
+    std::vector<TextRunnerToken> Tokenize(
+        std::string_view text) const override {
+      for (const auto& [token, piece] : pieces)
+        if (piece == text)
+          return {token};
+      return {};
+    }
+    bool IsControlToken(TextRunnerToken) const override { return false; }
+    std::string Decode(std::span<const TextRunnerToken> tokens) const override {
+      std::string text;
+      for (const auto token : tokens) {
+        const auto found = pieces.find(token);
+        text += found != pieces.end() ? found->second
+                                      : "<" + std::to_string(token) + ">";
+      }
+      return text;
+    }
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger);
+      resources->copy_observed_rows = [](auto, auto,
+                                         cache::Stream&) -> cache::Completion {
+        throw std::runtime_error("injected publication failure");
+      };
+      return resources;
+    }
+  };
+  const TemporaryDirectory temp("gufo-component-retokenized-repeat");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<TextRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  using Tokens = std::vector<TextRunnerToken>;
+  Tokens head(184);
+  std::iota(head.begin(), head.end(), 1000);
+  TextRunnerPool pool(runner, 1, disk);
+  // Turn 1 left the reply "ský" as the tokens sk, ý.
+  auto sampled = head;
+  sampled.insert(sampled.end(), {20, 21});
+  {
+    auto first =
+        pool.Acquire(sampled, sampling::SamplingConfig{}, {}, {}, true, 0);
+    Prefill(first);
+    sampled.push_back(Generate(first));
+    (void)first.Commit();
+  }
+  assert(WaitWritten(pool));
+  // Turn 2 sends the reply back as ský, then its next user turn.
+  auto canonical = head;
+  canonical.push_back(22);
+  canonical.push_back(sampled.back());
+  for (TextRunnerToken t = 3000; t < 3008; ++t)
+    canonical.push_back(t);
+  auto aligned = canonical;
+  std::size_t stable = canonical.size() - 3;
+  assert(pool.AlignToLiveFrontier(aligned, stable, 0, true));
+  assert(aligned.size() == canonical.size() + 1);
+  assert(stable == aligned.size() - 3);
+  TextRunnerToken token{};
+  {
+    auto turn =
+        pool.Acquire(aligned, sampling::SamplingConfig{}, {}, {}, true, stable);
+    assert(turn.cached_prompt_tokens() == sampled.size());
+    Prefill(turn);
+    token = Generate(turn);
+    for (int i = 0; i < 4; ++i)
+      (void)Generate(turn);
+    (void)turn.Commit();
+  }
+  assert(WaitWritten(pool));
+  // The repeat, tokenized canonically.
+  auto repeat = canonical;
+  std::size_t repeat_stable = canonical.size() - 3;
+  assert(pool.AlignToLiveFrontier(repeat, repeat_stable, 0, true));
+  assert(repeat == aligned && repeat_stable == stable);
+  auto again = pool.Acquire(repeat, sampling::SamplingConfig{}, {}, {}, true,
+                            repeat_stable);
+  assert(again.cached_prompt_tokens() == repeat.size());
+  assert(!again.cache_disk_hit());
+  assert(Generate(again) == token);
+  again.Invalidate();
 }
 void StableBoundaryRewindServesADivergentTail() {
   // Without a disk, a chat turn keeps its stable boundary as its rewind
@@ -5419,7 +5555,8 @@ int main(int argc, char** argv) {
       CASE(QueuedPromptEndServesARegenerate()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
       CASE(ConcurrentForksShareTheLeadersCheckpoint()),
-      CASE(EndedPromptEndWriteReturnsItsPoint()),
+      CASE(UnpublishedPromptEndWriteKeepsItsPoint()),
+      CASE(RepeatOfARetokenizedTurnRestoresItsPromptEnd()),
   };
   for (const auto& [name, test] : tests) {
     if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](const char* arg) {

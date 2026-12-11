@@ -120,6 +120,20 @@ common prefix on a miss and reports it, which is why a miss can say "we agreed
 on 7,094 of your 7,103 tokens" and still re-prefill everything: it had no
 checkpoint at that position to resume from.
 
+A client sends a previous answer back as text, and tokenizing that text again
+can split it differently from the tokens the model sampled. A text-only prompt
+that repeats the whole text of an idle live frontier therefore takes that
+frontier's tokens for it (with a chat template, whitespace the template trims
+at the edges of a reply is allowed). When no frontier is repeated whole, a
+prompt whose whole text is a frontier's leading text (an identical repeat or
+retry of the request that left the frontier, whose answer follows in it) takes
+that frontier prefix's tokens, so it gets the tokens that request ran and
+restores that request's prompt end rather than a point before the answer. A
+prompt that is already a token prefix of an idle frontier is left as it is.
+Only an idle live frontier offers its tokens: while its session is busy, or
+once it was reset, a repeat keeps its own tokenization and may restore an
+earlier point.
+
 ### Worked example
 
 A conversation with a 5,000-token system prompt, thinking off, client replaying
@@ -520,6 +534,14 @@ per short turn (about 132 MB on Flash-Next); its completed
 chunks are shared with the next checkpoint. An older binary rejects these
 manifests at startup and its orphan recovery removes them. The functional
 checkers exempt prompt ends from the spacing gaps, as learned boundaries.
+
+While its write is queued the prompt end is also held in memory on its
+session (host arenas and retained device rows, charged to the rewind room);
+it goes once the write publishes. A write that fails or is superseded under
+queue pressure leaves it held, so an identical repeat still restores it,
+until the session moves to another prompt or is reset, idles past the
+snapshot idle period, or another session's rewind point or held prompt end
+needs the room (`event=held_evicted`).
 
 Cancellation after interrupted execution preserves queued captures before the
 component lease resets the slot. Their observed prefix rows are read through

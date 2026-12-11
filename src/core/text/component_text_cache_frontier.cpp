@@ -51,6 +51,12 @@ struct FrontierEnd {
   // Bytes of the last of them past the frontier's end, when it ends inside
   // one, as a reply cut off by the token limit can.
   std::string partial;
+  // Frontier tokens matched: all of them, or fewer when the whole prompt is
+  // the text of a frontier prefix (a repeat or a retry of the request that
+  // left the frontier, whose answer follows in it).
+  std::size_t frontier{};
+  // From here on (prompt, frontier) both sides have the same tokens.
+  std::size_t synced_prompt{}, synced_frontier{};
 };
 
 // Where a chat template may have trimmed whitespace from a reply in
@@ -60,15 +66,16 @@ struct TrimEdges {
   std::span<const std::size_t> starts, ends;
 };
 
-// Where the text of all of `frontier` ends in `prompt`, or nothing when the
-// texts differ first. Only tokens past an ID mismatch are decoded; equal IDs
-// at a shared boundary are skipped as they are. Control tokens (template
-// framing such as <|im_end|>) match only by identical ID: a client's content
-// may spell one in ordinary tokens, and bytes never match across them. The
-// template trims whitespace around message content, so frontier whitespace
-// the prompt lacks matches only at the edges of a reply, where the frontier
-// ends or both continue with the same token. Whitespace a client removed
-// elsewhere is an edit.
+// Where the text of all of `frontier` ends in `prompt`; or, when the prompt
+// ends first on a boundary of both, the frontier prefix whose text is the
+// whole prompt; or nothing when the texts differ first. Only tokens past an ID
+// mismatch are decoded; equal IDs at a shared boundary are skipped as they are.
+// Control tokens (template framing such as <|im_end|>) match only by identical
+// ID: a client's content may spell one in ordinary tokens, and bytes never
+// match across them. The template trims whitespace around message content, so
+// frontier whitespace the prompt lacks matches only at the edges of a reply,
+// where the frontier ends or both continue with the same token. Whitespace a
+// client removed elsewhere is an edit.
 std::optional<FrontierEnd> FrontierTextEnd(
     std::span<const ContinuationToken> frontier,
     std::span<const ContinuationToken> prompt, std::size_t common,
@@ -81,15 +88,17 @@ std::optional<FrontierEnd> FrontierTextEnd(
     return runner.Decode(std::span<const ContinuationToken>(&token, 1));
   };
   std::size_t f = common, p = common;
+  // The last boundary both sides share.
+  std::size_t synced_p = common, synced_f = common;
   // Bytes one side has consumed past the other's last token boundary.
   std::string ahead;
   bool frontier_ahead = false;
   for (;;) {
     if (ahead.empty()) {
       if (f == frontier.size())
-        return FrontierEnd{p, {}};
+        return FrontierEnd{p, {}, f, synced_p, synced_f};
       if (p == prompt.size())
-        return std::nullopt;
+        return FrontierEnd{p, {}, f, synced_p, synced_f};
       if (frontier[f] == prompt[p]) {
         ++f;
         ++p;
@@ -106,7 +115,7 @@ std::optional<FrontierEnd> FrontierTextEnd(
     if (at == lagging.size()) {
       if (frontier_ahead)
         return std::nullopt;
-      return FrontierEnd{p, std::move(ahead)};
+      return FrontierEnd{p, std::move(ahead), f, synced_p, synced_f};
     }
     // A control token never matches bytes; only trimmed whitespace before
     // it (below) or an identical ID resumes the match.
@@ -133,10 +142,16 @@ std::optional<FrontierEnd> FrontierTextEnd(
            std::ranges::find(edges.starts, first) == edges.starts.end()))
         return std::nullopt;
       ahead.clear();
+      synced_p = p;
+      synced_f = f;
       continue;
     }
     if (next->size() <= ahead.size()) {
       ahead.erase(0, n);
+      if (ahead.empty()) {
+        synced_p = p;
+        synced_f = f;
+      }
     } else {
       ahead = next->substr(n);
       frontier_ahead = !frontier_ahead;
@@ -159,6 +174,9 @@ bool ComponentTextCache::AlignToLiveFrontier(
     std::size_t common;
   };
   std::vector<Candidate> candidates;
+  // The prompt is a token prefix of an idle frontier: it repeats tokens the
+  // cache executed, so no frontier prefix replaces them.
+  bool executed = false;
   {
     const std::lock_guard lock(impl_->mutex);
     for (const auto& entry : impl_->entries) {
@@ -173,6 +191,7 @@ bool ComponentTextCache::AlignToLiveFrontier(
       // The prompt already continues this frontier token for token.
       if (common == frontier.size())
         return false;
+      executed |= common == prompt.size();
       // `keep` leading tokens (a shared system prefix) must stay as they are.
       if (common == 0 || common < keep)
         continue;
@@ -182,14 +201,33 @@ bool ComponentTextCache::AlignToLiveFrontier(
            trimmed ? entry->reply_ends : std::vector<std::size_t>{}, common});
     }
   }
-  // Longest frontier first: the first that matches is used.
+  // Longest frontier first: the first whose whole text the prompt repeats
+  // is used. Failing that, the first whose prefix is the whole prompt's
+  // text: a repeat (or retry) of the request that left that frontier gets
+  // the tokens that request ran, so it restores that request's states
+  // (its held prompt end, its disk prompt end) and answers as it did,
+  // whichever frontier of its conversation is still live.
   std::ranges::stable_sort(candidates, std::ranges::greater{},
                            [](const Candidate& c) { return c.tokens.size(); });
+  struct Prefix {
+    const Candidate* candidate;
+    std::size_t frontier;
+  };
+  std::optional<Prefix> prefix;
   for (const auto& candidate : candidates) {
     const auto& frontier = candidate.tokens;
     auto end =
         FrontierTextEnd(frontier, prompt, candidate.common, *impl_->runner,
                         TrimEdges{candidate.starts, candidate.ends});
+    if (end && end->frontier < frontier.size()) {
+      // Only a prefix that rewrites tokens (past `common`), whose tokens
+      // from the stable boundary on are the prompt's own.
+      if (!prefix && !executed && end->frontier > candidate.common &&
+          (stable == 0 || stable >= end->synced_prompt) &&
+          end->frontier < max_tokens)
+        prefix = Prefix{&candidate, end->frontier};
+      continue;
+    }
     if (!end || (stable != 0 && stable < end->prompt))
       continue;
     std::vector<ContinuationToken> rest;
@@ -237,7 +275,29 @@ bool ComponentTextCache::AlignToLiveFrontier(
     prompt = std::move(aligned);
     return true;
   }
-  return false;
+  if (!prefix)
+    return false;
+  const auto& candidate = *prefix->candidate;
+  {
+    const std::lock_guard lock(impl_->mutex);
+    const auto* entry = candidate.entry;
+    if (!entry->live || *entry->live != candidate.live || entry->busy ||
+        entry->live_tokens.size() != candidate.tokens.size())
+      return false;
+  }
+  if (Logger::Enabled(LogLevel::kDebug))
+    Logger::Debug("cache",
+                  "event=frontier_prefix_aligned frontier_tokens=" +
+                      std::to_string(candidate.tokens.size()) +
+                      " aligned_tokens=" + std::to_string(prefix->frontier) +
+                      " prompt_tokens=" + std::to_string(prompt.size()));
+  // Past the last boundary the two share, tokens correspond one to one.
+  if (stable != 0)
+    stable = stable + prefix->frontier - prompt.size();
+  prompt.assign(
+      candidate.tokens.begin(),
+      candidate.tokens.begin() + static_cast<std::ptrdiff_t>(prefix->frontier));
+  return true;
 }
 ComponentTextCache::Lease::Lease(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
