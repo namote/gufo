@@ -10918,3 +10918,81 @@ differently).
   - Drafts 1235 and accepted 818 in every arm. Replay text is equal across
     all arms; retries equal 24/24.
   - No loss, inside noise.
+
+### Final pass 2026-12-11: HEAD 11ee2cc67 vs production; disk-queue rank fix rejected; fng 4-session MTP -13.7 % (2026-12-11)
+Candidate: HEAD 11ee2cc67 ELF (build/merge/tccand, sha256 1caaa4bf).
+Control: the installed runtime-20261203-k8v8-han-extra ELF for c03, fng and
+q27. q4 has no production build that loads it, so its control is base
+1700ab736. Each arm used its model's production launch args, with the fng
+pool at 20 GiB. Host cleaned and preflight OK before each model; order P C C P
+(build/final-20261211).
+
+- **Rejected: disk-queue replacement by rank.** A full queue would supersede
+  a pending prompt end before an older prompt boundary
+  (build/final-20261211/queue-fix.diff). With it, q4 batch failed 2 of 2 plus
+  r3, and c03 cache-concurrency failed 3 of 7. HEAD failed 0 of 4. Not
+  shipped; the tree keeps HEAD's oldest-first replacement.
+- **Correctness reruns on the clean host** (HEAD ELF, up to 2 attempts):
+  - q4 batch: pass. fng batch + cache + cache-concurrency (pool 20 GiB,
+    ctx 262144, sessions 8): pass. c03 batch + cache-concurrency: pass on
+    attempt 2. q27 conversation: pass.
+  - Disk write `filesystem_ms` median per publish was 22-78 ms (max 527).
+    The earlier failing pass had 301 ms, so slow disk was the cause there.
+  - c03 batch attempt 1 failed, but not on disk speed (65 ms median). The
+    queue filled to 8 pending jobs, because writes yield about 500 ms while
+    requests run. That superseded the row's 312-token prompt boundary
+    (checkpoint 744); its 322-token prompt end (877) was published, but it
+    is unusable without the boundary. The replay then prefilled 322 tokens
+    with `cached_tokens 0`. Its text equalled the batched row, so only cache
+    reuse was lost. Intermittent: 2 of 4 c03 runs today.
+  - q27 long-context at ctx 262144 sends a 98,375-token cold prompt, about
+    190 s at 520 tok/s. That exceeds the harness's 120 s request timeout, so
+    it failed twice. With `--request-timeout 600` (old 120 s, a harness
+    deadline, not a definition check) it passes in 670 s. No test file
+    changed.
+- **Speed**, production / candidate. Each cell is the two arms of that build;
+  the delta is mean against mean.
+
+  | Model | Metric | Production 1 / 4 | Candidate 2 / 3 | Delta |
+  |---|---|---:|---:|---:|
+  | c03 | pp2048 | 1515.7 / 1521.7 | 1490.6 / 1495.3 | -1.7 % |
+  | c03 | pp8192 | 1579.0 / 1582.9 | 1562.5 / 1563.0 | -1.2 % |
+  | c03 | tg128 | 33.1 / 33.1 | 33.5 / 33.5 | +1.1 % |
+  | c03 | MTP served, 10 prompts | 50.5 / 48.4 | 48.2 / 48.1 | -2.5 % |
+  | fng | pp2048 | 1853.6 / 1840.5 | 1809.3 / 1809.0 | -2.1 % |
+  | fng | pp8192 | 1889.6 / 1881.8 | 1876.9 / 1876.5 | -0.5 % |
+  | fng | tg128 | 31.4 / 31.5 | 30.8 / 31.1 | -1.6 % |
+  | fng | MTP served, 10 prompts | 52.1 / 52.5 | 52.8 / 52.7 | +0.8 % |
+  | fng | 4-session aggregate | 85.7 / 85.4 | 73.9 / 73.7 | -13.7 % |
+  | q4 (base control) | pp2048 | 3529.4 / 3519.0 | 3580.6 / 3589.9 | +1.7 % |
+  | q4 (base control) | pp8192 | 3404.6 / 3407.8 | 3667.7 / 3665.4 | +7.6 % |
+  | q4 (base control) | tg128 | 58.5 / 58.6 | 59.1 / 59.0 | +0.8 % |
+  | q4 (base control) | MTP served, 10 prompts | 89.8 / 89.8 | 91.6 / 91.4 | +1.9 % |
+  | q4 (base control) | 4-session aggregate | 143.7 / 143.4 | 144.2 / 144.1 | +0.4 % |
+  | q27 | pp2048 | 677.2 / 666.5 | 711.4 / 708.2 | +5.7 % |
+  | q27 | pp8192 | 650.8 / 646.9 | 689.5 / 686.6 | +6.0 % |
+  | q27 | tg128 | 12.1 / 12.1 | 12.8 / 12.8 | +5.6 % |
+  | q27 | DFlash2 served, 10 prompts | 32.0 / 32.0 | 29.7 / 29.7 | -7.2 % |
+
+  - The c03 served production pair is noisy (50.5 vs 48.4).
+  - q27 DFlash2 accepted drafts are equal (1020 vs 1018), so its served loss
+    is verify time, not acceptance.
+- **fng 4-session aggregate -13.7 % is draft depth, not acceptance.**
+  Summed over `conc.py` (4 workers x 8 prompts), production / candidate:
+  - drafts per round: 2.50 / 1.19
+  - acceptance per draft: 68.7 % / 82.2 %
+  - tokens per round: 2.79 / 2.05
+  - decode ms per round per stream: 121 / 103
+
+  So the candidate verifies cheaper rounds but proposes half the drafts.
+  Base 1700ab736, one run with the same args, gives 85.1 tok/s, 2.60 drafts
+  per round and 7036 tokens, the same as production. The loss is therefore
+  in 1700ab736..11ee2cc67.
+
+  Likely cause, not verified by a bisect: 1e014600f splits verify cohorts
+  over 8 rows into extra passes. At width 4, any depth of 2 or more drafts
+  crosses 8 rows, and the depth policy (`draft_costs.hpp` / `draft_policy.hpp`)
+  then settles near 1 draft. q4 already ran about 1.1 drafts per round at
+  width 4 in both builds and lost nothing. 1e014600f measured only q4.
+  The q27 DFlash2 single-session verify (16-row block) may pay the same
+  split. Open: the cohort split must not cost depth.
