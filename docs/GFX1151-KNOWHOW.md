@@ -11155,3 +11155,20 @@ tg32 58.25 → 58.73 (+0.82%). No host preflight or repeated samples,
 so directional only. No adoption decision or tolerance change.
 Binary SHA256 base 605e7f6860ec201e420fa841b14b4b8cb97c6d20c4392efddb11f530058d3213,
 candidate 776a5729211e6a5b7da3332c94109f2578e015037d1a784a581e12a18ee70912.
+
+Follow-up on 4a361494f (same candidate SHA256 above). The full
+qwen4exp_exl3_moe_kernel_test passed in 662 s, including the concentrated
+9–25 row routing cases. With context 65536, functional PR suites batch,
+cache and cache-concurrency passed 12/12 per profile (48/48). Server logs
+confirmed each speculative mode. The first batch draft counters below
+show actual use, not aggregate acceptance rates.
+
+| Profile | Sessions | Mode | First accepted / drafted |
+| --- | ---: | --- | ---: |
+| Qwen4 | 4 | MTP | 60 / 70 |
+| Flash-Next GGUF | 8 | MTP | 59 / 61 |
+| Flash-Next EXL3 C03 | 8 | MTP | 82 / 87 |
+| Qwen 27B | 4 | DFlash2 | 60 / 67 |
+
+Candidate-only correctness run. Reports and launch arguments are in
+build/resume-1212/correct, with the kernel log in build/resume-1212/exl3-full.log.
