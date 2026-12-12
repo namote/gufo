@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Greedy MTP batch warmup, December 12, 2026
+
+On gfx1151 with K8V8, greedy C4 throughput was 69.71 → 71.95 tok/s
+on GGUF and 73.11 → 72.19 on C03. Production reached 74.25 and 79.04
+respectively. Across the two packs at C2/4/6/8, pooled wall throughput
+changed by +0.18%, inside the observed run variation.
+[Measurements and limits](../../GFX1151-KNOWHOW.md#2026-12-12--warmed-plain-costs-for-greedy-mtp-batches).
+
 ## Complete F16 row tiles, December 12, 2026
 
 On gfx1151, greedy MTP, K8V8, 128-token cap, four concurrent clients,

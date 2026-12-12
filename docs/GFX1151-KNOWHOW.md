@@ -11433,3 +11433,58 @@ c03 and q27 (25.736, 41.813, 55.160 and 47.300 s). Greedy merge-sort
 at the 96-token cap matched autoregressive output for all four
 profiles (310, 289, 289, 307 bytes), also unchanged from the prior
 check. No claim about broader sampled quality.
+
+### 2026-12-12 — warmed plain costs for greedy MTP batches
+
+The shared cohort controller used its first plain sample, potentially
+including allocation, to scale every unmeasured width. It also forced
+two plain cycles every 32 cycles even when both the initial and the
+measured plain throughput lost to the warmed draft width. Require two
+usable plain measurements, matching neural widths. Keep the existing
+1% margin and two-cycle refresh window for competitive or unmeasured
+choices. Start only at phase zero, since a lone transition gives no
+usable sample. The simpler unconditional refresh costs two of 32
+cycles even for a sustained winner. Skipping it can delay detecting
+a cheaper plain path until the draft advantage narrows. No new model
+route, cap or kernel. Fixed policy and single-request choices unchanged.
+
+gfx1151, pinned ROCm 10.1, same two-group workload and settings as the
+complete F16 tile entry. All ten legs passed host preflight. Installed
+production 105bf1dd, then 4c43bbe1e e7eef0a3, candidate ead8e11c,
+candidate, before. Wall tok/s and mean summed request decode tok/s.
+Raw results in build/scale-4671/{fng,c03}-p*. C1 is a noise control.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 42.12 | 40.91 / 40.83 | 40.98 / 41.04 | +0.3% | -2.6% | 48.75 / 47.63 / 48.00 |
+| c03 | 2 | 58.29 | 51.39 / 50.67 | 51.26 / 50.95 | +0.1% | -12.3% | 71.62 / 64.11 / 64.53 |
+| c03 | 4 | 79.04 | 73.27 / 72.95 | 72.85 / 71.53 | -1.3% | -8.7% | 98.18 / 89.44 / 89.74 |
+| c03 | 6 | 86.38 | 78.54 / 79.56 | 79.37 / 79.68 | +0.6% | -7.9% | 102.49 / 101.12 / 99.04 |
+| c03 | 8 | 92.06 | 86.75 / 87.66 | 86.32 / 86.51 | -0.9% | -6.1% | 118.37 / 116.89 / 116.40 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 45.15 | 43.02 / 42.87 | 43.31 / 43.05 | +0.5% | -4.4% | 54.51 / 50.58 / 50.97 |
+| fng | 2 | 52.66 | 51.01 / 52.03 | 52.75 / 50.69 | +0.4% | -1.8% | 71.48 / 63.93 / 64.80 |
+| fng | 4 | 74.25 | 69.49 / 69.93 | 71.59 / 72.31 | +3.2% | -3.1% | 98.51 / 89.96 / 94.77 |
+| fng | 6 | 78.87 | 79.48 / 78.23 | 77.48 / 78.90 | -0.8% | -0.9% | 102.12 / 99.93 / 100.04 |
+| fng | 8 | 87.76 | 86.18 / 86.63 | 86.21 / 87.97 | +0.8% | -0.8% | 122.03 / 113.66 / 116.10 |
+
+Across C2/4/6/8, total tokens divided by total group wall time went
+75.880 → 76.475 on GGUF and 76.653 → 76.346 on EXL3. Pooled
+76.272 → 76.409 (+0.18%), production 80.187. Output lengths and
+histories vary. GGUF C2 returned 418 tokens per leg with
+335/365/379/362 proposals before/after/after/before. The 0.4% C2
+delta does not resolve the prior slowdown. Both GGUF C4 candidate
+runs beat both controls (+3.2% wall, +5.3% summed decode). Keep the
+warmup correction on the development branch, accepting the observed
+1.3% worst wall loss (EXL3 C4) and 2.1% decode loss (EXL3 C6) there.
+No broad speed claim or production replacement. No quality loss accepted.
+
+The new cold-cost regression failed before and passed after. The CPU
+MTP policy test covers late refresh, probe and recovery, replay, prefix,
+RNG and stops. Batch passed with actual drafts on fng, c03 and q4 at
+65536 context (41.098, 54.312 and 25.589 s). DFlash2 does not use this
+MTP cohort controller.
+The separate 96-token greedy merge-sort check matched AR on all three
+(fng 289 bytes, c03 289, q4 310). This is a single-request control.

@@ -502,32 +502,44 @@ struct WidthPolicy {
         cap = std::min(cap, row.budget);
       if (!cap || mode_ == WidthMode::kFixed)
         return cap;
-      // Periodic headless cycles measure the actual AR alternative, including
-      // predictor catch-up. The next cycle can then resume speculation.
+      // Warm the plain baseline like every draft width. Its first sample can
+      // include allocation and would scale every unmeasured width.
       const bool stable = last_concurrency_ == rows.size() &&
                           last_context_bin_ == ContextBin(context) &&
                           stable_cycles_ >= 2;
-      if (stable && (cell.samples[0] == 0 || cell.cycles % 32 < 2))
+      if (stable && cell.samples[0] < 2)
         return 0;
       // Copies may leave all neural costs unmeasured. Qualify the cheapest
       // width before widening: transitions include the previous catch-up,
       // and the first usable sample can still contain lazy allocation work.
-      if (stable && cell.samples[0] != 0 && cell.samples[1] < 2)
+      if (stable && cell.samples[1] < 2)
         return 1;
       auto costs = (*costs_)(context, rows.size());
-      const float scale = cell.samples[0] ? cell.ms[0] / costs[0] : 1.0F;
+      const float plain = costs[0];
+      const float scale = cell.samples[0] >= 2 ? cell.ms[0] / plain : 1.0F;
       for (unsigned width = 0; width <= cap; ++width)
         costs[width] =
             cell.samples[width] >= 2 ? cell.ms[width] : costs[width] * scale;
-      const unsigned best = WidthPolicy::Choose(
-          WidthMode::kAdaptive, 0U, cap,
-          [&](unsigned width) {
-            float expected = 0;
-            for (const auto& row : rows)
-              expected += row.acceptance->ExpectedTokens(width);
-            return expected / costs[width];
-          },
-          1.01F);
+      const auto rate = [&](unsigned width) {
+        float expected = 0;
+        for (const auto& row : rows)
+          expected += row.acceptance->ExpectedTokens(width);
+        return expected / costs[width];
+      };
+      constexpr float margin = 1.01F;
+      const unsigned best =
+          WidthPolicy::Choose(WidthMode::kAdaptive, 0U, cap, rate, margin);
+      // Refresh a competitive plain baseline. A warmed winner that beats
+      // both measured and initial plain throughput needs no interruption.
+      // Finish a refresh once started: its first cycle pays catch-up.
+      if (stable) {
+        const auto phase = cell.cycles % 32;
+        if (phase == 0 && (cell.samples[best] < 2 ||
+                           rate(best) <= margin * rows.size() / plain))
+          return 0;
+        if (phase == 1 && !cell.last_drafts)
+          return 0;
+      }
       // Bounded exploration learns wider costs and conditional acceptance;
       // it also lets an AR-only batch detect a change in the workload.
       if (cell.cycles % 16 == 2)

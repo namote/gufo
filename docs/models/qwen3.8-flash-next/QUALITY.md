@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next quality
 
+## Greedy MTP batch warmup, December 12, 2026
+
+The CPU regression caught first-use timing in the estimate for unmeasured
+widths. Policy replay, budget, refresh and recovery checks passed. GGUF
+and C03 passed batched greedy versus serial checks. The separate 96-token
+merge-sort control matched AR for both.
+[Measurements and limits](../../GFX1151-KNOWHOW.md#2026-12-12--warmed-plain-costs-for-greedy-mtp-batches).
+
 ## Complete F16 row tiles, December 12, 2026
 
 The projection test on e7eef0a3 reported a maximum scaled small-dot

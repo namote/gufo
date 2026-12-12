@@ -1,5 +1,14 @@
 # Qwen3.8 Flash-Next experiments
 
+## Greedy MTP batch warmup, December 12, 2026
+
+Retained for development. Discard the cold plain sample before scaling
+unmeasured widths. Skip a periodic plain control when the warmed draft
+choice beats both estimated and measured plain throughput. Keep the
+transition and measurement together when refreshing. The C4 gain on
+GGUF did not carry over to C03.
+[Measurements and limits](../../GFX1151-KNOWHOW.md#2026-12-12--warmed-plain-costs-for-greedy-mtp-batches).
+
 ## Complete F16 row tiles, December 12, 2026
 
 Retained for development. C03 eight-row verification spent 3.75 →

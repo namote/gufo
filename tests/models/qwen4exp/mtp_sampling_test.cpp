@@ -389,6 +389,10 @@ void CheckBatchProfitability() {
     policy.Observe(2, 0, policy.Choose(rows, 0), 100.0F);
   Require(policy.Choose(rows, 0) == 0,
           "stable occupancy omitted its plain control");
+  policy.Observe(2, 0, 0, 100.0F);
+  policy.Observe(2, 0, 0, 500.0F);
+  Require(policy.Choose(rows, 0) == 0,
+          "cold plain timing priced the whole cohort");
   // Perfect proposals are unprofitable when measured cycle cost is too high.
   for (unsigned w = 0; w <= 7; ++w)
     for (unsigned repeat = 0; repeat < 3; ++repeat)
@@ -439,6 +443,33 @@ void CheckBatchProfitability() {
     measured.Observe(2, 0, 1, 10.0F);
   Require(measured.Choose(rising, 0) == 1,
           "acceptance probe ignored a cheaper measured batch width");
+  // At the refresh boundary, a measured winner also beats the initial
+  // plain cost. Do not spend two cycles on another plain measurement.
+  for (unsigned i = 6; i < 32; ++i)
+    measured.Observe(2, 0, 1, 10.0F);
+  Require(measured.Choose(rising, 0) == 1,
+          "plain refresh interrupted a profitable steady width");
+  // At perfect acceptance one draft at 90 ms beats two measured plain
+  // cycles (100 ms), but not two initial ones. Do not start a refresh
+  // halfway through its window: the transition alone gives no sample.
+  auto short_rows = rising;
+  short_rows[1].budget = 1;
+  measured.Observe(2, 0, 1, 330.0F);  // EMA from 10 to 90 ms.
+  Require(measured.Choose(short_rows, 0) == 1,
+          "plain refresh started too late to get a usable sample");
+  for (unsigned i = 33; i < 64; ++i)
+    measured.Observe(2, 0, 1, 90.0F);
+  Require(measured.Choose(short_rows, 0) == 0,
+          "competitive plain alternative was not remeasured");
+  measured.Observe(2, 0, 0, 500.0F);
+  Require(measured.Choose(short_rows, 0) == 0,
+          "plain refresh stopped after its transition");
+  measured.Observe(2, 0, 0, 10.0F);  // EMA to 40 ms makes plain cheaper.
+  Require(measured.Choose(short_rows, 0) == 1,
+          "plain refresh suppressed the next draft probe");
+  measured.Observe(2, 0, 1, 90.0F);
+  Require(measured.Choose(short_rows, 0) == 0,
+          "draft probe ignored the refreshed plain cost");
   rows[1].budget = 1;
   Require(policy.Choose(rows, 0) <= 1, "batch exceeded one member's budget");
   policy.Observe(2, 0, 0, std::numeric_limits<float>::quiet_NaN());
