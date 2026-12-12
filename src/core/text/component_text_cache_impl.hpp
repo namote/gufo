@@ -875,11 +875,14 @@ struct ComponentTextCache::Impl {
   std::uint64_t hurry{0};
   Clock::time_point hurry_until{};
   std::unique_ptr<cache::PersistenceQueue> queue;
-  static constexpr std::size_t kPersistenceDepth = 8;
+  // At least two pending writes per session (a prompt boundary and its prompt
+  // end) so a full batch of concurrent sessions does not supersede its own
+  // boundaries while the writer yields to active requests.
+  static constexpr std::size_t kMinPersistenceDepth = 8;
+  std::size_t persistence_depth{kMinPersistenceDepth};
   // The last WriteBackIdle skipped a frontier for its own pending write.
   std::atomic<bool> write_back_deferred{false};
-  std::array<std::shared_ptr<DurableCapture>, 2 * kPersistenceDepth>
-      pending_durable;
+  std::vector<std::shared_ptr<DurableCapture>> pending_durable;
   std::size_t disk_capacity{}, disk_step{};
   // Under the mutex: published off-step prompt ends (kPromptEnd), oldest
   // first. Each conversation keeps its latest one (a later prompt end it
@@ -977,9 +980,17 @@ struct ComponentTextCache::Impl {
              SaturatingAdd(host_ceiling, MetadataBytes(options))}),
         resources(this->runner->CreateComponentCacheResources(ledger)),
         identity(resources->adapter->CompatibilityIdentity()),
-        index(ledger) {
-    metadata = ledger.Reserve(cache::ResourceCategory::kMetadata, sizeof(Impl))
-                   .Convert();
+        index(ledger),
+        persistence_depth(
+            std::max(kMinPersistenceDepth, SaturatingAdd(count, count))),
+        pending_durable(SaturatingAdd(persistence_depth, persistence_depth)) {
+    metadata =
+        ledger
+            .Reserve(cache::ResourceCategory::kMetadata,
+                     SaturatingAdd(sizeof(Impl),
+                                   pending_durable.size() *
+                                       sizeof(std::shared_ptr<DurableCapture>)))
+            .Convert();
     held_budget =
         std::min(resources->held_capture_bytes, HostSnapshotBudgetBytes() / 4);
     if (resources->reassignment_snapshot_bytes &&
@@ -1099,7 +1110,7 @@ struct ComponentTextCache::Impl {
           // Sources pin no ledger-charged payload: they read the slot,
           // retained device rows or host snapshot arenas. The queue needs a
           // nonzero bound; one byte refuses any job that would.
-          ledger, *streaming, kPersistenceDepth, 1,
+          ledger, *streaming, persistence_depth, 1,
           [this] {
             const std::lock_guard lock(mutex);
             // An unchanged retry waits for a queued prompt end
