@@ -172,6 +172,18 @@ greedy and sampled copies. These cases require accepted lookup tokens before
 client cancellation, confirm the server observed cancellation, and replay the
 same output from the cached image prompt without prefill.
 
+`batch_answers.py` sends eight integer-list tasks individually and together
+to an idle eight-session server. It scores complete JSON arrays against
+calculated answers, checks the loaded mode in a fresh server log and records
+each response's peak physical width and draft counters. Run once per mode
+with separate output files. Use `--speculative off` for the AR server.
+
+```sh
+nix develop -c python3 tests/functional/batch_answers.py \
+  --port 8080 --model m --speculative mtp --server-log /tmp/mtp/server.log \
+  --output /tmp/mtp/answers.jsonl
+```
+
 `generation_quality.py` validates reviewed coding responses from the sampled
 Qwen27B generation controls. It checks generated interval tests plus independent
 coverage/input-preservation cases, and retry call counts, delay caps and error behavior.

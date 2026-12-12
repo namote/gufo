@@ -12349,3 +12349,17 @@ the FP32 scalar recurrence seeded with widened halves. One and eight
 tokens, normal and extreme gates, inactive peers, untouched deferred
 state, four- and eight-token commits from the same eight-token records.
 The existing 1e-3 error bound is unchanged.
+
+### Independent batch answers on 52bd835cf
+
+Run tests/functional/batch_answers.py against b1972ec4, context
+262144, K8V8, eight sessions, AR then MTP7 on each pack. Fresh server
+logs confirmed the loaded mode. All 64 complete responses passed the
+calculated array and integer type checks, eight distinct tasks repeated
+across two packs, two modes and two widths. Every request reached the
+requested peak physical width with zero prompt reuse. AR drafted zero.
+MTP accepted/proposed solo and concurrent were 430/462 and 348/357
+on c03, 429/455 and 366/377 on fng. All 64 also reproduced the
+corresponding solo AR text, a separate observation. Raw JSONL and
+server logs under build/scale-4671/{c03,fng}-gdqa-{off,mtp}.*.
+These short constrained tasks do not resolve free-form differences.

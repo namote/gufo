@@ -136,17 +136,21 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def check_loaded_mode(path, requested):
+    modes = [match.group(1) for line in path.read_text().splitlines()
+             if "event=load_completed" in line and "kind=text" in line
+             for match in [re.search(r"\bspeculative=(\w+)", line)] if match]
+    if modes != [requested]:
+        raise ValueError(f"{path.name}: requested {requested}, loaded modes {modes}")
+
+
 def execution_coverage(directory, requested):
     """Verify the loaded mode and actual draft work, including after restart."""
     logs = [directory / "server.log"]
     if (directory / "server-restarted.log").is_file():
         logs.append(directory / "server-restarted.log")
     for path in logs:
-        modes = [match.group(1) for line in path.read_text().splitlines()
-                 if "event=load_completed" in line and "kind=text" in line
-                 for match in [re.search(r"\bspeculative=(\w+)", line)] if match]
-        if modes != [requested]:
-            raise ValueError(f"{path.name}: requested {requested}, loaded modes {modes}")
+        check_loaded_mode(path, requested)
     proposed, accepted = 0, 0
     for path in directory.glob("*.requests.json"):
         for row in json.loads(path.read_text())["requests"]:

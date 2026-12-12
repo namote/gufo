@@ -4,7 +4,10 @@
 
 Packed FP16 now checks output, deferred state and partial and full replay
 against the scalar reference at a representable seed. Both packs passed
-the functional batch suite.
+the functional batch suite. On 52bd835cf the repeatable
+[integer-array check](../../../tests/functional/batch_answers.py) passed
+64/64 across eight distinct tasks, both packs, solo and eight concurrent
+requests, AR and MTP. Each request reached its intended peak width.
 [Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--packed-gdn-rollback-on-gfx1151).
 
 ## Graph replay and packed decode, December 13, 2026
