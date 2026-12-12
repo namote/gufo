@@ -11260,3 +11260,54 @@ Repeating the same q4 history on 776a5729 and then d7683316 reproduced
 the same single failure on both (11/12 each). Separate greedy merge-sort
 checks, 96-token limit, speculative versus autoregressive output on
 d7683316 matched 4/4 (q4 310 bytes, q27 307, fng and c03 289 each).
+
+### 2026-12-12 — disk writes across cancellation and slot reuse
+
+Q4, four sessions, 65536 context, MTP, batch + long-context + cache
+in that order, fresh disk per run. The 24k-token history left writes
+of about 650 MB ahead of the cancellation probes. Starting over with
+only the short probes would miss this pressure. Logs under
+build/scale-4671/correct. The first restore is the 198-token retry
+after restart. Superseded includes legitimate coalescing. Times are
+sums of harness case durations without startup or restart, directional
+only. Q4 has no supported installed production control here.
+
+| ELF | jobs | superseded | refused | published before restart | first restore tokens | case seconds | result |
+|---|---:|---:|---:|---:|---:|---:|---|
+| d7683316 | 8 | 30 | 1 | 66 | 0 | 55.64 | cancel miss |
+| 776a5729 | 8 | 28 | 1 | 66 | 0 | 54.73 | cancel miss |
+| d7683316 | 8 | 28 | 1 | 62 | 0 | 55.17 | cancel miss |
+| e51ac138 | 16 | 16 | 0 | 70 | 184 | 55.58 | spacing failed |
+| e51ac138 | 16 | 18 | 0 | 73 | 0 | 55.32 | cancel miss and spacing failed |
+| c1bd4988 | 24 | 12 | 0 | 73 | 184 | 55.02 | passed |
+| c1bd4988 | 24 | 12 | 0 | 74 | 184 | 54.98 | passed |
+
+Rejected four writes per slot. It still lost the retry once, and both
+runs dropped the 2460-token ordinary checkpoint when 6280 arrived.
+The 2268-token learned prefix had been counted as an earlier anchor
+even though the spacing contract excludes it. The new regression
+failed before the shared spacing check. The queue now applies that
+same check to both active and pending predecessors during coalescing.
+Full-queue replacement order stays unchanged.
+
+Budget two overlapping batches of boundary, prompt end and generated
+frontier per slot. This grows queue and tracking slots 3x over the
+two-write rule at four or more sessions. More sources can be retained
+within existing snapshot and ledger budgets. It cannot guarantee
+persistence under sustained overload. The eight-session CPU test lost
+16 of 32 jobs with the original depth. With the final depth it drains
+48/48 from three pairs per slot across two cancellations. Both
+component_text_cache_test and cache_streaming_test passed.
+
+Both final histories passed 12/12 plus the disk spacing audit (2460,
+6280, five pre-capture skips). Mean summed case time 55.00 s versus
+55.41 s for d7683316, too close to infer a speed gain. Keep for
+correctness with no observed timing penalty or relaxed thresholds.
+
+On the same c1bd4988 binary, cache-concurrency passed on q4, fng, c03
+and q27 (54.957, 111.862, 139.835 and 287.073 s). The last three
+also passed cache and its restart checks. The four pressure runs and
+two q4 histories passed 58/58 case executions including repeats, all
+at 65536 context. Logs show actual draft proposals and acceptances
+(MTP for the first three, DFlash2 for q27). The throughput comparison
+above is for d7683316 with prompt reuse disabled, before the queue fix.

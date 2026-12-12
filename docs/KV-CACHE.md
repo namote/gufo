@@ -706,6 +706,13 @@ dynamic abliteration request whose last prompt token must run). It measures only
 agreement: a reuse below it can come from a changed client history, a missing
 checkpoint, a different input identity or an unavailable slot.
 
+The persistence queue has room for two batches of writes per session
+(prompt boundary, prompt end and generated frontier), with a minimum of
+eight jobs including the active write. This allows slots to be reused
+while the previous batch drains. When combining pending writes along a
+prefix, a learned prefix or off-step prompt end cannot take the place of
+the first ordinary spacing checkpoint. Persistence remains best effort.
+
 A full persistence queue admits a new checkpoint by superseding the oldest
 replaceable pending one (never a kept or active job). Component-cache sources
 pin no ledger bytes, so this is decided by whether a replaceable job exists,

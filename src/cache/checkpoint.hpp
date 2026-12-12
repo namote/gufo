@@ -203,6 +203,13 @@ enum class CheckpointPurpose : std::uint8_t {
   // end of the same conversation supersedes it.
   kPromptEnd,
 };
+// An off-step prompt end anchors no spacing either: otherwise each later
+// boundary would sit within the step of the latest prompt end, and the
+// conversation would keep only the one checkpoint that supersedes the last.
+constexpr bool SpacingAnchor(CheckpointPurpose purpose) {
+  return purpose != CheckpointPurpose::kLearned &&
+         purpose != CheckpointPurpose::kPromptEnd;
+}
 struct CheckpointRequest {
   std::span<const Token> tokens;
   InputIdentity input;

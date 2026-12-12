@@ -5461,9 +5461,9 @@ void DeferredRewindRowsEdgeCases() {
   }
 }
 void PersistenceQueueScalesWithSessions() {
-  // Eight concurrent sessions each queue a prompt boundary and a prompt end
-  // (sixteen writes) while busy; a queue sized to the session capacity admits
-  // all of them without superseding any boundary.
+  // Cancelled batches leave boundaries and ends queued while the same
+  // slots serve new requests. Three pairs fill the same six positions as
+  // two batches with generated frontiers. Stall the writer throughout.
   struct Gate {
     std::atomic<bool> entered{false};
     std::binary_semaphore release{0};
@@ -5474,9 +5474,12 @@ void PersistenceQueueScalesWithSessions() {
         cache::ResourceLedger& ledger) const override {
       auto resources = Runner::CreateComponentCacheResources(ledger);
       resources->copy_observed_rows =
-          [gate = gate, copy = resources->copy_observed_rows](
-              auto source, auto destination, cache::Stream& stream) {
-            if (!gate->entered.exchange(true))
+          [gate = gate, foreground = std::this_thread::get_id(),
+           copy = resources->copy_observed_rows](auto source, auto destination,
+                                                 cache::Stream& stream) {
+            // Invalidate also copies observed rows on the caller.
+            if (std::this_thread::get_id() != foreground &&
+                !gate->entered.exchange(true))
               gate->release.acquire();
             return copy(source, destination, stream);
           };
@@ -5506,20 +5509,29 @@ void PersistenceQueueScalesWithSessions() {
   } release_gate{runner->gate};
   std::vector<TextRunnerPool::Request> requests;
   requests.reserve(kSessions);
-  for (std::size_t i = 0; i < kSessions; ++i) {
-    std::vector<TextRunnerToken> prompt(192);
-    std::iota(prompt.begin(), prompt.end(),
-              static_cast<TextRunnerToken>(1000 * (i + 1)));
-    requests.push_back(
-        pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184));
+  const auto batch = [&](std::size_t offset) {
+    for (std::size_t i = 0; i < kSessions; ++i) {
+      std::vector<TextRunnerToken> prompt(192);
+      std::iota(prompt.begin(), prompt.end(),
+                static_cast<TextRunnerToken>(1000 * (offset + i + 1)));
+      requests.push_back(
+          pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184));
+    }
+    for (auto& request : requests) {
+      Prefill(request);
+      (void)Generate(request);
+    }
+  };
+  for (std::size_t i = 0; i < 2; ++i) {
+    batch(i * kSessions);
+    for (auto& request : requests)
+      request.Invalidate();
+    requests.clear();
   }
-  for (auto& request : requests) {
-    Prefill(request);
-    (void)Generate(request);
-  }
+  batch(2 * kSessions);
   const auto active = requests.front().component_cache_metrics();
   assert(active && active->persistence);
-  assert(active->persistence->peak_pending > 8);
+  assert(active->persistence->peak_pending == 6 * kSessions);
   assert(active->persistence->superseded == 0);
   assert(active->persistence->skipped == 0);
   release_gate.Release();
@@ -5534,7 +5546,7 @@ void PersistenceQueueScalesWithSessions() {
   assert(done && done->persistence);
   assert(done->persistence->superseded == 0);
   assert(done->persistence->skipped == 0);
-  assert(done->persistence->completed == 2 * kSessions);
+  assert(done->persistence->completed == 6 * kSessions);
 }
 int main(int argc, char** argv) {
   // Optional arguments select tests by name prefix.

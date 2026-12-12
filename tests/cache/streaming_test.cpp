@@ -1559,6 +1559,29 @@ void NewestPendingFrontierSurvives() {
     }
   }
 }
+void NonSpacingPrefixDoesNotReplaceFirstAnchor() {
+  for (auto purpose :
+       {CheckpointPurpose::kLearned, CheckpointPurpose::kPromptEnd}) {
+    Directory dir;
+    ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+    DiskStore disk(ledger, dir.path, 1 << 20);
+    StreamedStore streams(ledger, disk, 16, Allocate, Lease);
+    Fixture prefix(ledger), anchor(ledger, 2, 30, 48),
+        latest(ledger, 3, 60, 56);
+    prefix.manifest.purpose = purpose;
+    std::atomic<bool> idle{};
+    PersistenceQueue queue(
+        ledger, streams, 3, 8192, [&] { return idle.load(); }, {}, {},
+        std::chrono::hours(1));
+    for (auto* item : {&prefix, &anchor, &latest})
+      assert(queue.TrySubmit(
+          PersistenceJob(ledger, Id(1000 + item->manifest.checkpoint.value),
+                         item->manifest, item->Sources())));
+    idle = true;
+    queue.Drain();
+    assert(disk.Open({2}) && disk.Open({3}));
+  }
+}
 void FirstPendingAnchorSurvivesCoalescing() {
   Directory dir;
   ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
@@ -1872,6 +1895,7 @@ int main() {
   FullQueueReplacesUnpinnedJobs();
   KeptJobsSpareTheCheckpointsOfAResetSlot();
   NewestPendingFrontierSurvives();
+  NonSpacingPrefixDoesNotReplaceFirstAnchor();
   FirstPendingAnchorSurvivesCoalescing();
   AdmissionFailures();
   FailedSubmission();

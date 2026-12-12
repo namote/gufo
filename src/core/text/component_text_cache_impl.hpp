@@ -328,13 +328,6 @@ inline std::string_view PurposeName(cache::CheckpointPurpose purpose) {
   }
   return "unknown";
 }
-// An off-step prompt end anchors no spacing either: otherwise each later
-// boundary would sit within the step of the latest prompt end, and the
-// conversation would keep only the one checkpoint that supersedes the last.
-inline bool SpacingAnchor(cache::CheckpointPurpose purpose) {
-  return purpose != cache::CheckpointPurpose::kLearned &&
-         purpose != cache::CheckpointPurpose::kPromptEnd;
-}
 inline bool SpacingAnchor(const cache::PrefixCandidate& candidate) {
   return candidate.durable &&
          SpacingAnchor(candidate.durable->Manifest().purpose);
@@ -875,10 +868,14 @@ struct ComponentTextCache::Impl {
   std::uint64_t hurry{0};
   Clock::time_point hurry_until{};
   std::unique_ptr<cache::PersistenceQueue> queue;
-  // At least two pending writes per session (a prompt boundary and its prompt
-  // end) so a full batch of concurrent sessions does not supersede its own
-  // boundaries while the writer yields to active requests.
+  // Two batches can overlap when slots are reassigned before writes drain.
+  // Each can queue a prompt boundary, its end and a generated frontier.
   static constexpr std::size_t kMinPersistenceDepth = 8;
+  static std::size_t PersistenceDepth(std::size_t sessions) {
+    const auto batch =
+        SaturatingAdd(SaturatingAdd(sessions, sessions), sessions);
+    return std::max(kMinPersistenceDepth, SaturatingAdd(batch, batch));
+  }
   std::size_t persistence_depth{kMinPersistenceDepth};
   // The last WriteBackIdle skipped a frontier for its own pending write.
   std::atomic<bool> write_back_deferred{false};
@@ -981,8 +978,7 @@ struct ComponentTextCache::Impl {
         resources(this->runner->CreateComponentCacheResources(ledger)),
         identity(resources->adapter->CompatibilityIdentity()),
         index(ledger),
-        persistence_depth(
-            std::max(kMinPersistenceDepth, SaturatingAdd(count, count))),
+        persistence_depth(PersistenceDepth(count)),
         pending_durable(SaturatingAdd(persistence_depth, persistence_depth)) {
     metadata =
         ledger

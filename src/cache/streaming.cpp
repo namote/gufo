@@ -1229,14 +1229,16 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
         // Keep the first pending boundary until its write starts. A busy
         // writer may belong to another conversation; replacing this anchor
         // would leave only a deep checkpoint after graceful shutdown.
-        return (impl_->active &&
-                Extends(other->manifest_, impl_->active->manifest_)) ||
-               std::any_of(impl_->pending.begin(), impl_->pending.end(),
-                           [&](const auto& earlier) {
-                             return earlier && earlier.get() != other.get() &&
-                                    Extends(other->manifest_,
-                                            earlier->manifest_);
-                           });
+        // A learned prefix or an off-step end cannot stand in for the
+        // first spacing checkpoint, even when it shares the same tokens.
+        const auto covers = [&](const auto& earlier) {
+          return earlier && earlier.get() != other.get() &&
+                 (!SpacingAnchor(other->manifest_.purpose) ||
+                  SpacingAnchor(earlier->manifest_.purpose)) &&
+                 Extends(other->manifest_, earlier->manifest_);
+        };
+        return covers(impl_->active) ||
+               std::ranges::any_of(impl_->pending, covers);
       });
   const bool redundant = replacement != impl_->pending.end();
   if (!redundant &&
