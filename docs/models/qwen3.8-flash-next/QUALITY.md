@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## Batch costs with and without MTP, December 13, 2026
+
+Each build matched its own solo AR on all 42 batch replies. Five of
+eight solo prompts agreed across builds. A separate four-client control
+matched all 16 replies across builds at 40 and 128 tokens.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--exl3-batch-costs-with-and-without-mtp).
+
 ## EXL3 routed workgroups, December 12, 2026
 
 The eight-wave trial passed the routed CPU references. All 136 AR

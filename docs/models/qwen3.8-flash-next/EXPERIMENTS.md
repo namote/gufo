@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Batch costs with and without MTP, December 13, 2026
+
+Rejected choosing a joint draft length by mean request time per token.
+C2–8 pooled throughput changed by +0.09% on EXL3 and −0.78% on GGUF.
+The policy reduced both proposed and accepted tokens.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--exl3-batch-costs-with-and-without-mtp).
+
 ## EXL3 routed workgroups, December 12, 2026
 
 Rejected doubling waves per routed EXL3 block. Sharing activations across

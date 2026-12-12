@@ -11974,3 +11974,135 @@ rounding operation or show a quality change.
 Reject eight waves. AR C8 wall rose 0.31% with overlapping runs and
 summed decode fell 0.15%. Adaptive C1 and C4 losses of 1.5% and 0.9%
 had no pooled gain to offset them. Retain four waves and all thresholds.
+
+## 2026-12-13 — EXL3 batch costs with and without MTP
+
+gfx1151, pinned ROCm 10.1, installed 105bf1dd / development 75f406964
+(22cb2213). Same c03 HTTP flags and two synchronized groups per width
+as the routed workgroup test. Greedy, no prompt reuse. The prefill
+column sums request times within a group, TTFT and decode are per
+request. Overlap makes these unsuitable for addition to wall time.
+
+New AR controls (--speculative off), preflight passed, CPU/GPU at start
+42/41 °C, CPU EPP balance_performance, ACPI profile unavailable. One
+pass each, 24-token warmup, eight serial prompts, then C1/4/8/2/6,
+128-token cap. Raw build/scale-4671/c03-sc{1prod,2prev}-w*.json.
+Each build matched its own solo AR on all 42 grouped requests. Three
+of eight prompts differed even in solo AR across builds. Cross-build
+text differences alone cannot diagnose a speculative verification bug.
+
+| clients | wall tok/s | summed prefill ms | mean TTFT ms | mean wall ms | decode ms/token | same text across builds |
+|---|---:|---:|---:|---:|---:|---:|
+| solo | 31.81/31.51 | 123.37/133.14 | 124.77/134.99 | 3819.57/3871.68 | 29.98/30.20 | 5/8 |
+| 1 | 32.19/31.99 | 126.04/133.15 | 127.65/135.12 | 3804.97/3938.77 | 29.99/30.16 | 1/2 |
+| 2 | 46.08/40.55 | 244.13/259.16 | 185.15/200.34 | 4990.78/5720.84 | 38.97/44.26 | 2/4 |
+| 4 | 64.70/57.53 | 500.70/529.55 | 340.11/360.34 | 7511.32/8482.92 | 54.41/61.60 | 5/8 |
+| 6 | 76.31/68.61 | 743.94/788.14 | 504.42/541.70 | 9651.23/10814.80 | 68.17/77.12 | 7/12 |
+| 8 | 83.62/74.99 | 988.40/1048.84 | 677.77/735.69 | 11623.78/13015.08 | 81.39/91.31 | 10/16 |
+
+Adaptive seven-draft controls from c03-r1prod and pooled r2prev/r5prev.
+Proposals, accepts and speculative rounds normalized per 100 output
+tokens. Counts include lookup proposals. A round here is per request,
+not a GPU batch. AR-only steps do not increment the round counter.
+
+| clients | wall tok/s | summed prefill ms | mean TTFT ms | mean wall ms | mean decode ms | proposals/100 | accepted/100 | accepted % | rounds/100 | proposals/round |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 41.69/40.89 | 126.04/132.88 | 127.49/134.84 | 2938.38/3081.23 | 2758.55/2899.15 | 72.65/73.41 | 47.35/48.02 | 65.17/65.41 | 26.12/26.19 | 2.78/2.80 |
+| 2 | 55.62/50.52 | 244.50/258.40 | 247.48/261.97 | 4135.42/4592.15 | 3292.89/3645.06 | 82.83/86.64 | 51.74/50.22 | 62.47/57.96 | 42.17/38.15 | 1.96/2.27 |
+| 4 | 79.23/73.88 | 498.89/528.74 | 365.16/388.50 | 6134.39/6496.62 | 5094.67/5366.83 | 69.24/66.98 | 50.21/49.53 | 72.51/73.95 | 44.65/46.25 | 1.55/1.45 |
+| 6 | 84.79/78.26 | 747.98/791.25 | 540.99/579.03 | 8685.98/9395.04 | 7365.46/7269.23 | 57.23/81.26 | 42.63/52.23 | 74.50/64.27 | 51.53/41.38 | 1.11/1.96 |
+| 8 | 93.09/85.26 | 994.68/1056.86 | 760.50/807.30 | 10441.84/11411.86 | 8247.57/8493.25 | 67.90/79.93 | 49.90/53.16 | 73.48/66.51 | 44.39/40.06 | 1.53/2.00 |
+
+C4 already loses 11.1% wall throughput in AR and 6.7% with MTP despite
+fewer rejected drafts per token. C8 loses 10.3% in AR and 8.4% with MTP.
+At C8 rejected proposals per 100 tokens rose from 18.00 to 26.77.
+C6 average decode improved while the wall regressed. The Seoul prompt
+finished last in all twelve C6/C8 groups. At C8 its two installed
+decode times were 9480/8950 ms vs 9942/10242 and 10253/10354 ms.
+Output lengths also differed (117/117 vs 118/118 and 126/122).
+These are separate histories, not additive estimates of policy cost.
+
+ROCtracer diagnostic, four simultaneous c03 requests, no speculation,
+40-token cap. Last 32 completed decode intervals with 96 routed GEMVs,
+excluding final drain. Mean activity union merges overlaps, span is
+first start to last end. HIP dispatch counts include other work in
+the window. Tracing changes timing. Serialized trial ELF 09e36472
+has only a greedy speculative policy edit, inactive here. Concurrent
+control uses 22cb2213. Raw sctrace-* and scasync-* under build/scale-4671.
+
+| mode | wall s | pass period ms | span ms | activity union excluding markers ms | GDN ms | routed GEMV ms | dense EXL3 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| serialized | 4.587/4.248 | 82.009/84.057 | 81.245/83.193 | 53.576/53.893 | 2.294/3.021 | 24.668/24.567 | 13.438/13.338 |
+| concurrent | 3.160/3.145 | 61.181/62.105 | 60.444/61.318 | 52.711/52.971 | 2.331/2.999 | 25.171/25.192 | 24.230/26.624 |
+
+HIP launches per pass averaged 1995.5/1991.6, stream synchronizations
+5.9/4.9 in either mode. Concurrent synchronize API times 47.58/48.39 ms
+include device work. Concurrent dense GEMV overlaps the routed stream.
+GDN consistently adds about 0.7 ms across 36 calls. These short traces
+do not explain the entire uninstrumented gap.
+
+Matched text control, C4 AR, Fibonacci, primes, hash map and pancakes.
+After a 24-token C4 warmup, two groups per cap in order. Preflight
+passed on both builds, installed then parent, c03-eq{1prod,2prev}.
+All eight completions per cap on each build matched the corresponding
+installed text and reached the cap.
+
+| cap | installed wall ms | parent wall ms | wall tok/s | summed prefill ms | mean decode ms |
+|---:|---|---|---:|---:|---:|
+| 40 | 2842/2786 | 2858/3106 | 56.86/53.66 | 495/511 | 2125/2267 |
+| 128 | 7661/7630 | 8607/8581 | 66.97/59.58 | 494/522 | 7006/7914 |
+
+The short result is noisy. At 128 tokens the 11.0% wall throughput
+loss survives equal lengths and text without drafts. Mean request
+decode grew 908 ms while summed prefill grew 28 ms. Investigate
+steady batched decode independently of MTP width.
+
+### 2026-12-13 — Mean request time per token in MTP cohorts (rejected)
+
+In shared WidthPolicy::CohortHistory, score a width by N² divided by
+cycle ms times the sum of reciprocal expected tokens per lane (harmonic
+instead of arithmetic mean times N). This puts more weight on requests
+whose drafts often fail. Same refresh units, exploration, warmup, fixed
+policy, serial and sampled paths. One extra reciprocal per lane, no
+launches. A CPU mixed-pair test used 50 ms plain vs 70 ms to advance
+two and one tokens (mean 52.5 ms/token), and two perfect lanes as control.
+
+Pinned gfx1151 HTTP crossover as above with adaptive MTP, warmup then
+C1/2/4/6/8. GGUF fng KV pool 20 GiB. Preflight passed. EPP sampled
+as balance_performance. Installed 105bf1dd, 22cb2213, trial 09e36472
+twice, 22cb2213. Raw build/scale-4671/{c03,fng}-h*. Compare only
+within this window. Even unchanged EXL3 C1 varied materially across
+processes and the installed C1 run fell from 41.69 in the earlier
+window to 34.75 at identical output and draft counts.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 34.75 | 35.83 / 38.44 | 35.85 / 38.22 | -0.3% | +6.6% | 38.46 / 42.24 / 41.53 |
+| c03 | 2 | 48.98 | 45.67 / 48.95 | 47.59 / 48.30 | +1.4% | -2.1% | 63.91 / 60.71 / 60.99 |
+| c03 | 4 | 74.54 | 72.04 / 73.70 | 72.10 / 71.78 | -1.3% | -3.5% | 92.43 / 90.25 / 88.07 |
+| c03 | 6 | 83.48 | 77.72 / 78.09 | 77.13 / 77.92 | -0.5% | -7.1% | 101.89 / 100.76 / 96.30 |
+| c03 | 8 | 91.33 | 84.46 / 85.35 | 85.01 / 86.19 | +0.8% | -6.3% | 120.65 / 114.79 / 111.55 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.28 | 42.74 / 43.21 | 42.93 / 42.76 | -0.3% | -3.2% | 53.14 / 50.50 / 50.58 |
+| fng | 2 | 53.07 | 50.56 / 53.09 | 51.55 / 51.40 | -0.7% | -3.0% | 71.38 / 64.55 / 64.37 |
+| fng | 4 | 75.34 | 72.89 / 72.04 | 71.93 / 72.21 | -0.5% | -4.3% | 101.89 / 94.62 / 91.64 |
+| fng | 6 | 75.86 | 80.26 / 79.70 | 78.69 / 77.07 | -2.6% | +2.7% | 102.56 / 101.80 / 99.92 |
+| fng | 8 | 87.79 | 87.03 / 85.94 | 87.00 / 87.10 | +0.6% | -0.8% | 119.50 / 116.21 / 116.09 |
+
+Pooled C2–8 wall tok/s, proposed/accepted, in installed, parent, trial
+order (parent and trial have twice as many requests):
+
+* c03 79.025, 74.719, 74.783 and 3667/2472, 7549/5047, 6398/4527.
+* fng 76.854, 76.955, 76.353 and 4096/2650, 7738/5232, 7187/5009.
+
+Reject the policy and its dedicated test. EXL3 pooled +0.09% is noisy
+and C6 summed decode fell 4.4%. GGUF pooled fell 0.78% and C6 wall
+fell 2.6%. Shortening chains lost accepted tokens too. No tolerance
+or deployment change.
+
+CPU policy replay and format passed. The two consumers of this joint
+policy passed functional batch at context 65536 (c03 54.016 s and fng
+40.311 s) and solo greedy merge-sort MTP matched AR at 96 tokens
+(289 bytes each).

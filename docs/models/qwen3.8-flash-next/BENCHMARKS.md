@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Batch costs with and without MTP, December 13, 2026
+
+On EXL3 c03 with speculation off, four simultaneous requests returning
+identical 128-token texts reached 66.97 tok/s installed and 59.58 on
+75f406964. The 11.0% gap remains without drafting.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--exl3-batch-costs-with-and-without-mtp).
+
 ## EXL3 routed workgroups, December 12, 2026
 
 Eight waves reduced restored C8 target time by 0.69%. Adaptive C2–8
