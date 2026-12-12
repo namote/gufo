@@ -550,6 +550,34 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
       HipBuffer<float> current_state(kStateCount), current_conv(kConvState);
       HipBuffer<float> current_out(kOut);
       HipBuffer<q::GdnBatchItem> batch_items(3);
+      const auto packed = [&](void* seed, q::GdnStateFormat format,
+                              std::uint32_t n, q::RollbackRows states,
+                              q::RollbackRows convs) {
+        // Cancelled peers have no valid pointers. Every batch stage must
+        // skip them before reading or mutating any request-local state.
+        std::array<q::GdnBatchItem, 3> items{};
+        items[1] = {d_qkv.get(),
+                    d_z.get(),
+                    d_alpha_beta.get(),
+                    current_conv.get(),
+                    d_scratch.get(),
+                    d_qn.get(),
+                    d_kn.get(),
+                    d_raw.get(),
+                    seed,
+                    current_out.get(),
+                    states,
+                    convs,
+                    n};
+        CheckHip(hipMemcpy(batch_items.get(), items.data(), batch_items.bytes(),
+                           hipMemcpyHostToDevice),
+                 "batch descriptors");
+        if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens, 2U,
+                                   kChannels, kZ, d_conv_w.get(), d_a.get(),
+                                   d_dt.get(), d_norm_w.get(), kKHeads, kVHeads,
+                                   kEps, nullptr, false, format))
+          throw std::runtime_error("GDN batch launch failed");
+      };
       auto forward = [&](std::uint32_t n, float* ss, float* cs,
                          bool batch = false) {
         TestRollbackRows states, convs;
@@ -562,30 +590,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
         Upload(&current_state, state);
         Upload(&current_conv, conv_state);
         if (batch) {
-          // Cancelled peers have no valid pointers. Every batch stage must
-          // skip them before reading or mutating any request-local state.
-          std::array<q::GdnBatchItem, 3> items{};
-          items[1] = {d_qkv.get(),
-                      d_z.get(),
-                      d_alpha_beta.get(),
-                      current_conv.get(),
-                      d_scratch.get(),
-                      d_qn.get(),
-                      d_kn.get(),
-                      d_raw.get(),
-                      current_state.get(),
-                      current_out.get(),
-                      states,
-                      convs,
-                      n};
-          CheckHip(hipMemcpy(batch_items.get(), items.data(),
-                             batch_items.bytes(), hipMemcpyHostToDevice),
-                   "batch descriptors");
-          if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens,
-                                     2U, kChannels, kZ, d_conv_w.get(),
-                                     d_a.get(), d_dt.get(), d_norm_w.get(),
-                                     kKHeads, kVHeads, kEps, nullptr))
-            throw std::runtime_error("GDN batch launch failed");
+          packed(current_state.get(), q::GdnStateFormat::kFp32, n, states,
+                 convs);
           return;
         }
         q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ,
@@ -878,6 +884,48 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               check(l, rows, "batched");
           }
         }
+      }
+
+      // Packed FP16 starts from a representable seed. Speculative rows
+      // defer the only state rounding until the accepted prefix is known.
+      {
+        std::vector<__half> half(kStateCount);
+        std::ranges::transform(state, half.begin(),
+                               [](float x) { return __float2half_rn(x); });
+        const auto seed = Widen(half);
+        const auto expected = scalar(kTokens, seed);
+        HipBuffer<__half> live(kStateCount);
+        CheckHip(hipMemcpy(live.get(), half.data(), live.bytes(),
+                           hipMemcpyHostToDevice),
+                 "packed FP16 seed");
+        Upload(&current_conv, conv_state);
+        Upload(&current_out, std::vector<float>(kOut, kSentinel));
+        Upload(&state_snaps, std::vector<float>(state_storage, kSentinel));
+        TestRollbackRows rows, convs;
+        for (std::size_t i = 0; i < saved; ++i) {
+          rows.rows[i] = state_snaps.get() + state_offsets[i];
+          convs.rows[i] = conv_snaps.get() + i * kConvState;
+        }
+        packed(live.get(), q::GdnStateFormat::kFp16, kTokens, rows, convs);
+        CheckValues(expected.out, Download(&current_out, kOut),
+                    "packed FP16 output");
+        const auto read = [&] {
+          return DecodeState(DownloadBytes(live.get(), live.bytes()), true);
+        };
+        if (saved) {
+          if (read() != seed)
+            throw std::runtime_error("packed FP16 modified deferred state");
+          const auto keep = kTokens / 2;
+          q::RestoreGdnState(live.get(), q::GdnStateFormat::kFp16, rows, keep,
+                             kTokens, kKHeads, kVHeads, nullptr);
+          CheckValues(scalar(keep, seed).state, read(), "packed FP16 prefix");
+          CheckHip(hipMemcpy(live.get(), half.data(), live.bytes(),
+                             hipMemcpyHostToDevice),
+                   "packed FP16 reset");
+          q::RestoreGdnState(live.get(), q::GdnStateFormat::kFp16, rows,
+                             kTokens, kTokens, kKHeads, kVHeads, nullptr);
+        }
+        CheckValues(expected.state, read(), "packed FP16 state");
       }
 
       // The PLE convolution has a dilated history and the same prefix contract.

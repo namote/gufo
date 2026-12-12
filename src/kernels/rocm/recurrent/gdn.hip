@@ -370,6 +370,10 @@ __launch_bounds__(kGdnRowsPerBlock* kGdnLanes) __global__
     raw = item.raw;
     n_tokens = item.n_tokens;
     snapshots = item.state_snapshots;
+    // Packed lanes use their own rollback rows. Make the absence of serial
+    // checkpoints and chains visible to the compiler across the launch.
+    checkpoint = {};
+    chain = {};
   }
   const unsigned j = blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
   const unsigned h = blockIdx.x;

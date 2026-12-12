@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Packed GDN, December 13, 2026
+
+C4 EXL3 AR reached 67.54 tok/s vs 66.78 before and 66.77 installed.
+Pooled C2–8 MTP reached 83.16 EXL3 and 82.17 GGUF vs 81.60 and 77.79
+installed. Individual adaptive results include losses up to 1.2%.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--packed-gdn-rollback-on-gfx1151).
+
 ## Graph replay and packed decode, December 13, 2026
 
 EXL3 C4 AR after slot reuse rose from 59.52 to 66.87 tok/s (installed 66.77).

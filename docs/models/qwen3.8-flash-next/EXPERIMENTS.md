@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Packed GDN, December 13, 2026
+
+Expose empty serial checkpoint and chain inputs to the device compiler
+on the packed GDN path. C4 one-row FP32 recurrence fell from 139.99 to
+132.38 µs. Keep the scheduling barrier for multirow verification.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--packed-gdn-rollback-on-gfx1151).
+
 ## Graph replay and packed decode, December 13, 2026
 
 Capturing a graph for a lone request preceded longer gaps between kernels

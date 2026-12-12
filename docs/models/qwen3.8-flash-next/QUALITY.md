@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## Packed GDN, December 13, 2026
+
+Packed FP16 now checks output, deferred state and partial and full replay
+against the scalar reference at a representable seed. Both packs passed
+the functional batch suite.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--packed-gdn-rollback-on-gfx1151).
+
 ## Graph replay and packed decode, December 13, 2026
 
 All 64 greedy JSON arrays matched calculated answers across eight tasks,

@@ -12252,3 +12252,100 @@ MTP, solo and at physical width eight (64/64 responses across eight
 distinct tasks). Accepted/drafted solo and packed were 430/462 and
 364/377 on c03, 429/455 and 339/342 on fng. This small check cannot
 establish the error rate on open-ended prompts.
+
+## 2026-12-13 — Packed GDN rollback on gfx1151
+
+The only packed GdnKernel launch passes empty GdnCheckpoint and
+GdnChain. Their absence was opaque to device compilation. Assign both
+defaults in the existing compile-time batch branch, keeping the lane's
+own rollback rows. Four lines, no extra kernel, dispatch rule or launch.
+Serial replay, segmented verification and the scalar update order stay
+unchanged. No checkpoint specialization of the shared row routine needed.
+
+Standalone HIP events in µs on the pinned ROCm 10.1 stack. V value
+heads, 16 key heads, D128, C active requests, R rows each. Rotate 96
+FP32 states. R1 writes the state, R>1 defers with rollback records.
+20 warmups then 400 launches per leg in ABC/CBA order. Means of both
+legs below. A/B/C (gdns02) are original, empty serial inputs, then
+also drop the scheduling barrier. D/E/F (gdns03) are B, preload Q with
+K, or move the barrier before the gate load. VGPRs 116/113/104 and
+113/113/104, zero spills. Each screen checked first-set raw outputs,
+state and rollback storage against its control before timing.
+
+| shape | A | B | C | D | E | F |
+|---|---:|---:|---:|---:|---:|---:|
+| v48 c2 r1 | 74.75 | 67.77 | 67.72 | 67.79 | 67.21 | 67.23 |
+| v48 c2 r2 | 36.61 | 35.15 | 35.68 | 35.13 | 35.08 | 35.49 |
+| v48 c2 r4 | 42.90 | 41.20 | 41.71 | 41.05 | 40.90 | 41.64 |
+| v48 c2 r8 | 54.59 | 52.35 | 53.28 | 52.37 | 52.01 | 54.03 |
+| v48 c4 r1 | 139.99 | 132.38 | 131.84 | 132.38 | 132.20 | 131.63 |
+| v48 c4 r2 | 66.27 | 64.75 | 66.07 | 64.84 | 64.62 | 64.88 |
+| v48 c4 r4 | 77.40 | 74.74 | 76.03 | 74.57 | 74.21 | 75.96 |
+| v48 c4 r8 | 98.96 | 94.50 | 97.24 | 93.89 | 93.80 | 98.88 |
+| v48 c6 r1 | 202.78 | 195.64 | 194.91 | 195.80 | 195.88 | 194.97 |
+| v48 c6 r2 | 95.77 | 93.62 | 96.78 | 92.29 | 91.66 | 92.55 |
+| v48 c6 r4 | 109.55 | 106.49 | 108.16 | 106.37 | 105.27 | 107.66 |
+| v48 c6 r8 | 138.55 | 132.72 | 135.65 | 131.89 | 130.46 | 138.72 |
+| v48 c8 r1 | 267.57 | 261.34 | 260.63 | 259.93 | 261.11 | 259.47 |
+| v48 c8 r2 | 122.90 | 119.54 | 123.83 | 119.77 | 119.34 | 121.38 |
+| v48 c8 r4 | 142.75 | 138.85 | 141.99 | 139.69 | 137.81 | 142.62 |
+| v48 c8 r8 | 181.06 | 171.65 | 177.86 | 171.67 | 168.89 | 182.53 |
+| v32 c4 r1 | 97.99 | 89.75 | 89.17 | 89.82 | 89.45 | 89.01 |
+| v32 c4 r4 | 54.84 | 52.68 | 53.76 | 53.38 | 52.85 | 54.70 |
+| v32 c4 r8 | 71.40 | 67.66 | 69.57 | 67.86 | 67.46 | 71.50 |
+
+Keep B. Faster than A on 19/19 cells. At V48 C4 R1, reading and
+writing 25,165,824 state bytes takes at least 104.86 µs at 240 GB/s.
+B reaches 190 GB/s from state traffic alone. C and F hurt multirow
+verification. E takes another array and copy, affects serial code,
+and at C8 R1 went from 259.93 to 261.11 µs. Keep the simpler change.
+
+Serving with b1972ec4 vs e77e5c356 (2fbc9468) and installed 105bf1dd.
+Same controls, histories and flags as the graph experiment above.
+Reuse we3prod, eg1/2new, g1prod and g3/4eg from that pass. gd2prev
+is a fresh run of 2fbc9468 between two candidate runs. Wall tok/s.
+
+| AR run | C4 40 | C4 128 | solo | post | identical to installed / 21 |
+|---|---:|---:|---:|---:|---:|
+| we3prod | 56.73 | 66.77 | 32.28 | 67.05 | 21 |
+| eg1new | 57.24 | 66.85 | 32.12 | 66.75 | 21 |
+| eg2new | 57.15 | 66.89 | 32.13 | 66.69 | 21 |
+| gd1new | 57.45 | 67.45 | 32.11 | 67.27 | 21 |
+| gd2prev | 57.07 | 66.78 | 32.14 | 66.73 | 21 |
+| gd3new | 57.51 | 67.63 | 32.15 | 67.52 | 21 |
+
+| MTP run | C1 | C2 | C4 | C6 | C8 | pooled C2–8 | accepted / drafted |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 g1prod | 36.89 | 53.66 | 78.98 | 83.26 | 93.22 | 81.60 | 2451/3528 |
+| c03 g3eg | 43.14 | 54.01 | 77.78 | 85.77 | 93.31 | 82.11 | 2430/3591 |
+| c03 g4eg | 41.68 | 56.20 | 78.55 | 86.70 | 93.06 | 82.97 | 2436/3498 |
+| c03 j3gd | 43.85 | 54.60 | 78.66 | 87.28 | 94.33 | 83.16 | 2529/3810 |
+| fng g1prod | 44.42 | 53.63 | 74.31 | 79.00 | 88.07 | 77.79 | 2659/3937 |
+| fng g3eg | 44.15 | 53.77 | 77.55 | 83.23 | 92.97 | 81.45 | 2606/3892 |
+| fng g4eg | 44.02 | 55.81 | 76.99 | 82.85 | 93.12 | 81.67 | 2644/4011 |
+| fng j3gd | 43.89 | 53.30 | 78.72 | 85.14 | 93.00 | 82.17 | 2625/3878 |
+
+EXL3 C4 AR 128 mean 67.54 vs interleaved parent 66.78 (+1.1%)
+and installed 66.77 (+1.1%). Post-solo 67.40 vs 66.73 and 67.05.
+Both candidate histories matched all 21 replies. C03 MTP exact
+matches against the earlier sc2prev solo AR texts at C1/2/4/6/8
+are 2/2, 3/4, 5/8, 5/12, 10/16. As before, text reproducibility
+is a diagnostic. No inference about answer quality from this count.
+
+Keep the change. Adaptive pooled MTP wall throughput on c03/fng rose
+from 82.54/81.56 to 83.16/82.17 (both about +0.75%), +1.9%/+5.6%
+over installed. Only one new adaptive sweep, different proposal
+counts and timing-sensitive batch formation. Do not attribute that
+whole gain to GDN. Accept observed losses against installed of 0.4%
+at c03 C4 and 1.2%/0.6% at fng C1/2, within run variation. Solo
+decode does not use the changed kernel. The controlled AR runs and
+standalone events are the stronger evidence. No tolerance changes.
+
+Functional batch at 65536 passed on c03/fng (49.611/39.956 s).
+The pinned resource check found 3465 kernels, four with scratch,
+zero over budget. Raw evidence under build/scale-4671.
+GDN operator tests passed, including the new packed FP16 check against
+the FP32 scalar recurrence seeded with widened halves. One and eight
+tokens, normal and extreme gates, inactive peers, untouched deferred
+state, four- and eight-token commits from the same eight-token records.
+The existing 1e-3 error bound is unchanged.
