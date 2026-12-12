@@ -1388,15 +1388,16 @@ void CheckBatchPlans() {
   };
   const auto moe = [&](bool serial, bool shared_q8, bool routed_q4,
                        bool supplied, bool router_q8) {
-    return trace(route::BatchMoe(serial, shared_q8 || router_q8, shared_q8,
-                                 routed_q4, supplied, router_q8));
+    return trace(
+        route::BatchMoe(serial, shared_q8, routed_q4, supplied, router_q8));
   };
-  Require(
-      moe(true, false, false, false, false) == "L" &&
-          moe(false, true, true, false, true) == "prkqsGD+" &&
-          moe(false, true, true, true, true) == "rkqsGD+" &&
-          moe(false, false, false, false, false) == "rkgsE",
-      "batch MoE shares one input conversion and joins routed and shared rows");
+  Require(moe(true, false, false, false, false) == "L" &&
+              moe(false, true, true, false, true) == "prkqGDs+" &&
+              moe(false, true, true, true, true) == "rkqGDs+" &&
+              moe(false, false, true, false, false) == "prkgGDs+" &&
+              moe(false, false, false, false, false) == "rkgsE",
+          "batch MoE shares one input conversion and runs routed gate before "
+          "shared down reuses x_q8t");
   const auto inputs = [&](bool packed, bool grouped, bool linear, bool terms) {
     return trace(route::BatchInputs(
         packed, grouped,

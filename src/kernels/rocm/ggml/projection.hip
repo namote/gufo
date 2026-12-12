@@ -21,7 +21,8 @@ using w8a8::Words;
 // Retain a compile-time format through the row and sub-block decoders.
 template<Type Format>
 struct WeightFormat {
-  __device__ constexpr operator Type() const { return Format; }
+  static constexpr Type kFormat = Format;
+  __host__ __device__ constexpr operator Type() const { return Format; }
 };
 
 using moe::MappedProjection;
@@ -362,6 +363,83 @@ struct StagedRows {
   }
 };
 
+// Expert-sorted packed Q8_1 routed down projection for Q5_1 and Q8_0.
+// Eight waves per block process eight consecutive expert-sorted slots on the
+// same RowsPerWave output rows, keeping shared expert weights hot in L1/MALL
+// with zero LDS and zero barriers. When Span == 16 (k <= 512), lanes 0..15 and
+// 16..31 compute distinct rows so every lane stays active.
+template<Type Format, unsigned RowsPerWave, unsigned Span = 32>
+__global__ __launch_bounds__(256) void PackedExpertDown(
+    const void* __restrict__ w, const w8a8::Q8_1Block* __restrict__ x,
+    float* __restrict__ y, unsigned m, unsigned k, Rows map) {
+#pragma clang fp reassociate(off) contract(off)
+  static_assert(Format == Type::kQ5_1 || Format == Type::kQ8_0);
+  static_assert(Span == 16 || Span == 32);
+  static_assert(Span == 32 || RowsPerWave % 2 == 0);
+  constexpr unsigned kLaneRows = Span == 16 ? RowsPerWave / 2 : RowsPerWave;
+  const unsigned lane = threadIdx.x % 32;
+  const unsigned half = Span == 16 ? lane / 16 : 0;
+  const unsigned hlane = Span == 16 ? lane % 16 : lane;
+  const unsigned slot_idx = blockIdx.y * 8 + threadIdx.x / 32;
+  const moe::Pair pair = moe::Locate(map, slot_idx);
+  if (unsigned(pair.expert) >= map.experts || pair.output >= map.pairs ||
+      pair.input >= map.source_rows)
+    return;
+  const unsigned r0 = blockIdx.x * RowsPerWave;
+  const unsigned count = r0 < m ? min(RowsPerWave, m - r0) : 0;
+  if (!count)
+    return;
+  const unsigned units = k / 32;
+  const std::size_t row_bytes = QuantRowBytes(Format, k);
+  const auto* wbase = static_cast<const char*>(w) +
+                      (std::size_t(pair.expert) * m + r0) * row_bytes;
+  const w8a8::Q8_1Block* xb = x + std::size_t(pair.input) * (map.ldx / 32);
+  float acc[kLaneRows]{};
+  for (unsigned unit = hlane; unit < units; unit += Span) {
+    const w8a8::Q8_1Block b = xb[unit];
+    Words q0, q1;
+    __builtin_memcpy(&q0, b.qs, sizeof(Words));
+    __builtin_memcpy(&q1, b.qs + 16, sizeof(Words));
+    const float dx = __low2float(b.ds);
+    const float sx = __high2float(b.ds);
+#pragma unroll
+    for (unsigned i = 0; i < kLaneRows; ++i) {
+      const unsigned ri = min(Span == 16 ? i * 2 + half : i, count - 1);
+      const char* row_ptr = wbase + ri * row_bytes;
+      if constexpr (Format == Type::kQ5_1) {
+        const auto blk =
+            reinterpret_cast<const quant::block_q5_1*>(row_ptr)[unit];
+        QuantSub16 p0, p1;
+        DecodeFiveBitRow(blk, 0, p0);
+        DecodeFiveBitRow(blk, 1, p1);
+        const int d0 = w8a8::PackedDot16(__builtin_bit_cast(Words, p0.w), q0);
+        const int d1 = w8a8::PackedDot16(__builtin_bit_cast(Words, p1.w), q1);
+        acc[i] = __builtin_fmaf(p0.scale * dx, float(d0 + d1), acc[i]);
+        acc[i] = __builtin_fmaf(-p0.offset, sx, acc[i]);
+      } else {
+        const auto blk = reinterpret_cast<const Q8_0Block*>(row_ptr)[unit];
+        Words w0, w1;
+        __builtin_memcpy(&w0, blk.qs, sizeof(Words));
+        __builtin_memcpy(&w1, blk.qs + 16, sizeof(Words));
+        const int d0 = w8a8::PackedDot16(w0, q0);
+        const int d1 = w8a8::PackedDot16(w1, q1);
+        acc[i] =
+            __builtin_fmaf(__half2float(blk.d) * dx, float(d0 + d1), acc[i]);
+      }
+    }
+  }
+  const float scale = map.scale ? map.scale[pair.expert] : 1.F;
+#pragma unroll
+  for (unsigned i = 0; i < kLaneRows; ++i) {
+    float val = scale * WaveSum<Span>(acc[i]);
+    if (map.zero_invalid)
+      val = moe::FiniteOrZero(val);
+    const unsigned ri = Span == 16 ? i * 2 + half : i;
+    if (hlane == 0 && ri < count)
+      y[std::size_t(pair.output) * map.ldy + r0 + ri] = val;
+  }
+}
+
 struct ExpertSlice {
   const void* weights;
   float* out;
@@ -574,6 +652,26 @@ bool ProjectIndexed(Type type, const void* w, const void* other, const void* x,
     };
     const auto launch = [&]<class Weight>(Weight weight, auto input) {
       using Mapping = MappedProjection<Weight, decltype(input)>;
+      if constexpr (std::is_same_v<decltype(input), PackedRows> &&
+                    (std::is_same_v<Weight, WeightFormat<Type::kQ5_1>> ||
+                     std::is_same_v<Weight, WeightFormat<Type::kQ8_0>>)) {
+        if (!other && map.offsets && map.source && map.destination &&
+            map.input_divisor == 1 &&
+            PackedExpertDownShape(Weight::kFormat, k, map.entries)) {
+          if (moe::HalfWaveRowStripe(k)) {
+            constexpr unsigned kRows = 8;
+            const dim3 grid((m + kRows - 1) / kRows, (map.entries + 7) / 8);
+            PackedExpertDown<Weight::kFormat, kRows, 16>
+                <<<grid, 256, 0, stream>>>(w, input.x, out, m, k, map);
+          } else {
+            constexpr unsigned kRows = 4;
+            const dim3 grid((m + kRows - 1) / kRows, (map.entries + 7) / 8);
+            PackedExpertDown<Weight::kFormat, kRows, 32>
+                <<<grid, 256, 0, stream>>>(w, input.x, out, m, k, map);
+          }
+          return;
+        }
+      }
       if constexpr (std::is_same_v<decltype(input), DirectRows<float>> &&
                     std::is_same_v<Weight, WeightFormat<Type::kQ5_1>>) {
         using Staged = MappedProjection<Weight, StagedRows, 4>;

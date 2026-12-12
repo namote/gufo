@@ -93,9 +93,28 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
   const PackedInput input{static_cast<const Q8_1Block*>(x), stride};
   if (!gate && !packed_output && tokens >= 9 && rows >= 16) {
     const Projection<float> matrix{weights, out, rows, rows, k / 32};
-    SplitQ8Gemm<4>
-        <<<dim3((rows + 15) / 16, (tokens + 15) / 16), 128, 0, stream>>>(
-            matrix, input, tokens, k);
+    // Small row counts need 8 waves/block to saturate CUs, and short K (<=
+    // 3072) benefits from 8-way K-splitting. Medium/large M with long K (>
+    // 3072) saturates with 4 waves/block and halves LDS reduction overhead.
+    const bool eight_waves = (rows + 15) / 16 < 64 || k <= 3072;
+    if (tokens > 16) {
+      if (eight_waves)
+        SplitQ8Gemm<8, Projection<float>, PackedInput, 2>
+            <<<dim3((rows + 15) / 16, (tokens + 31) / 32), 256, 0, stream>>>(
+                matrix, input, tokens, k);
+      else
+        SplitQ8Gemm<4, Projection<float>, PackedInput, 2>
+            <<<dim3((rows + 15) / 16, (tokens + 31) / 32), 128, 0, stream>>>(
+                matrix, input, tokens, k);
+    } else if (eight_waves) {
+      SplitQ8Gemm<8>
+          <<<dim3((rows + 15) / 16, (tokens + 15) / 16), 256, 0, stream>>>(
+              matrix, input, tokens, k);
+    } else {
+      SplitQ8Gemm<4>
+          <<<dim3((rows + 15) / 16, (tokens + 15) / 16), 128, 0, stream>>>(
+              matrix, input, tokens, k);
+    }
   } else {
     const auto launch = [&]<PackedOutput Op>() {
       const PackedProjection<Op> projection{
@@ -108,7 +127,7 @@ bool PackedGemm(const void* weights, const void* gate, const void* x,
           padded,
           scale};
       if constexpr (Op != PackedOutput::kSiluQ8)
-        if (tokens > 4 && tokens <= 8) {
+        if (tokens > 4) {
           gemm::LaunchRowMap<8>(projection, tokens, rows, k / 32, stream);
           return;
         }

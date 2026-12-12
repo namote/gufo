@@ -399,11 +399,9 @@ struct Executor::GroupRun {
   bool copy() {
     for (unsigned i = 0; i < g.outputs; ++i) {
       const auto& w = *g.weights[i];
-      if (!Check(hipMemcpy2DAsync(
-                     outputs[i] + std::size_t{first} * w.rows,
-                     w.rows * sizeof(float), e.exl3_.slice + w.output_begin,
-                     w.exl3->n * sizeof(float), w.rows * sizeof(float), n,
-                     hipMemcpyDeviceToDevice, stream),
+      if (!Check(hip::moe::CopyRows2D(e.exl3_.slice + w.output_begin, w.exl3->n,
+                                      outputs[i] + std::size_t{first} * w.rows,
+                                      w.rows, n, w.rows, stream),
                  "compressed dense prefill slice", error))
         return false;
     }

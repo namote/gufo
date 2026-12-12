@@ -11129,3 +11129,29 @@ Closes the open item of the final-pass entry above (fng 4-session MTP
     admission. This is timing, not a criterion.
   - Functional `batch`, new harness: q4, fng and c03 pass. fng ran before
     the 128-token change.
+
+### 2026-12-12 — resumed wide batch work at ee2a0d3e3 (dirty)
+
+Pinned ROCm 10.1, gfx1151, RelWithDebInfo. The interrupted widefix3
+binary exceeded the scratch allowance in 20 of 3457 kernels (48 B each).
+Rebuilding the saved static-slot mapped dot reduced this to zero, with four
+kernels using allowed scratch. The same counts held after the fix below.
+The cache and route policy tests passed. Before the padding fix, prefill
+quant GEMM, Q4KXL quant, projection, EXL3 ops and routed WMMA passed.
+The extra EXL3 MoE kernel test was stopped after eight minutes (incomplete).
+
+Sorted Q4_K gate/up in the shared mapped projection skipped valid rows
+after an invalid lead. The paired ggml_indexed_test saw the untouched
+sentinel -17393 against F32 -2.653381. A safe input and suppressed store
+for just the invalid lead keep one launch. The test now passes on both
+outputs. Grid Y constrains PackRows by rows and packed down by groups of
+eight, with no such constraint on gate sorting. Logs in build/resume-1212.
+
+Greedy raw "Once upon a time", 32 tokens, matched AR on q4 with MTP
+requested (159 B) and q27 with DFlash2 requested (149 B). No draft
+counts in prompt output. One Qwen4-35B-A3B Q4_K_XL run per build,
+base 1700ab736 then candidate, pp2048 3562.39 → 3612.42 tok/s (+1.40%),
+tg32 58.25 → 58.73 (+0.82%). No host preflight or repeated samples,
+so directional only. No adoption decision or tolerance change.
+Binary SHA256 base 605e7f6860ec201e420fa841b14b4b8cb97c6d20c4392efddb11f530058d3213,
+candidate 776a5729211e6a5b7da3332c94109f2578e015037d1a784a581e12a18ee70912.

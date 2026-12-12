@@ -26,4 +26,11 @@ void Exl3DraftHead(const DeviceTensor& head, const float* x, float* logits,
                    std::uint32_t extras, const Exl3Scratch& scratch,
                    hipStream_t stream);
 
+/// Copy a contiguous column slice [0, cols) of each row from a strided device
+/// matrix into a packed destination (one launch; avoids ROCm's per-row host
+/// overhead in hipMemcpy2DAsync for D2D slices).
+hipError_t CopyRows2D(const float* src, std::uint32_t src_stride, float* dst,
+                      std::uint32_t dst_stride, std::uint32_t rows,
+                      std::uint32_t cols, hipStream_t stream);
+
 }  // namespace gufo::hip::moe

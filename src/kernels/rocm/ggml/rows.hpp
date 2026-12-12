@@ -11,6 +11,10 @@ namespace gufo::hip::ggml {
 constexpr std::size_t PackedRowsBytes(std::size_t rows, std::size_t k) {
   return rows * ((k + 31) / 32) * 36;
 }
+constexpr bool PackRowsShape(unsigned rows) {
+  // PackQ8Rows launches one grid.y block per input row.
+  return FitsGridY(rows);
+}
 hipError_t PackRows(const float* input, void* output, unsigned rows, unsigned k,
                     hipStream_t stream);
 hipError_t PackTiles(const float* input, void* output, unsigned rows,

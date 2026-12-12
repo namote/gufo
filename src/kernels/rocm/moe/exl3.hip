@@ -1,4 +1,3 @@
-#include "src/kernels/rocm/embedding/gather.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -8,6 +7,7 @@
 #include "src/core/quant/exl3/gemv.hpp"
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/quant/exl3/trellis.hpp"
+#include "src/kernels/rocm/embedding/gather.hpp"
 #include "src/kernels/rocm/moe/exl3_activation.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 
@@ -778,7 +778,8 @@ void Exl3ScatterExpertBuckets(const float* packed, const std::int32_t* slots,
                               std::uint32_t width, hipStream_t stream) {
   if (assignments != 0 && width != 0) {
     hip::embedding::CopyIndexedRows<float, std::int32_t, true>
-        <<<assignments, 256, 0, stream>>>(packed, slots, out, width, assignments);
+        <<<assignments, 256, 0, stream>>>(packed, slots, out, width,
+                                          assignments);
     Check();
   }
 }
@@ -1236,3 +1237,51 @@ hipError_t PrepareExperts() {
 }
 
 }  // namespace gufo::quant::exl3
+
+namespace gufo::hip::moe {
+namespace {
+template<class Word>
+__global__ void CopyRows2DKernel(const Word* __restrict__ src,
+                                 std::uint32_t src_stride,
+                                 Word* __restrict__ dst,
+                                 std::uint32_t dst_stride, std::uint32_t rows,
+                                 std::uint32_t cols) {
+  const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= cols)
+    return;
+  for (std::uint32_t row = blockIdx.y; row < rows; row += gridDim.y)
+    dst[std::size_t{row} * dst_stride + col] =
+        src[std::size_t{row} * src_stride + col];
+}
+}  // namespace
+
+hipError_t CopyRows2D(const float* src, std::uint32_t src_stride, float* dst,
+                      std::uint32_t dst_stride, std::uint32_t rows,
+                      std::uint32_t cols, hipStream_t stream) {
+  if (rows == 0 || cols == 0)
+    return hipSuccess;
+  if (!src || !dst)
+    return hipErrorInvalidValue;
+  constexpr std::uint32_t kMaxGridY = 65535;
+  const std::uint32_t grid_y = rows < kMaxGridY ? rows : kMaxGridY;
+  const bool vec4 = ((reinterpret_cast<std::uintptr_t>(src) |
+                      reinterpret_cast<std::uintptr_t>(dst)) &
+                     15U) == 0 &&
+                    (src_stride & 3U) == 0 && (dst_stride & 3U) == 0 &&
+                    (cols & 3U) == 0;
+  if (vec4) {
+    const std::uint32_t vcols = cols / 4;
+    hipLaunchKernelGGL(CopyRows2DKernel<float4>,
+                       dim3(1 + (vcols - 1) / 256, grid_y), dim3(256), 0,
+                       stream, reinterpret_cast<const float4*>(src),
+                       src_stride / 4, reinterpret_cast<float4*>(dst),
+                       dst_stride / 4, rows, vcols);
+  } else {
+    hipLaunchKernelGGL(CopyRows2DKernel<float>,
+                       dim3(1 + (cols - 1) / 256, grid_y), dim3(256), 0, stream,
+                       src, src_stride, dst, dst_stride, rows, cols);
+  }
+  return hipGetLastError();
+}
+
+}  // namespace gufo::hip::moe

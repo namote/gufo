@@ -159,31 +159,41 @@ void Check(Type type) {
     }
   }
   const std::vector<float> empty(pairs * ldy, poison);
-  for (const auto format :
-       {ggml::Input::kF32, ggml::Input::kPackedQ8, ggml::Input::kTiledQ8}) {
+  // Slot 17 starts a four-slot group with an invalid source. The paired
+  // projection must still write both products for slots 18 through 20.
+  const auto check = [&](ggml::Input format, bool paired = false) {
+    DeviceBuffer<float> second(empty);
     out.CopyFrom(empty);
     if (!ggml::ProjectIndexed(
-            type, dw.data(), nullptr,
+            type, dw.data(), paired ? dw.data() : nullptr,
             format == ggml::Input::kF32
                 ? static_cast<const void*>(dx.data())
                 : (format == ggml::Input::kPackedQ8 ? packed.data()
                                                     : tiled.data()),
-            out.data(), nullptr, m, k, map, format, nullptr))
+            out.data(), paired ? second.data() : nullptr, m, k, map, format,
+            nullptr))
       throw std::runtime_error("indexed GGML rejected");
-    const auto y = out.CopyToHost();
-    for (unsigned t = 0; t < pairs; ++t)
-      for (unsigned r = 0; r < ldy; ++r) {
-        const auto value = y[t * ldy + r];
-        if (owner[t] < 0 || r >= m) {
-          if (value != poison)
-            throw std::runtime_error("unassigned GGML output changed");
-        } else {
-          const int i = owner[t], e = i < 5 ? 0 : i < 21 ? 1 : 3;
-          CheckDot(type, value, decoded.data() + (e * m + r) * k,
-                   x.data() + src[i] * k, scales[e]);
+    for (unsigned product = 0; product < (paired ? 2u : 1u); ++product) {
+      const auto y = (product ? second : out).CopyToHost();
+      for (unsigned t = 0; t < pairs; ++t)
+        for (unsigned r = 0; r < ldy; ++r) {
+          const auto value = y[t * ldy + r];
+          if (owner[t] < 0 || r >= m) {
+            if (value != poison)
+              throw std::runtime_error("unassigned GGML output changed");
+          } else {
+            const int i = owner[t], e = i < 5 ? 0 : i < 21 ? 1 : 3;
+            CheckDot(type, value, decoded.data() + (e * m + r) * k,
+                     x.data() + src[i] * k, scales[e]);
+          }
         }
-      }
-  }
+    }
+  };
+  check(ggml::Input::kF32);
+  check(ggml::Input::kPackedQ8);
+  check(ggml::Input::kTiledQ8);
+  if (type == Type::kQ4_K)
+    check(ggml::Input::kPackedQ8, true);
 }
 // Routed F32 rows by expert id (the decode and verify down map): the row
 // stripe (several output rows per wave, half-wave rows up to K512) must equal

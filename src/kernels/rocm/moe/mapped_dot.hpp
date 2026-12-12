@@ -62,7 +62,7 @@ struct MappedProjection {
   Weight format{};
   unsigned band = 1;  // row blocks per job and band (RowGemm raster)
   unsigned Channels(unsigned k) const {
-    return other && map.ids && !map.offsets && k / 4 >= m ? 2 : 8;
+    return other && (map.ids || map.offsets) && k / 4 >= m ? 2 : 8;
   }
   template<unsigned Tokens>
   static constexpr bool kPair =
@@ -106,9 +106,12 @@ struct MappedProjection {
   template<unsigned Tokens>
     requires(Stripe > 1 || kPair<Tokens>)
   bool Shares() const {
-    return bool(other) == (Stripe == 1) && map.ids && !map.offsets &&
-           !map.source && !map.destination && map.pairs > map.used &&
-           map.source_rows > (map.pairs - 1) / map.input_divisor;
+    const bool sorted = map.offsets && map.source && map.destination;
+    const bool unsorted = map.ids && !map.offsets && !map.source &&
+                          !map.destination &&
+                          map.source_rows > (map.pairs - 1) / map.input_divisor;
+    return bool(other) == (Stripe == 1) && (sorted || unsorted) &&
+           map.pairs > map.used;
   }
   template<unsigned Tokens>
   __device__ void ProjectIndexed(unsigned base, unsigned job,
@@ -118,16 +121,22 @@ struct MappedProjection {
     // Grouped launches pass one job per Tokens unmapped rows.
     const bool grouped = Tokens > 1 && !other && Unmapped();
     const unsigned lead = grouped ? job * Tokens : job;
-    const Pair pair = Locate(map, lead);
+    Pair pair = Locate(map, lead);
     const unsigned r = (base + threadIdx.x / 32) * Stripe;
     // A staged input is written by every wave of the block (one job per
     // block) before any wave dots it; a wave past the last row still stages.
     constexpr bool staged = requires { InputRows::kStaged; };
     // Grouped rows staging their shared inputs: every wave stages.
     const bool stages = grouped && StagedBytes<Tokens>(k) != 0;
-    if ((!staged && !stages && r >= m) || pair.output >= map.pairs ||
-        pair.input >= map.source_rows)
+    if (!staged && !stages && r >= m)
       return;
+    if (pair.output >= map.pairs || pair.input >= map.source_rows) {
+      if (Tokens == 1 || !map.offsets)
+        return;
+      // A sorted group may start with padding. Keep its other slots live.
+      pair.input = 0;
+      pair.output = map.pairs;
+    }
     const bool valid = unsigned(pair.expert) < map.experts;
     if (!valid && (map.offsets || !map.zero_invalid))
       return;
@@ -148,25 +157,46 @@ struct MappedProjection {
             source[t] = Source(map, lead + t);
           }
       } else if constexpr (Tokens > 1) {
-        constexpr unsigned tile = 2 * 32;
-        const unsigned start = job / tile * tile;
-        const unsigned lane = start + threadIdx.x % 32, high = lane + 32;
-        const unsigned a =
-            __ballot(lane < map.pairs && ExpertId(map, lane) == pair.expert);
-        const unsigned b =
-            __ballot(high < map.pairs && ExpertId(map, high) == pair.expert);
-        auto matches = (std::uint64_t{b} << 32) | a;
-        const auto earlier = matches & ((std::uint64_t{1} << (job % tile)) - 1);
-        if (__popcll(earlier) % Tokens)
-          return;
-        matches &= ~earlier;
-        count = min(Tokens, unsigned(__popcll(matches)));
+        if (map.offsets) {
+          const unsigned start = unsigned(map.offsets[pair.expert]);
+          const unsigned end = unsigned(map.offsets[pair.expert + 1]);
+          if (job < start || job >= end || end > map.entries ||
+              (job - start) % Tokens)
+            return;
+          // Padded bucket slots (-1) read the lead input and skip the store;
+          // static slot indices keep the arrays in registers.
+          count = min(Tokens, end - job);
 #pragma unroll
-        for (unsigned t = 1; t < Tokens; ++t) {
-          matches &= matches - 1;
-          if (t < count) {
-            destination[t] = start + __builtin_ctzll(matches);
-            source[t] = destination[t] / map.input_divisor;
+          for (unsigned t = 1; t < Tokens; ++t)
+            if (t < count) {
+              const unsigned d = Destination(map, job + t);
+              const unsigned s = Source(map, job + t);
+              const bool ok = d < map.pairs && s < map.source_rows;
+              destination[t] = ok ? d : map.pairs;
+              source[t] = ok ? s : pair.input;
+            }
+        } else {
+          constexpr unsigned tile = 2 * 32;
+          const unsigned start = job / tile * tile;
+          const unsigned lane = start + threadIdx.x % 32, high = lane + 32;
+          const unsigned a =
+              __ballot(lane < map.pairs && ExpertId(map, lane) == pair.expert);
+          const unsigned b =
+              __ballot(high < map.pairs && ExpertId(map, high) == pair.expert);
+          auto matches = (std::uint64_t{b} << 32) | a;
+          const auto earlier =
+              matches & ((std::uint64_t{1} << (job % tile)) - 1);
+          if (__popcll(earlier) % Tokens)
+            return;
+          matches &= ~earlier;
+          count = min(Tokens, unsigned(__popcll(matches)));
+#pragma unroll
+          for (unsigned t = 1; t < Tokens; ++t) {
+            matches &= matches - 1;
+            if (t < count) {
+              destination[t] = start + __builtin_ctzll(matches);
+              source[t] = destination[t] / map.input_divisor;
+            }
           }
         }
       }
@@ -219,7 +249,7 @@ struct MappedProjection {
 #pragma unroll
       for (unsigned i = 0; i < Width; ++i) {
         const unsigned t = i % Tokens, channel = i / Tokens;
-        if (t >= count || channel >= m - r)
+        if (t >= count || channel >= m - r || destination[t] >= map.pairs)
           continue;
         float first = scale * sums[0][i], next = scale * sums[1][i];
         if (map.zero_invalid) {

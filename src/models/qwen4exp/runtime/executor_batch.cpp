@@ -212,6 +212,7 @@ struct Executor::BatchCall {
   const float* x{};
   float* out{};
   bool shared_fused{};
+  bool routed_grouped{};
   ggml::PackedProjection shared_projection{};
   /// Row runs of the routed sum, each in its sessions' decode arithmetic
   /// (MoeSumJoinsMixer); empty: one contracted sum over every row.
@@ -278,14 +279,6 @@ struct Executor::BatchCall {
           return false;
       }
     }
-    if constexpr (!Shared) {
-      // The slabs summed every row contracted; rows whose own decode adds
-      // in the fused mixer's arithmetic are summed again in that order.
-      e.s_ = scratch;
-      for (const auto run : sum_runs)
-        if (run.rounded)
-          SumRun(run);
-    }
     return true;
   }
   bool SharedDown() {
@@ -299,12 +292,62 @@ struct Executor::BatchCall {
         ggml::ExpertRows(rows, c.num_experts, c.num_experts_used, e.s_.ids);
     map.input_divisor = Down ? 1 : map.used;
     const auto& w = Down ? l.ffn_down_exps : l.ffn_gate_exps;
+    const bool can_group = rows > kDecodeRows && rows <= e.scratch_rows_ &&
+                           e.s_.rows_slot && e.s_.rows_token &&
+                           e.s_.routed_bounds;
+    const auto ensure_grouped = [&]() -> bool {
+      if (routed_grouped)
+        return true;
+      if (!Check(ggml::GroupRows(e.s_.ids, e.s_.rows_token, e.s_.rows_slot,
+                                 e.s_.routed_bounds, rows, c.num_experts,
+                                 c.num_experts_used, c.num_experts_used, 1, 1,
+                                 e.stream_),
+                 error))
+        return false;
+      routed_grouped = true;
+      return true;
+    };
+    if constexpr (Down) {
+      const unsigned slots = map.pairs;
+      const unsigned padded =
+          (slots + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
+      if (can_group && ggml::PackRowsShape(slots) &&
+          ggml::PackedExpertDownShape(w.type, w.cols, slots) &&
+          ggml::PackedRowsBytes(padded, w.cols) <=
+              Q8TiledBytes(e.scratch_rows_, e.model_->max_q8_cols())) {
+        if (!ensure_grouped())
+          return false;
+        if (!e.QuantizeBatch(e.s_.gate_e, slots, w.cols, error))
+          return false;
+        map.source = e.s_.rows_slot;
+        map.destination = e.s_.rows_slot;
+        map.offsets = e.s_.routed_bounds;
+        return ggml::ProjectIndexed(w.type, w.data, nullptr, e.s_.x_q8t,
+                                    e.s_.down_e, nullptr, w.rows, w.cols, map,
+                                    ggml::Input::kPackedQ8, e.stream_,
+                                    e.compute_units_) ||
+               Fail(error, "batched routed down failed");
+      }
+    }
+    const bool packed = !Down && mixed.q8 != nullptr;
+    if constexpr (!Down) {
+      if (can_group && packed) {
+        if (!ensure_grouped())
+          return false;
+        map.source = e.s_.rows_token;
+        map.destination = e.s_.rows_slot;
+        map.offsets = e.s_.routed_bounds;
+      }
+    }
     return ggml::ProjectIndexed(
                w.type, w.data, Down ? nullptr : l.ffn_up_exps.data,
-               Down ? e.s_.gate_e : x, Down ? e.s_.down_e : e.s_.gate_e,
-               nullptr, Down ? c.hidden_size : c.expert_ff,
-               Down ? c.expert_ff : c.hidden_size, map, ggml::Input::kF32,
-               e.stream_, e.compute_units_) ||
+               Down ? static_cast<const void*>(e.s_.gate_e)
+                    : (packed ? mixed.q8 : static_cast<const void*>(x)),
+               Down ? e.s_.down_e : e.s_.gate_e, nullptr,
+               Down ? c.hidden_size : c.expert_ff,
+               Down ? c.expert_ff : c.hidden_size, map,
+               packed ? ggml::Input::kPackedQ8 : ggml::Input::kF32, e.stream_,
+               e.compute_units_) ||
            Fail(error, Down ? "batched routed down failed"
                             : "batched routed gate failed");
   }
@@ -578,13 +621,12 @@ void Executor::PrepareBatchPlans() {
         moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_gate_exps)) &&
         moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_up_exps));
     const bool packed_router = ActivationStorage(l.router).packed_rows;
+    const bool paired = tiled_pair && !(terms & route::kExpertTerms);
     for (unsigned key = 0; key < std::size(plans.moe); ++key) {
       const bool serial = l.ffn_gate_exps.has_descriptor() || !(key & 1);
       const bool gated = plans.shared_projection && plans.shared_gate;
       plans.moe[key] = BuildPlan(
-          route::BatchMoe(serial, gated || packed_router, gated,
-                          tiled_pair && !(terms & route::kExpertTerms), key & 2,
-                          packed_router),
+          route::BatchMoe(serial, gated, paired, key & 2, packed_router),
           moe_kernels);
     }
     cache->layers.push_back(std::move(plans));

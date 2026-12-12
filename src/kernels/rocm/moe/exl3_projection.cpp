@@ -13,10 +13,8 @@ namespace {
 // Read the projection view at the parent matrix stride.
 void CopySlice(const DeviceTensor& w, const float* target, float* out,
                std::uint32_t rows, hipStream_t stream) {
-  const size_t width = size_t(w.rows) * sizeof(float);
-  if (auto status = hipMemcpy2DAsync(out, width, target + w.output_begin,
-                                     size_t(w.exl3->n) * sizeof(float), width,
-                                     rows, hipMemcpyDeviceToDevice, stream);
+  if (auto status = CopyRows2D(target + w.output_begin, w.exl3->n, out, w.rows,
+                               rows, w.rows, stream);
       status != hipSuccess)
     throw std::runtime_error(hipGetErrorString(status));
 }

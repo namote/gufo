@@ -279,15 +279,14 @@ void Executor::PrepareGdnPlans() {
 bool Executor::AlphaBetaRows(const DeviceLayer& l, const float* x, float* out,
                              std::uint32_t rows, std::string* error,
                              ConvertedRows mixed) {
-  // A packed decode item has at most kVecBatch rows, so its one-session pass
-  // is a narrow decode or verification pass: one recipe for all of them. A
-  // wide verification's segments are such passes too (consecutive narrow
-  // verifications), so its rows take the same narrow arithmetic.
+  // A pass of at most kDecodeRows rows keeps each row's fused decode order;
+  // wider passes already take the matrix routes and use DenseBatchImpl.
   static_assert(kDecodeRows <= kVecBatch);
   const auto& layer = lora_pass_.plans->gdn->layers[LayerIndex(l)];
   const auto& ab = l.ssm_alpha_beta;
-  if ((*layer.plans)[kGdnFits | kGdnProject | layer.term_key].layout.alpha !=
-      GdnAlpha::kFused)
+  if (rows > kDecodeRows ||
+      (*layer.plans)[kGdnFits | kGdnProject | layer.term_key].layout.alpha !=
+          GdnAlpha::kFused)
     return DenseBatchImpl(ab, x, out, rows, error, mixed);
   if (!hip::recurrent::GdnAlphaBetaRows(
           {ab.data, layer.alpha_type, x, ab.cols, out}, rows, ab.rows,

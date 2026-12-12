@@ -21,6 +21,7 @@
 #include "src/core/quant/exl3/experts.hpp"
 #include "src/core/text/capacities.hpp"
 #include "src/core/weights/reencode.hpp"
+#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/models/qwen4exp/kernels/rocm/draft_prefix.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/native_weights.hpp"
@@ -108,6 +109,9 @@ struct Uploader : hip::MatrixUpload {
           max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
         break;
       case core::weights::ProjectionRows::kOther:
+        if (t.experts > 1 &&
+            hip::moe::Supports(hip::moe::kTiledPair, hip::moe::DescribeBank(d)))
+          max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
         break;
     }
     return d;

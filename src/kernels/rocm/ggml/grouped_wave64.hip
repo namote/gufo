@@ -3,7 +3,7 @@
 
 namespace gufo::hip::ggml {
 namespace {
-template<int Width, core::GgmlType Type, bool Gate = false>
+template<int Width, core::GgmlType Type, bool Gate = false, bool Ragged = true>
 void Project(const void* w, const float* x, float* y, std::size_t tokens,
              std::size_t outputs, std::size_t k, hipStream_t stream) {
   // IQ4's sixteen-lane group holds two sets of partials. Use a full
@@ -24,8 +24,8 @@ void Project(const void* w, const float* x, float* y, std::size_t tokens,
   const dim3 grid((outputs + rows_per_block - 1) / rows_per_block,
                   (tokens + Width - 1) / Width);
   SmallBatchKQuantExactFp32GEMMKernel<waves, Width, rows, Type, tiles, 4, 0,
-                                      !Gate,
-                                      1, 64, lanes, Width >= 8, Gate, true>
+                                      !Gate, 1, 64, lanes, Width >= 8, Gate,
+                                      Ragged>
       <<<grid, waves * 32, 0, stream>>>(w, x, y, outputs, k, tokens);
 }
 
@@ -41,13 +41,34 @@ bool Run(core::GgmlType type, const void* w, const float* x, float* y,
   using T = core::GgmlType;
   const auto launch = [&]<T Type>() {
     if constexpr (Gate) {
-      Project<16, Type, true>(w, x, y, n, m, k, stream);
-    } else if (n <= 4) {
-      Project<4, Type>(w, x, y, n, m, k, stream);
-    } else if (n <= 8) {
-      Project<8, Type>(w, x, y, n, m, k, stream);
+      Project<16, Type, true, true>(w, x, y, n, m, k, stream);
     } else {
-      Project<16, Type>(w, x, y, n, m, k, stream);
+      switch (n) {
+        case 2:
+          Project<2, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 3:
+          Project<3, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 4:
+          Project<4, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 5:
+          Project<5, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 6:
+          Project<6, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 7:
+          Project<7, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        case 8:
+          Project<8, Type, false, false>(w, x, y, n, m, k, stream);
+          break;
+        default:
+          Project<16, Type, false, true>(w, x, y, n, m, k, stream);
+          break;
+      }
     }
     return true;
   };
@@ -82,7 +103,7 @@ hipError_t PrepareGroupedProjection() {
   const auto kernel =
       SmallBatchKQuantExactFp32GEMMKernel<8, 4, 4, core::GgmlType::kQ4_K, 2, 4,
                                           0, true, 1, 64, 32, false, false,
-                                          true>;
+                                          false>;
   hipFuncAttributes attributes{};
   return hipFuncGetAttributes(&attributes,
                               reinterpret_cast<const void*>(kernel));

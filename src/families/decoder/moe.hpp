@@ -382,9 +382,9 @@ inline auto BuildSharedGatePlan(SharedGateRoute r, bool terms,
 }
 
 // Wider independent decode rows retain vector projection arithmetic in slabs.
-inline core::plan::LaunchList BatchMoe(bool serial, bool pack,
-                                       bool packed_shared, bool paired_routed,
-                                       bool supplied, bool packed_router) {
+inline core::plan::LaunchList BatchMoe(bool serial, bool packed_shared,
+                                       bool paired_routed, bool supplied,
+                                       bool packed_router) {
   using namespace core::plan;
   const Buffer x{"mixed"}, q{"mixed.q8", 0, Format::kQ8}, out{"out"},
       router{"logits"}, ids{"experts", 0, Format::kI32}, weights{"weights"},
@@ -398,21 +398,30 @@ inline core::plan::LaunchList BatchMoe(bool serial, bool pack,
     list.Add("layer", list.inputs, {out});
     return list;
   }
+  const bool pack = packed_shared || packed_router || paired_routed;
   if (pack && !supplied)
     list.Add("pack", {x}, {q});
   list.Add("router", {packed_router ? q : x}, {router});
   list.Add("select", {router}, {ids, weights});
   const RowLaunch op{};
-  AppendDenseMlp(list, {.gate = op(packed_shared ? "shared_q8" : "shared_gate",
-                                   {packed_shared ? q : x}, {gate}),
-                        .down = op("shared_down", {gate}, {shared})});
-  if (paired_routed)
+  if (paired_routed) {
+    // Every consumer of `q` (the packed Q8_1 batch rows) runs before
+    // `shared_down`, which reuses that scratch to pack `shared_gate`.
+    list.Add(packed_shared ? "shared_q8" : "shared_gate",
+             {packed_shared ? q : x}, {gate});
     AppendMoe(list, {},
-              {.gate = op("routed_gate", {x, ids}, {activation}),
+              {.gate = op("routed_gate", {q, ids}, {activation}),
                .down = op("routed_down", {activation, ids}, {expert})},
-              op("sum", {router, weights, expert, shared}, {out}));
-  else
+              {});
+    list.Add("shared_down", {gate}, {shared});
+    list.Add("sum", {router, weights, expert, shared}, {out});
+  } else {
+    AppendDenseMlp(list,
+                   {.gate = op(packed_shared ? "shared_q8" : "shared_gate",
+                               {packed_shared ? q : x}, {gate}),
+                    .down = op("shared_down", {gate}, {shared})});
     list.Add("expert_slabs", {x, ids, router, weights, shared}, {out});
+  }
   return list;
 }
 

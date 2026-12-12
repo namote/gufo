@@ -10,7 +10,7 @@
 namespace gufo::hip::ggml {
 hipError_t PackRows(const float* input, void* output, unsigned rows, unsigned k,
                     hipStream_t stream) {
-  if (!input || !output || !rows || !k)
+  if (!input || !output || !PackRowsShape(rows) || !k)
     return hipErrorInvalidValue;
   const size_t padded = ((size_t(k) + 31) / 32) * 32;
   const w8a8::RowView view{k, padded, rows, 1, k, 0, 0};
