@@ -194,6 +194,21 @@ void Check(Type type) {
   check(ggml::Input::kTiledQ8);
   if (type == Type::kQ4_K)
     check(ggml::Input::kPackedQ8, true);
+  // Original IDs have a padded stride and are indexed by destination.
+  // Offsets still own the result when an ID is missing or disagrees.
+  if (type == Type::kQ5_1 || type == Type::kQ8_0 || type == Type::kQ4_K) {
+    map.ids_stride = 2;
+    std::vector<int> ids(pairs * map.ids_stride, -1);
+    for (unsigned i = 0; i < entries; ++i)
+      if (dst[i] >= 0)
+        ids[dst[i] * map.ids_stride] = i < 5 ? 0 : i < 21 ? 1 : 3;
+    ids[dst[0] * map.ids_stride] = 3;
+    ids[dst[5] * map.ids_stride] = -1;
+    ids[dst[21] * map.ids_stride] = 0;
+    DeviceBuffer<int> hints(ids);
+    map.ids = hints.data();
+    check(ggml::Input::kPackedQ8, type == Type::kQ4_K);
+  }
 }
 // Routed F32 rows by expert id (the decode and verify down map): the row
 // stripe (several output rows per wave, half-wave rows up to K512) must equal

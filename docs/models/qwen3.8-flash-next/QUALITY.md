@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next quality
 
+## Sorted expert lookup, December 12, 2026
+
+The indexed projection test passed CPU dot checks with missing,
+misassigned and strided routing IDs. GGUF batch passed, and the greedy
+merge-sort control matched AR. The lookup leaves the dot arithmetic
+and sorted output order unchanged.
+[Controls and limitations](../../GFX1151-KNOWHOW.md#2026-12-12--reuse-original-expert-ids-on-sorted-ggml-rows).
+
 ## Greedy MTP batch warmup, December 12, 2026
 
 The CPU regression caught first-use timing in the estimate for unmeasured

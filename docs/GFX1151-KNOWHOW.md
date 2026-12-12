@@ -11488,3 +11488,86 @@ RNG and stops. Batch passed with actual drafts on fng, c03 and q4 at
 MTP cohort controller.
 The separate 96-token greedy merge-sort check matched AR on all three
 (fng 289 bytes, c03 289, q4 310). This is a single-request control.
+
+### 2026-12-12 — reuse original expert IDs on sorted GGML rows
+
+The shared mapped projection and packed expert down both recover the
+expert from sorted offsets. An unpadded slot still has its original
+routing ID at the destination index. Check that ID against the bucket
+bounds before using it. A missing or inconsistent ID, including a
+padded lead with live neighbors, keeps the binary search. No change
+to sums, row order, scratch layout or launches. For 512 experts this
+trades up to ten dependent boundary reads per wave for one ID and
+the two ends of its bucket, with no separate inverse map.
+
+Directional gfx1151 screen with tools/bench/build.sh, pinned ROCm
+10.1, Q5_1 down M=2560 K=640, 512 experts, ten slots per row. Six
+alternating pairs, 40 launches each, repeated route per cell. Skew
+draws about 70% of IDs from 40 experts. For 160 distinct slots,
+196.6 MB of weights would take 819 us at 240 GB/s. Duplicate IDs
+and warm cache reduce traffic. Both kernels use 88 VGPRs and no
+scratch. Median us before / after.
+
+| rows | uniform | skewed |
+|---|---:|---:|
+| 4 | 207.16/205.33 | 185.84/183.56 |
+| 8 | 424.52/424.14 | 304.68/297.48 |
+| 12 | 586.09/585.28 | 418.01/397.23 |
+| 16 | 769.09/768.87 | 525.15/486.31 |
+| 24 | 1100.32/1101.55 | 747.01/683.99 |
+
+Full-head GGUF MTP cost audit at depth zero, K8V8, batch 6144,
+median ms of three warmed cycles at each concurrency and width.
+Compare the earlier complete-tile audit (before the adaptive policy
+change) with f1a328a1. The probe fixes widths independently of the
+controller. Separate preflighted windows. Of 24 cells above eight
+target rows, all improved (median 3.06%, range 1.21–4.47%). The
+other eight changed by at most 0.23%.
+
+| clients | width 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 42.16/42.09 | 54.70/54.72 | 65.85/65.82 | 78.36/78.30 | 91.19/90.09 | 100.62/99.22 | 112.05/110.62 | 121.20/119.24 |
+| 4 | 52.05/52.06 | 70.37/70.49 | 90.07/88.58 | 107.91/105.88 | 122.34/119.38 | 136.20/132.11 | 151.85/147.21 | 168.21/162.57 |
+| 6 | 61.09/61.16 | 87.71/85.76 | 109.49/106.62 | 133.17/129.09 | 151.35/145.84 | 185.35/178.32 | 206.55/197.69 | 229.34/219.71 |
+| 8 | 69.73/69.89 | 102.24/99.52 | 129.57/125.12 | 157.88/151.72 | 197.16/189.35 | 220.76/211.91 | 247.19/236.60 | 274.50/262.23 |
+
+Flash-Next GGUF greedy serving, same two synchronized groups and
+128-token limit as the batch warmup entry. Installed 105bf1dd, then
+5bae6a6eb (ead8e11c), candidate f1a328a1 twice, then before again.
+Adaptive MTP. Wall throughput and summed per-request decode in tok/s.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.29 | 42.47 / 43.28 | 43.12 / 42.96 | +0.4% | -2.8% | 52.76 / 50.48 / 50.64 |
+| fng | 2 | 52.15 | 50.54 / 53.14 | 50.77 / 51.20 | -1.6% | -2.2% | 70.51 / 65.14 / 64.10 |
+| fng | 4 | 72.74 | 72.23 / 72.57 | 71.50 / 72.55 | -0.5% | -1.0% | 95.12 / 92.39 / 94.12 |
+| fng | 6 | 79.41 | 77.80 / 78.40 | 77.78 / 78.34 | -0.0% | -1.7% | 104.06 / 100.04 / 101.63 |
+| fng | 8 | 89.68 | 86.63 / 86.50 | 86.81 / 86.96 | +0.4% | -3.1% | 121.77 / 116.56 / 117.66 |
+
+A three-draft fixed serving check isolated width selection for the
+larger cohorts. Production declined startup because its fixed policy
+requires DFlash2. Both branch builds loaded MTP with draft limit 3.
+One leg per build; output lengths still vary. Wall / summed decode
+tok/s before → after and proposed drafts / draft rounds:
+
+| clients | wall | summed decode | proposals / rounds |
+|---|---|---|---|
+| 4 | 73.39 → 73.84 | 98.04 → 98.22 | 963/323 → 948/318 |
+| 6 | 79.13 → 79.26 | 106.57 → 106.78 | 1560/527 → 1528/523 |
+| 8 | 87.73 → 87.93 | 122.97 → 124.43 | 1915/656 → 1930/654 |
+
+All timed legs passed host preflight. Fixed gains of 0.16–0.62% are
+directional. Keep on the development branch for the consistent
+fixed-history improvement and +1.9/+1.6/+0.9% summed adaptive decode
+at C4/6/8. Accept the observed C2 wall and decode losses of 1.6% here
+(the two before runs span 50.54–53.14 tok/s) and 0.5% wall loss at C4.
+No correctness trade. Adaptive wall remains below installed production
+by 1.0–3.1%, so keep production deployed.
+
+ggml_indexed_test passed the CPU dot and padding checks including
+strided IDs with wrong buckets on both sides and a missing ID.
+qwen4exp_routed_wmma_ops_test passed. Scratch audit 3465 kernels,
+four use scratch, none over budget. Batch passed on fng and q4
+(41.408 and 25.892 s, context 65536). The greedy 96-token merge-sort
+MTP check matched AR (289 and 310 bytes). Artifacts in build/scale-4671
+under loc*, fng-l*, fng-z*, correct/loc-*. EXL3 uses a different path.

@@ -1,5 +1,14 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Sorted expert lookup, December 12, 2026
+
+Flash-Next GGUF, adaptive greedy MTP, eight clients. Wall throughput
+was 86.56 → 86.89 tok/s versus 89.68 in production. Summed decode was
+116.56 → 117.66 tok/s. At two clients wall throughput fell 1.6%.
+For fixed histories above eight verification rows, cycle time fell
+1.21–4.47% across 24 cells.
+[Controls and limitations](../../GFX1151-KNOWHOW.md#2026-12-12--reuse-original-expert-ids-on-sorted-ggml-rows).
+
 ## Greedy MTP batch warmup, December 12, 2026
 
 On gfx1151 with K8V8, greedy C4 throughput was 69.71 → 71.95 tok/s

@@ -32,6 +32,18 @@ __device__ inline Pair Locate(const Rows& map, unsigned i) {
   if (map.offsets) {
     if (!ValidBounds(map) || i >= unsigned(map.offsets[map.experts]))
       return {0, i, -1};
+    // Sorted destinations still index the original routing IDs. Confirm
+    // the bucket before using the hint. Padded leads need the offset search
+    // so the other slots in their group can still produce output.
+    if (map.ids && map.destination) {
+      const unsigned dst = Destination(map, i);
+      if (dst < map.pairs) {
+        const int id = ExpertId(map, dst);
+        if (unsigned(id) < map.experts && unsigned(map.offsets[id]) <= i &&
+            i < unsigned(map.offsets[id + 1]))
+          return {Source(map, i), dst, id};
+      }
+    }
     unsigned lo = 0, hi = map.experts;
     while (lo < hi) {
       const auto mid = lo + (hi - lo) / 2;

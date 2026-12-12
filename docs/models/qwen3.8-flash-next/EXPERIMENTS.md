@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next experiments
 
+## Sorted expert lookup, December 12, 2026
+
+Retained for development. Check the original ID against its sorted
+bucket before searching offsets. With skewed routing and 160 slots the
+Q5_1 down screen fell from 525.15 to 486.31 µs. Uniform routing at the
+same width was flat. No additional buffer or launch.
+[Controls and limitations](../../GFX1151-KNOWHOW.md#2026-12-12--reuse-original-expert-ids-on-sorted-ggml-rows).
+
 ## Greedy MTP batch warmup, December 12, 2026
 
 Retained for development. Discard the cold plain sample before scaling
