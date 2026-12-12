@@ -42,9 +42,8 @@ void RequireExact(std::span<const float> expected,
           message);
 }
 
-void CheckSnapshotDuringGraphCapture(const std::shared_ptr<qfn::Model>& model,
-                                     bool warm_storage,
-                                     bool protect_rows = false) {
+void CheckSnapshotDuringDecode(const std::shared_ptr<qfn::Model>& model,
+                               bool warm_storage, bool protect_rows = false) {
   std::string error;
   const auto mode = gufo::core::SessionMode::kAutoregressive;
   auto decoding = model->CreateSession(mode, 128, &error);
@@ -69,7 +68,7 @@ void CheckSnapshotDuringGraphCapture(const std::shared_ptr<qfn::Model>& model,
     Require(expected_snapshot != nullptr, error);
   }
 
-  // Warm the one-token shape; its next execution records the decode graph.
+  // Warm the one-token shape before testing capture or eager execution.
   Require(decoding->Evaluate(prompt.front(), &error) &&
               reference->Evaluate(prompt.front(), &error),
           error);
@@ -112,7 +111,10 @@ void CheckSnapshotDuringGraphCapture(const std::shared_ptr<qfn::Model>& model,
           error);
   RequireExact(reference->Logits(), decoding->Logits(),
                "snapshot capture changed graph replay logits");
-  std::cout << "peer snapshot bytes, graph capture and replay logits exact\n";
+  Require((decoding->Memory().graph_count != 0) ==
+              (model->DecodeConcurrency() == 1),
+          "decode graph policy disagrees with serving capacity");
+  std::cout << "peer snapshot bytes and decode logits exact\n";
 }
 
 void CheckFailureRecovery(const std::shared_ptr<qfn::Model>& model) {
@@ -3112,18 +3114,21 @@ int main(int argc, char** argv) {
   const bool serving_sampling_only =
       argc == 6 && std::string_view(argv[5]) == "--serving-sampling-only";
   const bool eos_only = argc == 6 && std::string_view(argv[5]) == "--eos-only";
+  const bool graph_only =
+      argc == 6 && std::string_view(argv[5]) == "--graph-only";
   const bool pool_only =
       argc == 6 && std::string_view(argv[5]) == "--pool-only";
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !serving_sampling_only && !execution_only &&
-       !lookup_only && !draft_vocab_only && !logprobs_only && !pool_only) ||
+       !lookup_only && !draft_vocab_only && !logprobs_only && !pool_only &&
+       !graph_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
                  "[--batch-only | --prefill-only | --sampling-only | "
                  "--cache-only | --eos-only | --serving-sampling-only | "
                  "--lookup-only | --draft-vocab-only | --logprobs-only | "
-                 "--pool-only | --execution-only TOKENS]\n";
+                 "--pool-only | --graph-only | --execution-only TOKENS]\n";
     return 77;
   }
   if (execution_only) {
@@ -3146,6 +3151,28 @@ int main(int argc, char** argv) {
          .decode_concurrency = draft_vocab_only ? 1U : 8U},
         &error);
     Require(model != nullptr, error);
+    const auto load = [&](std::uint32_t decode_concurrency) {
+      model.reset();
+      model = qfn::Model::Load(argv[2],
+                               {.max_context = 6145,
+                                .mtp_model_path = argv[4],
+                                .max_draft_tokens = 7,
+                                .decode_concurrency = decode_concurrency},
+                               &error);
+      Require(model != nullptr, error);
+    };
+    const auto check_graphs = [&] {
+      CheckSnapshotDuringDecode(model, false);
+      CheckSnapshotDuringDecode(model, true);
+      CheckSnapshotDuringDecode(model, true, true);
+      CheckChainedReaders(model);
+    };
+    if (graph_only) {
+      check_graphs();
+      load(1);
+      check_graphs();
+      return 0;
+    }
     if (logprobs_only) {
       CheckLogprobs(model);
       CheckServingEos(model);
@@ -3202,9 +3229,9 @@ int main(int argc, char** argv) {
     }
     // First on the freshly loaded model: its cold run is the first use.
     CheckWarmUp(model);
-    CheckSnapshotDuringGraphCapture(model, false);
-    CheckSnapshotDuringGraphCapture(model, true);
-    CheckSnapshotDuringGraphCapture(model, true, true);
+    CheckSnapshotDuringDecode(model, false);
+    CheckSnapshotDuringDecode(model, true);
+    CheckSnapshotDuringDecode(model, true, true);
     CheckExecutionModes(model);
     if (sampling_only) {
       CheckServingEos(model);
@@ -3255,17 +3282,8 @@ int main(int argc, char** argv) {
     // The checks above batch up to eight sessions; the draft-vocabulary
     // lifecycle needs one (see CheckDraftVocabLifecycle) and the sampled
     // draft-head check two.
-    const auto load = [&](std::uint32_t decode_concurrency) {
-      model.reset();
-      model = qfn::Model::Load(argv[2],
-                               {.max_context = 6145,
-                                .mtp_model_path = argv[4],
-                                .max_draft_tokens = 7,
-                                .decode_concurrency = decode_concurrency},
-                               &error);
-      Require(model != nullptr, error);
-    };
     load(1);
+    check_graphs();
     CheckDraftVocabLifecycle(model);
     load(2);
     CheckSampledDraftHead(model);

@@ -38,7 +38,10 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
   };
   // Host counters must observe each executed operation. Captured/replayed
   // bodies would either duplicate or omit them, as with MtpTrace copies.
-  graph = graph && !diagnostics_active_ && !session.activation_observer_;
+  // Capturing a lone step also slows later packed dispatches on gfx1151.
+  // Reserve replay for executors dedicated to single-session decode.
+  graph = graph && options_.decode_concurrency == 1 && !diagnostics_active_ &&
+          !session.activation_observer_;
   // A detecting graph captured the detector list; after a profile update
   // changed it (PublishAbliteration), record this session's graphs again.
   if (session.detector_generation_ != detector_generation_) {

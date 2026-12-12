@@ -531,6 +531,8 @@ public:
     std::uint32_t wide_batch{0};
     /// Rows of logits (and hidden states) a Forward call may return.
     std::uint32_t max_logit_rows{1};
+    /// Serving capacity, independent of the current batch occupancy.
+    std::uint32_t decode_concurrency{1};
     /// Longest speculative batch; bounds the recurrent snapshot storage.
     std::uint32_t max_speculative{1};
     /// Largest session context. Zero selects the native context; values

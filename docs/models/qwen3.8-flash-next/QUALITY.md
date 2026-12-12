@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## Graph replay and packed decode, December 13, 2026
+
+All 64 greedy JSON arrays matched calculated answers across eight tasks,
+two packs, AR and MTP, solo and width eight. C8 MTP still matched 19/32
+solo AR texts on the separate EXL3 reproducibility check.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--graph-capture-and-later-packed-decode-on-gfx1151).
+
 ## Batch costs with and without MTP, December 13, 2026
 
 Each build matched its own solo AR on all 42 batch replies. Five of

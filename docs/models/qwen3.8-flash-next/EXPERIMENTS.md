@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Graph replay and packed decode, December 13, 2026
+
+Capturing a graph for a lone request preceded longer gaps between kernels
+on later packed steps. Reserve session graphs for single-session decoders.
+The underlying driver mechanism remains unconfirmed.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--graph-capture-and-later-packed-decode-on-gfx1151).
+
 ## Batch costs with and without MTP, December 13, 2026
 
 Rejected choosing a joint draft length by mean request time per token.

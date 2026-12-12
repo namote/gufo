@@ -12106,3 +12106,149 @@ CPU policy replay and format passed. The two consumers of this joint
 policy passed functional batch at context 65536 (c03 54.016 s and fng
 40.311 s) and solo greedy merge-sort MTP matched AR at 96 tokens
 (289 bytes each).
+
+## 2026-12-13 — Graph capture and later packed decode on gfx1151
+
+Pinned ROCm 10.1. c03 EXL3 AR, 4 synchronized requests, same Fibonacci,
+primes, hash map and pancake control as above. Greedy K8V8, context
+262144, eight configured slots, prompt reuse off. Installed 105bf1dd,
+parent 22cb2213 (cb90fe753). Raw under build/scale-4671.
+
+Cold versus reused slots. ROCtracer with concurrent queues, 24-token
+warmup then 128 tokens, installed/parent wall 8.296/8.310 s and mean
+step period over the final 112 passes 59.60/59.81 ms (arflow-*).
+Timing only HIP async copies and stream synchronizations in a separate
+process (ac1prod/ac2prev), wall 7.730/7.747 s. Mean 55.470/55.603 ms
+between token uploads, of which 0.038/0.040 ms inside copy calls and
+50.521/51.142 ms synchronizing, including queued GPU work.
+
+Repeat with 24, 40, 40, 128, 128 caps on one process, lightweight
+timing as above. Mean steady step ms (35 full intervals per 40-token
+group and 123 per 128-token group), wall throughput by cap. Preflight
+passed. Power profile unavailable, CPU EPP balance_performance.
+GPU clocks averaged 2888–2898 MHz during the 128-token groups.
+
+| run | 40 first | 40 second | 128 first | 128 second | wall 40 | wall 128 |
+|---|---:|---:|---:|---:|---:|---:|
+| af1prev | 55.74 | 62.16 | 62.44 | 62.65 | 53.63 | 59.65 |
+| af2prod | 55.46 | 55.73 | 55.49 | 55.57 | 56.66 | 66.94 |
+| af3prod | 55.45 | 55.31 | 55.39 | 55.60 | 56.86 | 66.95 |
+| af4prev | 55.66 | 62.34 | 62.50 | 62.64 | 53.84 | 59.63 |
+
+An isolated installed run with eight extra idle nonblocking streams
+(a8prod) gave 56.65/66.93 tok/s. Stream count alone did not reproduce
+the loss. Do not remove the independent restore streams.
+
+Concurrent ROCtracer, caps 24, 40, 64 (arwarm-*). Interior 17/33/56
+passes, mean period and GPU activity union excluding markers, ms.
+
+| build | 24 | 40 | 64 |
+|---|---:|---:|---:|
+| installed | 59.99/52.77 | 59.63/52.24 | 60.14/52.27 |
+| parent | 59.90/52.74 | 59.55/52.31 | 65.97/52.37 |
+
+After all eight slots had served a request, both builds captured and
+launched a prefix graph on an isolated decode step during admission.
+Before recording the suffix, median launch calls on the parent rose
+from ~2 to >4 µs. In packed passes 42 and 90, 2006 launches took
+4.81 then 7.70 ms of host API time. Aggregate GPU gaps between EXL3
+input rotation and GEMV grew from 0.352 to 0.909 ms across 169 pairs.
+The extra host time overlaps device execution. Parent activity time
+grew only 0.06 ms per pass. Neither fewer copies nor a faster routed
+kernel addresses the observed gaps.
+
+Same uninstrumented AR groups followed by one solo Fibonacci request
+and another C4 group, both capped at 128. First trial 117aded6 used
+SessionGraphs::RetainCapturedShapes at slot reset as on snapshot
+restore. Keep existing captures, discard an unrecorded shape's warm
+flag. No graph was recorded during the first five C4 groups. The solo
+request recorded two graphs and the loss returned.
+
+| run | wall 40 | wall 128 | solo | C4 after solo |
+|---|---:|---:|---:|---:|
+| we1new | 57.23 | 66.89 | 31.75 | 59.78 |
+| we2prev | 53.83 | 59.52 | 32.01 | 59.61 |
+| we3prod | 56.73 | 66.77 | 32.28 | 67.05 |
+| prefx | 53.81 | 59.60 | 31.89 | 59.62 |
+| eager | 57.06 | 66.93 | 32.10 | 66.76 |
+
+Changing hipStreamCreateWithFlags(default) to hipStreamCreate on
+the parent (stprev, lightweight timers) gave 53.34/59.64. Keeping only
+the input prefix eager and recording the suffix (prefx, fde6143e)
+still lost 11%. Disabling single-session graph capture in the eight-slot
+executor (eager, 2e42bcfb) recovered throughput even after solo work.
+The first five rows each matched all 21 installed responses. These
+experiments isolate the trigger, not the internal ROCm mechanism.
+
+Candidate 2fbc9468. Pass the existing decode concurrency at load to
+the executor. Session graph recording/replay remains available at one
+configured session. Multi-session target and MTP passes use the existing
+eager submission even when only one request is active. Same plans,
+input joins, pooled grids, cancellation checks and final drain. No new
+kernel, runtime switch, per-request heuristic or allocation. The one-call
+reset alternative failed after a solo request. The three-file runtime
+change covers that history too.
+
+Two uninstrumented candidate repeats of the AR history, same order:
+
+| run | wall 40 | wall 128 | solo | C4 after solo |
+|---|---:|---:|---:|---:|
+| eg1new | 57.24 | 66.85 | 32.12 | 66.75 |
+| eg2new | 57.15 | 66.89 | 32.13 | 66.69 |
+
+All 42 replies equaled the control, including the solo and post-solo
+cases. At 128 tokens, +12.4% vs parent and +0.15% vs installed. Post-solo
++11.9% vs parent, −0.5% vs installed. A solo request here still uses
+an eight-session server. Capacity one retains the existing capture path.
+
+MTP7 adaptive serving with the standard 24-token warmup and two groups
+per concurrency (offsets 0/3, cap 128, temperature zero, no prompt
+reuse). Installed, parent, candidate twice, parent on each pack,
+20 GiB GGUF KV pool. Preflight passed. Raw {c03,fng}-g1…g5.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 36.89 | 37.87 / 40.09 | 43.14 / 41.68 | +8.8% | +15.0% | 40.85 / 44.13 / 49.66 |
+| c03 | 2 | 53.66 | 47.55 / 51.17 | 54.01 / 56.20 | +11.6% | +2.7% | 67.20 / 63.44 / 71.58 |
+| c03 | 4 | 78.98 | 72.54 / 74.62 | 77.78 / 78.55 | +6.2% | -1.0% | 94.39 / 90.73 / 98.43 |
+| c03 | 6 | 83.26 | 78.13 / 77.89 | 85.77 / 86.70 | +10.5% | +3.6% | 106.24 / 96.08 / 108.86 |
+| c03 | 8 | 93.22 | 85.75 / 85.49 | 93.31 / 93.06 | +8.8% | -0.0% | 118.58 / 113.95 / 123.07 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.42 | 42.26 / 42.85 | 44.15 / 44.02 | +3.6% | -0.7% | 53.14 / 50.30 / 52.26 |
+| fng | 2 | 53.63 | 53.60 / 52.37 | 53.77 / 55.81 | +3.4% | +2.2% | 72.23 / 66.53 / 69.72 |
+| fng | 4 | 74.31 | 72.76 / 72.74 | 77.55 / 76.99 | +6.2% | +4.0% | 97.57 / 92.56 / 101.16 |
+| fng | 6 | 79.00 | 77.45 / 77.60 | 83.23 / 82.85 | +7.1% | +5.1% | 105.18 / 101.31 / 106.41 |
+| fng | 8 | 88.07 | 87.42 / 87.35 | 92.97 / 93.12 | +6.5% | +5.6% | 124.31 / 117.67 / 126.18 |
+
+Pooled C2–8 wall tok/s, installed / parent / candidate:
+
+* c03 81.603 / 75.584 / 82.537 (+9.2% vs parent, +1.1% vs installed).
+  Proposed/accepted 3528/2451, 7069/4835 and 7089/4866.
+* fng 77.792 / 76.787 / 81.557 (+6.2% vs parent, +4.8% vs installed).
+  Proposed/accepted 3937/2659, 7659/5187 and 7903/5250.
+
+Keep for the clear gains against the parent across both packs. Accept
+c03 C4 wall 1.0% below installed and fng C1 0.7% below installed.
+EXL3 C8 is essentially tied. The installed leg ran once. C1 varied
+between windows and adaptive drafts change histories, so small differences
+remain noisy. No launch count reduction claimed for single-session work.
+No quality threshold changes or production rollout.
+
+CPU policy replay, C++ format, and qwen4exp_session_test --graph-only
+passed on both packs (8/1 configured sessions, peer snapshots, logits,
+graph counts and chained state). Functional batch passed (49.408/39.601 s)
+and greedy merge-sort MTP matched AR (96 tokens, 289 bytes on both).
+Against the c03 parent solo AR texts, MTP exact matches at C1/2/4/6/8
+were 4/4, 7/8, 10/16, 13/24, 19/32 on parent and 4/4, 6/8, 10/16,
+10/24, 19/32 on candidate. This measures reproducibility, not correctness.
+
+Independent greedy answer check (ansar, ansmtp). Each entire response
+parsed as JSON and equalled the calculated integer list for ascending,
+descending (Korean), reversal, filtered evens, primes, powers of two,
+multiples of five and squares. Both packs scored 8/8 in each of AR and
+MTP, solo and at physical width eight (64/64 responses across eight
+distinct tasks). Accepted/drafted solo and packed were 430/462 and
+364/377 on c03, 429/455 and 339/342 on fng. This small check cannot
+establish the error rate on open-ended prompts.

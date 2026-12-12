@@ -82,7 +82,7 @@ struct ModelOptions {
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = core::speculative::kDefaultDraftTokens;
   std::string vision_model_path;
-  /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
+  /// Serving capacity for graph capture and MTP pricing. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
   std::uint32_t decode_concurrency = 1;
   /// Static YaRN scaling, derived by the caller (serve, bench) from the

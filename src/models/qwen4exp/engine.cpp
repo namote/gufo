@@ -317,6 +317,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   rocm::Executor::Options exec;
   exec.max_batch = m->PrefillThroughCapacity();
+  exec.decode_concurrency = options.decode_concurrency;
   exec.wide_batch = std::min(options.wide_pass_rows, options.max_context);
   // Reserve one target logit row for the anchor and one for each proposal.
   const auto drafts =

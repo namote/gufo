@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Graph replay and packed decode, December 13, 2026
+
+EXL3 C4 AR after slot reuse rose from 59.52 to 66.87 tok/s (installed 66.77).
+Pooled C2/4/6/8 MTP rose from 75.58 to 82.54 on EXL3 and 76.79 to 81.56
+on GGUF (installed 81.60 and 77.79).
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-13--graph-capture-and-later-packed-decode-on-gfx1151).
+
 ## Batch costs with and without MTP, December 13, 2026
 
 On EXL3 c03 with speculation off, four simultaneous requests returning
