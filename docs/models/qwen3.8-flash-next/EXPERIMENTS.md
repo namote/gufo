@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next experiments
 
+## Complete F16 row tiles, December 12, 2026
+
+Retained for development. C03 eight-row verification spent 3.75 →
+2.34 ms in small F16 projections. A guarded eight-token tile alone
+slowed the 516-output screen, while the complete tile removed both
+tail checks. Explicit staging added no meaningful gain.
+[Screen and serving trade-offs](../../GFX1151-KNOWHOW.md#2026-12-12--complete-f16-token-tiles-in-the-shared-row-dot).
+
 **Pending decode timing.** The shared F16/F32 singleton row projection
 splits aligned K across two waves when K is at least one wave width per
 output row. Confirm the crossover with c03 P16/N64 and keep the wide-row

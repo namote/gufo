@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next quality
 
+## Complete F16 row tiles, December 12, 2026
+
+The projection test on e7eef0a3 reported a maximum scaled small-dot
+error of 1.435e-6 against CPU products (limit 2e-5). Both C03 and
+GGUF passed the batch suite and matched autoregressive output on
+one greedy merge-sort request each. This check covers greedy decoding.
+[Validation details](../../GFX1151-KNOWHOW.md#2026-12-12--complete-f16-token-tiles-in-the-shared-row-dot).
+
 ## Native c03 output domain and stream continuity, December 3, 2026
 
 Native EXL3 generation is limited to the tokenizer's 248,077 IDs. The

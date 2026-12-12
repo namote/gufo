@@ -26,7 +26,7 @@ void ProjectFp32(core::GgmlType type, const void* w, const float* x, float* y,
   // more rows) also runs staged once its output tiles fill sixteen blocks;
   // narrower outputs keep RowDots, whose four-row blocks spread wider.
   const auto tiles = StagedBf16Tiles(m);
-  if (type == core::GgmlType::kBF16 && k % 8 == 0 && tiles <= 65535 &&
+  if (type == core::GgmlType::kBF16 && k % 8 == 0 && tiles <= kRowGridY &&
       reinterpret_cast<std::uintptr_t>(w) % 16 == 0 &&
       reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
     const bool ragged = tokens % 16 >= 2 && tiles >= 16;
@@ -42,7 +42,7 @@ void ProjectFp32(core::GgmlType type, const void* w, const float* x, float* y,
     }
   }
   while (tokens) {
-    const auto count = std::min(tokens, std::size_t{65535} * 4);
+    const auto count = std::min(tokens, std::size_t{kRowGridY} * 4);
     switch (type) {
       case core::GgmlType::kBF16:
         LaunchRows(static_cast<const hip_bfloat16*>(w), x, y, count, m, k, k, m,

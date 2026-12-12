@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Complete F16 row tiles, December 12, 2026
+
+On gfx1151, greedy MTP, K8V8, 128-token cap, four concurrent clients,
+C03 wall throughput averaged 71.73 → 72.89 tok/s (installed production
+78.71). Eight clients averaged 84.82 → 86.45 (production 92.92).
+GGUF results varied from -4.0% at two clients to +2.8% at six versus
+the prior branch build. [Timing order and all runs](../../GFX1151-KNOWHOW.md#2026-12-12--complete-f16-token-tiles-in-the-shared-row-dot).
+
 ## Native c03 sampled output after host preflight, December 3, 2026
 
 C1, six MTP draft tokens, K8V8, calibrated Q8 HC, temperature 1, top-k 20,

@@ -135,6 +135,14 @@ std::array<float, Tokens> SplitLinear(unsigned first, unsigned count,
 // Wide unsplit LinearRows (WideRowShape) read eight strips per lane step in the
 // one-strip column order: each token equals the one-strip, one-token row.
 bool WideOrder() {
+  using gufo::hip::gemm::FullF16RowTile;
+  static_assert(FullF16RowTile(24, 2560) == 8);
+  static_assert(FullF16RowTile(12, 2560) == 4);
+  static_assert(FullF16RowTile(6, 2560) == 2);
+  static_assert(!FullF16RowTile(7, 2560) && !FullF16RowTile(8, 257));
+  static_assert(!FullF16RowTile(8, 2048) && !FullF16RowTile(8, 0));
+  static_assert(FullF16RowTile(131070, 256) == 2);
+  static_assert(!FullF16RowTile(131074, 256));
   using gufo::hip::gemm::WideRowShape;
   static_assert(WideRowShape(2048) && WideRowShape(8192));
   static_assert(!WideRowShape(1024) && !WideRowShape(3072) && !WideRowShape(0));

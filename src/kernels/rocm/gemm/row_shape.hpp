@@ -15,4 +15,18 @@ constexpr bool WideRowShape(unsigned k) {
   return k && k % (kWideRowStrips * 32 * 8) == 0;
 }
 
+// HIP grid.y is 16-bit.
+inline constexpr unsigned kRowGridY = 65535;
+
+// A full tile shares the weight strip across all its tokens. Keep the
+// split and wide K schedules and the guarded path for partial strips.
+constexpr unsigned FullF16RowTile(unsigned tokens, unsigned k) {
+  if (!tokens || !k || k % (32 * 8) || WideRowShape(k))
+    return 0;
+  for (unsigned tile = 8; tile >= 2; tile /= 2)
+    if (tokens % tile == 0 && tokens / tile <= kRowGridY)
+      return tile;
+  return 0;
+}
+
 }  // namespace gufo::hip::gemm

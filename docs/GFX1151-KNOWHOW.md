@@ -11311,3 +11311,125 @@ two q4 histories passed 58/58 case executions including repeats, all
 at 65536 context. Logs show actual draft proposals and acceptances
 (MTP for the first three, DFlash2 for q27). The throughput comparison
 above is for d7683316 with prompt reuse disabled, before the queue fix.
+
+### 2026-12-12 — complete F16 token tiles in the shared row dot
+
+On gfx1151 with pinned ROCm 10.1, ROCtracer serialized a greedy
+four-client C03 run, 80-token cap. Production 105bf1dd versus
+302e8cbe3 (c1bd4988). For 26 eight-row target passes per build,
+summed activity per pass was 70.18 / 70.27 ms. Routed GEMV was
+33.89 / 33.77, dense EXL3 GEMV 13.82 / 13.58 and rollback 5.02 /
+4.10 ms. Small F16 projections cost 2.34 / 3.75 ms. Of those, the
+48 projections with 129 output blocks took 0.78 / 1.65 and the 36
+with 24 blocks took 0.28 / 0.60 ms. Current RowGemm launched two
+four-token groups, with checks for missing tokens and strip tails.
+
+Keep the existing F32 strip sums, wave reduction and epilogue. Use
+the largest complete 8/4/2 token group for unsplit F16 weights with
+F32 inputs on whole 256-column strips outside the wide K route. No
+extra launch. The group must fit grid.y, so e.g. 131074 tokens stay
+on the guarded four-token route. A 516 by 2560 F16 matrix takes
+11.01 us to read at 240 GB/s, or 22.02 us when read twice.
+
+Directional screen, tools/bench/build.sh, rotating 256 MiB weight
+pool, K=2560, median of five alternating orders, microseconds.
+Guarded 8 alone did not solve the 516-row case. Explicit staging
+gave little over the full tile. Keep the simpler load order.
+Raw traces, scripts, client outputs and logs in build/scale-4671.
+
+| rows | tokens | guarded 4 | guarded 8 | full 8 | full 8 staged |
+|---:|---:|---:|---:|---:|---:|
+| 516 | 8 | 41.87 | 45.2 | 16.37 | 16.34 |
+| 516 | 16 | 54.13 | 48.78 | 25.12 | 25.15 |
+| 516 | 24 | 66.58 | 71.02 | 44.88 | 44.83 |
+| 96 | 8 | 12.36 | 16.43 | 7.36 | 7.38 |
+| 96 | 16 | 13.26 | 18.01 | 7.5 | 7.48 |
+| 96 | 24 | 13.9 | 18.47 | 8.35 | 8.33 |
+| 10240 | 8 | 1002.03 | 599.53 | 328.08 | 327.71 |
+| 10240 | 16 | 1892.89 | 1212.65 | 674.5 | 674.06 |
+| 10240 | 24 | 2818.15 | 1793.68 | 1025.99 | 1022.47 |
+
+| rows | tokens | guarded 4 | guarded 2 | full 2 | full 4 or repeat full 2 (*) |
+|---:|---:|---:|---:|---:|---:|
+| 516 | 2 | 26.72 | 25.81 | 16.09 | 16.05* |
+| 516 | 4 | 32.12 | 31.97 | 16.87 | 15.91 |
+| 516 | 6 | 30.49 | 43.05 | 20.5 | 20.61* |
+| 516 | 8 | 41.92 | 44.47 | 21.87 | 17.66 |
+| 516 | 12 | 51.57 | 51.79 | 25.84 | 24.51 |
+| 96 | 2 | 9.01 | 8.76 | 6.67 | 6.67* |
+| 96 | 4 | 11.04 | 9.61 | 6.71 | 6.86 |
+| 96 | 6 | 11.36 | 10.08 | 6.79 | 6.79* |
+| 96 | 8 | 12.32 | 10.38 | 6.87 | 6.92 |
+| 96 | 12 | 12.71 | 10.83 | 7.15 | 7.03 |
+| 10240 | 2 | 265.43 | 271.62 | 233.84 | 234.35* |
+| 10240 | 4 | 518.19 | 522.7 | 465.57 | 240.51 |
+| 10240 | 6 | 784.25 | 768.77 | 695.34 | 693.51* |
+| 10240 | 8 | 989.72 | 1013.55 | 926.5 | 477.74 |
+| 10240 | 12 | 1432.69 | 1497.51 | 1388.43 | 715.17 |
+
+The final e7eef0a3 trace on the same 26 eight-row passes measured
+68.82 ms total, 2.34 ms for the small projections (0.78 + 0.27 ms for
+the two eight-token shapes, 1.00 + 0.29 for the two-token groups).
+The 516-output shape reached about 163 GB/s of useful cold weight
+traffic, 68% of 240 GB/s. These are serialized kernel activities,
+not request times.
+
+Serving, same settings as the four-element restore entry above,
+128-token greedy limit, two synchronized groups starting at prompts
+0 and 3 per leg, cache reuse disabled. Wall tok/s and summed decode
+tok/s use the same definitions. Compare within this window; the earlier
+three-group table has a different request mix. C03 order production,
+before, after, after, before, production. PackageKit was busy at the
+last preflight; no serving run started until preflight passed. It may
+have overlapped the end of the preceding leg. GGUF ran production,
+before, after, then after and before again only for C2, C4 and C8.
+All timed legs passed preflight. Draft lengths and outputs vary.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 33.74 / 41.79 | 38.88 / 40.92 | 40.05 / 39.89 | +0.2% | +5.9% | 42.85 / 46.17 / 46.15 |
+| c03 | 2 | 49.66 / 56.29 | 48.49 / 50.78 | 49.85 / 50.47 | +1.1% | -5.3% | 66.85 / 62.13 / 62.74 |
+| c03 | 4 | 79.25 / 78.17 | 69.94 / 73.52 | 72.82 / 72.95 | +1.6% | -7.4% | 96.68 / 88.82 / 89.34 |
+| c03 | 6 | 84.47 / 83.28 | 77.02 / 77.81 | 78.33 / 78.98 | +1.6% | -6.2% | 103.41 / 99.20 / 100.31 |
+| c03 | 8 | 93.58 / 92.26 | 84.11 / 85.52 | 85.24 / 87.66 | +1.9% | -7.0% | 119.42 / 114.37 / 114.71 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.78 | 43.01 | 43.08 | +0.2% | -3.8% | 53.79 / 50.80 / 50.83 |
+| fng | 2 | 52.89 | 50.90 / 52.31 | 50.81 / 48.28 | -4.0% | -6.3% | 71.66 / 65.31 / 62.76 |
+| fng | 4 | 73.77 | 72.30 / 69.96 | 70.84 / 71.18 | -0.2% | -3.7% | 100.71 / 91.11 / 91.56 |
+| fng | 6 | 79.36 | 77.43 | 79.57 | +2.8% | +0.3% | 104.76 / 99.80 / 100.44 |
+| fng | 8 | 87.87 | 87.23 / 86.88 | 85.79 / 86.15 | -1.2% | -2.2% | 123.16 / 115.35 / 115.45 |
+
+GGUF fixed-history probe against the earlier four-element build's
+probe, same full head, depth 0 and batch 6144, different timing
+windows. Before / after total ms, median of three warmed cycles.
+
+| clients | width 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 42.09/42.16 | 54.65/54.70 | 65.78/65.85 | 78.36/78.36 | 91.93/91.19 | 101.70/100.62 | 113.05/112.05 | 121.99/121.20 |
+| 4 | 52.10/52.05 | 70.33/70.37 | 91.41/90.07 | 109.01/107.91 | 124.03/122.34 | 137.41/136.20 | 154.03/151.85 | 169.80/168.21 |
+| 6 | 61.05/61.09 | 88.87/87.71 | 110.76/109.49 | 134.51/133.17 | 153.38/151.35 | 187.26/185.35 | 208.24/206.55 | 230.36/229.34 |
+| 8 | 69.71/69.73 | 103.41/102.24 | 130.61/129.57 | 159.82/157.88 | 198.74/197.16 | 222.04/220.76 | 248.61/247.19 | 276.00/274.50 |
+
+25/32 cells faster, median -0.81%, worst +0.16%. GGUF C2 served
+418 tokens each time, but drafted 333/322/411/358 across the four
+before/after/after/before legs. The slowest leg drafted the most.
+The C2 loss is noisy and remains in the comparison. Even C03 C1
+production varied from 33.74 to 41.79 tok/s.
+
+Keep on the development branch for the 37.6% reduction in C03
+small projection time, 2.1% shorter traced passes and C03 C4/C6/C8
+wall gains of 1.6/1.6/1.9% over c1bd4988. Accept the measured GGUF
+wall losses up to 4.0% only for development. No correctness loss
+accepted. C03 C4 remains 7.4% below installed production. Retain
+production for deployment.
+
+Validation on e7eef0a3 passed verify_row_order_test and
+qwen4exp_projection_ops_test (maximum scaled small-dot error
+1.435e-6, bound 2e-5). Scratch audit 3465 kernels, four use scratch,
+none over budget. Batch passed with 65536 context on q4, fng,
+c03 and q27 (25.736, 41.813, 55.160 and 47.300 s). Greedy merge-sort
+at the 96-token cap matched autoregressive output for all four
+profiles (310, 289, 289, 307 bytes), also unchanged from the prior
+check. No claim about broader sampled quality.

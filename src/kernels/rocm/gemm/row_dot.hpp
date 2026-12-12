@@ -156,7 +156,7 @@ struct Identity {
 // Wide rows (WideRowShape) read kWideRowStrips strips per lane step, in the
 // one-strip column order; a separate instance keeps the narrow registers.
 template<class W, class X, class Output = Identity, class Y = float,
-         bool Wide = false>
+         bool Wide = false, bool Full = false>
 struct LinearRows {
   static constexpr unsigned kChannels = 4;
   const W* w;
@@ -181,7 +181,9 @@ struct LinearRows {
       RowDots<Tokens, kWideRowStrips, 8, false, true>(row, input, k, ldx, n,
                                                       sums);
     } else {
-      RowDots<Tokens, 1, 8>(row, input, k, ldx, n, sums);
+      if constexpr (Full)
+        n = Tokens;
+      RowDots<Tokens, 1, 8, false, Full>(row, input, k, ldx, n, sums);
     }
     if constexpr (SplitK) {
       if (leader && part && r < rows)
@@ -245,6 +247,16 @@ void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
     if (SplitF16RowShape(rows, k)) {
       LaunchRowMap<4, true>(map, tokens, rows, k, stream);
       return;
+    }
+    const LinearRows<W, X, Output, Y, false, true> full{w,   x,   y,
+                                                        ldx, ldy, output};
+    switch (FullF16RowTile(tokens, k)) {
+      case 8:
+        return LaunchRowMap<8>(full, tokens, rows, k, stream);
+      case 4:
+        return LaunchRowMap<4>(full, tokens, rows, k, stream);
+      case 2:
+        return LaunchRowMap<2>(full, tokens, rows, k, stream);
     }
   }
   if (WideRowShape(k))
