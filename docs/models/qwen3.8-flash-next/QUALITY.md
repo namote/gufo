@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## Grouped greedy selection, December 12, 2026
+
+Padded argmax, graph replay and second-row cancellation passed.
+Fixed one-draft replay matched AR on 32/32 batched requests. With three
+drafts, 6/16 C4 replies differed. Wide verification remains open.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--group-consecutive-greedy-draft-selections).
+
 ## Greedy batch to solo backoff, December 12, 2026
 
 The batch suite and solo merge-sort controls passed. In a separate

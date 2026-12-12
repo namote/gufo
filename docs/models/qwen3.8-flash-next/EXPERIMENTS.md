@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Grouped greedy selection, December 12, 2026
+
+Kept for development. Group contiguous token-only draft reductions,
+retaining per-session ID tables. Eight full heads now share two
+reduction launches and one copy. No additional kernel.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--group-consecutive-greedy-draft-selections).
+
 ## Greedy batch to solo backoff, December 12, 2026
 
 Rejected pricing joint greedy observations at solo cost to shorten

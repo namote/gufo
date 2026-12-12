@@ -151,9 +151,10 @@ void LaunchCheckedArgmax(const float* logits, std::uint32_t* out,
 
 void LaunchRowMaxElement(const float* logits, std::uint32_t* out_tokens,
                          std::size_t rows, std::size_t vocab_size,
-                         std::span<float> scratch, hipStream_t stream) {
+                         std::span<float> scratch, hipStream_t stream,
+                         std::size_t row_stride) {
   ReduceRows<true>(logits, out_tokens, rows, vocab_size, scratch, stream,
-                   vocab_size);
+                   row_stride);
 }
 
 }  // namespace gufo::hip

@@ -162,7 +162,7 @@ void CheckPenaltyArgmax(std::uint32_t vocab, std::uint32_t padding = 0) {
   std::cout << "penalty argmax CPU exact: vocab=" << vocab << " widths=1..7\n";
 }
 
-void CheckArgmax(std::uint32_t vocab) {
+void CheckArgmax(std::uint32_t vocab, unsigned padding = 0) {
   constexpr std::uint32_t rows = 10;
   constexpr std::int32_t guard = -1234567;
   const float inf = std::numeric_limits<float>::infinity();
@@ -231,8 +231,8 @@ void CheckArgmax(std::uint32_t vocab) {
   CheckHip(hipStreamCreate(&stream), "create stream");
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
            "capture");
-  q::Argmax(device_logits.get(), scratch.get(), output.get() + 1, rows, vocab,
-            stream);
+  q::Argmax(device_logits.get(), scratch.get(), output.get() + 1, rows,
+            vocab - padding, stream, vocab);
   gufo::hip::LaunchBatchedGPUArgmax(
       device_logits.get(), greedy_ids.get(), rows, vocab,
       {greedy_scratch.get(), greedy_scratch_size}, stream);
@@ -266,8 +266,8 @@ void CheckArgmax(std::uint32_t vocab) {
       throw std::runtime_error("greedy argmax overwrote output guard");
     for (std::uint32_t t = 0; t < rows; ++t) {
       const float* row = logits.data() + static_cast<std::size_t>(t) * vocab;
-      const auto expected =
-          static_cast<std::int32_t>(std::max_element(row, row + vocab) - row);
+      const auto expected = static_cast<std::int32_t>(
+          std::max_element(row, row + vocab - padding) - row);
       if (actual[t + 1] != expected) {
         throw std::runtime_error(
             "argmax mismatch: vocab=" + std::to_string(vocab) + " row=" +
@@ -730,6 +730,8 @@ int main() {
     CheckPenaltyArgmax(248320);
     CheckArgmax(1);
     CheckArgmax(257);
+    CheckArgmax(4099, 5);
+    CheckArgmax(248320, 243);
     CheckArgmax(248320);
     CheckHip(gufo::hip::PrepareBatchedGPUArgmax(), "prepare MTP argmax");
     CheckArgmax(248320);

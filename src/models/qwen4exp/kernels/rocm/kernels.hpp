@@ -589,7 +589,8 @@ using hip::kArgmaxParts;
 /// Matches std::max_element, including NaNs. Scratch holds
 /// n_tokens * kArgmaxParts candidates.
 void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
-            std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream);
+            std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream,
+            std::size_t row_stride = 0);
 
 /// Gather selected IDs and their original logits from independent rows.
 /// The caller checks finite values only for the verification prefix it visits.

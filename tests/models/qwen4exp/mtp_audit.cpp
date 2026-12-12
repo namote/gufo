@@ -486,10 +486,20 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     std::array<q::rocm::Executor::MtpHeadItem, 2> heads{};
     std::array<std::int32_t, 2> greedy{};
     for (unsigned i = 0; i < 2; ++i)
-      heads[i] = {
-          sessions[i].get(),
-          {.token = &greedy[i],
-           .candidates = step == 2 || i == 1 ? &candidates[i] : nullptr}};
+      heads[i] = {sessions[i].get(),
+                  {.token = &greedy[i],
+                   .candidates = step + i >= 2 ? &candidates[i] : nullptr}};
+    if (step == 0) {
+      // Cancel the second greedy row at selection, after admission,
+      // packed submission and mixing have all seen both sessions.
+      unsigned checks = 0;
+      sessions[1]->SetCancellationCheck([&] { return ++checks == 4; });
+      greedy.fill(-1);
+      Require(exec.MtpHeads(heads, &error), error);
+      Require(sessions[1]->Cancelled() && greedy[0] >= 0 && greedy[1] == -1,
+              "batched head published a cancelled token or lost its peer");
+      sessions[1]->SetCancellationCheck({});
+    }
     Require(exec.MtpHeads(heads, &error), error);
     for (unsigned i = 0; i < 2; ++i) {
       q::MtpCandidateLogits scalar;
@@ -498,7 +508,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               error);
       Require(greedy[i] == static_cast<std::int32_t>(scalar.ids[0]),
               "batched greedy head differs from full Q8 candidates");
-      const bool sampled = step == 2 || i == 1;
+      const bool sampled = heads[i].output.candidates != nullptr;
       cpu_sessions[i].Rows({&next[i], 1}, {},
                            sampled ? std::span(cpu_logits) : std::span<float>{},
                            nullptr, &ropes[i]);

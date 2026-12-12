@@ -40,7 +40,8 @@ void LaunchCheckedArgmax(const float* logits, std::uint32_t* out,
 /// Index of std::max_element per row, including infinities and a leading NaN.
 void LaunchRowMaxElement(const float* logits, std::uint32_t* out_tokens,
                          std::size_t rows, std::size_t vocab_size,
-                         std::span<float> scratch, hipStream_t stream);
+                         std::span<float> scratch, hipStream_t stream,
+                         std::size_t row_stride = 0);
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)
 #endif  // GUFO_KERNELS_ROCM_SAMPLING_ARGMAX_HPP_

@@ -1094,16 +1094,29 @@ struct Executor::MtpHeadPass {
           slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
       const auto count = std::min<std::size_t>(rows, kMtpCandidates);
       if (items[i].output.candidates == nullptr) {
-        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, 1, rows, e.stream_);
-        if (table != nullptr)
-          RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1,
-                        static_cast<std::uint32_t>(prefix), table,
-                        kMtpDraftExtraRows, e.stream_);
-        if (!Check(hipMemcpyAsync(e.batch_candidates_host_[i].ids.data(),
-                                  s_.mtp_token, sizeof(std::int32_t),
+        // Reduce consecutive token-only rows together, ignoring head
+        // padding. Each request still owns its draft ID mapping.
+        const auto stride = mixed || !subset_rows ? vocab : kSmall;
+        auto end = i + 1;
+        while (end < n && !items[end].output.candidates &&
+               rows_of(end) == rows && slot[end] == slot[end - 1] + 1 &&
+               items[end].session->CheckCancellation(nullptr))
+          ++end;
+        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, end - i, rows,
+               e.stream_, stride);
+        for (auto j = i; j < end; ++j)
+          if (slot[j] < subset_rows)
+            RemapDraftIds(
+                reinterpret_cast<std::uint32_t*>(s_.mtp_token + (j - i)), 1,
+                static_cast<std::uint32_t>(prefix),
+                items[j].session->mtp_.draft_ids, kMtpDraftExtraRows,
+                e.stream_);
+        if (!Check(hipMemcpyAsync(e.mtp_token_host_ + i, s_.mtp_token,
+                                  (end - i) * sizeof(std::int32_t),
                                   hipMemcpyDeviceToHost, e.stream_),
                    error))
           return false;
+        i = end - 1;
         continue;
       }
       MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
@@ -1411,7 +1424,10 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     if (items[i].session->Cancelled())
       continue;
     if (items[i].output.token != nullptr)
-      *items[i].output.token = batch_candidates_host_[i].ids[0];
+      *items[i].output.token =
+          items[i].output.candidates
+              ? static_cast<std::int32_t>(batch_candidates_host_[i].ids[0])
+              : mtp_token_host_[i];
     if (items[i].output.candidates != nullptr)
       *items[i].output.candidates = batch_candidates_host_[i];
   }

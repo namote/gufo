@@ -1117,8 +1117,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Draft selection and verification scratch: the MTP head's and every
   // drafter's verification (GreedyMtpPredictions, SampledMtpCandidates).
   if (e->verifies_drafts()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
-    s.mtp_token = Alloc<std::int32_t>(a, 1, error_msg);
+    s.mtp_argmax =
+        Alloc<ArgmaxCandidate>(a, kBatchSessions * kArgmaxParts, error_msg);
+    s.mtp_token = Alloc<std::int32_t>(a, kBatchSessions, error_msg);
     s.draft_sketch_maximum = Alloc<std::uint32_t>(a, 1, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
@@ -1129,8 +1130,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     // Final selection consumes intermediate IDs before writing its scores.
     // Pack those scores behind the 64 returned IDs for one host transfer.
     s.mtp_scores = reinterpret_cast<float*>(s.mtp_ids + kMtpCandidates);
-    if (!Check(e->host_allocations_.Allocate(&e->mtp_token_host_,
-                                             sizeof(std::int32_t)),
+    if (!Check(e->host_allocations_.Allocate(
+                   &e->mtp_token_host_, kBatchSessions * sizeof(std::int32_t)),
                "pinned draft token", error_msg) ||
         !Check(e->host_allocations_.Allocate(&e->mtp_candidates_host_,
                                              sizeof(MtpCandidateLogits)),

@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Grouped greedy selection, December 12, 2026
+
+GGUF full-head proposal time fell 0.39–1.56% on restored states.
+Pooled adaptive C2–8 reached 76.49 tok/s versus 76.01 before and 77.91
+installed. C8 wall throughput fell 1.7% versus the parent.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--group-consecutive-greedy-draft-selections).
+
 ## Greedy batch to solo backoff, December 12, 2026
 
 Across C2, uneven C2 and C4, pooled EXL3 throughput rose from 55.69

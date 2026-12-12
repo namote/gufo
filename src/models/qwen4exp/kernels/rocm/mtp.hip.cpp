@@ -52,13 +52,14 @@ void MtpAddEmbedding(const float* embedding, float* residual,
 }
 
 void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
-            std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream) {
+            std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream,
+            std::size_t row_stride) {
   static_assert(sizeof(ArgmaxCandidate) == 2 * sizeof(float));
   hip::LaunchRowMaxElement(logits, reinterpret_cast<std::uint32_t*>(out),
                            n_tokens, vocab,
                            {reinterpret_cast<float*>(scratch),
                             std::size_t(n_tokens) * kArgmaxParts * 2},
-                           stream);
+                           stream, row_stride);
 }
 
 void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,

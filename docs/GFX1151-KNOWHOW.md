@@ -11654,3 +11654,73 @@ Trial build, format and CPU policy tests passed. Functional batch at
 65536 passed on c03, fng and q4 (54.119, 41.548 and 25.241 s).
 Solo 96-token greedy merge-sort matched AR (289, 289 and 310 bytes).
 These controls do not cover the divergent serving histories above.
+
+### 2026-12-12 — group consecutive greedy draft selections
+
+The existing sampling reduction already understands a physical row
+stride. Expose that through LaunchRowMaxElement and the MTP wrapper.
+Within the bound head plan, group consecutive token-only slots with the
+same logical vocabulary. Keep cancellation per request, remap each table
+independently and read tokens only after the packed stream drains.
+No new kernel or plan variant. Compared with repeating selection per
+request, eight full vocabularies take two launches and one pinned copy
+instead of 16 launches and eight copies. Existing eight-session capacity
+costs 3,612 extra device bytes and 28 pinned bytes. A packed-only change
+would miss padded full heads. At 248077 scores per row, eight rows
+require at least 33.1 us of reads at 240 GB/s.
+
+gfx1151, pinned ROCm 10.1, preflight per process. Flash-Next GGUF
+full-head cost audit, depth zero, K8V8, context 262144, batch 6144,
+same restored histories as the sorted lookup audit (loc-audit-fng vs
+head-audit-fng under build/scale-4671). Mean of the seven width 2–8
+medians in ms. The comparison spans separate windows. At C8 the
+proposal savings per draft step were 74/75/82/73/75/73/69 us.
+
+| clients | proposal before / after | target before / after | total before / after |
+|---|---|---|---|
+| 2 | 15.854 / 15.793 | 70.930 / 70.940 | 88.288 / 88.233 |
+| 4 | 17.027 / 16.905 | 99.341 / 99.318 | 118.034 / 117.887 |
+| 6 | 17.994 / 17.772 | 131.849 / 131.754 | 151.862 / 151.542 |
+| 8 | 18.880 / 18.586 | 161.143 / 160.926 | 182.349 / 181.838 |
+
+Adaptive serving, same ladder as the warmed plain costs entry. Installed
+105bf1dd, parent 62c295c46 (ELF f1a328a1), trial 51d17faa twice, parent.
+Wall and mean summed decode tok/s, raw fng-b*.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.33 | 42.90 / 43.21 | 42.90 / 42.91 | -0.4% | -3.2% | 53.29 / 50.64 / 50.79 |
+| fng | 2 | 53.70 | 50.26 / 50.25 | 50.41 / 52.55 | +2.4% | -4.1% | 72.20 / 62.52 / 64.47 |
+| fng | 4 | 74.16 | 71.23 / 71.94 | 73.16 / 71.75 | +1.2% | -2.3% | 99.21 / 93.80 / 93.76 |
+| fng | 6 | 78.68 | 77.86 / 77.06 | 79.35 / 78.87 | +2.1% | +0.5% | 103.38 / 101.31 / 101.12 |
+| fng | 8 | 88.82 | 87.12 / 87.86 | 86.16 / 85.92 | -1.7% | -3.1% | 122.89 / 118.23 / 116.16 |
+
+Pooled C2–8 wall throughput was 77.908 installed, 76.011 parent and
+76.489 grouped (+0.63% over parent, -1.82% vs installed). Keep on the
+development branch for the consistent fixed-work savings and C6 gain.
+Accept the measured C8 loss of 1.7% wall and 1.8% summed decode there.
+Accepted tokens in C8 groups totaled 1033 / 1021 / 1006 / 1056 across
+the four development runs. Variable histories obscure small changes.
+This does not qualify the branch for production. No quality loss accepted.
+
+CPU policy, GPU MTP ops including strided graph replay, ties, NaNs and
+guards, 3465 kernel budgets and format passed. EXL3 MTP oracle passed
+the new two-greedy, second-row cancellation, mixed and candidate checks
+and both KV replay modes. Stopped the slow scalar audit after those
+checks, not a complete long catch-up pass. Functional batch passed at
+65536 on fng, c03, q4 (40.648, 52.563, 25.392 s), and 96-token solo
+merge-sort equaled AR (289, 289, 310 bytes).
+
+Replayed the previous handoff workload with fixed draft counts against
+its AR outputs. C2 / uneven C2 / C4 tok/s and exact text matches.
+
+| pack | drafts | wall tok/s | matches out of 4 / 4 / 8 |
+|---|---:|---|---|
+| c03 | 1 | 52.13 / 45.84 / 74.24 | 4 / 4 / 8 |
+| c03 | 3 | 51.89 / 46.67 / 73.49 | 4 / 4 / 4 |
+| fng | 1 | 48.08 / 45.75 / 69.18 | 4 / 4 / 8 |
+| fng | 3 | 51.63 / 47.53 / 73.66 | 4 / 4 / 6 |
+
+Divergence was confined to the 16-row case here, consistent with
+the known wide matrix route differences. A model-wide fixed depth
+would lose throughput on other inputs. No pass splitting or new limit.
