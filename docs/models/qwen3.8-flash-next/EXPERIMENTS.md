@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Greedy probe cost, December 12, 2026
+
+Rejected skipping a widening probe based on prefix acceptance and
+holding a warmed probe through its first usable timing. GGUF C2 lost
+4.0% and C8 summed decode lost 5.3%.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--price-the-optimistic-next-greedy-proposal-rejected).
+
 ## Grouped greedy selection, December 12, 2026
 
 Kept for development. Group contiguous token-only draft reductions,

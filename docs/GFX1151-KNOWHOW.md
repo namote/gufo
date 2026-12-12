@@ -11724,3 +11724,52 @@ its AR outputs. C2 / uneven C2 / C4 tok/s and exact text matches.
 Divergence was confined to the 16-row case here, consistent with
 the known wide matrix route differences. A model-wide fixed depth
 would lose throughput on other inputs. No pass splitting or new limit.
+
+### 2026-12-12 — price the optimistic next greedy proposal (rejected)
+
+In the shared cohort controller, expected tokens at width d minus
+expected tokens at d-1 is the estimated probability of accepting the
+whole prefix. Even perfect conditional acceptance of one more draft
+adds only that probability at unchanged prefix rates. Tested skipping
+the mid-period widening probe if this upper estimate could not beat
+the current throughput by the existing 1%. Kept one forced probe per
+32 cycles against stale estimates. Held a warmed probe for one extra
+cycle because a transition is excluded from cost observations. This
+joint experiment cannot isolate the two effects. The original simpler
+policy needs neither the bound nor the extra hold.
+
+Same adaptive serving ladder, gfx1151 ROCm 10.1, installed 105bf1dd,
+592384529 (ELF 51d17faa), trial a690e15d twice, parent. All ten
+preflights passed. Raw c03-u* and fng-u* in build/scale-4671.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 45.27 | 43.92 / 43.89 | 43.96 / 43.89 | +0.0% | -3.0% | 53.85 / 52.59 / 52.69 |
+| c03 | 2 | 60.89 | 51.61 / 53.27 | 52.18 / 54.57 | +1.8% | -12.3% | 74.15 / 65.90 / 67.25 |
+| c03 | 4 | 80.52 | 73.51 / 72.61 | 72.35 / 74.02 | +0.2% | -9.1% | 95.93 / 94.24 / 89.05 |
+| c03 | 6 | 84.97 | 78.56 / 78.02 | 77.32 / 78.55 | -0.4% | -8.3% | 104.35 / 101.10 / 99.43 |
+| c03 | 8 | 91.49 | 86.49 / 85.06 | 88.70 / 86.75 | +2.3% | -4.1% | 119.60 / 116.31 / 114.92 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 44.42 | 42.89 / 42.88 | 43.61 / 42.98 | +1.0% | -2.5% | 53.84 / 50.55 / 51.12 |
+| fng | 2 | 52.89 | 53.09 / 52.65 | 51.52 / 50.01 | -4.0% | -4.0% | 71.99 / 66.22 / 63.70 |
+| fng | 4 | 73.21 | 72.91 / 71.82 | 73.07 / 71.70 | +0.0% | -1.1% | 97.95 / 93.63 / 92.58 |
+| fng | 6 | 80.38 | 79.22 / 78.07 | 79.64 / 78.31 | +0.4% | -1.7% | 106.39 / 102.05 / 96.68 |
+| fng | 8 | 87.36 | 87.63 / 88.12 | 86.97 / 86.33 | -1.4% | -0.8% | 120.01 / 118.51 / 112.19 |
+
+Pooled C2–8 wall tok/s (installed, parent, trial) were 83.302,
+76.264, 76.981 for c03 and 77.582, 77.173, 76.469 for fng.
+Across both repeats, c03 proposed/accepted counts changed from
+7933/5173 to 7100/4882 and fng from 7747/5237 to 6698/4824.
+The smaller proposal count also lost accepted tokens. The GGUF C2
+wall loss of 4.0% and C8 summed decode loss of 5.3% outweigh the
+uncertain gains. Reject both changes, including the new test cases.
+No tolerance changes. The trial passed CPU policy tests, functional
+batch at 65536 (c03 54.115, fng 41.559, q4 24.787 s) and the solo
+96-token greedy merge-sort AR comparison (289, 289, 310 bytes).
+
+Across both ladders with ELF 51d17faa, fng achieved 76.830 pooled
+C2–8 versus installed 77.745 (-1.2%). The single c03 ladder with
+that binary was 76.264 versus installed 83.302 (-8.4%). No general
+production win. Retain the grouped selection only in development.

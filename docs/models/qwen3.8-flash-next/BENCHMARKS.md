@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Greedy probe cost, December 12, 2026
+
+Across the two GGUF ladders with grouped selection, pooled C2–8 was
+76.83 tok/s versus installed 77.75. EXL3 reached 76.26 versus 83.30
+in one ladder. The extra controller experiment was reverted.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--price-the-optimistic-next-greedy-proposal-rejected).
+
 ## Grouped greedy selection, December 12, 2026
 
 GGUF full-head proposal time fell 0.39–1.56% on restored states.

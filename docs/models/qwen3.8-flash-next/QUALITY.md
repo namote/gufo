@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## Greedy probe cost, December 12, 2026
+
+The rejected controller passed batch and solo greedy merge-sort
+checks on EXL3, GGUF and Q4. The fixed-width discrepancy documented
+below remains open.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--price-the-optimistic-next-greedy-proposal-rejected).
+
 ## Grouped greedy selection, December 12, 2026
 
 Padded argmax, graph replay and second-row cancellation passed.
