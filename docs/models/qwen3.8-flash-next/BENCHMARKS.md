@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Greedy batch to solo backoff, December 12, 2026
+
+Across C2, uneven C2 and C4, pooled EXL3 throughput rose from 55.69
+to 55.99 tok/s and GGUF from 60.57 to 60.85. Installed production
+reached 58.73 and 61.56. Gains over the parent were within run variation.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--greedy-mtp-batch-to-solo-backoff-rejected).
+
 ## Sorted expert lookup, December 12, 2026
 
 Flash-Next GGUF, adaptive greedy MTP, eight clients. Wall throughput

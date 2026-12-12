@@ -11571,3 +11571,86 @@ four use scratch, none over budget. Batch passed on fng and q4
 (41.408 and 25.892 s, context 65536). The greedy 96-token merge-sort
 MTP check matched AR (289 and 310 bytes). Artifacts in build/scale-4671
 under loc*, fng-l*, fng-z*, correct/loc-*. EXL3 uses a different path.
+
+### 2026-12-12 — greedy MTP batch to solo backoff (rejected)
+
+Question: can a session resume drafting sooner after its last peer exits?
+The joint plan overrides the per-session width. Its observations can still
+set 16 tokens of ordinary decoding at the configured eight-session price.
+One draft costs 113.1/70.3 times plain at C8 versus 43.6/35.2 at C1.
+Tried pricing planned greedy observations at C1 in MtpPolicyConcurrency.
+The simpler existing rule uses the configured price. Changing it also
+affects a subsequent mixed batch, where a solo price may be optimistic.
+Seeded sampling and the joint width calculation were unchanged.
+
+Diagnostic only: serialized ROCtracer (AMD_SERIALIZE_KERNEL=3), EXL3
+c03, two synchronized clients, 24-token warmup then two pairs capped
+at 128 each. Installed 105bf1dd vs f0323fa68. Wall / union of GPU
+activities / remaining time in ms, including profiler overhead.
+
+| prompts | installed | development | 48-layer passes installed / dev |
+|---|---|---|---|
+| Seoul and sky | 6156 / 4029 / 2127 | 7107 / 4630 / 2477 | 75 / 98 |
+| primes and hash map | 6027 / 3628 / 2399 | 6973 / 3988 / 2985 | 50 / 61 |
+
+The first pair returned 117+87 vs 124+84 tokens. The second returned
+128+128 on both, with 163 vs 156 proposals accepted. Extra passes
+contribute even at equal lengths. Serialization prevents estimating
+normal GPU idle time. In the prior uninstrumented p1prod and p3policy
+Seoul requests, queue time was 1.4 vs 2.9 ms, decode 3832 vs 4656 ms.
+Neither dispatch latency nor raw kernel time alone explains the gap.
+
+Uninstrumented gfx1151 ROCm 10.1, eight configured sessions, K8V8,
+adaptive MTP7, greedy, no cache lookup. Each process ran the same
+warmup, C2, uneven C2 (128 and 48 caps), then C4, two groups each.
+Clients start at prompt indices 0 and 3 as in the warmed plain costs
+entry. Installed, parent f1a328a1, trial 160a7c20 twice, parent.
+All legs passed preflight. Wall tok/s and mean summed decode tok/s,
+raw files under build/scale-4671/{c03,fng}-a* and pairtrace-*.
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 2 | 46.31 | 47.10 / 46.74 | 48.40 / 47.14 | +1.8% | +3.2% | 61.14 / 61.34 / 62.96 |
+| c03 | tail | 42.13 | 40.13 / 40.09 | 41.07 / 38.21 | -1.2% | -5.9% | 65.89 / 63.16 / 61.80 |
+| c03 | 4 | 79.91 | 71.65 / 72.33 | 72.29 / 72.66 | +0.7% | -9.3% | 99.12 / 89.12 / 90.59 |
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 2 | 52.14 | 52.77 / 52.16 | 51.81 / 52.13 | -0.9% | -0.3% | 70.34 / 66.85 / 66.64 |
+| fng | tail | 50.62 | 48.49 / 48.09 | 48.25 / 49.02 | +0.7% | -3.9% | 75.78 / 69.25 / 70.91 |
+| fng | 4 | 73.58 | 72.14 / 71.62 | 72.16 / 73.33 | +1.2% | -1.1% | 97.09 / 94.63 / 95.54 |
+
+Pooled tokens / total group wall time (installed, parent, trial)
+were 58.727, 55.686, 55.987 on c03 and 61.555, 60.574, 60.851 on
+fng. Gains of 0.54% and 0.46% over parent are within observed spread.
+The intended uneven c03 case lost 1.2%. Installed C2 varied from 58.29
+in the earlier ladder to 46.31 here with a different preceding history.
+Do not infer a production win from this C2 reversal.
+
+With speculation off, the same serving workload achieved 40.18 /
+35.66 / 57.44 on c03 and 37.20 / 33.97 / 52.25 on fng (C2, uneven,
+C4). Compare text per request against that AR run. Counts below include
+both repeats, grouped by the same three cases.
+
+| pack | parent exact vs AR | trial exact vs AR |
+|---|---|---|
+| c03 | 7/8, 7/8, 11/16 | 8/8, 6/8, 8/16 |
+| fng | 7/8, 7/8, 8/16 | 7/8, 6/8, 9/16 |
+
+Parent repeats agreed with each other on only 12/16 c03 and 9/16 fng
+requests. Trial repeats agreed on 12/16 and 11/16. To reproduce the
+c03 uneven case, warm with the first prompt capped at 24, run both
+pairs at 128, then submit “대한민국의 수도 서울의 역사를 세 문장으로 설명해 주세요.”
+and “Explain in three sentences why the sky is blue.” together at 128
+and 48. Second pair: “List five prime numbers above 100 and explain how
+you checked them.” and “Describe how a hash map handles collisions.”
+Use temperature 0, seed 1, reasoning_effort none, cache_prompt false.
+AR returned “경복궁을 비롯한 궁궐과 종묘” while a trial returned
+“경복궁을 비롯한 고궁과 종묘”. This is a pre-existing batched greedy
+discrepancy with unresolved cause. No quality loss accepted. Reverted
+the experiment and its policy-specific test. No threshold changes.
+
+Trial build, format and CPU policy tests passed. Functional batch at
+65536 passed on c03, fng and q4 (54.119, 41.548 and 25.241 s).
+Solo 96-token greedy merge-sort matched AR (289, 289 and 310 bytes).
+These controls do not cover the divergent serving histories above.

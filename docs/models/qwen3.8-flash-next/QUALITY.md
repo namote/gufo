@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next quality
 
+## Greedy batch to solo backoff, December 12, 2026
+
+The batch suite and solo merge-sort controls passed. In a separate
+greedy serving replay, text matched AR on 25/32 EXL3 requests before
+and 22/32 after the trial. GGUF matched on 22/32 both times.
+The existing discrepancy remains unresolved.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--greedy-mtp-batch-to-solo-backoff-rejected).
+
 ## Sorted expert lookup, December 12, 2026
 
 The indexed projection test passed CPU dot checks with missing,

@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Greedy batch to solo backoff, December 12, 2026
+
+Rejected pricing joint greedy observations at solo cost to shorten
+draft backoff. Uneven EXL3 pairs lost 1.2% against the parent and
+the trial did not establish a net gain over production.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--greedy-mtp-batch-to-solo-backoff-rejected).
+
 ## Sorted expert lookup, December 12, 2026
 
 Retained for development. Check the original ID against its sorted
