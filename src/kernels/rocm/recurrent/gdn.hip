@@ -124,23 +124,6 @@ __global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
   PrepareQkRow(conv_out, qn, kn, row, k_heads, channels, eps);
 }
 
-__device__ __forceinline__ float GdnLoadState(const float* state,
-                                              std::size_t i) {
-  return state[i];
-}
-__device__ __forceinline__ float GdnLoadState(const __half* state,
-                                              std::size_t i) {
-  return __half2float(state[i]);
-}
-__device__ __forceinline__ void GdnStoreState(float* state, std::size_t i,
-                                              float value) {
-  state[i] = value;
-}
-__device__ __forceinline__ void GdnStoreState(__half* state, std::size_t i,
-                                              float value) {
-  state[i] = __float2half_rn(::gufo::hip::detail::SaturateRecurrentHalf(value));
-}
-
 /// grid (value heads, row groups): each block owns kGdnRowsPerBlock state
 /// rows of one head, kGdnLanes threads per row, each lane a contiguous
 /// slice of the key dimension. Rows of the delta rule are independent, so
@@ -161,8 +144,8 @@ __device__ __forceinline__ float* GdnRecord(const RollbackRows& rows,
              : rows.At(t);
 }
 
-/// An FP16 state's rounding on store (GdnStoreState), as the float the next
-/// load would return.
+/// An FP16 state's rounding on store (StoreRecurrentState4), as the float the
+/// next load would return.
 __device__ __forceinline__ float GdnHalfRound(float x) {
   return __half2float(
       __float2half_rn(::gufo::hip::detail::SaturateRecurrentHalf(x)));
@@ -401,32 +384,52 @@ __launch_bounds__(kGdnRowsPerBlock* kGdnLanes) __global__
                          [] {}, gates, [] {});
 }
 
-/// Commit of state element `i`: read from `src`
-/// (or `state` when null), replay `keep` records, store to `state`.
+// A wave replays one 128-element state row. Its lanes share the gates
+// and error, each updating four adjacent keys in the original token order.
+__device__ __forceinline__ void ReplayGdnState4(float (&value)[4],
+                                                const float* update,
+                                                std::uint32_t k_heads,
+                                                std::uint32_t v_heads,
+                                                std::size_t q) {
+  constexpr unsigned d = kGdnDim;
+  static_assert(d == 32 * 4);
+  const auto h = static_cast<unsigned>(q / (d * d / 4));
+  const unsigned j = q / (d / 4) % d;
+  const unsigned k = (h % k_heads) * d + q % (d / 4) * 4;
+  const float decay = update[k_heads * d + h];
+  const float beta = update[k_heads * d + v_heads + h];
+  const float error = update[k_heads * d + 2 * v_heads + h * d + j];
+#pragma unroll
+  for (unsigned e = 0; e < 4; ++e)
+    value[e] = GdnReplayElement(value[e], decay, beta, error, update[k + e]);
+}
+
 template<typename StateT>
-__device__ __forceinline__ void RestoreGdnStateElement(
+__device__ __forceinline__ void RestoreGdnState4(
     StateT* state, const StateT* src, const RollbackRows& snapshots,
     std::uint32_t keep, std::uint32_t n, std::uint32_t k_heads,
-    std::uint32_t v_heads, std::size_t i) {
-  // No rows from a source: a bit copy (an FP16 store would saturate +-Inf).
-  if (keep == 0 && src != nullptr) {
-    state[i] = src[i];
+    std::uint32_t v_heads, std::size_t q) {
+  if (!keep) {
+    // Preserve even FP16 infinities without a saturating store.
+    if (src && src != state)
+      __builtin_memcpy(state + 4 * q, src + 4 * q, 4 * sizeof(StateT));
     return;
   }
-  constexpr std::uint32_t d = kGdnDim;
-  const auto h = i / (d * d);
-  const auto j = (i / d) % d;
-  const auto k = i % d;
-  float value = GdnLoadState(src != nullptr ? src : state, i);
-  for (std::uint32_t t = 0; t < keep; ++t) {
-    const auto* update = GdnRecord(snapshots, t, n, k_heads, v_heads);
-    const float key = update[(h % k_heads) * d + k];
-    const float decay = update[k_heads * d + h];
-    const float beta = update[k_heads * d + v_heads + h];
-    const float error = update[k_heads * d + 2 * v_heads + h * d + j];
-    value = GdnReplayElement(value, decay, beta, error, key);
-  }
-  GdnStoreState(state, i, value);
+  // Restore also accepts scalar-aligned snapshot slices.
+  alignas(float4) StateT packed[4];
+  __builtin_memcpy(packed, (src ? src : state) + 4 * q, sizeof(packed));
+  const auto base = ::gufo::hip::detail::LoadRecurrentState4(packed, 0);
+  float value[4] = {base.x, base.y, base.z, base.w};
+  for (std::uint32_t t = 0; t < keep; ++t)
+    ReplayGdnState4(value, GdnRecord(snapshots, t, n, k_heads, v_heads),
+                    k_heads, v_heads, q);
+  ::gufo::hip::detail::StoreRecurrentState4(
+      packed, 0, {value[0], value[1], value[2], value[3]});
+  __builtin_memcpy(state + 4 * q, packed, sizeof(packed));
+}
+
+__host__ __device__ constexpr std::size_t GdnStateQuads(std::uint32_t heads) {
+  return std::size_t{heads} * kGdnDim * kGdnDim / 4;
 }
 
 /// Every layer's RestoreGdnState and convolution history copy in one launch:
@@ -436,7 +439,7 @@ __global__ void RestoreGdnLayersKernel(Layers layers, std::uint32_t keep,
                                        std::uint32_t n, std::uint32_t k_heads,
                                        std::uint32_t v_heads,
                                        std::size_t conv_elems) {
-  const std::size_t states = std::size_t{v_heads} * kGdnDim * kGdnDim;
+  const std::size_t states = GdnStateQuads(v_heads);
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const auto& layer = [&]() -> const GdnRestoreLayer& {
     if constexpr (std::is_pointer_v<Layers>)
@@ -445,9 +448,9 @@ __global__ void RestoreGdnLayersKernel(Layers layers, std::uint32_t keep,
       return layers;
   }();
   if (i < states) {
-    RestoreGdnStateElement(static_cast<StateT*>(layer.state),
-                           static_cast<const StateT*>(layer.src), layer.rows,
-                           keep, n, k_heads, v_heads, i);
+    RestoreGdnState4(static_cast<StateT*>(layer.state),
+                     static_cast<const StateT*>(layer.src), layer.rows, keep, n,
+                     k_heads, v_heads, i);
     return;
   }
   const std::size_t c = i - states;
@@ -748,29 +751,17 @@ __global__ void ApplyGdnChainsKernel(const GdnChainLayer* layers,
                                      std::uint32_t v_heads) {
   constexpr std::uint32_t d = kGdnDim;
   const std::size_t q = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  const std::size_t i = q * 4;
-  if (i >= std::size_t{v_heads} * d * d)
+  if (q >= GdnStateQuads(v_heads))
     return;
   auto* state = static_cast<StateT*>(layers[blockIdx.y].state);
   const float* ring = layers[blockIdx.y].ring;
   const std::size_t row_floats = GdnRollbackRecordFloats(k_heads, v_heads, d);
-  const auto h = static_cast<std::uint32_t>(i / (d * d));
-  const auto j = static_cast<std::uint32_t>((i / d) % d);
-  const auto k0 = static_cast<std::uint32_t>(i % d);
   const float4 base = ::gufo::hip::detail::LoadRecurrentState4(state, q);
   float value[4] = {base.x, base.y, base.z, base.w};
   for (std::uint32_t t = 0; t < rows; ++t) {
     const std::uint32_t slot = (start + t) % kGdnChainSlots;
     const float* update = ring + slot * row_floats;
-    const float decay = update[k_heads * d + h];
-    const float beta = update[k_heads * d + v_heads + h];
-    const float error = update[k_heads * d + 2 * v_heads + h * d + j];
-#pragma unroll
-    for (std::uint32_t e = 0; e < 4; ++e) {
-      const std::uint32_t k = k0 + e;
-      value[e] = GdnReplayElement(value[e], decay, beta, error,
-                                  update[(h % k_heads) * d + k]);
-    }
+    ReplayGdnState4(value, update, k_heads, v_heads, q);
     if constexpr (!std::is_same_v<StateT, float>) {
       if (((round >> slot) & 1U) != 0) {
 #pragma unroll
@@ -812,7 +803,7 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
                      std::uint32_t v_heads, hipStream_t stream,
                      const void* src) {
   const GdnRestoreLayer layer{state, src, snapshots};
-  const auto blocks = Blocks(std::size_t{v_heads} * kGdnDim * kGdnDim);
+  const auto blocks = Blocks(GdnStateQuads(v_heads));
   if (format == GdnStateFormat::kFp16)
     RestoreGdnLayersKernel<__half>
         <<<blocks, 256, 0, stream>>>(layer, keep, n, k_heads, v_heads, 0);
@@ -828,7 +819,7 @@ void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,
                       hipStream_t stream) {
   if (layers.empty())
     return;
-  const auto items = std::size_t{v_heads} * kGdnDim * kGdnDim + conv_elems;
+  const auto items = GdnStateQuads(v_heads) + conv_elems;
   const dim3 grid(static_cast<unsigned>((items + 255) / 256),
                   static_cast<unsigned>(layers.size()));
   if (format == GdnStateFormat::kFp16)
@@ -857,7 +848,7 @@ bool ApplyGdnChains(std::span<const GdnChainLayer> layers,
     return true;
   if (rows > kGdnChainSlots)
     return false;
-  const auto items = std::size_t{v_heads} * kGdnDim * kGdnDim / 4;
+  const auto items = GdnStateQuads(v_heads);
   const dim3 grid(static_cast<unsigned>((items + 255) / 256),
                   static_cast<unsigned>(layers.size()));
   if (format == GdnStateFormat::kFp16)

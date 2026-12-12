@@ -11172,3 +11172,91 @@ show actual use, not aggregate acceptance rates.
 
 Candidate-only correctness run. Reports and launch arguments are in
 build/resume-1212/correct, with the kernel log in build/resume-1212/exl3-full.log.
+
+### 2026-12-12 — four-element GDN state restore, gfx1151
+
+The same recurrent kernel commits both single and layered rollback.
+Keep the state arithmetic (ordered F32 corrections, one final storage
+rounding), raw zero-prefix copy and convolution history. Reuse the
+four-key replay in chain flushes. Compared with scalar rollback this
+saves three of four state threads and keeps one launch. For 36 layers
+and 48 heads, 226.5 MB of F32 state reads and writes take at least
+0.94 ms at 240 GB/s. Serialized ROCtracer 10.1, four GGUF clients x
+80 tokens, mean RestoreGdnLayersKernel times (different accepted
+prefixes and call counts, so directional):
+
+| build | calls | ms/call | state GB/s |
+|---|---:|---:|---:|
+| production | 88 | 1.822 | 124.3 |
+| 4671f53c6 | 88 | 2.048 | 110.6 |
+| four elements | 115 | 1.142 | 198.4 |
+
+For 16-row verification the restore total was 7.53 / 8.50 / 5.12 ms
+per pass (12 / 12 / 2 passes). The pinned rocprofv3 install used in
+earlier runs was absent, so the trace uses the HIP activity and launch
+records. No profiler during serving timings.
+
+Pinned ROCm 10.1, host preflight per process. Production is the installed
+runtime-20261203-k8v8-han-extra (105bf1dd), before is 4671f53c6
+(776a5729), after is d7683316 (ELF SHA256 prefixes). Raw traces, inputs,
+launch args and outputs in build/scale-4671. Flash-Next MTP, context
+262144, K8V8, eight session slots, 20 GiB GGUF or 25 GiB EXL3 C03 pool.
+Three synchronized groups per concurrency from the eight short prompts,
+128-token limit, greedy, no prompt reuse. Production, before, before,
+production, then two after runs in a later window. Wall throughput is
+all completion tokens divided by summed group wall seconds. Decode is
+the mean across groups of the summed per-request rates. Outputs and
+lengths vary between builds. Two repeats do not resolve small deltas.
+
+| format | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fng | 1 | 45.43 / 46.34 | 44.44 / 44.32 | 44.65 / 44.56 | +0.5% | -2.8% | 53.2 / 50.8 / 51.1 |
+| fng | 2 | 55.40 / 56.06 | 54.18 / 53.03 | 53.54 / 54.61 | +0.9% | -3.0% | 72.2 / 65.0 / 65.6 |
+| fng | 4 | 73.39 / 72.59 | 67.52 / 69.13 | 70.12 / 69.33 | +2.0% | -4.5% | 96.7 / 86.1 / 85.7 |
+| fng | 6 | 80.88 / 79.26 | 75.65 / 76.01 | 77.78 / 78.07 | +2.8% | -2.7% | 107.4 / 101.0 / 99.9 |
+| fng | 8 | 89.25 / 86.88 | 83.68 / 83.60 | 85.67 / 87.27 | +3.4% | -1.8% | 123.1 / 114.3 / 116.6 |
+| c03 | 1 | 46.75 / 43.90 | 45.21 / 42.52 | 45.24 / 45.18 | +3.1% | -0.3% | 52.0 / 50.4 / 52.5 |
+| c03 | 2 | 62.73 / 61.01 | 53.28 / 54.91 | 55.42 / 55.39 | +2.4% | -10.5% | 75.1 / 66.1 / 68.2 |
+| c03 | 4 | 80.29 / 80.66 | 69.20 / 69.78 | 71.87 / 70.44 | +2.4% | -11.6% | 94.8 / 86.8 / 86.4 |
+| c03 | 6 | 84.31 / 84.80 | 75.91 / 75.42 | 76.79 / 77.39 | +1.9% | -8.8% | 105.7 / 99.6 / 100.9 |
+| c03 | 8 | 92.26 / 91.47 | 82.96 / 82.47 | 86.65 / 85.23 | +3.9% | -6.5% | 118.8 / 110.8 / 116.3 |
+
+Rejected global draft shortening. C03 with draft limit 1, then 2,
+gave wall tok/s at C1/2/4/6/8 of 39.17/51.11/69.02/76.05/83.58 and
+42.25/53.94/71.10/76.59/83.56. Neither recovered production and
+both cost single-client speed. The default stays adaptive.
+
+Fixed-history qwen4exp_gpu_probe cost-audit at depth 0, batch 6144,
+full head, K8V8 (C03 probe uses FP16 HC, serving uses calibrated Q8).
+Median of three warmed cycles per cell, before / after ms. Width 1
+does not replay speculative state. All 56 wider cells got faster,
+median reduction 3.85% GGUF and 3.24% EXL3.
+
+| format | clients | width 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fng | 2 | 42.1/42.1 | 55.9/54.6 | 67.2/65.8 | 80.1/78.4 | 94.1/91.9 | 104.2/101.7 | 115.9/113.1 | 125.3/122.0 |
+| fng | 4 | 52.2/52.1 | 72.6/70.3 | 94.3/91.4 | 112.9/109.0 | 128.6/124.0 | 142.8/137.4 | 160.0/154.0 | 176.7/169.8 |
+| fng | 6 | 61.2/61.1 | 92.5/88.9 | 115.1/110.8 | 140.1/134.5 | 160.0/153.4 | 195.0/187.3 | 217.4/208.2 | 240.9/230.4 |
+| fng | 8 | 69.9/69.7 | 107.9/103.4 | 136.4/130.6 | 166.7/159.8 | 207.3/198.7 | 232.5/222.0 | 260.6/248.6 | 289.8/276.0 |
+| c03 | 2 | 41.9/42.1 | 57.6/56.3 | 66.3/64.8 | 81.1/79.2 | 99.9/97.5 | 110.0/107.4 | 121.2/118.0 | 129.3/125.7 |
+| c03 | 4 | 54.7/54.7 | 75.2/72.9 | 102.7/99.6 | 123.6/119.7 | 149.2/144.6 | 165.3/160.4 | 187.5/181.2 | 203.7/196.7 |
+| c03 | 6 | 62.6/62.9 | 101.7/98.4 | 133.1/129.3 | 161.3/155.7 | 188.7/181.8 | 217.1/208.9 | 247.0/238.3 | 269.0/258.8 |
+| c03 | 8 | 73.9/73.8 | 119.2/115.1 | 156.5/151.5 | 193.5/187.0 | 233.3/220.2 | 264.4/252.5 | 298.9/286.3 | 335.8/321.6 |
+
+Keep the change on the development branch. Against 4671f53c6 the
+largest drop in summed decode is 1.1% at GGUF C6, accepted here for
+2.8% higher wall throughput. No correctness loss is acceptable. This
+branch still trails production by up to 11.6% on wall throughput (C03
+C4), so these numbers do not justify replacing the installed build.
+
+The F32 reference checks in qwen4exp_gdn_ops_test passed for both state
+formats. Scratch audit checked 3457 entries, four with scratch, none
+over budget. With MTP or DFlash2 as configured, batch + long-context +
+cache on d7683316 passed 12/12 each on fng, c03 and q27 and 11/12 on
+q4. The q4 text-cancel-disk restart missed the 198-token prompt. While
+the writer drained 24k-token checkpoints, the queue superseded pending
+writes and no 184/192/198-token checkpoint reached disk before restart.
+Repeating the same q4 history on 776a5729 and then d7683316 reproduced
+the same single failure on both (11/12 each). Separate greedy merge-sort
+checks, 96-token limit, speculative versus autoregressive output on
+d7683316 matched 4/4 (q4 310 bytes, q27 307, fng and c03 289 each).
