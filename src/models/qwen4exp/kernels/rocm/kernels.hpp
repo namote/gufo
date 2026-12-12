@@ -656,17 +656,18 @@ void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
                    const std::int32_t* table, std::uint32_t table_rows,
                    hipStream_t stream);
 
-/// Number of IDs in each of the two selection buffers.
+/// Number of words per row in each of the two selection buffers.
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 
 /// Exact MTP top-64 selection, descending score with lowest-token-ID ties.
 /// Nonfinite scores become -infinity. Both ID buffers have room for
-/// MtpCandidateWorkspaceSize(vocab); scores receives min(vocab, 64) values.
-/// Scores may reuse the ID workspace starting at offset 64.
+/// rows * MtpCandidateWorkspaceSize(vocab) words. The final IDs and scores
+/// use MtpCandidateLogits layout in ids, excluding its host-only size.
 /// All candidate operations are graph-safe.
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
-                      std::uint32_t* scratch_ids, float* scores,
-                      std::uint32_t vocab, hipStream_t stream);
+                      std::uint32_t* scratch_ids, std::uint32_t vocab,
+                      hipStream_t stream, unsigned rows = 1,
+                      std::size_t row_stride = 0);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

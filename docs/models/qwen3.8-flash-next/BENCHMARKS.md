@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Batched draft candidates, December 12, 2026
+
+EXL3 c03 sampled proposal time fell 0.81–2.56% on restored histories.
+Adaptive C2–8 wall throughput moved from 74.75 to 75.15 tok/s against
+81.78 installed. Adaptive C4 fell 2.2%, fixed one-draft C4 rose 0.72%.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--batched-top-candidates-for-draft-heads).
+
 ## Greedy probe cost, December 12, 2026
 
 Across the two GGUF ladders with grouped selection, pooled C2–8 was

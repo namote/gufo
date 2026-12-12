@@ -1121,15 +1121,18 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         Alloc<ArgmaxCandidate>(a, kBatchSessions * kArgmaxParts, error_msg);
     s.mtp_token = Alloc<std::int32_t>(a, kBatchSessions, error_msg);
     s.draft_sketch_maximum = Alloc<std::uint32_t>(a, 1, error_msg);
+    // Head selection and target verification never overlap. Reuse the
+    // same pair of reduction buffers for both stages.
+    const auto rows =
+        std::min<std::size_t>(kTileDrafts, e->options_.max_speculative - 1);
+    const auto selection_rows =
+        std::max<std::size_t>(rows, e->has_mtp() ? kBatchSessions : 1);
     const auto candidate_ids = std::max<std::size_t>(
-        MtpCandidateWorkspaceSize(c.vocab_size),
+        selection_rows * MtpCandidateWorkspaceSize(c.vocab_size),
         std::size_t{e->options_.max_speculative} * kArgmaxParts *
             sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
     s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
     s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    // Final selection consumes intermediate IDs before writing its scores.
-    // Pack those scores behind the 64 returned IDs for one host transfer.
-    s.mtp_scores = reinterpret_cast<float*>(s.mtp_ids + kMtpCandidates);
     if (!Check(e->host_allocations_.Allocate(
                    &e->mtp_token_host_, kBatchSessions * sizeof(std::int32_t)),
                "pinned draft token", error_msg) ||
@@ -1141,13 +1144,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
         std::min<std::size_t>(c.GenerationVocabSize(), kMtpCandidates);
-    const auto rows =
-        std::min<std::size_t>(kTileDrafts, e->options_.max_speculative - 1);
     if (rows != 0) {
-      e->verification_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
-      e->verification_scratch_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
       const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
       e->verification_candidates_ =
           Alloc<sampling::LogitCandidate>(a, candidates, error_msg);

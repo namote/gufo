@@ -113,8 +113,8 @@ void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
 }
 
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab) {
-  const auto tiles = (vocab + 1023) / 1024;
-  return (tiles > 2 ? tiles : 2) * kMtpCandidates;
+  const auto tiles = hip::CandidateTiles(vocab);
+  return std::max(tiles * kMtpCandidates, kMtpCandidateStride);
 }
 
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
@@ -128,9 +128,8 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
       !rows || rows > kTileDrafts)
     throw std::invalid_argument("invalid verification candidate shape");
   const auto stride = MtpCandidateWorkspaceSize(vocab);
-  const auto tiles = [](std::uint32_t n) { return 1U + (n - 1U) / 1024; };
   auto size = vocab;
-  auto blocks = tiles(size);
+  auto blocks = hip::CandidateTiles(size);
   VerificationCandidateTileKernel<true, kMtpCandidates>
       <<<dim3(blocks, rows), kThreads, 0, stream>>>(
           logits, penalties, nullptr, ids, size, vocab, stride, row_stride);
@@ -138,7 +137,7 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
   auto* destination = scratch_ids;
   while (blocks > 1) {
     size = blocks * kMtpCandidates;
-    blocks = tiles(size);
+    blocks = hip::CandidateTiles(size);
     VerificationCandidateTileKernel<false, kMtpCandidates>
         <<<dim3(blocks, rows), kThreads, 0, stream>>>(logits, penalties, source,
                                                       destination, size, vocab,
@@ -151,12 +150,15 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
 }
 
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
-                      std::uint32_t* scratch_ids, float* scores,
-                      std::uint32_t vocab, hipStream_t stream) {
-  if (!logits || !ids || !scratch_ids || !scores || !vocab)
+                      std::uint32_t* scratch_ids, std::uint32_t vocab,
+                      hipStream_t stream, unsigned rows,
+                      std::size_t row_stride) {
+  if (!logits || !ids || !scratch_ids)
     throw std::invalid_argument("invalid MTP candidate scores");
+  auto* scores = reinterpret_cast<float*>(ids + kMtpCandidates);
   hip::SelectCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
-                                        stream);
+                                        stream, rows, row_stride,
+                                        kMtpCandidateStride);
 }
 
 void ScoreLogprobs(const float* logits, const std::int32_t* targets,

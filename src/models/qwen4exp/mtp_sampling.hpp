@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -20,6 +21,12 @@ struct MtpCandidateLogits {
   std::array<float, kMtpCandidates> logits{};
   std::size_t size{0};
 };
+
+// Packed device selection writes IDs then scores. The host supplies size.
+inline constexpr std::size_t kMtpCandidateStride =
+    sizeof(MtpCandidateLogits) / sizeof(std::uint32_t);
+static_assert(offsetof(MtpCandidateLogits, logits) ==
+              kMtpCandidates * sizeof(std::uint32_t));
 
 struct MtpProposal {
   std::array<sampling::TokenId, kMtpCandidates> ids{};

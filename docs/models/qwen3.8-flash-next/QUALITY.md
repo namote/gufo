@@ -1,5 +1,13 @@
 # Qwen3.8 Flash-Next quality
 
+## Batched draft candidates, December 12, 2026
+
+Single and padded multi-row GPU selection matched CPU ordering.
+All 32 fixed one-draft C4 replies matched the AR text. Functional
+batch and solo merge-sort passed on all four profiles. Wide verification
+was not changed.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--batched-top-candidates-for-draft-heads).
+
 ## Greedy probe cost, December 12, 2026
 
 The rejected controller passed batch and solo greedy merge-sort

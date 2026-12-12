@@ -5,11 +5,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <hipcub/block/block_radix_sort.hpp>
+#include <stdexcept>
 
 namespace gufo::hip {
 
 inline constexpr unsigned kCandidateThreads = 256;
 inline constexpr unsigned kCandidateTile = 4 * kCandidateThreads;
+
+constexpr std::size_t CandidateTiles(std::size_t size) {
+  return size / kCandidateTile + (size % kCandidateTile != 0);
+}
 
 __device__ inline std::uint64_t CandidateKey(float value, std::uint32_t id) {
   // Map -0 to +0 on the bits: device fast math drops signed zeros, so a float
@@ -37,10 +42,16 @@ template<bool PartialScores = false>
 __global__ void SamplingCandidateTileKernel(
     const float* logits, const std::uint32_t* input, std::uint32_t* output,
     float* scores, std::size_t size, std::size_t vocab_size, unsigned keep,
-    std::size_t row_stride = 0) {
+    std::size_t row_stride = 0, std::size_t result_stride = 0) {
   logits += std::size_t(blockIdx.y) * row_stride;
+  // Intermediate reductions are packed, independent of logit padding
+  // and the final record layout.
+  if (input)
+    input += std::size_t(blockIdx.y) * size;
   const std::size_t out_base =
-      (std::size_t(blockIdx.y) * gridDim.x + blockIdx.x) * keep;
+      std::size_t(blockIdx.y) *
+          (result_stride ? result_stride : std::size_t(gridDim.x) * keep) +
+      blockIdx.x * keep;
   std::uint64_t keys[4];
 #pragma unroll
   for (unsigned j = 0; j < 4; ++j) {
@@ -77,22 +88,27 @@ __global__ void SamplingCandidateTileKernel(
 template<unsigned Keep>
 void SelectCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
-                      std::size_t vocab_size, hipStream_t stream) {
-  const auto tiles = [](std::size_t size) {
-    return (size + kCandidateTile - 1) / kCandidateTile;
-  };
+                      std::size_t vocab_size, hipStream_t stream,
+                      unsigned rows = 1, std::size_t row_stride = 0,
+                      std::size_t result_stride = 0) {
+  if (!rows || rows > UINT16_MAX || !vocab_size ||
+      (row_stride && row_stride < vocab_size) ||
+      (result_stride && result_stride < Keep))
+    throw std::invalid_argument("invalid candidate reduction shape");
   unsigned passes = 1;
-  for (auto size = vocab_size; size > kCandidateTile; size = tiles(size) * Keep)
+  for (auto size = vocab_size; size > kCandidateTile;
+       size = CandidateTiles(size) * Keep)
     ++passes;
   auto* destination = passes % 2 != 0 ? ids : scratch_ids;
   const std::uint32_t* source = nullptr;
   auto size = vocab_size;
   for (;;) {
-    const auto blocks = tiles(size);
-    SamplingCandidateTileKernel<>
-        <<<static_cast<unsigned>(blocks), kCandidateThreads, 0, stream>>>(
-            logits, source, destination, blocks == 1 ? scores : nullptr, size,
-            vocab_size, Keep);
+    const auto blocks = CandidateTiles(size);
+    SamplingCandidateTileKernel<><<<dim3(static_cast<unsigned>(blocks), rows),
+                                    kCandidateThreads, 0, stream>>>(
+        logits, source, destination, blocks == 1 ? scores : nullptr, size,
+        vocab_size, Keep, row_stride ? row_stride : vocab_size,
+        blocks == 1 ? result_stride : 0);
     if (blocks == 1)
       break;
     size = blocks * Keep;

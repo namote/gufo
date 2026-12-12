@@ -184,8 +184,7 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
   }
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);
   if (candidates) {
-    MtpTopCandidates(s_.logits, s_.mtp_ids, s_.mtp_scratch_ids, s_.mtp_scores,
-                     rows, stream_);
+    MtpTopCandidates(s_.logits, s_.mtp_ids, s_.mtp_scratch_ids, rows, stream_);
     if (draft != nullptr)
       RemapDraftIds(s_.mtp_ids, count, prefix, draft->mtp_.draft_ids,
                     kMtpDraftExtraRows, stream_);
@@ -203,8 +202,6 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
     }
   }
   if (candidates) {
-    static_assert(offsetof(MtpCandidateLogits, logits) ==
-                  kMtpCandidates * sizeof(std::uint32_t));
     const auto bytes =
         offsetof(MtpCandidateLogits, logits) + count * sizeof(float);
     if (!Check(hipMemcpyAsync(mtp_candidates_host_, s_.mtp_ids, bytes,
@@ -409,7 +406,7 @@ bool Executor::SampledMtpCandidates(
     return ok;
   }
   if (rows == 0 || rows > kTileDrafts || rows >= options_.max_speculative ||
-      rows != drafts.size() || verification_ids_ == nullptr ||
+      rows != drafts.size() || verification_candidates_ == nullptr ||
       !CanCompactMtpVerification(sampler)) {
     AssignError(error_msg, "invalid compact MTP verification request");
     return false;
@@ -438,9 +435,9 @@ bool Executor::SampledMtpCandidates(
                             hipMemcpyHostToDevice, stream_),
              "compact verification penalties", error_msg))
     return false;
-  VerificationCandidates(VerificationLogits(), batch, verification_ids_,
-                         verification_scratch_ids_, verification_candidates_,
-                         rows, config().GenerationVocabSize(), stream_,
+  VerificationCandidates(VerificationLogits(), batch, s_.mtp_ids,
+                         s_.mtp_scratch_ids, verification_candidates_, rows,
+                         config().GenerationVocabSize(), stream_,
                          config().vocab_size);
   const auto count = rows * kMtpCandidates + penalties.size();
   const bool copied = Check(

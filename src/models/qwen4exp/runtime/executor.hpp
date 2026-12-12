@@ -1844,7 +1844,6 @@ private:
     std::uint32_t* draft_sketch_maximum;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
-    float* mtp_scores;
 
     // One width per row-addressed operand, used to size the stage and bind
     // both its base and its slices. Convolution history is a separate prefix.
@@ -1987,8 +1986,6 @@ private:
   sampling::TokenPenalty* verification_penalties_{nullptr};
   std::size_t verification_penalty_capacity_{0};
   static constexpr std::size_t kCompactPenaltyLimit = 4096;
-  std::uint32_t* verification_ids_{nullptr};
-  std::uint32_t* verification_scratch_ids_{nullptr};
   sampling::LogitCandidate* verification_candidates_{nullptr};
   sampling::LogitCandidate* verification_candidates_host_{nullptr};
   std::vector<sampling::TokenPenalty> verification_penalty_host_;

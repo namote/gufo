@@ -11773,3 +11773,88 @@ Across both ladders with ELF 51d17faa, fng achieved 76.830 pooled
 C2–8 versus installed 77.745 (-1.2%). The single c03 ladder with
 that binary was 76.264 versus installed 83.302 (-8.4%). No general
 production win. Retain the grouped selection only in development.
+
+### 2026-12-12 — batched top candidates for draft heads
+
+The EXL3 serving profile applies a Han bias. Its greedy proposals
+therefore request 64 candidates for host ranking. Group adjacent rows
+with equal logical vocabulary, consecutive physical slots and the same
+selection kind in the existing sample plan step. No new kernel. The
+shared radix selector already tiled multiple rows for partial scores.
+Subsequent passes now read each row's packed winners and can write the
+final IDs and scores directly at the host record stride. The host
+publishes only valid entries after the stream drains. Cancellation and
+ID mapping remain per request. Shared sizing uses division and remainder
+to avoid overflow on UINT32_MAX vocabulary.
+
+At 99,328 prefix-plus-table scores, 97 tiles reduce to seven then one.
+Eight eligible requests need three sorting launches and one download
+instead of 24 and eight, plus the same per-table remaps. Reading eight
+F32 rows once costs at least 13.24 us at 240 GB/s, excluding radix work.
+The 248,077-score full head needs three passes too. Share both ID
+buffers between proposal and verification, which run sequentially.
+At eight sessions and seven verification rows this retains eight rows
+per buffer instead of allocating 15 for separate batched and target
+workspaces. No persistent session state change.
+
+gfx1151 ROCm 10.1. Same EXL3 c03 state restored for each depth-zero
+sampled-prefix audit, K8V8, context 262144, batch 6144. Parent 63f8aaee2
+(ELF 51d17faa), then grouped (22cb2213). Mean of width 2–8 medians
+in ms, raw data in build/scale-4671/sel-audit-c03-*. All 28 proposal
+cells improved. The target time also varies, particularly at C4.
+
+| clients | proposal before / after | change | target before / after | total before / after |
+|---|---|---:|---|---|
+| 2 | 9.952 / 9.872 | -0.81% | 78.529 / 78.444 | 89.846 / 89.694 |
+| 4 | 17.726 / 17.410 | -1.78% | 123.728 / 124.276 | 143.273 / 143.520 |
+| 6 | 24.986 / 24.430 | -2.23% | 165.380 / 164.819 | 192.654 / 191.552 |
+| 8 | 32.502 / 31.669 | -2.56% | 201.279 / 201.040 | 236.541 / 235.478 |
+
+Server ladder as in grouped greedy selection. Installed 105bf1dd,
+parent, grouped twice, parent. EXL3 c03 with calibrated Q8 HC, Han
+scale 0.1, adaptive MTP7, wall and summed decode tok/s (c03-s*).
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 37.84 | 37.40 / 40.30 | 38.94 / 40.85 | +2.7% | +5.4% | 42.83 / 44.67 / 46.26 |
+| c03 | 2 | 56.48 | 48.61 / 49.44 | 48.92 / 50.88 | +1.8% | -11.7% | 70.30 / 62.22 / 64.07 |
+| c03 | 4 | 76.96 | 73.84 / 70.50 | 69.58 / 71.56 | -2.2% | -8.3% | 94.18 / 89.15 / 87.83 |
+| c03 | 6 | 83.81 | 76.17 / 77.12 | 78.80 / 78.35 | +2.5% | -6.2% | 103.36 / 99.18 / 98.95 |
+| c03 | 8 | 92.81 | 85.17 / 85.46 | 85.65 / 85.25 | +0.2% | -7.9% | 117.78 / 116.02 / 112.15 |
+
+C2–8 pooled 81.775 installed, 74.748 parent, 75.152 grouped
+(+0.54% vs parent, -8.1% vs installed). Adaptive C4 returned 970
+tokens on every development leg but accepted 492/434/502/441 drafts.
+C1 is a noise control, not a claimed improvement.
+
+Investigated C4 separately with one fixed draft, 24-token warmup then
+four synchronized groups at offsets 0, 3, 0, 3 with 128-token caps.
+Installed rejected the fixed MTP policy at startup (DFlash2 only), so
+there is no installed comparison for this control. Raw c03-sg*.
+
+| build | wall tok/s | summed decode tok/s | proposed / accepted |
+|---|---:|---:|---|
+| parent | 72.84 | 88.64 | 1077 / 859 |
+| grouped | 73.50 | 88.74 | 1077 / 857 |
+| grouped | 73.49 | 88.81 | 1074 / 856 |
+| parent | 73.11 | 88.57 | 1075 / 857 |
+
+All four legs returned 1952 tokens each. Both grouped runs beat both
+parent runs (+0.72% mean wall, +0.19% summed decode). All 32 grouped
+and 32 parent replies matched the saved C4 AR text for these prompts.
+This does not establish equality for verification beyond eight rows.
+All timing processes passed host preflight.
+
+Keep on the development branch for the fixed-work savings, unchanged
+selection order, and pooled gain. Accept the observed adaptive C4 wall
+loss of 2.2% and C8 summed decode loss of 3.3% there. Two repeats with
+different histories do not resolve small gains. No production promotion,
+quality loss or tolerance change. The target still dominates C8 time.
+
+Policy CPU test, format and all 3465 kernel budgets passed. MTP GPU
+ops checked padded 3- and 8-row inputs and single rows against CPU
+ordering including ties, nonfinite values, repeated graph launches and
+buffer guards. GPU sampling including DFlash passed. Functional batch
+at context 65536 passed on c03, fng, q4, q27 (53.712, 41.404, 25.995,
+47.554 s). Solo greedy merge-sort at 96 tokens equaled AR on each
+(289, 289, 310, 307 bytes).

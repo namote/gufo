@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## Batched draft candidates, December 12, 2026
+
+Kept for development. Batch adjacent candidate rows in the shared
+radix reduction and reuse the verification ID buffers. Eight eligible
+prefix heads now require three sorting launches and one download.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--batched-top-candidates-for-draft-heads).
+
 ## Greedy probe cost, December 12, 2026
 
 Rejected skipping a widening probe based on prefix acceptance and

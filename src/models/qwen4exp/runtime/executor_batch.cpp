@@ -1086,53 +1086,43 @@ struct Executor::MtpHeadPass {
   bool sample() {
     if (!active)
       return true;
-    for (std::uint32_t i = 0; i < n; ++i) {
-      if (!items[i].session->CheckCancellation(nullptr))
+    const auto stride = mixed || !subset_rows ? vocab : kSmall;
+    for (std::uint32_t i = 0; i < n;) {
+      if (!items[i].session->CheckCancellation(nullptr)) {
+        ++i;
         continue;
+      }
+      // Reduce consecutive slots with the same vocabulary and result
+      // layout together. Each request keeps its own draft ID mapping.
       const auto rows = rows_of(i);
-      const std::int32_t* table =
-          slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
-      const auto count = std::min<std::size_t>(rows, kMtpCandidates);
-      if (items[i].output.candidates == nullptr) {
-        // Reduce consecutive token-only rows together, ignoring head
-        // padding. Each request still owns its draft ID mapping.
-        const auto stride = mixed || !subset_rows ? vocab : kSmall;
-        auto end = i + 1;
-        while (end < n && !items[end].output.candidates &&
-               rows_of(end) == rows && slot[end] == slot[end - 1] + 1 &&
-               items[end].session->CheckCancellation(nullptr))
-          ++end;
+      const bool top = items[i].output.candidates != nullptr;
+      auto end = i + 1;
+      while (end < n && (items[end].output.candidates != nullptr) == top &&
+             rows_of(end) == rows && slot[end] == slot[end - 1] + 1 &&
+             items[end].session->CheckCancellation(nullptr))
+        ++end;
+      if (top)
+        MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids, rows,
+                         e.stream_, end - i, stride);
+      else
         Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, end - i, rows,
                e.stream_, stride);
-        for (auto j = i; j < end; ++j)
-          if (slot[j] < subset_rows)
-            RemapDraftIds(
-                reinterpret_cast<std::uint32_t*>(s_.mtp_token + (j - i)), 1,
-                static_cast<std::uint32_t>(prefix),
-                items[j].session->mtp_.draft_ids, kMtpDraftExtraRows,
-                e.stream_);
-        if (!Check(hipMemcpyAsync(e.mtp_token_host_ + i, s_.mtp_token,
-                                  (end - i) * sizeof(std::int32_t),
-                                  hipMemcpyDeviceToHost, e.stream_),
-                   error))
-          return false;
-        i = end - 1;
-        continue;
-      }
-      MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
-                       s_.mtp_scores, rows, e.stream_);
-      if (table != nullptr)
-        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
-                      static_cast<std::uint32_t>(prefix), table,
-                      kMtpDraftExtraRows, e.stream_);
-      if (!Check(hipMemcpyAsync(e.batch_candidates_host_ + i, s_.mtp_ids,
-                                offsetof(MtpCandidateLogits, logits) +
-                                    count * sizeof(float),
+      auto* ids =
+          top ? s_.mtp_ids : reinterpret_cast<std::uint32_t*>(s_.mtp_token);
+      const auto pitch = top ? kMtpCandidateStride : 1;
+      const auto count = top ? std::min<std::size_t>(rows, kMtpCandidates) : 1;
+      for (auto j = i; j < end; ++j)
+        if (slot[j] < subset_rows)
+          RemapDraftIds(
+              ids + (j - i) * pitch, count, static_cast<std::uint32_t>(prefix),
+              items[j].session->mtp_.draft_ids, kMtpDraftExtraRows, e.stream_);
+      void* host = top ? static_cast<void*>(e.batch_candidates_host_ + i)
+                       : static_cast<void*>(e.mtp_token_host_ + i);
+      if (!Check(hipMemcpyAsync(host, ids, (end - i) * pitch * sizeof(*ids),
                                 hipMemcpyDeviceToHost, e.stream_),
-                 error)) {
+                 error))
         return false;
-      }
-      e.batch_candidates_host_[i].size = count;
+      i = end;
     }
     return true;
   }
@@ -1428,8 +1418,15 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
           items[i].output.candidates
               ? static_cast<std::int32_t>(batch_candidates_host_[i].ids[0])
               : mtp_token_host_[i];
-    if (items[i].output.candidates != nullptr)
-      *items[i].output.candidates = batch_candidates_host_[i];
+    if (items[i].output.candidates != nullptr) {
+      const auto& selected = batch_candidates_host_[i];
+      auto& result = *items[i].output.candidates;
+      result.size = std::min<std::size_t>(
+          kMtpCandidates,
+          slot[i] < subset_rows ? kSmall : config().GenerationVocabSize());
+      std::copy_n(selected.ids.begin(), result.size, result.ids.begin());
+      std::copy_n(selected.logits.begin(), result.size, result.logits.begin());
+    }
   }
   return true;
 }
