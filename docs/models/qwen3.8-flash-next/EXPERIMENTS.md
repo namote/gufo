@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next experiments
 
+## EXL3 routed workgroups, December 12, 2026
+
+Rejected doubling waves per routed EXL3 block. Sharing activations across
+more output tiles reduced staging work but gave no clear serving gain.
+Keep four waves.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--eight-waves-per-exl3-routed-workgroup).
+
 ## Batched draft candidates, December 12, 2026
 
 Kept for development. Batch adjacent candidate rows in the shared

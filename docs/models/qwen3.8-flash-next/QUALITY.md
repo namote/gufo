@@ -1,5 +1,12 @@
 # Qwen3.8 Flash-Next quality
 
+## EXL3 routed workgroups, December 12, 2026
+
+The eight-wave trial passed the routed CPU references. All 136 AR
+responses across both builds and eight candidate solo MTP replies matched
+solo AR. Adaptive C8 matched 19/32 versus 18/32 on the parent.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--eight-waves-per-exl3-routed-workgroup).
+
 ## Batched draft candidates, December 12, 2026
 
 Single and padded multi-row GPU selection matched CPU ordering.

@@ -11858,3 +11858,119 @@ buffer guards. GPU sampling including DFlash passed. Functional batch
 at context 65536 passed on c03, fng, q4, q27 (53.712, 41.404, 25.995,
 47.554 s). Solo greedy merge-sort at 96 tokens equaled AR on each
 (289, 289, 310, 307 bytes).
+
+## 2026-12-12 — Eight waves per EXL3 routed workgroup
+
+gfx1151, pinned ROCm 10.1. Parent 75f406964 (22cb2213), installed
+105bf1dd. Shared routed GEMV already reuses each decoded weight across
+live expert rows. Packing eight waves instead of four halves activation
+staging and block counts on aligned widths (40 gate/up tiles use 5
+blocks instead of 10). Same wave arithmetic, 5/8 KiB LDS, route grid
+and tail masking. No additional launch, shape dispatch or model rule.
+
+Standalone means in µs, gate+up/down, rows/slots per expert tile.
+Ten slots per row, 2560→640→2560, rotating banks, scaled down with zero
+exponents, two reversed passes of 120 iterations. Set zero agreed with
+the four-wave control. Raw logs in build/scale-4671 named for each series.
+
+* routescreen K5 shares gate/up storage. Columns A–D use four waves,
+  then LDS-only barriers, lane XOR via DPP, then both.
+* waves K5 uses separate banks. A–D use four, eight, two, then eight
+  waves with 16 KiB multirow staging.
+* waves4 K4 matches c03 routed rates. Same columns as waves except C
+  uses eight waves with both instruction changes.
+
+| series rows/slots | A | B | C | D |
+|---|---:|---:|---:|---:|
+| routescreen 1/1 | 53.5/52.9 | 53.0/52.7 | 53.2/52.9 | 53.6/52.8 |
+| routescreen 4/1 | 311.2/177.8 | 310.9/176.9 | 310.7/176.8 | 310.4/176.6 |
+| routescreen 8/2 | 317.4/179.3 | 316.4/179.0 | 315.3/179.1 | 316.2/179.4 |
+| routescreen 16/2 | 697.8/348.3 | 699.1/347.1 | 694.7/347.9 | 694.8/347.5 |
+| routescreen 32/4 | 706.7/368.7 | 706.6/368.0 | 705.8/369.0 | 707.6/368.6 |
+| waves 1/1 | 100.5/52.9 | 96.6/50.4 | 100.7/52.0 | 96.3/50.2 |
+| waves 4/1 | 383.7/177.4 | 374.4/177.5 | 364.3/176.8 | 363.8/177.1 |
+| waves 8/1 | 707.8/339.7 | 702.0/338.4 | 703.0/340.7 | 707.6/338.4 |
+| waves 8/2 | 383.2/179.4 | 366.4/179.0 | 375.4/183.0 | 368.4/178.9 |
+| waves 16/2 | 713.0/348.3 | 708.9/347.7 | 717.5/353.4 | 711.5/347.6 |
+| waves 32/4 | 723.1/368.3 | 728.5/369.8 | 747.3/388.6 | 728.2/369.7 |
+| waves 64/8 | 766.2/470.0 | 765.4/462.5 | 845.7/556.3 | 760.2/459.6 |
+| waves4 1/1 | 74.1/39.7 | 74.7/39.1 | 74.5/39.1 | 74.8/39.0 |
+| waves4 2/1 | 175.1/79.6 | 177.5/77.8 | 179.5/77.6 | 180.7/77.6 |
+| waves4 4/1 | 298.3/145.5 | 289.1/144.3 | 288.8/143.2 | 289.3/144.1 |
+| waves4 4/2 | 186.0/78.5 | 179.1/83.3 | 178.9/82.6 | 179.2/82.7 |
+| waves4 8/1 | 551.6/283.7 | 552.8/282.9 | 552.8/281.6 | 553.4/282.4 |
+| waves4 8/2 | 308.1/147.2 | 292.6/147.8 | 293.1/146.2 | 290.7/147.0 |
+| waves4 16/2 | 562.6/289.4 | 564.7/291.0 | 565.5/289.7 | 563.9/290.9 |
+| waves4 32/4 | 580.8/316.0 | 584.9/320.3 | 582.5/320.6 | 583.3/320.1 |
+| waves4 64/8 | 685.0/439.3 | 656.9/433.1 | 653.2/430.0 | 657.1/431.2 |
+
+Two waves lost on shared tiles. Larger staging and instruction changes
+gave inconsistent savings. Take plain eight waves to model tests. K4
+8/2 gate+up counts 65.536 MB of trellis in 292.6 µs, 224 GB/s (93% of
+240 GB/s nominal, including potential cache reuse). K4 4/2 down lost
+6.1% and 32/4 slowed in both directions.
+
+Candidate 62a376c2. Restored c03 sampled MTP, depth 0, context 262144,
+widths 2–8 averaged over per-width warmed medians, ms before/after
+(rt-audit-c03-*). Width 1 shown separately.
+
+| clients | proposal | target | total | width 1 total |
+|---:|---:|---:|---:|---:|
+| 2 | 9.840/9.900 | 78.533/78.354 | 89.736/89.616 | 42.159/41.971 |
+| 4 | 17.372/17.386 | 123.898/123.917 | 143.091/143.116 | 54.253/53.887 |
+| 6 | 24.380/24.455 | 165.703/164.380 | 192.370/191.128 | 62.157/62.142 |
+| 8 | 31.603/31.738 | 201.765/200.381 | 236.135/234.876 | 72.913/72.860 |
+
+Adaptive MTP, seven drafts, greedy, two synchronized groups per width
+(offsets 0 and 3), 128 tokens, no prompt cache. Preflight before each
+server. Installed, parent, candidate, candidate, parent (c03-r1…r5).
+
+| pack | clients | wall prod | wall before | wall after | vs before | vs prod | decode prod / before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c03 | 1 | 41.69 | 40.88 / 40.90 | 40.96 / 39.63 | -1.5% | -3.3% | 48.16 / 47.80 / 46.72 |
+| c03 | 2 | 55.62 | 50.12 / 50.93 | 51.00 / 50.51 | +0.5% | -8.7% | 70.22 / 64.33 / 63.87 |
+| c03 | 4 | 79.23 | 74.38 / 73.39 | 73.78 / 72.70 | -0.9% | -7.6% | 95.56 / 89.52 / 92.68 |
+| c03 | 6 | 84.79 | 79.02 / 77.52 | 77.41 / 78.21 | -0.6% | -8.2% | 100.02 / 101.87 / 102.08 |
+| c03 | 8 | 93.09 | 85.60 / 84.93 | 85.49 / 86.27 | +0.7% | -7.7% | 118.20 / 115.25 / 114.95 |
+
+Pooled C2–8 wall 82.473 / 75.880 / 75.860 tok/s. Proposed/accepted
+3217/2324, 7591/5022, 7672/5068. Candidate is 8.0% below installed.
+Different draft histories and the spread between repeats preclude
+claiming a serving gain from the 0.69% lower restored C8 target time.
+
+Policy replay, format (1223 files), 3465 kernel budgets and GPU
+invariance passed (max reported relative L2 2.385e-7). c03 batch at
+context 65536 passed in 53.56 s. Solo greedy merge-sort matched AR
+at 96 tokens (289 bytes).
+The full EXL3 MoE kernel suite passed, including routed CPU references,
+fractional rate, partial groups, wide replay and concentrated routing.
+
+Greedy AR control, same settings with speculation off, same two groups
+except the solo sweep (each of eight prompts sequentially). Preflight
+passed. Cells are wall / summed decode tok/s (c03-ra1…ra4).
+
+| requests | parent | candidate | candidate | parent |
+|---|---:|---:|---:|---:|
+| solo sweep | 31.545/33.133 | 31.563/33.153 | 31.545/33.131 | 31.529/33.105 |
+| 1 | 32.012/33.184 | 32.007/33.180 | 32.005/33.175 | 31.970/33.139 |
+| 4 | 57.624/64.946 | 57.650/64.929 | 57.521/65.027 | 57.518/64.973 |
+| 8 | 75.076/88.031 | 75.386/87.832 | 75.008/87.869 | 74.856/87.926 |
+
+All 136 AR replies agreed with candidate solo AR. Candidate solo MTP
+also agreed 8/8 (c03-rtsp). Adaptive MTP exact text matches against
+that same reference, counting repeated prompts separately:
+
+| build | C1 | C2 | C4 | C6 | C8 |
+|---|---:|---:|---:|---:|---:|
+| installed | 1/2 | 2/4 | 5/8 | 7/12 | 10/16 |
+| parent | 4/4 | 8/8 | 9/16 | 12/24 | 18/32 |
+| candidate | 4/4 | 7/8 | 8/16 | 9/24 | 19/32 |
+
+The C2 miss listed the same five primes and differed in the explanation.
+Match counts measure reproducibility only. Client count does not give
+the total verification rows. These requests do not isolate a particular
+rounding operation or show a quality change.
+
+Reject eight waves. AR C8 wall rose 0.31% with overlapping runs and
+summed decode fell 0.15%. Adaptive C1 and C4 losses of 1.5% and 0.9%
+had no pooled gain to offset them. Retain four waves and all thresholds.

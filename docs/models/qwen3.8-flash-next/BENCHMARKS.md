@@ -1,5 +1,11 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## EXL3 routed workgroups, December 12, 2026
+
+Eight waves reduced restored C8 target time by 0.69%. Adaptive C2–8
+throughput was 75.86 tok/s versus 75.88 on the parent and 82.47 installed.
+[Measurement details](../../GFX1151-KNOWHOW.md#2026-12-12--eight-waves-per-exl3-routed-workgroup).
+
 ## Batched draft candidates, December 12, 2026
 
 EXL3 c03 sampled proposal time fell 0.81–2.56% on restored histories.
