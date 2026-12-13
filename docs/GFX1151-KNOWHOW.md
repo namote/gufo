@@ -12958,3 +12958,465 @@ Five sanitizer targets, fourteen CPU targets, 31 contention cases
 Only c03 took the new final-row path in the four main histories,
 so the other measurements above use `52c7ed0f`. No two-worker
 speedup assumed.
+
+### 2026-12-14 — Short prefill scratch and retry decisions
+
+Baseline `41346a7ed` (`4265b71d`), installed `105bf1dd`, pinned
+gfx1151 release `d57e49dd`. Same workspace and controls as above.
+Two independent paths in one pass. The short traces never mapped
+wide buffers. The concurrency comparison counts allocations, processed
+tokens and output hashes.
+
+**Short prefills**
+
+Do not map scratch to save at most one pass on an otherwise idle
+multi-session server when the remaining prompt fits in two resident
+passes. Compare the original uncached suffix with the runner's resident
+chunk and final-pass capacity, including first-pass alignment loss.
+On these runners that is 4,096 plus 4,224 rows from an aligned start.
+Keep the original wide budget through a longer prefill, including
+checkpoint planning and lookahead. No memory kept between requests.
+A cached capability record replaced seven descriptor reads. No changes
+to single-session limits or work beside runnable peers.
+
+The scheduler test failed on a short cold prompt before the change.
+Both cold and cached suffixes now take two resident steps. Two wide
+steps stay wide on the long control. Budget boundaries tested from
+aligned and unaligned starts. `2416b9c4` built with this change alone.
+
+**Tied live frontiers**
+
+After identical replies on two slots the lower slot ID won the next
+continuation. Only the second slot had observed the repeated turn.
+Depending on selection the next stable point could be skipped inside
+the disk step. Use the decision from any idle live match of that length.
+The index has already checked input identity and tokens. Continue the
+selected slot, copying no state between slots.
+
+The CPU control restored 184 tokens from disk with a step of one.
+With a step of 128 it refused the point 88 tokens after the preceding
+write. After the change it kept the point on the selected slot.
+Retry restored 184/191 rows in memory, values checked. A shorter
+sibling at 93 instead of 97 still did not cause a capture.
+
+On c03 conversation zero, the two copies of turn six both reached
+2,791 after 16 generated tokens. In `4265b71d` only the second
+attempt at turn seven captured 2,864. The first attempt returned
+65 tokens and the retry 73, both from 2,791. In `d57e49dd` the first
+attempt captured 2,864 and the retry took it. The first run changed
+one of 48 texts and one reuse length, on separate requests. Prefill
+8,593→8,520 over 48. The retry went from 80 tokens to 7 and 332→102 ms.
+
+**Matched long and shared requests**
+
+Installed first, then the candidate on c03. Of the 59 calls in
+`long-context` and `cache-concurrency`, all 51 concurrency outputs
+agreed. Two long cancellation hashes differed in reasoning length
+(452→323 characters). The requested JSON in both was the correct
+`LANTERN`. The previous build and candidate
+matched across all 12 c03 suites. Each of the 19 mid-size
+4,225–8,320 token prefills in the shared test ran in resident chunks
+of at most 4,096. The long runs still used two wide allocations.
+
+| c03 | Installed | `4265b71d` | `d57e49dd` |
+| --- | --- | --- | --- |
+| Long context, seconds | 164.28 | 158.33 | 158.62 |
+| Long prefill tokens | 197,075 | 196,963 | 196,963 |
+| Concurrency, seconds | 177.20 | 165.50 | 132.77 |
+| Maps and total ms on concurrency | 22 / 26,544 | 20 / 31,954 | 0 / 0 |
+| Concurrency prefill tokens | 167,431 | 151,167 | 152,483 |
+| Identical, mean TTFT ms | 5,119 | 6,823 | 4,360 |
+| Fanout, mean TTFT ms | 5,157 | 5,597 | 4,479 |
+| Long tasks, mean TTFT ms | 9,529 | 10,316 | 10,283 |
+| Long tasks, first TTFT ms | 5,548 | 7,816 | 9,550 |
+
+Wall −25.1% from installed in concurrency. A 5,432-token history
+turn reused 0→5,408 and reached its first token at 9,712→231 ms.
+A cancelled leader left three requests to prefill 5,429/5,429/21
+on installed, 21/1/1 on the previous build and 1,333/21/21 on
+the candidate. Mean wall 15,325→5,209→4,167 ms. After the 98K
+cancellation first resume prefilled 107→27 and TTFT 941→199 ms.
+
+On long tasks the first prompt processed 6,858 tokens in all cases.
+The 5,408 shared point stayed. The resident schedule stepped on
+4,096/5,408/6,144/6,848/6,858 and waited through two rounds of
+three peers. The first prompt spent 5,538→5,399 ms in prefill,
+but TTFT rose by 4,002 ms. The other three reached their answers
+in 10,380–11,104→10,495–10,571 ms TTFT. Separate scheduling check
+passed. The short answer `4` was visible at 12,032 of 24,932 after
+arrival at 6,016.
+
+q4 and fng comparisons from `52c7ed0f`. q4 long 19.53→17.43 s,
+concurrency 54.63→56.11 s (+2.7%). Prefill of the 19 mid-size
+requests averaged 1,802→1,812 ms. Zero maps in concurrency, formerly
+20 for 1.57 s total. Long tasks first TTFT 2,205→3,386 ms,
+group mean 3,601→3,576. fng long 128.63→128.46 s, concurrency
+112.67→112.76 s, mean long tasks 8,961→9,176 ms. Same tokens
+and outputs in all 12 fng suites. No maps in either run.
+
+| Profile | Checks | Drafts accepted / proposed | Text, thinking, legacy cancellation reused | TTFT ms | On restart | Restart TTFT ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| c03 | 12/12 | 363/503 | 172 / 672 / 668 | 101 / 142 / 166 | same | 136 / 176 / 201 |
+| fng | 12/12 | 392/497 | 172 / 672 / 668 | 109 / 174 / 153 | 186 / 672 / 668 | 34 / 183 / 210 |
+| q4 | 13/13 | 1,550/2,401 | 184 / 536 / 568 | 110 / 113 / 85 | 184 / 532 / 560 | 90 / 101 / 118 |
+| q27 | 13/13 | 1,238/1,997 | 173 / 677 / 677 | 301 / 390 / 391 | 186 / 672 / 670 | 73 / 270 / 289 |
+
+No staging or queue-cap refusal. q27 structured DFlash2 resumed
+326/347 twice, 394/274 ms TTFT, 112/5 ms queue. All q27 outputs
+and token counts agreed with `52c7ed0f`. Long and concurrency
+91.53→91.18 and 288.52→287.85 s. In long tasks the first prompt's
+TTFT fell from 22.44 to 16.85 s, the first follower rose from
+16.90 to 23.99 s. All followers restored 5,409 from disk, first
+restore 145→833 ms. q27 has no optional wide scratch.
+
+The ten largest fng jobs read 10.60/16.73 GB, 71.16 s transfer
+wait. Total for 97 jobs 104.20 s transfer, 26.98 s filesystem.
+Thirteen optional holds declined (12 arena, one duplicate at 5,428,
+already queued and later published under ID 95052). Before cancellation
+24 of 59 jobs had zero transfer wait. They spent 8.22 s on files vs
+99.73 s waiting for transfers over all 59. On c03 106 jobs,
+67.73 s transfer, 29.20 s filesystem.
+The ten largest read 9.07/16.73 GB and waited 29.31 s. Before
+cancellation 37 of 77 had zero transfer wait and 9.11 s filesystem.
+
+Eight independent array questions, solo and width eight on c03.
+16/16 correct, equal in every pair. Of 51,841 input tokens the two
+runs prefilled 7,177/397. Drafts 404/442 and 327/335.
+
+On fng also 16/16 correct, eight equal pairs. Prefill solo 7,441,
+at width eight zero. Drafts 413/461 and 321/328.
+
+**q4 short words**
+
+The four-client batch suite passed, including cancellation, but
+literal instruction following was weak. On `4ed09878`, `52c7ed0f`
+and `d57e49dd` all eight serial output hashes agreed, 2/8 literal.
+Same five of 28 concurrent answers literal every time. The others
+were refusals. Same text and finish as serial on 19/28, 21/28,
+20/28. The latter two builds differed on 11 concurrent outputs,
+four switching stop vs length. No cache hits, 32–35 input tokens.
+
+Isolated the same eight requests with temperature zero, seed 42,
+no cache hits, four sessions. Checked actual HTTP hashes, loaded modes
+and draft counts, with the eight short integer arrays scored separately.
+One run each, tokens divided by client elapsed time.
+
+| Decode | Word solo / group tok/s | Same text and stop as serial in group | Integer solo / group tok/s | Drafts accepted/proposed on words, then integers, solo and group |
+| --- | --- | --- | --- | --- |
+| AR | 40.1 / 66.8 | 16/16 | 52.9 / 106.8 | 0 |
+| MTP limit one | 43.8 / 75.3 | 16/16 | 69.3 / 136.6 | 35/63, 92/152, 219/225, 214/218 |
+| MTP limit seven | 43.0 / 79.7 | 12/16 | 95.0 / 152.4 | 40/104, 105/199, 298/419, 277/333 |
+
+All 16 solo outputs agreed between modes. Every mode scored 2/8
+words solo and 4/16 together. The four changes at seven drafts were
+refusals, one also changing stop to length. Physical width four on
+all AR groups and on 12 of 16 words for each MTP mode, three on
+the rest. This does not measure packed verification rows. All integer
+groups reached width four. Same answers in all six integer runs,
+7/8 correct. Reversing the array left its final 10 at the end.
+One draft cost 10.4% group and 27.1% solo throughput vs seven on
+integers, with no gain in either score. Keep the default.
+
+The two longer fng cache checks passed again, 102.50 and 70.68 s
+vs 102.56 and 70.38 s on `52c7ed0f`, identical outputs and prefill.
+On the 24-request trace vs the retained installed first run, mean TTFT
+3,094→1,538 ms and wall 5,941→4,232. Prefilled 112,360→58,432.
+Six cross-build outputs equal. All 16 retries served without prefill,
+9→16 from memory and mean TTFT 130→26 ms. MTP 1,653/2,463→1,638/2,370.
+
+Two orders on the short fixed histories, all 96 prompt counts and
+body hashes matched on each profile. fng mean TTFT 238→224 ms,
+new turns 408→415, retries 69→34 (−50.9%), wall 1,237→1,216
+(−1.7%). Memory retries 34→48, full retries 32→35. Same text
+48/48 on each side, 44→46 of 48 stable between runs. Prefilled
+15,338→15,618, generated 5,032→4,920, decode 53.17→52.13 tok/s.
+On (0,7), (1,2), (2,3) the frozen prior answer matched the installed
+frontier. The candidate restored from disk. (0,7) prefilled 21→198
+then 21→69, TTFT 161→948 then 135→243 ms. In the first case
+536 ms reading files. On (2,7) both sides fed 21 tokens but generated
+26→52. These runtime differences include output variation.
+
+For c03 the same two orders gave 346→324 ms mean TTFT,
+new 508→503, retries 184→145 (−21.4%), wall 1,331→1,249
+(−6.2%). All 48 retries reused a prefix and matched on both builds.
+All 48 calls stable between runs, 35→47 memory retries. Prefilled
+17,440→17,040, generated 4,752→4,780, decode 50.51→54.14 tok/s.
+Four repeated TTFT flags, nine wall flags. Largest TTFT loss on
+(2,1) was live→disk, prefilling 27→90, +235 ms. Two retries took
+live instead of rewind at (1,1) and (0,6), +33 and +25 ms. On
+(0,7) the reverse run also hit 2,864, prefilled seven and generated
+the same 73 tokens, TTFT 103 ms.
+
+CPU cache, scheduler and HTTP tests passed, including ASan, UBSan
+and leak checks. GCC 16.2 failed to compile the extended HTTP sanitizer
+target. Including `ngram_rows.hpp` alone reproduced the constant
+expression error at `kernel_registry.hpp` with UBSan. ASan alone
+compiled the header. Clang 22 passed the HTTP sanitizer run. Cache
+and scheduler used GCC throughout. Seventeen contention and retry
+cases ×10 passed. Code objects 86/86, kernel symbols 6,829/6,829
+identical to `e1918a6e`. No changes to model math or tolerances.
+
+**One admission interval left**
+
+At a non-grid checkpoint, finish a suffix that fits both one resident
+pass and one admission interval. Keep the same checkpoint stops, active
+decode limit and short-peer bounds. A test with an unaligned live prefix
+eight tokens before the grid and a second long prefill failed on
+`d57e49dd`. A 2,048-token suffix now takes one pass. One more token
+still splits at eight. Both trajectories checked.
+
+Candidate `19285ce3` followed by installed c03. Relative to
+`d57e49dd`, 12/12 again, 94 timed requests with the same outputs,
+363/503 drafts. Long 159.56 s, same 196,963 prefill. The two maps
+cost 1,157/1,071 ms vs 444/530. Concurrency 132.77→130.45 s,
+152,483 prefill. The grid stop at 6,144 went away. Long-task TTFT
+first 9,550→6,818 ms, group 10,283→9,298. Peer queue +486 ms,
+then TTFT 10,495–10,571→10,093–10,167. Before the last ten tokens
+the first request still waited for three newly admitted suffixes to
+process 512 tokens each.
+
+Eight TTFT flags. One of the 2,929-token cold controls spent
+265 ms more on its snapshot, TTFT +266 ms. In the unrelated group
+one request gained 1.38 s, two lost 0.53 s. Group TTFT
+9,619→9,553, wall 9,826→9,955. Cancellation hits unchanged, TTFT
+102/142/149 ms and 134/181/198 after restart. No staging refusal.
+Of 108 writes, 38 of 79 before cancellation waited zero on transfers
+and spent 13.10 s on files against 84.58 s transfer wait overall
+before cancellation. All writes 89.82 s transfer, 26.78 s files.
+
+In the reverse order, installed took 165.38/182.07 s on long context
+and concurrency. Its 21 concurrency maps cost 26.41 s, maximum 4.50 s.
+It failed all three long-task reuse checks. Checkpoint 111733 still
+pending after 5,347.7 ms against the 5,347.36 ms cost bound. Publication
+logged the next second. All three reprocessed 6,919 against an upper
+bound of 1,593. Candidate took 5,408 each from memory and only needed
+1,511. Group prefill 27,615→11,391. First TTFT 6,657→6,818 ms,
+others 20,458–28,592→10,093–10,167. All 51 concurrency hashes
+matched. Mean TTFT 6,151→4,469, client wall 6,325→4,632 ms.
+Two unrelated calls took 758 ms more to first token. One cancelled
+leader follower needed 21→1,333 tokens, group mean server wall
+7,517→4,148 ms. Long cancellation resume 926→201 ms, same two
+reasoning changes as before.
+
+**q4 control**
+
+Use the previous compatible q4 control `1700ab736` (`605e7f68`).
+Four sessions, 65,536 context and MTP limit seven on both.
+Batch, long context and concurrency 26.44/18.78/59.27 s vs
+24.49/17.53/54.51 on `19285ce3`. Concurrency maps 20 costing
+1.58 s vs zero. Only the uncached fanout length probe changed
+among 51 concurrency answers, `fanout`→`Z` for user input `Z`.
+Two long cancellations gave the same correct JSON with different
+reasoning. Identical group TTFT 1,960→2,111 ms, including 110 ms
+snapshot vs 3 on one follower. Long tasks first 2,321→2,216 ms,
+mean 3,703→3,357. The first follower took 4,469→4,152 ms vs
+2,498 on `d57e49dd`. The three followers reused 5,420 each.
+With in-pass capture, the leader finished at 6,870 directly from
+5,420. After cancelling a leader the group prefilled 23→1,387
+tokens, mean server wall 1,787→1,649 ms.
+
+13/13, 1,545/2,418 drafts. Cancellations hit 184/536/568,
+60/80/77 ms, on restart 184/532/600, 93/101/42 ms. Restart of
+the last one had needed 40 prefill tokens on `d57e49dd`, now zero.
+No staging refusals. All 59 timed outputs in long context and
+concurrency matched `d57e49dd`. Of 28 concurrent short-word replies
+ten changed between those runs, two also in finish. Again 2/8 solo,
+5/28 in groups, 22/28 equal to serial. The older control got 3/8
+solo, 10/28 together, 28/28 matched serial. Only one of its eight
+solo output hashes agreed with `19285ce3`. No cache hits.
+
+**fng installed control**
+
+Installed failed two identical and three long shared requests.
+A single 5,428-token live hit released all three identical waiters.
+Two then repeated all 5,428 tokens. Three other waiters hit the
+3,324 ms bound before publication of 145466 and repeated 6,919 each.
+`19285ce3` restored 5,420/5,408 for each, leaving 8/1,511.
+
+Long context 131.13→128.94 s. On first resume, 98,388 disk→98,480
+memory, 119→27 prefilled, TTFT 2,016→207 ms. Second resume full
+on both, 59→63 ms. Both answers correct, reasoning 314→250 characters.
+Concurrency 137.93→110.12 s, prefilled 187,562→152,474, all 51
+output hashes matched. Mean TTFT 4,726→3,782 ms, wall 4,867→3,927.
+First in long tasks 4,654→5,814, group 15,153→8,124. The first
+in fanout also lost 543 ms. Group mean 3,855→3,705 ms.
+
+Against `d57e49dd`, all 12 suites matched in output and work.
+Long tasks first 8,356→5,814 ms. Three newly admitted peers still
+took 512 each before the first prompt's last ten tokens. Eight TTFT
+flags including two deliberately interrupted thinking requests
+(+376 and +286 ms). Three resumes 112/167/156 ms, after restart
+35/188/206, same hit lengths as above. 391/496 MTP. No staging
+or queue refusal. Nine optional holds declined, seven for space and
+two unqueued. Of 104 publications 73 before cancellation spent
+101.86 s waiting on transfers. The 32 without transfer waits spent
+7.37 s on files. All jobs 106.36 s transfer and 22.92 s files.
+
+**Finish the short tail ahead of larger arrivals**
+
+On `f193761b`, when the previous request was alone in the prefill
+queue, its remaining work can go before a group of new arrivals.
+Require a resident pass within both the short-priority and active
+decode budgets. Keep the queue order with a runnable decoder, older
+waiters, a previous extended lone step or any small arrival. No change
+to capture waits or the priority limit. Select once per iteration.
+The first draft changed insertion order at admission. A larger
+arrival hid a subsequent small one. Rejected in review. Selecting
+after the group arrives added 21 runtime lines net over `19285ce3`.
+That simpler version lost the first request over a second to three
+512-token steps. The CPU test failed there and passed with all five
+orders checked, including a one-token arrival.
+
+fng 12/12, 390/496 drafts. Long context 128.06 s, first resume
+98,480 from memory, 215 ms, next 98,507 in 63 ms. Concurrency
+110.21 s vs 110.12 on `19285ce3`. Same prefill and output hashes
+in concurrency. Mean TTFT 3,782→3,711 ms, wall 3,927→3,870.
+Long tasks first 5,814→4,349, below installed 4,654. Three followers
+8,884/8,862/8,935→8,627/6,904/8,584. One short fanout first
+3,385→3,920 from installed, group 3,855→3,691. Short shared group
+4,360→4,618. Text and tools 172/672/668 in 115/173/157 ms then
+186/672/711 in 38/185/56 after restart. The last had reused 668
+in 206 ms before. No output changes from `19285ce3`. No staging
+or queue refusal. Eight optional holds declined. Of 102 writes,
+31 of 70 before cancellation had zero transfer waits, 7.49 s files
+vs 99.71 s transfer wait for all 70. Across the run, 103.57 s
+transfer wait and 25.80 s filesystem.
+
+c03 12/12, 363/504. Same outputs as `19285ce3`, long context
+158.69 s. Concurrency 130.17 s, TTFT 4,394 ms, client wall 4,552.
+Long tasks first 6,818→5,265, below both installed runs, group
+9,298→8,341. Short shared group 5,030 vs 4,882–4,894 installed.
+Two TTFT flags vs `19285ce3`, initial history +313 ms and restart
+disk spacing +57. The next two turns took 254/234 ms to first token
+vs 125/10,347 on the second installed run. Both had short suffixes
+to assemble, 22 and 24 instead of 22 and 5,432. Cancellation and
+restart hit 172/672/668 in 102/146/149 and 130/176/199 ms. No
+staging or queue refusal. Of 108 writes, 38 of 79 before cancellation
+had no transfer wait and spent 8.53 s on files. Total 85.21 s
+transfer wait and 20.08 on files.
+
+Short arrival check on c03 21.09→21.13 s vs `d57e49dd`, 48 timing
+measurements with no flags, same outputs. The short answer arrived
+after 4,463→4,448 ms, again at 12,032 of 24,932. Two drafts, none
+accepted. The short request still waits for the current pass.
+
+q4 first three suites as above, 24.64/17.83/54.12 s, passed with
+1,395/2,157 drafts. Same 59 timed outputs in long context and
+concurrency as `19285ce3`. Long tasks first 2,209 ms, group 3,350.
+One 24,684-token rewind took 372 ms vs 27, TTFT 422 vs 76. Both
+restored the same 653 MB in RAM, three tokens left. The next full
+replay took 29 ms to first token on both.
+
+Replayed the four-session cancellation history from `302e8cbe3`,
+batch then long context then cache. Same command, order and settings.
+Both 12/12. Pre-change `e1918a6e` then `f193761b`, 54.53→54.43 s
+summed suites. MTP 1,488/2,262→1,508/2,285. Text, thinking and legacy
+resumed 184/536/568 on both, TTFT 60/95/92→61/80/78 ms. On restart
+184/532/560→184/564/600 and 89/103/117→88/25/41 ms. Spacing stayed
+at 2,460 and 6,280, shared point 3,048. Writes 76→63, superseded
+12→8. No staging refusal. All eight solo short answers agreed across
+these runs and the three-suite candidate. Literal 2/8 solo and 5/28
+grouped. Equal to solo including finish on 18/28 in each cancellation
+run and 21/28 in the three-suite run.
+
+The same long replay took 26→394 ms to restore, TTFT 75→442 ms.
+In both slow cases the duplicate of the earlier 24,659-token prompt
+occupied slot four, then both continuations ran on slot two. Resident
+host memory rose 1,282–1,283 MiB on the rewind alone. With the
+duplicate on slot two, 0–1 MiB. Same point and output each time.
+
+**Finish a split within one interval**
+
+A 1,491-token prompt stopped for a checkpoint at 1,484. The
+scheduler treated this as an extended lone step. Three 512-token
+turns ran before its seven remaining tokens. In `dc6edbae` mark a
+lone step as extended only when the pre-step suffix could not fit
+one resident pass in an admission interval. Preserve the runner
+budget from planning through execution. Three runtime lines net.
+Before the change the split test failed at 2,048 tokens. Now an
+eight-token tail wins there and still yields at 2,049.
+
+Alternated q4 candidate, `e1918a6e`, candidate on the same four-session
+cancellation history. Every run 12/12, same spacing, no staging
+refusal. The two candidate replays restored 24,684 tokens in
+26.2/26.1 ms, 75/76 ms TTFT. In both, the duplicate and both
+continuations landed on the same slot. The control served 24,687
+from the queue, 26 ms restore, TTFT 28 ms. A fast run alone cannot
+exclude a separate cost when restoring to the original writer's slot.
+
+| q4 in order | Seconds | Drafts | Text, thinking and legacy TTFT ms | Restart ms | Writes / superseded |
+| --- | --- | --- | --- | --- | --- |
+| Candidate | 53.93 | 1,507/2,250 | 67/99/77 | 89/103/118 | 61/9 |
+| Control | 54.59 | 1,488/2,240 | 68/82/78 | 98/102/117 | 76/14 |
+| Candidate | 54.33 | 1,509/2,279 | 61/127/77 | 109/110/42 | 61/8 |
+
+Reuse 184/536/568 in all three. On restart 184/532/560 except for
+600 on the last legacy retry. Output changes confined to short words.
+Same 2/8 and 5/28 literal. Equal to serial including stop on
+15/28, 23/28 and 20/28. One cancelled thinking request took
+242→422 ms TTFT across identical candidate runs.
+
+fng 12/12, 390/496 drafts. All outputs again matched `f193761b`.
+Long context 128.46 s. First resume 206 ms, again 98,480 from RAM.
+Repeat 63 ms, all 98,507. Concurrency 109.56 s, all 51 outputs
+agreed with installed. Same work as the previous build. Mean TTFT
+3,653 ms, client wall 3,815. Short shared first 2,597→1,033 ms
+vs 2,333 installed. Followers 5,601/4,715/5,559→5,131/3,506/5,229,
+group 4,618→3,725 vs 4,360 installed. Long tasks first 4,363 ms,
+group 7,143. Three small arrivals with 26 tokens left went ahead of
+the first fanout request's last nine. First 3,385→3,924 ms from
+installed, group 3,855→3,702.
+
+Four TTFT flags vs `f193761b`. Two at +33/+15 ms. Two history
+continuations prefilled the same 22/24 with the same eight and 32
+n-gram disk reads, TTFT 260/240→697/675 ms. Installed 126/6,744.
+The NVMe sample at completion had 1.11→55.52 ms read await, so this
+pair is noisy. A snapshot in the identical batch cost 11→157 ms,
+group TTFT 6,117→3,666 vs installed.
+
+Cancellations hit 172/672/668, TTFT 118/154/155 ms. On restart
+full hits 186/709/711, 33/41/65 ms. Four optional holds declined,
+two for space, two unqueued. No staging or queue refusal. Of
+105 writes 33 of 75 before cancellation waited zero for transfers,
+8.98 s files vs 104.80 s transfer waits for the 75. All jobs
+108.81 s transfer and 22.71 s filesystem. Ten largest 10.60/16.73 GB
+read, 72.85 s transfer wait.
+
+c03 12/12, 362/499. Same timed outputs and work as `f193761b`.
+Long 158.71 s. One cold 98,476-token request took 76.46 s to
+first token vs 74.83–75.32 installed (+1.5–2.2%). Resume 200 ms
+and repeat 203 ms, each 98,468 memory and 27 prefilled. Concurrency
+129.48 s, all 51 outputs agreed with installed. Mean TTFT
+4,341 ms, client wall 4,499. Long tasks first 5,264 ms, group
+8,329. Short shared first 2,735→1,223, group 5,030→4,274. The
+first snapshot metric rose 9→550 ms with a peer's 512-token pass
+between first token and completion. Server wall fell 3,266→1,823.
+Three TTFT flags, one unrelated +309 ms and two spacing +187/+108.
+Group of four unrelated requests 9,821/9,409 ms mean TTFT on
+installed vs 9,643. History pair 253/232 vs installed 124–134
+and 9,712–10,347. First fanout 4,749 vs 4,538–4,798.
+
+Cancellations hit 172/672/668, TTFT 100/144/149 ms, same after
+restart in 130/175/199 ms. No staging or queue refusal. Of 106
+writes 39 of 81 before cancellation had zero transfer wait, 9.98 s
+files vs 79.18 s transfer wait over the 81. Total 82.16 s transfer
+wait and 22.85 s filesystem. Ten largest 9.07/16.73 GB read,
+43.77 s transfer wait.
+
+**Decision**
+
+Keep the resident passes, tied retry decision and bounded tail.
+Against installed `105bf1dd` the concurrency suite fell 20.6% on
+fng and 26.9–28.9% on c03. No lost shared prefixes in the nine
+long peers on either profile, 102/102 concurrency outputs matched.
+The matched small traces above keep the new retry decision.
+Accept the measured 2.0% short fng decode loss, 1.7% increase in
+new-turn TTFT, up to 2.2% on the cold c03 request and the individual
+timing losses above for the faster retries and group totals.
+The fanout leader and occasional q4 rewind remain targets. The weak
+q4 short-word score was already present in `e1918a6e`. No changes
+to logits, draft policy, numerical tolerances or test criteria.
+
+For `19285ce3`, `f193761b` and `dc6edbae`, CPU cache, scheduler
+and HTTP passed including sanitizers as above, format checked 1,223
+files, and the same 86 code objects and 6,829 symbols matched.

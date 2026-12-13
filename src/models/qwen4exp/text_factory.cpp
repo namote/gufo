@@ -213,6 +213,8 @@ public:
                 // A lone prompt step (nothing else prefilling, capturing or
                 // decoding) may take one wide pass while a session is free.
                 .lone_prefill_tokens = model_->WidePassStatus().rows,
+                .resident_prefill_chunk = model_->PrefillCapacity(),
+                .resident_prefill_through = model_->PrefillThroughCapacity(),
             },
         .persistence = persistence_,
     };

@@ -158,9 +158,9 @@ struct OutputPiece {
 
 struct ScheduledRequest {
   std::uint64_t id{0};
-  /// The last prefill step was a lone step (lone_prefill_tokens), which
-  /// need not end on the admission interval.
-  bool after_lone_step{false};
+  /// The last lone step had more work than fits in one resident pass
+  /// within the admission interval.
+  bool after_extended_prefill{false};
   std::string client_id{"anonymous"};
   std::vector<TextRunnerToken> prompt;
   std::shared_ptr<const TextPromptContext> prompt_context;
@@ -712,26 +712,7 @@ struct TextGenerationScheduler::Impl {
         scheduler_policy.stall_timeout.count() < 0) {
       throw std::invalid_argument("invalid text scheduler limits");
     }
-    incremental_prefill_supported =
-        runner_pool->runner().Descriptor().capabilities.incremental_prefill;
-    lone_prefill_tokens =
-        runner_pool->runner().Descriptor().capabilities.lone_prefill_tokens;
-    final_token_advance_required =
-        runner_pool->runner()
-            .Descriptor()
-            .capabilities.final_token_advance_required;
-    incremental_text_is_exact = runner_pool->runner()
-                                    .Descriptor()
-                                    .capabilities.incremental_text_is_exact;
-    multi_token_decode =
-        runner_pool->runner().Descriptor().capabilities.multi_token_decode;
-    batched_multi_token_decode = runner_pool->runner()
-                                     .Descriptor()
-                                     .capabilities.batched_multi_token_decode;
-    batched_multi_token_decode_max_width =
-        runner_pool->runner()
-            .Descriptor()
-            .capabilities.batched_multi_token_decode_max_width;
+    capabilities = runner_pool->runner().Descriptor().capabilities;
     device_lost_requests.reserve(runner_pool->capacity());
     PrepareStructuredOutput(runner_pool->runner());
     worker = std::jthread(
@@ -910,7 +891,7 @@ struct TextGenerationScheduler::Impl {
     const std::lock_guard<std::mutex> lock(sessions->mutex);
     for (std::size_t index = 0; index < states.size(); ++index) {
       auto& state = states[index];
-      state.speculative = multi_token_decode;
+      state.speculative = capabilities.multi_token_decode;
       const auto& request = sessions->requests[index];
       if (request == nullptr) {
         continue;
@@ -955,7 +936,7 @@ struct TextGenerationScheduler::Impl {
           request->inter_token_total.count() /
           static_cast<double>(request->inter_token_samples);
     }
-    if (!incremental_text_is_exact) {
+    if (!capabilities.incremental_text_is_exact) {
       request->result.text =
           runner_pool->runner().Decode(request->result.tokens);
     }
@@ -1165,7 +1146,7 @@ struct TextGenerationScheduler::Impl {
     auto piece = request->stop_filter.enabled()
                      ? request->stop_filter.Push(held)
                      : std::move(held);
-    if (incremental_text_is_exact)
+    if (capabilities.incremental_text_is_exact)
       request->result.text += piece;
     if (!piece.empty() && !PublishPiece(request, std::move(piece))) {
       CompleteFailure(request,
@@ -1655,7 +1636,7 @@ struct TextGenerationScheduler::Impl {
         request->result.cache_disk_hit =
             request->runner_request.cache_disk_hit();
         request->result.incremental_prefill_supported =
-            incremental_prefill_supported;
+            capabilities.incremental_prefill;
         if (request->readmitting) {
           // The cache fields above now describe the ON lease; queue time and
           // residency stay those of the first admission.
@@ -1758,6 +1739,11 @@ struct TextGenerationScheduler::Impl {
 
   using PrefillQueue = std::deque<std::shared_ptr<ScheduledRequest>>;
 
+  [[nodiscard]] bool FitsResidentPass(std::size_t tokens,
+                                      std::size_t limit) const {
+    return tokens <= limit && tokens <= capabilities.resident_prefill_through;
+  }
+
   [[nodiscard]] static std::size_t RemainingPrefill(
       const std::shared_ptr<ScheduledRequest>& request) {
     return request->runner_request.prompt_tokens() -
@@ -1788,14 +1774,30 @@ struct TextGenerationScheduler::Impl {
   // Round-robin order, except that a long front yields its turn to the peer
   // with the fewest tokens left at or under the priority limit (queue order
   // breaks ties) until that many tokens have bypassed it since its last turn.
-  // Both-short and both-long queues keep their round-robin turns.
+  // Short peers keep round-robin order except for the tail at admission.
   [[nodiscard]] PrefillQueue::iterator SelectPrefill(
-      PrefillQueue& prefilling) const {
+      PrefillQueue& prefilling, bool may_finish_tail) const {
     const std::size_t limit = scheduler_policy.short_prefill_priority_tokens;
     const auto front = prefilling.begin();
-    if (limit == 0 || short_priority_bypassed_tokens >= limit ||
-        ShortPrefill(*front))
+    if (limit == 0 || short_priority_bypassed_tokens >= limit)
       return front;
+    if (ShortPrefill(*front)) {
+      // A group of arrivals goes before the previous turn. Finish a
+      // bounded resident tail first only when all arrivals are larger
+      // than a decode-active chunk. Preserve older waiters and the
+      // first turn after an extended lone step.
+      const auto last = std::prev(prefilling.end());
+      const auto chunk = prefill_policy.decode_active_tokens;
+      if (may_finish_tail && last != front &&
+          (*last)->id == last_prefill_request_id &&
+          !(*last)->after_extended_prefill &&
+          FitsResidentPass(RemainingPrefill(*last), std::min(limit, chunk)) &&
+          std::none_of(front, last, [&](const auto& arrival) {
+            return RemainingPrefill(arrival) <= chunk;
+          }))
+        return last;
+      return front;
+    }
     auto selected = front;
     for (auto peer = std::next(front); peer != prefilling.end(); ++peer) {
       if (ShortPrefill(*peer) &&
@@ -1867,36 +1869,55 @@ struct TextGenerationScheduler::Impl {
       // Bound work for short waiting prefills and captures as well as decoders.
       // Long prefills alone retain the model's efficient chunk size, up to
       // the admission interval while an arrival could take a free session.
-      const bool bounded_prefill =
-          incremental_prefill_supported && (decoder_runnable || peer_waiting);
+      const bool bounded_prefill = capabilities.incremental_prefill &&
+                                   (decoder_runnable || peer_waiting);
       std::size_t budget = bounded_prefill
                                ? prefill_policy.decode_active_tokens
                                : request->runner_request.prompt_tokens();
       // A lone prompt may take the runner's lone step instead: an arrival
       // then waits for that one step, and the next step is bounded again.
-      // The first admission step after a lone one runs to the next interval
+      // The first step after an extended lone pass runs to the next interval
       // multiple plus one interval (at most a narrow pass), rather than a
       // sliver up to that multiple.
-      const bool lone_step =
-          !bounded_prefill && incremental_prefill_supported && session_free &&
-          lone && lone_prefill_tokens > kAdmissionPrefillTokens;
+      // The runner sees the same request budget at checkpoint planning,
+      // prefill and lookahead, even when a checkpoint shortens the step.
+      const bool can_admit =
+          !bounded_prefill && capabilities.incremental_prefill && session_free;
+      const auto lone_prefill_tokens =
+          can_admit && lone
+              ? capabilities.LonePrefillBudget(
+                    request->runner_request.cached_prompt_tokens(),
+                    request->runner_request.prompt_tokens())
+              : 0;
+      const bool lone_step = lone_prefill_tokens > kAdmissionPrefillTokens;
       if (lone_step) {
         budget = std::min(budget, lone_prefill_tokens);
-      } else if (!bounded_prefill && incremental_prefill_supported &&
-                 session_free) {
+      } else if (can_admit) {
         budget = kAdmissionPrefillTokens -
                  request->runner_request.prefill_position() %
                      kAdmissionPrefillTokens;
-        if (request->after_lone_step && budget < kAdmissionPrefillTokens)
+        if (request->after_extended_prefill && budget < kAdmissionPrefillTokens)
           budget += kAdmissionPrefillTokens;
+        // A live frontier or checkpoint can stop just before the grid.
+        // Finish a resident suffix within one admission interval instead
+        // of making it wait another round. The runner still stops at
+        // every mandatory checkpoint.
+        const auto remaining = RemainingPrefill(request);
+        if (remaining > budget &&
+            FitsResidentPass(remaining, kAdmissionPrefillTokens))
+          budget = remaining;
       }
-      request->after_lone_step = lone_step;
+      // A checkpoint can split a resident suffix that already fit in
+      // one interval. Keep its runner budget and allow the short tail.
+      request->after_extended_prefill =
+          lone_step &&
+          !FitsResidentPass(RemainingPrefill(request), kAdmissionPrefillTokens);
       // A scoring prompt stops at its tail (ScoringReady).
       if (!request->score_tokens.empty())
         budget = std::min(budget,
                           RemainingPrefill(request) - kScoringPromptTailTokens);
       if ((decoder_runnable || runner_pool->capacity() > 1) &&
-          !incremental_prefill_supported) {
+          !capabilities.incremental_prefill) {
         request->result.prefill_fallback_reason =
             "incremental_prefill_unavailable";
       }
@@ -2068,7 +2089,7 @@ struct TextGenerationScheduler::Impl {
       if (!request->runner_request.PreparePromptSnapshot())
         return std::nullopt;
       request->advance_pending = false;
-      if (!final_token_advance_required &&
+      if (!capabilities.final_token_advance_required &&
           request->result.tokens.size() >= request->token_limit) {
         CompleteSuccess(request, TextGenerationBackend::FinishReason::kLength);
         return std::nullopt;
@@ -2176,7 +2197,7 @@ struct TextGenerationScheduler::Impl {
                           "text generation buffered output limit exceeded")));
       return false;
     }
-    if (incremental_text_is_exact) {
+    if (capabilities.incremental_text_is_exact) {
       request->result.text += piece;
     }
     if (request->stop_filter.stopped())
@@ -2321,7 +2342,7 @@ struct TextGenerationScheduler::Impl {
 
   void StepDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
-    if (multi_token_decode) {
+    if (capabilities.multi_token_decode) {
       StepMultiTokenDecode(request);
       return;
     }
@@ -2576,10 +2597,10 @@ struct TextGenerationScheduler::Impl {
     if (requests.empty())
       return;
     const auto selected_plan = runner_pool->SelectDecodePlan(requests.size());
-    if (batched_multi_token_decode &&
-        (batched_multi_token_decode_max_width == 0 ||
+    if (capabilities.batched_multi_token_decode &&
+        (capabilities.batched_multi_token_decode_max_width == 0 ||
          selected_plan.physical_width <=
-             batched_multi_token_decode_max_width)) {
+             capabilities.batched_multi_token_decode_max_width)) {
       StepMultiTokenDecodeBatch(requests);
       return;
     }
@@ -3081,6 +3102,7 @@ struct TextGenerationScheduler::Impl {
       RenewRows(prefilling, decoding, capturing, kv_waiting);
       // A retiring guarantor's asynchronous cache write must finish before
       // more borrowers are admitted. Its existing peers retain their leases.
+      const bool one_before_admission = prefilling.size() == 1;
       const auto guarantor = kv_guarantor.lock();
       if (!ProgressiveRows() ||
           (prefilling.empty() && decoding.empty() && capturing.empty() &&
@@ -3196,15 +3218,17 @@ struct TextGenerationScheduler::Impl {
       const bool prefill_turn = !HasScoring(decoding) || last_turn_scoring;
       const std::size_t resident_count = prefilling.size() + decoding.size();
       const bool preparing_multi_token_batch =
-          multi_token_decode && resident_count > 1 && !prefilling.empty() &&
+          capabilities.multi_token_decode && resident_count > 1 &&
+          !prefilling.empty() &&
           runner_pool->SelectDecodePlan(resident_count).kind ==
               TextExecutionPlanKind::kBatched;
       // Give simultaneous new requests one bounded chunk to form their first
       // batch. Once decoding starts, every due decoder runs before more
       // prefill.
-      // The request the decode-present branch below would step.
       const auto next_prefill =
-          prefilling.empty() ? prefilling.end() : SelectPrefill(prefilling);
+          prefilling.empty() ? prefilling.end()
+                             : SelectPrefill(prefilling, one_before_admission &&
+                                                             decoding.empty());
       const bool assemble_initial_batch =
           preparing_multi_token_batch &&
           consecutive_active_prefill_chunks == 0 &&
@@ -3354,7 +3378,7 @@ struct TextGenerationScheduler::Impl {
       }
 
       auto request = StepSelectedPrefill(
-          prefilling, SelectPrefill(prefilling), false, capturing,
+          prefilling, next_prefill, false, capturing,
           !decoding.empty() || !waiting.empty() || !kv_waiting.empty());
       if (!IsTerminal(request)) {
         if (!request->runner_request) {
@@ -3442,17 +3466,10 @@ struct TextGenerationScheduler::Impl {
   detail::PublicationWaitEstimate publication_prefill;
   std::shared_ptr<TextServerBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
-  bool incremental_prefill_supported{false};
-  /// TextRunnerCapabilities::lone_prefill_tokens.
-  std::size_t lone_prefill_tokens{0};
-  bool final_token_advance_required{true};
-  bool incremental_text_is_exact{false};
+  TextRunnerCapabilities capabilities;
   /// The runner's single-token reasoning ends, resolved on first use.
   std::optional<std::vector<std::uint32_t>> reasoning_end_tokens;
   bool reasoning_ends_warned{false};
-  bool multi_token_decode{false};
-  bool batched_multi_token_decode{false};
-  std::size_t batched_multi_token_decode_max_width{0};
   mutable std::mutex queue_mutex;
   std::condition_variable queue_condition;
   std::deque<PendingClient> queued_clients;
@@ -3752,7 +3769,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   // prepared.
   if (metadata.cache_prompt && metadata.align_live_frontier &&
       AllowsFrontierAlignment(metadata.prompt_context.get()) &&
-      metadata.score_tokens.empty() && impl_->incremental_text_is_exact)
+      metadata.score_tokens.empty() &&
+      impl_->capabilities.incremental_text_is_exact)
     (void)impl_->runner_pool->AlignToLiveFrontier(
         prompt, metadata.cache_prefix_tokens, metadata.system_prefix_tokens,
         metadata.chat_template);
@@ -3778,7 +3796,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   }
   sampling.Validate();
   ValidateStopSequences(metadata.stop_sequences);
-  if (!metadata.stop_sequences.empty() && !impl_->incremental_text_is_exact)
+  if (!metadata.stop_sequences.empty() &&
+      !impl_->capabilities.incremental_text_is_exact)
     throw std::invalid_argument(
         "stop sequences require exact incremental token decoding");
 

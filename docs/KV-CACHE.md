@@ -675,30 +675,39 @@ slot relies on it. A failed write stops covering its peers. Idle and
 shutdown write-back also skip an exact generated checkpoint already
 on disk. Each execution inherits chunks only from its own branch.
 
-**Rewind points keep a rewritten reply's turn reusable (Qwen27B and
-Flash-Next).** A client that drops or discards reasoning sends each reply
-back rendered differently from the tokens the model generated, so the next
-prompt leaves the live frontier inside that reply. The recurrent state
-cannot rewind, and the turn's stable boundary is usually within the disk step
-of an earlier checkpoint, so before this each turn restored an older disk
-checkpoint and prefilled up to one disk step again (plus a learned
-checkpoint written one turn late). Now a request whose prompt repeats an idle
-frontier through that frontier's stable boundary but not further, or that
-was served from a rewind point, or that continues a slot already marked so,
-stops prefill at its own aligned stable boundary and keeps that state on its
-slot: completed KV rows the adapter retains in device storage (the slot's own
-blocks, no copy), and host copies of private states, partial tails and rows
-it cannot retain, in the snapshot arenas. Points and their queued disk
-writes together occupy at most a quarter of those arenas, counted in whole
-arenas with page padding and reserved before any arena is taken. A slot's
-new point is credited with the arenas dropping its older point returns (none
-while a queued disk write still reads them), but the older point is
-released only once the new one is admitted and copied: a refused replacement
-keeps the older point usable. A refused point also leaves the ordinary disk
-capture of that boundary, as without rewind points. Nothing is lent from the slot, so later execution leaves
-the point intact. The next prompt that diverges after it restores the point
-into the same slot (retained rows re-mapped, host pieces copied back): no
-disk read, and the bytes are those a disk checkpoint of that boundary holds.
+**Rewind points keep a rewritten reply's turn reusable.** When a
+client drops reasoning, the next prompt can diverge inside the reply.
+The recurrent state cannot rewind. The previous turn's stable boundary
+usually falls within the minimum disk step of an earlier checkpoint.
+Without a rewind point, restoring that checkpoint can mean processing
+the same tokens again on every turn.
+
+A request asks to keep a rewind point when it restores one or when its
+prompt matches an idle frontier through the stable boundary but omits
+or changes part of the reply. Committing a live slot marks it even if
+the point did not fit.
+
+A continuation inherits that decision from any idle live slot tied
+at the selected length with the same tokens and input identity. The
+selected slot continues with its own state. Without a disk, a request
+can also keep its stable boundary without a prior rewrite.
+
+To keep the point, prefill stops at the request's aligned stable
+boundary. The adapter retains complete KV rows on device in the slot's
+own blocks. The snapshot arenas store host copies of private states,
+partial tails and rows the adapter cannot retain.
+
+Points and their queued writes share a quarter of the snapshot arenas.
+Reserve whole arenas including page padding before copying. A replacement
+gets credit only for arenas the older point can return. A disk reader
+can keep those arenas in use. The older point stays until the new one is
+admitted and copied. If replacement fails, the cache still attempts an
+ordinary disk capture when persistence and spacing allow it.
+
+A later prompt that diverges past the point can restore it into the
+same slot. It remaps retained rows and copies back host pieces without
+a disk read. The point holds the same state as a disk checkpoint at that
+boundary and lends no mutable slot storage.
 A rewind wins over an equally deep disk checkpoint and loses to a deeper live
 frontier. The slot then starts a new execution branch, so queued writes of
 the abandoned frontier never become its lineage. Clients that replay replies

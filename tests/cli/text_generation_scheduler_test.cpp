@@ -311,6 +311,7 @@ struct FakeControl {
   bool incremental_prefill{true};
   std::size_t prefill_capacity{std::numeric_limits<std::size_t>::max()};
   std::size_t lone_prefill_tokens{0};
+  std::size_t resident_prefill_chunk{}, resident_prefill_through{};
   bool supports_batched_advance{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
@@ -443,6 +444,8 @@ public:
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse,
                 .lone_prefill_tokens = control_->lone_prefill_tokens,
+                .resident_prefill_chunk = control_->resident_prefill_chunk,
+                .resident_prefill_through = control_->resident_prefill_through,
             },
         .persistence = std::nullopt,
     };
@@ -2125,6 +2128,44 @@ void TestLonePrefillStopsOnAdmissionInterval() {
     Expect(PrefillChunks(*control, 1) == expected,
            "only a free session bounds a lone prefill for admission");
   }
+  // An unaligned live frontier leaves eight tokens to the next grid
+  // line. The admission interval bounds waiting even across that line
+  // when the rest of the prompt fits in one resident pass.
+  for (const auto tail : {interval, interval + 1}) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 8 * interval;
+    control->lone_prefill_tokens = 3 * interval;
+    control->block_prefill_label = 8;
+    control->resident_prefill_chunk = 2 * interval;
+    control->resident_prefill_through = 2 * interval;
+    auto scheduler = MakeScheduler(control, 3);
+    auto prompt = SharedPrompt(interval - 10, 7, 0);
+    const auto first = scheduler->Submit(prompt, 2, 0.0F).Wait();
+    prompt.insert(prompt.end(), first.tokens.begin(), first.tokens.end());
+    const auto cached = prompt.size();
+    prompt.resize(cached + tail, 42);
+    auto long_prompt = SharedPrompt(7 * interval, 7, 0);
+    long_prompt.front() = 8;
+    auto peer = scheduler->Submit(long_prompt, 2, 0.0F);
+    control->WaitForPrefill(8);
+    auto continuation = scheduler->Submit(prompt, 2, 0.0F);
+    control->ReleasePrefill();
+    const auto result = continuation.Wait();
+    Expect(peer.Wait().tokens == ExpectedTokens(8, 2),
+           "a concurrent long peer keeps its trajectory");
+    const auto events = control->Events();
+    Expect(!events[EventIndex(events, EventKind::kPrefill, 1, 1)].lone,
+           "the live suffix starts beside an active long peer");
+    Expect(cached == interval - 8 && result.cached_prompt_tokens == cached &&
+               result.tokens == ExpectedTokens(1, 2),
+           "a short live continuation keeps its prefix and trajectory");
+    const auto expected =
+        tail == interval
+            ? std::vector<std::size_t>({interval - 10, tail})
+            : std::vector<std::size_t>({interval - 10, 8, tail - 8});
+    Expect(PrefillChunks(*control, 1) == expected,
+           "only a complete resident suffix may cross the admission grid");
+  }
   // Model passes shorter than the interval still end on its multiples.
   auto control = std::make_shared<FakeControl>();
   control->max_context = 4 * interval;
@@ -2136,6 +2177,78 @@ void TestLonePrefillStopsOnAdmissionInterval() {
              std::vector<std::size_t>({1000, 1000, interval - 2000, 1000, 1000,
                                        interval - 2000, 404}),
          "admission boundaries are absolute prompt positions");
+}
+
+void TestArrivalBesideResidentTail() {
+  constexpr std::size_t interval = gufo::server::kAdmissionPrefillTokens;
+  constexpr std::size_t limit = 8;
+  struct Options {
+    std::size_t lone{}, checkpoint{};
+    bool mixed{};
+  };
+  const auto tail_first = [=](std::size_t tail, std::size_t arrival,
+                              Options options = {}) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 5 * interval;
+    control->block_prefill_label = 1;
+    control->resident_prefill_chunk = interval;
+    control->resident_prefill_through = interval + limit;
+    control->lone_prefill_tokens = options.lone;
+    TextRequestMetadata metadata;
+    if (options.checkpoint) {
+      control->snapshot_callback = [] {};
+      metadata.cache_prefix_tokens = options.checkpoint;
+    }
+    auto scheduler = MakeScheduler(control, 4, {.decode_active_tokens = limit},
+                                   {.capture_settle_wait = kTestTimeout});
+    const auto first_pass = options.checkpoint
+                                ? options.checkpoint
+                                : std::max(interval, options.lone);
+    auto first = scheduler->Submit(SharedPrompt(first_pass + tail, 7, 0), 2,
+                                   0.0F, {}, false, metadata);
+    control->WaitForPrefill(1);
+    auto peer =
+        scheduler->Submit(std::vector<TextRunnerToken>(arrival, 2), 2, 0.0F);
+    auto other = scheduler->Submit(
+        std::vector<TextRunnerToken>(options.mixed ? 1 : arrival, 3), 2, 0.0F);
+    control->ReleasePrefill();
+    Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
+               peer.Wait().tokens == ExpectedTokens(2, 2) &&
+               other.Wait().tokens == ExpectedTokens(3, 2),
+           "the tail and both arrivals keep their trajectories");
+    const auto events = control->Events();
+    const auto next = EventIndex(events, EventKind::kPrefill, 1, 1);
+    const auto admitted = EventIndex(events, EventKind::kPrefill, 2);
+    const auto second = EventIndex(events, EventKind::kPrefill, 3);
+    Expect(next < events.size() && admitted < second &&
+               second < events.size() &&
+               events[EventIndex(events, EventKind::kPrefill, 1)].count ==
+                   first_pass,
+           "the first pass and arrival order are preserved");
+    if (options.mixed)
+      Expect(second < next,
+             "a mixed group keeps both arrivals ahead of the previous tail");
+    return next < admitted;
+  };
+  Expect(tail_first(limit, limit + 1),
+         "an arrival needing more than a bounded chunk waits for the tail");
+  Expect(!tail_first(limit, limit),
+         "an arrival fitting the bounded chunk keeps priority");
+  Expect(!tail_first(limit + 1, limit + 2),
+         "a tail beyond the bound takes its normal turn");
+  Expect(!tail_first(limit, limit + 1, {.lone = 3 * interval}),
+         "an arrival waits at most one lone step");
+  Expect(!tail_first(limit, limit + 1, {.mixed = true}),
+         "a larger first arrival cannot hide a small arrival");
+  // The checkpoint stops a lone prefill eight tokens from the end.
+  // Only the first of these two whole suffixes fits the interval.
+  Expect(tail_first(limit, limit + 1,
+                    {.lone = 3 * interval, .checkpoint = interval - limit}),
+         "a checkpoint split within one interval can finish before arrivals");
+  Expect(
+      !tail_first(limit, limit + 1,
+                  {.lone = 3 * interval, .checkpoint = interval - limit + 1}),
+      "a larger lone budget still gives arrivals their turn");
 }
 
 void TestArrivalDuringLonePrefillWaitsOneInterval() {
@@ -2174,6 +2287,50 @@ void TestLonePrefillTakesLoneSteps() {
       prompt.push_back(label * 100000 + static_cast<TextRunnerToken>(index));
     return prompt;
   };
+  {
+    const TextRunnerCapabilities limits{.prefill_alignment = 4,
+                                        .lone_prefill_tokens = 96,
+                                        .resident_prefill_chunk = 64,
+                                        .resident_prefill_through = 68};
+    Expect(limits.LonePrefillBudget(8, 140) == 68 &&
+               limits.LonePrefillBudget(8, 141) == 96,
+           "the final resident pass includes the tail");
+    Expect(limits.LonePrefillBudget(7, 136) == 68 &&
+               limits.LonePrefillBudget(7, 137) == 96,
+           "a partial first group shortens the first pass");
+  }
+  {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 7 * interval;
+    control->lone_prefill_tokens = 3 * interval;
+    control->resident_prefill_chunk = 2 * interval;
+    control->resident_prefill_through = 2 * interval;
+    auto scheduler = MakeScheduler(control, 2);
+    const auto serve = [&](TextRunnerToken label, std::size_t size) {
+      const auto result =
+          scheduler->Submit(labelled(label, size), 2, 0.0F).Wait();
+      Expect(result.tokens == ExpectedTokens(label, 2),
+             "lone prefill trajectory");
+      return PrefillChunks(*control, label);
+    };
+    Expect(serve(1, 3 * interval) ==
+               std::vector<std::size_t>({2 * interval, interval}),
+           "a short prompt stays within the resident width");
+    Expect(serve(2, 6 * interval) ==
+               std::vector<std::size_t>({3 * interval, 3 * interval}),
+           "the second step of a long prompt keeps its wide budget");
+    auto next = labelled(1, 3 * interval);
+    const auto reply = ExpectedTokens(1, 2);
+    next.insert(next.end(), reply.begin(), reply.end());
+    const auto cached = next.size();
+    next.resize(cached + 3 * interval, 42);
+    const auto warm = scheduler->Submit(next, 2, 0.0F).Wait();
+    Expect(warm.cached_prompt_tokens == cached &&
+               PrefillChunks(*control, 1) ==
+                   std::vector<std::size_t>(
+                       {2 * interval, interval, 2 * interval, interval}),
+           "only the uncached suffix needs a prefill budget");
+  }
   {
     auto control = std::make_shared<FakeControl>();
     control->max_context = 6 * interval;
@@ -5170,6 +5327,7 @@ int main() {
   TestCancelledBatchLaneSkipsDeviceProbe();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestLonePrefillStopsOnAdmissionInterval();
+  TestArrivalBesideResidentTail();
   TestArrivalDuringLonePrefillWaitsOneInterval();
   TestLonePrefillTakesLoneSteps();
   TestArrivalDoesNotWaitForAnotherLongChunk();

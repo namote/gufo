@@ -5953,6 +5953,62 @@ void CommitWithReply(Runner& runner, ComponentTextCache::Lease& turn,
   runner.adapter->Append(state.slot, extra, extra);
   (void)turn.Commit({}, {}, prompt);
 }
+void RepeatedFrontierKeepsTheRewindDecision(bool same_length) {
+  // A retry of the same prompt puts the same reply in a second slot.
+  // Only this second request has seen the client rewrite the reply.
+  const TemporaryDirectory temp("gufo-component-repeated-frontier");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 128};
+  auto runner = std::make_shared<Runner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  auto context = std::make_shared<TextPromptContext>();
+  context->requires_final_prompt_row = true;
+  ComponentTextCache cache(runner, 2, disk);
+  std::vector<TextRunnerToken> prompt(191);
+  std::iota(prompt.begin(), prompt.end(), 42);
+  // CommitWithReply appends 9. Both frontiers continue the same prompt.
+  prompt[92] = prompt[96] = 9;
+  const auto reply = [&](std::size_t n, bool write) {
+    const std::vector<TextRunnerToken> head(prompt.begin(), prompt.begin() + n);
+    auto turn = cache.Acquire(head, {}, context, true, 88, true);
+    assert(turn->cached_tokens() == 0);
+    if (!write) {
+      auto& state = dynamic_cast<State&>(turn->state());
+      runner->adapter->Append(state.slot, head, head);
+    } else {
+      // An earlier write puts the next stable boundary inside the disk step.
+      CapturePrefix(*runner, *turn, head, 0, SnapshotPurpose::kContinuation);
+    }
+    CommitWithReply(*runner, *turn, head);
+  };
+  reply(96, false);
+  reply(same_length ? 96 : 92, true);
+  assert(WaitWritten(cache));
+  auto next = cache.Acquire(prompt, {}, context, true, 184, true);
+  assert(next->cached_tokens() == 97);
+  // Only an identical duplicate makes the next stable stop worthwhile.
+  assert(next->CaptureRefused(184) == !same_length);
+  if (!same_length) {
+    next->Invalidate();
+    return;
+  }
+  CapturePrefix(*runner, *next, std::span(prompt).first(184), 97,
+                SnapshotPurpose::kContinuation);
+  auto& state = dynamic_cast<State&>(next->state());
+  const auto tail = std::span(prompt).subspan(184);
+  runner->adapter->Append(state.slot, tail, tail);
+  CommitWithReply(*runner, *next, prompt);
+  assert(WaitWritten(cache));
+  auto retry = cache.Acquire(prompt, {}, context, true, 184, true);
+  assert(retry->cached_tokens() == 184);
+  assert(!retry->restored_from_disk());
+  auto& restored = dynamic_cast<State&>(retry->state());
+  assert(std::ranges::equal(runner->adapter->TargetRows(restored.slot),
+                            std::span(prompt).first(184)));
+  retry->Invalidate();
+}
 void FinalRowRequestLeavesRoomForRewind() {
   // The first write stalls. Its full prompt cannot serve this context's
   // retry. Keep it on disk for contexts that can decode it, leaving the
@@ -6538,6 +6594,8 @@ int main(int argc, char** argv) {
       CASE(QueuedPromptEndServesARegenerate()),
       CASE(PublishedPromptEndYieldsToStaging()),
       CASE(PublishedPromptEndYieldsToRewind()),
+      CASE(RepeatedFrontierKeepsTheRewindDecision(false)),
+      CASE(RepeatedFrontierKeepsTheRewindDecision(true)),
       CASE(FinalRowRequestLeavesRoomForRewind()),
       CASE(RewindDropsRowsOfAnotherImage()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),

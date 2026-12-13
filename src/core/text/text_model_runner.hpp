@@ -211,6 +211,27 @@ struct TextRunnerCapabilities {
   /// keeps the interval. A request arriving during the step waits for it;
   /// the next step is bounded again.
   std::size_t lone_prefill_tokens{0};
+  /// Rows a prefill pass can use without mapping temporary scratch, for
+  /// intermediate passes and the final pass including its tail. Zero when
+  /// the runner does not offer a separate resident width.
+  std::size_t resident_prefill_chunk{}, resident_prefill_through{};
+
+  /// Avoid mapping wide scratch to save at most one pass. Use the
+  /// original uncached suffix, including any alignment loss on its
+  /// first chunk, so the last step of a long prefill stays wide.
+  [[nodiscard]] std::size_t LonePrefillBudget(std::size_t cached,
+                                              std::size_t total) const {
+    if (!resident_prefill_chunk ||
+        lone_prefill_tokens <= resident_prefill_through)
+      return lone_prefill_tokens;
+    const auto first =
+        cached + std::min(total - cached, resident_prefill_chunk);
+    const auto aligned =
+        first - first % std::max<std::size_t>(1, prefill_alignment);
+    return total - aligned <= resident_prefill_through
+               ? resident_prefill_through
+               : lone_prefill_tokens;
+  }
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.

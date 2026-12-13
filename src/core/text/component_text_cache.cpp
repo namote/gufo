@@ -767,7 +767,20 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     if (!entry && !rewind && !queued && indexed.slot) {
       live = found.selected->live;
       entry = indexed.slot;
-      rewind_wanted = rewind_wanted || entry->drops_reply;
+      // An identical retry can leave the same live frontier on two
+      // slots. Only the second saw the rewrite. The index already
+      // matched tokens and input identity, so keep that decision on
+      // a tie no matter which slot we continue.
+      rewind_wanted =
+          rewind_wanted ||
+          std::ranges::any_of(found.candidates, [&](const auto& candidate) {
+            if (!candidate.live ||
+                candidate.boundary != found.selected->boundary)
+              return false;
+            const auto& peer =
+                *impl_->entries.at(candidate.live->slot.value - 1);
+            return !peer.busy && peer.drops_reply;
+          });
     }
     if (!entry)
       entry = impl_->SelectCold();

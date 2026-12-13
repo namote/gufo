@@ -26,9 +26,10 @@ enum class TextRequestPhase : std::uint8_t {
 };
 
 inline constexpr std::size_t kDefaultDecodeActivePrefillTokens = 512;
-// Admission runs only between work units. While a session is free, a lone
-// prefill stops on this absolute interval, the cache grid's spacing, so an
-// arrival's wait does not depend on how many grid points the RAM budget keeps.
+// Admission runs only between work units. With a session free, prefill
+// normally stops on the cache grid below. A lone step may take the runner's
+// larger budget. A final resident pass may cross a grid line within one
+// interval. Runnable decoders and short peers keep their smaller limit.
 inline constexpr std::size_t kAdmissionPrefillTokens = 2048;
 // R2 A2: a dynamic abliteration detection readmits its request ON only when
 // at most this many prompt tokens remain to prefill ON after the longest
