@@ -1,6 +1,7 @@
 # Qwen implementation
 
-The dense Qwen3.8 27B runtime owns target inference, native MTP and DFlash2.
+The dense Qwen3.8 27B runtime owns target inference and native MTP.
+It uses the shared Qwen DFlash2 draft backend.
 Shared Qwen tokenization, chat templates, vision and sampling are also used by
 Flash-Next. Audio implementations are model-private.
 
@@ -29,8 +30,8 @@ Flash-Next. Audio implementations are model-private.
 | [`mtp_reference.hpp`](mtp_reference.hpp), [`mtp_reference.cpp`](mtp_reference.cpp) | Stateful CPU oracle for the single-layer MTP graph. |
 | [`hip/mtp/`](hip/mtp/), [`hip/mtp.hpp`](hip/mtp.hpp) | GPU MTP model conversion, executor, and speculative draft backend. |
 | [`weights.hpp`](../../families/qwen/dflash/weights.hpp), [`weights.cpp`](../../families/qwen/dflash/weights.cpp) | DFlash2 GGUF configuration, tensor binding and validation. The independent operator reference is in `tools/qwen27b/dflash_reference.py`. |
-| [`hip/dflash/`](hip/dflash/), [`hip/dflash.hpp`](hip/dflash.hpp), [`hip/kernels/dflash_kernels.*`](hip/kernels/dflash_kernels.hip) | GPU DFlash / DFlash-2 model, non-causal block attention kernels, 2-tap dynamic convs, bilinear path selector, and speculative draft backend. |
-| [`tokenizer.*`](tokenizer.hpp), [`chat_template.*`](chat_template.hpp) | BPE vocabulary/merge handling and bounded deterministic Qwen ChatML formatting. |
+| [`dflash/`](../../families/qwen/dflash/), [`executor.hpp`](../../families/qwen/dflash/executor.hpp), [`dflash.hip`](../../kernels/rocm/speculative/dflash.hip) | GPU DFlash / DFlash-2 model, non-causal block attention kernels, 2-tap dynamic convs, bilinear path selector, and speculative draft backend. |
+| [`tokenizer.hpp`](../../families/qwen/tokenizer.hpp), [`chat_template.hpp`](../../families/qwen/chat_template.hpp) | BPE vocabulary/merge handling and bounded deterministic Qwen ChatML formatting. |
 | [`oracles.*`](oracles.hpp) | Independent reference helpers used for correctness comparison. |
 | [`CMakeLists.txt`](CMakeLists.txt) | Explicit Qwen production source registration and HIP source ownership. |
 
