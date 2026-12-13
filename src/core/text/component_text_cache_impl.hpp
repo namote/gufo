@@ -110,6 +110,11 @@ struct DurableCapture {
   // Some sources are device rows the adapter retains for this write
   // (RetainRows); they return to a shared pool when it ends.
   bool device_rows{};
+  // Whole bytes of the host arenas HostCopy took for this capture alone
+  // (not a rewind point's, which the point keeps, nor ones shared with
+  // other jobs' observed rows): superseding its queued write returns them
+  // to the snapshot pool (DisplaceStagedCapture).
+  std::size_t staged_arena_bytes{};
   // A held write that may start before older jobs (KeepUnderPressure).
   // False when older jobs still read rows of the slot it holds, which its
   // release would let a reset retire.
@@ -1700,6 +1705,86 @@ struct ComponentTextCache::Impl {
     }
     return queue->CanAccept(manifest, true);
   }
+  // Under the mutex: whether a deeper queued write of the same
+  // conversation (branch, inputs) holds `capture`'s tokens: displacing
+  // `capture` then leaves that conversation a fallback at least as deep (a
+  // cancelled request's retry, a restart), so a conversation's deepest
+  // queued write is never displaced. As for the queue's own redundancy, a
+  // generated reply (a write-back) covers no prompt end: a client that drops
+  // the reply diverges at the prompt end.
+  [[nodiscard]] bool CoveredWrite(const DurableCapture& capture) const {
+    return std::ranges::any_of(pending_durable, [&](const auto& other) {
+      return other && other.get() != &capture && other->branch &&
+             other->branch == capture.branch &&
+             other->manifest.input == capture.manifest.input &&
+             other->manifest.tokens.size() > capture.manifest.tokens.size() &&
+             Prefixes(capture.manifest.tokens, other->manifest.tokens) &&
+             !(capture.manifest.purpose ==
+                   cache::CheckpointPurpose::kPromptEnd &&
+               other->manifest.purpose == cache::CheckpointPurpose::kGenerated);
+    });
+  }
+  // Supersedes one queued write among `candidates` (the arena bytes each
+  // returns) for `bytes` of room a capture of `incoming` lacks
+  // (PersistenceQueue::Supersede: one for one, the oldest that covers them
+  // alone and that queue pressure may replace), and logs it. `tokens` are
+  // the candidates' token counts, for the log.
+  bool Displace(const cache::DiskManifest& incoming, bool keep,
+                std::span<const cache::PersistenceQueue::Candidate> candidates,
+                std::span<const std::size_t> tokens, std::size_t bytes,
+                const char* room) {
+    const auto victim = queue->Supersede(incoming, keep, candidates, bytes);
+    if (!victim)
+      return false;
+    try {
+      const auto at = std::ranges::find(
+          candidates, *victim, &cache::PersistenceQueue::Candidate::checkpoint);
+      Logger::Info(
+          "cache",
+          std::string("schema=component-cache-v1 event=disk_displaced room=") +
+              room + " checkpoint_id=" + std::to_string(victim->value) +
+              " tokens=" + std::to_string(tokens[at - candidates.begin()]) +
+              " arena_bytes=" + std::to_string(at->bytes) +
+              " lacking_bytes=" + std::to_string(bytes) +
+              " for_tokens=" + std::to_string(incoming.tokens.size()));
+    } catch (...) {
+    }
+    return true;
+  }
+  // A capture whose host copy the snapshot pool refused for room ("cap")
+  // supersedes one queued write holding arenas taken for it alone
+  // (staged_arena_bytes) that covers the room it lacks (Displace), as a
+  // full queue admits a new job one for one: the queue's depth counts
+  // writes, not the arenas they hold, and a fresh capture is worth more
+  // than an older replaceable one. Only a write a deeper queued one of its
+  // conversation covers (CoveredWrite), not one a request waits for (hurry,
+  // or expedited: PersistenceQueue::Supersede skips it), and only for a
+  // capture the queue would take (CanQueue).
+  // Whether one went. Its arenas may still not return in time (a restore
+  // reading them, another capture taking the room first): the capture is
+  // then refused as before. A failed allocation displaces nothing.
+  bool DisplaceStagedCapture(const DurableCapture& incoming, bool keep,
+                             std::size_t bytes) noexcept try {
+    if (!queue || !CanQueue(incoming))
+      return false;
+    std::vector<cache::PersistenceQueue::Candidate> staged;
+    std::vector<std::size_t> tokens;
+    {
+      const std::lock_guard lock(mutex);
+      for (const auto& capture : pending_durable)
+        if (capture && capture->staged_arena_bytes &&
+            capture->manifest.checkpoint.value != hurry &&
+            CoveredWrite(*capture)) {
+          staged.push_back(
+              {capture->manifest.checkpoint, capture->staged_arena_bytes});
+          tokens.push_back(capture->manifest.tokens.size());
+        }
+    }
+    return !staged.empty() &&
+           Displace(incoming.manifest, keep, staged, tokens, bytes, "arenas");
+  } catch (const std::exception&) {
+    return false;
+  }
   bool WithinDiskStep(std::span<const cache::Token> tokens,
                       const cache::Identity& input) {
     const std::lock_guard lock(mutex);
@@ -2295,11 +2380,14 @@ struct ComponentTextCache::Lease::Impl {
   // nothing to copy).
   // `hosted`, when given, receives each piece's host copy (in `pieces`
   // order), owning its arena.
+  // With `durable`, a pool without room supersedes older queued writes for
+  // it (DisplaceStagedCapture); `keep` when its job will be kept under
+  // pressure (KeepUnderPressure).
   std::string HostCopy(
       std::span<const SlotPiece> pieces, DurableCapture* durable,
       SnapshotStats& stats, bool observed = true,
       std::vector<std::shared_ptr<const void>>* hosted = nullptr,
-      const std::function<bool(std::size_t)>& admit = {});
+      const std::function<bool(std::size_t)>& admit = {}, bool keep = false);
 };
 
 }  // namespace gufo::server

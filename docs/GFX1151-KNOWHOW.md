@@ -12389,3 +12389,59 @@ equalled across all four runs at every width. MTP texts at C4+ also
 differ between two runs of the same build (C4 0/8 parent pair,
 2/8 new pair), the accepted >8-row batch order, not this change.
 No threshold changes.
+
+### 2026-12-13 — Final pass on b1972ec4 and arena-bound persistence fix
+
+Final pass on f5ef45737 (ELF b1972ec4 = 52bd835cf source) against the
+installed personal-server runtime 105bf1dd (q4: pre-refactor base,
+installed cannot load it). Order installed, candidate, candidate,
+installed, host preflight per model. Raw build/final-20261213.
+
+| model | pp2048 | pp8192 | tg128 | MTP/DFlash2 serving | C4 aggregate |
+|---|---:|---:|---:|---:|---:|
+| c03 | −1.8% | −1.3% | +1.2% | +6.7% (53.1→56.6) | — |
+| fng | −3.6% (one 1740 leg; −1.6% excl.) | −0.9% | −1.0% | +2.4% (52.1→53.4) | +6.3% (85.6→91.0) |
+| q4 vs base | +1.7% | +7.4% | +0.7% | +2.8% (89.8→92.3) | +5.2% (143.6→151.1) |
+| q27 | +6.0% | +5.9% | +5.6% | −4.8% (32.1→30.6) | — |
+
+Greedy MTP/DFlash2 equal AR 12/12. Suites at 65536: fng, c03 all
+pass; q4 tool-streaming (pre-existing, empty reasoning at low effort);
+q27 structured (below). Production config (8 sessions, 262144, fng
+pool 20 GiB): fng failed cache-concurrency (pre-existing) and new
+legacy-tool-cancel; c03 cache-concurrency (pre-existing).
+
+Cause of the new failures: fea7b32ff/302e8cbe3 raised the persistence
+depth to 6× sessions (48 at eight). Queued writes hold host snapshot
+arenas (4 GiB pool, 64 MiB arenas, 3–4 per fng capture) until written,
+so the pool filled before the queue: fng logged 28
+capture_staging_refused reason=cap and 25 byte_capacity refusals
+(previous final 0/0), including every capture of the cancelled
+conversation. q27 structured: the cancelled 326-token prompt end went
+to the deep queue (held path refused, arena_budget) and the resumed
+request's 848 ms publication wait expired. Those commits were measured
+only at q4, four sessions, 65536.
+
+Fix (uncommitted candidate → this commit): (1) on an arena cap refusal
+a fresh capture displaces exactly one queued arena-holding ordinary
+write that alone covers the shortfall, oldest first, never a
+conversation's deepest pending write (CoveredWrite), never a write a
+request waits for, logged as event=disk_displaced; (2) a publication
+wait expedites its write ahead of older ordinary writes (not kept jobs).
+Alternative: cap the depth by arena capacity (~15 lines, one place);
+rejected because capture sizes vary and depth 16 failed the other
+session's spacing audit. A first version displacing several writes
+until the shortfall was covered broke q4 text-cancel-disk (restart lost
+the cancelled conversation's 184–198-token writes); replaced.
+
+Reruns on the fix (gufo-fix2, ELF 08ddd86a): q4 batch, long-context,
+cache 4 sessions all pass; q27 structured passes; production config
+fng and c03 all cache suites pass, including both pre-existing
+cache-concurrency failures; disk replay fng 24/24 retries equal, mean
+TTFT 191.1→181.7 ms; c03 22/24 (sampled, previous 21/24), 295.4→290.4
+ms; Pi agent replay q4 8/8. In these runs staging cap refusals were 0
+and disk_displaced fired 0 times: the arena shortage did not recur, so
+displacement is covered only by the CPU tests
+(FreshCaptureDisplacesQueuedArenas,
+DisplacementKeepsEachConversationsDeepestWrite,
+ExpeditedJobWritesBeforeOrdinaryJobs). No threshold changes. Decode
+paths unchanged, no timing rerun.

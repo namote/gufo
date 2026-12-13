@@ -5,6 +5,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -196,6 +197,7 @@ private:
   bool keep_{}, jump_{};
   bool jumped_{};          // A slot-holding job already started before it.
   bool learned_passed_{};  // A learned boundary already started before it.
+  bool expedited_{};  // A request waits for it (PersistenceQueue::Expedite).
   ResourceCharge metadata_;
   DiskFileId file_;
   DiskManifest manifest_;
@@ -216,8 +218,8 @@ struct PersistenceQueueStats {
 // device-source locks. A job yields for at most yield_limit after its write
 // starts, so continuous load cannot hold its pins indefinitely.
 // Writes start in submission order, except that a slot-holding job (kept,
-// jumping) and then a learned boundary that passes no kept job go first; each
-// kind passes an ordinary job at most once.
+// jumping) and then a learned boundary or an expedited job that passes no
+// kept job go first; each kind passes an ordinary job at most once.
 // Keep the first pending boundary and coalesce later pending ancestors into
 // their newest descendant. Under pressure, recent jobs
 // may replace the oldest pending non-learned job; active writes are untouched.
@@ -243,6 +245,25 @@ public:
   // (kept, with `keep`): not stopped, not already queued, and a free or
   // replaceable place.
   [[nodiscard]] bool CanAccept(const DiskManifest&, bool keep = false) const;
+  // A pending candidate job and the bytes its supersession frees outside
+  // the queue's own accounting (host arenas its sources own).
+  struct Candidate {
+    CheckpointId checkpoint;
+    std::size_t bytes{};
+  };
+  // Supersedes the oldest pending job among `candidates` whose bytes cover
+  // `bytes` alone, that no request waits for (Expedite) and that a job of
+  // `manifest` (kept with `keep`) may replace under pressure, one for one as
+  // TrySubmit does on a full queue; none when no single candidate covers them.
+  // Its completion reports it superseded before this returns. The superseded
+  // checkpoint, if any.
+  std::optional<CheckpointId> Supersede(const DiskManifest&, bool keep,
+                                        std::span<const Candidate> candidates,
+                                        std::size_t bytes);
+  // Starts the pending job of `checkpoint` before older ordinary jobs, as a
+  // learned boundary does (it passes each at most once, and no kept job): a
+  // request waits for its publication. Whether it was pending.
+  bool Expedite(CheckpointId);
   void Drain();
   void Stop();
   [[nodiscard]] PersistenceQueueStats Stats() const;

@@ -957,13 +957,14 @@ std::string ComponentTextCache::Lease::Impl::SnapshotSlot(
       std::chrono::duration<double, std::milli>(Clock::now() - started).count();
   if (!queued)
     return "queue_full";
-  return HostCopy(pieces, &durable, stats);
+  // Its job is kept under pressure (a host snapshot).
+  return HostCopy(pieces, &durable, stats, true, nullptr, {}, true);
 }
 std::string ComponentTextCache::Lease::Impl::HostCopy(
     std::span<const SlotPiece> pieces, DurableCapture* durable,
     SnapshotStats& stats, bool with_observed,
     std::vector<std::shared_ptr<const void>>* hosted,
-    const std::function<bool(std::size_t)>& admit) {
+    const std::function<bool(std::size_t)>& admit, bool keep) {
   auto& resources = *cache->resources;
   // Pack the pieces in the order the writer reads them (shared files before
   // private, by file ID), so each arena returns as early as it can. Each
@@ -1095,10 +1096,27 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
   if (admit &&
       !admit(std::accumulate(sizes.begin(), sizes.end(), std::size_t{0})))
     return "arena_budget";
-  auto taken = cache->snapshot_pool->Take(sizes, [&](std::size_t bytes) {
-    return bytes <= HostSnapshotCeilingBytes() &&
-           (!resources.snapshot_room || resources.snapshot_room(bytes));
-  });
+  const auto take = [&] {
+    return cache->snapshot_pool->Take(sizes, [&](std::size_t bytes) {
+      return bytes <= HostSnapshotCeilingBytes() &&
+             (!resources.snapshot_room || resources.snapshot_room(bytes));
+    });
+  };
+  auto taken = take();
+  // Other holders' arenas fill the pool: a capture for the disk supersedes
+  // an older queued write for theirs (DisplaceStagedCapture), when it frees
+  // what it lacks. Not for one the empty pool would not fit.
+  if (const auto need =
+          std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
+      durable && taken.refused == "cap" &&
+      need <= cache->snapshot_pool->Limit()) {
+    const auto free =
+        cache->snapshot_pool->Limit() -
+        std::min(cache->snapshot_pool->Limit(), cache->snapshot_pool->InUse());
+    if (need > free &&
+        cache->DisplaceStagedCapture(*durable, keep, need - free))
+      taken = take();
+  }
   stats.alloc_ms =
       std::chrono::duration<double, std::milli>(Clock::now() - started).count();
   if (!taken.refused.empty()) {
@@ -1219,6 +1237,10 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
                                          {},
                                          0});
     }
+    // Arenas observed rows share (aliases, extras) stay with those rows.
+    if (durable && !pieces.empty() && aliases.empty() && extras.empty())
+      durable->staged_arena_bytes =
+          std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
     stats.sources_ms = std::chrono::duration<double, std::milli>(
                            Clock::now() - sources_started)
                            .count();

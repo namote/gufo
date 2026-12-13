@@ -5460,53 +5460,57 @@ void DeferredRewindRowsEdgeCases() {
     assert(cached == kStable);
   }
 }
+// The disk writer stalls in its first device read (off the constructing
+// thread: Invalidate also copies observed rows on the caller) until the
+// gate is released.
+struct StallGate {
+  std::atomic<bool> entered{false};
+  std::binary_semaphore release{0};
+};
+struct StallingWriterRunner final : Runner {
+  std::shared_ptr<StallGate> gate = std::make_shared<StallGate>();
+  std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+      cache::ResourceLedger& ledger) const override {
+    auto resources = Runner::CreateComponentCacheResources(ledger);
+    resources->copy_observed_rows =
+        [gate = gate, foreground = std::this_thread::get_id(),
+         copy = resources->copy_observed_rows](auto source, auto destination,
+                                               cache::Stream& stream) {
+          if (std::this_thread::get_id() != foreground &&
+              !gate->entered.exchange(true))
+            gate->release.acquire();
+          return copy(source, destination, stream);
+        };
+    return resources;
+  }
+};
+// Releases the writer once, at the latest when it goes out of scope.
+struct StallRelease {
+  std::shared_ptr<StallGate> gate;
+  bool disarmed{false};
+  void Release() {
+    if (!disarmed) {
+      disarmed = true;
+      if (gate->entered.exchange(true))
+        gate->release.release();
+    }
+  }
+  ~StallRelease() { Release(); }
+};
 void PersistenceQueueScalesWithSessions() {
   // Cancelled batches leave boundaries and ends queued while the same
   // slots serve new requests. Three pairs fill the same six positions as
   // two batches with generated frontiers. Stall the writer throughout.
-  struct Gate {
-    std::atomic<bool> entered{false};
-    std::binary_semaphore release{0};
-  };
-  struct HeldRunner final : Runner {
-    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
-    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
-        cache::ResourceLedger& ledger) const override {
-      auto resources = Runner::CreateComponentCacheResources(ledger);
-      resources->copy_observed_rows =
-          [gate = gate, foreground = std::this_thread::get_id(),
-           copy = resources->copy_observed_rows](auto source, auto destination,
-                                                 cache::Stream& stream) {
-            // Invalidate also copies observed rows on the caller.
-            if (std::this_thread::get_id() != foreground &&
-                !gate->entered.exchange(true))
-              gate->release.acquire();
-            return copy(source, destination, stream);
-          };
-      return resources;
-    }
-  };
   constexpr std::size_t kSessions = 8;
   const TemporaryDirectory temp("gufo-component-queue-depth");
   const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
                                         .capacity_bytes = 1 << 24,
                                         .min_checkpoint_step_tokens = 64};
-  auto runner = std::make_shared<HeldRunner>();
+  auto runner = std::make_shared<StallingWriterRunner>();
   runner->retain_rows = true;
   runner->retained_draft_end = 1 << 20;
   TextRunnerPool pool(runner, kSessions, disk);
-  struct ReleaseGate {
-    std::shared_ptr<Gate> gate;
-    bool disarmed{false};
-    void Release() {
-      if (!disarmed) {
-        disarmed = true;
-        if (gate->entered.exchange(true))
-          gate->release.release();
-      }
-    }
-    ~ReleaseGate() { Release(); }
-  } release_gate{runner->gate};
+  StallRelease release_gate{runner->gate};
   std::vector<TextRunnerPool::Request> requests;
   requests.reserve(kSessions);
   const auto batch = [&](std::size_t offset) {
@@ -5547,6 +5551,103 @@ void PersistenceQueueScalesWithSessions() {
   assert(done->persistence->superseded == 0);
   assert(done->persistence->skipped == 0);
   assert(done->persistence->completed == 6 * kSessions);
+}
+void FreshCaptureDisplacesQueuedArenas() {
+  // While the writer stalls, one conversation queues two host-staged
+  // writes across two turns and the snapshot arenas, not the queue's
+  // depth, run out. Another conversation's fresh capture then supersedes
+  // the older of them, which the deeper one covers, for its arenas instead
+  // of being refused for room; the first conversation keeps its deepest
+  // write.
+  constexpr std::size_t kArena = 4096;
+  const TemporaryDirectory temp("gufo-component-arena-displacement");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 64};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = kArena;
+  runner->snapshot_bytes = 4 * kArena;
+  std::optional<cache::PersistenceQueueStats> stalled;
+  std::vector<TextRunnerToken> first(192), second;
+  std::iota(first.begin(), first.end(), 1000);
+  const auto log = CaptureCacheLog([&] {
+    TextRunnerPool pool(runner, 2, disk);
+    StallRelease release_gate{runner->gate};
+    const auto run = [&](const std::vector<TextRunnerToken>& prompt) {
+      auto acquired = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {},
+                                   true, prompt.size() - 8);
+      Prefill(acquired);
+      const auto token = Generate(acquired);
+      (void)acquired.Commit();
+      return token;
+    };
+    second = first;
+    second.push_back(run(first));
+    for (TextRunnerToken t = 0; t < 135; ++t)
+      second.push_back(20000 + t);
+    auto third = second;
+    third.push_back(run(second));
+    for (TextRunnerToken t = 0; t < 135; ++t)
+      third.push_back(30000 + t);
+    (void)run(third);
+    std::vector<TextRunnerToken> other(192);
+    std::iota(other.begin(), other.end(), 50000);
+    auto fresh =
+        pool.Acquire(other, sampling::SamplingConfig{}, {}, {}, true, 184);
+    Prefill(fresh);
+    (void)Generate(fresh);
+    stalled = fresh.component_cache_metrics()->persistence;
+    release_gate.Release();
+    (void)fresh.Commit();
+    assert(WaitWritten(pool));
+  });
+  assert(stalled && stalled->superseded > 0);
+  assert(log.find("event=disk_displaced room=arenas") != std::string::npos);
+  // The first conversation's deepest write (its last prompt end) stays.
+  assert(log.find("event=published tokens=464 ") != std::string::npos);
+  assert(log.find("capture_staging_refused reason=cap tokens=184 ") ==
+         std::string::npos);
+}
+void DisplacementKeepsEachConversationsDeepestWrite() {
+  // The snapshot arenas are full and the only replaceable queued write is
+  // its conversation's deepest (the prompt end; its boundary is being
+  // written): a fresh capture of another conversation is refused rather
+  // than leave that conversation without a fallback for a retry or a
+  // restart.
+  constexpr std::size_t kArena = 4096;
+  const TemporaryDirectory temp("gufo-component-displacement-busy");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 64};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = kArena;
+  // Two one-arena host copies; no rewind room for held prompt ends.
+  runner->snapshot_bytes = 2 * kArena;
+  const auto log = CaptureCacheLog([&] {
+    TextRunnerPool pool(runner, 2, disk);
+    StallRelease release_gate{runner->gate};
+    const auto request = [&](TextRunnerToken first) {
+      std::vector<TextRunnerToken> prompt(192);
+      std::iota(prompt.begin(), prompt.end(), first);
+      auto acquired =
+          pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, 184);
+      Prefill(acquired);
+      (void)Generate(acquired);
+      return acquired;
+    };
+    auto running = request(1000);
+    auto other = request(5000);
+    release_gate.Release();
+    (void)other.Commit();
+    (void)running.Commit();
+    assert(WaitWritten(pool));
+  });
+  assert(log.find("event=disk_displaced") == std::string::npos);
+  assert(log.find("capture_staging_refused reason=cap") != std::string::npos);
 }
 int main(int argc, char** argv) {
   // Optional arguments select tests by name prefix.
@@ -5646,6 +5747,8 @@ int main(int argc, char** argv) {
       CASE(UnpublishedPromptEndWriteKeepsItsPoint()),
       CASE(RepeatOfARetokenizedTurnRestoresItsPromptEnd()),
       CASE(PersistenceQueueScalesWithSessions()),
+      CASE(FreshCaptureDisplacesQueuedArenas()),
+      CASE(DisplacementKeepsEachConversationsDeepestWrite()),
   };
   for (const auto& [name, test] : tests) {
     if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](const char* arg) {

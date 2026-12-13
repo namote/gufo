@@ -1039,6 +1039,8 @@ struct PersistenceQueue::Impl {
   PersistenceQueueStats stats;
   bool stopped{};
   std::uint64_t sequence{};
+  // Jobs Supersede took out of `pending` and has not destroyed yet.
+  std::size_t dropping{};
   std::jthread worker;
   Impl(ResourceReservation reservation, StreamedStore& streams,
        std::size_t depth, std::size_t bytes, std::function<bool()> model_idle,
@@ -1099,9 +1101,11 @@ struct PersistenceQueue::Impl {
               pass(held, &PersistenceJob::jumped_);
           }
           if (!(*it)->keep_ && !(*it)->jumped_ && !(*it)->learned_passed_) {
+            // So does a write a request waits for (Expedite).
             const auto learned = oldest([](const PersistenceJob& job) {
               return !job.keep_ &&
-                     job.manifest_.purpose == CheckpointPurpose::kLearned;
+                     (job.expedited_ ||
+                      job.manifest_.purpose == CheckpointPurpose::kLearned);
             });
             if (learned != pending.end() &&
                 std::ranges::none_of(pending, [&](const auto& job) {
@@ -1325,6 +1329,62 @@ bool PersistenceQueue::CanAccept(const DiskManifest& manifest,
                        return other && Replaceable(*other, manifest, keep);
                      });
 }
+bool PersistenceQueue::Expedite(CheckpointId checkpoint) {
+  std::lock_guard guard(impl_->mutex);
+  for (auto& job : impl_->pending)
+    if (job && job->manifest_.checkpoint == checkpoint) {
+      job->expedited_ = true;
+      return true;
+    }
+  return false;
+}
+std::optional<CheckpointId> PersistenceQueue::Supersede(
+    const DiskManifest& manifest, bool keep,
+    std::span<const Candidate> candidates, std::size_t bytes) {
+  // Destroyed after the completion, outside the queue lock (see TrySubmit).
+  std::unique_ptr<PersistenceJob> replaced;
+  {
+    std::lock_guard guard(impl_->mutex);
+    if (impl_->stopped)
+      return std::nullopt;
+    auto replacement = impl_->pending.end();
+    for (auto it = impl_->pending.begin(); it != impl_->pending.end(); ++it) {
+      // Not a write a request waits for (Expedite).
+      if (!*it || (*it)->expedited_ || !Replaceable(**it, manifest, keep))
+        continue;
+      const auto found = std::ranges::find(
+          candidates, (*it)->manifest_.checkpoint, &Candidate::checkpoint);
+      if (found != candidates.end() && found->bytes >= bytes &&
+          (replacement == impl_->pending.end() ||
+           (*it)->submitted_ < (*replacement)->submitted_))
+        replacement = it;
+    }
+    if (replacement == impl_->pending.end())
+      return std::nullopt;
+    replaced = std::move(*replacement);
+    impl_->stats.pinned_bytes -= replaced->pinned_bytes_;
+    --impl_->stats.pending;
+    ++impl_->stats.superseded;
+    ++impl_->dropping;
+    for (auto& source : replaced->sources_)
+      source.pin_ = {};
+  }
+  const auto checkpoint = replaced->manifest_.checkpoint;
+  if (impl_->completed) {
+    try {
+      impl_->completed(checkpoint, false,
+                       TransferTiming{.failure = "superseded"});
+    } catch (...) {
+    }
+  }
+  replaced.reset();
+  {
+    std::lock_guard guard(impl_->mutex);
+    --impl_->dropping;
+  }
+  impl_->wake.notify_all();
+  return checkpoint;
+}
 bool PersistenceQueue::Replaceable(const PersistenceJob& other,
                                    const DiskManifest& manifest, bool keep) {
   if (other.keep_ || ReplacementRank(other.manifest_.purpose) >
@@ -1343,7 +1403,8 @@ bool PersistenceJob::ReadsLiveRows() const {
 }
 void PersistenceQueue::Drain() {
   std::unique_lock guard(impl_->mutex);
-  impl_->wake.wait(guard, [&] { return impl_->stats.pending == 0; });
+  impl_->wake.wait(
+      guard, [&] { return impl_->stats.pending == 0 && impl_->dropping == 0; });
 }
 void PersistenceQueue::Stop() {
   // Joining a jthread is not concurrently safe. Keep lifecycle serialization

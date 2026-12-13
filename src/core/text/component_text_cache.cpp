@@ -1230,6 +1230,11 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   // A query with a side effect: when an unchanged retry starts waiting (no
   // tracked job yet), its write stops yielding (Impl::hurry) for at most the
   // retry's longest wait. Re-polls do not renew it.
+  // The write a request starts waiting for (no tracked job yet) starts
+  // before older ordinary writes (PersistenceQueue::Expedite): a deep queue
+  // would otherwise outlast the request's bounded wait.
+  if (!checkpoint_id && selected && selected->WorthWaiting())
+    (void)impl_->queue->Expedite(cache::CheckpointId{selected->checkpoint_id});
   if (!checkpoint_id && selected && selected->exact_retry &&
       selected->WorthWaiting() && impl_->hurry != selected->checkpoint_id) {
     impl_->hurry = selected->checkpoint_id;

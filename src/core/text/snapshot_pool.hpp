@@ -64,6 +64,17 @@ public:
                cache::StagingAllocator allocate)
       : limit_(limit), idle_(idle), allocate_(std::move(allocate)) {}
   SnapshotPool(const SnapshotPool&) = delete;
+  // The most bytes allocated at once.
+  [[nodiscard]] std::size_t Limit() const noexcept { return limit_; }
+  // Bytes of the arenas snapshots hold now (not pooled ones).
+  [[nodiscard]] std::size_t InUse() const {
+    const std::lock_guard lock(mutex_);
+    std::size_t bytes = 0;
+    for (const auto& arena : arenas_)
+      if (arena->in_use)
+        bytes += arena->bytes;
+    return bytes;
+  }
   // Bytes allocated (pooled or in use) or reserved for allocation.
   [[nodiscard]] std::size_t Charged() const {
     const std::lock_guard lock(mutex_);

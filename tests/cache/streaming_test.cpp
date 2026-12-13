@@ -1302,6 +1302,52 @@ void LearnedBoundariesWriteBeforeOrdinaryJobs() {
                            : std::vector<std::uint64_t>{1, 4, 2, 3, 5})));
   }
 }
+void ExpeditedJobWritesBeforeOrdinaryJobs() {
+  // A request waits for a queued write behind older ordinary ones (a deep
+  // queue would outlast its bounded wait): expedited, it starts next, as a
+  // learned boundary does, but passes no kept job.
+  for (const bool kept : {false, true}) {
+    Directory dir;
+    ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+    DiskStore disk(ledger, dir.path, 1 << 20);
+    StreamedStore streams(ledger, disk, 16, Allocate, Lease);
+    Fixture first(ledger), ordinary(ledger, 2, 30), frontier(ledger, 3, 60),
+        waited(ledger, 4, 120);
+    std::atomic<bool> idle{}, started{};
+    std::mutex order_mutex;
+    std::vector<std::uint64_t> order;
+    PersistenceQueue queue(
+        ledger, streams, 4, 1 << 20,
+        [&] {
+          started = true;
+          return idle.load();
+        },
+        [&](CheckpointId id, bool succeeded, const TransferTiming&) {
+          assert(succeeded);
+          const std::lock_guard lock(order_mutex);
+          order.push_back(id.value);
+        },
+        {}, std::chrono::hours(1));
+    assert(queue.TrySubmit(
+        PersistenceJob(ledger, Id(100), first.manifest, first.Sources())));
+    while (!started)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(queue.TrySubmit(PersistenceJob(ledger, Id(101), ordinary.manifest,
+                                          ordinary.Sources())));
+    PersistenceJob job(ledger, Id(102), frontier.manifest, frontier.Sources());
+    if (kept)
+      job.KeepUnderPressure(false);
+    assert(queue.TrySubmit(std::move(job)));
+    assert(queue.TrySubmit(
+        PersistenceJob(ledger, Id(103), waited.manifest, waited.Sources())));
+    assert(queue.Expedite(CheckpointId{4}));
+    assert(!queue.Expedite(CheckpointId{1}));  // Already writing.
+    idle = true;
+    queue.Drain();
+    assert((order == (kept ? std::vector<std::uint64_t>{1, 2, 3, 4}
+                           : std::vector<std::uint64_t>{1, 4, 2, 3})));
+  }
+}
 void SlotHoldsStillPassAfterALearnedPass() {
   // A learned boundary passing an ordinary job does not use up a slot hold's
   // pass: a slot-holding job arriving later still starts before it.
@@ -1892,6 +1938,7 @@ int main() {
   SlotHoldingJobsRunFirst();
   LearnedBoundariesWriteBeforeOrdinaryJobs();
   SlotHoldsStillPassAfterALearnedPass();
+  ExpeditedJobWritesBeforeOrdinaryJobs();
   FullQueueReplacesUnpinnedJobs();
   KeptJobsSpareTheCheckpointsOfAResetSlot();
   NewestPendingFrontierSurvives();

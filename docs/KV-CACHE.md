@@ -718,6 +718,18 @@ replaceable pending one (never a kept or active job). Component-cache sources
 pin no ledger bytes, so this is decided by whether a replaceable job exists,
 not by the bytes it would free; before 2026-11-27 a full queue refused every
 new checkpoint and stale boundaries published minutes late.
+The queue counts writes, not the snapshot arenas their host copies hold:
+when the arenas run out first, a capture for the disk supersedes one queued
+write that queue pressure may replace and whose own arenas cover what its
+copy lacks, the oldest such (one for one, as a full queue admits a job),
+instead of being refused for room.
+Only a write that a deeper queued write of its conversation covers is
+displaced, so each conversation keeps its deepest fallback for a cancelled
+request's retry or a restart, and never the one an unchanged retry waits
+for; each displacement logs `event=disk_displaced`. A write a request
+starts waiting for starts before older ordinary writes, as a learned
+boundary does, so a deep queue does not outlast the request's bounded wait
+(2026-12-13).
 
 **Disk metadata allowance.** Every disk checkpoint keeps its whole token list
 and chunk references in host memory, so one long conversation's checkpoints
