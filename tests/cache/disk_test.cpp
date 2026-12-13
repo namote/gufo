@@ -122,6 +122,39 @@ void Reject(F f) {
   }
   assert(failed);
 }
+void LongManifest() {
+  // 32 components at one million rows span 131072 chunk references.
+  // The token list and references together fit comfortably in v2.
+  auto m = Manifest();
+  m.tokens.resize(1 << 20, 7);
+  m.components.clear();
+  const auto append = [&] {
+    auto id = static_cast<unsigned>(m.components.size() + 1);
+    DiskComponent rows{{{id}, 1, ComponentKind::kAppendRows, 4, 256, 0},
+                       {{id}, m.tokens.size()},
+                       {},
+                       {},
+                       {}};
+    for (unsigned i = 0; i < m.tokens.size() / 256; ++i) {
+      auto file = Id(i);
+      file[2] = id;
+      rows.chunks.push_back({file, 1024, 99});
+    }
+    m.components.push_back(std::move(rows));
+  };
+  while (m.components.size() < 32)
+    append();
+  const auto decoded = DecodeManifest(EncodeManifest(m));
+  assert(decoded.tokens == m.tokens);
+  assert(decoded.components.size() == m.components.size());
+  for (std::size_t i = 0; i < m.components.size(); ++i)
+    assert(decoded.components[i].chunks == m.components[i].chunks);
+  // The references alone still fit, but the full record exceeds the byte
+  // budget once the token list and headers are included.
+  while (m.components.size() < 96)
+    append();
+  Reject([&] { (void)EncodeManifest(m); });
+}
 void Format() {
   const std::string check = "123456789";
   auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(check.data()),
@@ -153,10 +186,11 @@ void Format() {
       changed[changed.size() - 8 + i] = (checksum >> (8 * i)) & 255;
     Reject([&] { (void)DecodeManifest(changed); });
   };
-  malformed(8, 3);     // Unknown format with a valid checksum.
-  malformed(60, 255);  // Invalid purpose.
-  malformed(68, 255);  // Input length beyond the bounded remaining bytes.
-  malformed(75, 255);  // Token count beyond the remaining bytes.
+  malformed(8, 3);      // Unknown format with a valid checksum.
+  malformed(60, 255);   // Invalid purpose.
+  malformed(68, 255);   // Input length beyond the bounded remaining bytes.
+  malformed(75, 255);   // Token count beyond the remaining bytes.
+  malformed(133, 255);  // Chunk count beyond the remaining bytes.
   m.components[0].position.valid_rows = 4;
   Reject([&] { (void)EncodeManifest(m); });
   m = Manifest();
@@ -248,6 +282,13 @@ void LargePieceReadAndCorruption() {
   disk.Publish(Id(7), manifest, writes);
   auto snapshot = disk.Open({7});
   assert(snapshot);
+  const auto& owned = snapshot->Manifest().components[0].chunks.front();
+  disk.PrefetchPayload(*snapshot, false, owned, owned.bytes);
+  auto copy = owned;
+  disk.PrefetchPayload(*snapshot, false, copy, copy.bytes);
+  Reject([&] { disk.PrefetchPayload(*snapshot, true, owned, owned.bytes); });
+  ++copy.checksum;
+  Reject([&] { disk.PrefetchPayload(*snapshot, false, copy, copy.bytes); });
   const auto payload = *snapshot->Manifest().components[1].private_state;
   std::array<std::uint8_t, 513> staging{};
   std::size_t copied{};
@@ -381,12 +422,21 @@ void Conflicts() {
     DiskStore store(ledger, d.path, UINT64_MAX);
     assert(store.Entries().size() == 2);
   }
+  // A third owner agrees with a. The conflict with b must reject all three
+  // independently of their enumeration order.
+  auto c = a;
+  c.checkpoint = {9};
+  c.components[0].tail->file = Id(22);
+  c.components[1].private_state->file = Id(23);
+  Payloads(d.path, c);
+  Put(d.path, c, 9);
   b.components[0].chunks[0].checksum++;
   Put(d.path, b, 8);
   {
     DiskStore store(ledger, d.path, UINT64_MAX);
-    assert(store.Entries().empty() && store.Stats().rejected_manifests == 2);
+    assert(store.Entries().empty() && store.Stats().rejected_manifests == 3);
   }
+  fs::remove(d.path / "v2/manifests" / DiskFileName(Id(9)));
   b = a;
   b.checkpoint = {8};
   Put(d.path, b, 8);
@@ -783,11 +833,17 @@ void PublicationWithFullLedger() {
     Payloads(d.path, m);
     Put(d.path, m, 1 + i);
   }
+  // Recovery used to reserve over 2 MiB for the reference tree alone.
+  {
+    ResourceLedger recovery{{2 << 20, 2 << 20, 0, 0}};
+    DiskStore reopened(recovery, d.path, UINT64_MAX);
+    assert(reopened.Entries().size() == kManifests);
+  }
   constexpr std::size_t kLimit = 1ULL << 30;
   ResourceLedger full{{kLimit, kLimit, 0, kLimit}};
   DiskStore store(full, d.path, UINT64_MAX);
   assert(store.Entries().size() == kManifests);
-  // Leave far less than a catalog of 8,192 references needs (~2.4 MB),
+  // Leave less than a catalog of 8,192 references needs,
   // as a RAM cache at its budget does.
   constexpr std::size_t kHeadroom = 256 << 10;
   auto filler = full.Reserve(ResourceCategory::kMetadata,
@@ -888,6 +944,7 @@ void RetireKeepsSharedFiles() {
 }  // namespace
 int main() {
   Format();
+  LongManifest();
   ChecksumReference();
   LargePieceReadAndCorruption();
   Ownership();

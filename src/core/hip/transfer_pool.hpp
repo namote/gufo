@@ -34,6 +34,8 @@ public:
   [[nodiscard]] cache::Completion Copy(void* destination, const void* source,
                                        std::size_t bytes, CopyDirection,
                                        std::size_t piece_bytes);
+  [[nodiscard]] std::optional<cache::Completion> Gather(
+      std::span<const DeviceView>, std::span<std::byte>) override;
 
 private:
   friend class TransferPool;

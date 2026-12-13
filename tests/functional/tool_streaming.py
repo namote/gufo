@@ -239,9 +239,18 @@ def check_tool_streaming(client, model, checks, chat_result):
                 raise AssertionError("no partial argument reached the cancelling client")
         checks[f"tool_streaming_cancel_{thinking}"] = {
             "partial_arguments": received, "reasoning": reasoning}
-        assert bool(reasoning.strip()) == thinking, reasoning
+        # The same greedy request above establishes whether the model
+        # reasons before the call. Low effort also permits a direct call.
+        baseline = checks["tool_streaming_chat_thinking" if thinking
+                          else "tool_streaming_chat_plain"]
+        expected_reasoning = thinking and bool(baseline["reasoning"].strip())
+        assert bool(reasoning.strip()) == expected_reasoning, reasoning
         resumed = chat_result(client, body, True)
         checks[f"tool_streaming_after_cancel_{thinking}"] = resumed
+        assert bool(resumed["reasoning"].strip()) == expected_reasoning, resumed
+        for complete in (baseline, resumed):
+            tokens = complete["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            assert (tokens > 0) == expected_reasoning, complete
         assert resumed["finish"] == "tool_calls" and len(resumed["tools"]) == 1, resumed
         assert json.loads(resumed["tools"][0]["function"]["arguments"]) == EXPECTED, resumed
         assert not resumed["text"].strip(), resumed

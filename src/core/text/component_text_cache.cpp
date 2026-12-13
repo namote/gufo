@@ -389,7 +389,8 @@ std::size_t ComponentTextCache::WriteBackIdle(
           !entry->holds_rows || !entry->live_persist ||
           now - entry->idle_since < idle_for ||
           size < Impl::kUncoveredCaptureTokens ||
-          (covered && covered + Impl::kUncoveredCaptureTokens > size))
+          (covered && covered + Impl::kUncoveredCaptureTokens > size) ||
+          impl_->KeepFrontierWrite(*entry))
         continue;
       // A frontier extending a checkpoint of its own lineage still queued
       // would write that checkpoint's chunks again: wait until it is durable
@@ -397,21 +398,32 @@ std::size_t ComponentTextCache::WriteBackIdle(
       const auto& live = entry->live_input;
       const auto extends = [&](const auto& prefix, const auto& prefix_input) {
         return prefix.size() < size &&
-               At(live, prefix.size()) == prefix_input &&
+               std::ranges::equal(live.At(prefix.size()), prefix_input) &&
                std::equal(prefix.begin(), prefix.end(),
                           entry->live_tokens.begin());
       };
-      // Only this execution's own pending checkpoints may cover it: the
-      // persistence callback adopts no other (DurableCapture::branch).
+      // During service also wait for a nearby shared boundary. A reset can
+      // use it once protected. Only this branch can supply ancestor chunks,
+      // so shutdown still writes the frontier of a different execution.
       if (std::ranges::any_of(impl_->pending_durable, [&](const auto& capture) {
-            return capture && capture->branch == entry->branch &&
-                   extends(capture->manifest.tokens, capture->manifest.input);
+            if (!capture)
+              return false;
+            if (capture->branch == entry->branch)
+              return extends(capture->manifest.tokens, capture->manifest.input);
+            return idle_for != std::chrono::milliseconds::zero() &&
+                   impl_->NearbyBoundary(*entry, *capture);
           })) {
         // Written once that write settles: the caller tries again.
         deferred = true;
         continue;
       }
       try {
+        // Another execution may already have written this exact frontier.
+        // Only a generated checkpoint can resume at any alignment.
+        if (impl_->index.HasCheckpoint(
+                {impl_->identity, entry->live_tokens, live}, size,
+                cache::CheckpointPurpose::kGenerated))
+          continue;
         tokens = entry->live_tokens;
         input = entry->live_input;
       } catch (const std::bad_alloc&) {
@@ -693,12 +705,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   // A queued disk write this request restores from its captured bytes
   // (QueuedPoint) instead of waiting for its publication.
   std::optional<Impl::QueuedHold> queued;
-  // Prefill continues a checkpoint exactly only from an aligned position.
-  // The complete prompt stays off the alignment for an unchanged retry,
-  // which continues it without prefill; a longer prompt takes an aligned
-  // boundary instead (TextRunnerCapabilities::prefill_alignment).
-  const std::size_t alignment = std::max<std::size_t>(
-      1, impl_->runner->Descriptor().capabilities.prefill_alignment);
+  const bool whole_prompt = impl_->runner->ReusesWholePrompt(context.get());
   {
     const std::lock_guard lock(impl_->mutex);
     if (impl_->catalog)
@@ -727,9 +734,11 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         // Only reported (lookup_result): unknown agreement reads as none.
       }
     }
+    const auto indexed = impl_->ReuseFrom(found, prompt.size(), whole_prompt);
     if (reuse) {
       if (const auto choice =
-              impl_->FindRewind(found, prompt, input, context.get())) {
+              impl_->FindRewind(prompt, input, indexed.live,
+                                indexed.rewind_floor, whole_prompt)) {
         entry = impl_->entries[choice->index].get();
         live = entry->live_location;
         rewind = choice->point;
@@ -745,26 +754,20 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     // (HeldElsewhere), when no stored checkpoint and no idle live frontier
     // reaches it (one continued in place keeps priority).
     if (reuse && !entry) {
-      const bool whole = impl_->runner->ReusesWholePrompt(context.get());
-      const auto reached = impl_->Reached(found, prompt.size(), whole);
-      if (auto point = impl_->HeldElsewhere(prompt, input, whole);
-          point && reached < point->tokens.size()) {
+      if (auto point = impl_->HeldElsewhere(prompt, input, whole_prompt);
+          point && indexed.Reached() < point->tokens.size()) {
         rewind = std::move(point);
         from_held = true;
-      } else if (auto hold = impl_->HoldQueued(prompt, input, whole);
-                 hold && reached < hold->capture->manifest.tokens.size()) {
+      } else if (auto hold = impl_->HoldQueued(prompt, input, whole_prompt);
+                 hold &&
+                 indexed.Reached() < hold->capture->manifest.tokens.size()) {
         queued = std::move(hold);
       }
     }
-    if (!entry && !rewind && !queued && found.selected &&
-        found.selected->live) {
-      const auto location = *found.selected->live;
-      auto& selected_entry = *impl_->entries.at(location.slot.value - 1);
-      if (!selected_entry.busy) {
-        entry = &selected_entry;
-        live = location;
-        rewind_wanted = rewind_wanted || entry->drops_reply;
-      }
+    if (!entry && !rewind && !queued && indexed.slot) {
+      live = found.selected->live;
+      entry = indexed.slot;
+      rewind_wanted = rewind_wanted || entry->drops_reply;
     }
     if (!entry)
       entry = impl_->SelectCold();
@@ -831,6 +834,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     request.persist = persist;
     request.reuse = reuse;
     request.rewind_wanted = rewind_wanted;
+    request.whole_prompt = whole_prompt;
     request.state->SetCancellationCheck(cancelled);
     request.state->SetStopAtEos(stop_at_eos);
     impl_->runner->SetPromptContext(*request.state, context);
@@ -842,7 +846,6 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     // of a prompt that ends there; serve that prompt from a shallower boundary.
     // A request whose last prompt token must run (a detecting dynamic
     // abliteration request) reuses at most all but that token.
-    const bool whole_prompt = impl_->runner->ReusesWholePrompt(context.get());
     const auto decodable = [&](std::size_t boundary) {
       return boundary < prompt.size() ||
              (whole_prompt && impl_->runner->HasDecodeFrontier(*request.state));
@@ -933,18 +936,14 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         std::shared_ptr<RewindPoint> stale_prompt_end, stale_rewind,
             stale_previous;
         const std::lock_guard lock(impl_->mutex);
-        // A held prompt end this prompt does not repeat belongs to the
-        // abandoned frontier.
-        if (entry->prompt_end &&
-            !Impl::Prefixes(entry->prompt_end->tokens, prompt))
+        // Only the restored prefix belongs to this execution. Beyond it
+        // even matching tokens may represent a different image, or rows
+        // that this request recomputes from another boundary.
+        if (entry->prompt_end && entry->prompt_end->tokens.size() > n)
           stale_prompt_end = std::exchange(entry->prompt_end, {});
-        // So does such a rewind point (served from the held one): without a
-        // disk it has nowhere to go, and its arenas are this request's
-        // room for its own (Commit would drop it anyway).
-        if (!impl_->queue && entry->rewind &&
-            !Impl::Prefixes(entry->rewind->tokens, prompt))
+        if (entry->rewind && entry->rewind->tokens.size() > n)
           stale_rewind = std::exchange(entry->rewind, {});
-        if (entry->previous && !Impl::Prefixes(entry->previous->tokens, prompt))
+        if (entry->previous && entry->previous->tokens.size() > n)
           stale_previous = std::exchange(entry->previous, {});
         entry->branch = std::make_shared<const std::uint8_t>(0);
         if (entry->durable &&
@@ -1003,11 +1002,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     for (const auto& candidate : found.candidates) {
       if (restored || (cancelled && cancelled()))
         break;
-      // Never load a whole-prompt candidate the request cannot use.
-      if (candidate.live ||
-          (!whole_prompt && candidate.boundary >= prompt.size()) ||
-          (candidate.boundary % alignment != 0 &&
-           candidate.boundary < prompt.size() && !AnyPosition(candidate)))
+      if (!impl_->CanRestore(candidate, prompt.size(), whole_prompt))
         continue;
       try {
         if (candidate.durable && impl_->streaming) {
@@ -1144,36 +1139,29 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   if (!impl_->queue)
     return std::nullopt;
   const auto input = Inputs(prompt.size(), context);
-  const std::size_t alignment = std::max<std::size_t>(
-      1, impl_->runner->Descriptor().capabilities.prefill_alignment);
   const bool whole = impl_->runner->ReusesWholePrompt(context);
   const std::lock_guard lock(impl_->mutex);
   const auto found =
       impl_->Lookup({impl_->identity, prompt, input, stable, true});
-  std::size_t best = found.selected ? found.selected->boundary : 0;
-  // A held prompt end already serves an unchanged retry: nothing to wait for.
-  const auto choice = impl_->FindRewind(prompt, input, 0, 0, whole);
-  if (choice)
-    best = std::max(best, choice->boundary);
+  const auto indexed = impl_->ReuseFrom(found, prompt.size(), whole);
+  const auto choice = impl_->FindRewind(prompt, input, indexed.live,
+                                        indexed.rewind_floor, whole);
+  std::size_t best = choice ? choice->boundary : indexed.Reached();
   const auto held = impl_->HeldElsewhere(prompt, input, whole);
-  if (held)
+  if (!choice && held)
     best = std::max(best, held->tokens.size());
   // Nor is a queued write Acquire restores from its captured bytes, which it
   // does when no slot's point serves the prompt (QueuedPoint).
   const auto queued =
       choice || held ? nullptr : impl_->QueuedPoint(prompt, input, whole);
-  if (queued && impl_->Reached(found, prompt.size(), whole) <
-                    queued->manifest.tokens.size())
+  if (queued)
     best = std::max(best, queued->manifest.tokens.size());
   // What any number of waiting requests can restore: not an idle slot's live
   // frontier or in-place point, which serves the first of them only, nor a
   // queued write reading rows that slot lent it.
-  std::size_t shared = held ? held->tokens.size() : 0;
-  for (const auto& candidate : found.candidates)
-    if (!candidate.live && (whole || candidate.boundary < prompt.size()) &&
-        (candidate.boundary % alignment == 0 ||
-         candidate.boundary >= prompt.size() || AnyPosition(candidate)))
-      shared = std::max<std::size_t>(shared, candidate.boundary);
+  std::size_t shared = indexed.stored;
+  if (held)
+    shared = std::max(shared, held->tokens.size());
   if (const auto point =
           queued ? queued : impl_->QueuedPoint(prompt, input, whole);
       point && point->OwnsItsPieces())
@@ -1187,10 +1175,9 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     if (checkpoint_id && id != checkpoint_id)
       continue;
     const auto& tokens = capture->manifest.tokens;
-    // Acquire skips an unaligned prompt checkpoint below the prompt end.
-    if (tokens.size() > prompt.size() ||
-        (tokens.size() % alignment != 0 && tokens.size() < prompt.size() &&
-         capture->manifest.purpose != cache::CheckpointPurpose::kGenerated) ||
+    if (!impl_->CanRestore(tokens.size(), prompt.size(), whole,
+                           capture->manifest.purpose ==
+                               cache::CheckpointPurpose::kGenerated) ||
         capture->manifest.input != At(input, tokens.size()) ||
         !std::equal(tokens.begin(), tokens.end(), prompt.begin()))
       continue;
@@ -1203,11 +1190,15 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     // cap (the scheduler's PublicationLimit). A usable live frontier serves
     // it without a restore.
     const bool exact_retry = whole && tokens.size() == prompt.size() &&
-                             !(found.selected && found.selected->live) &&
+                             !indexed.live &&
                              prompt.size() - std::min(prompt.size(), best) <=
                                  TextPendingPublication::kMinimumGainTokens;
+    // If Acquire would still choose the in-place point after publication,
+    // let this retry take it now. Other waiters may still need the write.
+    const bool in_place =
+        choice && choice->boundary >= Impl::RewindFloor(capture->manifest);
     const bool short_replay =
-        exact_retry ||
+        (exact_retry && !in_place) ||
         (best == 0 &&
          prompt.size() <= TextPendingPublication::kMinimumGainTokens);
     // The same, when only what every waiter can restore (`shared`) is left.
@@ -1224,17 +1215,14 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
       continue;
     if (!selected || candidate.pending_tokens > selected->pending_tokens ||
         (candidate.pending_tokens == selected->pending_tokens &&
-         id < selected->checkpoint_id))
+         id < selected->checkpoint_id)) {
       selected = candidate;
+      selected->priority = capture->publication.lock();
+    }
   }
   // A query with a side effect: when an unchanged retry starts waiting (no
   // tracked job yet), its write stops yielding (Impl::hurry) for at most the
   // retry's longest wait. Re-polls do not renew it.
-  // The write a request starts waiting for (no tracked job yet) starts
-  // before older ordinary writes (PersistenceQueue::Expedite): a deep queue
-  // would otherwise outlast the request's bounded wait.
-  if (!checkpoint_id && selected && selected->WorthWaiting())
-    (void)impl_->queue->Expedite(cache::CheckpointId{selected->checkpoint_id});
   if (!checkpoint_id && selected && selected->exact_retry &&
       selected->WorthWaiting() && impl_->hurry != selected->checkpoint_id) {
     impl_->hurry = selected->checkpoint_id;

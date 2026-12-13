@@ -57,6 +57,10 @@ bool ComponentTextCache::Lease::TryReserveSnapshot(
     return false;
   if (tokens.empty())
     tokens = std::span<const cache::Token>(impl_->prompt).first(boundary);
+  if (purpose == SnapshotPurpose::kBranchPoint &&
+      impl_->cache->HoldsExactly(tokens, impl_->input.Through(tokens.size()),
+                                 cache::CheckpointPurpose::kLearned))
+    return false;
   impl_->capture_tokens.assign(tokens.begin(), tokens.end());
   impl_->purpose = purpose;
   return true;
@@ -228,30 +232,11 @@ std::size_t ComponentTextCache::Lease::Commit(
     // after it.
     if (impl_->rewind_point)
       impl_->entry->rewind = std::move(impl_->rewind_point);
-    // So does a held prompt end; it replaces the slot's.
-    if (impl_->held_point) {
-      auto& cache = *impl_->cache;
-      auto& point = impl_->held_point;
-      // A disk one while its write is still queued, or when that write
-      // ended unpublished (superseded or failed: Completed keeps it then);
-      // one the disk now holds goes. One in memory only (no disk job) stays.
-      const bool ended =
-          point->pending_checkpoint &&
-          std::ranges::none_of(cache.pending_durable, [&](const auto& capture) {
-            return capture && capture->manifest.checkpoint.value ==
-                                  point->pending_checkpoint;
-          });
-      const bool published =
-          ended && cache.index.HasCheckpoint(
-                       {cache.identity, point->tokens, point->inputs},
-                       point->tokens.size());
-      if (ended)
-        point->pending_checkpoint = 0;
-      dropped.push_back(published ? std::move(point)
-                                  : std::exchange(impl_->entry->prompt_end,
-                                                  std::move(point)));
-      point.reset();
-    }
+    // A regenerate can still use the prompt after its write publishes,
+    // including when the writer finished before the reply did.
+    if (impl_->held_point)
+      dropped.push_back(std::exchange(impl_->entry->prompt_end,
+                                      std::move(impl_->held_point)));
     // A point the new frontier does not extend serves no prompt: its rows
     // return now (released below, outside the lock).
     if (impl_->entry->rewind &&

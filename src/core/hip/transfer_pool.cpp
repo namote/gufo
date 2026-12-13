@@ -54,6 +54,14 @@ struct TransferLease {
   hipStream_t Stream() const {
     return bound_stream ? bound_stream : Slot().stream;
   }
+  void Enqueue(void* destination, const void* source, std::size_t bytes,
+               hipMemcpyKind kind) {
+    const auto status =
+        hipMemcpyAsync(destination, source, bytes, kind, Stream());
+    if (status != hipSuccess)
+      failed = true;
+    Check(status);
+  }
   cache::TransferResult Drain() noexcept {
     if (hipStreamSynchronize(Stream()) != hipSuccess)
       failed = true;
@@ -163,7 +171,7 @@ cache::Completion TransferStream::Copy(void* destination, const void* source,
                                        std::size_t bytes,
                                        CopyDirection direction,
                                        std::size_t piece_bytes) {
-  const auto stream = Native();
+  (void)Native();
   if (!piece_bytes || (bytes && (!destination || !source)) ||
       (direction != CopyDirection::kDeviceToHost &&
        direction != CopyDirection::kHostToDevice))
@@ -174,17 +182,33 @@ cache::Completion TransferStream::Copy(void* destination, const void* source,
   try {
     for (std::size_t offset = 0; offset < bytes;) {
       const auto piece = std::min(piece_bytes, bytes - offset);
-      const auto status = hipMemcpyAsync(
-          static_cast<std::byte*>(destination) + offset,
-          static_cast<const std::byte*>(source) + offset, piece, kind, stream);
-      if (status != hipSuccess)
-        lease_->failed = true;
-      Check(status);
+      lease_->Enqueue(static_cast<std::byte*>(destination) + offset,
+                      static_cast<const std::byte*>(source) + offset, piece,
+                      kind);
       offset += piece;
     }
     return Complete();
   } catch (...) {
     // Includes host metadata failure after some copies were already queued.
+    (void)Synchronize();
+    throw;
+  }
+}
+std::optional<cache::Completion> TransferStream::Gather(
+    std::span<const DeviceView> sources, std::span<std::byte> destination) {
+  (void)Native();
+  try {
+    for (const auto source : sources) {
+      if (source.empty() || source.size() > destination.size())
+        throw std::invalid_argument("invalid device read size");
+      lease_->Enqueue(destination.data(), source.data(), source.size(),
+                      hipMemcpyDeviceToHost);
+      destination = destination.subspan(source.size());
+    }
+    if (!destination.empty())
+      throw std::invalid_argument("incomplete device read");
+    return Complete();
+  } catch (...) {
     (void)Synchronize();
     throw;
   }

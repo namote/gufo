@@ -852,8 +852,9 @@ nix develop -c python3 tests/functional/publication_wait.py \
 
 The runner uses a fresh 8 GiB disk tier and retains all HTTP requests/responses
 and timings. It removes its own cache after the run. After releasing the gate it
-waits for the follow-up's own prompt end to publish; the unchanged retry must
-then restore the whole prompt from disk and match cold exactly. The bounded wait
+waits for the follow-up's own prompt end to publish. An immediate retry must
+restore it in place. A retry after restart must restore the whole prompt from
+disk. Both answers must match cold exactly. The bounded wait
 #617 added still applies when a queued write cannot be restored (its rows are
 gone); the scheduler and cache unit tests cover it, since this workload always
 keeps the queued bytes restorable. The former `bound`/`publish` cases and

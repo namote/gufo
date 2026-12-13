@@ -164,6 +164,41 @@ void Transfers() {
   assert(allocations == before + 2);  // only the explicitly created other pool
   assert(hipFree(device) == hipSuccess);
 }
+void GatherRetainedRows() {
+  hip::HostAllocations host;
+  std::byte* output{};
+  assert(host.Allocate(&output, block_bytes) == hipSuccess);
+  std::byte* device{};
+  assert(hipMalloc(&device, block_bytes) == hipSuccess);
+  assert(hipMemset(device, 1, 64) == hipSuccess);
+  assert(hipMemset(device + 64, 2, 16) == hipSuccess);
+  assert(hipDeviceSynchronize() == hipSuccess);
+  using View = cache::Stream::DeviceView;
+  const View rows[] = {{device + 64, 16}, {device, 64}};
+  const std::span out(output, 80);
+  hip::TransferPool pool(1);
+  {
+    auto stream = pool.TryAcquire();
+    auto read = stream->Gather(rows, out);
+    assert(read && read->Wait() == Result::kSucceeded);
+    for (std::size_t i = 0; i < out.size(); ++i)
+      assert(out[i] == (i < 16 ? std::byte{2} : std::byte{1}));
+    Throws<std::logic_error>([&] { (void)stream->Complete(); });
+  }
+  {
+    auto stream = pool.TryAcquire();
+    std::fill(out.begin(), out.end(), std::byte{0});
+    fail_copy = true;
+    copies_before_failure = 1;
+    Throws<std::runtime_error>([&] { (void)stream->Gather(rows, out); });
+    fail_copy = false;
+    // The first transfer already drained and no third lease can reuse a
+    // stream whose second submission failed.
+    assert(out[0] == std::byte{2} && out[16] == std::byte{0});
+  }
+  assert(pool.RetiredSlots() == 1 && !pool.TryAcquire());
+  assert(hipFree(device) == hipSuccess);
+}
 void BoundTransfers() {
   struct Owner {
     hipStream_t stream{};
@@ -343,6 +378,7 @@ int main() {
   assert(hipGetDeviceProperties(&properties, 0) == hipSuccess);
   assert(std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0);
   Transfers();
+  GatherRetainedRows();
   BoundTransfers();
   LifetimeAndFailures();
   PendingStreams();

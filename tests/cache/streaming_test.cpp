@@ -601,6 +601,8 @@ struct FakeSettled final : CompletionSignal {
 struct CountingPool {
   std::size_t capacity, live{}, peak{};
   bool fake_only{};  // the fake adapter restores only through FakeStream
+  bool gather{}, fail_gather{};
+  std::size_t batches{}, copies{}, drained{};
   struct Lent final : Stream {
     explicit Lent(CountingPool& pool) : pool(&pool) {
       pool.peak = std::max(pool.peak, ++pool.live);
@@ -611,6 +613,26 @@ struct CountingPool {
     }
     TransferResult Synchronize() noexcept override {
       return inner.Synchronize();
+    }
+    std::optional<Completion> Gather(std::span<const DeviceView> views,
+                                     std::span<std::byte> out) override {
+      if (!pool->gather)
+        return {};
+      ++pool->batches;
+      pool->copies += views.size();
+      return inner.Submit([this,
+                           views = std::vector(views.begin(), views.end()),
+                           out]() mutable {
+        ++pool->drained;
+        for (const auto view : views) {
+          assert(view.size() <= out.size());
+          std::memcpy(out.data(), view.data(), view.size());
+          out = out.subspan(view.size());
+        }
+        assert(out.empty());
+        return pool->fail_gather ? TransferResult::kFailed
+                                 : TransferResult::kSucceeded;
+      });
     }
     FakeStream inner{true};
     CountingPool* pool;
@@ -625,6 +647,7 @@ struct CountingPool {
 };
 struct ReadAheadRun {
   std::size_t issued{}, settled{}, in_flight{}, sub_pieces_ahead{};
+  std::size_t batches{}, copies{};
   std::size_t foreground_refused{}, host_reads{}, skipped_copies{};
   std::size_t peak_live{};
 };
@@ -634,6 +657,7 @@ struct ReadAheadOptions {
   std::size_t stop_at = 0;  // request a stop at this issued copy (0: never)
   bool mixed = false;       // every other source is host memory
   bool rewrite = false;     // write the same files again under a new manifest
+  bool retained{}, gather{}, fail_gather{};
 };
 // Writes the fixture with 8-byte staging, so every chunk (16 bytes) and the
 // private state (32 bytes) span several pieces, and 64 bytes of read-ahead
@@ -641,14 +665,17 @@ struct ReadAheadOptions {
 // as a concurrent restore or capture would.
 ReadAheadRun WriteWithReadAhead(const ReadAheadOptions& options) {
   Directory dir;
-  ResourceLedger ledger{{1 << 22, 1 << 21, 8 + 64, 4096}};
+  const auto bytes = options.retained ? 64u : 8u;
+  ResourceLedger ledger{{1 << 22, 1 << 21, bytes * 9, 4096}};
   DiskStore disk(ledger, dir.path, 1 << 20);
   ReadAheadRun run;
   CountingPool pool{options.streams};
+  pool.gather = options.gather;
+  pool.fail_gather = options.fail_gather;
   StreamedStore store(
-      ledger, disk, 8, Allocate, [&] { return pool.Acquire(); }, 64,
+      ledger, disk, bytes, Allocate, [&] { return pool.Acquire(); }, bytes * 8,
       [&](std::size_t keep_free) { return pool.Acquire(keep_free); });
-  assert(store.ReadAheadBytes() == 64);
+  assert(store.ReadAheadBytes() == bytes * 8);
   // A rewrite first writes files 101 and up.
   Fixture fixture(ledger, 1, options.rewrite ? 100 : 0);
   std::stop_source stop;
@@ -671,6 +698,16 @@ ReadAheadRun WriteWithReadAhead(const ReadAheadOptions& options) {
         buffer.file = renamed(i);
       const auto* data = buffer.owner->data();
       const bool skipped = rename && i == kept;
+      if (options.retained && !buffer.private_file) {
+        sources.emplace_back(
+            buffer.file, buffer.alignment, buffer.owner, *buffer.owner,
+            [&](auto view, auto destination, Stream&) {
+              ++run.copies;
+              std::memcpy(destination.data(), view.data(), destination.size());
+              return Completion(TransferResult::kSucceeded);
+            });
+        continue;
+      }
       if (options.mixed && i % 2) {
         // Host memory: read in place, settled at once.
         sources.emplace_back(
@@ -736,7 +773,7 @@ ReadAheadRun WriteWithReadAhead(const ReadAheadOptions& options) {
     }
   } catch (const std::exception& error) {
     failed = true;
-    if (!options.fail_at && !options.stop_at)
+    if (!options.fail_at && !options.stop_at && !options.fail_gather)
       std::fprintf(stderr, "read-ahead write failed: %s\n", error.what());
   } catch (...) {
     failed = true;
@@ -746,10 +783,15 @@ ReadAheadRun WriteWithReadAhead(const ReadAheadOptions& options) {
   assert(run.issued == run.settled);
   assert(pool.live == 0);
   assert(run.foreground_refused == 0);
-  assert(failed == (options.fail_at || options.stop_at));
+  assert(failed == (options.fail_at || options.stop_at || options.fail_gather));
+  assert(pool.batches == pool.drained);
+  run.batches = pool.batches;
+  run.copies += pool.copies;
   run.peak_live = pool.peak;
   if (!failed) {
     pool.fake_only = true;
+    const std::array<Token, 1> next{43};
+    fixture.adapter.Append(*fixture.source, next, next);
     for (CheckpointId id : {CheckpointId{1}, CheckpointId{2}}) {
       if (id.value == 2 && !options.rewrite)
         continue;
@@ -757,9 +799,36 @@ ReadAheadRun WriteWithReadAhead(const ReadAheadOptions& options) {
       assert(store.Restore(id, fixture.manifest.compatibility, fixture.adapter,
                            *restored, timing));
       assert(fixture.adapter.RecurrentHash(*restored) == fixture.hash);
+      fixture.adapter.Append(*restored, next, next);
+      assert(fixture.adapter.RecurrentHash(*restored) ==
+             fixture.adapter.RecurrentHash(*fixture.source));
     }
   }
   return run;
+}
+void RetainedRowsShareARead() {
+  // A file already on disk is excluded from both Gather and direct copies.
+  // A stream declining Gather still reads every view at buffer offset zero.
+  for (bool gather : {false, true}) {
+    const auto run =
+        WriteWithReadAhead({.streams = kReservedTransferStreams + 2,
+                            .rewrite = true,
+                            .retained = true,
+                            .gather = gather});
+    const auto first =
+        WriteWithReadAhead({.streams = kReservedTransferStreams + 2,
+                            .retained = true,
+                            .gather = gather});
+    // The shared chunk fits in one staging piece. Only the first write
+    // reads it, even with spare room in a gathered copy.
+    assert(run.copies == 2 * first.copies - 1);
+    assert(run.copies > 0 && (run.batches > 0) == gather);
+    if (gather)
+      assert(run.batches * 3 <= run.copies);
+  }
+  assert(WriteWithReadAhead(
+             {.retained = true, .gather = true, .fail_gather = true})
+             .batches > 0);
 }
 void SubPiecesQueueAheadWithinBounds() {
   // With streams to spare, the read-ahead depth bounds the copies in flight,
@@ -777,12 +846,11 @@ void SubPiecesQueueAheadWithinBounds() {
   // Host sources read in place; device ones still queue ahead.
   const auto mixed = WriteWithReadAhead({.mixed = true});
   assert(mixed.host_reads > 0 && mixed.in_flight > 1);
-  // A file already on disk between files that are read: copies queued for
-  // it are retired and settle before the buffer serves again, with streams
-  // to spare and with a pool that forces the write to settle them early.
+  // Neither a wide nor a narrow pool queues the verified file between
+  // two sources that do need a read.
   for (std::size_t streams : {std::size_t{1000}, kReservedTransferStreams + 3})
     assert(WriteWithReadAhead({.streams = streams, .rewrite = true})
-               .skipped_copies > 0);
+               .skipped_copies == 0);
 }
 void ReadAheadDrainsOnFailureAndStop() {
   // A failed copy and a stop each end the write with every queued copy
@@ -1208,21 +1276,21 @@ void DroppedHostJobFreesItsMemory() {
       std::ranges::all_of(owners, [](const auto& o) { return o.expired(); }));
   assert(failed.size() == 1 && failed.front().value == 1);
 }
-void SlotHoldingJobsRunFirst() {
-  // While a write runs, a slot-holding job submitted after an ordinary one
-  // starts before it, but passes it only once: a second slot-holding job
-  // waits for the ordinary one.
+void SlotHoldingJobsRunFirst(bool preserve) {
+  // A slot hold may jump, then the oldest job must run. A second slot
+  // hold need not wait for the entire backlog, even when a reset relies
+  // on the ordinary writes.
   Directory dir;
   ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
   DiskStore disk(ledger, dir.path, 1 << 20);
   StreamedStore streams(ledger, disk, 16, Allocate, Lease);
   Fixture first(ledger), ordinary(ledger, 2, 30), holding(ledger, 3, 60),
-      later(ledger, 4, 120);
+      later(ledger, 4, 120), backlog(ledger, 5, 150);
   std::atomic<bool> idle{}, started{};
   std::mutex order_mutex;
   std::vector<std::uint64_t> order;
   PersistenceQueue queue(
-      ledger, streams, 4, 1 << 20,
+      ledger, streams, 5, 1 << 20,
       [&] {
         started = true;
         return idle.load();
@@ -1238,17 +1306,28 @@ void SlotHoldingJobsRunFirst() {
       PersistenceJob(ledger, Id(100), first.manifest, first.Sources())));
   while (!started)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(queue.Keep(first.manifest.checkpoint));
+  assert(!queue.Keep(ordinary.manifest.checkpoint));
   assert(queue.TrySubmit(
       PersistenceJob(ledger, Id(101), ordinary.manifest, ordinary.Sources())));
+  assert(queue.TrySubmit(
+      PersistenceJob(ledger, Id(104), backlog.manifest, backlog.Sources())));
+  if (preserve) {
+    assert(queue.Keep(ordinary.manifest.checkpoint));
+    assert(queue.Keep(backlog.manifest.checkpoint));
+  }
   PersistenceJob job(ledger, Id(102), holding.manifest, holding.Sources());
   job.KeepUnderPressure();
   assert(queue.TrySubmit(std::move(job)));
   PersistenceJob next(ledger, Id(103), later.manifest, later.Sources());
   next.KeepUnderPressure();
   assert(queue.TrySubmit(std::move(next)));
+  const Fixture extra(ledger, 6, 210);
+  assert(queue.CanAccept(extra.manifest) == !preserve);
   idle = true;
   queue.Drain();
-  assert((order == std::vector<std::uint64_t>{1, 3, 2, 4}));
+  assert(!queue.Keep(ordinary.manifest.checkpoint));
+  assert((order == std::vector<std::uint64_t>{1, 3, 2, 4, 5}));
 }
 void LearnedBoundariesWriteBeforeOrdinaryJobs() {
   // Concurrent forks wait for their leader's branch point (a learned
@@ -1292,6 +1371,8 @@ void LearnedBoundariesWriteBeforeOrdinaryJobs() {
     assert(queue.TrySubmit(std::move(job)));
     assert(queue.TrySubmit(
         PersistenceJob(ledger, Id(103), learned.manifest, learned.Sources())));
+    // A reset relying on the learned prefix must not demote it.
+    assert(queue.Keep(learned.manifest.checkpoint));
     assert(queue.TrySubmit(
         PersistenceJob(ledger, Id(104), later.manifest, later.Sources())));
     idle = true;
@@ -1338,14 +1419,69 @@ void ExpeditedJobWritesBeforeOrdinaryJobs() {
     if (kept)
       job.KeepUnderPressure(false);
     assert(queue.TrySubmit(std::move(job)));
-    assert(queue.TrySubmit(
-        PersistenceJob(ledger, Id(103), waited.manifest, waited.Sources())));
-    assert(queue.Expedite(CheckpointId{4}));
-    assert(!queue.Expedite(CheckpointId{1}));  // Already writing.
+    PersistenceJob write(ledger, Id(103), waited.manifest, waited.Sources());
+    const auto publication = write.Publication();
+    assert(queue.TrySubmit(std::move(write)));
+    const auto waiting = publication.lock();
+    assert(waiting);
     idle = true;
     queue.Drain();
     assert((order == (kept ? std::vector<std::uint64_t>{1, 2, 3, 4}
                            : std::vector<std::uint64_t>{1, 4, 2, 3})));
+  }
+}
+void WaitingForPublicationProtectsTheExactWrite() {
+  // With room, a longer prompt would coalesce the awaited boundary.
+  // Without room, an unrelated prompt would replace it under pressure.
+  for (const bool full : {false, true}) {
+    Directory dir;
+    ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
+    DiskStore disk(ledger, dir.path, 1 << 20);
+    StreamedStore streams(ledger, disk, 16, Allocate, Lease);
+    Fixture first(ledger, 1, 0, 32), waited(ledger, 2, 40, 48),
+        newer(ledger, 3, 80, 64);
+    if (full)
+      ++newer.manifest.tokens.front();
+    std::atomic<bool> idle{}, started{};
+    PersistenceQueue queue(
+        ledger, streams, full ? 2 : 3, 1 << 20,
+        [&] {
+          started = true;
+          return idle.load();
+        },
+        {}, {}, std::chrono::hours(1));
+    assert(queue.TrySubmit(
+        PersistenceJob(ledger, Id(1001), first.manifest, first.Sources())));
+    while (!started)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    PersistenceJob write(ledger, Id(1002), waited.manifest,
+                         waited.HostSources());
+    const auto publication = write.Publication();
+    auto one = publication.lock();
+    assert(queue.TrySubmit(std::move(write)));
+    auto two = publication.lock();
+    assert(one && two);
+    two.reset();
+    const std::array<PersistenceQueue::Candidate, 1> candidates{{{{2}, 4096}}};
+    assert(!queue.Supersede(newer.manifest, false, candidates, 4096));
+    const auto submit = [&] {
+      return queue.TrySubmit(PersistenceJob(ledger, Id(1003), newer.manifest,
+                                            newer.HostSources()));
+    };
+    assert(queue.CanAccept(newer.manifest) == !full);
+    assert(submit() == !full);
+    assert(queue.Stats().superseded == 0);
+    if (full) {
+      // The last waiter times out. No stale priority can clog the queue.
+      one.reset();
+      assert(queue.CanAccept(newer.manifest));
+      assert(submit());
+      assert(queue.Stats().superseded == 1);
+    }
+    idle = true;
+    queue.Drain();
+    assert(bool(disk.Open({2})) == !full);
+    assert(disk.Open({3}));
   }
 }
 void SlotHoldsStillPassAfterALearnedPass() {
@@ -1923,6 +2059,7 @@ int main() {
   LiveRowsStreamWithoutWholeHistoryBacking();
   YieldingWriteHoldsNoFinishedPins();
   DeviceReadsQueueAheadOfTheWriter();
+  RetainedRowsShareARead();
   SubPiecesQueueAheadWithinBounds();
   ReadAheadDrainsOnFailureAndStop();
   BorrowedSourcesWaitWithoutBlockingForeground();
@@ -1935,10 +2072,12 @@ int main() {
   HeldSourcesReturnBeforePayloadSyncs();
   HostSourcesWriteInPlaceAndFreeAsRead();
   DroppedHostJobFreesItsMemory();
-  SlotHoldingJobsRunFirst();
+  SlotHoldingJobsRunFirst(false);
+  SlotHoldingJobsRunFirst(true);
   LearnedBoundariesWriteBeforeOrdinaryJobs();
   SlotHoldsStillPassAfterALearnedPass();
   ExpeditedJobWritesBeforeOrdinaryJobs();
+  WaitingForPublicationProtectsTheExactWrite();
   FullQueueReplacesUnpinnedJobs();
   KeptJobsSpareTheCheckpointsOfAResetSlot();
   NewestPendingFrontierSurvives();

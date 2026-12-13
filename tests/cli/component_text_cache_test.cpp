@@ -384,6 +384,75 @@ void CancelledPrefillKeepsCompletedSteps() {
   }
 }
 
+void LongChatTailFallback() {
+  // A second question edits the same long user turn, before its stable
+  // boundary. The first request has no system or learned prefix there.
+  const TemporaryDirectory temp("gufo-component-chat-tail");
+  TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                  .capacity_bytes = 1 << 24,
+                                  .min_checkpoint_step_tokens = 1024};
+  const auto runner = std::make_shared<Runner>();
+  runner->alignment = 4;
+  runner->rows_per_chunk = 64;
+  std::vector<TextRunnerToken> prompt(3248);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  const auto stable = prompt.size() - 8;
+  {
+    TextRunnerPool pool(runner, 1, disk);
+    auto first =
+        pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true, stable);
+    assert(first.Prefill(4096).consumed_tokens == 3072);
+    while (!first.prefill_complete())
+      (void)first.Prefill(4096);
+    (void)Generate(first);
+    (void)first.Commit();
+    assert(WaitWritten(pool));
+  }
+  {
+    auto other = std::make_shared<Runner>();
+    other->alignment = 4;
+    other->rows_per_chunk = 64;
+    TextRunnerPool pool(other, 1, disk);
+    auto edited = prompt;
+    ++edited[stable - 22];
+    auto next =
+        pool.Acquire(edited, sampling::SamplingConfig{}, {}, {}, true, stable);
+    assert(next.cached_prompt_tokens() == 3072 && next.cache_disk_hit());
+    while (!next.prefill_complete())
+      (void)next.Prefill(4096);
+    const auto resumed = Generate(next);
+    next.Invalidate();
+    auto cold =
+        pool.Acquire(edited, sampling::SamplingConfig{}, {}, {}, false, stable);
+    while (!cold.prefill_complete())
+      (void)cold.Prefill(4096);
+    assert(Generate(cold) == resumed);
+  }
+}
+void SkipUnhelpfulTailFallback() {
+  // No extra split without persistence, without reuse, near the stable
+  // boundary or when a known system prefix already serves this region.
+  auto first = [](bool reuse, bool persist, std::size_t stable,
+                  std::size_t system, std::size_t step, std::size_t count) {
+    const TemporaryDirectory temp("gufo-component-skip-tail");
+    TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                    .capacity_bytes = 1 << 24,
+                                    .shared_prefix_max_boundaries = count,
+                                    .min_checkpoint_step_tokens = step};
+    TextRunnerPool pool(std::make_shared<Runner>(), 1, disk);
+    std::vector<TextRunnerToken> prompt(stable + 8, 5);
+    auto request = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {},
+                                reuse, stable, true, system, persist);
+    return request.Prefill(4096).consumed_tokens;
+  };
+  assert(first(true, false, 3240, 0, 1024, 4) == 3248);
+  assert(first(false, true, 3240, 0, 1024, 4) == 3240);
+  assert(first(true, true, 3136, 0, 1024, 4) == 3136);
+  assert(first(true, true, 3240, 3100, 1024, 4) == 3100);
+  assert(first(true, true, 3240, 0, 0, 4) == 3240);
+  assert(first(true, true, 3240, 0, 1024, 0) == 3240);
+}
+
 // A short system prompt shared by many short requests is learned at its
 // divergence point on the component path, from 192 common tokens on
 // (upstream #1270).
@@ -1695,6 +1764,31 @@ void ShortReplayRestoresTheQueuedWrite() {
   }
 }
 
+void CheckChunkFiles(const cache::DiskManifest& parent,
+                     const cache::DiskManifest& child,
+                     const cache::DiskManifest& shared) {
+  assert(parent.components.size() == child.components.size());
+  assert(shared.components.size() == parent.components.size());
+  for (std::size_t i = 0; i < parent.components.size(); ++i) {
+    const auto& before = parent.components[i];
+    const auto& after = child.components[i];
+    assert(before.chunks.size() <= after.chunks.size());
+    const auto& prefix = shared.components[i].chunks;
+    assert(prefix.size() <= before.chunks.size());
+    for (std::size_t j = 0; j < before.chunks.size(); ++j) {
+      if (j < prefix.size())
+        assert(before.chunks[j].file == prefix[j].file);
+      assert((before.chunks[j].file == after.chunks[j].file) ==
+             (j < prefix.size()));
+    }
+    if (before.private_state)
+      assert(before.private_state->file != after.private_state->file);
+    if (before.tail) {
+      assert(after.chunks.size() > before.chunks.size());
+      assert(before.tail->file != after.chunks[before.chunks.size()].file);
+    }
+  }
+}
 void UnbackedDeepRowsSurviveDiskRestart() {
   struct Gate {
     std::atomic<bool> entered{false};
@@ -1757,6 +1851,15 @@ void UnbackedDeepRowsSurviveDiskRestart() {
     TextPromptContext image;
     image.cache_identity = {99};
     assert(!cache.PendingPublication(prompt, &image));
+    // A request that needs its last prompt row cannot use this write
+    // even after it publishes. It can still use it for a longer prompt.
+    TextPromptContext last_row;
+    last_row.requires_final_prompt_row = true;
+    assert(!cache.PendingPublication(prompt, &last_row, checkpoint));
+    assert(!cache.PendingPublication(prompt, &last_row));
+    auto longer = prompt;
+    longer.push_back(7);
+    assert(cache.PendingPublication(longer, &last_row, checkpoint));
     (void)lease->Commit(prompt, {}, prompt);
     // A newly usable live frontier makes the pending write unhelpful. The
     // tracked job remains identifiable so its existing deadline can shrink;
@@ -1808,18 +1911,7 @@ void UnbackedDeepRowsSurviveDiskRestart() {
         child = &entry.Manifest();
     }
     assert(parent && child);
-    for (std::size_t i = 0; i < parent->components.size(); ++i) {
-      const auto& before = parent->components[i];
-      const auto& after = child->components[i];
-      for (std::size_t j = 0; j < before.chunks.size(); ++j)
-        assert(before.chunks[j].file == after.chunks[j].file);
-      if (before.private_state)
-        assert(before.private_state->file != after.private_state->file);
-      if (before.tail) {
-        assert(after.chunks.size() > before.chunks.size());
-        assert(before.tail->file != after.chunks[before.chunks.size()].file);
-      }
-    }
+    CheckChunkFiles(*parent, *child, *parent);
   }
   {
     auto runner = std::make_shared<Runner>();
@@ -1836,8 +1928,8 @@ void UnbackedDeepRowsSurviveDiskRestart() {
 std::pair<std::size_t, bool> LiveTurn(
     ComponentTextCache& cache, Runner& runner,
     const std::vector<TextRunnerToken>& tokens,
-    std::shared_ptr<const TextPromptContext> context = {}) {
-  auto lease = cache.Acquire(tokens, {}, std::move(context), true, 0, true);
+    std::shared_ptr<const TextPromptContext> context = {}, bool reuse = true) {
+  auto lease = cache.Acquire(tokens, {}, std::move(context), reuse, 0, true);
   const auto cached = lease->cached_tokens();
   const bool disk_hit = lease->restored_from_disk();
   auto& state = dynamic_cast<State&>(lease->state());
@@ -1972,6 +2064,56 @@ void HeldReassignmentWritesOnTheWriter() {
     }
     std::filesystem::remove_all(directory);
   }
+}
+void ReassignmentHoldsEachDistinctFrontierOnce() {
+  // Four independent executions, three distinct frontiers. With no room
+  // for a snapshot and the writer stalled, a cold request must still get
+  // the duplicate's slot. A changed last token or adapter needs its own
+  // write, even though all four executions have the same length.
+  const TemporaryDirectory temp("gufo-component-duplicate-frontier");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<Runner>();
+  runner->snapshot_bytes = 0;
+  std::vector<TextRunnerToken> tokens(256);
+  std::iota(tokens.begin(), tokens.end(), 10);
+  auto edited = tokens;
+  ++edited.back();
+  auto adapter = std::make_shared<TextPromptContext>();
+  adapter->cache_identity = {7};
+  {
+    WriterGate gate;
+    runner->background_stream = gate.Hook();
+    ComponentTextCache cache(runner, 4, disk);
+    assert(LiveTurn(cache, *runner, tokens, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, edited, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, tokens, adapter, false).first == 0);
+    assert(LiveTurn(cache, *runner, tokens, {}, false).first == 0);
+    const auto ready = [&] {
+      return cache.PrepareAdmission(tokens, nullptr, false, 0);
+    };
+    assert(!ready());
+    assert(gate.entered.try_acquire_for(std::chrono::seconds(5)));
+    assert(!ready());
+    assert(!ready());
+    assert(ready());
+    assert(LiveTurn(cache, *runner, tokens, {}, false).first == 0);
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 0);
+    gate.release.release();
+    assert(WaitWritten(cache));
+    // Once published, the write still covers that uncached repeat at
+    // shutdown, even though the executions have different branches.
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 0);
+    auto peek = cache.Acquire(tokens, {}, {}, true, 0, true);
+    assert(peek->Metrics().persistence->completed == 3);
+    peek->Invalidate();
+  }
+  runner->background_stream = {};
+  ComponentTextCache reopened(runner, 1, disk);
+  assert(reopened.CachedPrefixTokens(tokens, nullptr) == tokens.size());
+  assert(reopened.CachedPrefixTokens(edited, nullptr) == edited.size());
+  assert(reopened.CachedPrefixTokens(tokens, adapter.get()) == tokens.size());
+  assert(reopened.CachedPrefixTokens(edited, adapter.get()) == 0);
 }
 void FailedHeldWriteIsNotRetriedForever() {
   // A reassignment write the disk can never take (the frontier exceeds the
@@ -2995,20 +3137,35 @@ void ExactRetryWaitsForItsPromptEnd() {
                                         .capacity_bytes = 1 << 22,
                                         .min_checkpoint_step_tokens = 1};
   auto runner = std::make_shared<Runner>();
-  ComponentTextCache cache(runner, 1, disk);
-  {
-    auto lease = cache.Acquire(head, {}, {}, true, 0, true);
+  runner->alignment = 4;
+  ComponentTextCache cache(runner, 2, disk);
+  // A longer, unaligned prompt is also published. It serves its own
+  // unchanged retry, but cannot shorten the wait estimate for an extension.
+  for (auto prefix : {head, std::span(prompt).first(head.size() + 3)}) {
+    auto lease = cache.Acquire(prefix, {}, {}, true, 0, true);
     auto& state = dynamic_cast<State&>(lease->state());
-    runner->adapter->Append(state.slot, head, head);
-    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), head.size(), false,
-                                     SnapshotPurpose::kContinuation, {}));
-    (void)lease->PublishSnapshot({head.begin(), head.end()}, lease->Capture(),
-                                 false);
+    const auto suffix = prefix.subspan(lease->cached_tokens());
+    runner->adapter->Append(state.slot, suffix, suffix);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prefix.size(),
+                                     false, SnapshotPurpose::kContinuation,
+                                     {}));
+    (void)lease->PublishSnapshot({prefix.begin(), prefix.end()},
+                                 lease->Capture(), false);
     lease->Invalidate();
-    for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
-         ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    assert(lease->Metrics().persistence->completed == 1);
+    assert(WaitWritten(cache));
+    assert(lease->Metrics().persistence->completed ==
+           (prefix.size() == head.size() ? 1u : 2u));
+  }
+  // A shorter live frontier is not the selected candidate. Acquire can
+  // use the aligned disk point but does not take the live slot.
+  {
+    const auto middle = std::span(prompt).first(head.size() + 2);
+    auto prior = cache.Acquire(middle, {}, {}, true, 0, true);
+    assert(prior->cached_tokens() == head.size());
+    auto& state = dynamic_cast<State&>(prior->state());
+    const auto suffix = middle.subspan(head.size());
+    runner->adapter->Append(state.slot, suffix, suffix);
+    (void)prior->Commit({}, {}, {middle.begin(), middle.end()});
   }
   auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
   assert(lease->cached_tokens() == head.size());
@@ -3021,9 +3178,13 @@ void ExactRetryWaitsForItsPromptEnd() {
   // The writer yields to the busy lease (up to 500 ms): the prompt end is
   // still queued here.
   const auto pending = cache.PendingPublication(prompt, {});
-  assert(pending && pending->short_replay &&
+  assert(pending && pending->priority && pending->short_replay &&
          pending->available_tokens == head.size() &&
+         pending->shared_tokens == head.size() &&
          pending->pending_tokens == prompt.size());
+  const auto poll =
+      cache.PendingPublication(prompt, {}, pending->checkpoint_id);
+  assert(poll && poll->priority == pending->priority);
   // A longer prompt is not an unchanged retry: a 100-token gain is not
   // worth waiting for.
   auto longer = prompt;
@@ -3647,6 +3808,43 @@ void RowReclaimWritesRetainedFrontiersToDisk() {
   assert(std::ranges::equal(runner->adapter->TargetRows(slot), other));
   assert(runner->adapter->RecurrentHash(slot) == hash);
   lease->Invalidate();
+}
+void ConcurrentPromptEndsPublishOnce() {
+  // Both requests captured the same off-step end before either submitted
+  // it. Commit must recheck coverage, including a write still on the way.
+  const TemporaryDirectory temp("gufo-component-duplicate-prompt-end");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22,
+                                        .min_checkpoint_step_tokens = 64};
+  auto runner = std::make_shared<Runner>();
+  WriterGate gate;
+  ComponentTextCache cache(runner, 3, disk);
+  std::vector<TextRunnerToken> prompt(132);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  (void)CapturePrompt(cache, *runner, {prompt.begin(), prompt.end() - 4});
+  assert(WaitWritten(cache));
+  const auto capture = [&] {
+    auto lease = cache.Acquire(prompt, {}, {}, false, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, prompt, prompt);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                     false, SnapshotPurpose::kContinuation,
+                                     prompt));
+    auto snapshot = lease->Capture();
+    assert(snapshot);
+    return std::pair{std::move(lease), std::move(snapshot)};
+  };
+  auto [a, first] = capture();
+  auto [b, second] = capture();
+  runner->background_stream = gate.Hook();
+  (void)a->PublishSnapshot(prompt, std::move(first), false);
+  assert(a->Metrics().disk_queued_bytes > 0);
+  assert(gate.entered.try_acquire_for(std::chrono::seconds(5)));
+  (void)b->PublishSnapshot(prompt, std::move(second), false);
+  assert(b->Metrics().disk_queued_bytes == 0);
+  gate.release.release();
+  assert(WaitWritten(cache));
+  assert(cache.CachedPrefixTokens(prompt, nullptr) == prompt.size());
 }
 void SiblingDoesNotAdoptAnotherExecutionsCheckpoint() {
   // A and B fork from one prompt checkpoint (one lineage) and prefill the
@@ -4514,7 +4712,7 @@ void HeldPromptEndsAreBoundedAndEvicted() {
   const auto log = output.str();
   assert(log.find("event=held_evicted slot=1 tokens=192") != std::string::npos);
 }
-// A complete prompt captured on `cache` (no disk): its held prompt end.
+// Capture a complete prompt as a held prompt end.
 void HoldPromptEnd(ComponentTextCache& cache, Runner& runner,
                    const std::vector<TextRunnerToken>& prompt,
                    std::shared_ptr<const TextPromptContext> context = {}) {
@@ -4605,11 +4803,9 @@ void HeldPromptEndMemoryReturns() {
 }
 void QueuedPromptEndServesARegenerate() {
   // With a disk cache and device-retained rows, the complete prompt's disk
-  // write reads the slot's held prompt end. While that write is queued, a
-  // regenerate (the same prompt after a longer answer, which the recurrent
-  // frontier cannot rewind to) restores it from host memory; once the write
-  // publishes the point goes, its retained rows return, and the next
-  // regenerate restores from disk.
+  // write reads the slot's held prompt end. A regenerate after a longer
+  // answer restores it in place, both during and after publication. Once
+  // the slot is reset the same prompt must restore from disk.
   struct Gate {
     std::atomic<bool> first{false};
     std::binary_semaphore entered{0}, release{0};
@@ -4669,6 +4865,11 @@ void QueuedPromptEndServesARegenerate() {
     }
     assert(WaitWritten(pool));
     assert(WaitCached(pool, prompt, prompt.size()));
+    auto hot = acquire();
+    assert(hot.cached_prompt_tokens() == prompt.size());
+    assert(!hot.cache_disk_hit());
+    assert(Generate(hot) == token);
+    hot.Invalidate();
     auto restored = acquire();
     assert(restored.cached_prompt_tokens() == prompt.size());
     assert(restored.cache_disk_hit());
@@ -4696,8 +4897,7 @@ void ConcurrentForksShareTheLeadersCheckpoint() {
   // instead of prefilling the generated tokens again. Without a disk no
   // state between prefill passes is kept for another slot, so nobody parks
   // for it and the leader's prefill is not split there.
-  // Retained device rows (a shared KV pool) leave the queued capture to its
-  // slot: the others then wait for its publication instead.
+  // A queued capture can also serve its immutable retained device rows.
   for (const auto [with_disk, retain] :
        {std::pair{true, false}, std::pair{true, true},
         std::pair{false, false}}) {
@@ -5116,7 +5316,8 @@ void StableBoundaryRewindNeedsNoDiskOnly() {
   Logger::SetLevel(previous_level);
   assert(output.str().find("event=rewind_captured") == std::string::npos);
 }
-void QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns() {
+void QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns(
+    bool retain = false, bool allow_held = true) {
   // A request whose prompt a busy slot's queued disk write holds restores
   // that write's captured bytes into a cold slot, while the writer is held
   // inside its first read and the source slot runs on past the boundary:
@@ -5149,6 +5350,13 @@ void QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns() {
   std::vector<TextRunnerToken> prompt(150);
   std::iota(prompt.begin(), prompt.end(), 10);
   auto runner = std::make_shared<HeldRunner>();
+  runner->retain_rows = retain;
+  if (retain)
+    runner->retained_draft_end = 1 << 20;
+  // A quarter of two arenas cannot hold the prompt end. Its ordinary disk
+  // capture must serve the peer even while the writer is stalled.
+  if (!allow_held)
+    runner->snapshot_bytes = 2 * runner->snapshot_arena_bytes;
   std::ostringstream output;
   auto* const previous_sink = std::clog.rdbuf(output.rdbuf());
   const auto previous_level = Logger::Level();
@@ -5177,14 +5385,31 @@ void QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns() {
     auto& peer_state = dynamic_cast<State&>(peer->state());
     assert(&peer_state.slot != &state.slot);
     assert(runner->adapter->RecurrentHash(peer_state.slot) == hash);
+    if (retain) {
+      assert(runner->adapter->RetainedChunks() > 0);
+      assert(std::ranges::equal(runner->adapter->TargetRows(peer_state.slot),
+                                prompt));
+      const auto source_hash = runner->adapter->RecurrentHash(state.slot);
+      const std::vector<TextRunnerToken> branch{40000, 40001};
+      runner->adapter->Append(peer_state.slot, branch, branch);
+      assert(runner->adapter->RecurrentHash(state.slot) == source_hash);
+      source->Invalidate();
+      assert(std::ranges::equal(runner->adapter->TargetRows(peer_state.slot),
+                                longer));
+    }
     peer->Invalidate();
     runner->gate->release.release();
-    source->Invalidate();
+    if (!retain)
+      source->Invalidate();
     assert(WaitWritten(cache));
+    assert(runner->adapter->RetainedChunks() == 0);
   }
   std::clog.rdbuf(previous_sink);
   Logger::SetLevel(previous_level);
   assert(output.str().find("point=queued tokens=150 ") != std::string::npos);
+  if (!allow_held)
+    assert(output.str().find("held_refused reason=arena_budget tokens=150 ") !=
+           std::string::npos);
 }
 void FirstCaptureReusesWarmedArenas() {
   // The cache pools a short prompt's capture arenas at startup
@@ -5497,6 +5722,96 @@ struct StallRelease {
   }
   ~StallRelease() { Release(); }
 };
+void IndependentWriteBackCoversReassignment() {
+  // Two arenas, one active write and one queued. Both writes own their
+  // rows. Even with the writer stopped, resetting all three slots needs
+  // neither another snapshot nor a slot hold.
+  const TemporaryDirectory temp("gufo-component-independent-write-back");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = 4096;
+  runner->snapshot_bytes = 2 * runner->snapshot_arena_bytes;
+  const std::vector<TextRunnerToken> a(256, 1), b(256, 2), side(12, 3);
+  {
+    ComponentTextCache cache(runner, 3, disk);
+    StallRelease release{runner->gate};
+    assert(LiveTurn(cache, *runner, a, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, b, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, b, {}, false).first == 0);
+    assert(cache.WriteBackIdle(std::chrono::milliseconds(0)) == 2);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+    std::vector<std::unique_ptr<ComponentTextCache::Lease>> leases;
+    for (std::size_t i = 0; i < cache.capacity(); ++i) {
+      assert(cache.PrepareAdmission(side, nullptr, false, 0));
+      leases.push_back(cache.Acquire(side, {}, {}, false, 0, true));
+      assert(leases.back()->cached_tokens() == 0);
+    }
+    release.Release();
+    assert(WaitWritten(cache));
+    leases.clear();
+    auto peek = cache.Acquire(side, {}, {}, false, 0, true);
+    assert(peek->Metrics().persistence->completed == 2);
+  }
+  ComponentTextCache reopened(runner, 1, disk);
+  assert(reopened.CachedPrefixTokens(a, nullptr) == a.size());
+  assert(reopened.CachedPrefixTokens(b, nullptr) == b.size());
+}
+void QueuedPrefixCoversOnlyNearbyFrontiers(bool aligned, bool retained) {
+  // A learned boundary uses the last arena. The writer holds its own
+  // immutable pieces. A different execution can reset within 64 tokens
+  // of it, while one token further needs a new write from a held slot.
+  // Borrowed rows, a different adapter and misalignment all require
+  // separate writes.
+  const TemporaryDirectory temp("gufo-component-queued-prefix");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 22};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = retained;
+  // Both prefixes have complete chunks. Only 256 can resume prefill.
+  runner->rows_per_chunk = 2;
+  runner->alignment = 4;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = runner->snapshot_arena_bytes = 4096;
+  const std::vector<TextRunnerToken> prefix(aligned ? 256 : 258, 1),
+      near(prefix.size() + 64, 1), far(near.size() + 1, 1), side(12, 3);
+  const bool covered = aligned && retained;
+  auto adapter = std::make_shared<TextPromptContext>();
+  adapter->cache_identity = {7};
+  {
+    ComponentTextCache cache(runner, 4, disk);
+    StallRelease release{runner->gate};
+    auto source = cache.Acquire(prefix, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(source->state());
+    runner->adapter->Append(state.slot, prefix, prefix);
+    assert(source->TryReserveSnapshot(source->CaptureBytes(), prefix.size(),
+                                      false, SnapshotPurpose::kBranchPoint,
+                                      prefix));
+    (void)source->PublishSnapshot(prefix, source->Capture(), false);
+    assert(source->Metrics().disk_queued_bytes > 0);
+    assert(LiveTurn(cache, *runner, near, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, far, {}, false).first == 0);
+    assert(LiveTurn(cache, *runner, near, adapter, false).first == 0);
+    const auto idle = std::chrono::milliseconds(1);
+    std::this_thread::sleep_for(idle);
+    assert(cache.WriteBackIdle(idle) == (covered ? 2 : 3));
+    assert(cache.WriteBackDeferred() == covered);
+    assert(cache.PrepareAdmission(side, nullptr, false, 0) == covered);
+    if (covered)
+      assert(LiveTurn(cache, *runner, side, {}, false).first == 0);
+    release.Release();
+    assert(WaitWritten(cache));
+  }
+  ComponentTextCache reopened(runner, 1, disk);
+  assert(reopened.CachedPrefixTokens(near, nullptr) ==
+         (covered ? prefix.size() : near.size()));
+  assert(reopened.CachedPrefixTokens(near, adapter.get()) == near.size());
+  assert(reopened.CachedPrefixTokens(far, nullptr) == far.size());
+}
 void PersistenceQueueScalesWithSessions() {
   // Cancelled batches leave boundaries and ends queued while the same
   // slots serve new requests. Three pairs fill the same six positions as
@@ -5610,7 +5925,460 @@ void FreshCaptureDisplacesQueuedArenas() {
   assert(log.find("capture_staging_refused reason=cap tokens=184 ") ==
          std::string::npos);
 }
-void DisplacementKeepsEachConversationsDeepestWrite() {
+std::unique_ptr<TextRunnerSnapshot> TakePrefix(
+    Runner& runner, ComponentTextCache::Lease& lease,
+    std::span<const TextRunnerToken> tokens, std::size_t start,
+    SnapshotPurpose purpose) {
+  auto& state = dynamic_cast<State&>(lease.state());
+  const auto tail = tokens.subspan(start);
+  runner.adapter->Append(state.slot, tail, tail);
+  if (!lease.TryReserveSnapshot(lease.CaptureBytes(), tokens.size(), false,
+                                purpose, tokens))
+    return {};
+  return lease.Capture();
+}
+void CapturePrefix(Runner& runner, ComponentTextCache::Lease& lease,
+                   std::span<const TextRunnerToken> tokens, std::size_t start,
+                   SnapshotPurpose purpose) {
+  auto snapshot = TakePrefix(runner, lease, tokens, start, purpose);
+  assert(snapshot);
+  (void)lease.PublishSnapshot({tokens.begin(), tokens.end()},
+                              std::move(snapshot), false);
+}
+void CommitWithReply(Runner& runner, ComponentTextCache::Lease& turn,
+                     std::vector<TextRunnerToken> prompt) {
+  prompt.push_back(9);
+  auto& state = dynamic_cast<State&>(turn.state());
+  const auto extra = std::span(prompt).last(1);
+  runner.adapter->Append(state.slot, extra, extra);
+  (void)turn.Commit({}, {}, prompt);
+}
+void FinalRowRequestLeavesRoomForRewind() {
+  // The first write stalls. Its full prompt cannot serve this context's
+  // retry. Keep it on disk for contexts that can decode it, leaving the
+  // sole rewind arena for a later turn that rewrites the reply.
+  const TemporaryDirectory temp("gufo-component-final-row-rewind");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = 4 * runner->snapshot_arena_bytes;
+  runner->alignment = 4;
+  auto context = std::make_shared<TextPromptContext>();
+  context->requires_final_prompt_row = true;
+  const std::vector<TextRunnerToken> first(97, 101), next(200, 101);
+  ComponentTextCache cache(runner, 2, disk);
+  StallRelease release{runner->gate};
+  auto seed = cache.Acquire(first, {}, context, true, first.size(), true);
+  CapturePrefix(*runner, *seed, first, 0, SnapshotPurpose::kContinuation);
+  CommitWithReply(*runner, *seed, first);
+  for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  assert(runner->gate->entered);
+  assert(cache.CachedPrefixTokens(first, context.get()) < first.size());
+  auto turn = cache.Acquire(next, {}, context, true, 168, true);
+  assert(turn->cached_tokens() == 0);
+  CapturePrefix(*runner, *turn, std::span(next).first(168), 0,
+                SnapshotPurpose::kContinuation);
+  auto& state = dynamic_cast<State&>(turn->state());
+  const auto tail = std::span(next).subspan(168);
+  runner->adapter->Append(state.slot, tail, tail);
+  CommitWithReply(*runner, *turn, next);
+  release.Release();
+  assert(WaitWritten(cache));
+  auto retry = cache.Acquire(next, {}, context, true, 168, true);
+  assert(retry->cached_tokens() == 168 && !retry->restored_from_disk());
+  retry->Invalidate();
+  auto whole = cache.Acquire(first, {}, {}, true, first.size(), true);
+  assert(whole->cached_tokens() == first.size());
+  assert(whole->restored_from_disk());
+  const auto& restored = dynamic_cast<State&>(whole->state());
+  assert(std::ranges::equal(runner->adapter->TargetRows(restored.slot), first));
+}
+void PublishedPromptEndYieldsToRewind() {
+  // On the same slot a rewritten reply needs a new rewind point. The
+  // published prompt end already fills the entire rewind budget.
+  const TemporaryDirectory temp("gufo-component-hot-prompt-rewind");
+  auto runner = std::make_shared<Runner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = 4 * runner->snapshot_arena_bytes;
+  const auto log = CaptureCacheLog([&] {
+    ComponentTextCache cache(
+        runner, 1,
+        TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                   .capacity_bytes = 1 << 24,
+                                   .min_checkpoint_step_tokens = 1});
+    std::vector<TextRunnerToken> prompt(96, 101);
+    auto seed = cache.Acquire(prompt, {}, {}, true, 88, true);
+    CapturePrefix(*runner, *seed, prompt, 0, SnapshotPurpose::kContinuation);
+    CommitWithReply(*runner, *seed, prompt);
+    assert(WaitWritten(cache));
+    prompt.resize(200, 101);
+    auto turn = cache.Acquire(prompt, {}, {}, true, 168, true);
+    assert(turn->cached_tokens() == 96 && !turn->restored_from_disk());
+    CapturePrefix(*runner, *turn, std::span(prompt).first(168), 96,
+                  SnapshotPurpose::kContinuation);
+    assert(WaitWritten(cache));
+  });
+  assert(log.find("event=held_evicted ") != std::string::npos);
+  assert(log.find("event=rewind_captured ") != std::string::npos);
+}
+void RewindDropsRowsOfAnotherImage() {
+  // Reuse a prefix before an image. The tokens after it are identical,
+  // including the image placeholder, but its target rows have changed.
+  const TemporaryDirectory temp("gufo-component-rewind-image");
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->gate->entered = true;
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  const std::vector<TextRunnerToken> prompt(320, 101);
+  auto rows = prompt;
+  rows[200] = 202;
+  auto image = std::make_shared<TextPromptContext>();
+  image->cache_prefixes.push_back({192, {}});
+  image->cache_identity = {1};
+  auto other = std::make_shared<TextPromptContext>(*image);
+  other->cache_identity = {2};
+  const auto check = [&](ComponentTextCache& cache, const auto& context,
+                         const auto& expected, bool from_disk) {
+    auto retry = cache.Acquire(prompt, {}, context, true, 160, true);
+    assert(retry->cached_tokens() == prompt.size());
+    assert(retry->restored_from_disk() == from_disk);
+    const auto& restored = dynamic_cast<State&>(retry->state());
+    assert(std::ranges::equal(runner->adapter->TargetRows(restored.slot),
+                              expected));
+  };
+  {
+    ComponentTextCache cache(runner, 1, disk);
+    const std::vector<TextRunnerToken> head(96, 101);
+    auto seed = cache.Acquire(head, {}, {}, true, 88, true);
+    CapturePrefix(*runner, *seed, head, 0, SnapshotPurpose::kContinuation);
+    CommitWithReply(*runner, *seed, head);
+    assert(WaitWritten(cache));
+    auto first = cache.Acquire(prompt, {}, image, true, 160, true);
+    assert(first->cached_tokens() == 96);
+    runner->gate->entered = false;
+    StallRelease release{runner->gate};
+    CapturePrefix(*runner, *first, std::span(prompt).first(160), 96,
+                  SnapshotPurpose::kContinuation);
+    CapturePrefix(*runner, *first, prompt, 160, SnapshotPurpose::kContinuation);
+    CommitWithReply(*runner, *first, prompt);
+    auto changed = cache.Acquire(prompt, {}, other, true, 160, true);
+    assert(changed->cached_tokens() == 160 && !changed->restored_from_disk());
+    auto& state = dynamic_cast<State&>(changed->state());
+    const auto tail = std::span(rows).subspan(160);
+    runner->adapter->Append(state.slot, tail, tail);
+    assert(changed->TryReserveSnapshot(changed->CaptureBytes(), prompt.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       prompt));
+    (void)changed->PublishSnapshot(prompt, changed->Capture(), false);
+    CommitWithReply(*runner, *changed, prompt);
+    release.Release();
+    assert(WaitWritten(cache));
+    check(cache, other, rows, false);
+  }
+  ComponentTextCache restarted(runner, 1, disk);
+  check(restarted, image, prompt, true);
+  check(restarted, other, rows, true);
+}
+void PublishedPromptEndYieldsToStaging() {
+  // Publish before the reply commits. One of four staging arenas holds the
+  // prompt. With the writer stalled, four independent captures must still
+  // fit, recycling that arena before displacing any queued write.
+  const TemporaryDirectory temp("gufo-component-hot-prompt-staging");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = 4 * runner->snapshot_arena_bytes;
+  runner->gate->entered = true;
+  const auto log = CaptureCacheLog([&] {
+    ComponentTextCache cache(runner, 2, disk);
+    std::vector<TextRunnerToken> prompt(192, 101);
+    for (bool retry : {false, true}) {
+      auto turn = cache.Acquire(prompt, {}, {}, true, 0, true);
+      if (!retry) {
+        CapturePrefix(*runner, *turn, prompt, 0,
+                      SnapshotPurpose::kContinuation);
+        assert(WaitWritten(cache));
+      } else {
+        assert(turn->cached_tokens() == prompt.size());
+        assert(!turn->restored_from_disk());
+      }
+      CommitWithReply(*runner, *turn, prompt);
+    }
+    runner->gate->entered = false;
+    StallRelease release{runner->gate};
+    for (int i = 0; i < 4; ++i) {
+      std::vector<TextRunnerToken> other(200, 202 + i);
+      auto lease = cache.Acquire(other, {}, {}, true, 0, true);
+      CapturePrefix(*runner, *lease, std::span(other).first(192), 0,
+                    SnapshotPurpose::kContinuation);
+      assert(lease->Metrics().disk_queued_bytes);
+      lease->Invalidate();
+    }
+    release.Release();
+    assert(WaitWritten(cache));
+    auto restored = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(restored->cached_tokens() == prompt.size());
+    assert(restored->restored_from_disk());
+  });
+  assert(log.find("event=held_evicted ") != std::string::npos);
+  assert(log.find("event=disk_displaced ") == std::string::npos);
+  assert(log.find("event=capture_staging_refused ") == std::string::npos);
+}
+void RetryPrefersNearbyMemory(bool off_step, std::size_t gap) {
+  // A held prompt end fills the rewind budget. An extension falls back to
+  // an ordinary disk write. A retry will restore the older in-place point
+  // even after a nearby off-step write publishes, so it need not wait.
+  const TemporaryDirectory temp("gufo-component-nearby-retry");
+  const TextRunnerDiskCacheOptions disk{
+      .directory = temp.path().string(),
+      .capacity_bytes = 1 << 23,
+      .min_checkpoint_step_tokens = off_step ? 1024u : 1u};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = 4 * runner->snapshot_arena_bytes;
+  ComponentTextCache cache(runner, 1, disk);
+  StallRelease release{runner->gate};
+  const std::vector<TextRunnerToken> head(100, 5), prompt(head.size() + gap, 5);
+  HoldPromptEnd(cache, *runner, head);
+  for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  assert(runner->gate->entered);
+  auto turn = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(turn->cached_tokens() == head.size());
+  CapturePrefix(*runner, *turn, prompt, head.size(),
+                SnapshotPurpose::kContinuation);
+  const auto id = turn->Metrics().captured_checkpoint_ids.back();
+  CommitWithReply(*runner, *turn, prompt);
+  const bool wait = !off_step || gap > 64;
+  const auto tracked = cache.PendingPublication(prompt, {}, id);
+  assert(tracked && tracked->available_tokens == head.size());
+  assert(tracked->exact_retry && tracked->ForShared().WorthWaiting());
+  assert(tracked->WorthWaiting() == wait);
+  assert(cache.PendingPublication(prompt, {}).has_value() == wait);
+  if (!wait) {
+    auto retry = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(retry->cached_tokens() == head.size() &&
+           !retry->restored_from_disk());
+  }
+}
+void PendingChunkFilesFollowExecution(bool prompt_end, bool sibling) {
+  // A longer capture queues before its prefix publishes. A sibling with
+  // the very same tokens owns separate rows. Only complete chunks from
+  // one uninterrupted execution can share files.
+  const TemporaryDirectory temp("gufo-component-pending-chunks");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  const std::vector<TextRunnerToken> prompt(prompt_end ? 184 : 192, 2);
+  constexpr std::size_t boundary = 101;
+  const std::size_t root = sibling ? 40 : 0;
+  if (sibling) {
+    auto seed = std::make_shared<Runner>();
+    seed->retain_rows = true;
+    seed->retained_draft_end = 1 << 20;
+    ComponentTextCache cache(seed, 1, disk);
+    auto lease = cache.Acquire(prompt, {}, {}, false, 0, true);
+    CapturePrefix(*seed, *lease, std::span(prompt).first(root), 0,
+                  SnapshotPurpose::kContinuation);
+  }
+  {
+    ComponentTextCache cache(runner, 2, disk);
+    StallRelease release{runner->gate};
+    auto first = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(first->cached_tokens() == root);
+    auto peer =
+        sibling ? cache.Acquire(prompt, {}, {}, true, 0, true) : nullptr;
+    assert(!peer || peer->cached_tokens() == root);
+    CapturePrefix(*runner, *first, std::span(prompt).first(boundary), root,
+                  SnapshotPurpose::kBranchPoint);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+    auto& next = peer ? *peer : *first;
+    CapturePrefix(*runner, next, std::span(prompt).first(184),
+                  sibling ? root : boundary, SnapshotPurpose::kContinuation);
+    assert(next.Metrics().persistence->pending == 2);
+    release.Release();
+  }
+  cache::ResourceLedger ledger({1 << 24, 1 << 24, 0, 0});
+  cache::DiskStore store(ledger, temp.path(), disk.capacity_bytes);
+  const auto entries = store.Entries();
+  assert(entries.size() == (sibling ? 3 : 2));
+  const auto manifest = [&](std::size_t n) -> const cache::DiskManifest& {
+    const auto it = std::ranges::find_if(entries, [&](const auto& e) {
+      return e.Manifest().tokens.size() == n;
+    });
+    assert(it != entries.end());
+    return it->Manifest();
+  };
+  assert(manifest(boundary).lineage == manifest(184).lineage);
+  CheckChunkFiles(manifest(boundary), manifest(184),
+                  manifest(sibling ? root : boundary));
+}
+void SharedPrefixSurvivesArenaPressure() {
+  // One writer and a conversation with both a shared boundary and a
+  // regular one occupy all three arenas. Resetting the conversation can
+  // rely on the regular one. Only the learned one can give up its arena
+  // when a new group of requests needs a different shared prefix.
+  const TemporaryDirectory temp("gufo-component-shared-arena-pressure");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->held_bytes = 0;
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = 4096;
+  runner->snapshot_bytes = 3 * runner->snapshot_arena_bytes;
+  const std::vector<TextRunnerToken> busy(100, 1), prompt(192, 2), peer(200, 3);
+  {
+    ComponentTextCache cache(runner, 2, disk);
+    StallRelease release{runner->gate};
+    auto active = cache.Acquire(busy, {}, {}, false, 0, true);
+    CapturePrefix(*runner, *active, busy, 0, SnapshotPurpose::kContinuation);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+    {
+      auto prior = cache.Acquire(prompt, {}, {}, false, 0, true);
+      CapturePrefix(*runner, *prior, std::span(prompt).first(160), 0,
+                    SnapshotPurpose::kBranchPoint);
+      CapturePrefix(*runner, *prior, std::span(prompt).first(184), 160,
+                    SnapshotPurpose::kContinuation);
+      auto& state = dynamic_cast<State&>(prior->state());
+      const auto tail = std::span(prompt).subspan(184);
+      runner->adapter->Append(state.slot, tail, tail);
+      (void)prior->Commit({}, {}, prompt);
+    }
+    assert(cache.PrepareAdmission(peer, nullptr, false, 0));
+    auto group = cache.Acquire(peer, {}, {}, false, 0, true);
+    CapturePrefix(*runner, *group, std::span(peer).first(168), 0,
+                  SnapshotPurpose::kBranchPoint);
+    assert(group->Metrics().disk_queued_bytes);
+    assert(group->Metrics().persistence->superseded == 1);
+    release.Release();
+    assert(WaitWritten(cache));
+  }
+  ComponentTextCache reopened(runner, 1, disk);
+  assert(reopened.CachedPrefixTokens(prompt, nullptr) == 184);
+  assert(reopened.CachedPrefixTokens(peer, nullptr) == 168);
+}
+void RepeatedLearnedCaptureUsesTheSameWrite() {
+  const TemporaryDirectory temp("gufo-component-repeated-learned");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = 4096;
+  runner->snapshot_bytes = 4 * runner->snapshot_arena_bytes;
+  const std::vector<TextRunnerToken> prompt(200, 1);
+  auto adapter = std::make_shared<TextPromptContext>();
+  adapter->cache_identity = {7};
+  ComponentTextCache cache(runner, 2, disk);
+  StallRelease release{runner->gate};
+  const auto prefix = std::span(prompt).first(160);
+  const auto take = [&](auto& lease) {
+    return TakePrefix(*runner, *lease, prefix, 0,
+                      SnapshotPurpose::kBranchPoint);
+  };
+  {
+    // Both copies can finish before the first job is registered.
+    auto first = cache.Acquire(prompt, {}, {}, false, 0, true);
+    auto second = cache.Acquire(prompt, {}, {}, false, 0, true);
+    auto a = take(first);
+    auto b = take(second);
+    assert(a && b);
+    (void)first->PublishSnapshot({prefix.begin(), prefix.end()}, std::move(a),
+                                 false);
+    (void)second->PublishSnapshot({prefix.begin(), prefix.end()}, std::move(b),
+                                  false);
+    assert(first->Metrics().disk_queued_bytes);
+    assert(!second->Metrics().disk_queued_bytes);
+  }
+  // Later requests skip the copy itself, even before publication.
+  const auto save = [&](std::shared_ptr<const TextPromptContext> context) {
+    auto lease = cache.Acquire(prompt, {}, context, false, 0, true);
+    auto point = take(lease);
+    if (!point)
+      return false;
+    (void)lease->PublishSnapshot({prefix.begin(), prefix.end()},
+                                 std::move(point), false);
+    assert(lease->Metrics().disk_queued_bytes);
+    return true;
+  };
+  assert(!save({}));
+  assert(save(adapter));
+  release.Release();
+  assert(WaitWritten(cache));
+  assert(!save({}));
+  assert(!save(adapter));
+}
+void FreshCaptureWhenQueueAndArenasAreFull() {
+  // Fill every writer position and arena together. The only replaceable
+  // writes are prefixes of the new one. An ordinary capture may replace a
+  // covered prefix even though a kept frontier would have to spare it.
+  constexpr std::size_t sessions = 2, depth = 6 * sessions;
+  const TemporaryDirectory temp("gufo-component-full-queue-and-arenas");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->held_bytes = 0;
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_arena_bytes = 4096;
+  runner->snapshot_bytes = depth * runner->snapshot_arena_bytes;
+  const auto log = CaptureCacheLog([&] {
+    ComponentTextCache cache(runner, sessions, disk);
+    StallRelease release{runner->gate};
+    std::vector<TextRunnerToken> other(100);
+    std::iota(other.begin(), other.end(), 10000);
+    auto active = cache.Acquire(other, {}, {}, true, 0, true);
+    CapturePrefix(*runner, *active, other, 0, SnapshotPurpose::kContinuation);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+    // Learned boundaries outrank the incoming ordinary capture.
+    for (std::size_t i = 0; i < depth - 3; ++i) {
+      std::iota(other.begin(), other.end(), 20000 + 200 * i);
+      auto extra = cache.Acquire(other, {}, {}, true, 0, true);
+      CapturePrefix(*runner, *extra, other, 0, SnapshotPurpose::kBranchPoint);
+      extra->Invalidate();
+    }
+    std::vector<TextRunnerToken> prompt(340);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    auto target = cache.Acquire(prompt, {}, {}, true, 0, true);
+    for (std::size_t n : {100, 200, 300}) {
+      if (n == 300)
+        assert(target->Metrics().persistence->pending == depth);
+      CapturePrefix(*runner, *target, std::span(prompt).first(n), n - 100,
+                    SnapshotPurpose::kContinuation);
+    }
+    release.Release();
+    active->Invalidate();
+    target->Invalidate();
+    assert(WaitWritten(cache));
+  });
+  assert(log.find("event=disk_displaced room=arenas") != std::string::npos);
+  assert(log.find("event=published tokens=200 ") != std::string::npos);
+  assert(log.find("event=published tokens=300 ") != std::string::npos);
+}
+void DisplacementKeepsEachConversationsDeepestWrite(bool queued = false) {
   // The snapshot arenas are full and the only replaceable queued write is
   // its conversation's deepest (the prompt end; its boundary is being
   // written): a fresh capture of another conversation is refused rather
@@ -5625,10 +6393,11 @@ void DisplacementKeepsEachConversationsDeepestWrite() {
   runner->retain_rows = true;
   runner->retained_draft_end = 1 << 20;
   runner->snapshot_arena_bytes = kArena;
-  // Two one-arena host copies; no rewind room for held prompt ends.
-  runner->snapshot_bytes = 2 * kArena;
+  // A second pair when the target's stable boundary is queued behind
+  // another conversation. Its own prompt end cannot attest that boundary.
+  runner->snapshot_bytes = (queued ? 4 : 2) * kArena;
   const auto log = CaptureCacheLog([&] {
-    TextRunnerPool pool(runner, 2, disk);
+    TextRunnerPool pool(runner, queued ? 3 : 2, disk);
     StallRelease release_gate{runner->gate};
     const auto request = [&](TextRunnerToken first) {
       std::vector<TextRunnerToken> prompt(192);
@@ -5639,15 +6408,34 @@ void DisplacementKeepsEachConversationsDeepestWrite() {
       (void)Generate(acquired);
       return acquired;
     };
+    std::optional<TextRunnerPool::Request> blocker;
+    if (queued)
+      blocker.emplace(request(9000));
     auto running = request(1000);
+    if (queued)
+      (void)running.Commit();  // Queue its prompt end before the pressure.
     auto other = request(5000);
     release_gate.Release();
     (void)other.Commit();
-    (void)running.Commit();
+    if (!queued)
+      (void)running.Commit();
+    if (blocker)
+      (void)blocker->Commit();
     assert(WaitWritten(pool));
   });
   assert(log.find("event=disk_displaced") == std::string::npos);
   assert(log.find("capture_staging_refused reason=cap") != std::string::npos);
+  if (queued) {
+    // An edit after the stable boundary must survive a process restart.
+    TextRunnerPool reopened(runner, 1, disk);
+    std::vector<TextRunnerToken> edit(192);
+    std::iota(edit.begin(), edit.end(), 1000);
+    edit[184] = 30000;
+    auto peer =
+        reopened.Acquire(edit, sampling::SamplingConfig{}, {}, {}, true, 184);
+    assert(peer.cache_disk_hit() && peer.cached_prompt_tokens() == 184);
+    peer.Invalidate();
+  }
 }
 int main(int argc, char** argv) {
   // Optional arguments select tests by name prefix.
@@ -5663,6 +6451,7 @@ int main(int argc, char** argv) {
       CASE(RowReclaimHeldWriteProgressesUnderLoad()),
       CASE(RowReclaimSkipsSlotsQueuedWritesRead()),
       CASE(SiblingDoesNotAdoptAnotherExecutionsCheckpoint()),
+      CASE(ConcurrentPromptEndsPublishOnce()),
       CASE(FirstFollowerRestoresTheSystemPromptCheckpoint()),
       CASE(RetainedChunksReachDisk()),
       CASE(SharedLineageCoversOnlyItsOwnFrontier()),
@@ -5679,6 +6468,8 @@ int main(int argc, char** argv) {
       CASE(PublishedCheckpointKeepsDiskStep()),
       CASE(LearnedBoundaryLeavesTheNextStep()),
       CASE(CancelledPrefillKeepsCompletedSteps()),
+      CASE(LongChatTailFallback()),
+      CASE(SkipUnhelpfulTailFallback()),
       CASE(ShortSharedSystemPromptIsLearned()),
       CASE(LearnedBoundariesStayWithinTheirIdentity()),
       CASE(RetokenizedAnswerContinuesTheLiveFrontier()),
@@ -5703,12 +6494,15 @@ int main(int argc, char** argv) {
       CASE(StableBoundaryRewindServesADivergentTail()),
       CASE(StableBoundaryRewindNeedsNoDiskOnly()),
       CASE(QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns()),
+      CASE(QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns(true)),
+      CASE(QueuedWriteRestoresIntoAnotherSlotWhileTheSourceRuns(true, false)),
       CASE(FirstCaptureReusesWarmedArenas()),
       CASE(IdenticalPeerRestoresABusySlotsStableRewind()),
       CASE(IdleStableRewindIsReleasedWithoutADisk()),
       CASE(RetiredLentRowsFallBackFromAQueuedRestore()),
       CASE(DeferredRewindRowsEdgeCases()),
       CASE(HeldReassignmentWritesOnTheWriter()),
+      CASE(ReassignmentHoldsEachDistinctFrontierOnce()),
       CASE(ReassignmentSnapshotReleasesTheSlotBeforeTheWrite()),
       CASE(SnapshotHostsRowsQueuedJobsObserve()),
       CASE(SnapshotArenasArePooledAndReused()),
@@ -5742,13 +6536,32 @@ int main(int argc, char** argv) {
       CASE(HeldPromptEndsAreBoundedAndEvicted()),
       CASE(HeldPromptEndMemoryReturns()),
       CASE(QueuedPromptEndServesARegenerate()),
+      CASE(PublishedPromptEndYieldsToStaging()),
+      CASE(PublishedPromptEndYieldsToRewind()),
+      CASE(FinalRowRequestLeavesRoomForRewind()),
+      CASE(RewindDropsRowsOfAnotherImage()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
       CASE(ConcurrentForksShareTheLeadersCheckpoint()),
       CASE(UnpublishedPromptEndWriteKeepsItsPoint()),
       CASE(RepeatOfARetokenizedTurnRestoresItsPromptEnd()),
       CASE(PersistenceQueueScalesWithSessions()),
+      CASE(IndependentWriteBackCoversReassignment()),
+      CASE(QueuedPrefixCoversOnlyNearbyFrontiers(true, true)),
+      CASE(QueuedPrefixCoversOnlyNearbyFrontiers(true, false)),
+      CASE(QueuedPrefixCoversOnlyNearbyFrontiers(false, true)),
       CASE(FreshCaptureDisplacesQueuedArenas()),
+      CASE(RetryPrefersNearbyMemory(true, 21)),
+      CASE(RetryPrefersNearbyMemory(true, 64)),
+      CASE(RetryPrefersNearbyMemory(true, 65)),
+      CASE(RetryPrefersNearbyMemory(false, 21)),
+      CASE(PendingChunkFilesFollowExecution(false, false)),
+      CASE(PendingChunkFilesFollowExecution(true, false)),
+      CASE(PendingChunkFilesFollowExecution(true, true)),
+      CASE(SharedPrefixSurvivesArenaPressure()),
+      CASE(RepeatedLearnedCaptureUsesTheSameWrite()),
+      CASE(FreshCaptureWhenQueueAndArenasAreFull()),
       CASE(DisplacementKeepsEachConversationsDeepestWrite()),
+      CASE(DisplacementKeepsEachConversationsDeepestWrite(true)),
   };
   for (const auto& [name, test] : tests) {
     if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](const char* arg) {

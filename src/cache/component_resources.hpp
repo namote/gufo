@@ -27,8 +27,8 @@ inline constexpr std::chrono::milliseconds kReassignmentSnapshotIdle{60000};
 // reassignment_snapshot_idle. The room is at most a quarter of the host
 // snapshot budget, a point at most a quarter of the room; a new one evicts
 // the least recently used idle slot's held prompt end when it does not fit.
-// With a disk cache and device-retained rows, the prompt end's queued disk
-// write is held the same way, in the rewind arenas, until it publishes.
+// With a disk cache and device-retained rows, the prompt end shares its
+// rewind arenas with the disk write. Published copies yield to staging.
 
 inline constexpr std::size_t kHeldCaptureBytes = std::size_t{4} << 30;
 

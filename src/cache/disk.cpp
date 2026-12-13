@@ -68,7 +68,12 @@ private:
 constexpr std::array<std::uint8_t, 8> kMagic{'G', 'U', 'F', 'O',
                                              'M', 'N', 'F', '2'};
 constexpr std::size_t kMaxTokens = std::size_t{2} * 1024 * 1024;
-constexpr std::size_t kMaxComponents = 256, kMaxReferences = 65536;
+constexpr std::size_t kMaxComponents = 256;
+// v2 stores the file ID and two u64s per reference. Bound the validation
+// scratch by the wire budget. Reader and Writer also check the actual space
+// left after the tokens, component headers and checksum.
+constexpr std::size_t kReferenceBytes = DiskFileId{}.size() + 8 + 8;
+constexpr std::size_t kMaxReferences = kMaxManifestBytes / kReferenceBytes;
 constexpr std::size_t kMaxInputBytes = 65536;
 [[noreturn]] void Invalid() {
   throw std::invalid_argument("invalid cache v2 manifest");
@@ -204,9 +209,9 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
   plan.retained = Add(plan.retained, components * sizeof(DiskComponent));
   for (std::size_t i = 0; i < components; ++i) {
     r.Blob(41);
-    auto chunks = r.Count(kMaxReferences - plan.references, 32);
+    auto chunks = r.Count(kMaxReferences - plan.references, kReferenceBytes);
     plan.references += chunks;
-    r.Blob(chunks * 32);
+    r.Blob(chunks * kReferenceBytes);
     plan.retained = Add(plan.retained, chunks * sizeof(DiskPayload));
     for (unsigned j = 0; j < 2; ++j) {
       auto present = r.Number(1);
@@ -215,7 +220,7 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
       if (present) {
         if (++plan.references > kMaxReferences)
           Invalid();
-        r.Blob(32);
+        r.Blob(kReferenceBytes);
       }
     }
   }
@@ -353,6 +358,15 @@ bool Regular(const platform::FileInfo& info) {
 }
 bool Contains(const DiskManifest& manifest, bool private_file,
               const DiskPayload& payload) {
+  // Restore, prefetch and page-cache release pass the immutable snapshot's
+  // own chunks. Their addresses are ordered within each vector. Check exact
+  // membership there first so reading N chunks doesn't scan N values each
+  // time. Callers with a copy still need the full value check below.
+  if (!private_file)
+    for (const auto& c : manifest.components)
+      if (std::ranges::binary_search(c.chunks, &payload, {},
+                                     [](const auto& p) { return &p; }))
+        return true;
   for (const auto& c : manifest.components)
     if (private_file ? c.tail == payload || c.private_state == payload
                      : std::find(c.chunks.begin(), c.chunks.end(), payload) !=
@@ -537,7 +551,7 @@ DiskManifest DecodeManifest(std::span<const std::uint8_t> bytes) {
     d.rows_per_chunk = r.Number(8);
     d.state_bytes = r.Number(8);
     c.position = {d.id, r.Number(8)};
-    auto chunks = r.Count(kMaxReferences - references, 32);
+    auto chunks = r.Count(kMaxReferences - references, kReferenceBytes);
     c.chunks.reserve(chunks);
     references += chunks;
     for (std::size_t j = 0; j < chunks; ++j)
@@ -815,72 +829,57 @@ struct DiskStore::Impl {
           });
     }
   }
-  void ValidateReferences(bool reject = true) {
+  void ValidateReferences() {
     if (entries.empty())
       return;
-    // Shared files must describe the same immutable lineage/range/layout.
-    // Private bytes cannot be aliased across checkpoints. Reject every side
-    // of a conflict, independent of filesystem enumeration order.
+    // Store one flat record per reference. Rebuilding a tree with a geometry
+    // and an owner list allocated per file can exhaust the metadata budget
+    // on restart even when the same checkpoints published within it.
     struct Claim {
-      CompatibilityDigest compatibility;
-      std::vector<std::uint64_t> geometry;
-      std::vector<std::size_t> entries;
-      bool conflict{};
+      ReferenceKey key;
+      ReferenceGeometry geometry;
+      std::size_t owner;
     };
     std::size_t references{};
     for (const auto& entry : entries)
       for (const auto& c : entry.manifest_->components)
         references = Add(
             references, c.chunks.size() + bool(c.tail) + bool(c.private_state));
-    // Cover map records, geometry arrays, vector growth and tree links before
-    // building the temporary cross-manifest reference catalog.
     auto working = ledger->Reserve(
         ResourceCategory::kMetadata,
-        Add(Multiply(references, sizeof(Claim) + sizeof(DiskFileId) +
-                                     24 * sizeof(std::uint64_t)),
-            Multiply(entries.size(), 96)));
-    std::map<std::pair<bool, DiskFileId>, Claim> claims;
-    std::map<std::uint64_t, std::vector<std::size_t>> checkpoints;
+        Add(Multiply(references, sizeof(Claim)), Multiply(entries.size(), 96)));
+    std::vector<Claim> claims;
+    claims.reserve(references);
+    std::map<std::uint64_t, std::size_t> checkpoints;
     std::vector<bool> rejected(entries.size());
     for (std::size_t i = 0; i < entries.size(); ++i) {
       const auto& m = *entries[i].manifest_;
-      checkpoints[m.checkpoint.value].push_back(i);
-      auto claim = [&](bool is_private, const DiskPayload& p,
-                       const ComponentDescriptor& d, std::uint64_t first) {
-        const std::vector<std::uint64_t> geometry{
-            m.lineage.value,  d.id.value, d.layout_version, d.row_bytes,
-            d.rows_per_chunk, first,      p.bytes,          p.checksum};
-        auto [it, inserted] = claims.try_emplace(
-            {is_private, p.file}, Claim{m.compatibility, geometry, {}, false});
-        auto& value = it->second;
-        if (!inserted &&
-            (is_private || value.compatibility != m.compatibility ||
-             value.geometry != geometry))
-          value.conflict = true;
-        value.entries.push_back(i);
-      };
-      for (const auto& c : m.components) {
-        Rows first{};
-        for (const auto& p : c.chunks) {
-          claim(false, p, c.descriptor, first);
-          first = Add(first, c.descriptor.rows_per_chunk);
-        }
-        for (auto p : {c.tail, c.private_state})
-          if (p)
-            claim(true, *p, c.descriptor, first);
-      }
+      const auto [it, inserted] =
+          checkpoints.try_emplace(m.checkpoint.value, i);
+      if (!inserted)
+        rejected[i] = rejected[it->second] = true;
+      ForEachReference(
+          m, [&](const ReferenceKey& key, const ReferenceGeometry& geometry) {
+            claims.push_back({key, geometry, i});
+          });
     }
-    for (const auto& [key, claim] : claims)
-      if (claim.conflict)
-        for (auto i : claim.entries)
-          rejected[i] = true;
-    for (const auto& [id, owners] : checkpoints)
-      if (owners.size() > 1)
-        for (auto i : owners)
-          rejected[i] = true;
-    if (!reject &&
-        std::find(rejected.begin(), rejected.end(), true) != rejected.end())
-      Invalid();
+    // Reject every owner of a conflicting file, including owners agreeing
+    // with each other. Private files never alias. Shared files require one
+    // compatibility identity and the same immutable lineage/range/layout.
+    std::ranges::sort(claims, {}, &Claim::key);
+    for (auto first = claims.begin(); first != claims.end();) {
+      auto end = first + 1;
+      bool conflict = false;
+      for (; end != claims.end() && end->key == first->key; ++end)
+        if (first->key.first || end->geometry != first->geometry ||
+            entries[end->owner].manifest_->compatibility !=
+                entries[first->owner].manifest_->compatibility)
+          conflict = true;
+      if (conflict)
+        for (auto it = first; it != end; ++it)
+          rejected[it->owner] = true;
+      first = end;
+    }
     std::size_t i{};
     std::erase_if(entries, [&](const auto&) {
       const bool remove = rejected[i++];
@@ -1213,7 +1212,8 @@ struct DiskStore::Impl {
         Add(128, Add(m.input.size(), Multiply(m.tokens.size(), 4)));
     std::size_t references{};
     for (const auto& c : m.components) {
-      estimate = Add(estimate, Add(128, Multiply(c.chunks.size(), 32)));
+      estimate =
+          Add(estimate, Add(128, Multiply(c.chunks.size(), kReferenceBytes)));
       references = Add(references,
                        c.chunks.size() + bool(c.tail) + bool(c.private_state));
     }
@@ -1369,6 +1369,8 @@ struct DiskStore::Impl {
         Invalid();  // temporary namespace is shared
       if (!dependency.buffer && !dependency.source)
         Invalid();
+      if (dependency.source && access && access->plan_source)
+        access->plan_source(dependency.source - sources.data());
       additional = Add(additional, p.bytes);
     }
     // A directory opened above its budget admits nothing until retirement or

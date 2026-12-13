@@ -754,8 +754,9 @@ PrefixLookup PrefixIndex::Lookup(const PrefixQuery& query) const {
                       : SelectionReason::kDeepestCheckpoint;
   return result;
 }
-bool PrefixIndex::HasCheckpoint(const PrefixQuery& query,
-                                Rows minimum_boundary) const {
+bool PrefixIndex::HasCheckpoint(
+    const PrefixQuery& query, Rows minimum_boundary,
+    std::optional<CheckpointPurpose> purpose) const {
   if (query.input.TokenCount() != query.tokens.size())
     throw std::invalid_argument("invalid checkpoint presence input");
   if (minimum_boundary > query.tokens.size())
@@ -771,6 +772,8 @@ bool PrefixIndex::HasCheckpoint(const PrefixQuery& query,
     for (const auto& [id, record] : node.records) {
       (void)id;
       if (!record.live && record.Boundary() >= minimum_boundary &&
+          (!purpose || (record.durable &&
+                        record.durable->Manifest().purpose == *purpose)) &&
           std::ranges::equal(record.Input(),
                              query.input.At(record.Boundary())) &&
           impl_->Candidate(tree, record)) {

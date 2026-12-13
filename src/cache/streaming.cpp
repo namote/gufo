@@ -10,7 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "src/cache/slot.hpp"
@@ -386,12 +386,27 @@ PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
   if (!owner_ || !copy_ || !alignment_ || bytes_ % alignment_)
     throw std::invalid_argument("invalid device persistence source");
 }
+PersistenceSource::PersistenceSource(DiskFileId file, std::size_t alignment,
+                                     std::shared_ptr<const void> owner,
+                                     std::span<const std::byte> device,
+                                     CopyRows copy)
+    : PersistenceSource(false, file, device.size(), alignment, std::move(owner),
+                        [device, copy](std::uint64_t offset, auto destination,
+                                       Stream& stream) {
+                          return copy(
+                              device.subspan(offset, destination.size()),
+                              destination, stream);
+                        }) {
+  if (!copy || device.empty())
+    throw std::invalid_argument("invalid retained persistence source");
+  view_ = device;
+}
 PersistenceSource::PersistenceSource(bool private_file, DiskFileId file,
                                      std::uint64_t bytes, std::size_t alignment,
                                      std::shared_ptr<const void> owner,
                                      std::span<const std::byte> host)
     : owner_(std::move(owner)),
-      host_bytes_(host),
+      view_(host),
       host_(true),
       private_file_(private_file),
       file_(file),
@@ -570,7 +585,8 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
         }
         piece_lock.emplace(impl_->Lock(stop, timing));
       },
-      [&] { piece_lock.reset(); }};
+      [&] { piece_lock.reset(); },
+      {}};
   std::vector<PersistencePin> pins;
   pins.reserve(sources.size());
   for (auto& source : sources)
@@ -578,13 +594,10 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
   // A piece read from a busy device starts only after the model work already
   // queued ahead of it (on a capped hardware queue, a peer session's whole
   // decode round), so reading pieces one at a time waits one round each.
-  // Queue copies of the next device pieces instead: every piece of every
-  // device source, in the order the disk store reads them (files shared
-  // before private, by file ID; each file in staging-sized pieces at its
-  // alignment), so one such wait drains many pieces. Other pieces, and any the
-  // queue does not hold, read in place. A write leases its streams only while
-  // kReservedTransferStreams others stay free (ahead_lease), so foreground
-  // restores and captures keep theirs.
+  // Plan reads in the order reported by the store, after it has found
+  // which chunk files are already on disk. Reading ahead into these files
+  // would spend transfer slots and bandwidth on bytes the store skips.
+  // Leave kReservedTransferStreams for foreground restores and captures.
   const auto staging_bytes = impl_->staging.bytes.size();
   std::unique_lock read_ahead_lock(impl_->read_ahead_mutex, std::defer_lock);
   if (impl_->ahead_lease)
@@ -600,68 +613,88 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
     std::size_t source{};
     std::uint64_t offset{};
     std::size_t bytes{};
+    std::size_t in_buffer{};
   };
+  // An entry holding [piece, end) has its copy queued with a pooled stream
+  // and any row pin or, once settled, only the bytes. An entry without a piece
+  // but with a copy is retired: the writer passed its piece (it skipped a file
+  // already on disk), so the copy is only waited for before reuse.
+  struct Ahead {
+    std::span<std::uint8_t> buffer;
+    std::size_t piece{kNone};
+    std::size_t end{};
+    std::unique_ptr<Stream> stream;
+    std::optional<Completion> completion;
+  };
+  ResourceReservation plan_metadata;
   std::vector<Planned> order;
+  std::vector<Stream::DeviceView> views;
   // Index in order of each source's first piece, or kNone.
   std::vector<std::size_t> first_piece;
-  ResourceReservation plan_metadata;
   if (depth) {
     try {
-      std::vector<std::size_t> device;
+      const auto on_device = [](const PersistenceSource& source) {
+        return source.rows_ ? !source.rows_->HasBacking() || source.live_reads_
+                            : source.owner_ && !source.charge_ && !source.host_;
+      };
       std::size_t pieces = 0;
-      for (std::size_t i = 0; i < sources.size(); ++i) {
-        const auto& source = sources[i];
-        const bool on_device =
-            source.rows_ ? !source.rows_->HasBacking() || source.live_reads_
-                         : source.owner_ && !source.charge_ && !source.host_;
-        if (!on_device || !step(source))
+      bool retained = false;
+      for (const auto& source : sources) {
+        if (!on_device(source) || !step(source))
           continue;
-        device.push_back(i);
+        retained |= !source.view_.empty();
         pieces = Add(pieces, (source.bytes_ + step(source) - 1) / step(source));
       }
-      std::ranges::sort(device, [&](auto a, auto b) {
-        return std::tie(sources[a].private_file_, sources[a].file_) <
-               std::tie(sources[b].private_file_, sources[b].file_);
-      });
+      if (!pieces)
+        depth = 0;
       plan_metadata = impl_->ledger->Reserve(
           ResourceCategory::kMetadata,
-          Add(Add(Multiply(pieces, sizeof(Planned)),
+          Add(Add(Multiply(pieces,
+                           sizeof(Planned) +
+                               (retained ? sizeof(Stream::DeviceView) : 0)),
                   Multiply(sources.size(), sizeof(std::size_t))),
-              Add(Multiply(device.size(), sizeof(std::size_t)),
-                  Multiply(depth, sizeof(void*) * 8))));
+              Multiply(depth, sizeof(Ahead))));
       order.reserve(pieces);
       first_piece.assign(sources.size(), kNone);
-      for (const auto i : device) {
+      if (retained)
+        views.reserve(pieces);
+      access.plan_source = [&, on_device, retained,
+                            used = std::size_t{}](std::size_t i) mutable {
+        const auto& source = sources[i];
+        if (!on_device(source) || !step(source))
+          return;
         first_piece[i] = order.size();
-        const auto bytes = sources[i].bytes_;
-        for (std::uint64_t offset = 0; offset < bytes;
-             offset += step(sources[i]))
-          order.push_back({i, offset,
-                           static_cast<std::size_t>(std::min<std::uint64_t>(
-                               step(sources[i]), bytes - offset))});
-      }
+        const auto view = source.view_;
+        for (std::uint64_t offset = 0; offset < source.bytes_;
+             offset += step(source)) {
+          const auto bytes = static_cast<std::size_t>(
+              std::min<std::uint64_t>(step(source), source.bytes_ - offset));
+          // Pack adjacent retained views into one staging piece. A
+          // borrowed view still needs its own pin and completion.
+          if (view.empty() || bytes > staging_bytes - used)
+            used = 0;
+          order.push_back({i, offset, bytes, used});
+          if (retained)
+            views.push_back(view.empty() ? Stream::DeviceView{}
+                                         : view.subspan(offset, bytes));
+          if (!view.empty())
+            used += bytes;
+        }
+      };
     } catch (const ResourceExhausted&) {
       depth = 0;  // No room to plan: read every piece in place.
     } catch (const std::bad_alloc&) {
       depth = 0;
     }
     if (!depth) {
-      order = {};
-      first_piece = {};
+      access.plan_source = {};
+      order = decltype(order){};
+      views = decltype(views){};
+      first_piece = decltype(first_piece){};
       plan_metadata = {};
     }
   }
-  // An entry holding `piece` has its copy queued (with a pooled stream and the
-  // row pin) or, once settled, only the bytes. An entry without a piece but
-  // with a copy is retired: the writer passed its piece (it skipped a file
-  // already on disk), so the copy is only waited for before reuse.
-  struct Ahead {
-    std::span<std::uint8_t> buffer;
-    std::size_t piece{kNone};
-    std::unique_ptr<Stream> stream;
-    std::optional<Completion> completion;
-  };
-  std::vector<Ahead> ahead(order.empty() ? 0 : depth);
+  std::vector<Ahead> ahead(depth);
   for (std::size_t i = 0; i < ahead.size(); ++i)
     ahead[i].buffer =
         impl_->read_ahead.bytes.subspan(i * staging_bytes, staging_bytes);
@@ -699,11 +732,27 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
       if (!stream)
         return;
       const auto& planned = order[next_ahead];
-      entry.completion.emplace(sources[planned.source].copy_(
-          planned.offset,
-          std::as_writable_bytes(entry.buffer.first(planned.bytes)), *stream));
+      auto end = next_ahead + 1;
+      if (!planned.in_buffer)
+        while (end < order.size() && order[end].in_buffer)
+          ++end;
+      if (end > next_ahead + 1) {
+        const auto& last = order[end - 1];
+        entry.completion = stream->Gather(
+            std::span(views).subspan(next_ahead, end - next_ahead),
+            std::as_writable_bytes(
+                entry.buffer.first(last.in_buffer + last.bytes)));
+      }
+      if (!entry.completion) {
+        end = next_ahead + 1;
+        entry.completion.emplace(sources[planned.source].copy_(
+            planned.offset,
+            std::as_writable_bytes(entry.buffer.first(planned.bytes)),
+            *stream));
+      }
       entry.stream = std::move(stream);
-      entry.piece = next_ahead++;
+      entry.piece = next_ahead;
+      entry.end = next_ahead = end;
     }
   };
   // Queued copies write the read-ahead buffer and pin their rows: settle
@@ -725,17 +774,17 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
            if (source_ptr->host_) {
              // Host bytes: no device read. Their owner (a slot snapshot)
              // goes once the last piece is read.
-             if (source_ptr->host_bytes_.size() != source_ptr->bytes_)
+             if (source_ptr->view_.size() != source_ptr->bytes_)
                throw std::logic_error(
                    "persistence source was already released");
              if (offset > source_ptr->bytes_ ||
                  piece.size() > source_ptr->bytes_ - offset)
                throw std::invalid_argument("invalid host persistence piece");
-             std::memcpy(piece.data(), source_ptr->host_bytes_.data() + offset,
+             std::memcpy(piece.data(), source_ptr->view_.data() + offset,
                          piece.size());
              if (offset + piece.size() == source_ptr->bytes_) {
                source_ptr->copy_ = {};
-               source_ptr->host_bytes_ = {};
+               source_ptr->view_ = {};
                source_ptr->owner_.reset();
              }
              timing.bytes += piece.size();
@@ -751,12 +800,13 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
              // The writer never returns to an earlier piece: retire entries
              // that hold one without waiting for them.
              for (auto& entry : ahead)
-               if (entry.piece < position)
+               if (entry.end <= position)
                  entry.piece = kNone;
              next_ahead = std::max(next_ahead, position);
              queue_ahead();
-             queued = std::ranges::find_if(
-                 ahead, [&](const auto& e) { return e.piece == position; });
+             queued = std::ranges::find_if(ahead, [&](const auto& e) {
+               return e.piece <= position && position < e.end;
+             });
            }
            if (queued != ahead.end() && order[position].offset == offset &&
                order[position].bytes == piece.size()) {
@@ -764,8 +814,13 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
                Settle(std::move(*queued->completion), timing);
                release(*queued);
              }
-             std::memcpy(piece.data(), queued->buffer.data(), piece.size());
-             queued->piece = kNone;
+             const auto start = queued->end == queued->piece + 1
+                                    ? 0
+                                    : order[position].in_buffer;
+             std::memcpy(piece.data(), queued->buffer.data() + start,
+                         piece.size());
+             if (position + 1 == queued->end)
+               queued->piece = kNone;
              queue_ahead();
            } else {
              if (position != kNone && next_ahead == position)
@@ -837,7 +892,7 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
     for (auto& source : sources)
       if (source.owner_ && !source.charge_) {
         source.copy_ = {};
-        source.host_bytes_ = {};
+        source.view_ = {};
         source.owner_.reset();
       }
   };
@@ -1009,9 +1064,11 @@ PersistenceJob::PersistenceJob(ResourceLedger& ledger, DiskFileId file,
     : file_(file) {
   auto reservation = ledger.Reserve(
       ResourceCategory::kMetadata,
-      Add(Add(sizeof(PersistenceJob), ManifestCapacity(manifest)),
+      Add(Add(sizeof(PersistenceJob) + sizeof(CheckpointId),
+              ManifestCapacity(manifest)),
           Multiply(sources.capacity(), sizeof(PersistenceSource))));
   try {
+    publication_ = std::make_shared<const CheckpointId>(manifest.checkpoint);
     manifest_ = manifest;
     sources_ = std::move(sources);
     for (const auto& source : sources_)
@@ -1059,6 +1116,7 @@ struct PersistenceQueue::Impl {
     if (!depth || !bytes || !idle)
       throw std::invalid_argument("invalid persistence queue limits");
     worker = std::jthread([this](std::stop_token stop) {
+      bool oldest_next = false;
       for (;;) {
         {
           std::unique_lock guard(mutex);
@@ -1071,14 +1129,15 @@ struct PersistenceQueue::Impl {
             return !b || a->submitted_ < b->submitted_;
           };
           auto it = std::min_element(pending.begin(), pending.end(), older);
-          // A job that holds a slot (keep_) goes first: its slot stays
+          // A job that holds a slot (jump_) goes first: its slot stays
           // leased, and requests that need it wait, until it has read it.
+          // After a jump the oldest job runs. More slots can then return
+          // without waiting for the entire backlog, and the backlog drains.
           // Next, a learned boundary (a branch point): requests sharing a
           // prefix wait for it, and re-prefill it once their wait ends, so
           // it does not queue behind ordinary writes, such as frontiers
           // written back whose reads wait behind model work. It passes no
-          // kept job. Each ordinary job is passed over at most once by
-          // each kind, so a learned pass never holds a slot back.
+          // kept job and passes each ordinary job at most once.
           const auto oldest = [&](auto eligible) {
             auto found = pending.end();
             for (auto j = pending.begin(); j != pending.end(); ++j)
@@ -1087,31 +1146,31 @@ struct PersistenceQueue::Impl {
                 found = j;
             return found;
           };
-          const auto pass = [&](auto ahead, bool PersistenceJob::* passed) {
-            for (auto& job : pending)
-              if (job && !job->keep_ && older(job, *ahead))
-                job.get()->*passed = true;
-            it = ahead;
-          };
-          if (!((*it)->keep_ && (*it)->jump_) && !(*it)->jumped_) {
-            if (const auto held = oldest([](const PersistenceJob& job) {
-                  return job.keep_ && job.jump_;
-                });
-                held != pending.end())
-              pass(held, &PersistenceJob::jumped_);
+          const bool fifo = std::exchange(oldest_next, false);
+          if (!fifo && !(*it)->jump_) {
+            if (const auto held =
+                    oldest([](const PersistenceJob& job) { return job.jump_; });
+                held != pending.end()) {
+              it = held;
+              oldest_next = true;
+            }
           }
-          if (!(*it)->keep_ && !(*it)->jumped_ && !(*it)->learned_passed_) {
-            // So does a write a request waits for (Expedite).
+          if (!fifo && !(*it)->keep_ && !(*it)->learned_passed_) {
+            // So does a write a request waits for.
             const auto learned = oldest([](const PersistenceJob& job) {
               return !job.keep_ &&
-                     (job.expedited_ ||
+                     (job.HasWaiters() ||
                       job.manifest_.purpose == CheckpointPurpose::kLearned);
             });
             if (learned != pending.end() &&
                 std::ranges::none_of(pending, [&](const auto& job) {
                   return job && job->keep_ && older(job, *learned);
-                }))
-              pass(learned, &PersistenceJob::learned_passed_);
+                })) {
+              for (auto& job : pending)
+                if (older(job, *learned))
+                  job->learned_passed_ = true;
+              it = learned;
+            }
           }
           active = std::move(*it);
         }
@@ -1218,10 +1277,8 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
   // checkpoint redundant: that one may be the prefix the next turn restores.
   auto replacement = std::find_if(
       impl_->pending.begin(), impl_->pending.end(), [&](const auto& other) {
-        if (job.keep_ || !other || other->keep_ ||
+        if (job.keep_ || !other || !Replaceable(*other, job.manifest_, false) ||
             other->manifest_.purpose == CheckpointPurpose::kLearned ||
-            ReplacementRank(other->manifest_.purpose) >
-                ReplacementRank(job.manifest_.purpose) ||
             // Only a prompt checkpoint makes a pending prompt end
             // redundant: a live frontier (a write-back) holds the generated
             // reply, which a client that drops it never continues.
@@ -1312,6 +1369,19 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
   impl_->wake.notify_all();
   return accepted;
 }
+bool PersistenceQueue::Keep(CheckpointId id) {
+  const std::lock_guard guard(impl_->mutex);
+  if (impl_->stopped)
+    return false;
+  if (impl_->active && impl_->active->manifest_.checkpoint == id)
+    return true;
+  for (auto& job : impl_->pending)
+    if (job && job->manifest_.checkpoint == id) {
+      job->preserved_ = true;
+      return true;
+    }
+  return false;
+}
 bool PersistenceQueue::CanAccept(const DiskManifest& manifest,
                                  bool keep) const {
   std::lock_guard guard(impl_->mutex);
@@ -1329,15 +1399,6 @@ bool PersistenceQueue::CanAccept(const DiskManifest& manifest,
                        return other && Replaceable(*other, manifest, keep);
                      });
 }
-bool PersistenceQueue::Expedite(CheckpointId checkpoint) {
-  std::lock_guard guard(impl_->mutex);
-  for (auto& job : impl_->pending)
-    if (job && job->manifest_.checkpoint == checkpoint) {
-      job->expedited_ = true;
-      return true;
-    }
-  return false;
-}
 std::optional<CheckpointId> PersistenceQueue::Supersede(
     const DiskManifest& manifest, bool keep,
     std::span<const Candidate> candidates, std::size_t bytes) {
@@ -1349,8 +1410,7 @@ std::optional<CheckpointId> PersistenceQueue::Supersede(
       return std::nullopt;
     auto replacement = impl_->pending.end();
     for (auto it = impl_->pending.begin(); it != impl_->pending.end(); ++it) {
-      // Not a write a request waits for (Expedite).
-      if (!*it || (*it)->expedited_ || !Replaceable(**it, manifest, keep))
+      if (!*it || !Replaceable(**it, manifest, keep))
         continue;
       const auto found = std::ranges::find(
           candidates, (*it)->manifest_.checkpoint, &Candidate::checkpoint);
@@ -1387,8 +1447,11 @@ std::optional<CheckpointId> PersistenceQueue::Supersede(
 }
 bool PersistenceQueue::Replaceable(const PersistenceJob& other,
                                    const DiskManifest& manifest, bool keep) {
-  if (other.keep_ || ReplacementRank(other.manifest_.purpose) >
-                         ReplacementRank(manifest.purpose))
+  // A longer prompt may diverge past the exact checkpoint a retry needs.
+  // Protect it from both prefix coalescing and pressure replacement.
+  if (other.keep_ || other.preserved_ || other.HasWaiters() ||
+      ReplacementRank(other.manifest_.purpose) >
+          ReplacementRank(manifest.purpose))
     return false;
   // A kept job (a reassigned frontier) keeps its prefixes and the jobs still
   // reading slot rows (a reset slot's prompt-end checkpoint): fail instead.

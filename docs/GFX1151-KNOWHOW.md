@@ -12558,3 +12558,403 @@ C4 = four concurrent requests, one round.
 - Q8 decodes at 63-64 % of Q4 (greedy 68.6 vs 108.6, sampled 53.5 vs 84.9).
   Device used after load: Q4 (48 GiB pool) 80,356 MiB, Q8 (32 GiB pool)
   76,143 MiB. No warnings or errors in any log.
+
+### 2026-12-14 — Recovering cancelled and edited prompts under write pressure
+
+Base commit `26a226462` (code from `cece4cb00`), installed binary
+`105bf1dd`, gfx1151, pinned ROCm 10.1. Builds below are SHA-256 prefixes.
+Per-run host preflight, firmware profile unavailable.
+Logs, sessions, request hashes, patches and builds retained locally in
+`build/cache-improve-20261213-DWIfHv/`.
+
+Keep the shared cache changes. On matched long fng histories mean TTFT
+fell 51.1% and wall time 29.0%. All scored integer answers passed
+solo and at width eight. Accept the −3.2% short fng decode rate and
++0.64% short c03 wall time for faster retries and preserved cancellation
+points. Timing varies with mapping and storage latency. No change to
+model arithmetic, numerical tolerances, disk format or the 4 GiB pool.
+
+**Reproductions and decisions**
+
+- With the writer blocked at eight sessions a waiting retry hit 200/200 at
+  48 queued jobs and 100/200 after one more. Preserve the write through
+  the last waiter. When both queue and arenas fill, displace the covered
+  100-token point for 300 while keeping 200. Keep a regular anchor.
+  Protecting every regular checkpoint failed this case. Controls 3/3.
+  Keep the tested 48-job burst capacity and reclaim within the existing
+  4 GiB pool.
+- In three full arenas retaining a learned 160-token point covered by a
+  regular 184 lost an independent 168. Release the redundant point, check
+  for duplicate captures again at submission. Both prefixes recover on
+  restart. At reassignment require independent ownership, compatible
+  inputs and alignment within the existing 64-token window (64/65 and
+  unaligned 258 tested). Two slot holds behind two ordinary jobs now
+  run first and third (previously first and fourth). After one jump,
+  serve the oldest. Preserve priority for waiting requests.
+- Share complete chunk files between queued prefixes of one execution.
+  Each job keeps its own readable sources. At 101→184 tokens the second
+  job read 704/1,504 bytes for both held and ordinary captures. Siblings
+  restored at 40 shared only those 40, read 520/840 and 1,184/1,504.
+  `source_bytes` excludes verification reads and speculative read-ahead.
+- A stalled writer exposed stale image rows. After restoring 160 of 320
+  tokens, retaining all 160 device pieces reused the old input at row
+  200. Drop points past the restore and compare input identity before
+  sharing. Now 80 pieces shared, changed rows correct in memory and
+  both images correct after reopening. Tested publication on both sides
+  of commit, one rewind arena needed by the same slot and four staging
+  arenas needed by independent writes.
+
+The 65,536-reference limit rejected a valid 7,926,344-byte v2 manifest
+with 127,644 references. Bound counts by the remaining bytes within
+16 MiB. Flat file claims cut peak startup metadata from 49 to 24 MiB at
+65,536 chunks. Search the immutable snapshot's chunk addresses and fall
+back to value lookup for copies. At 131,072 chunks the linear scan could
+compare 8,590,000,128 values per pass. Two 1,048,576-token records on
+tmpfs, 80 MiB ledger, shared 256-byte chunks, single runs in ms.
+
+| Chunks | Publish pair | Reopen | Two membership passes | Verify and read |
+| --- | --- | --- | --- | --- |
+| 65,536 before | 883/380 | 299 | 657/657 | 913 for 16 MiB |
+| 65,536 after | 881/373 | 293 | 4.27/4.22 | 213 for 16 MiB |
+| 131,072 after | 1,745/811 | 583, 40 MiB peak | 13.82/13.39 | 436 for 32 MiB |
+
+Startup memory still scales with total references.
+
+**fng pressure history**
+
+Eight sessions × 262144, MTP7, 20 GiB KV, 8 GiB disk. Long context,
+cache concurrency, cancellations and restart in one process history.
+Wall times unless marked TTFT. Queue times exclude prefill. Each row
+is an individual run.
+
+| Binary | Checks | Observation and next change |
+| --- | --- | --- |
+| `13cdeada` | 10/12 | 23 staging refusals, 20 optional copies declined, 22 superseded. Lost 172-token boundary after cancellation. Three peers repeated 5,428 tokens each. With publication blocked the 55,125-token follow-up reused 52 in 68.26 s. |
+| `f3b024e8` | 12/12 | Read immutable retained rows from queued jobs. Follow-up hit 55,104 in 940 ms, then all from disk in 719 ms, answers correct. Peers hit 5,420, TTFT 10.62–18.01→3.76–3.98 s. Next cold control queued 57.74 s. |
+| `7dc5e1b9` | 11/12 | Recheck at submission and reuse slot holds. Four 5,428-token writes became one. Previous queue 1.9 ms. Another queued 42.41 s after fanout. 60 staging refusals. Restart hit 3,320/6,576. A generated frontier two tokens later cannot serve that retry. |
+| `f3b7acb3` | 12/12 | Protect accepted independent idle writes. Both long tails wrote once. Prior controls queued 1.4/2.1 ms. Restart hit 6,576. A later queue took 76.89 s when one jump marked the entire backlog passed. |
+| `c952ec78` | 9 passed, 2 failed, 1 blocked | Alternate with oldest. Prior queue 1.4 ms, later burst 17.54 s. 124 staging refusals. Three peers repeated 6,919 tokens and text cancellation hit 0/186. |
+| `3b48179f` | 11/12 | Pack retained reads. 101 staging refusals. Max cold queue 1.69 s. All six cancellations passed, text hit 172/186 in 107 ms TTFT and 152 ms after restart. Three peers repeated 6,919 tokens. |
+| `e7851dab` | 11/12 | Displacing learned write freed 192 MiB for 128 MiB shortfall. Three peers hit 5,408. Group work 27,615→11,391 tokens, mean TTFT 13.01→9.12 s, max 19.25→9.42 s, leader 4.58→8.34 s. Six cancellations passed. Max cold queue 9.43 s. 83 staging refusals including 2,444 and 6,276–6,576. Restart hit 3,608/6,576, answer right but gap 2,968 exceeded 2,560. |
+| `844ce1fd` | 4 passed, 5 failed, 3 blocked | Prioritizing a host-only job ahead of the oldest ordinary device job, then serving oldest, was rejected. Three peers hit 5,408 but 98 staging refusals and cancellations hit 0/186, 0/709, 0/711. Restart hit 0/2,835 and 3,028/6,576. |
+| `4ed09878` | 12/12 | Share pending chunk files. 90 publications, 12 superseded, five staging refusals at 6,912–6,919. Max cold queue 1.66 s. Restart hit 6,576 and 2,444. |
+| `8849e45b` | 12/12 | Plan read-ahead only after checking which files already exist, using disk order. One less copy in both borrowed and retained fixtures. 104 publications, ten superseded, zero staging refusals. Nine optional held copies declined. |
+
+On `c952ec78` one 98,410-token job waited 55.04 s for streams
+and spent 1.21 s in the filesystem. All 54 writes before restart
+waited 180 s and spent 25.3 s respectively. A 15,478-piece snapshot
+held 1.53 GB on device and 139 MB on host. Small retained chunks filled
+about 10% of each read-ahead buffer. Pack immutable views in disk
+order with one completion per buffer. Ten times the buffers alone
+would add 432 MiB pinned and require more streams. Keep 48 MiB,
+96 streams, 33 reserved for foreground, separate pins for lent rows.
+HIP fault injection included draining the first copy when the next
+one failed. On `3b48179f`, 67 publications waited 142.4 s, filesystem
+32.1 s. First long job 61.11→0.41 s transfer wait, two later jobs
+35.11 and 22.35 s during prefill.
+
+On `844ce1fd`, ten 98K jobs cost 117.22 of 145.17 s stream wait.
+Before the first cancellation only four of 25 completed writes had
+zero stream wait, with 0.43 s filesystem against 141.43 s stream wait
+across the 25. Two workers would still share read-ahead and serialize
+on publication. No two-worker measurement. Avoid repeated transfers first.
+
+On `4ed09878` and `8849e45b` the ten long jobs read 10.60 of
+16.73 GB from sources and waited 85.51 and 73.35 s respectively.
+Total stream, filesystem and yield seconds 103.43/42.88/25.57 and
+103.62/29.71/36.35. Three peers per group hit 5,420/5,428,
+5,408/5,434 and 5,408/6,919 on both builds. Text, thinking tool and
+legacy tool cancellations hit 172/186, 672/709 and 668/711. After
+restart the first hit 186, others unchanged. TTFT ms before and after
+restart 101/164/155 and 52/203/223, then 156/252/153 and 36/190/204.
+With a held manifest the 55,125-token follow-up hit 55,104 in memory,
+then the entire prompt from disk. TTFT/wall ms 179/638 and 278/657,
+then 178/623 and 282/659. Both matched cold (33.82/33.48 s).
+
+**Other profiles and controls**
+
+`13cdeada` passed c03 12/12, q4 and q27 13/13 each. MTP accepted
+388/499 drafts fng, 363/506 c03, 1,549/2,429 q4. q27 structured
+cancellation waited 574 ms for 326 tokens. Adaptive disk replay,
+48 requests per model, installed → candidate. Mean fng TTFT
+181.5→179.6 ms, c03 290.9→282.7. Both builds gave 24/24 equal fng
+retries and 21/24 on c03. Earlier turns differed, so freeze histories below.
+
+`4ed09878` passed c03 12/12 (no staging refusals), q27 and q4
+13/13 each, including q4 four-session batch and cancellation. MTP
+accepted/proposed 393/497 fng, 365/506 c03, 1,538/2,418 q4,
+DFlash2 1,238/2,003. On c03 all three long-task peers hit 5,408,
+cancellations 172/672/668 including restart. Long writes read 9.07
+of 16.73 GB, 37.74 s stream wait. q4 refused two staging attempts
+at 5,441. All four tool-streaming suites passed. The harness now
+checks cancellation against the same complete greedy call, resumed
+arguments and reported reasoning token counts against streams.
+Low effort q4 went straight to tools both times, q27/c03/fng used
+60/132/153 reasoning tokens. None when disabled. Offline replay of
+eight cancellations and seven resumptions rejected 16 inverted signals
+and 14 wrong token counts.
+
+On q27 `4ed09878` restored 326/347 after structured cancellation
+(423 ms), then waited 1,313 ms on retry (1,588 ms TTFT) to restore
+the same 326. Skip waiting when an in-place point would win even
+after publication. Use the same eligibility for waiting, disk and
+admission. Tested off-step gaps 21/64/65, regular snapshot, required
+final row and 100 aligned tokens beside 103 unaligned and 102 live.
+`8849e45b` passed 13/13 (1,238/2,003 drafts, fng 391/496).
+Resume hit 326/347 in 388 ms, immediate retry 326 again with 4.9 ms
+queue and 274 ms TTFT. No staging refusals.
+
+Omitting LoRA or sending null selects the default. Explicit empty
+selection for the base model corrected 13/32 to 32/32 request identities.
+Initial GPU run matched 17/17 answers and cache plans with 8/8 full
+retries. One of five paired prompts distinguished the adapters.
+
+Qwen4 1M default Korean LoRA trace from commit `cece4cb00`, 960,401 tokens.
+`13cdeada` cold 1,372.5 tok/s vs recorded 1,378 (−0.4%, one run),
+5/6 drafts. Publication of all 127,644 pieces finished 23 s after
+response. New process restored 12,946,848,484 bytes in 4.051 s,
+zero prefill, same answer, wall excluding startup 700.408→4.399 s.
+`4ed09878` same answer and drafts, 1,372.3 tok/s (700.50 s),
+restart 7.21 s, 6.86 s restore. Two records occupied 26,495,512,576
+then 13,381,267,456 bytes. The second job read 121.67 MB of 12.95 GB
+from sources and still verified files. Filesystem time
+4.60/5.00→30.85/35.12 s, publication finished after 82.53 s.
+
+**Matched traces**
+
+Fixed multi-turn histories, 3 conversations × 8 turns × 2 attempts,
+temperature 0, seed 1, disk 20 GiB. Earlier turns from both captures
+were frozen. Body hashes and prompt counts checked on every request.
+`gpu/v9`, `gpu/v9-pair2`, both orders. Times include all outliers.
+
+| Profile | Mean / median client TTFT, ms | Retry mean / median, ms | Wall mean, ms | Decode tok/s | Equal retries |
+| --- | --- | --- | --- | --- | --- |
+| fng | 226 / 127 → 295 / 135 | 61 / 56 → 88 / 46 | 1225 → 1288 | 54.0 → 51.9 | 48 → 48 of 48 |
+| c03 | 322 / 165 → 365 / 146 | 171 / 136 → 164 / 130 | 1216 → 1259 | 55.2 → 55.9 | 47 → 46 of 48 |
+
+On c03 the same turn (0, 5) changed wording on retry. Both builds
+sometimes differed after prefilling 23 tokens on both attempts
+(`whole_prompt=0`). No new mismatching turns. On fng full retries
+31→33 of 48. Cold turns 2 and 3 accounted for +3.95 s on the first
+fng pair and +4.16 s on the reverse c03 pair. The latter coincided with
+NVMe write await 15–30 ms vs 0.4 ms immediately before. The 2,696-token
+retry that took 1,408 ms waited 1,336 ms to publish, with write await
+19–45 ms. These are noisy timing regressions. The displayed available
+2,643-token prefix was unaligned, actual disk fallback 2,588. Correcting
+this estimate alone does not change the two-second exact-retry cap.
+
+Both installed and v9 failed `cache-stalls` on the first changed
+question. Shared 6,446 tokens, first checkpoint 6,468, reused zero,
+TTFT 3,785/3,845 ms. `cache-shared-prefix` passed on both. A separate
+timing trace on installed continued after the misses, starting with
+the same four bodies. It also missed the 25,600 and 55,600 word
+questions, reusing only 6,444 and 25,644 tokens.
+
+One learned checkpoint in an unused shared slot at the preceding disk
+step fixed three edits on `8849e45b`. No extra grid, only when the
+request reuses and persists and no known prefix reaches that area. On
+24 identical HTTP bodies (checked hashes) the changed questions hit
+6,144/24,576/55,296 and TTFT fell from 3,810/11,891/17,759 to
+551/1,086/859 ms. First questions 3,853/11,010/17,594 →
+3,817/10,944/17,494 ms. Overall tokens prefilled 112,360 → 58,432,
+TTFT 3,094 → 1,658 ms, wall 5,941 → 4,349 ms. Effective prefill
+1,721 → 1,683 tok/s (−2.2%). All 16 retries reused the whole prompt
+on both, six of 24 output hashes equal across builds. The installed
+binary served nine retries in place, the candidate none. Publishing
+before the end of the reply released the in-place copy. Retry TTFT
+130 → 217 ms including a pair at 45/44 → 296/313 ms.
+
+**Keep the latest prompt within its existing budget**
+
+Candidate `52c7ed0f` (`gpu/v11`). Keep one held prompt per slot
+after publication until replacement, idle or reset.
+Reclaim published points for staging first. No extra copy or worker.
+The previous implementation had two publication race checks, in commit
+and completion. Both were removed. Use the existing LRU path and
+recheck ownership including other slots restoring a point. This step
+removed about 30 lines across five runtime files.
+
+fng 12/12. Before restart 103 published, seven superseded. Seven
+optional holds declined and two yielded space. No staging cap refusal.
+The ten large jobs read 10.60 of 16.73 GB, waited 73.85 s for
+transfers, 9.53 s filesystem. All writes together 106.80 s stream
+wait and 21.99 s filesystem. Before cancellation, 32 of 70 jobs
+reported zero transfer wait, 7.21 s filesystem versus 102.48 s
+aggregate transfer waits. A split writer remains unmeasured. All
+nine peers hit the same boundaries as on `8849e45b`. Restart
+also recovered 6,576 and the fork at 2,444. With a blocked writer,
+the 55,125-token request hit 55,104 in 178 ms TTFT. After publication
+55,125 from memory in 40 ms, then 55,125 from disk in 304 ms on
+restart. All three matched the uncached answer.
+
+| Profile | Checks | Accepted/proposed | Text, thinking tool, legacy tool tokens reused | TTFT ms | After restart, tokens | After restart, ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| fng | 12/12 | 391/496 | 172 / 672 / 668 | 116 / 151 / 157 | 186 / 672 / 668 | 35 / 189 / 207 |
+| c03 | 12/12 | 363/503 | 172 / 672 / 668 | 101 / 141 / 150 | 172 / 672 / 668 | 132 / 175 / 199 |
+| q4 | 13/13 | 1,557/2,443 | 184 / 536 / 568 | 61 / 78 / 78 | 184 / 532 / 600 | 95 / 101 / 46 |
+| q27 | 13/13 | 1,238/1,997 | 173 / 677 / 677 | 301 / 393 / 390 | 186 / 672 / 670 | 70 / 272 / 287 |
+
+No staging or queue refusals in these 50 checks. Optional held copies
+declined 7/1/0/5, released under pressure 2/3/0/20 respectively.
+On q27 DFlash2 the structured resume and retry hit 326/347 in
+386/273 ms TTFT. Retry queue 4.2 ms.
+
+For c03 the long writes read 9.07 of 16.73 GB with 37.75 s stream
+wait, 7.89 s filesystem. All nine peers hit 5,408. The 6,576-token
+restart hit 6,276, as on `4ed09878`. This configuration requires the
+final prompt row to run. q4 exercised four sessions. Pi 1.5.0 on
+Node 24.22.2 passed 8/8 tasks, 23 HTTP calls, 30,586 of 34,950
+input tokens cached and 1,067/1,457 drafts. Verified 17 tool
+results in the saved sessions including the JavaScript tests and
+literal-token assertions. The first v9 Pi attempt exited 125 on a
+read-only mount before running, corrected by mounting the release
+outside the container's source directory.
+
+On `52c7ed0f` all four streaming suites passed with the same
+reasoning counts as `4ed09878`. Korean LoRA alone and interleaved
+with the base passed 17/17 answers and plans, 8/8 full retries, one
+of five controls changed the answer. Eight independently scored
+integer-array questions shared 6,400 words, with MTP active, one
+at a time then together after restart. All 32 answers correct, all
+16 pairs equal. Physical width reached eight on all parallel calls.
+This does not cover width nine or higher.
+
+| Profile | Cached of 51,841, solo / eight | Prefilled, solo / eight | Drafts, solo / eight |
+| --- | --- | --- | --- |
+| fng | 44,400 / 51,841 | 7,441 / 0 | 413/461, 321/328 |
+| c03 | 44,664 / 51,444 | 7,177 / 397 | 404/442, 306/315 |
+
+On `52c7ed0f` the 960,401-token trace ran at 1,376.6 tok/s cold
+(−0.1% vs recorded),
+698.30 s. Restart 6.83 s without startup, 6.45 s restore including
+4.28 s filesystem, zero prefill. Both returned the injected phrase
+and accepted 5/6. The second job again read 121,669,348 of
+12,946,848,484 bytes. Publication finished 66.02 s after the answer,
+27.38/27.79 s filesystem. Storage latency varied substantially.
+
+**Tool images**
+
+On q4 with a BF16 projector both the previous local release
+`e1918a6e` and `52c7ed0f` stopped at the same byte comparison.
+All 27 request and output hashes agreed between builds. Chat returned
+`WALNUT` with 172 tokens reused and with none. Responses returned
+the same code with one leading space after 182 live tokens, without
+one after 208 cold tokens. Changed pixels produced blue on both.
+The old continuation test allowed any case and terminal punctuation
+but required byte equality between histories. Now require uppercase
+`WALNUT` with at most one leading ASCII space on each, equal input
+lengths and an explicit zero cold hit. Two recorded pairs passed,
+58 mutated words, spaces and usage fields failed. Same-request and
+pixel checks unchanged. The separate image count and cancellation
+checks passed. Pi Responses image read passed in 2.5 s. Verified
+`read("swatch.png")` returned the fixture's exact 168 PNG bytes,
+then `red`, 1,428/1,513 cached, 26/42 drafts over two calls.
+
+**Two orders with retained prompt ends**
+
+Long fng trace. Installed `gpu/v9-pair2/prod-history` and
+`gpu/v11/cand-stalls`, then both reversed under `gpu/v11-pair2`.
+All 24 request hashes and lengths matched. The installed trace
+continues after recording the same three insufficient hits both times.
+Candidate passed both cache suites and the reversed trace.
+
+| Measure per 24 requests | Installed | `52c7ed0f` |
+| --- | --- | --- |
+| Tokens prefilled | 112,360 twice | 58,432 twice |
+| TTFT ms | 3,094 / 3,168 | 1,532 / 1,532 |
+| Wall ms | 5,941 / 5,990 | 4,230 / 4,237 |
+| Mean of 16 full retries, ms TTFT | 130 / 447 | 26 / 26 |
+| Accepted/proposed each time | 1,653/2,463 | 1,638/2,370 |
+
+Mean TTFT 3,131→1,532 ms (−51.1%), wall 5,965→4,233 (−29.0%).
+Changed questions 11,348→841 ms TTFT, 111,504→3,648 tokens prefilled
+over six cases. All 32 retries within each build repeated their
+answer with zero prefill, memory hits 18→32. Median retry 48→29 ms.
+The installed build spent 4,528 ms reading files on a 56,076-token
+question and 3,056/2,213 ms on its retries in the reverse order.
+Excluding that entire group on both sides, TTFT 3,287→1,714 ms.
+Effective input rate 1,721→1,680 tok/s (−2.4%) includes shorter
+suffixes. Equal-work first questions, 111,480 tokens on each side,
+1,741→1,743 tok/s. Outputs agreed 24/24 between runs of each build,
+6/24 across builds. These are timing traces, with correctness scored
+separately.
+
+Short frozen histories, two orders, 96 requests per side.
+
+| Profile | TTFT per order, ms | Mean / median retry, ms | Wall, ms | Decode tok/s | Equal retries |
+| --- | --- | --- | --- | --- | --- |
+| fng | 222/310 → 215/230 | 106/55 → 34/7 | 1,272→1,217 | 53.7→51.9 | 48→48 of 48 |
+| c03 | 320/343 → 336/312 | 183/140 → 178/132 | 1,308→1,272 | 51.1→53.0 | 48→45 of 48 |
+
+fng mean TTFT 266→222 ms. One installed retry waited 1,703 ms for
+publication. Full retries 30→35 and memory retries 33→48. The first
+and reverse orders both flagged turns (1,2) and (2,3), mean TTFT
+135→654 and 132→365 ms. The frozen prior answer matched the installed
+frontier. The candidate prefills 148 vs 27 and 89 vs 23 tokens.
+One completion went from 26 to 52 tokens. Decode −3.2% on this
+trace, wall −4.4%, with different texts.
+
+c03 mean TTFT 331→324 ms. Retry (0,6) went from a rewind with
+7 tokens left to disk with 96 left, 104→633 ms. The preceding live
+continuation used only 21 tokens. Both passes varied the wording
+on (0,5) despite the same 23 tokens of prefill. On (0,7) a
+2,864-token rewind refused for arena space left 80 tokens to repeat
+and the text differed on the first pass. On the second it left 7,
+same text. None of the 20 and 24 held ends in the two runs served a retry.
+
+**Reserve rewind space for usable points**
+
+Build `4265b71d` passes the admission decision into capture. A request
+that needs the last prompt row uses ordinary persistence. Its full end
+cannot serve an exact retry, so keeping it in the rewind budget would
+compete with useful points. One flag, one condition in three runtime
+files. No new prefill split. With a stalled job at 97 unaligned tokens
+and room for one rewind, a 168-token point formerly refused for space
+had to come from disk. Now it restores in place and a whole-prompt
+consumer reads all 97 from disk, row values checked. A draft fixture
+asked for an 88-token fallback it never captured. Set both stable
+boundaries to the actual 97 and reproduced the failure before the fix.
+
+c03 passed 12/12 (365/506 drafts). Held copies 50→0, no staging,
+queue or rewind refusals. The three cancellation cases reused
+172/672/668, 101/142/149 ms TTFT, then the same tokens at
+171/180/203 ms from disk. Long cancellation and retry reused
+98,468/98,495 both times, 201 ms TTFT. Restart 6,276/6,576 and
+2,444/3,061. All nine peers hit 5,408. Long publications read
+9.07/16.73 GB, waited 48.76 s and spent 18.07 s in the filesystem.
+Streaming tools and state edges passed (2,341/2,856 and 277/337
+drafts). Integer answers 8/8 solo and 8/8 at width eight, all equal.
+Prefilled 7,441 and 377 of 51,841. Drafts 404/442 and 329/338.
+q4 tool images passed 46/46, 37/114 drafts, all six retries full,
+all six pixel changes correct, paired colors and recovery correct.
+The first 27 outputs still matched both earlier builds.
+
+Short c03, candidate first then installed first. Mean TTFT ms
+328→321 and 318→322. Across 96 requests per side TTFT 323→321,
+new turns 475→488 (+2.7%), retries 171→155 (−9.6%),
+wall 1,257→1,265 (+0.64%), decode 53.42→53.07 tok/s. Memory
+retries 35→46 of 48. All 48 outputs repeated across runs on
+each build. Equal retries 48→46. Both mismatches were (0,7), two
+formulations of the same two points, both prefilling 80 tokens
+from live frontiers. This retry took 106→332 ms. (0,6) now
+reused 2,754 live tokens and prefilled 21 both times. The earlier
+(0,5) mismatch did not recur. Two slower edits (2,1) and (1,2)
+restored from disk, 27→90 and 85→105 tokens to prefill.
+
+On c03 all 51 concurrency requests, lengths and outputs matched
+`52c7ed0f`, both prefilling 151,167. Yet the suite took 138.91→165.50 s.
+Twenty mappings of 3,399,483,392 bytes cost 8.12→31.95 s of this.
+The first 5,428-token request mapped for 173→2,202 ms and reached
+its first token at 4,814→6,986 ms. On `4ed09878` these mappings had
+taken 25.43 s, maximum 4.53 s, suite 155.42 s. Filesystem time on
+the 98,495-token publication 0.66→5.87 s with NVMe write await
+reaching 22 ms. Earlier long-context totals 158.17→158.33 s.
+q4 mapped 1,675,624,448 bytes in 72–83 ms on `52c7ed0f`. fng
+refused for host memory and stayed narrow.
+
+Five sanitizer targets, fourteen CPU targets, 31 contention cases
+×10 and streaming ×25 passed. The HIP transfer test passed. All
+86 device objects and 6,829 kernel symbols matched `e1918a6e`.
+Only c03 took the new final-row path in the four main histories,
+so the other measurements above use `52c7ed0f`. No two-worker
+speedup assumed.

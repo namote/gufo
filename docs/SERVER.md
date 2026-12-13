@@ -470,12 +470,15 @@ or claim to enforce a reasoning-token budget.
 `--lora NAME=PATH[:SCALE]` (repeatable) loads a llama.cpp GGUF LoRA or a PEFT
 adapter directory under NAME; SCALE (default 1) is its default scale. A chat
 request (Chat Completions, Responses, Messages) stacks loaded adapters with
-`"lora"`: a name, `{"name", "scale"}`, or an array of either, in order.
+`"lora"`: a name, `{"name": "ko", "scale": 0.8}`, or an array of either, in order.
 `--default-lora NAME` (repeatable, in order) names the adapters a chat
 request without `"lora"` (or with `null`) stacks; an explicit choice replaces
 them and `"lora": []` selects none. Raw-prompt endpoints (`/completion`,
 `/v1/completions`) run unadapted. Adapted and
-plain requests keep separate cache entries. `/props` lists the loaded names
+plain requests keep separate cache entries. On Flash-Next, an active LoRA
+stack (including a default) disables dynamic profile detection. Explicit
+`abliteration` profiles remain available. Use `"lora": []` to allow automatic
+detection on a server with a default adapter. `/props` lists the loaded names
 in `lora`; an unknown name is `invalid_lora` (400).
 
 ### Runtime abliteration
@@ -655,9 +658,9 @@ has one (`fit_trigger.py --with NAME` writes the member). `fit` (the fit
 report) and other members are ignored. Profiles without `trigger` are only
 turned ON by requests, as above.
 
-A Chat Completions, Responses or Messages request **without** an
-`abliteration` member starts OFF, as an OFF request with the same cache
-identity. While it runs, each trunk pass also scores every loaded
+A Chat Completions, Responses or Messages request with no active LoRA
+adapters and **without** an `abliteration` member starts OFF and shares its
+cache identity with an explicit OFF request. Each trunk pass scores every loaded
 detector: the score is `<h, direction>`, where `h` is the post-layer residual
 of the detector's layer averaged over the four HC streams, read at the same
 point as the activation collector (after the layer's last combine and any

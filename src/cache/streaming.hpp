@@ -98,6 +98,11 @@ public:
   PersistenceSource(bool private_file, DiskFileId, std::uint64_t bytes,
                     std::size_t alignment, std::shared_ptr<const void> owner,
                     Copy);
+  // Immutable retained rows can also share a read-ahead buffer and one
+  // stream completion. The owner keeps the device view valid until read.
+  PersistenceSource(DiskFileId, std::size_t alignment,
+                    std::shared_ptr<const void> owner,
+                    std::span<const std::byte> device, CopyRows);
   // Host bytes outside the ledger that the owner keeps unchanged (a
   // foreground snapshot of a slot). The writer copies them in place, without
   // a device read or a transfer stream, and drops the owner as soon as their
@@ -120,8 +125,8 @@ private:
   std::shared_ptr<const void> owner_;
   std::shared_ptr<BorrowedRows> rows_;
   Copy copy_;
-  // Set by the host constructor: copy_ is unused, the bytes are read here.
-  std::span<const std::byte> host_bytes_;
+  // Host bytes read in place, or a retained device view for Gather.
+  std::span<const std::byte> view_;
   bool host_{};
   bool live_reads_{};
   bool private_file_;
@@ -173,13 +178,18 @@ public:
   PersistenceJob(PersistenceJob&&) noexcept = default;
   PersistenceJob& operator=(PersistenceJob&&) = delete;
   PersistenceJob(const PersistenceJob&) = delete;
+  // Lock this weak handle for the duration of each publication wait. It
+  // follows the job through submission without retaining any queue storage.
+  [[nodiscard]] std::weak_ptr<const void> Publication() const noexcept {
+    return publication_;
+  }
   // A job whose sources hold an exclusive slot (a slot-held capture) is
   // never replaced by a newer unrelated job under queue pressure: dropping
   // it would release the slot unwritten, and the capture would be retried.
   // It also starts before older pending jobs, and its device sources (the
   // slot) are released as soon as its payloads are read, before their syncs.
-  // A host snapshot of a slot that was then reset is kept the same way: it
-  // is that state's only copy, and starting it early frees its host memory.
+  // A host snapshot of a slot that was then reset is also kept, in
+  // submission order. Only a job holding a slot needs to jump.
   // A kept job supersedes no pending ancestor: the frontier it writes may
   // not be a prefix of the next prompt. Under queue pressure it replaces
   // neither such an ancestor nor a job still reading live slot rows.
@@ -195,9 +205,13 @@ private:
   // A source reads observed rows still in their slot (no host copy).
   [[nodiscard]] bool ReadsLiveRows() const;
   bool keep_{}, jump_{};
-  bool jumped_{};          // A slot-holding job already started before it.
+  bool preserved_{};       // A slot now relies on this accepted write.
   bool learned_passed_{};  // A learned boundary already started before it.
-  bool expedited_{};  // A request waits for it (PersistenceQueue::Expedite).
+  // The job owns one reference. Only waiting requests take others.
+  [[nodiscard]] bool HasWaiters() const noexcept {
+    return publication_.use_count() > 1;
+  }
+  std::shared_ptr<const CheckpointId> publication_;
   ResourceCharge metadata_;
   DiskFileId file_;
   DiskManifest manifest_;
@@ -217,9 +231,9 @@ struct PersistenceQueueStats {
 // Model idle is checked between pieces, without holding metadata or
 // device-source locks. A job yields for at most yield_limit after its write
 // starts, so continuous load cannot hold its pins indefinitely.
-// Writes start in submission order, except that a slot-holding job (kept,
-// jumping) and then a learned boundary or an expedited job that passes no
-// kept job go first; each kind passes an ordinary job at most once.
+// A slot-holding job may jump ahead, then the oldest job runs. Otherwise
+// a learned boundary or awaited write can pass each ordinary job once
+// and passes no kept job.
 // Keep the first pending boundary and coalesce later pending ancestors into
 // their newest descendant. Under pressure, recent jobs
 // may replace the oldest pending non-learned job; active writes are untouched.
@@ -241,6 +255,9 @@ public:
   PersistenceQueue(const PersistenceQueue&) = delete;
   PersistenceQueue& operator=(const PersistenceQueue&) = delete;
   bool TrySubmit(PersistenceJob);
+  // Keep an accepted write when a slot is about to give up its copy of
+  // the same state. Preserve its original scheduling priority.
+  [[nodiscard]] bool Keep(CheckpointId);
   // Whether TrySubmit would accept a job of `manifest` pinning no RAM now
   // (kept, with `keep`): not stopped, not already queued, and a free or
   // replaceable place.
@@ -252,7 +269,7 @@ public:
     std::size_t bytes{};
   };
   // Supersedes the oldest pending job among `candidates` whose bytes cover
-  // `bytes` alone, that no request waits for (Expedite) and that a job of
+  // `bytes` alone, that no request waits for and that a job of
   // `manifest` (kept with `keep`) may replace under pressure, one for one as
   // TrySubmit does on a full queue; none when no single candidate covers them.
   // Its completion reports it superseded before this returns. The superseded
@@ -260,10 +277,6 @@ public:
   std::optional<CheckpointId> Supersede(const DiskManifest&, bool keep,
                                         std::span<const Candidate> candidates,
                                         std::size_t bytes);
-  // Starts the pending job of `checkpoint` before older ordinary jobs, as a
-  // learned boundary does (it passes each at most once, and no kept job): a
-  // request waits for its publication. Whether it was pending.
-  bool Expedite(CheckpointId);
   void Drain();
   void Stop();
   [[nodiscard]] PersistenceQueueStats Stats() const;

@@ -19,7 +19,10 @@ def check_tool_images(client, model, checks, image_content, chat_result, respons
         usage = result["usage"]
         total = usage.get("prompt_tokens", usage.get("input_tokens"))
         details = usage.get("prompt_tokens_details", usage.get("input_tokens_details", {}))
-        return total, details.get("cached_tokens", usage.get("cached_tokens", 0))
+        cached = details.get("cached_tokens", usage.get("cached_tokens"))
+        assert type(total) is int and total > 0, usage
+        assert type(cached) is int and 0 <= cached <= total, usage
+        return total, cached
 
     def check(result, expected):
         assert result["text"].strip().rstrip(".!").lower() == expected.lower(), result
@@ -143,7 +146,12 @@ def check_tool_images(client, model, checks, image_content, chat_result, respons
                 assert counts(resumed)[1] >= counts(first)[0] - 16, (first, resumed)
                 control = record(label + "_continuation_cold",
                                  check(run(transport, followup, cache=False), "WALNUT"))
-                assert resumed["text"] == control["text"], (resumed, control)
+                # A live continuation may emit the code with a leading
+                # word space. Require the exact code, including case, for
+                # both prefill histories and verify the cold control.
+                assert counts(control) == (counts(resumed)[0], 0), (resumed, control)
+                for answer in (resumed, control):
+                    assert answer["text"].removeprefix(" ") == "WALNUT", answer
 
     # Two paired calls/results with distinct pixels test image order and grouped
     # tool-response rendering; neither filename nor tool text reveals a color.

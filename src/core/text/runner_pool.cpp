@@ -300,12 +300,7 @@ struct TextRunnerPool::Impl {
             "loaded models exceed available device memory");
       *pending_device_bytes += deferred + after.deferred_shared_bytes;
     }
-    component_disk = disk_cache_options.has_value();
-    if (disk_cache_options) {
-      shared_prefix_min_tokens = disk_cache_options->shared_prefix_min_tokens;
-      shared_prefix_max_boundaries =
-          disk_cache_options->shared_prefix_max_boundaries;
-    }
+    disk = std::move(disk_cache_options);
   }
 
   ValidatedRunner validated;
@@ -313,13 +308,7 @@ struct TextRunnerPool::Impl {
   // Publish a live checkpoint before another admission can fall back to the
   // older prompt snapshot. Decode/prefill work never holds this mutex.
   std::timed_mutex admission_mutex;
-  // Without a disk cache this still bounds the system-prompt checkpoint:
-  // shorter system prompts prefill faster than they restore.
-  std::size_t shared_prefix_min_tokens{
-      TextRunnerDiskCacheOptions{}.shared_prefix_min_tokens};
-  std::size_t shared_prefix_max_boundaries{0};
-  // The component cache writes checkpoints to a disk.
-  bool component_disk{false};
+  std::optional<TextRunnerDiskCacheOptions> disk;
 };
 
 struct TextRunnerPool::Request::Impl {
@@ -1955,6 +1944,9 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       capacity() > 1));
   request.impl_->request_memory = std::move(request_memory);
   request.impl_->cancelled = is_cancelled;
+  if (!impl_->disk || !persist)
+    return request;
+  const auto& disk = *impl_->disk;
   // The next conversation under the same system prompt restores this
   // one's checkpoint where they diverge, from a live slot or disk; shorter
   // system prompts prefill faster than they restore. A request that reuses
@@ -1968,9 +1960,8 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       cache_prefix_tokens != 0 ? cache_prefix_tokens : request.prompt_tokens();
   const bool share_system =
       reuse_prompt ||
-      (persist && impl_->component_disk &&
-       system_prefix_tokens + Request::kSharedCheckpointSlack < own_checkpoint);
-  if (share_system && system_prefix_tokens >= impl_->shared_prefix_min_tokens)
+      system_prefix_tokens + Request::kSharedCheckpointSlack < own_checkpoint;
+  if (share_system && system_prefix_tokens >= disk.shared_prefix_min_tokens)
     (void)request.ShareCheckpoint(system_prefix_tokens);
   if (reuse_prompt) {
     const auto common = impl_->component_cache->CachedPrefixTokens(
@@ -1978,10 +1969,28 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     if (common >=
             request.prefill_position() + Request::kSharedBranchMinTokens &&
         (common + Request::kSharedCheckpointSlack < request.prompt_tokens() ||
-         (impl_->shared_prefix_max_boundaries &&
-          common >= impl_->shared_prefix_min_tokens &&
+         (disk.shared_prefix_max_boundaries &&
+          common >= disk.shared_prefix_min_tokens &&
           common < request.prompt_tokens())))
       (void)request.ShareCheckpoint(common);
+    // Two long user turns may differ just before the stable boundary.
+    // Leave one fallback at the preceding disk step when no known
+    // prefix reaches that region. The normal prompt end still serves
+    // retries, and a later turn can learn the exact divergence.
+    const auto step = disk.min_checkpoint_step_tokens;
+    if (cache_prefix_tokens && step &&
+        request.impl_->shared_checkpoints.size() <
+            disk.shared_prefix_max_boundaries) {
+      const auto tail =
+          request.impl_->Aligned(own_checkpoint - own_checkpoint % step);
+      const auto known =
+          std::max({request.prefill_position(), system_prefix_tokens, common});
+      if (tail > known &&
+          tail - known >= std::max(step, Request::kSharedPrefixMinTokens) &&
+          tail >= disk.shared_prefix_min_tokens &&
+          own_checkpoint - tail > Request::kSharedCheckpointSlack)
+        (void)request.ShareCheckpoint(tail);
+    }
   }
   return request;
 }

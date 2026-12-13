@@ -329,6 +329,7 @@ void EndPublicationWait(const std::shared_ptr<ScheduledRequest>& request,
                         std::string_view reason) noexcept {
   if (!std::exchange(request->publication_waiting, false))
     return;
+  request->publication.priority.reset();
   try {
     LogPublicationWait(request, "release", reason);
   } catch (...) {
@@ -1542,6 +1543,7 @@ struct TextGenerationScheduler::Impl {
               waiting.push_back(std::move(request));
               continue;
             }
+            request->publication.priority.reset();
             LogPublicationWait(request, "skip", "no_estimate");
           }
         }

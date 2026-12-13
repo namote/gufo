@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.request
 
-from run import option, provenance, server, write_json
+from run import check_loaded_mode, option, provenance, server, write_json
 
 
 def wait_until(predicate, timeout, description):
@@ -94,10 +94,8 @@ def run_case(args, command, report):
     try:
         with server(command, log, 300, environment):
             requested_mode = option(command, "--speculative", "off")
-            loaded_modes = re.findall(
-                r"event=load_completed .*kind=text .*speculative=(\w+)", log.read_text())
-            assert loaded_modes == [requested_mode], (requested_mode, loaded_modes)
-            row["loaded_mode"] = loaded_modes[0]
+            check_loaded_mode(log, requested_mode)
+            row["loaded_mode"] = requested_mode
             seed = [{"role": "system", "content": "Issue617 gate experiment. Reply with only ACK."},
                     {"role": "user", "content": "Initialize the archive."}]
             first = chat("seed", seed)
@@ -124,6 +122,18 @@ def run_case(args, command, report):
             # The waiter's own prompt end, queued behind the held manifest.
             wait_until(lambda: prompt_tokens in published(), 120,
                        "the waiter's prompt-end publication")
+            hot = chat("immediate", follow)
+            assert signature(hot) == signature(waited)
+            usage = hot["usage"]
+            assert not usage["gufo"]["cache_disk_hit"], usage
+            assert usage["cached_tokens"] == prompt_tokens, usage
+            assert usage["gufo"]["prefill_tokens"] == 0, usage
+            text = log.read_text()
+            held = [int(n) for n in re.findall(r"event=rewind_restored .*point=held tokens=(\d+)", text)]
+            assert prompt_tokens in held, (held, usage)
+        restart = output / "server-restarted.log"
+        with server(command, restart, 300):
+            check_loaded_mode(restart, requested_mode)
             retried = chat("retry", follow)
             cold = chat("cold", follow, cache=False)
             assert signature(retried) == signature(cold)
@@ -136,7 +146,6 @@ def run_case(args, command, report):
             # A held disk queue costs no wait and no re-prefill: the waiter
             # restores the deep checkpoint from the queued write's
             # captured bytes (#617 bounded the wait it once needed).
-            text = log.read_text()
             assert "event=publication_wait " not in text, "waiter parked"
             assert not timing["cache_disk_hit"], timing
             assert usage["cached_tokens"] >= 50000, usage
@@ -145,13 +154,12 @@ def run_case(args, command, report):
             queued = [int(n) for n in re.findall(r"event=rewind_restored .*point=queued tokens=(\d+)", text)]
             assert usage["cached_tokens"] in queued, (queued, usage)
             assert usage["cached_tokens"] not in before_release, (before_release, usage)
-            # Once published, the unchanged retry restores its whole prompt from disk.
+            # Without a live slot, the same prompt must restore from disk.
             usage = retried["usage"]
             assert usage["gufo"]["cache_disk_hit"], usage
             assert usage["cached_tokens"] == prompt_tokens, usage
             assert usage["gufo"]["prefill_tokens"] == 0, usage
-            # Qualify a real deep publication, not just a queued job. There
-            # is no RAM checkpoint tier: every checkpoint is on disk only.
+            # Qualify the completed deep publication.
             payloads = [int(n) for n in re.findall(r"event=published .*payload_bytes=(\d+)", text)]
             assert payloads, "no publication"
             row.update(status="passed", max_payload_bytes=max(payloads))

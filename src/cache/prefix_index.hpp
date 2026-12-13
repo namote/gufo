@@ -2,6 +2,7 @@
 #define GUFO_CACHE_PREFIX_INDEX_HPP_
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -124,8 +125,10 @@ public:
   // Presence only: no live frontiers, candidate list or sorting. Ignores the
   // query's stable-prefix rules and reuse flag, as CachedPrefixTokens does.
   // The complete checkpoint must be usable at or beyond minimum_boundary.
-  [[nodiscard]] bool HasCheckpoint(const PrefixQuery&,
-                                   Rows minimum_boundary) const;
+  // A requested purpose restricts the search to matching disk records.
+  [[nodiscard]] bool HasCheckpoint(
+      const PrefixQuery&, Rows minimum_boundary,
+      std::optional<CheckpointPurpose> purpose = {}) const;
   // Validate an admission against the registered inventory/layout and exact
   // private-state boundary, without publishing or allocating index metadata.
   [[nodiscard]] bool IsResidentCoherent(const Checkpoint&) const;

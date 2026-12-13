@@ -188,6 +188,7 @@ void CheckpointPresence() {
   const auto long_id = index.Insert(IndexCheckpoint(ledger, tokens, {1}, {9}),
                                     ResidentComponents());
   assert(index.HasCheckpoint(Query(tokens), 2));
+  assert(!index.HasCheckpoint(Query(tokens), 2, CheckpointPurpose::kGenerated));
   assert(!index.HasCheckpoint(Query(tokens), 3));
   assert(index.HasCheckpoint(Query(tokens, 0, {9}), 4));
   assert(!index.HasCheckpoint(Query(Tokens{1, 2, 9, 4}, 0, {9}), 4));

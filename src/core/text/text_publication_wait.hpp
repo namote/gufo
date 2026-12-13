@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace gufo::server {
@@ -27,6 +28,9 @@ struct TextPendingPublication {
   std::size_t shared_tokens{};
   // short_replay when only shared_tokens are available.
   bool shared_short_replay{};
+  // Keeps the write ahead of ordinary jobs and protects it from replacement
+  // until the last waiting request releases its handle.
+  std::shared_ptr<const void> priority{};
 
   [[nodiscard]] bool WorthWaiting() const {
     return Gain() > kMinimumGainTokens || (short_replay && Gain() != 0);

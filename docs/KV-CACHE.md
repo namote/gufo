@@ -227,6 +227,12 @@ work units. Parked retries reserve admission capacity within that bound. Ordinar
 warm requests keep the existing cost-bounded wait policy. This does not change
 disk checkpoint spacing or restore a RAM checkpoint tier.
 
+An unchanged retry can wait up to two seconds for its exact prompt end.
+If the slot has a usable rewind point that would still win after publication,
+the retry takes it immediately. This includes an off-step prompt end longer
+than 64 tokens with an in-place point at most 64 tokens behind. Another
+request that cannot take that slot can still wait for the disk write.
+
 Measured on Flash-Next with `--sessions 4` and a 3.8k-token shared system
 prompt, four concurrent requests took 13.4 s with each prefilling 3.9k tokens.
 Prefilling the shared prefix once and restoring it took 4.6 s, each request
@@ -261,10 +267,20 @@ the arenas have no room the slot is held until the writer has read it. Logs:
 a disk cache the frontier is dropped, logged as `event=live_frontier_dropped`.
 Coincident RAM and disk boundaries share one copy. Admission
 remains subject to the existing byte budget, and intermediate copies preserve
-the original branching fallback. These intermediate checkpoints live in RAM
-and exist only for legacy runners: Qwen27B and Flash-Next take no grid or tail
-checkpoints, and the disk tier retains prompt, learned shared-prefix and live
+the original branching fallback. Only legacy runners retain this grid in RAM.
+The component cache on disk retains prompt, learned shared-prefix and live
 frontier boundaries.
+
+A long document and the question at its end may belong to the same user
+message. The next question can then diverge just before the first prompt's
+stable boundary. With reuse and persistence enabled, a chat request may
+keep one learned checkpoint at the preceding disk step, aligned for prefill.
+This takes one shared-prefix slot. It must be more than 64 tokens before
+the stable boundary and advance at least one disk step and 512 tokens
+past all known boundaries (the reused, system and common prefixes).
+For example, when two prompts agree for 6,446 tokens and the first stable
+boundary is 6,468, the second request can reuse 6,144 tokens. The stable
+boundary and the complete prompt still serve continuations and retries.
 
 ### Learned divergence points
 
@@ -284,16 +300,16 @@ tokens again. The longer the tasks, the further the grid spreads.
 The point that matters, token 4,500, is unknown until a second prompt shows
 where the two differ. When a request arrives, the cache compares it with the
 tokens of every retained checkpoint and live frontier of the same input
-identity. If the longest common prefix adds at least 512 tokens to what the
-request can already restore, the request stops its prefill there and retains
-an extra checkpoint. Other conversations depend on it, so it is retained like a
+identity. A common prefix that advances at least 192 tokens beyond the
+reused state can add a checkpoint. With disk persistence it can also
+serve a later request after the current one has finished. Other conversations depend on it, so it is retained like a
 stable boundary, not as an optional copy, and the branch-point rule below keeps
 it while it is shared. From the third conversation on, every new one restores
-the whole shared prefix and prefills only its own task. A divergence within
-the request's last 64 tokens, such as an edited final message, is covered by
-its own stable checkpoint and takes no extra copy. The same position from the same prefix family is captured
-once; records whose images differ from the prompt are not used to find it.
-Without disk, this needs no configuration.
+the whole shared prefix and prefills only its own task. The component cache requires disk persistence for branch points.
+It can also learn a divergence within the last 64 tokens when the shared
+prefix meets the configured minimum. It skips a copy if a retained
+checkpoint or independent queued write already covers the same position.
+A different input identity, including different images, cannot supply it.
 
 The system prompt is known without a second conversation. A request whose
 leading system and developer messages reach 128 tokens also keeps a checkpoint
@@ -521,10 +537,13 @@ A boundary within the disk step of an earlier checkpoint is not copied at all
 (`event=capture_refused reason=min_step tokens=...`), except the complete
 prompt: it is written as an off-step **prompt end**
 (`purpose=prompt_end`), so an unchanged retry, a discarded or cancelled answer,
-or a follow-up whose client drops the generated thought reuses the whole prompt. A prompt end
-anchors no spacing (the ordinary checkpoints keep their 2,048-token grid), is
-skipped when a checkpoint already holds exactly that prompt
-(`capture_refused reason=covered`) or when the request keeps a rewind point
+or a follow-up whose client drops the generated thought can reuse the whole
+prompt. A request that needs the final prompt row must resume earlier on
+an exact retry. A prompt end leaves ordinary checkpoint spacing at 2,048
+tokens. It is skipped when a checkpoint already holds exactly that prompt
+(`capture_refused reason=covered` during capture or
+`persistence_skipped reason=covered` if a peer submitted it first)
+or when the request keeps a rewind point
 within 64 tokens before it (`reason=min_step`), and is retired once the
 conversation's next prompt end, which it prefixes, publishes
 (`disk_evicted reason=superseded`), unless a slot in use still inherits chunks
@@ -535,13 +554,24 @@ chunks are shared with the next checkpoint. An older binary rejects these
 manifests at startup and its orphan recovery removes them. The functional
 checkers exempt prompt ends from the spacing gaps, as learned boundaries.
 
-While its write is queued the prompt end is also held in memory on its
-session (host arenas and retained device rows, charged to the rewind room);
-it goes once the write publishes. A write that fails or is superseded under
-queue pressure leaves it held, so an identical repeat still restores it,
-until the session moves to another prompt or is reset, idles past the
-snapshot idle period, or another session's rewind point or held prompt end
-needs the room (`event=held_evicted`).
+With device-retained rows and whole-prompt reuse the session keeps one
+prompt end in memory for immediate retries. Requests that require the
+final row use the ordinary disk write, leaving rewind space for earlier
+boundaries. For a held prompt the writer reads the same host arenas and
+retained rows.
+Publication leaves the point in the existing rewind budget, even if the
+write finishes before the answer. It expires on replacement, slot reset
+or snapshot idle timeout. When space runs short, the least recently used
+published copies yield to new captures before any queued write is
+displaced. Only idle slots and the capturing slot can yield space
+(`event=held_evicted`). Points whose writes failed or were
+superseded can still serve retries until evicted for another rewind point
+or held prompt end.
+
+After a rewind only the restored prefix can supply retained device rows
+to a later capture. The token sequence and input identity must both
+match. An image replacement can preserve every placeholder token while
+changing the rows after that prefix.
 
 Cancellation after interrupted execution preserves queued captures before the
 component lease resets the slot. Their observed prefix rows are read through
@@ -566,7 +596,12 @@ continuing in place).
 Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size
 stream through it. Its size did not change restore or write speed (#562), and a
 larger buffer only took pinned RAM and device heap, so there is no option for
-it.
+it. During writes the cache packs adjacent immutable device chunks into each
+read-ahead buffer, with one completion per buffer. Lent rows keep their own
+pins and transfers. Before copying, the store reports the files it needs
+in write order. Verified files already on disk take no read-ahead space.
+If a file disappears after verification, a supplied source can still be
+read directly.
 
 | Option | Meaning |
 | --- | --- |
@@ -629,6 +664,16 @@ way, so a restart resumes from the last turn rather than its prompt. A write
 the queue refused is retried at shutdown; a failed one keeps the frontier
 live in its slot. Logs: `event=live_frontier_written_back`,
 `event=live_frontier_write_back_failed`.
+
+One accepted write covers slots with identical tokens and input identity
+if it holds its slot, a host snapshot or independent copies of all rows.
+At reassignment a queued regular or learned boundary can cover the last
+turn within the same 64-token window as a published checkpoint. It must
+match the prefix and its input identity, satisfy prefill alignment and
+own all its pieces. The queue protects a write from replacement once a
+slot relies on it. A failed write stops covering its peers. Idle and
+shutdown write-back also skip an exact generated checkpoint already
+on disk. Each execution inherits chunks only from its own branch.
 
 **Rewind points keep a rewritten reply's turn reusable (Qwen27B and
 Flash-Next).** A client that drops or discards reasoning sends each reply
@@ -714,24 +759,48 @@ prefix, a learned prefix or off-step prompt end cannot take the place of
 the first ordinary spacing checkpoint. Persistence remains best effort.
 
 A full persistence queue admits a new checkpoint by superseding the oldest
-replaceable pending one (never a kept or active job). Component-cache sources
-pin no ledger bytes, so this is decided by whether a replaceable job exists,
-not by the bytes it would free; before 2026-11-27 a full queue refused every
-new checkpoint and stale boundaries published minutes late.
-The queue counts writes, not the snapshot arenas their host copies hold:
-when the arenas run out first, a capture for the disk supersedes one queued
-write that queue pressure may replace and whose own arenas cover what its
-copy lacks, the oldest such (one for one, as a full queue admits a job),
-instead of being refused for room.
-Only a write that a deeper queued write of its conversation covers is
-displaced, so each conversation keeps its deepest fallback for a cancelled
-request's retry or a restart, and never the one an unchanged retry waits
-for; each displacement logs `event=disk_displaced`. A write a request
-starts waiting for starts before older ordinary writes, as a learned
-boundary does, so a deep queue does not outlast the request's bounded wait
-(2026-12-13).
+replaceable pending one. Active and kept jobs stay in place. While a request
+waits for a checkpoint, neither queue pressure nor a longer prompt can
+replace it. Cancelling, timing out or releasing the last waiter ends this
+protection. Component-cache sources pin no ledger bytes, so admission depends
+on finding a replaceable job. Awaited writes get the same bounded priority
+as learned boundaries. A write holding an exclusive slot can go first
+when the slot has no outstanding row loans. After such a jump, the oldest
+job runs next. Host snapshots and retained rows keep their priority.
 
-**Disk metadata allowance.** Every disk checkpoint keeps its whole token list
+A request can restore a queued checkpoint directly while its pieces are
+available (`event=rewind_restored point=queued`). A restore takes ownership
+of immutable device rows before using them in another slot. Without a
+restore, the writer can release those rows as soon as it finishes reading
+them. A checkpoint that inherits rows from disk or reads a held slot still
+needs publication.
+
+Snapshot arenas can fill up before the queue does. A new disk capture can
+displace the oldest eligible write whose arenas alone cover the shortfall.
+A deeper write on the same branch must cover its tokens. Replacing a regular
+prompt boundary also requires another regular boundary on that branch.
+An off-step prompt end alone can leave a retry without the stable prefix
+it needs after a restart. Each displacement logs `event=disk_displaced`.
+When both a regular boundary and a learned shared prefix cover a slot on
+reset, the cache protects the regular boundary first. A newer group can
+then use the older shared prefix's space if the displacement rules allow.
+Concurrent captures of the same learned boundary share a write when the
+tokens and input identity match and the pending copy can restore peers
+independently of the source slot.
+
+Successive captures from the same uninterrupted execution reuse file IDs
+for complete chunks of a queued prefix. Each job keeps its own sources.
+The writer verifies and reuses an existing file, or writes its own bytes
+if the first job was skipped or has yet to run. A matching prompt from
+another execution cannot establish ownership. Private state and partial
+tails always get separate files. In `event=published`, `payload_bytes`
+includes shared files and `source_bytes` counts bytes consumed from this
+job's sources.
+
+**Disk metadata allowance.** The v2 manifest fits the token list, component
+headers, 32-byte payload references and checksum in 16 MiB per checkpoint.
+The available space determines how many references fit.
+Every disk checkpoint keeps its whole token list
 and chunk references in host memory, so one long conversation's checkpoints
 grow quadratically with its length. Their share of the metadata ledger is
 bounded by `max(--cache-disk-bytes / 64, 16 MiB)` (1.56 GiB for 100 GiB),

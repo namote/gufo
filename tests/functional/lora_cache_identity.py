@@ -158,8 +158,8 @@ def body(model, doc, question, lora, adapted, cache, max_tokens):
     req = dict(model=model, messages=[{"role": "user", "content": doc + "\n\n" + question}],
                temperature=0, seed=1, stream=False, cache_prompt=cache,
                max_tokens=max_tokens, reasoning_effort="none")
-    if adapted:
-        req["lora"] = lora
+    # Omission would select --default-lora on both sides of the comparison.
+    req["lora"] = lora if adapted else []
     return json.dumps(req).encode()
 
 

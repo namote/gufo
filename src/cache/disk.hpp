@@ -123,6 +123,10 @@ struct DiskReadStats {
 // and published; the publication reads no source after it.
 struct DiskStagingAccess {
   std::function<void()> acquire, release, sources_read;
+  // Before any source reads, in disk order: the index of each source
+  // expected to be read. Verified existing files need no read-ahead.
+  // Only a hint: a file removed after verification may still need a read.
+  std::function<void(std::size_t)> plan_source{};
 };
 struct DiskPublicationStats {
   std::uint64_t fsync_calls{}, fsync_ns{};
