@@ -12363,3 +12363,29 @@ on c03, 429/455 and 366/377 on fng. All 64 also reproduced the
 corresponding solo AR text, a separate observation. Raw JSONL and
 server logs under build/scale-4671/{c03,fng}-gdqa-{off,mtp}.*.
 These short constrained tasks do not resolve free-form differences.
+
+### 2026-12-13 — Qwen4-35B-A3B after the multi-session graph change
+
+The graph change (e77e5c356) and packed GDN (52bd835cf) were timed
+on c03 and fng only. Qwen4-35B-A3B shares the executor. Installed
+105bf1dd cannot load it ("unsupported Qwen3.8-Flash-Next kernel
+geometry"), so compare parent graphparent (cb90fe753) with b1972ec4
+(52bd835cf). UD-Q4_K_XL, context 262144, eight sessions, K8V8, 20 GiB
+pool, same synchronized two-group 128-token client and preflight as
+the graph entry. Order parent, new, new, parent; MTP7 adaptive, then
+AR. Wall tok/s, mean of two runs each, raw build/q4-graph-20261213.
+
+| mode | C1 | C2 | C4 | C6 | C8 | pooled C2–8 |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP parent | 80.03 | 100.20 | 135.82 | 146.56 | 163.43 | 546.01 |
+| MTP new | 79.94 | 102.18 | 133.11 | 150.51 | 165.95 | 551.74 |
+| AR parent | 55.45 | 76.63 | 107.32 | 124.61 | 136.96 | 445.52 |
+| AR new | 55.41 | 77.57 | 108.56 | 125.66 | 138.35 | 450.14 |
+
+Pooled +1.0% in both modes. Solo −0.1% in both: losing session graph
+replay costs nothing measurable on the lighter A3B decode either. MTP
+C4 −2.0% follows the noisy parent pair (140.14/131.50). AR texts
+equalled across all four runs at every width. MTP texts at C4+ also
+differ between two runs of the same build (C4 0/8 parent pair,
+2/8 new pair), the accepted >8-row batch order, not this change.
+No threshold changes.
