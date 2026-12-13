@@ -12497,3 +12497,28 @@ card closes ` `, `_`, `.` prefixes, not `/`. Self-introduction: v1.2 keeps
 between v1.2 and v3.2 is a single answer. Kept: v1.2 at scale 1 (scale 0.7
 triples Han; v3.2 trades one cosmetic glitch for a loop, which with
 `--max-tokens -1` runs to the context limit).
+
+### 2026-12-13 — Rank-1 Korean component of the multilingual LoRA
+
+The Korean rank of each adapter was identified by its B column (Hangul 0.0,
+Hanzi -4.8, Kana and Thai -3.6, lowercase English -1.8, Titlecase -0.8): v1.2
+component 10, v3.2 component 19. Their B columns agree (cosine 0.9997), the
+detectors A differ (cosine 0.80). Written as rank-1 F16 GGUF adapters with
+alpha 1 (`kolora/make.py`, read back bit for bit), 0.5 MB each. Same
+96-answer set as above, new run with `v12` (full) as the control
+(`cmpout2/`); the full-v1.2 row pools both runs (192 answers).
+
+| arm | Han chars (answers) | real Han leaks | other scripts | doubled punctuation | loops | English words, everyday prompts (per 96) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| full v1.2 (192) | 18 (9) | 0 (glosses only) | 4 | 2 | 0 | 51 |
+| ko-only v1.2 | 12 (3) | `约定` | 3 | 0 | 0 | 28 |
+| ko-only v3.2 | 23 (11) | `话题`, `時間の` | 2 | 0 | 0 | 32 |
+
+- The full-v1.2 self-introduction did not reproduce "작성,,long-context" in
+  the second run: with four concurrent requests greedy text follows the
+  batch (accepted D2), so the glitch is not deterministic.
+- ko-only v3.2's detector lets a Japanese phrase through; ko-only v1.2 is at
+  least as clean as the full adapter on Korean with fewer English words.
+  It gives up the other languages' ranks (Japanese, Chinese, Thai ... answers
+  are unprotected). Differences are a few answers each.
+- Files: `models/llm/lora/qwen4-35b-a3b-ko-only-r1/`.
