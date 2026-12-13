@@ -675,13 +675,16 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
     }
   };
   SnapshotStats stats;
-  std::vector<std::shared_ptr<const void>> hosted;
+  // A complete host rewind already copies the rows of older disk
+  // jobs on this slot. Let them read those bytes before a retry
+  // overwrites the slot, avoiding another copy for each reader.
+  const bool share_rows = cache->queue && !as_held && !point->device_bytes;
   // HostCopy admits nothing without staged pieces: deferred rows are still
   // reserved here.
   if (staged.empty() && !deferred.empty() && !admit(0))
     return refused("arena_budget", point->host_bytes);
   if (const auto reason =
-          HostCopy(staged, nullptr, stats, false, &hosted, admit);
+          HostCopy(staged, nullptr, stats, share_rows, arenas, admit);
       !reason.empty())
     return refused(reason, point->host_bytes);
   point->arena_bytes = arenas->charge.bytes;
@@ -689,11 +692,10 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   point->host_pieces = staged.size();
   for (std::size_t i = 0; i < staged.size(); ++i) {
     auto& piece = point->pieces[staged_at[i]];
-    const auto* data = static_cast<const std::byte*>(hosted[i].get());
+    const auto* data = static_cast<const std::byte*>(arenas->arenas[i].get());
     piece.bytes = {data, staged[i].bytes};
     piece.owner = std::shared_ptr<const void>(arenas, data);
   }
-  arenas->arenas = std::move(hosted);
   std::size_t queued = 0;
   if (as_held) {
     if (on_disk) {
@@ -763,7 +765,9 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
           std::to_string(
               std::chrono::duration<double, std::milli>(Clock::now() - started)
                   .count()) +
-          " disk_queued_bytes=" + std::to_string(queued));
+          " disk_queued_bytes=" + std::to_string(queued) +
+          " observed_rows=" + std::to_string(stats.observed) +
+          " shared_bytes=" + std::to_string(stats.shared_bytes));
   auto snapshot = std::make_unique<ComponentSnapshot>();
   snapshot->bytes = cache->CaptureCopyBytes(*entry->history, positions);
   return snapshot;
@@ -837,9 +841,9 @@ void ComponentTextCache::Lease::Impl::CompleteRewindRows() noexcept {
       taken = extra;
       return true;
     };
-    std::vector<std::shared_ptr<const void>> hosted;
+    const auto first = arenas->arenas.size();
     if (reason.empty())
-      reason = HostCopy(pieces, nullptr, stats, false, &hosted, admit);
+      reason = HostCopy(pieces, nullptr, stats, false, arenas, admit);
     if (reason.empty()) {
       // Handed to the point's holder first, which returns it with its
       // arenas whatever follows.
@@ -849,13 +853,12 @@ void ComponentTextCache::Lease::Impl::CompleteRewindRows() noexcept {
         cache->rewind_arena_bytes.fetch_sub(refund);
       }
       point.arena_bytes = arenas->charge.bytes;
-      arenas->arenas.reserve(arenas->arenas.size() + hosted.size());
       for (std::size_t i = 0; i < pending.size(); ++i) {
         auto& piece = point.pieces[pending[i].first];
-        const auto* data = static_cast<const std::byte*>(hosted[i].get());
+        const auto* data =
+            static_cast<const std::byte*>(arenas->arenas[first + i].get());
         piece.bytes = {data, pending[i].second.bytes};
         piece.owner = std::shared_ptr<const void>(arenas, data);
-        arenas->arenas.push_back(std::move(hosted[i]));
       }
       point.host_pieces += pending.size();
       point.host_bytes += bytes;
@@ -939,7 +942,7 @@ std::string ComponentTextCache::Lease::Impl::SnapshotSlot(
 std::string ComponentTextCache::Lease::Impl::HostCopy(
     std::span<const SlotPiece> pieces, DurableCapture* durable,
     SnapshotStats& stats, bool with_observed,
-    std::vector<std::shared_ptr<const void>>* hosted,
+    const std::shared_ptr<RewindArenas>& rewind,
     const std::function<bool(std::size_t)>& admit, bool keep) {
   auto& resources = *cache->resources;
   // Pack the pieces in the order the writer reads them (shared files before
@@ -1002,6 +1005,7 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
         d->kind != cache::ComponentKind::kAppendRows || !d->row_bytes ||
         !d->rows_per_chunk)
       return "observed_rows";
+    const auto start = aliases.size();
     for (auto row = rows.First(); row < rows.End();) {
       const auto* next = next_piece(rows.Component(), row);
       if (next && next->first <= row) {
@@ -1012,6 +1016,12 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
                            (end - row) * d->row_bytes});
         row = end;
         continue;
+      }
+      // A rewind only shares ranges it covers in full. It must never
+      // allocate extra pieces on behalf of a pending write.
+      if (rewind) {
+        aliases.resize(start);
+        break;
       }
       auto end = next ? std::min(rows.End(), next->first) : rows.End();
       // Chunk-sized device reads, at chunk boundaries.
@@ -1163,6 +1173,11 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
       return std::shared_ptr<const void>(taken.arenas[placement[i].arena],
                                          at(i));
     };
+    if (rewind) {
+      rewind->arenas.reserve(rewind->arenas.size() + pieces.size());
+      for (std::size_t i = 0; i < pieces.size(); ++i)
+        rewind->arenas.push_back(owner(i));
+    }
     // Attach each observed range's copies in one call: one lock of its rows,
     // never waiting for the writer's device reads (they hold no lock).
     const auto attach_started = Clock::now();
@@ -1173,7 +1188,8 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
           {alias.offset,
            std::span<const std::byte>(at(alias.piece) + alias.piece_offset,
                                       alias.bytes),
-           owner(alias.piece)});
+           rewind ? std::shared_ptr<const void>(rewind, at(alias.piece))
+                  : owner(alias.piece)});
       stats.shared_bytes += alias.bytes;
     }
     for (std::size_t e = 0; e < extras.size(); ++e) {
@@ -1184,18 +1200,24 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
            owner(i)});
       stats.extra_bytes += extras[e].bytes;
     }
-    for (std::size_t r = 0; r < observed.size(); ++r)
-      observed[r]->Host(std::move(copies[r]));
-    stats.observed = observed.size();
+    for (std::size_t r = 0; r < observed.size(); ++r) {
+      if (copies[r].empty())
+        continue;
+      try {
+        observed[r]->Host(std::move(copies[r]));
+        ++stats.observed;
+      } catch (const std::bad_alloc&) {
+        if (!rewind)
+          throw;
+        // Sharing is optional. Other readers may already hold this
+        // point's charge, so finish replacing the old point.
+        stats.shared_bytes -= observed[r]->Bytes();
+      }
+    }
     const auto sources_started = Clock::now();
     stats.attach_ms = std::chrono::duration<double, std::milli>(
                           sources_started - attach_started)
                           .count();
-    if (hosted) {
-      hosted->clear();
-      for (std::size_t i = 0; i < pieces.size(); ++i)
-        hosted->push_back(owner(i));
-    }
     for (std::size_t i = 0; durable && i < pieces.size(); ++i) {
       const auto& piece = pieces[i];
       const auto* data = at(i);

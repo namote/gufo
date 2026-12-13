@@ -704,6 +704,13 @@ can keep those arenas in use. The older point stays until the new one is
 admitted and copied. If replacement fails, the cache still attempts an
 ordinary disk capture when persistence and spacing allow it.
 
+When a rewind point copies all its rows to host memory, pending disk
+writes that already read the same slot can share those copies. Each
+observed range must be covered in full. This takes no extra arenas,
+and each reader keeps the point's charge until it releases its copy.
+Any unshared rows still follow the ordinary preservation path before
+a reset or rewind.
+
 A later prompt that diverges past the point can restore it into the
 same slot. It remaps retained rows and copies back host pieces without
 a disk read. The point holds the same state as a disk checkpoint at that

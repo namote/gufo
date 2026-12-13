@@ -1783,17 +1783,18 @@ struct TextGenerationScheduler::Impl {
       return front;
     if (ShortPrefill(*front)) {
       // A group of arrivals goes before the previous turn. Finish a
-      // bounded resident tail first only when all arrivals are larger
-      // than a decode-active chunk. Preserve older waiters and the
-      // first turn after an extended lone step.
+      // bounded resident tail first only when it is strictly shorter
+      // than every arrival. Ties keep admission order.
+      if (!may_finish_tail || prefilling.size() == 1)
+        return front;
       const auto last = std::prev(prefilling.end());
-      const auto chunk = prefill_policy.decode_active_tokens;
-      if (may_finish_tail && last != front &&
-          (*last)->id == last_prefill_request_id &&
+      const auto tail = RemainingPrefill(*last);
+      if ((*last)->id == last_prefill_request_id &&
           !(*last)->after_extended_prefill &&
-          FitsResidentPass(RemainingPrefill(*last), std::min(limit, chunk)) &&
-          std::none_of(front, last, [&](const auto& arrival) {
-            return RemainingPrefill(arrival) <= chunk;
+          FitsResidentPass(
+              tail, std::min(limit, prefill_policy.decode_active_tokens)) &&
+          std::all_of(front, last, [tail](const auto& arrival) {
+            return tail < RemainingPrefill(arrival);
           }))
         return last;
       return front;

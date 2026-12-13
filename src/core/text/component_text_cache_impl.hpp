@@ -2484,20 +2484,21 @@ struct ComponentTextCache::Lease::Impl {
   std::string SnapshotSlot(std::span<const SlotPiece> pieces,
                            DurableCapture& durable, SnapshotStats& stats);
   // Copies `pieces` from the slot to host arenas (as host sources of
-  // `durable`, when given). With `observed`, before a reset, also gives the
-  // slot's observed rows host copies, shared with those pieces where they
-  // hold the same rows. Returns why it did not, or empty (also when there is
-  // nothing to copy).
-  // `hosted`, when given, receives each piece's host copy (in `pieces`
-  // order), owning its arena.
+  // `durable`, when given). With `observed`, share the copies with disk
+  // readers of the same slot rows. A reset also copies any missing rows.
+  // A rewind only shares complete ranges. Returns a failure reason or
+  // empty on success (including when there is nothing to copy).
+  // Append each host copy to `rewind`, when given, in piece order.
+  // Readers sharing its rows keep the point's arena charge alive.
   // With `durable`, a pool without room supersedes older queued writes for
   // it (DisplaceStagedCapture); `keep` when its job will be kept under
   // pressure (KeepUnderPressure).
-  std::string HostCopy(
-      std::span<const SlotPiece> pieces, DurableCapture* durable,
-      SnapshotStats& stats, bool observed = true,
-      std::vector<std::shared_ptr<const void>>* hosted = nullptr,
-      const std::function<bool(std::size_t)>& admit = {}, bool keep = false);
+  std::string HostCopy(std::span<const SlotPiece> pieces,
+                       DurableCapture* durable, SnapshotStats& stats,
+                       bool observed = true,
+                       const std::shared_ptr<RewindArenas>& rewind = {},
+                       const std::function<bool(std::size_t)>& admit = {},
+                       bool keep = false);
 };
 
 }  // namespace gufo::server

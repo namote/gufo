@@ -2232,8 +2232,11 @@ void TestArrivalBesideResidentTail() {
   };
   Expect(tail_first(limit, limit + 1),
          "an arrival needing more than a bounded chunk waits for the tail");
+  Expect(tail_first(limit - 1, limit),
+         "a strictly shorter tail finishes before two small arrivals");
   Expect(!tail_first(limit, limit),
-         "an arrival fitting the bounded chunk keeps priority");
+         "an arrival of equal length keeps priority");
+  Expect(!tail_first(limit, limit - 1), "a smaller arrival keeps priority");
   Expect(!tail_first(limit + 1, limit + 2),
          "a tail beyond the bound takes its normal turn");
   Expect(!tail_first(limit, limit + 1, {.lone = 3 * interval}),

@@ -13420,3 +13420,217 @@ to logits, draft policy, numerical tolerances or test criteria.
 For `19285ce3`, `f193761b` and `dc6edbae`, CPU cache, scheduler
 and HTTP passed including sanitizers as above, format checked 1,223
 files, and the same 86 code objects and 6,829 symbols matched.
+
+### 2026-12-14 — Reuse the rewind copy and finish a shorter resident tail
+
+The earlier q4 slowdown depended on which live slot won the tie.
+Two disk jobs can still be reading the slot a retry overwrites.
+Without a shared copy, each job stages its rows at rewind even
+when the previous turn just copied them. In the CPU fixture an
+unrelated stalled writer keeps the two jobs queued. The extra
+allocation check failed on `9dceaf9a3` (`dc6edbae`).
+
+Use the existing snapshot planner when a rewind copies all rows to
+host memory. Share only complete ranges observed on that slot. Keep
+the arenas charged until the last reader lets go. If a reader cannot
+attach the copy, it can still stage its rows before the slot changes.
+No extra device read, staging reservation or worker for sharing.
+23 net lines in two runtime files including counters. The test now
+restores all 184 rows with no extra allocation, then checks the disk
+copies of 96 and 152 rows independently after reopening. Four
+observed ranges shared 1,984 bytes in a 1,504-byte point. The two
+readers overlap. Their writes read 800 and 480 bytes from sources,
+the 184-row write read 288.
+
+On the independent fanout case a nine-token tail waited for three
+26-token arrivals. After a checkpoint, finish a bounded resident
+tail if strictly shorter than every arrival. Keep ties in arrival
+order. The new seven-vs-eight test failed before the change. All
+orders now pass including equal, shorter and mixed arrivals. One net
+runtime line. The same resident, priority and decode limits apply.
+
+Release `5394f0c8` vs `dc6edbae`, pinned gfx1151, same q4 profile,
+loaded MTP7, fresh cache, long context first. The duplicate ran on
+slot two, both continuations on slot one. The first continuation
+hit 24,667 and kept a 652,536,400-byte point. The next hit 24,684
+and processed three tokens. 99 observed ranges shared 1,712,848,896
+bytes. First continuation capture 163.2→164.5 ms, TTFT 240→241 ms.
+Next restore 473.3→26.5 ms, TTFT 521.9→75.4 and server wall
+600.2→153.6 ms. Resident memory growth across that restore
+1,666→1 MiB. All eight outputs identical, 49,432 prefilled and 95
+generated each, 58/88 drafts. Suite 18.33→17.98 s. Ten writes and
+one supersession each. No staging refusals.
+
+Two flags on the next cold prompt, 24,720 tokens. Snapshot
+10.1→47.0 ms and max token gap 42.1→78.8. Resident memory grew
+14→142 MiB on that request, consistent with allocating two more
+64 MiB arenas after avoiding the larger allocation. It still ended
+at 2,719 MiB vs 4,257. TTFT 7,535→7,545 and wall 7,654→7,701 ms.
+
+Reversed the same isolated q4 test, candidate first. The duplicate
+and the two continuations landed on the same slots as before. Again
+99 ranges shared the same bytes. Previous → candidate restore
+453.5→26.8 ms, TTFT 502.7→75.5, server wall 580.8→153.3.
+Resident memory rose 1,666→1 MiB on admission. Suite 18.48→18.08 s.
+All eight outputs, prefill, generation, drafts and publication
+counts unchanged in both orders. The two flags repeated. The next
+snapshot cost 11.4→50.8 ms, max gap 41.5→82.2. TTFT 7,590→7,610
+and server wall 7,708→7,770. Ended at 2,721 vs 4,255 MiB.
+
+The original four-session order from `302e8cbe3` passed 12/12
+again, 54.26 s and 1,484/2,233 drafts. The duplicate slot continued,
+no rows to share. Restore 26.5 ms. Text, thinking and legacy
+cancellation hit 184/536/568, 60/81/77 ms. Restart 184/564/600,
+93/28/43 ms. No staging refusal. 62 publications, eight superseded.
+The separate 232-token follow-up lost prompt end 20935 to the
+existing two-per-session limit when 2,847 published. It continued
+210 live rows, TTFT 21→67 ms vs the first `dc6edbae` run. Also
+seen on `f193761b`. No output changes outside short words.
+2/8 and 5/28 literal, 18/28 matched serial including finish.
+
+Full q4 13/13, MTP 1,535/2,424. All 59 timed long-context
+and concurrency outputs matched `19285ce3`. Batch, long and
+concurrency 24.74/17.43/54.56 s vs 26.44/18.78/59.27 on compatible
+`1700ab736` (`605e7f68`). Installed lacks q4. Of 51 concurrency
+outputs, 50 matched that control. One cold prompt asking for Z
+returned Z here. Both runs recovered LANTERN despite two reasoning
+differences. Mean fanout TTFT 1,996→1,867 ms, long tasks first
+2,321→2,210, group 3,703→3,422. Same duplicate slot, 26.7 ms
+restore and 75.2 ms TTFT. Short words still 2/8 and 5/28 literal,
+18/28 matched serial including finish. Same eight solo outputs as
+`e1918a6e`, ten grouped changes including four stops.
+
+134 writes with 15 superseded and no staging refusal. Text, thinking
+and legacy hit 184/536/568 with TTFT 195/292/223 ms vs 60/80/77 on
+`19285ce3`. Restore only 1.4/3.2/2.8 ms, same 14/28/32 new rows
+and 56/298/56 direct n-gram reads. NVMe read await in three-second
+samples 5.14/15.20/136.51 vs 0.71/0.75/0.75 ms. Spacing first
+826→1,491 ms. Restart hit 184/532/560 in 91/102/119 vs
+184/532/600 in 93/101/42. No sharing on this path.
+
+Reversed the full q4 order, `5394f0c8` then `19285ce3`, 13/13
+each. Older → candidate 1,558/2,430→1,546/2,435 drafts. Batch
+24.84→24.74 s, long 17.83→17.63 and concurrency 54.06→54.36.
+The duplicate took slot four on both. Rewind on slot two restored
+in 384.6→26.6 ms, TTFT 433→75, server wall 512→156. Again 99 shared
+ranges and 1,712,848,896 bytes. Resident growth at admission
+1,282→1 MiB. Same 59 long and concurrency outputs. Three TTFT
+flags outside short words. A later JSON request hit 24,652 tokens
+in both runs, 216→353 ms TTFT with a 2→109 ms snapshot. Slot two
+captured 24,656 tokens on the candidate. Unrelated +128 ms and
+a cold probe +29. Literal 2/8 and 5/28 on both. Matched serial
+including finish on 18→15 of 28 grouped words.
+
+Text, thinking and legacy hit 184/536/568, 61/79/120→60/79/78 ms.
+Same candidate read counts as the first order, NVMe read await
+0.46/0.46/0.55 ms. The three slow TTFTs did not repeat. On restart
+184/532/560→184/532/600, TTFT 92/102/120→90/100/42. Publications
+135→131, superseded 12→10. No staging refusal.
+
+fng eight sessions at 262,144, 12/12 and 390/496 drafts. No
+output or work change from `dc6edbae`. Long context 128.50 s,
+first resume 98,480 from memory, 27 prefilled and TTFT 212 ms
+vs installed 2,016. Repeat hit 98,507 in 64 ms. Concurrency
+110.75 s vs 109.56 and installed 137.93. Mean TTFT 3,665 ms,
+client wall 3,833. All 51 outputs matched installed.
+
+At 5,424/5,433 the nine remaining tokens ran ahead of three
+26-token arrivals. Leader TTFT 3,924→3,580 ms, still +195 vs
+installed, followers 3,603/3,582/3,697→3,559/3,674/3,848. Group
+3,702→3,665, mean client wall 3,956→3,863. The three peers
+again hit 5,408 from memory. Long tasks first 4,351, group
+7,132 vs installed 4,654/15,153. History pair 267/246, NVMe
+read await 0.26 ms vs 55.52 last time.
+
+Six TTFT flags vs `dc6edbae`. Short shared first 1,033 ms again,
+same schedule throughout, followers +309 to +324 ms. NVMe read
+await during those three 37–69 vs 0.16–0.35 ms. Group 3,963 vs
+installed 4,360. One JSON restore 448→511 ms. Text, thinking
+and legacy cancellations hit 172/672/668 in 103/153/156 ms.
+Restart all 186/709/711 in 39/42/57. No staging or queue
+refusal. Four optional holds declined, two for space, two
+unqueued. 103 writes, six superseded. Before cancellation 31
+of 71 writes waited zero for transfers, 10.55 s files vs 102.67 s
+transfer waits over the 71. All writes 106.45 s transfer wait,
+23.81 s files. Ten largest read 10.60/16.73 GB, waited 75.85 s.
+
+c03 12/12, 363/503 drafts. All timed outputs and prefill counts
+matched `dc6edbae`, all 51 concurrency outputs matched installed.
+Long context 158.64 s. Cold 98,476 tokens 76.35 s to first token vs
+74.83–75.32 installed (+1.4–2.0%). First resume 200 ms and repeat
+201 ms, each 98,468 from memory plus 27. Concurrency 129.94 s vs
+129.48 and installed 177.20–182.07. TTFT 4,375 ms, client wall
+4,529. First fanout 4,749→4,297, below both installed runs.
+Followers 4,442/4,421/4,531→4,275/4,433/4,596. Mean TTFT
+4,536→4,400, client wall 4,757→4,607. Long tasks first 5,260 and
+group 8,325. Short shared 1,222 and 4,278. History pair 254/232.
+
+One TTFT flag vs `dc6edbae`, unrelated first 5,574→5,891 ms.
+Same schedule and 2,927 prefilled. NVMe read await 0.27→27.45 ms.
+That group averaged 10,043 vs 9,643, installed 9,409–9,821.
+Identical first snapshot 10→231 ms. Text, thinking and legacy
+hit 172/672/668 both times, 101/142/150 ms, then 131/174/199.
+No staging, hold or queue refusal. 108 writes with six superseded.
+Before cancellation 39 of 81 waits were zero, 9.04 s files vs
+74.39 s waiting for transfers over the 81. All jobs 77.05 s transfer
+wait, 22.11 s files. Ten largest 9.07/16.73 GB read, waited 40.06 s.
+
+q27 13/13, DFlash2 1,238/2,003 drafts. Same outputs and
+prefill as `d57e49dd`. Structured 36.44 s, two turns restored
+326/347 in memory, queue 114/4 ms and TTFT 386/275. Long
+context 91.18 s, resume 324 ms, repeat 12. Concurrency 287.47 s.
+11 TTFT flags. Long tasks leader 16,849→22,377 ms, first peer
+23,988→16,856 and group 22,223→21,006. The new resident-tail
+rule does not apply on this runner. Peers joined after 6,144
+instead of 6,851. The first peer finished first on two previous
+builds as well, group 20,946–21,078.
+
+Text, thinking and legacy 173/677/677 in 302/390/389 ms. Restart
+186/672/670 in 70/273/530. Four restart flags coincided with
+slower disk restores. The spacing checks still hit 6,576 and 2,447.
+Restore 96/85→997/628 ms, TTFT 97/1,633→998/2,162. NVMe read/write
+await 0.26/0.70→2.69/27.73 ms. Same prefill and generation counts.
+162 writes, five superseded. No staging or queue refusal. Five
+optional holds declined, three for space and two unqueued.
+
+**Check against the pre-change fng executable**
+
+Replayed the same 12 checks with `e1918a6e` (the binary saved
+as `gufo-prod` on December 13, before this work, different from
+installed `105bf1dd`). 11/12 and 394/505 drafts. Two staging
+refusals at 2,929 and 5,432, seven displacements, seven optional
+holds declined. 123 publications, 21 superseded. Transfer waits
+139.81 s and filesystem 21.33 s. All six cancellation checks passed
+in this run. Reuse 172/672/668, then 186/672/668, TTFT
+105/161/165 then 36/187/206 ms. This did not repeat the loss of
+the short text point seen in the pressure tests above.
+
+Long context 130.71→128.50 s, resume 1,978→212 ms. Concurrency
+failed on the identical group. Prefilled 5,428 four times, slowest
+TTFT 18,049 ms. Candidate 5,428 once plus eight each, slowest
+3,867 ms. Across the suite 174,100→152,474 prefilled, 131.47→110.75 s
+(−15.8%), mean TTFT 4,610→3,665. All 59 long and concurrency
+answers agreed. The two simultaneous history turns traded
+132/6,781 for 267/246 ms. On the cancelled leader group two
+followers prefilled 21 instead of zero. Mean client wall
+3,213→3,455 ms.
+
+**Decision**
+
+Keep the full rewind sharing and bounded tail. In the controlled
+q4 rewinds even the smaller gain in server time was 428 ms. Accept
+the next cold request's 47–61 ms extra (0.6–0.8%), including the
+larger max gap, and the individual losses above. In the full q4
+history the gain with a different duplicate slot was 356 ms, with
+one later JSON request 136 ms slower. No gain assumed if the retry
+uses the duplicate slot. Mean fanout TTFT improved on both fng and
+c03. From installed `105bf1dd` the concurrency suites fell 19.7%
+and 26.7–28.6%, with all 102 outputs equal. Accept +1.1% and
++0.4% total time from `dc6edbae`, with noisy unrelated and storage
+timings, in exchange for faster leaders and the q4 rewind gain.
+
+The CPU cache, scheduler and HTTP tests passed again. Ran the 22
+matching contention cases ten times, GCC 16.2 cache and scheduler
+and Clang 22 HTTP with address, undefined and leak checks, and
+format on 1,223 files. All 86 device objects and 6,829 symbols matched
+the reference. No numerical, draft policy or test threshold changes.

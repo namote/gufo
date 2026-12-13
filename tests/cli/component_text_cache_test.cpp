@@ -6009,6 +6009,69 @@ void RepeatedFrontierKeepsTheRewindDecision(bool same_length) {
                             std::span(prompt).first(184)));
   retry->Invalidate();
 }
+void RewindSharesRowsWithPendingCheckpoints() {
+  // A stalled unrelated write leaves two readers of this slot queued.
+  // The rewritten reply needs a rewind point past both readers.
+  const TemporaryDirectory temp("gufo-component-rewind-observed");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 128};
+  std::vector<TextRunnerToken> prompt(191);
+  std::iota(prompt.begin(), prompt.end(), 42);
+  const auto prefix = [&](std::size_t n) { return std::span(prompt).first(n); };
+  {
+    auto runner = std::make_shared<StallingWriterRunner>();
+    ComponentTextCache pool(runner, 3, disk);
+    StallRelease release{runner->gate};
+    const std::vector<TextRunnerToken> other(100, 5);
+    auto busy = pool.Acquire(other, {}, {}, true, 0, true);
+    CapturePrefix(*runner, *busy, other, 0, SnapshotPurpose::kContinuation);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+
+    const std::vector<TextRunnerToken> prior(prompt.begin(),
+                                             prompt.begin() + 48);
+    auto seed = pool.Acquire(prior, {}, {}, true, 40, true);
+    runner->adapter->Append(dynamic_cast<State&>(seed->state()).slot, prior,
+                            prior);
+    CommitWithReply(*runner, *seed, prior);
+    auto next = pool.Acquire(prompt, {}, {}, true, 184, true);
+    assert(next->cached_tokens() == 0);
+    CapturePrefix(*runner, *next, prefix(96), 0, SnapshotPurpose::kBranchPoint);
+    CapturePrefix(*runner, *next, prefix(152), 96,
+                  SnapshotPurpose::kBranchPoint);
+    assert(next->Metrics().persistence->pending == 3);
+    CapturePrefix(*runner, *next, prefix(184), 152,
+                  SnapshotPurpose::kContinuation);
+    auto& slot = dynamic_cast<State&>(next->state()).slot;
+    const auto tail = std::span(prompt).subspan(184);
+    runner->adapter->Append(slot, tail, tail);
+    CommitWithReply(*runner, *next, prompt);
+
+    // Reuse the rewind's copies before overwriting the slot. No extra
+    // arena for either disk job, even while the writer is stopped.
+    const auto allocated = runner->staging_live->load();
+    auto retry = pool.Acquire(prompt, {}, {}, true, 184, true);
+    assert(retry->cached_tokens() == 184 && !retry->restored_from_disk());
+    const auto& restored = dynamic_cast<State&>(retry->state()).slot;
+    assert(
+        std::ranges::equal(runner->adapter->TargetRows(restored), prefix(184)));
+    assert(runner->staging_live->load() == allocated);
+    retry->Invalidate();
+    release.Release();
+    assert(WaitWritten(pool));
+  }
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache restarted(runner, 1, disk);
+  for (const auto n : {96u, 152u}) {
+    auto retry = restarted.Acquire(prefix(n), {}, {}, true, 0, true);
+    assert(retry->cached_tokens() == n && retry->restored_from_disk());
+    const auto& slot = dynamic_cast<State&>(retry->state()).slot;
+    assert(std::ranges::equal(runner->adapter->TargetRows(slot), prefix(n)));
+    retry->Invalidate();
+  }
+}
 void FinalRowRequestLeavesRoomForRewind() {
   // The first write stalls. Its full prompt cannot serve this context's
   // retry. Keep it on disk for contexts that can decode it, leaving the
@@ -6596,6 +6659,7 @@ int main(int argc, char** argv) {
       CASE(PublishedPromptEndYieldsToRewind()),
       CASE(RepeatedFrontierKeepsTheRewindDecision(false)),
       CASE(RepeatedFrontierKeepsTheRewindDecision(true)),
+      CASE(RewindSharesRowsWithPendingCheckpoints()),
       CASE(FinalRowRequestLeavesRoomForRewind()),
       CASE(RewindDropsRowsOfAnotherImage()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
