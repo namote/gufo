@@ -6292,6 +6292,20 @@ void RetryPrefersNearbyMemory(bool off_step, std::size_t gap) {
            !retry->restored_from_disk());
   }
 }
+void CheckPublishedChunks(const cache::DiskStore& store, std::size_t left,
+                          std::size_t right, std::size_t root) {
+  const auto entries = store.Entries();
+  const auto manifest = [&](std::size_t n) -> const cache::DiskManifest& {
+    const auto it = std::ranges::find_if(entries, [&](const auto& e) {
+      return e.Manifest().tokens.size() == n;
+    });
+    assert(it != entries.end());
+    return it->Manifest();
+  };
+  assert(manifest(left).lineage == manifest(root).lineage);
+  assert(manifest(right).lineage == manifest(root).lineage);
+  CheckChunkFiles(manifest(left), manifest(right), manifest(root));
+}
 void PendingChunkFilesFollowExecution(bool prompt_end, bool sibling) {
   // A longer capture queues before its prefix publishes. A sibling with
   // the very same tokens owns separate rows. Only complete chunks from
@@ -6336,18 +6350,56 @@ void PendingChunkFilesFollowExecution(bool prompt_end, bool sibling) {
   }
   cache::ResourceLedger ledger({1 << 24, 1 << 24, 0, 0});
   cache::DiskStore store(ledger, temp.path(), disk.capacity_bytes);
-  const auto entries = store.Entries();
-  assert(entries.size() == (sibling ? 3 : 2));
-  const auto manifest = [&](std::size_t n) -> const cache::DiskManifest& {
-    const auto it = std::ranges::find_if(entries, [&](const auto& e) {
-      return e.Manifest().tokens.size() == n;
-    });
-    assert(it != entries.end());
-    return it->Manifest();
-  };
-  assert(manifest(boundary).lineage == manifest(184).lineage);
-  CheckChunkFiles(manifest(boundary), manifest(184),
-                  manifest(sibling ? root : boundary));
+  assert(store.Entries().size() == (sibling ? 3 : 2));
+  CheckPublishedChunks(store, boundary, 184, sibling ? root : boundary);
+}
+void RestoredFilesStopAtTheFork(bool publish_first) {
+  // Two slots restore the same point before publication. Even when prompt
+  // tokens agree, independent execution past it can produce different rows.
+  const TemporaryDirectory temp("gufo-component-restored-files");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  const std::vector<TextRunnerToken> prompt(184, 2), head(100, 2);
+  {
+    ComponentTextCache cache(runner, 2, disk);
+    StallRelease release{runner->gate};
+    auto seed = cache.Acquire(head, {}, {}, true, 0, true);
+    CapturePrefix(*runner, *seed, head, 0, SnapshotPurpose::kContinuation);
+    CommitWithReply(*runner, *seed, head);
+    for (int i = 0; i < 400 && !runner->gate->entered; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(runner->gate->entered);
+    auto first = cache.Acquire(prompt, {}, {}, true, 0, true);
+    auto second = cache.Acquire(prompt, {}, {}, true, 0, true);
+    for (auto* turn : {first.get(), second.get()})
+      assert(turn->cached_tokens() == head.size() &&
+             !turn->restored_from_disk());
+    if (publish_first) {
+      release.Release();
+      assert(WaitWritten(cache));
+    }
+    CapturePrefix(*runner, *first, std::span(prompt).first(152), head.size(),
+                  SnapshotPurpose::kBranchPoint);
+    auto& state = dynamic_cast<State&>(second->state());
+    // The whole second prompt is itself a held point written by PersistRewind.
+    const auto tail = std::span(prompt).subspan(head.size());
+    const std::vector<TextRunnerToken> draft(tail.size(), 3);
+    runner->adapter->Append(state.slot, tail, draft);
+    assert(second->TryReserveSnapshot(second->CaptureBytes(), prompt.size(),
+                                      false, SnapshotPurpose::kContinuation,
+                                      prompt));
+    (void)second->PublishSnapshot(prompt, second->Capture(), false);
+    release.Release();
+    assert(WaitWritten(cache));
+  }
+  cache::ResourceLedger ledger({1 << 24, 1 << 24, 0, 0});
+  cache::DiskStore store(ledger, temp.path(), disk.capacity_bytes);
+  assert(store.Entries().size() == 3);
+  CheckPublishedChunks(store, 152, 184, head.size());
 }
 void SharedPrefixSurvivesArenaPressure() {
   // One writer and a conversation with both a shared boundary and a
@@ -6679,6 +6731,8 @@ int main(int argc, char** argv) {
       CASE(PendingChunkFilesFollowExecution(false, false)),
       CASE(PendingChunkFilesFollowExecution(true, false)),
       CASE(PendingChunkFilesFollowExecution(true, true)),
+      CASE(RestoredFilesStopAtTheFork(false)),
+      CASE(RestoredFilesStopAtTheFork(true)),
       CASE(SharedPrefixSurvivesArenaPressure()),
       CASE(RepeatedLearnedCaptureUsesTheSameWrite()),
       CASE(FreshCaptureWhenQueueAndArenasAreFull()),

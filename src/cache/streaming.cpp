@@ -1176,12 +1176,8 @@ struct PersistenceQueue::Impl {
         }
         bool succeeded{};
         TransferTiming timing;
-        // Yield to the model only for a bounded time. Under continuous load
-        // the model is never idle, and a job that never starts keeps its
-        // sources pinned, so later captures fail for want of RAM.
-        const auto deadline = Clock::now() + yield_limit;
         const std::function<bool()> idle_or_late = [&] {
-          return Clock::now() >= deadline || idle();
+          return Clock::now() >= active->yield_until_ || idle();
         };
         // Only disk capacity is retried, and the store refuses capacity at
         // admission, before it reads (and so releases) any source.
@@ -1346,6 +1342,8 @@ bool PersistenceQueue::TrySubmit(PersistenceJob job) {
     for (auto& source : next->sources_)
       source.pin_ = source.Pin();
     next->submitted_ = ++impl_->sequence;
+    // Queueing already yields to the model while keeping the sources pinned.
+    next->yield_until_ = Clock::now() + impl_->yield_limit;
     *slot = std::move(next);
     ++impl_->stats.accepted;
     ++impl_->stats.pending;

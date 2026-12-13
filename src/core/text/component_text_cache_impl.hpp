@@ -93,9 +93,14 @@ inline std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
   }
   return bytes;
 }
+// Pointer identity distinguishes executions. Two branches starting at the
+// very same checkpoint still compute their own suffix rows.
+struct ExecutionBranch {
+  cache::CheckpointId restored_from{};
+};
 struct DurableCapture {
   cache::ResourceCharge metadata;
-  std::shared_ptr<const void> branch;
+  std::shared_ptr<const ExecutionBranch> branch;
   std::weak_ptr<const void> publication;
   cache::DiskReadPin ancestor_pin;
   cache::DiskManifest manifest;
@@ -230,6 +235,8 @@ struct RewindArenas {
 };
 struct RewindPoint {
   cache::ResourceCharge metadata;
+  // A delayed write of this point still belongs to the original execution.
+  std::shared_ptr<const ExecutionBranch> branch;
   std::vector<cache::Token> tokens;
   // Input identity at the boundary, and with the image boundaries within.
   cache::Identity input;
@@ -406,7 +413,7 @@ struct ComponentTextCache::Impl {
     std::unique_ptr<cache::ExecutionHistory> history;
     // Identity of uninterrupted native execution; token equality alone does
     // not establish that a durable chunk belongs to this execution.
-    std::shared_ptr<const void> branch;
+    std::shared_ptr<const ExecutionBranch> branch;
     std::shared_ptr<const cache::DiskDescription> durable;
     // The live frontier's prompt, to tell whether any checkpoint covers it.
     std::vector<cache::Token> live_tokens;
@@ -433,7 +440,7 @@ struct ComponentTextCache::Impl {
     // was dropped is not handed over again: cold assignment then captures it
     // without the slot. Another execution of the same length is a new
     // frontier.
-    std::shared_ptr<const void> held_branch;
+    std::shared_ptr<const ExecutionBranch> held_branch;
     std::size_t held_tried{};
     // Where the live frontier is, to lease it exactly for a capture.
     cache::BorrowedLocation live_location{};
@@ -1493,7 +1500,7 @@ struct ComponentTextCache::Impl {
                        const cache::TransferTiming& timing,
                        std::shared_ptr<DurableCapture>& completed) {
     const std::lock_guard lock(mutex);
-    std::shared_ptr<const void> branch;
+    std::shared_ptr<const ExecutionBranch> branch;
     for (auto& capture : pending_durable)
       if (capture && capture->manifest.checkpoint == id) {
         completed = capture;
@@ -1537,7 +1544,8 @@ struct ComponentTextCache::Impl {
   }
   // Under the mutex: adopts the published checkpoint `id` in the catalog,
   // the index and the lineage of the execution it came from.
-  void Track(cache::CheckpointId id, const std::shared_ptr<const void>& branch,
+  void Track(cache::CheckpointId id,
+             const std::shared_ptr<const ExecutionBranch>& branch,
              const cache::TransferTiming& timing) {
     // Retirement for the metadata allowance follows, outside the mutex
     // (FitDiskMetadata).
@@ -1711,13 +1719,13 @@ struct ComponentTextCache::Impl {
       throw std::runtime_error("component cache transfer pool exhausted");
     return stream;
   }
-  // Only complete chunks of the same uninterrupted execution are immutable.
-  // Inherit published files under a read pin. From a queued prefix use just
-  // the file IDs: each job still supplies its own bytes, so either can run
-  // first, fail, or be superseded. PublishStream verifies existing files.
+  // Inherit published files under a read pin. For a queued prefix or the
+  // checkpoint restored from memory, share only the IDs of complete chunks.
+  // Supply all their bytes too, even if the original write has finished:
+  // it can fail or be evicted, and a pending retry needs its own sources.
   struct ChunkFiles {
     std::shared_ptr<const cache::DiskDescription> published;
-    std::shared_ptr<const DurableCapture> queued;
+    std::shared_ptr<const cache::DiskManifest> shared;
 
     std::span<const cache::DiskPayload> Inherit(cache::DiskComponent& component,
                                                 cache::Rows completed) const {
@@ -1740,12 +1748,12 @@ struct ComponentTextCache::Impl {
         const auto prior = chunks(published->Manifest());
         component.chunks.assign(prior.begin(), prior.end());
       }
-      return queued ? chunks(queued->manifest)
-                    : std::span<const cache::DiskPayload>{};
+      return shared ? chunks(*shared) : std::span<const cache::DiskPayload>{};
     }
   };
   ChunkFiles SelectChunkFiles(const Entry& entry, DurableCapture& capture,
-                              const cache::InputIdentity& inputs) {
+                              const cache::InputIdentity& inputs,
+                              const RewindPoint* point = nullptr) {
     auto& target = capture.manifest;
     const auto matches = [&](const cache::DiskManifest& m) {
       return Prefixes(m.tokens, target.tokens) &&
@@ -1754,14 +1762,25 @@ struct ComponentTextCache::Impl {
     ChunkFiles files;
     {
       const std::lock_guard lock(mutex);
-      capture.branch = entry.branch;
-      files.published = entry.durable;
+      capture.branch = point ? point->branch : entry.branch;
+      if (!capture.branch)
+        return files;
+      if (entry.branch == capture.branch)
+        files.published = entry.durable;
+      // A checkpoint can finish publishing while the restore is in flight.
+      const auto id = capture.branch->restored_from;
+      if (id.value)
+        if (auto restored = catalog->Find(id);
+            restored && matches(restored->Manifest()))
+          files.shared = {restored, &restored->Manifest()};
       for (const auto& prior : pending_durable)
-        if (prior && prior->branch && prior->branch == capture.branch &&
-            (!files.queued || prior->manifest.tokens.size() >
-                                  files.queued->manifest.tokens.size()) &&
+        if (prior &&
+            (prior->branch == capture.branch ||
+             prior->manifest.checkpoint == id) &&
+            (!files.shared ||
+             prior->manifest.tokens.size() > files.shared->tokens.size()) &&
             matches(prior->manifest))
-          files.queued = prior;
+          files.shared = {prior, &prior->manifest};
     }
     if (files.published) {
       if (matches(files.published->Manifest()))
@@ -1771,8 +1790,12 @@ struct ComponentTextCache::Impl {
       else
         files.published.reset();
     }
-    if (files.queued && files.queued->manifest.lineage != target.lineage)
-      files.queued.reset();
+    if (files.shared) {
+      if (!files.published)
+        target.lineage = files.shared->lineage;
+      else if (files.shared->lineage != target.lineage)
+        files.shared.reset();
+    }
     return files;
   }
   cache::DiskFileId PayloadFile(std::span<const cache::DiskPayload> queued,
@@ -2092,7 +2115,8 @@ struct ComponentTextCache::Impl {
       manifest.input = point->input;
       manifest.tokens = point->tokens;
       manifest.purpose = purpose;
-      const auto files = SelectChunkFiles(entry, *durable, point->inputs);
+      const auto files =
+          SelectChunkFiles(entry, *durable, point->inputs, point.get());
       if (purpose == cache::CheckpointPurpose::kPromptEnd)
         durable->prompt_inputs = point->inputs;
       durable->sources.reserve(point->pieces.size());

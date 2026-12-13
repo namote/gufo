@@ -5,6 +5,7 @@
 #include "src/cache/page_cache.hpp"
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -38,7 +39,7 @@ struct FileTrace {
   std::string path;
   std::uint64_t written{}, clean_end{}, dropped_end{};
   std::uint64_t max_outstanding{};  // Most bytes written but not yet dropped.
-  bool wrote{}, synced{};
+  bool wrote{}, synced{}, requested{};
   std::size_t drops_before_sync{};
   std::vector<Range> drops;
 };
@@ -53,6 +54,7 @@ std::map<std::string, PathBytes> path_bytes;
 std::uint64_t total_written{}, total_dropped{}, peak_outstanding{};
 std::size_t peak_open_writers{};  // Test files written and still open.
 std::vector<FileTrace> closed_traces;
+std::size_t peak_open_readers{};
 bool fail_fadvise{};
 int sync_range_errno{};  // Nonzero: sync_file_range fails with it.
 
@@ -139,6 +141,17 @@ extern "C" int __wrap_sync_file_range(int fd, off64_t offset, off64_t bytes,
 extern "C" int __real_posix_fadvise(int, off_t, off_t, int);
 extern "C" int __wrap_posix_fadvise(int fd, off_t offset, off_t bytes,
                                     int advice) {
+  if (advice == POSIX_FADV_WILLNEED) {
+    const std::lock_guard lock(trace_mutex);
+    if (auto* trace = Trace(fd)) {
+      assert(offset == 0 && bytes > 0);
+      trace->requested = true;
+      peak_open_readers = std::max<std::size_t>(
+          peak_open_readers,
+          std::ranges::count_if(
+              open_traces, [](const auto& t) { return t.second.requested; }));
+    }
+  }
   if (advice == POSIX_FADV_DONTNEED) {
     const std::lock_guard lock(trace_mutex);
     if (auto* trace = Trace(fd)) {
@@ -373,6 +386,29 @@ void DiskStoreDropsWrittenAndRestoredPayloads() {
     assert(synced != traces.end());
     assert(Covers(synced->drops, state.size()));
   }
+  // An overlapping publication can temporarily occupy all the descriptors.
+  // The next restore must still find this checkpoint.
+  {
+    auto snapshot = disk.Open({7});
+    assert(snapshot);
+    const auto payload = *snapshot->Manifest().components[1].private_state;
+    rlimit available{};
+    const int queried = getrlimit(RLIMIT_NOFILE, &available);
+    assert(queried == 0);
+    const rlimit exhausted{0, available.rlim_max};
+    const int limited = setrlimit(RLIMIT_NOFILE, &exhausted);
+    assert(limited == 0);
+    bool unavailable{};
+    try {
+      (void)disk.ReadPayload(*snapshot, true, payload, staging,
+                             [](auto, auto) {});
+    } catch (const std::runtime_error&) {
+      unavailable = true;
+    }
+    const int reset = setrlimit(RLIMIT_NOFILE, &available);
+    assert(reset == 0);
+    assert(unavailable);
+  }
   auto snapshot = disk.Open({7});
   assert(snapshot);
   const auto payload = *snapshot->Manifest().components[1].private_state;
@@ -524,17 +560,76 @@ void PublicationBoundsOpenPayloads() {
   }
   manifest.components.push_back(std::move(component));
   std::vector<std::uint8_t> staging(1 << 20);
+  {
+    DiskStore disk(ledger, directory.path, 1ULL << 30);
+    disk.SetPublicationWriteBackLimit(1ULL << 30, kOpen);
+    peak_open_writers = 0;
+    (void)disk.PublishStream(Id(10), manifest, sources, staging);
+    (void)TakeTraces();
+    // The kept files plus the one being written.
+    assert(peak_open_writers >= 2 && peak_open_writers <= kOpen + 1);
+  }
+
+  unsigned next = 11;
+  const auto inherit = [&](DiskStore& disk) {
+    manifest.checkpoint = {next};
+    (void)disk.PublishStream(Id(next++), manifest, sources, staging);
+    assert(disk.Open(manifest.checkpoint));
+  };
+  // Each new store must verify all inherited files. A second publication
+  // in that store can reuse the checks with no reads or hints.
+  const auto check = [&](std::uint64_t bytes, std::size_t files,
+                         std::size_t expected, bool refuse = false) {
+    DiskStore disk(ledger, directory.path, 1ULL << 30);
+    disk.SetPublicationWriteBackLimit(bytes, files);
+    peak_open_readers = 0;
+    fail_fadvise = refuse;
+    inherit(disk);
+    fail_fadvise = false;
+    assert(peak_open_readers == expected);
+    std::size_t verified{};
+    for (const auto& trace : TakeTraces())
+      if (trace.path.find("/chunks/") != std::string::npos) {
+        assert(trace.requested == bool(expected));
+        assert(!trace.wrote && Covers(trace.drops, kFileBytes));
+        ++verified;
+      }
+    assert(verified == kFiles);
+    peak_open_readers = 0;
+    inherit(disk);
+    assert(!peak_open_readers);
+    for (const auto& trace : TakeTraces())
+      assert(trace.path.find("/chunks/") == std::string::npos);
+  };
+  check(1ULL << 30, kOpen, kOpen);
+  check(2 * kFileBytes, kOpen, 2, true);
+  check(kFileBytes - 1, kOpen, 0);
+  check(1ULL << 30, 1, 0);
+
+  // Corruption in the second file aborts the publication. Even files
+  // requested ahead but not yet consumed get dropped and closed.
   DiskStore disk(ledger, directory.path, 1ULL << 30);
   disk.SetPublicationWriteBackLimit(1ULL << 30, kOpen);
-  {
-    const std::lock_guard lock(trace_mutex);
-    peak_open_writers = 0;
+  const auto path = directory.path / "v2/chunks" / DiskFileName(Id(201));
+  const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  assert(fd >= 0);
+  const unsigned char damaged = chunk[0] ^ 1;
+  const auto written = pwrite(fd, &damaged, 1, 0);
+  close(fd);
+  assert(written == 1);
+  try {
+    inherit(disk);
+    assert(false);
+  } catch (const DiskDependencyError& e) {
+    assert(!e.private_file && e.file == Id(201));
   }
-  (void)disk.PublishStream(Id(10), manifest, sources, staging);
-  (void)TakeTraces();
-  const std::lock_guard lock(trace_mutex);
-  // The kept files plus the one being written.
-  assert(peak_open_writers >= 2 && peak_open_writers <= kOpen + 1);
+  std::size_t dropped{};
+  for (const auto& trace : TakeTraces())
+    if (trace.requested) {
+      assert(Covers(trace.drops, kFileBytes));
+      ++dropped;
+    }
+  assert(dropped >= kOpen && !disk.Open(manifest.checkpoint));
 }
 
 int main() {

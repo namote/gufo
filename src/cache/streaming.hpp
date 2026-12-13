@@ -218,6 +218,7 @@ private:
   std::vector<PersistenceSource> sources_;
   std::size_t pinned_bytes_{};
   std::uint64_t submitted_{};
+  std::chrono::steady_clock::time_point yield_until_{};
 };
 struct PersistenceQueueStats {
   std::uint64_t accepted{}, skipped{}, coalesced{}, superseded{}, completed{},
@@ -229,8 +230,8 @@ struct PersistenceQueueStats {
 // TrySubmit never waits for capacity. Stop cancels active/pending work and
 // joins. Callbacks must be thread-safe, nonblocking and outlive the queue.
 // Model idle is checked between pieces, without holding metadata or
-// device-source locks. A job yields for at most yield_limit after its write
-// starts, so continuous load cannot hold its pins indefinitely.
+// device-source locks. Time spent queued counts toward yield_limit
+// because a job pins its sources as soon as it is admitted.
 // A slot-holding job may jump ahead, then the oldest job runs. Otherwise
 // a learned boundary or awaited write can pass each ordinary job once
 // and passes no kept job.

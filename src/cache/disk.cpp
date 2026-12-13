@@ -246,6 +246,12 @@ private:
                           const std::error_code& ec) {
   throw std::runtime_error(message + ": " + ec.message());
 }
+// Descriptor exhaustion is temporary. It says nothing about the integrity
+// of a shared payload, even when it interrupts a foreground restore.
+bool OutOfDescriptors(const std::error_code& ec) {
+  return ec == std::errc::too_many_files_open ||
+         ec == std::errc::too_many_files_open_in_system;
+}
 struct NewPayload {
   const platform::Directory* directory;
   std::string name;
@@ -1118,9 +1124,19 @@ struct DiskStore::Impl {
     result->metadata = admission.Convert();
     return result;
   }
-  void Verify(const platform::Directory& directory, const DiskPayload& payload,
-              std::span<std::uint8_t> staging = {},
-              const DiskStagingAccess* access = nullptr) {
+  struct Verification {
+    Fd fd;
+    std::pair<bool, DiskFileId> key;
+    FileIdentity identity;
+    // Also drop pages requested ahead if an earlier check throws.
+    ~Verification() { DropCleanPages(fd.Get(), 0, 0); }
+  };
+  // A failed open with other files outstanding is retried after draining
+  // them. Descriptor pressure must not quarantine a healthy dependency.
+  bool QueueVerification(const platform::Directory& directory,
+                         const DiskPayload& payload,
+                         std::deque<Verification>& checks,
+                         std::uint64_t& scheduled) {
     // The caller (Publish) has already rejected a conflicting claim against
     // the store's attestation without poisoning existing owners. Only a
     // failure against that attested checksum/length quarantines.
@@ -1130,6 +1146,11 @@ struct DiskStore::Impl {
       CostTimer timer(publication_stats.filesystem_ns);
       descriptor = platform::OpenAt(directory, DiskFileName(payload.file),
                                     platform::FileMode::kRead, ec);
+    }
+    if (!platform::FileValid(descriptor) && OutOfDescriptors(ec)) {
+      if (!checks.empty())
+        return false;
+      IoError("open cache dependency", ec);
     }
     Fd fd(descriptor);
     platform::FileInfo st{};
@@ -1147,7 +1168,20 @@ struct DiskStore::Impl {
     const auto key = std::make_pair(private_file, payload.file);
     const FileIdentity identity{st, payload.checksum};
     if (VerificationCached(key, identity))
-      return;
+      return true;
+    const auto& check = checks.emplace_back(std::move(fd), key, identity);
+    scheduled += payload.bytes;
+    if (write_back_files > 1 && payload.bytes <= write_back_limit) {
+      CostTimer timer(publication_stats.filesystem_ns);
+      platform::Advise(check.fd.Get(), platform::AdviseHint::kWillNeed, 0,
+                       payload.bytes);
+    }
+    return true;
+  }
+  void Verify(const Verification& check, std::span<std::uint8_t> staging,
+              const DiskStagingAccess* access) {
+    const auto& [fd, key, identity] = check;
+    std::error_code ec;
     ResourceReservation charge;
     std::vector<std::uint8_t> allocated;
     if (staging.empty()) {
@@ -1155,12 +1189,7 @@ struct DiskStore::Impl {
       allocated.resize(65536);
       staging = allocated;
     }
-    // Verified or not, drop the pages this re-read brings in.
-    Finally drop{[&] {
-      CostTimer timer(publication_stats.filesystem_ns);
-      DropCleanPages(fd.Get(), 0, 0);
-    }};
-    std::uint64_t remaining = payload.bytes, crc{};
+    std::uint64_t remaining = identity.info.size, crc{};
     while (remaining) {
       Finally release{[&] {
         if (access)
@@ -1178,7 +1207,7 @@ struct DiskStore::Impl {
       if (n == 0 && ec == std::errc::interrupted)
         continue;
       if (n == 0)
-        DependencyFailure(&directory == &private_files, payload.file);
+        DependencyFailure(key.first, key.second);
       {
         CostTimer timer(publication_stats.checksum_ns);
         crc = DiskChecksum(staging.first(n), crc);
@@ -1191,9 +1220,9 @@ struct DiskStore::Impl {
       CostTimer timer(publication_stats.filesystem_ns);
       final_status = platform::Stat(fd.Get(), &after, ec) ? 0 : -1;
     }
-    if (crc != payload.checksum || final_status < 0 || !Regular(after) ||
-        !(st == after))
-      DependencyFailure(private_file, payload.file);
+    if (crc != identity.checksum || final_status < 0 || !Regular(after) ||
+        !(identity.info == after))
+      DependencyFailure(key.first, key.second);
     RememberVerified(key, identity);
   }
   void Publish(DiskFileId file, const DiskManifest& m,
@@ -1339,6 +1368,17 @@ struct DiskStore::Impl {
           required > budget_bytes - stats.managed_bytes)
         throw DiskCapacityExhausted();
     }
+    // Use the publication's existing descriptor and page budgets before
+    // the write phase. Only the reads overlap. Each checksum still runs
+    // in dependency order with one caller-admitted staging piece.
+    std::deque<Verification> checks;
+    std::uint64_t scheduled{};
+    const auto finish = [&] {
+      Verify(checks.front(), staging, access);
+      scheduled -= checks.front().identity.info.size;
+      CostTimer timer(publication_stats.filesystem_ns);
+      checks.pop_front();
+    };
     std::uint64_t additional = bytes.size();
     for (auto& [key, dependency] : dependencies) {
       auto& p = dependency.payload;
@@ -1355,7 +1395,13 @@ struct DiskStore::Impl {
         // Reject conflicting claims before I/O can quarantine valid owners.
         if (dependency.conflicting || p != *dependency.attested)
           Invalid();
-        Verify(dir, p, staging, access);
+        while (!checks.empty() && (checks.size() >= write_back_files ||
+                                   p.bytes > write_back_limit - scheduled))
+          finish();
+        while (!QueueVerification(dir, p, checks, scheduled))
+          finish();
+        if (scheduled > write_back_limit)
+          finish();  // A single file larger than the window.
         continue;
       }
       if (Exists(dir, DiskFileName(p.file)) ||
@@ -1369,6 +1415,8 @@ struct DiskStore::Impl {
         access->plan_source(dependency.source - sources.data());
       additional = Add(additional, p.bytes);
     }
+    while (!checks.empty())
+      finish();
     // A directory opened above its budget admits nothing until retirement or
     // reclamation brings it back within the budget.
     if (stats.managed_bytes > budget_bytes ||
@@ -1903,6 +1951,8 @@ DiskReadStats DiskStore::ReadPayload(
   std::error_code ec;
   Fd file(platform::OpenAt(directory, DiskFileName(payload.file),
                            platform::FileMode::kRead, ec));
+  if (!platform::FileValid(file.Get()) && OutOfDescriptors(ec))
+    IoError("open cache dependency", ec);
   // The consumer holds the bytes it was given; drop the page-cache copy
   // behind the read, and the rest on every exit, failures included.
   std::uint64_t dropped{};

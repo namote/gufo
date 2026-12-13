@@ -499,6 +499,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   point->inputs = input.Through(n);
   point->positions = positions;
   point->lineage = entry->history->Lineage();
+  point->branch = entry->branch;
   point->persist = persist;
   point->decodes = as_held;
   // Host pieces, and the point's piece each fills.

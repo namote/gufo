@@ -616,7 +616,7 @@ ComponentTextCache::RowReclaim ComponentTextCache::ReclaimRows(
     impl_->DropRewind(*entry, "row_capacity");
     {
       const std::lock_guard lock(impl_->mutex);
-      entry->branch = std::make_shared<const std::uint8_t>(0);
+      entry->branch = std::make_shared<const ExecutionBranch>();
       entry->durable.reset();
       entry->written_back = 0;
       entry->write_back_tried = 0;
@@ -814,7 +814,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     {
       const std::lock_guard lock(impl_->mutex);
       if (!live) {
-        entry->branch = std::make_shared<const std::uint8_t>(0);
+        entry->branch = std::make_shared<const ExecutionBranch>();
         entry->durable.reset();
         entry->written_back = 0;
         entry->write_back_tried = 0;
@@ -901,7 +901,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       live.reset();
       impl_->DropRewind(*entry, "restore");
       const std::lock_guard lock(impl_->mutex);
-      entry->branch = std::make_shared<const std::uint8_t>(0);
+      entry->branch = std::make_shared<const ExecutionBranch>();
       entry->durable.reset();
       entry->written_back = 0;
       entry->write_back_tried = 0;
@@ -935,9 +935,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                 std::to_string(std::chrono::duration<double, std::milli>(
                                    Clock::now() - started)
                                    .count()));
-        // A new execution from the point: the abandoned frontier's queued
-        // writes must not become its lineage. Its durable ancestor stays
-        // only when it lies within the point.
+        // A new execution shares only the point just restored and any
+        // durable ancestor within it. The old suffix belongs to its branch.
         entry->history = std::make_unique<cache::ExecutionHistory>(
             cache::ExecutionHistory::RestoredUnshared(
                 impl_->ledger, impl_->resources->adapter->Components(),
@@ -958,7 +957,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           stale_rewind = std::exchange(entry->rewind, {});
         if (entry->previous && entry->previous->tokens.size() > n)
           stale_previous = std::exchange(entry->previous, {});
-        entry->branch = std::make_shared<const std::uint8_t>(0);
+        const auto restored =
+            queued ? queued->capture->manifest.checkpoint
+                   : cache::CheckpointId{rewind->pending_checkpoint};
+        entry->branch = std::make_shared<const ExecutionBranch>(restored);
         if (entry->durable &&
             (entry->durable->Manifest().tokens.size() > n ||
              !Impl::Prefixes(entry->durable->Manifest().tokens, prompt)))
@@ -988,7 +990,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         rewind.reset();
         impl_->DropRewind(*entry, "restore_failed");
         const std::lock_guard lock(impl_->mutex);
-        entry->branch = std::make_shared<const std::uint8_t>(0);
+        entry->branch = std::make_shared<const ExecutionBranch>();
         entry->durable.reset();
         entry->written_back = 0;
         entry->write_back_tried = 0;

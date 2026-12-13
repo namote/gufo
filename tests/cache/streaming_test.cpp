@@ -1094,17 +1094,38 @@ void BusyModelYieldIsBounded() {
   ResourceLedger ledger{{1 << 22, 1 << 21, 16, 8192}};
   DiskStore disk(ledger, dir.path, 1 << 20);
   StreamedStore streams(ledger, disk, 16, Allocate, Lease);
-  Fixture fixture(ledger);
+  Fixture first(ledger), second(ledger, 2, 30);
   // A model that is never idle must not keep a job's pins forever.
+  constexpr auto limit = std::chrono::milliseconds(50);
+  std::promise<void> resume;
+  auto ready = resume.get_future();
+  bool first_done{}, yielded_again{};
   PersistenceQueue queue(
-      ledger, streams, 1, 336, [] { return false; }, {}, {},
-      std::chrono::milliseconds(20));
+      ledger, streams, 2, 672,
+      [&] {
+        if (first_done)
+          yielded_again = true;
+        return false;
+      },
+      [&](CheckpointId id, bool ok, const TransferTiming&) {
+        assert(ok);
+        if (id.value == 1)
+          first_done = true;
+      },
+      {}, limit);
+  assert(queue.TrySubmit(PersistenceJob(ledger, Id(100), first.manifest,
+                                        first.Sources([&] { ready.wait(); }))));
   assert(queue.TrySubmit(
-      PersistenceJob(ledger, Id(100), fixture.manifest, fixture.Sources())));
+      PersistenceJob(ledger, Id(101), second.manifest, second.Sources())));
+  // Hold the first transfer until the second job has spent its entire
+  // yield budget in the queue. Check idle calls, not wall time.
+  std::this_thread::sleep_for(limit);
+  resume.set_value();
   queue.Drain();
-  assert(queue.Stats().completed == 1);
+  assert(first_done && !yielded_again);
+  assert(queue.Stats().completed == 2);
   assert(ledger.Snapshot().persistence_pinned_bytes == 0);
-  assert(disk.Open({1}));
+  assert(disk.Open({1}) && disk.Open({2}));
 }
 void HeldSourcesReturnBeforePayloadSyncs() {
   // A write's device sources (here standing in for a held slot) are dropped

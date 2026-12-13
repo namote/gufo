@@ -782,7 +782,10 @@ protection. Component-cache sources pin no ledger bytes, so admission depends
 on finding a replaceable job. Awaited writes get the same bounded priority
 as learned boundaries. A write holding an exclusive slot can go first
 when the slot has no outstanding row loans. After such a jump, the oldest
-job runs next. Host snapshots and retained rows keep their priority.
+job runs next. Host snapshots and retained rows keep their priority. A
+write can yield to a busy model for up to 500 ms from admission.
+Time spent behind earlier writes counts toward that interval because
+the queued checkpoint already holds its sources.
 
 A request can restore a queued checkpoint directly while its pieces are
 available (`event=rewind_restored point=queued`). A restore takes ownership
@@ -805,11 +808,21 @@ tokens and input identity match and the pending copy can restore peers
 independently of the source slot.
 
 Successive captures from the same uninterrupted execution reuse file IDs
-for complete chunks of a queued prefix. Each job keeps its own sources.
-The writer verifies and reuses an existing file, or writes its own bytes
-if the first job was skipped or has yet to run. A matching prompt from
-another execution cannot establish ownership. Private state and partial
-tails always get separate files. In `event=published`, `payload_bytes`
+for complete chunks of a queued prefix. Restoring from a memory checkpoint
+starts a new execution. It may also reuse complete chunks through that
+exact checkpoint while its write is pending or after publication. Two
+executions restored from the same point use separate files past it, even
+for identical prompt tokens. Each job keeps its own sources. The writer
+verifies existing files or writes its own bytes if a file is absent.
+Private state and partial tails always get separate files.
+
+The writer requests read-ahead for inherited files that need a checksum.
+It uses the existing publication limits on open files and bytes, before
+any writes. It still checks each file in order, using one staging piece,
+and drops clean pages after the read. A file larger than the window is
+checked on its own. The OS may decline any read-ahead request.
+
+In `event=published`, `payload_bytes`
 includes shared files and `source_bytes` counts bytes consumed from this
 job's sources. The writer synchronizes all new payloads before the
 first rename. Each participant opens one file at a time, up to 128
