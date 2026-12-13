@@ -12445,3 +12445,30 @@ displacement is covered only by the CPU tests
 DisplacementKeepsEachConversationsDeepestWrite,
 ExpeditedJobWritesBeforeOrdinaryJobs). No threshold changes. Decode
 paths unchanged, no timing rerun.
+
+### 2026-12-13 — Qwen4 production config: 1M, default Korean LoRA, 4 sessions
+
+Candidate `cece4cb00` (`--default-lora`), `build/prodcheck-20261213/`
+(`run.sh`, `client.py`, `server.log`, `out/`). One server: Qwen4 UD-Q4_K_XL,
+own MTP block, draft 7, `--lora ko=<multilingual-fix GGUF> --default-lora ko`,
+`--context 1048576 --sessions 4 --kv-cache-type kvarn-k8v8 --kv-pool-bytes
+51539607552` (48 GiB), disk cache 100 GiB, thinking on, effort high,
+official thinking sampling. Preflight OK; single runs, direction only.
+
+- `/props` lists `lora: ["ko"]`; requests without `lora` use it.
+- Korean, 16 everyday prompts, greedy, `reasoning_effort none`, 400 tokens:
+  Han characters 33 (9/16 answers) with `"lora": []` vs 3 (2/16) with the
+  default adapter.
+- 4 concurrent sessions, 512 tokens, temperature 0.7, aggregate decode:
+  adapter 125.9 / 124.2 tok/s vs none 130.6 / 127.4 (-3.6 % / -2.5 %), in
+  line with the recorded head-LoRA MTP cost (-3.0 %).
+- Needle at 50 % depth in 960,401 tokens (repository docs and sources ran
+  out before 1.03M): correct (`blue-whale-4729`), prefill 1378 tok/s
+  (697 s). Decode over 8 tokens is not a measurement. No errors, warnings,
+  refusals or displacement in the log; the next request ran normally.
+- Adapter artifact seen once: "코드 작성,,long-context 처리" for a
+  self-introduction prompt, identical on a fresh server (`run-e.txt`), so
+  not state left by the 1M request. Without the adapter the sentence has no
+  English word. Consistent with the adapter's lowercase-English damping
+  (-1.8 logits); no doubled punctuation in the 16-prompt set (0 in both
+  arms; English words 38 with the adapter vs 49 without).
