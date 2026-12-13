@@ -382,17 +382,17 @@ void TestQ8Rows() {
 }
 
 // Widely spaced rows exercise cache eviction, including simultaneous readers
-// whose compressed rows map to the same bounded-cache slot.
+// whose compressed rows map to the same bounded-cache set.
 void TestDistantRows() {
   const auto path =
       std::filesystem::temp_directory_path() / "qwen38_ngram_distant.bin";
   constexpr std::uint32_t dim = 160;
   constexpr std::uint32_t stride = 65536;
   constexpr std::uint64_t offset = 4096 + 90;
-  constexpr std::uint32_t last = 7 * stride;
+  constexpr std::uint32_t last = 8 * stride;
   {
     std::ofstream file(path, std::ios::binary);
-    for (std::uint32_t r = 0; r < 8; ++r) {
+    for (std::uint32_t r = 0; r <= last / stride; ++r) {
       file.seekp(offset + static_cast<std::uint64_t>(r * stride) * dim * 2);
       for (std::uint32_t col = 0; col < dim; ++col) {
         const float value = static_cast<float>(r) + 1.25F +
@@ -412,9 +412,22 @@ void TestDistantRows() {
   if (table) {
     std::vector<std::uint32_t> ids(80);
     std::vector<float> out(ids.size() * dim + 16, -123.0F);
+    // Three rows a cache capacity apart. Warm them one at a time so no
+    // concurrent reader can skip a busy set. A hit on zero protects it.
+    q::NgramCounters counts;
+    const std::array owner{q::NgramGatherOwner{1, &counts}};
+    for (const auto id : {0U, 4 * stride, 0U, last, 0U}) {
+      Check(table->StartRead(std::array{id}, out, owner) && table->WaitRead(),
+            "alternating distant rows complete");
+      Check(out[0] == static_cast<float>(id / stride) + 1.25F,
+            "distant hit and replacement preserve row identity");
+    }
+    const auto totals = counts.Load();
+    Check(totals.rows == 5 && totals.cache_hits == 2 && totals.disk_reads == 3,
+          "two colliding rows survive until the third replaces the older one");
     for (std::uint32_t round = 0; round < 4; ++round) {
       for (std::size_t i = 0; i < ids.size(); ++i) {
-        ids[i] = static_cast<std::uint32_t>((i * 3 + round) % 8) * stride;
+        ids[i] = static_cast<std::uint32_t>((i * 5 + round) % 9) * stride;
       }
       Check(table->Read(ids, std::span<float>(out).first(ids.size() * dim)),
             "colliding row gather completes");

@@ -121,7 +121,7 @@ std::unique_ptr<NgramTable> NgramTable::Prepare(
   t->row_dim_ = row_dim;
   t->row_bytes_ = row_bytes;
   t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
-  t->cache_entries_ = std::make_unique<CacheEntry[]>(t->cache_count_);
+  t->cache_sets_ = std::make_unique<CacheSet[]>((t->cache_count_ + 1) / 2);
   t->cache_rows_.resize(t->cache_count_ * t->row_bytes_);
   t->rows_ = rows;
   t->base_offset_ = file_offset;
@@ -274,17 +274,37 @@ bool NgramTable::ReadCached(std::uint32_t row, float* dst) {
   if (cache_count_ == 0) {
     return false;
   }
-  const std::size_t slot = (row * 2654435761U) & (cache_count_ - 1);
-  CacheEntry& entry = cache_entries_[slot];
-  if (entry.busy.test_and_set(std::memory_order_acquire)) {
+  const auto index = SetIndex(row);
+  auto& set = cache_sets_[index];
+  if (set.busy.test_and_set(std::memory_order_acquire))
     return false;
-  }
-  const bool hit = entry.valid && entry.row == row;
+  const auto it = std::find(set.rows.begin(), set.rows.end(), row);
+  const bool hit = it != set.rows.end();
   if (hit) {
-    DecodeRow(cache_rows_.data() + slot * row_bytes_, dst, row);
+    const auto way = it - set.rows.begin();
+    DecodeRow(cache_rows_.data() + (2 * index + way) * row_bytes_, dst, row);
+    set.victim = 1 - way;
   }
-  entry.busy.clear(std::memory_order_release);
+  set.busy.clear(std::memory_order_release);
   return hit;
+}
+
+void NgramTable::CacheRow(std::uint32_t row, const std::uint8_t* src) {
+  if (cache_count_ == 0)
+    return;
+  const auto index = SetIndex(row);
+  auto& set = cache_sets_[index];
+  if (set.busy.test_and_set(std::memory_order_acquire))
+    return;
+  // A lookup that met a busy set can miss an already cached row.
+  if (set.rows[0] != row && set.rows[1] != row) {
+    const auto way = cache_count_ == 1 ? 0 : set.victim;
+    std::memcpy(cache_rows_.data() + (2 * index + way) * row_bytes_, src,
+                row_bytes_);
+    set.rows[way] = row;
+    set.victim = 1 - way;
+  }
+  set.busy.clear(std::memory_order_release);
 }
 
 bool NgramTable::ReadOne(std::uint32_t row, float* dst,
@@ -324,25 +344,13 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   // The aligned window may run past the end of the file: only the row's own
   // bytes have to arrive.
   const std::size_t needed = (offset - begin) + row_bytes_;
-  const std::size_t slot =
-      cache_count_ != 0 ? (row * 2654435761U) & (cache_count_ - 1) : 0;
-  CacheEntry* entry = cache_count_ != 0 ? &cache_entries_[slot] : nullptr;
-  std::uint8_t* cached =
-      entry != nullptr ? cache_rows_.data() + slot * row_bytes_ : nullptr;
   std::error_code ec;
   if (!platform::ReadFullyAt(file, begin, base, length, needed, ec))
     return false;
   if (owner != nullptr)
     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);
   // Cache only a complete row, still in its original quantized format.
-  // A busy slot is skipped; readers never wait for another row's I/O.
-  if (entry != nullptr &&
-      !entry->busy.test_and_set(std::memory_order_acquire)) {
-    std::memcpy(cached, base + (offset - begin), row_bytes_);
-    entry->row = row;
-    entry->valid = true;
-    entry->busy.clear(std::memory_order_release);
-  }
+  CacheRow(row, base + (offset - begin));
   DecodeRow(base + (offset - begin), dst, row);
   return true;
 }

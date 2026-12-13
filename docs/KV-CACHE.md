@@ -811,7 +811,13 @@ if the first job was skipped or has yet to run. A matching prompt from
 another execution cannot establish ownership. Private state and partial
 tails always get separate files. In `event=published`, `payload_bytes`
 includes shared files and `source_bytes` counts bytes consumed from this
-job's sources.
+job's sources. The writer synchronizes all new payloads before the
+first rename. Each participant opens one file at a time, up to 128
+open payloads including the writer. The writer alone changes the
+directory entries and registers the manifest. `fsync_ms` measures wall
+time in the sync phases, including the helpers, reopening files, dropping
+their clean pages and closing them. `filesystem_ms` counts the other
+timed file operations. Neither includes waits for a device transfer.
 
 **Disk metadata allowance.** The v2 manifest fits the token list, component
 headers, 32-byte payload references and checksum in 16 MiB per checkpoint.

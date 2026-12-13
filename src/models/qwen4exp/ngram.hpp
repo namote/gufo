@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -162,12 +163,18 @@ private:
   /// SSD stays in its active power state (direct I/O only).
   void KeepWarm();
 
-  struct CacheEntry {
+  // Two compressed rows share a lock and a least-recently-used victim.
+  // A hit protects the row when another row maps to the same set.
+  struct CacheSet {
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
-    std::uint32_t row{0};
-    bool valid{false};
+    std::uint8_t victim{0};
+    std::array<std::optional<std::uint32_t>, 2> rows{};
   };
-  std::unique_ptr<CacheEntry[]> cache_entries_;
+  std::size_t SetIndex(std::uint32_t row) const {
+    return ((row * 2654435761U) & (cache_count_ - 1)) / 2;
+  }
+  void CacheRow(std::uint32_t row, const std::uint8_t* src);
+  std::unique_ptr<CacheSet[]> cache_sets_;
   std::vector<std::uint8_t> cache_rows_;
   std::size_t cache_count_{0};
 

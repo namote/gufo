@@ -567,9 +567,11 @@ void ManyPayloads() {
     assert(events.size() == static_cast<std::size_t>(directory) + 6);
     for (std::ptrdiff_t i = 0; i < directory; ++i)
       assert(events[i].starts_with(tmp + "/"));
+    auto end = events.begin() + directory;
+    std::sort(events.begin(), end);
+    assert(std::unique(events.begin(), end) - events.begin() == payloads);
   }
-  // Crashes and sync failures in a later batch leave only reclaimable orphans,
-  // including payloads an earlier batch already renamed into place.
+  // A crash during writes, syncs or renames leaves reclaimable orphans.
   for (auto [step, occurrence] :
        {std::pair{DiskPublicationStep::kPayloadWritten, 200},
         std::pair{DiskPublicationStep::kPayloadSynced, 150},
@@ -601,9 +603,18 @@ void ManyPayloads() {
   {
     DiskStore store(ledger, dir.path, 100000);
     ManyFixture f;
+    // A late sync failure must leave all payloads under temporary names.
+    bool renamed = false;
+    store.SetCrashHook([&](auto step) {
+      if (step == DiskPublicationStep::kPayloadRenamed)
+        renamed = true;
+    });
     fail_sync = 200;
     Reject([&] { store.Publish(Id(2000), f.manifest, f.buffers); });
     fail_sync = -1;
+    assert(!renamed);
+    assert(fs::is_empty(dir.path / "v2/chunks"));
+    assert(fs::is_empty(dir.path / "v2/private"));
     assert(store.Entries().empty());
     assert(store.Stats().managed_bytes == Managed(dir.path));
   }

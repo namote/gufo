@@ -13634,3 +13634,273 @@ matching contention cases ten times, GCC 16.2 cache and scheduler
 and Clang 22 HTTP with address, undefined and leak checks, and
 format on 1,223 files. All 86 device objects and 6,829 symbols matched
 the reference. No numerical, draft policy or test threshold changes.
+
+### 2026-12-14 — Payload synchronization and compressed row reuse
+
+With the queue and transfer changes above, a 98K checkpoint can still
+need over 15,000 file syncs. The single writer started up to 32
+helpers for each 128 files. Keep one writer and the same limit on
+open files. Let each participant open, sync, drop clean pages and
+close one file at a time until none remain. Join before renaming
+anything. The new test checks 302 distinct temporary files and fails
+on `b17aba891` when sync 200 fails after 128 renames. Now zero
+renames. No change to durability, queue depth or the 4 GiB allowance.
+
+**Publication on the serving host**
+
+Pinned GCC 16.2, CPU with assertions, no inference. Each cell is the
+old/new median ms over three ABBA blocks, six samples each, tmpfs and
+ext4 on NVMe. First two columns run the standard publication bench
+(128 and 100,000 tokens). The others vary file count, 32-byte full
+chunks, four-byte tail and 16-byte private state. Last column times
+the sync phases of the same largest run. On E/F these include
+reopening, dropping clean pages and closing files, previously in the
+filesystem counter. All byte totals matched within each pair and
+sync counts were files plus six.
+
+| Try | FS | 128t | 100kt | 2 | 50 | 128 | 4,098 | 15,480 | sync 15,480 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | tmp | 0.178/0.164 | 1.804/1.232 | 0.141/0.140 | 1.188/0.676 | 2.070/1.627 | 63.4/52.0 | 208.9/167.5 | 48.6/7.304 |
+| A | ssd | 3.642/3.848 | 5.683/5.670 | 2.684/2.503 | 4.687/4.569 | 9.089/8.849 | 232.9/221.9 | 855.7/851.1 | 521.4/521.6 |
+| B | tmp | 0.153/0.231 | 1.813/2.310 | 0.146/0.142 | 1.146/1.452 | 2.054/2.189 | 59.5/43.5 | 211.2/163.6 | 48.3/4.813 |
+| B | ssd | 3.494/4.149 | 5.632/6.938 | 2.613/2.375 | 4.696/5.950 | 8.875/10.5 | 220.8/280.1 | 848.7/988.7 | 516.0/651.0 |
+| C | tmp | 0.179/0.252 | 2.055/1.501 | 0.145/0.205 | 1.164/0.672 | 2.095/1.645 | 54.7/46.8 | 210.0/156.7 | 48.7/1.670 |
+| C | ssd | 3.502/3.741 | 5.218/5.561 | 2.386/2.451 | 4.558/4.607 | 8.539/8.458 | 221.3/250.0 | 841.4/930.9 | 515.9/616.4 |
+| D | tmp | 0.218/0.168 | 1.994/1.247 | 0.149/0.132 | 1.054/0.513 | 1.764/1.164 | 53.4/40.2 | 207.3/173.7 | 48.0/7.162 |
+| D | ssd | 3.425/3.349 | 5.073/4.989 | 2.368/2.468 | 4.080/4.153 | 8.181/8.305 | 215.8/211.6 | 839.9/843.5 | 513.0/512.0 |
+| E | tmp | 0.153/0.152 | 2.037/1.494 | 0.142/0.123 | 1.163/0.678 | 2.046/1.517 | 64.6/43.1 | 210.4/146.3 | 48.4/9.064 |
+| E | ssd | 3.536/3.668 | 5.497/5.606 | 2.514/2.355 | 4.787/4.744 | 8.857/9.572 | 220.7/237.0 | 836.1/852.8 | 503.0/561.3 |
+| F | tmp | 0.209/0.164 | 2.103/1.619 | 0.133/0.150 | 1.152/0.586 | 2.010/1.352 | 59.7/37.4 | 208.8/145.7 | 48.8/9.580 |
+| F | ssd | 3.949/3.643 | 5.751/5.700 | 2.622/2.490 | 4.727/4.756 | 9.055/7.580 | 221.2/145.2 | 840.7/558.6 | 512.1/268.6 |
+
+A stopped spawning once helpers claimed the batch (+4 lines). At
+15,480 files, 3,872 helpers started per publication fell to 606 on
+tmpfs but stayed at 3,872 on SSD. B reused 32 via a barrier (+11),
+C used individual wakeups (+17). D deferred all renames with A
+(+5). E let the same 32 helpers claim individual files (−42).
+These changed the largest SSD time by −0.5/+16.5/+10.6/+0.4/+2.0%.
+
+E with different helper limits, one order and its reverse. Means
+in ms for 50, 128, 1,024, 4,098 and 15,480 files respectively.
+
+| Helpers | 50 | 128 | 1,024 | 4,098 | 15,480 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 7.00 | 10.61 | 69.33 | 250.29 | 949.96 |
+| 12 | 6.65 | 10.01 | 63.38 | 237.45 | 936.70 |
+| 16 | 7.08 | 10.13 | 67.79 | 253.16 | 920.52 |
+| 24 | 6.19 | 9.94 | 65.97 | 232.68 | 846.37 |
+| 32 | 10.49 | 22.17 | 171.05 | 657.00 | 1052.72 |
+| 48 | 6.30 | 9.04 | 56.32 | 200.41 | 784.13 |
+| 64 | 6.13 | 7.84 | 46.05 | 173.90 | 675.35 |
+| 96 | 5.95 | 7.52 | 43.45 | 157.48 | 597.97 |
+| 127 | 6.09 | 8.24 | 43.83 | 141.51 | 535.33 |
+
+The first 32-helper run took 1,069 ms at 4,098, the second 245.
+F removes the separate thread limit (−41 lines in disk, +1 in
+telemetry). Up to 127 helpers plus caller, more transient stacks
+and scheduling. In a separate build injected creation failure at
+zero or three helpers on tmpfs. All 2/50/128/129/4,098/15,480
+cases durable with expected sync counts. Without injection NVMe
+started 1/34/88/89/127/127 helpers. Process high water 14,276 KiB
+at the last point.
+
+With 96 KiB full chunks, ABBA then BAAB, SSD median ms old→F
+for 50/128/1,024/4,098 files were 8.72→8.29, 12.9→14.0,
+83.4→71.5, 312.5→239.5. At 15,480 files (1.52 GB) repeated both
+orders once in isolation. In order, eight samples each in ms.
+
+- Old 1,187/1,199/1,183/1,195/1,139/1,188/1,183/2,075.
+- F 907/9,155/883/885/889/889/4,552/910.
+
+Median 1,188→898 (−24%), sync 527→267. Mean 1,294→2,384
+(+84%), worst case 2,075→9,155. During the 4,552 ms write,
+one-second NVMe write/flush await reached 379/261 ms. No device
+samples on the 9,155 ms write. No claim of lower tail latency.
+
+**Compressed rows**
+
+Two frequently reused n-gram rows mapping to the same slot kept
+evicting one another. Use pairs of slots and replace the least
+recently used. Same 128 MiB row budget, one tag per row and one
+try-lock per pair. Readers can still skip busy sets. Net +15
+runtime lines across the table and its header. On the sparse BF16
+fixture the old mapping failed the five sequential accesses
+A B A C A with three colliding rows. Now two hits, three reads
+with the right values. Also checked concurrent gathers and the
+native table.
+
+**Serving on gfx1151**
+
+Release `133d2687` vs `5394f0c8`, same pinned build and histories
+as above. 88/88 PR checks. Ten repetitions of disk publication
+and n-gram gathers. Address, undefined and leak checks passed on
+six GCC 16.2 cache and scheduler tests and Clang 22 HTTP, n-gram
+and native tests. Format passed on 1,223 files. Same 86 code
+objects and 6,829 kernel symbols as `e1918a6e`.
+
+Held publication, fng MTP, single slot. Of 55,125 tokens, waiter
+reused 55,104, immediate retry and disk restart all 55,125. Same
+completion as cold. TTFT/wall in ms 178/570, 41/420, 325/864 vs
+33,291/33,810 cold.
+
+q4 13/13. MTP 1,546/2,435 drafts. Batch, long and concurrency
+24.74/17.43/54.56→24.94/17.43/55.21 s. Mean concurrency TTFT
+1,762→1,753 ms, server wall 1,856→1,850. Identical TTFT
+2,075→1,863, long tasks 3,422→3,506, slowest peer 4,241→4,392.
+Two captures cost 6→103/111 ms, cold probe 212→277 TTFT.
+All 59 timed long and concurrency outputs matched. Same 24,684
+rewind with three left, TTFT 75.1, restore 26.5. Eight short
+word differences. Literal 2/8 and 5/28 as before. Grouped matches
+to serial text and stop 18→22 of 28.
+
+Q4 cancellation hits 184/536/568 at 61/81/77 ms and restart
+184/564/560 at 94/29/117. Two later retries 7→47/48 ms.
+On slot one we had just captured 596/620 for edits. Spacing
+declined an extra 92/93 MB for 598/623. Previously slot four
+kept only the latter two. Replayed two and three tokens with the
+same outputs. Across the first process 136 publications, 10
+superseded. 41.34 s yielding, 16.55 transfer wait, 16.34 files,
+8.70 sync. Gather disk reads 23,884→22,819 across 147 requests,
+zero-read requests 22→58. Restart 2,448→2,296 reads.
+
+fng 12/12, MTP 392/502. Long context 128.38 s. Resume 98,480
+plus 27, 212→225 ms, then 61 on full reuse. Concurrency
+110.75→110.83 s, TTFT 3,665→3,687 and server wall
+3,833→3,861 ms. Same 152,474 prefilled and all 59 long and
+concurrency outputs. Of 1,436 phase comparisons, 94 timing
+flags, no output or coverage changes. Identical group again
+5,428 plus 3×8, worst TTFT 3,803 ms. Shared group 3,670.
+Long tasks 7,132→7,949. Leader 4,351→4,353. Three followers
+6,930/8,644/8,602→7,758/9,863/9,820. Same scheduled split.
+NVMe read/write await 0.14/0.79→49.16/37.18 ms. Short shared
+3,963→3,714, unrelated 8,421→8,073. History pair 272/251.
+
+Text, thinking and legacy hit 172/672/668 at 103/153/161 ms.
+Restart 186/709/711, all full, at 38/43/58. Immediate repeat
+of the thinking request 4→238 ms, all 709 already held, zero
+gather reads. The in-place restore took 238 ms. 104 publications,
+eight superseded, no staging, displacement or queue refusal. Five
+optional holds declined, three for space and two unqueued.
+Yield, transfer, files and sync 35.32/103.94/30.82/17.07 s.
+Gather reads 12,051→11,567 on 84 requests, zero reads 18→44.
+Restart 1,656 both.
+
+c03 12/12, MTP 363/503. Long context 158.45 s, second cold
+TTFT 76.32 vs installed 74.83–75.32 s, +1.3–2.0%. Resume and
+repeat 199/201 ms. Concurrency 129.94→129.28 s, mean TTFT
+4,375→4,302 ms, server wall 4,529→4,455. Matched all 59
+timed long and concurrency outputs. Identical 4,506→4,326,
+shared 4,400→4,368, unrelated 10,043→9,382, long group
+8,325→8,348. One long snapshot 7→567 ms. Of 57 flags in
+1,457 measurements, one TTFT, disk spacing 481→510 ms with
+restore 69→99. Text, thinking and legacy reuse 172/672/668 at
+100/142/148 ms, then 134/174/200. No staging, hold or queue
+refusal. 109 publications, six superseded, 43.27/65.30/25.70/7.55 s
+yield/transfer/files/sync. Gather reads 12,819→11,785 in 84,
+zero reads 16→20. Restart 2,272 both.
+
+q27 13/13, DFlash2 1,238/2,003. Same 49,448 and 156,530
+prefill tokens and 59 outputs. Structured 36.44→36.15 s,
+326/347 hits at 386/272 ms with 115/4 ms queue. Long
+91.18→91.08 s, resumed 324 then 12 ms. Concurrency
+287.47→287.12, mean TTFT 9,962→9,951 ms, server wall
+10,240→10,229. 22 flags out of 1,989. Three TTFT flags,
+schema annotations 461→556 (snapshot 11→105), text cancel
+72→116 and a later legacy retry 117→387 (711→677 cached,
+replayed 34). Text, thinking and legacy reused 173/677/677
+at 301/389/389, after restart 186/672/670 at 71/271/288.
+161 publications, five superseded, five optional holds declined,
+no staging refusal. Yield/transfer/files/sync 71.40/0.24/25.14/3.10 s.
+
+Original q4 four slots, 12/12. MTP 1,505/2,282. Text, thinking
+and legacy hit 184/536/568 at 60/97/77 ms. Restart 184/532/560
+at 93/107/117 vs 93/28/43. Slot assignments let later prompt
+ends retire 564 and 600 this time, replayed 32/40 tokens.
+Disk spacing 164→509 ms. Across 1,659 phases, 116 flags. Eight
+short word outputs changed, literal counts unchanged, grouped
+matches to serial 18→20. First-process gather reads
+16,352→16,391 with zero-read requests 19→36. Restart reads
+2,352→2,448. On a fresh process q4 tool streaming 18 checks,
+19.03 s. Chat, Responses and Messages all called directly on
+low effort. MTP 1,718/2,476.
+
+For fng and c03 each, both solo and eight-way MTP 8/8 correct,
+same text for each corresponding request. Eight-way fng prefilled
+zero, c03 7/39/40/35/94/43/43/96. No inference about wider batches.
+Pi 1.5.0, Node 24.22.2, harness `cebd3047c222`. Retained all
+eight sessions. All passed, 23 requests, 17 tool results paired
+by ID. Verified the intended failed slug assertion followed by an
+edit and successful rerun, and the literal framing fixture written,
+read back and tested.
+
+**Identical short request histories**
+
+Frozen bodies, 48 calls per binary per model, every other call
+an immediate retry. First pair old then new on fng, opposite on
+c03. Second pair reversed. Installed `105bf1dd` controls from the
+same two frozen histories above. Same body hashes and prompt token
+counts throughout. All retries matched their own first answer.
+
+First fng pass showed 1,620→3,542 ms TTFT at request 6, 395→977
+at 16. Drive read/write await (three-second samples near completion)
+0.25/0.37→4.41/14.45 ms and 0.66/0.23→1.20/31.99. At 6 the new
+binary read 26,149 rows vs 26,294. With order reversed the same
+26,149 reads took 1,625 ms TTFT, await 0.23/0.52. First c03 pass
+at 26 went 135→789, 1.68/0.31→58.47/59.69. These samples cover
+other I/O too.
+
+First/reverse, `5394f0c8`→`133d2687` mean TTFT ms, total
+seconds, decode tok/s and prefill tok/s.
+
+| History | TTFT | Total | Decode | Prefill |
+|---|---:|---:|---:|---:|
+| fng 1 | 223.6→272.1 | 57.29→61.22 | 53.29→51.48 | 779→663 |
+| fng 2 | 233.7→230.9 | 58.51→57.97 | 52.34→52.88 | 773→780 |
+| c03 1 | 317.7→320.5 | 60.43→58.75 | 53.21→55.50 | 617→575 |
+| c03 2 | 301.8→313.7 | 58.74→59.12 | 54.29→54.63 | 612→613 |
+
+fng, both pairs. TTFT/wall/post-first flags 5/14/14, only
+one repeated, TTFT at 20, same 23 prefilled, 96 generated,
+136/137→169/241 ms with 1,630→1,610 disk rows. Of 96 texts
+94 matched. In the reverse pair (0,7) and its retry both said
+that the given excerpt did not specify two arena limits. Checked
+the first 9,000 characters of the source. Disk restore used
+2,696→2,617, prefill 119→198, generated 12→14. Total prefilled
+15,675→15,754, generated 4,920→4,924, row reads 197,581→196,634.
+
+Installed → candidate fng across both orders. 56/96 texts equal,
+retry memory hits 34→48, mean retry 68.53→35.77 ms. Mean first
+attempt 407.78→467.22. All calls median TTFT 128.36→119.56,
+mean 238.16→251.50, wall 1,237.14→1,241.56. Prefilled
+15,338→15,754 at 800.66→716.41 tok/s, generated
+5,032→4,924 at 53.17→52.17. Six TTFT and six wall flags
+repeated, including (1,2) and (2,3) as above. Retain the SSD
+outliers in all summaries.
+
+c03, both pairs. Flags 8/12/11, none repeated. Same 96 texts,
+17,040 prefilled and 4,780 generated, row reads 201,228→199,172.
+Installed → candidate. 68/96 texts equal. Retry memory hits
+35→46/48. TTFT first attempt 508.36→490.07 ms, retry
+184.04→144.17, overall mean 346.20→317.12 and median
+181.10→136.48. Mean wall 1,331.40→1,227.78. Prefilled
+17,440→17,040 at 582.91→593.27 tok/s, generated 4,752→4,780 at
+50.51→55.06. Four TTFT and nine wall flags repeated, including
+(2,1) at 140/143→379/627.
+
+**Decision**
+
+Keep both changes. Fewer row reads in all three full n-gram
+histories, faster median large publication, one fewer line overall
+across the six code and test files. No extra publication worker.
+Against `5394f0c8` accept +2.9% fng mean wall on the frozen short
+trace and +2.4% mean c03 TTFT. fng mean TTFT +10.0%, median
++0.4%, p95 1,578→1,573. Mean driven by non-repeating storage
+stalls. CPU publication tails and individual slower requests above
+remain a risk.
+
+Against installed `105bf1dd` take −47.8/−21.7% average retry
+TTFT on fng/c03 and −19.6/−27.0–29.0% concurrency suite time
+with the same 102 concurrency outputs. Accept short fng decode
+−1.9%, prefill −10.5%, first-attempt TTFT +14.6%, overall mean
+TTFT +5.6% and wall +0.4% with those stalls included. c03 wall
+−7.8% and decode +9.0%. No numerical or harness threshold changes.

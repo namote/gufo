@@ -34,9 +34,8 @@ struct DiskAvailability {
 };
 }  // namespace detail
 namespace {
-// New payloads are synchronized in batches by concurrent threads.
-constexpr std::size_t kPayloadSyncBatch = 128;
-constexpr std::size_t kPayloadSyncThreads = 32;
+// One open payload per participant, including the publishing thread.
+constexpr std::size_t kPayloadSyncFiles = 128;
 template<class F>
 struct Finally {
   F action;
@@ -247,64 +246,61 @@ private:
                           const std::error_code& ec) {
   throw std::runtime_error(message + ": " + ec.message());
 }
-// Synchronizes files on helper threads; Wait() helps finish them. File
-// systems commit concurrent synchronizations together, while one at a time
-// each small file waits for its own commit (upstream #1180).
-class ConcurrentSync {
-public:
-  ConcurrentSync(std::span<const platform::PlatformFile> files,
-                 std::size_t threads)
-      : files_(files), begin_(std::chrono::steady_clock::now()) {
-    // The caller works too, so one file needs no helper.
-    threads = std::min(threads, files.empty() ? 0 : files.size() - 1);
-    workers_.reserve(threads);
-    for (std::size_t i = 0; i < threads; ++i) {
-      try {
-        workers_.emplace_back([this] { Work(); });
-      } catch (const std::system_error&) {
-        break;  // Wait() completes the remaining files.
-      }
-    }
-  }
-  ConcurrentSync(const ConcurrentSync&) = delete;
-  ConcurrentSync& operator=(const ConcurrentSync&) = delete;
-  ~ConcurrentSync() { Stop(); }
-  // Returns the first failure once every file has been attempted.
-  std::error_code Wait() {
-    Work();
-    Stop();
-    return failure_;
-  }
-  [[nodiscard]] std::size_t Files() const { return files_.size(); }
-  [[nodiscard]] std::uint64_t ElapsedNs() const {
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(end_ - begin_)
-            .count());
-  }
-
-private:
-  void Work() {
-    for (std::size_t i; (i = next_.fetch_add(1)) < files_.size();) {
-      std::error_code ec;
-      if (!platform::SyncFile(files_[i], ec)) {
-        std::lock_guard guard(failure_mutex_);
-        if (!failure_)
-          failure_ = ec ? ec : std::make_error_code(std::errc::io_error);
-      }
-    }
-  }
-  void Stop() {
-    // Joining also orders the workers' failure writes before Wait() reads.
-    workers_.clear();
-    end_ = std::chrono::steady_clock::now();
-  }
-  std::span<const platform::PlatformFile> files_;
-  std::chrono::steady_clock::time_point begin_, end_;
-  std::atomic<std::size_t> next_{};
-  std::mutex failure_mutex_;
-  std::error_code failure_;
-  std::vector<std::jthread> workers_;
+struct NewPayload {
+  const platform::Directory* directory;
+  std::string name;
 };
+// Concurrent syncs can share one filesystem commit. Each worker opens a
+// single file at a time and takes another as soon as its sync finishes.
+void SyncPayloads(const platform::Directory& temporary,
+                  std::span<const NewPayload> files,
+                  DiskPublicationStats& stats) {
+  if (files.empty())
+    return;
+  CostTimer timer(stats.fsync_ns);
+  std::atomic<std::size_t> next{};
+  std::mutex error_mutex;
+  std::error_code failure;
+  const char* operation{};
+  std::size_t unopened{};
+  const auto work = [&] {
+    for (std::size_t i; (i = next.fetch_add(1)) < files.size();) {
+      std::error_code ec;
+      Fd fd(platform::OpenAt(temporary, files[i].name,
+                             platform::FileMode::kWriteExisting, ec));
+      const bool opened = platform::FileValid(fd.Get());
+      if (opened && platform::SyncFile(fd.Get(), ec)) {
+        DropCleanPages(fd.Get(), 0, 0);
+        continue;
+      }
+      std::lock_guard guard(error_mutex);
+      unopened += !opened;
+      if (!failure) {
+        failure = ec ? ec : std::make_error_code(std::errc::io_error);
+        operation = opened ? "sync cache file" : "reopen temporary cache file";
+      }
+    }
+  };
+  // The caller works too. Earlier helpers can claim the entire queue
+  // while we start them on a filesystem with cheap syncs.
+  const auto threads = std::min(kPayloadSyncFiles, files.size()) - 1;
+  std::vector<std::jthread> workers;
+  workers.reserve(threads);
+  for (std::size_t i = 0; i < threads; ++i) {
+    if (next.load(std::memory_order_relaxed) >= files.size() - 1)
+      break;
+    try {
+      workers.emplace_back(work);
+    } catch (const std::system_error&) {
+      break;
+    }
+  }
+  work();
+  workers.clear();
+  stats.fsync_calls += files.size() - unopened;
+  if (failure)
+    IoError(operation, failure);
+}
 void SyncDirectoryFd(const platform::Directory& directory) {
   std::error_code ec;
   if (!platform::SyncDirectory(directory, ec))
@@ -1426,7 +1422,7 @@ struct DiskStore::Impl {
       // caller may release them (a slot held for this write) before the
       // durability tail of one sync per payload, which can take far longer
       // than the reads.
-      std::vector<std::pair<const platform::Directory*, std::string>> created;
+      std::vector<NewPayload> created;
       created.reserve(dependencies.size());
       // Written payloads whose write-back is started but not yet waited for.
       // Past write_back_limit, the oldest are waited for and dropped (no
@@ -1544,50 +1540,13 @@ struct DiskStore::Impl {
             ec != std::errc::not_supported)
           IoError("sync cache filesystem", ec);
       }
-      // Each payload is renamed into place only after its own sync. A batch
-      // of payloads syncs concurrently (bounding the open descriptors).
-      std::vector<Fd> batch;
-      std::vector<platform::PlatformFile> batch_files;
-      batch.reserve(std::min(created.size(), kPayloadSyncBatch));
-      batch_files.reserve(batch.capacity());
-      for (std::size_t first = 0; first < created.size();
-           first += kPayloadSyncBatch) {
-        const auto last = std::min(created.size(), first + kPayloadSyncBatch);
-        batch.clear();
-        batch_files.clear();
-        for (auto i = first; i < last; ++i) {
-          std::error_code ec;
-          platform::PlatformFile descriptor;
-          {
-            CostTimer timer(publication_stats.filesystem_ns);
-            descriptor =
-                platform::OpenAt(temporary, created[i].second,
-                                 platform::FileMode::kWriteExisting, ec);
-          }
-          batch.emplace_back(descriptor);
-          if (!platform::FileValid(batch.back().Get()))
-            IoError("reopen temporary cache file", ec);
-          batch_files.push_back(batch.back().Get());
-        }
-        {
-          ConcurrentSync sync(batch_files, kPayloadSyncThreads);
-          const auto failure = sync.Wait();
-          publication_stats.fsync_calls += sync.Files();
-          publication_stats.fsync_ns += sync.ElapsedNs();
-          if (failure)
-            IoError("sync cache file/directory", failure);
-        }
-        for (auto i = first; i < last; ++i) {
-          {
-            // The payload is durable; drop its clean pages so multi-GB
-            // snapshots don't accumulate in the page cache.
-            CostTimer timer(publication_stats.filesystem_ns);
-            DropCleanPages(batch[i - first].Get(), 0, 0);
-          }
-          DISK_STEP(kPayloadSynced);
-          Rename(*created[i].first, created[i].second);
-          DISK_STEP(kPayloadRenamed);
-        }
+      // All descriptors are closed and every sync succeeded before the
+      // first rename. Only this writer changes the directory entries.
+      SyncPayloads(temporary, created, publication_stats);
+      for (const auto& payload : created) {
+        DISK_STEP(kPayloadSynced);
+        Rename(*payload.directory, payload.name);
+        DISK_STEP(kPayloadRenamed);
       }
       Sync(temporary);
       DISK_STEP(kTemporaryDirectorySynced);
