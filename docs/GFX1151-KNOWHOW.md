@@ -12472,3 +12472,28 @@ official thinking sampling. Preflight OK; single runs, direction only.
   English word. Consistent with the adapter's lowercase-English damping
   (-1.8 logits); no doubled punctuation in the 16-prompt set (0 in both
   arms; English words 38 with the adapter vs 49 without).
+
+### 2026-12-13 — Korean LoRA v1.2 vs v3.2 vs v1.2 at scale 0.7
+
+Same server config as above (no disk cache), adapters `v12` (LPFchan
+multilingual fix `2142e223`, rank 24) and `v32` (`b34eb577`, rank 37,
+sha256 b126f7b3 matches the card). 32 Korean prompts (16 everyday, 16 IT),
+`reasoning_effort none`, 600 tokens, greedy + two seeds at temperature 1.0
+(top-p 0.95, top-k 20): 96 answers per arm. `build/prodcheck-20261213/`
+(`cmp.py`, `score.py`, `cmpout/cmp.json`).
+
+| arm | Han chars (answers) | other scripts | doubled punctuation | Hangul+lowercase splices* | repetition loops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| none | 366 (61) | 28 | 0 | 92 | 1 (`Rule>rule>...`) |
+| v1.2 | 9 (5) | 2 | 1 | 39 | 0 |
+| v1.2 x0.7 | 29 (11) | 4 | 0 | 57 | 0 |
+| v3.2 | 9 (5) | 0 | 0 | 42 | 1 (`/train/train...`) |
+
+*Regex count, includes legitimate `Qwen입니다`. Remaining Han with an
+adapter is mostly glosses (`금리(利率)`, `차(茶)`); one real leak
+(`생각해看`) in v3.2 and x0.7. The v3.2 loop starts with `/weather`: the
+card closes ` `, `_`, `.` prefixes, not `/`. Self-introduction: v1.2 keeps
+"코드 작성,,long-context"; x0.7 and v3.2 are clean. Every difference
+between v1.2 and v3.2 is a single answer. Kept: v1.2 at scale 1 (scale 0.7
+triples Han; v3.2 trades one cosmetic glitch for a loop, which with
+`--max-tokens -1` runs to the context limit).
