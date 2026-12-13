@@ -41,7 +41,8 @@ bool ParseOpenAiResponseMessage(const json::Value& item,
                                 std::string* error);
 /// The request's `lora` member (adapt::ParseLoraChoices): each name must
 /// be a loaded adapter (TextGenerationBackend::lora_adapters); 400
-/// `invalid_lora` otherwise.
+/// `invalid_lora` otherwise. Absent or null selects the backend's
+/// default_lora; an empty array selects none.
 std::optional<HttpResponse> ParseLoraControl(
     const json::Value& body, const TextGenerationBackend& backend,
     ChatRequest* chat);

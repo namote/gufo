@@ -54,6 +54,8 @@ struct TextModelSpec {
   std::optional<cli::RecurrentStateType> recurrent_state;
   std::map<std::string, std::string> model_options;
   std::vector<adapt::LoraSpec> lora;
+  /// Loaded adapters (`--default-lora`) a request without 'lora' stacks.
+  std::vector<adapt::LoraChoice> default_lora;
   bool profile_updates{};
   bool cpu{};
   bool standalone{};

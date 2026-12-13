@@ -86,6 +86,7 @@ struct InferenceBackend::Impl {
     /// load_logit_bias_profiles); null where its samplers ignore them.
     std::shared_ptr<const sampling::LogitBiasCatalog> logit_bias;
     ReasoningOptions reasoning_defaults;
+    std::vector<adapt::LoraChoice> default_lora;
     std::string model_path;
     std::string build_info;
 
@@ -274,6 +275,14 @@ bool InferenceBackend::load(const TextModelBuilder& build,
     auto state = std::make_shared<Impl::State>();
     if (!build(spec, *state, error))
       return false;
+    for (const auto& choice : spec.default_lora)
+      if (!state->loras ||
+          state->loras->Find(choice.name) == state->loras->adapters().size()) {
+        SetError(error, "--default-lora " + choice.name +
+                            " is not an adapter loaded by --lora");
+        return false;
+      }
+    state->default_lora = spec.default_lora;
     auto runner = std::move(state->runner);
     state->max_context = runner->Descriptor().max_context;
     state->model_id = runner->Descriptor().model_id;
@@ -347,6 +356,15 @@ bool InferenceBackend::device_lost() const {
   return state != nullptr && state->scheduler->device_lost();
 #else
   return false;
+#endif
+}
+
+std::vector<adapt::LoraChoice> InferenceBackend::default_lora() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state ? state->default_lora : std::vector<adapt::LoraChoice>{};
+#else
+  return {};
 #endif
 }
 

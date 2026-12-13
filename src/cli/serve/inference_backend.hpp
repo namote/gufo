@@ -53,6 +53,7 @@ public:
   [[nodiscard]] std::vector<AbliterationInfo> abliteration_profiles()
       const override;
   [[nodiscard]] std::vector<std::string> lora_adapters() const override;
+  [[nodiscard]] std::vector<adapt::LoraChoice> default_lora() const override;
   [[nodiscard]] bool supports_han_scale() const override;
   [[nodiscard]] bool supports_typical_acceptance() const override;
   [[nodiscard]] std::shared_ptr<const sampling::LogitBiasCatalog>

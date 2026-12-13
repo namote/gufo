@@ -357,6 +357,11 @@ public:
   [[nodiscard]] virtual std::vector<std::string> lora_adapters() const {
     return {};
   }
+  /// The adapters (`--default-lora`) a request that does not set 'lora'
+  /// stacks, in order; empty without one.
+  [[nodiscard]] virtual std::vector<adapt::LoraChoice> default_lora() const {
+    return {};
+  }
   /// The loaded abliteration profiles (`--abliteration-profiles`), in file
   /// name order; empty without one or on a backend that cannot apply them.
   [[nodiscard]] virtual std::vector<AbliterationInfo> abliteration_profiles()

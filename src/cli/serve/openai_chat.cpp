@@ -3576,8 +3576,10 @@ std::optional<HttpResponse> ParseLoraControl(
     const json::Value& body, const TextGenerationBackend& backend,
     ChatRequest* chat) {
   const auto* value = body.find("lora");
-  if (!value || value->is_null())
+  if (!value || value->is_null()) {
+    chat->lora = backend.default_lora();
     return {};
+  }
   const auto invalid = [](const std::string& reason) {
     return Error(400, "Bad Request", reason, "invalid_lora");
   };

@@ -1085,7 +1085,7 @@ void TestLlamaSlotsAndMetrics() {
 // The request's `lora` member on every chat dialect: loaded names with
 // optional scales reach the backend in order; an unknown name, a bad scale
 // or a backend without adapters is a 400 before generation. /props lists
-// the adapters.
+// the adapters. A request without 'lora' stacks the backend's default.
 void TestLoraRequests() {
   RunningServer server;
   server.backend->SetOutput("ok");
@@ -1136,6 +1136,34 @@ void TestLoraRequests() {
     ExpectStatus(response, 400);
     assert(response.find("invalid_lora") != std::string::npos);
   }
+  // --default-lora: a request without 'lora' (or with null) stacks the
+  // default; an explicit choice replaces it and [] selects none.
+  server.backend->default_loras = {{"fix", std::nullopt}};
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"model":"test",)" + messages + "}"),
+               200);
+  {
+    const auto& lora = server.backend->LastCall().chat.lora;
+    assert(lora.size() == 1 && lora[0].name == "fix" && !lora[0].scale);
+  }
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages + R"(,"lora":null})"),
+      200);
+  assert(server.backend->LastCall().chat.lora.size() == 1);
+  ExpectStatus(server.Post("/v1/responses", R"({"model":"test","input":"hi"})"),
+               200);
+  assert(server.backend->LastCall().chat.lora.size() == 1);
+  ExpectStatus(
+      server.Post("/v1/chat/completions",
+                  R"({"model":"test",)" + messages + R"(,"lora":"style"})"),
+      200);
+  assert(server.backend->LastCall().chat.lora.front().name == "style" &&
+         server.backend->LastCall().chat.lora.size() == 1);
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"model":"test",)" + messages + R"(,"lora":[]})"),
+               200);
+  assert(server.backend->LastCall().chat.lora.empty());
 }
 
 void TestResponsesTurnBlocks() {

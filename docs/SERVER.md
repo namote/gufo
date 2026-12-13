@@ -465,6 +465,19 @@ The server uses compiled model-specific formatters and validates recognized
 artifact template hashes during model loading. It does not accept custom Jinja
 or claim to enforce a reasoning-token budget.
 
+### LoRA adapters
+
+`--lora NAME=PATH[:SCALE]` (repeatable) loads a llama.cpp GGUF LoRA or a PEFT
+adapter directory under NAME; SCALE (default 1) is its default scale. A chat
+request (Chat Completions, Responses, Messages) stacks loaded adapters with
+`"lora"`: a name, `{"name", "scale"}`, or an array of either, in order.
+`--default-lora NAME` (repeatable, in order) names the adapters a chat
+request without `"lora"` (or with `null`) stacks; an explicit choice replaces
+them and `"lora": []` selects none. Raw-prompt endpoints (`/completion`,
+`/v1/completions`) run unadapted. Adapted and
+plain requests keep separate cache entries. `/props` lists the loaded names
+in `lora`; an unknown name is `invalid_lora` (400).
+
 ### Runtime abliteration
 
 Qwen3.8-27B and Qwen3.8-Flash-Next support an optional runtime projection.

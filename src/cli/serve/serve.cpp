@@ -562,6 +562,25 @@ struct TextServeOptions : TextDraftOptions<std::size_t> {
     RegisterKvCacheTypeOption(parser, &spec.kv_cache_type, "Model");
     RegisterRecurrentStateOption(parser, &spec.recurrent_state, "Model");
     RegisterLoraOption(parser, &spec.lora, "Model");
+    parser.AddCustomOption(
+        "", "--default-lora", "NAME",
+        "Stack a --lora adapter on requests that do not set 'lora' "
+        "(repeatable, in order; 'lora': [] selects none)",
+        "Model",
+        [this](std::string_view, std::string_view value, std::string* error) {
+          if (!adapt::ValidLoraName(value)) {
+            *error = "--default-lora expects an adapter name, got '" +
+                     std::string(value) + "'";
+            return false;
+          }
+          for (const auto& choice : spec.default_lora)
+            if (choice.name == value) {
+              *error = "--default-lora " + std::string(value) + " repeated";
+              return false;
+            }
+          spec.default_lora.push_back({std::string(value), std::nullopt});
+          return true;
+        });
     RegisterModelOptions(parser, spec.model_options);
     RegisterMaxTokens(
         parser, max_tokens, "Sampling Defaults",
@@ -1246,6 +1265,14 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: sampling and scheduling limits are invalid\n";
       return 2;
     }
+    for (const auto& choice : opt.spec.default_lora)
+      if (std::ranges::none_of(opt.spec.lora, [&](const auto& lora) {
+            return lora.name == choice.name;
+          })) {
+        std::cerr << "Error: --default-lora " << choice.name
+                  << " is not an adapter loaded by --lora\n";
+        return 2;
+      }
     if (opt.draft_tokens == 0 || opt.min_draft_tokens == 0 ||
         opt.min_draft_tokens > opt.draft_tokens ||
         opt.draft_tokens > std::numeric_limits<std::uint32_t>::max()) {
