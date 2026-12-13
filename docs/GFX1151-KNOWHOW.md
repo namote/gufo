@@ -12464,8 +12464,10 @@ official thinking sampling. Preflight OK; single runs, direction only.
   line with the recorded head-LoRA MTP cost (-3.0 %).
 - Needle at 50 % depth in 960,401 tokens (repository docs and sources ran
   out before 1.03M): correct (`blue-whale-4729`), prefill 1378 tok/s
-  (697 s). Decode over 8 tokens is not a measurement. No errors, warnings,
-  refusals or displacement in the log; the next request ran normally.
+  (697 s). The next request ran normally. Eight decode tokens give no useful
+  rate. A log review found three `persistence_incomplete` events with
+  `invalid cache v2 manifest`, including the 960,401-token prompt end
+  (127,644 pieces). This run did not check reuse after a restart.
 - Adapter artifact seen once: "코드 작성,,long-context 처리" for a
   self-introduction prompt, identical on a fresh server (`run-e.txt`), so
   not state left by the 1M request. Without the adapter the sentence has no
@@ -12522,3 +12524,37 @@ alpha 1 (`kolora/make.py`, read back bit for bit), 0.5 MB each. Same
   It gives up the other languages' ranks (Japanese, Chinese, Thai ... answers
   are unprotected). Differences are a few answers each.
 - Files: `models/llm/lora/qwen4-35b-a3b-ko-only-r1/`.
+
+### 2026-12-13 — Updated official Qwen4 MTP (unsloth, December 7) on Q4 and Q8
+
+`unsloth/Qwen4-35B-A3B-GGUF` republished the MTP layer on 2026-12-07 (their
+llama.cpp B200 numbers: mean accepted length 2.51 -> 3.07 at 3 drafts). Our
+UD-Q4_K_XL and UD-Q8_K_XL main files are the earlier release (sha256
+c70ce391 / fd55f4db vs the current df7f699d / 30782cc4), so their built-in
+MTP is the old one. The new standalone `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`
+(sha256 09ee7bbe, `models/.../MTP-20261207/`) is passed with `--mtp-model`;
+the main files are unchanged. Candidate `ccc4e3440`, production config
+(1M, 4 sessions, k8v8, ko-only LoRA default, draft 7; Q8 pool 32 GiB),
+preflight before every server, `build/prodcheck-20261213/mtp/`. Eight
+prompts (Korean, English, code), 384 tokens, `reasoning_effort none`;
+C4 = four concurrent requests, one round.
+
+| | C1 greedy tok/s | accepted / round | C1 temperature 1.0 tok/s | accepted / round | C4 greedy agg | C4 t1.0 agg |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4 old MTP (built in) | 95.77 / 95.71 | 1.40 | 83.06 / 83.06 | 0.91 | 137.3 / 137.4 | 124.2 / 130.2 |
+| Q4 new MTP | 108.49 / 108.67 (+13.4 %) | 2.27 | 84.91 / 84.93 (+2.2 %) | 1.04 | 141.1 / 141.5 (+2.9 %) | 140.0 / 129.3 |
+| Q8 old MTP (Q8_0 file) | 60.90 | 1.36 | 54.84 | 0.92 | 91.3 | 87.7 |
+| Q8 new MTP | 68.59 (+12.6 %) | 2.13 | 53.47 (-2.5 %) | 1.05 | 95.9 | 87.8 |
+
+- Repeats agree within 0.2 % for C1; C4 at temperature 1.0 varies by
+  about 8 % between rounds (one round each, noise).
+- Kept: the new MTP file for Q4 (net gain, no loss). For Q8 the sampled C1
+  is -2.5 % on one run (acceptance 0.789 -> 0.734), within what one
+  sampled run can show; greedy +12.6 %.
+- Under temperature 1.0 the scheduler proposes about 1.1-1.7 drafts per
+  round (`draft_proposed/draft_rounds` per request) against 3-5 greedy, so
+  the new head's gain on drafts 2-3 is mostly unused when sampling. Open:
+  the sampled draft-length policy (`mtp_costs.hpp` is the Flash-Next table).
+- Q8 decodes at 63-64 % of Q4 (greedy 68.6 vs 108.6, sampled 53.5 vs 84.9).
+  Device used after load: Q4 (48 GiB pool) 80,356 MiB, Q8 (32 GiB pool)
+  76,143 MiB. No warnings or errors in any log.
