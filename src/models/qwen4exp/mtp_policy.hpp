@@ -65,10 +65,11 @@ struct MtpCycleSample {
 /// The cost-table cell a finished cycle measures, or nothing; the caller
 /// then skips the cycle (MtpCycleCosts::SkipCycle), so the next one is a
 /// transition. A cycle measures a cell only when every lane completed with
-/// MTP and no copies, and either ran the planned width or, unplanned, the
-/// same width and verification kind. `others_resident`: other sessions step
-/// between this one's cycles (a lone step beside residents, a retried batch
-/// member), so its catch-up may belong to another chain.
+/// MTP and no copies, and all ran the same width: the planned one when
+/// planned (a chain stopped early at a stop token verifies fewer rows), or,
+/// unplanned, with one verification kind. `others_resident`: other sessions
+/// step between this one's cycles (a lone step beside residents, a retried
+/// or split batch group), so its catch-up may belong to another chain.
 [[nodiscard]] inline std::optional<MtpCycleSample> MtpCycleMeasures(
     std::span<const MtpCycleLane> lanes, std::optional<std::uint32_t> planned,
     bool others_resident) noexcept {
@@ -76,8 +77,8 @@ struct MtpCycleSample {
     return std::nullopt;
   for (const auto& lane : lanes)
     if (!lane.completed || !lane.mtp || lane.lookup != 0 ||
-        (!planned && (lane.drafts != lanes.front().drafts ||
-                      lane.kind != lanes.front().kind)))
+        lane.drafts != (planned ? *planned : lanes.front().drafts) ||
+        (!planned && lane.kind != lanes.front().kind))
       return std::nullopt;
   if (planned)
     return MtpCycleSample{*planned, MtpCycleKind::kGreedy};

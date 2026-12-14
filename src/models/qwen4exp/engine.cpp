@@ -3483,8 +3483,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                         : 0U,
           .kind = p.pricing.kind};
     }
-    if (const auto sample = MtpCycleMeasures(
-            std::span(lanes).first(requests.size()), batch_drafts, false)) {
+    if (const auto sample =
+            MtpCycleMeasures(std::span(lanes).first(requests.size()),
+                             batch_drafts, residents > requests.size())) {
       cycle_costs.Observe(requests.size(), batch_context, sample->drafts,
                           std::chrono::duration<float, std::milli>(
                               std::chrono::steady_clock::now() - cycle_start)

@@ -317,8 +317,10 @@ void CheckSeededWidthsIgnoreTimings() {
         for (unsigned i = 0; i < 3; ++i)
           slow.Observe(occupancy, 0, width, width ? 1000.0F * width : 10.0F,
                        kind);
+  // `unmeasured` prices exactly like `unseeded` without the measurements;
+  // each follows its own widths.
   qfn::MtpLengthController seeded(kCosts, 7, 4), table(kCosts, 7, 4),
-      unseeded(kCosts, 7, 4);
+      unseeded(kCosts, 7, 4), unmeasured(kCosts, 7, 4);
   bool unseeded_differs = false;
   for (unsigned cycle = 0; cycle < 64; ++cycle) {
     const auto occupancy = 1 + cycle % 4;
@@ -330,16 +332,26 @@ void CheckSeededWidthsIgnoreTimings() {
     const auto length = seeded.Choose(7, 0, ps);
     Require(length == table.Choose(7, 0, pt),
             "a seeded width depended on measured timings");
-    unseeded_differs |= unseeded.Choose(7, 0, pu) != length;
-    const auto accepted = length == 0 ? 0 : (cycle * 7) % (length + 1);
-    seeded.Observe(accepted, length, 0, ps);
-    table.Observe(accepted, length, 0, pt);
-    unseeded.Observe(accepted, length, 0, pu);
+    auto pm = pu;
+    pm.measured = nullptr;
+    const auto own = unseeded.Choose(7, 0, pu);
+    const auto plain = unmeasured.Choose(7, 0, pm);
+    unseeded_differs |= own != plain;
+    const auto accepted = [&](std::uint32_t width) {
+      return width == 0 ? 0 : (cycle * 7) % (width + 1);
+    };
+    seeded.Observe(accepted(length), length, 0, ps);
+    table.Observe(accepted(length), length, 0, pt);
+    unseeded.Observe(accepted(own), own, 0, pu);
+    unmeasured.Observe(accepted(plain), plain, 0, pm);
     if (length == 0) {
       seeded.ObserveArToken();
       table.ObserveArToken();
     }
-    unseeded.ObserveArToken();
+    if (own == 0)
+      unseeded.ObserveArToken();
+    if (plain == 0)
+      unmeasured.ObserveArToken();
     Require(seeded.State().retry_tokens == table.State().retry_tokens,
             "a seeded AR backoff depended on measured timings");
   }
@@ -381,7 +393,13 @@ void CheckCycleMeasurement() {
   lane = done;
   lane.kind = Kind::kSampledSubset;
   Require(!measures({done, lane}), "mixed verification kinds were measured");
-  const auto planned = measures({done, lane}, 5U);
+  Require(!measures({done, lane}, 5U),
+          "a planned cohort that verified fewer rows was measured");
+  auto full = done;
+  full.drafts = 5;
+  auto full_subset = lane;
+  full_subset.drafts = 5;
+  const auto planned = measures({full, full_subset}, 5U);
   Require(planned && planned->drafts == 5 && planned->kind == Kind::kGreedy,
           "a planned cohort did not measure its planned width");
   Require(!measures({}), "an empty cycle was measured");
