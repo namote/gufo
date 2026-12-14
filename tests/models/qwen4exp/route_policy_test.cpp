@@ -1386,10 +1386,10 @@ void CheckBatchPlans() {
             "batch launch execution");
     return calls;
   };
-  const auto moe = [&](bool serial, bool shared_q8, bool routed_q4,
+  const auto moe = [&](bool serial, bool shared_q8, bool routed_pair,
                        bool supplied, bool router_q8) {
     return trace(
-        route::BatchMoe(serial, shared_q8, routed_q4, supplied, router_q8));
+        route::BatchMoe(serial, shared_q8, routed_pair, supplied, router_q8));
   };
   Require(moe(true, false, false, false, false) == "L" &&
               moe(false, true, true, false, true) == "prkqGDs+" &&
@@ -1473,10 +1473,22 @@ static void CheckDenseAndCombine() {
               trace(stable[DensePrefill | DenseHalf].launches, dense_names) ==
                   Names{"plain_prefill"} &&
               trace(head[DenseBatch].launches, dense_names) ==
-                  Names{"pack_rows", "head_q6"} &&
+                  Names{"pack_batch", "head_q6"} &&
               trace(head[DenseBatch | DenseQ8].launches, dense_names) ==
                   Names{"head_q6"},
           "resident families");
+  // At most kDecodeRows rows run the head in decode pieces; a wider batch
+  // (DenseBatch) runs every row in one pass, so the head is read once.
+  Require(head[0].layout.pieces == DensePieces::kHead &&
+              head[DenseQ8].layout.pieces == DensePieces::kHead &&
+              head[DenseMatrix].layout.pieces == DensePieces::kHead &&
+              head[DenseBatch].layout.pieces == DensePieces::kPass &&
+              head[DenseBatch | DenseQ8].layout.pieces == DensePieces::kPass &&
+              head[DenseBatch | DenseMatrix | DenseQ8].layout.family ==
+                  DenseFamily::kHead &&
+              head[DenseBatch | DenseMatrix | DenseQ8].layout.pieces ==
+                  DensePieces::kPass,
+          "wide Q6_K head batch reads the head once per pass");
   Require(trace(head[DensePrefill | DenseWideHead].launches, dense_names) ==
                   Names{"tile", "head_q6_tiled"} &&
               trace(head[DenseWideHead | DenseTiled].launches, dense_names) ==
@@ -1607,6 +1619,21 @@ static void CheckMoeFormatCombinations() {
   constexpr moe::BankLayout q5{T::kQ5_K, 512, 2048, 64, true};
   constexpr moe::BankLayout shared{T::kQ8_0, 2048, 512, 1, true};
   constexpr moe::BankLayout native{{}, 512, 2048, 64, true};
+  constexpr moe::BankLayout q8{T::kQ8_0, 512, 2048, 64, true};
+  constexpr moe::BankLayout q6{T::kQ6_K, 512, 2048, 64, true};
+  auto partial = q5;
+  partial.cols = 2048 + 32;
+  // Wide decode passes read a bank once where the paired packed dot exists.
+  Require(moe::Supports(moe::kPackedPair, q4) &&
+              moe::Supports(moe::kPackedPair, q5) &&
+              !moe::Supports(moe::kPackedPair, q8) &&
+              !moe::Supports(moe::kPackedPair, q6) &&
+              !moe::Supports(moe::kPackedPair, native) &&
+              !moe::Supports(moe::kPackedPair, partial) &&
+              moe::PairedBank(q5, q5),
+          "packed paired routed formats");
+  // kTiledPair now selects only Executor::Moe's tiled pair_q4 route
+  // (executor_moe.cpp); the wide decode batch is gated by kPackedPair above.
   Require(moe::Supports(moe::kTiledPair, q4) &&
               !moe::Supports(moe::kTiledPair, q5) &&
               moe::Supports(moe::kGatedPair, q5, 8) &&

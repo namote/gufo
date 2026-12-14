@@ -381,7 +381,9 @@ inline auto BuildSharedGatePlan(SharedGateRoute r, bool terms,
   return BuildPlan(std::move(list), kernels);
 }
 
-// Wider independent decode rows retain vector projection arithmetic in slabs.
+// Wider independent decode rows. A paired routed bank (gate and up of one
+// format with a paired packed dot) is projected once over all rows, sorted by
+// expert; any other bank keeps the vector decode route per slab of rows.
 inline core::plan::LaunchList BatchMoe(bool serial, bool packed_shared,
                                        bool paired_routed, bool supplied,
                                        bool packed_router) {

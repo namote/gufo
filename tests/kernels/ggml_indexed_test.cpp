@@ -189,14 +189,46 @@ void Check(Type type) {
         }
     }
   };
+  // Formats with the multi-token paired packed dot (moe kPackedPair): the
+  // wide decode batch's routed gate/up over expert-sorted packed rows.
+  const bool paired = type == Type::kQ4_K || type == Type::kQ5_K;
+  // The batch's single destination receives SiLU(gate) * up of the same
+  // two products the paired launch writes separately.
+  const auto check_gated = [&] {
+    DeviceBuffer<float> gate(empty), up(empty), gated(empty);
+    if (!ggml::ProjectIndexed(type, dw.data(), dw.data(), packed.data(),
+                              gate.data(), up.data(), m, k, map,
+                              ggml::Input::kPackedQ8, nullptr) ||
+        !ggml::ProjectIndexed(type, dw.data(), dw.data(), packed.data(),
+                              gated.data(), nullptr, m, k, map,
+                              ggml::Input::kPackedQ8, nullptr))
+      throw std::runtime_error("gated indexed GGML rejected");
+    const auto a = gate.CopyToHost(), b = up.CopyToHost(),
+               y = gated.CopyToHost();
+    for (std::size_t i = 0; i < y.size(); ++i) {
+      if (a[i] == poison) {
+        if (y[i] != poison)
+          throw std::runtime_error("unassigned gated GGML output changed");
+        continue;
+      }
+      const double ref = double(a[i]) * b[i] / (1 + std::exp(-double(a[i])));
+      if (!std::isfinite(y[i]) ||
+          std::abs(y[i] - ref) > 1e-4 * std::abs(ref) + 1e-6)
+        throw std::runtime_error(std::string(gufo::core::ToString(type)) +
+                                 " gated GPU " + std::to_string(y[i]) +
+                                 " CPU " + std::to_string(ref));
+    }
+  };
   check(ggml::Input::kF32);
   check(ggml::Input::kPackedQ8);
   check(ggml::Input::kTiledQ8);
-  if (type == Type::kQ4_K)
+  if (paired) {
     check(ggml::Input::kPackedQ8, true);
+    check_gated();
+  }
   // Original IDs have a padded stride and are indexed by destination.
   // Offsets still own the result when an ID is missing or disagrees.
-  if (type == Type::kQ5_1 || type == Type::kQ8_0 || type == Type::kQ4_K) {
+  if (type == Type::kQ5_1 || type == Type::kQ8_0 || paired) {
     map.ids_stride = 2;
     std::vector<int> ids(pairs * map.ids_stride, -1);
     for (unsigned i = 0; i < entries; ++i)
@@ -207,7 +239,9 @@ void Check(Type type) {
     ids[dst[21] * map.ids_stride] = 0;
     DeviceBuffer<int> hints(ids);
     map.ids = hints.data();
-    check(ggml::Input::kPackedQ8, type == Type::kQ4_K);
+    check(ggml::Input::kPackedQ8, paired);
+    if (paired)
+      check_gated();
   }
 }
 // Routed F32 rows by expert id (the decode and verify down map): the row
@@ -261,9 +295,8 @@ void CheckRowStripe(Type type) {
 // The paired routed gate/up by expert id (two-row blocks) runs the banded
 // raster: 37 rows make 19 blocks, a band of 16 and a short band of 3. Every
 // row of both products must match the F32 dot of its Q8-exact input.
-void CheckBandedPair() {
+void CheckBandedPair(Type type) {
   constexpr unsigned used = 3, rows = 37, count = 4, pairs = count * used;
-  const auto type = Type::kQ4_K;
   const auto gate = Weights(type, k, experts * rows),
              up = Weights(type, k, experts * rows + 1);
   const auto bytes = quant::QuantizedRowBytes(type, k);
@@ -394,7 +427,8 @@ int main() {
     for (auto type : {Type::kQ8_0, Type::kQ4_K, Type::kQ5_K})
       CheckRowStripe(type);
     CheckStaged(Type::kQ5_1);
-    CheckBandedPair();
+    for (auto type : {Type::kQ4_K, Type::kQ5_K})
+      CheckBandedPair(type);
     for (auto type : {Type::kQ5_0, Type::kQ5_1, Type::kQ8_0, Type::kQ8_K,
                       Type::kQ4_K, Type::kQ5_K, Type::kQ6_K, Type::kQ3_K,
                       Type::kIQ4_NL, Type::kIQ4_XS, Type::kIQ3_S})

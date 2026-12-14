@@ -26,6 +26,7 @@ enum class FormatRole {
   kSharedTiled,
   kRouted,
   kTiledPair,
+  kPackedPair,
   kGatedPair,
   kDescriptor,
   kInject
@@ -46,6 +47,7 @@ inline constexpr FormatRole kHalfRouter = FormatRole::kHalfRouter,
                             kSharedTiled = FormatRole::kSharedTiled,
                             kRouted = FormatRole::kRouted,
                             kTiledPair = FormatRole::kTiledPair,
+                            kPackedPair = FormatRole::kPackedPair,
                             kGatedPair = FormatRole::kGatedPair,
                             kDescriptor = FormatRole::kDescriptor,
                             kInject = FormatRole::kInject;
@@ -58,6 +60,9 @@ constexpr bool AcceptFormat(FormatShape shape) {
     return shape.bank.cols % 32 == 0;
   if constexpr (Role == FormatRole::kGatedPair)
     return shape.used <= 32;
+  // Whole K-quant superblocks per row (ProjectIndexed rejects a partial one).
+  if constexpr (Role == FormatRole::kPackedPair)
+    return shape.bank.cols % 256 == 0;
   return true;
 }
 
@@ -75,6 +80,16 @@ inline constexpr FormatRegistry::Entry kMoeFormatEntries[]{
      &kSharedTiled},
     {{"moe", Ggml::kQ8_0, "routed_final"}, AcceptFormat<kRouted>, &kRouted},
     {{"moe", Ggml::kQ4_K, "tiled_pair"}, AcceptFormat<kTiledPair>, &kTiledPair},
+    // Expert-sorted gate/up over packed Q8_1 rows, one weight read shared by
+    // the tokens of an expert group: the formats with a multi-token paired
+    // packed dot (ggml PackedRows::Dots<2>, affine K-quants); a static_assert
+    // in ggml/projection.hip keeps this list equal to PackedRows::kAffine.
+    {{"moe", Ggml::kQ4_K, "packed_pair"},
+     AcceptFormat<kPackedPair>,
+     &kPackedPair},
+    {{"moe", Ggml::kQ5_K, "packed_pair"},
+     AcceptFormat<kPackedPair>,
+     &kPackedPair},
     {{"moe", Ggml::kQ4_K, "gated_pair"}, AcceptFormat<kGatedPair>, &kGatedPair},
     {{"moe", Ggml::kQ5_K, "gated_pair"}, AcceptFormat<kGatedPair>, &kGatedPair},
     {{"moe", Ggml::kQ8_0, "gated_pair"}, AcceptFormat<kGatedPair>, &kGatedPair},
