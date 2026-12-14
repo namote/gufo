@@ -110,6 +110,24 @@ inline constexpr std::uint32_t kDecodeRows = kRecurrentTileRows;
 /// site's additive mask.
 inline constexpr std::uint32_t kMaxAdditiveProfiles = 8;
 
+/// One session's rows of the completed decode batch (Executor::ForwardBatch)
+/// for Executor::ReadBatch.
+struct BatchReadback {
+  std::uint32_t row{0};  ///< first batch row, as SelectBatchLogits
+  /// Complete rows [row, row + rows) downloaded to `logits`
+  /// (rows * vocab floats), or, when null, device verification of
+  /// `drafts` against rows [row, row + drafts.size()).
+  float* logits{nullptr};
+  std::uint32_t rows{0};
+  /// The target sampler after the anchor.
+  const sampling::SamplerState* sampler{nullptr};
+  std::span<const std::int32_t> drafts{};
+  /// Greedy predictions (Executor::GreedyMtpPredictions), or, when empty,
+  /// compact candidates (Executor::SampledMtpCandidates) in `sampled`.
+  std::span<hip::ArgmaxCandidate> greedy{};
+  std::span<std::span<const sampling::LogitCandidate>> sampled{};
+};
+
 /// The indexer's pooled blocks for a pass whose rows end at `end`, with
 /// `blocks` pooled before it. Sparse selection starts once a query sees more
 /// than indexer_top_k rows; from then on every complete block is pooled.
@@ -857,6 +875,18 @@ public:
   /// Projects each session's carried draft hidden state with shared weights.
   [[nodiscard]] bool MtpHeads(std::span<const MtpHeadItem> items,
                               std::string* error_msg);
+  /// Greedy token-only drafts of two or more sessions, `depth` heads deep:
+  /// what MtpHeads then SubmitMtpBatch per depth compute, with each head's
+  /// argmax feeding the next body on the device, so the stream drains once
+  /// for the whole chain. `catch_up`, when not empty, is one packed proposing
+  /// catch-up cohort (SubmitMtpBatch items with hidden rows, none KV-only)
+  /// queued first under the same drain. tokens[d * heads.size() + i] is
+  /// session i's draft at depth d. Every head requests only its token.
+  [[nodiscard]] bool MtpGreedyChain(std::span<const MtpHeadItem> heads,
+                                    std::span<const MtpBatchItem> catch_up,
+                                    std::uint32_t depth,
+                                    std::span<std::int32_t> tokens,
+                                    std::string* error_msg);
   [[nodiscard]] bool MtpForward(
       Session& session, std::span<const std::int32_t> tokens,
       std::int32_t hidden_row, MtpOutput output, std::string* error_msg,
@@ -880,6 +910,13 @@ public:
       std::span<std::span<const sampling::LogitCandidate>> rows,
       const sampling::SamplerState& sampler,
       std::span<const std::int32_t> drafts, std::string* error_msg);
+  /// Downloads and verifies every item as SelectBatchLogits and the two
+  /// verification calls above would, one item after another, with the
+  /// same kernels and inputs, but synchronizes once (plus once per filled
+  /// staging buffer). Plain greedy items share one argmax launch. Candidate
+  /// spans remain valid until this executor next verifies a request.
+  [[nodiscard]] bool ReadBatch(std::span<const BatchReadback> items,
+                               std::string* error_msg);
 
   /// A session's complete context as one host byte payload: recurrent and
   /// PLE state, KV and indexer caches up to the position, and the draft
@@ -1048,11 +1085,24 @@ public:
     /// Plain prefill rows using FP16 WMMA, including singleton/tail chunks.
     std::uint64_t prefill_plain_half_rows{0};
     /// Exclusive call wall times. draft_ms/catch_up_ms include inline heads;
-    /// head_ms covers standalone MtpHeads. Diagnostic count downloads and
-    /// synchronization are included; use an uninstrumented run for speed.
-    double target_ms{0}, draft_ms{0}, head_ms{0}, catch_up_ms{0}, wall_ms{0};
+    /// head_ms covers standalone MtpHeads; draft_ms covers a whole
+    /// MtpGreedyChain, its catch-up included. resolve_ms covers verification
+    /// readbacks (ReadBatch, GreedyMtpPredictions, SampledMtpCandidates,
+    /// SelectBatchLogits downloads) and rollbacks. Diagnostic count
+    /// downloads and synchronization are included; use an uninstrumented run
+    /// for speed, or a cycle without device counts.
+    double target_ms{0}, draft_ms{0}, head_ms{0}, catch_up_ms{0}, wall_ms{0},
+        resolve_ms{0};
+    /// Host waits for the stream inside the cycle (pass drains, readbacks,
+    /// rollbacks), not counting the diagnostics' own.
+    std::uint64_t host_syncs{0};
   };
-  [[nodiscard]] bool BeginMtpCycleDiagnostics(std::string* error_msg);
+  /// `device_counts` adds the operator counters that download device
+  /// counts (each with a synchronization; descriptor executors only).
+  /// Without them the cycle keeps its timings and host_syncs, for any
+  /// executor.
+  [[nodiscard]] bool BeginMtpCycleDiagnostics(std::string* error_msg,
+                                              bool device_counts = true);
   [[nodiscard]] bool EndMtpCycleDiagnostics(std::uint64_t committed_tokens,
                                             std::uint64_t drafts,
                                             MtpCycleDiagnostics* output,
@@ -1333,7 +1383,7 @@ private:
   // Session::ConfigureLora reads the adapters' device slots.
   friend class Session;
 
-  enum class DiagnosticStage { kTarget, kDraft, kHead, kCatchUp };
+  enum class DiagnosticStage { kTarget, kDraft, kHead, kCatchUp, kResolve };
   struct DiagnosticPhase {
     Executor& executor;
     DiagnosticStage stage;
@@ -1349,6 +1399,15 @@ private:
   DiagnosticPhase* diagnostic_phase_{nullptr};
   std::chrono::steady_clock::time_point diagnostic_started_{};
   MtpCycleDiagnostics cycle_diagnostics_{};
+  /// BeginMtpCycleDiagnostics' device_counts.
+  bool diagnostic_counts_{true};
+  /// MtpCycleDiagnostics::host_syncs of the active cycle.
+  mutable std::uint64_t diagnostic_syncs_{0};
+  /// Counts one host wait for the stream in an active diagnostic cycle.
+  void CountSync() const noexcept {
+    if (diagnostics_active_)
+      ++diagnostic_syncs_;
+  }
   bool DiagnosticCount(const std::uint32_t* device, std::uint64_t* total,
                        std::string* error_msg) const;
 
@@ -1663,8 +1722,46 @@ private:
   struct MtpPass;
   bool RunMtpCohort(std::span<const MtpBatchItem> items, bool cache_only,
                     std::string* error);
+  /// SubmitMtpBatch's request checks.
+  bool CheckMtpBodies(std::span<const MtpBatchItem> items, std::string* error);
+  /// One packed MTP cohort (two or more sessions): BeginMtpCohort stages
+  /// its positions and controls on the host, QueueMtpCohort queues its pass
+  /// (no drain), FinishMtpCohort publishes the rows it wrote.
+  struct MtpCohort {
+    std::span<const MtpBatchItem> items;
+    std::array<std::uint32_t, kBatchSessions> offsets{}, final_rows{};
+    std::array<core::plan::AppendReceipt, kBatchSessions> writes;
+    unsigned rows{0};
+  };
+  /// Stages each session's control in `controls` (one per item) and, with
+  /// `stage_tokens`, the items' tokens in tokens_host_.
+  bool BeginMtpCohort(MtpCohort& cohort, Session::Control* controls,
+                      bool stage_tokens, std::string* error);
+  /// `device_tokens`, when set, holds one input token per item on the
+  /// device (a greedy head's output) instead of the staged host tokens.
+  bool QueueMtpCohort(MtpCohort& cohort, const Scratch& base, bool cache_only,
+                      const std::int32_t* device_tokens,
+                      const Session::Control* controls, std::string* error);
+  bool FinishMtpCohort(MtpCohort& cohort, std::string* error);
+  /// MtpHeads' request checks, and the packed head layout of its rows.
+  bool CheckMtpHeads(std::span<const MtpHeadItem> items, std::string* error);
+  struct MtpHeadLayout {
+    std::array<std::uint32_t, kBatchSessions> slot{};
+    std::uint32_t subset_rows{0};
+    bool mixed{false};
+  };
+  MtpHeadLayout LayOutMtpHeads(std::span<const MtpHeadItem> items);
+  /// Queues the packed heads (no drain). Each item's greedy token lands in
+  /// base.mtp_token[i] and is downloaded to token_host[i].
+  bool QueueMtpHeads(std::span<const MtpHeadItem> items,
+                     const MtpHeadLayout& layout, const Scratch& base,
+                     std::int32_t* token_host, std::string* error);
   struct MtpBatchPass;
   struct MtpHeadPass;
+  /// Verification readbacks queued on the stream, completed together by
+  /// Flush (one synchronization): complete logit rows staged through
+  /// logits_host_, greedy predictions and compact candidates.
+  class Readback;
   std::array<std::vector<core::plan::BoundLaunch>, 2> mtp_batch_plans_;
   std::array<std::vector<core::plan::BoundLaunch>, 3> mtp_head_plans_;
   void BindMtpBatchPlans();
@@ -1990,7 +2087,13 @@ private:
   static constexpr std::size_t kCompactPenaltyLimit = 4096;
   sampling::LogitCandidate* verification_candidates_{nullptr};
   sampling::LogitCandidate* verification_candidates_host_{nullptr};
-  std::vector<sampling::TokenPenalty> verification_penalty_host_;
+  /// Entries of verification_candidates_ and its pinned host copy.
+  std::size_t verification_candidate_capacity_{0};
+  /// Pinned host copy of the greedy predictions in s_.mtp_argmax
+  /// (kVerificationArgmaxRows entries).
+  ArgmaxCandidate* verification_argmax_host_{nullptr};
+  static constexpr std::size_t kVerificationArgmaxRows =
+      std::size_t{kBatchSessions} * hip::kArgmaxParts;
   /// The request's Han set on the device, uploaded once per model set.
   gufo::hip::DeviceTokenSet han_tokens_;
   /// The request's logit-bias rows on the device, uploaded per combination.
@@ -2057,8 +2160,13 @@ private:
     core::plan::SegmentRows rows{};
   } wide_lease_;
   std::uint32_t copy_rows_cap_{kWideRows};
-  /// Compact sampled candidates of a wide verification's rows.
-  std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
+  /// Compact sampled candidates of the last verification's rows, one
+  /// vector per row (spans handed out point into them).
+  std::vector<std::vector<sampling::LogitCandidate>> verified_candidates_;
+  /// Per-depth controls and draft tokens of MtpGreedyChain
+  /// (kBatchSessions * max_speculative each, pinned).
+  Session::Control* chain_controls_{nullptr};
+  std::int32_t* chain_tokens_host_{nullptr};
   bool EnsureWideSegments(std::uint32_t segments, std::string* error);
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   // Checkpoints hold one state per recurrent layer, wide verification holds

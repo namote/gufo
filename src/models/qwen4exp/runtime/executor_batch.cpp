@@ -134,6 +134,19 @@ bool Executor::AllocateBatch(std::string* error) {
     for (std::uint32_t i = 0; i < kBatchSessions; ++i)
       std::construct_at(batch_candidates_host_ + i);
   }
+  // MtpGreedyChain: one control and one draft token per session and depth.
+  const std::size_t chain_slots =
+      std::size_t{kBatchSessions} * options_.max_speculative;
+  if (has_mtp() && chain_controls_ == nullptr &&
+      !Check(host_allocations_.Allocate(&chain_controls_,
+                                        chain_slots * sizeof(Session::Control)),
+             error))
+    return false;
+  if (has_mtp() && chain_tokens_host_ == nullptr &&
+      !Check(host_allocations_.Allocate(&chain_tokens_host_,
+                                        chain_slots * sizeof(std::int32_t)),
+             error))
+    return false;
   // Mapped GDN descriptors of a multi-session batch (SubmitPackedTarget).
   if (lora_pass_.plans->batch->gdn_supported) {
     const std::size_t bytes =
@@ -783,6 +796,11 @@ struct Executor::MtpBatchPass {
   unsigned rows;
   bool cache_only;
   std::string* error;
+  /// One input token per item already on the device, or null for the
+  /// tokens staged in tokens_host_.
+  const std::int32_t* device_tokens;
+  /// Each item's staged control (BeginMtpCohort).
+  const Session::Control* controls;
   const Config& c = e.config();
   const DeviceLayer& l = e.model_->mtp();
   Scratch& s_ = e.s_;
@@ -793,9 +811,13 @@ struct Executor::MtpBatchPass {
   Scratch tail = base;
   std::optional<LoraPassScope> lora_tail;
   bool embedding() {
-    if (!Check(hipMemcpyAsync(base.tokens, e.tokens_host_,
-                              rows * sizeof(std::int32_t),
-                              hipMemcpyHostToDevice, e.stream_),
+    if (!Check(device_tokens != nullptr
+                   ? hipMemcpyAsync(base.tokens, device_tokens,
+                                    rows * sizeof(std::int32_t),
+                                    hipMemcpyDeviceToDevice, e.stream_)
+                   : hipMemcpyAsync(base.tokens, e.tokens_host_,
+                                    rows * sizeof(std::int32_t),
+                                    hipMemcpyHostToDevice, e.stream_),
                error))
       return false;
     e.EmbedMtpRows(rows);
@@ -806,7 +828,7 @@ struct Executor::MtpBatchPass {
       auto& session = *items[i].session;
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       s_ = e.RowScratch(base, offsets[i]);
-      if (!Check(hipMemcpyAsync(session.control_, e.batch_controls_ + i,
+      if (!Check(hipMemcpyAsync(session.control_, controls + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,
                                 e.stream_),
                  error))
@@ -951,6 +973,9 @@ struct Executor::MtpHeadPass {
   std::span<const unsigned> slot;
   unsigned subset_rows;
   std::string* error;
+  /// Host destination of each item's greedy token (mtp_token_host_, or a
+  /// depth's row of chain_tokens_host_).
+  std::int32_t* token_host;
   const unsigned n = items.size();
   const DeviceTensor& full_head = e.model_->output();
   const DeviceTensor& prefix_head = e.model_->draft_output();
@@ -1105,14 +1130,16 @@ struct Executor::MtpHeadPass {
              rows_of(end) == rows && slot[end] == slot[end - 1] + 1 &&
              items[end].session->CheckCancellation(nullptr))
         ++end;
+      // Item i's greedy token stays at base.mtp_token[i] for a following
+      // body on the device (MtpGreedyChain).
       if (top)
         MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids, rows,
                          e.stream_, end - i, stride);
       else
-        Argmax(logits_of(i), s_.mtp_argmax, s_.mtp_token, end - i, rows,
+        Argmax(logits_of(i), s_.mtp_argmax, base.mtp_token + i, end - i, rows,
                e.stream_, stride);
-      auto* ids =
-          top ? s_.mtp_ids : reinterpret_cast<std::uint32_t*>(s_.mtp_token);
+      auto* ids = top ? s_.mtp_ids
+                      : reinterpret_cast<std::uint32_t*>(base.mtp_token + i);
       const auto pitch = top ? kMtpCandidateStride : 1;
       const auto count = top ? std::min<std::size_t>(rows, kMtpCandidates) : 1;
       for (auto j = i; j < end; ++j)
@@ -1121,7 +1148,7 @@ struct Executor::MtpHeadPass {
               ids + (j - i) * pitch, count, static_cast<std::uint32_t>(prefix),
               items[j].session->mtp_.draft_ids, kMtpDraftExtraRows, e.stream_);
       void* host = top ? static_cast<void*>(e.batch_candidates_host_ + i)
-                       : static_cast<void*>(e.mtp_token_host_ + i);
+                       : static_cast<void*>(token_host + i);
       if (!Check(hipMemcpyAsync(host, ids, (end - i) * pitch * sizeof(*ids),
                                 hipMemcpyDeviceToHost, e.stream_),
                  error))
@@ -1187,17 +1214,8 @@ void Executor::BindMtpBatchPlans() {
     });
 }
 
-bool Executor::SubmitMtpBatch(std::span<const MtpBatchItem> items,
+bool Executor::CheckMtpBodies(std::span<const MtpBatchItem> items,
                               std::string* error) {
-  const auto stage = [&](auto cohort) {
-    return diagnostics_active_ &&
-                   std::ranges::all_of(
-                       cohort,
-                       [](const auto& item) { return item.hidden_row >= 0; })
-               ? DiagnosticStage::kCatchUp
-               : DiagnosticStage::kDraft;
-  };
-  DiagnosticPhase diagnostic(*this, stage(items));
   const Config& c = config();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
     return Fail(error, "invalid MTP body batch");
@@ -1227,6 +1245,22 @@ bool Executor::SubmitMtpBatch(std::span<const MtpBatchItem> items,
         return Fail(error, "MTP token out of range");
     }
   }
+  return true;
+}
+
+bool Executor::SubmitMtpBatch(std::span<const MtpBatchItem> items,
+                              std::string* error) {
+  const auto stage = [&](auto cohort) {
+    return diagnostics_active_ &&
+                   std::ranges::all_of(
+                       cohort,
+                       [](const auto& item) { return item.hidden_row >= 0; })
+               ? DiagnosticStage::kCatchUp
+               : DiagnosticStage::kDraft;
+  };
+  DiagnosticPhase diagnostic(*this, stage(items));
+  if (!CheckMtpBodies(items, error))
+    return false;
   std::array<MtpBatchItem, kBatchSessions> split{};
   return core::BatchRows::ForCohorts(
       items, std::span<MtpBatchItem>(split),
@@ -1251,13 +1285,30 @@ bool Executor::RunMtpCohort(std::span<const MtpBatchItem> items,
     return MtpForward(*item.session, item.tokens, item.hidden_row,
                       {.kv_only = item.kv_only}, error);
   }
-  std::array<std::uint32_t, kBatchSessions> offsets{}, final_rows{};
-  std::array<core::plan::AppendReceipt, kBatchSessions> writes;
-  unsigned rows = 0;
+  MtpCohort cohort{.items = items};
+  if (!BeginMtpCohort(cohort, batch_controls_, true, error))
+    return false;
+  const Scratch base = s_;
+  CountSync();
+  if (!runtime_.RunPacked(
+          s_, base,
+          [&] {
+            return QueueMtpCohort(cohort, base, cache_only, nullptr,
+                                  batch_controls_, error);
+          },
+          [&](hipError_t status) { return Check(status, error); }))
+    return false;
+  return FinishMtpCohort(cohort, error);
+}
+
+bool Executor::BeginMtpCohort(MtpCohort& cohort, Session::Control* controls,
+                              bool stage_tokens, std::string* error) {
+  const auto items = cohort.items;
+  cohort.rows = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
-    offsets[i] = rows;
-    rows += items[i].tokens.size();
-    final_rows[i] = rows - 1;
+    cohort.offsets[i] = cohort.rows;
+    cohort.rows += items[i].tokens.size();
+    cohort.final_rows[i] = cohort.rows - 1;
   }
   for (const auto& item : items) {
     auto& session = *item.session;
@@ -1275,38 +1326,47 @@ bool Executor::RunMtpCohort(std::span<const MtpBatchItem> items,
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     auto& session = *item.session;
-    writes[i].Bind(session.mtp_.position, session.mutation_epoch_,
-                   static_cast<std::uint32_t>(item.tokens.size()));
-    session.StageInput(item.tokens, tokens_host_ + offsets[i],
-                       batch_controls_[i], item.hidden_row);
+    cohort.writes[i].Bind(session.mtp_.position, session.mutation_epoch_,
+                          static_cast<std::uint32_t>(item.tokens.size()));
+    session.StageInput(
+        stage_tokens ? item.tokens : std::span<const std::int32_t>{},
+        tokens_host_ + cohort.offsets[i], controls[i], item.hidden_row);
   }
-  const Scratch base = s_;
-  const auto body = [&]() {
-    if (!AnyActive(items))
-      return true;
-    // Each session's LoRA hooks over its rows of the MTP block.
-    std::array<LoraPassSpan, kBatchSessions> lora_spans{};
-    for (std::size_t i = 0; i < items.size(); ++i)
-      lora_spans[i] = {
-          offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
-          items[i].session->lora_words_.get()};
-    const LoraPassScope lora_scope(*this,
-                                   std::span(lora_spans.data(), items.size()),
-                                   BatchHasBodyTerms(items));
-    MtpBatchPass pass{*this,  items, offsets, final_rows, lora_spans,
-                      writes, base,  rows,    cache_only, error};
-    return core::plan::ExecutePlan(mtp_batch_plans_[cache_only], &pass);
-  };
-  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
-        return Check(status, error);
-      }))
-    return false;
+  return true;
+}
+
+bool Executor::QueueMtpCohort(MtpCohort& cohort, const Scratch& base,
+                              bool cache_only,
+                              const std::int32_t* device_tokens,
+                              const Session::Control* controls,
+                              std::string* error) {
+  const auto items = cohort.items;
+  if (!AnyActive(items))
+    return true;
+  // Each session's LoRA hooks over its rows of the MTP block.
+  std::array<LoraPassSpan, kBatchSessions> lora_spans{};
+  for (std::size_t i = 0; i < items.size(); ++i)
+    lora_spans[i] = {
+        cohort.offsets[i] + static_cast<std::uint32_t>(items[i].tokens.size()),
+        items[i].session->lora_words_.get()};
+  const LoraPassScope lora_scope(*this,
+                                 std::span(lora_spans.data(), items.size()),
+                                 BatchHasBodyTerms(items));
+  MtpBatchPass pass{
+      *this,      items,         cohort.offsets, cohort.final_rows,
+      lora_spans, cohort.writes, base,           cohort.rows,
+      cache_only, error,         device_tokens,  controls};
+  return core::plan::ExecutePlan(mtp_batch_plans_[cache_only], &pass);
+}
+
+bool Executor::FinishMtpCohort(MtpCohort& cohort, std::string* error) {
+  const auto items = cohort.items;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     auto& session = *item.session;
     if (session.Cancelled())
       continue;
-    if (!writes[i].Resolve(item.tokens.size(), [&](std::uint32_t end) {
+    if (!cohort.writes[i].Resolve(item.tokens.size(), [&](std::uint32_t end) {
           session.mtp_.blocks =
               PooledBlocksAt(config(), end, session.mtp_.blocks).after;
           session.mtp_.residual_valid = !item.kv_only;
@@ -1319,12 +1379,10 @@ bool Executor::RunMtpCohort(std::span<const MtpBatchItem> items,
   return true;
 }
 
-bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
-                        std::string* error) {
+bool Executor::CheckMtpHeads(std::span<const MtpHeadItem> items,
+                             std::string* error) {
   if (wide_lease_.owner && items.size() > 1)
     return Fail(error, "wide verification still owns the packed output");
-  DiagnosticPhase diagnostic(*this, DiagnosticStage::kHead);
-  selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
       items.size() > scratch_rows_) {
     return Fail(error, "invalid MTP head batch");
@@ -1344,6 +1402,64 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       }
     }
   }
+  return true;
+}
+
+Executor::MtpHeadLayout Executor::LayOutMtpHeads(
+    std::span<const MtpHeadItem> items) {
+  const auto n = static_cast<std::uint32_t>(items.size());
+  // Each request keeps the head it chose. A small-head row's logits are the
+  // prefix rows then the table rows, kSmall wide. When every row reads the
+  // small head they go through one projection over the shared prefix, then
+  // one over each request's own table. A mixed batch reads the full head
+  // anyway, so all rows go through it once (main's cost) and each small-head
+  // row gathers its table rows from its own full logits.
+  const auto& prefix_head = model_->draft_output();
+  const auto& full_head = model_->output();
+  const std::size_t vocab = full_head.rows;
+  const std::size_t prefix = prefix_head.rows;
+  const std::size_t kSmall = prefix + kMtpDraftExtraRows;
+  MtpHeadLayout layout;
+  for (std::uint32_t i = 0; i < n; ++i)
+    layout.subset_rows +=
+        UseDraftSubset(*items[i].session, items[i].output.draft_subset);
+  // The prefix projection lands in the buffer's tail, then moves to its rows.
+  if (layout.subset_rows != 0 && layout.subset_rows * (kSmall + prefix) +
+                                         (n - layout.subset_rows) * vocab >
+                                     kBatchSessions * vocab)
+    layout.subset_rows = 0;
+  layout.mixed = layout.subset_rows != 0 && layout.subset_rows != n;
+  for (std::uint32_t i = 0, a = 0, b = layout.subset_rows; i < n; ++i)
+    layout.slot[i] =
+        layout.subset_rows != 0 &&
+                UseDraftSubset(*items[i].session, items[i].output.draft_subset)
+            ? a++
+            : b++;
+  if (diagnostics_active_ && model_->output().has_descriptor() &&
+      (layout.mixed || layout.subset_rows == 0))
+    cycle_diagnostics_.head_segments += (vocab + 127) / 128;
+  return layout;
+}
+
+bool Executor::QueueMtpHeads(std::span<const MtpHeadItem> items,
+                             const MtpHeadLayout& layout, const Scratch& base,
+                             std::int32_t* token_host, std::string* error) {
+  if (!AnyActive(items))
+    return true;
+  MtpHeadPass pass{*this, items,     base, layout.slot, layout.subset_rows,
+                   error, token_host};
+  const unsigned key = layout.mixed ? 1 : layout.subset_rows ? 2 : 0;
+  return core::plan::ExecutePlan(mtp_head_plans_[key], &pass);
+}
+
+bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
+                        std::string* error) {
+  if (wide_lease_.owner && items.size() > 1)
+    return Fail(error, "wide verification still owns the packed output");
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kHead);
+  selected_logits_ = nullptr;
+  if (!CheckMtpHeads(items, error))
+    return false;
   const auto& head = model_->mtp().nextn_head;
   if (!AnyActive(items))
     return true;
@@ -1357,10 +1473,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                    UseDraftSubset(*item.session, item.output.draft_subset)
                        ? item.session
                        : nullptr,
-                   error) ||
-          !Check(hipStreamSynchronize(stream_), error)) {
+                   error))
         return false;
-      }
+      CountSync();
+      if (!Check(hipStreamSynchronize(stream_), error))
+        return false;
       if (item.output.token != nullptr)
         *item.output.token = *mtp_token_host_;
       if (item.output.candidates != nullptr)
@@ -1371,48 +1488,17 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   if (!AllocateBatch(error)) {
     return false;
   }
-  const auto n = static_cast<std::uint32_t>(items.size());
-  // Each request keeps the head it chose. A small-head row's logits are the
-  // prefix rows then the table rows, kSmall wide. When every row reads the
-  // small head they go through one projection over the shared prefix, then
-  // one over each request's own table. A mixed batch reads the full head
-  // anyway, so all rows go through it once (main's cost) and each small-head
-  // row gathers its table rows from its own full logits.
-  const auto& prefix_head = model_->draft_output();
-  const auto& full_head = model_->output();
-  const std::size_t vocab = full_head.rows;
-  const std::size_t prefix = prefix_head.rows;
+  const auto layout = LayOutMtpHeads(items);
+  const std::size_t prefix = model_->draft_output().rows;
   const std::size_t kSmall = prefix + kMtpDraftExtraRows;
-  std::array<std::uint32_t, kBatchSessions> slot{};
-  std::uint32_t subset_rows = 0;
-  for (std::uint32_t i = 0; i < n; ++i)
-    subset_rows +=
-        UseDraftSubset(*items[i].session, items[i].output.draft_subset);
-  // The prefix projection lands in the buffer's tail, then moves to its rows.
-  if (subset_rows != 0 &&
-      subset_rows * (kSmall + prefix) + (n - subset_rows) * vocab >
-          kBatchSessions * vocab)
-    subset_rows = 0;
-  const bool mixed = subset_rows != 0 && subset_rows != n;
-  for (std::uint32_t i = 0, a = 0, b = subset_rows; i < n; ++i)
-    slot[i] = subset_rows != 0 && UseDraftSubset(*items[i].session,
-                                                 items[i].output.draft_subset)
-                  ? a++
-                  : b++;
-  if (diagnostics_active_ && model_->output().has_descriptor() &&
-      (mixed || subset_rows == 0))
-    cycle_diagnostics_.head_segments += (vocab + 127) / 128;
   const Scratch base = s_;
-  const auto body = [&] {
-    if (!AnyActive(items))
-      return true;
-    MtpHeadPass pass{*this, items, base, slot, subset_rows, error};
-    const unsigned key = mixed ? 1 : subset_rows ? 2 : 0;
-    return core::plan::ExecutePlan(mtp_head_plans_[key], &pass);
-  };
-  if (!runtime_.RunPacked(s_, base, body, [&](hipError_t status) {
-        return Check(status, error);
-      }))
+  CountSync();
+  if (!runtime_.RunPacked(
+          s_, base,
+          [&] {
+            return QueueMtpHeads(items, layout, base, mtp_token_host_, error);
+          },
+          [&](hipError_t status) { return Check(status, error); }))
     return false;
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (items[i].session->Cancelled())
@@ -1425,12 +1511,113 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     if (items[i].output.candidates != nullptr) {
       const auto& selected = batch_candidates_host_[i];
       auto& result = *items[i].output.candidates;
-      result.size = std::min<std::size_t>(
-          kMtpCandidates,
-          slot[i] < subset_rows ? kSmall : config().GenerationVocabSize());
+      result.size = std::min<std::size_t>(kMtpCandidates,
+                                          layout.slot[i] < layout.subset_rows
+                                              ? kSmall
+                                              : config().GenerationVocabSize());
       std::copy_n(selected.ids.begin(), result.size, result.ids.begin());
       std::copy_n(selected.logits.begin(), result.size, result.logits.begin());
     }
+  }
+  return true;
+}
+
+bool Executor::MtpGreedyChain(std::span<const MtpHeadItem> heads,
+                              std::span<const MtpBatchItem> catch_up,
+                              std::uint32_t depth,
+                              std::span<std::int32_t> tokens,
+                              std::string* error) {
+  const auto n = static_cast<std::uint32_t>(heads.size());
+  if (n < 2 || depth == 0 || depth > options_.max_speculative ||
+      tokens.size() != std::size_t{depth} * n ||
+      std::ranges::any_of(heads, [](const auto& item) {
+        return item.output.token == nullptr ||
+               item.output.candidates != nullptr;
+      }))
+    return Fail(error, "invalid MTP draft chain");
+  // The catch-up is one packed proposing cohort (as SubmitMtpBatch would
+  // run it), with the heads' body terms, so no cohort split is skipped.
+  const bool terms = heads.front().session->HasBodyTerms();
+  if (!catch_up.empty() &&
+      (catch_up.size() < 2 || !CheckMtpBodies(catch_up, error) ||
+       std::ranges::any_of(catch_up, [&](const auto& item) {
+         return item.kv_only || item.hidden_row < 0 ||
+                item.session->HasBodyTerms() != terms;
+       })))
+    return Fail(error, "invalid MTP draft chain catch-up");
+  if (std::ranges::any_of(heads, [&](const auto& item) {
+        return item.session->HasBodyTerms() != terms;
+      }))
+    return Fail(error, "MTP draft chain sessions need one body cohort");
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kDraft);
+  selected_logits_ = nullptr;
+  if (!AllocateBatch(error))
+    return false;
+  // Every body reads its token from the device (QueueMtpCohort) and its
+  // control from its depth's slot, and every head downloads its tokens to
+  // its depth's row: no host buffer a queued copy still reads is written
+  // again before the single drain below. The catch-up alone uses
+  // tokens_host_ and batch_controls_.
+  std::array<std::int32_t, kBatchSessions> unused{};
+  std::array<MtpBatchItem, kBatchSessions> bodies{};
+  for (std::uint32_t i = 0; i < n; ++i)
+    bodies[i] = {heads[i].session, std::span<const std::int32_t>(&unused[i], 1),
+                 -1, false};
+  MtpCohort first{.items = catch_up};
+  MtpCohort body{.items = std::span<const MtpBatchItem>(bodies.data(), n)};
+  const Scratch base = s_;
+  const auto queue = [&] {
+    if (!catch_up.empty()) {
+      if (!BeginMtpCohort(first, batch_controls_, true, error) ||
+          !QueueMtpCohort(first, base, false, nullptr, batch_controls_, error))
+        return false;
+      s_ = base;
+      if (!FinishMtpCohort(first, error))
+        return false;
+    }
+    // A head skipped for cancellation leaves its slot; a valid token keeps
+    // its body's embedding in range.
+    if (!Check(hipMemsetAsync(base.mtp_token, 0, n * sizeof(std::int32_t),
+                              stream_),
+               error))
+      return false;
+    for (std::uint32_t d = 0; d < depth; ++d) {
+      if (!CheckMtpHeads(heads, error))
+        return false;
+      const auto layout = LayOutMtpHeads(heads);
+      if (!QueueMtpHeads(heads, layout, base, chain_tokens_host_ + d * n,
+                         error))
+        return false;
+      s_ = base;
+      if (d + 1 == depth)
+        break;
+      if (!CheckMtpBodies(body.items, error))
+        return false;
+      auto* controls = chain_controls_ + d * n;
+      // The host advances each session's draft position now; a failed pass
+      // fails the whole chain (its sessions' epochs already moved).
+      if (!BeginMtpCohort(body, controls, false, error) ||
+          !QueueMtpCohort(body, base, false, base.mtp_token, controls, error))
+        return false;
+      s_ = base;
+      if (!FinishMtpCohort(body, error))
+        return false;
+    }
+    return true;
+  };
+  CountSync();
+  if (!runtime_.RunPacked(s_, base, queue, [&](hipError_t status) {
+        return Check(status, error);
+      }))
+    return false;
+  const auto vocab = config().GenerationVocabSize();
+  for (std::size_t j = 0; j < tokens.size(); ++j) {
+    const auto token = chain_tokens_host_[j];
+    if (heads[j % n].session->Cancelled())
+      continue;
+    if (token < 0 || static_cast<std::uint32_t>(token) >= vocab)
+      return Fail(error, "MTP token out of range");
+    tokens[j] = token;
   }
   return true;
 }
@@ -2059,6 +2246,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
                         base.mixed, batch_logits_, rows, error) &&
            (!detect || DownloadDetectorScores(rows, error));
   };
+  CountSync();
   if (!runtime_.RunPacked(
           s_, base, body,
           [&](hipError_t status) { return Check(status, error); },
@@ -2108,22 +2296,12 @@ bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
   wide_rows_ = wide_rows;
   const std::size_t vocab = config().vocab_size;
   selected_logits_ = batch_logits_ + static_cast<std::size_t>(offset) * vocab;
-  // The pinned staging buffer holds max_logit_rows rows; a wide
-  // verification's rows download through it in pieces.
-  for (std::uint32_t first = 0; logits != nullptr && first < rows;
-       first += options_.max_logit_rows) {
-    const std::size_t count =
-        std::min(options_.max_logit_rows, rows - first) * vocab;
-    if (!Check(hipMemcpyAsync(logits_host_, selected_logits_ + first * vocab,
-                              count * sizeof(float), hipMemcpyDeviceToHost,
-                              stream_),
-               error) ||
-        !Check(hipStreamSynchronize(stream_), error)) {
-      return false;
-    }
-    std::copy_n(logits_host_, count, logits + first * vocab);
-  }
-  return true;
+  if (logits == nullptr)
+    return true;
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
+  Readback reads(*this);
+  return reads.Rows(selected_logits_, rows, logits, error) &&
+         reads.Flush(error);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -63,6 +63,8 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
             : (key >> 32) & 0xffU;
     slot = &session.graphs_.Bind(variant, n * (n + 1) / 2 - 1 + selected, key);
   }
+  if (synchronize)
+    CountSync();
   return runtime_.Run(
       slot, synchronize && (key & (std::uint64_t{1} << 40)) == 0, synchronize,
       body, [&] { ResetFusedCounters(); },
@@ -501,9 +503,13 @@ bool Executor::PrefixCommit::Finish() const {
                             e.stream_),
              "frontier download", error))
     return false;
-  if (keep == rows && !logits)
-    return rows <= 1 || chained ||
-           Check(hipStreamSynchronize(e.stream_), "rollback commit", error);
+  if (keep == rows && !logits) {
+    if (rows <= 1 || chained)
+      return true;
+    e.CountSync();
+    return Check(hipStreamSynchronize(e.stream_), "rollback commit", error);
+  }
+  e.CountSync();
   if (!Check(hipStreamSynchronize(e.stream_), "rollback", error))
     return false;
   if (logits)
@@ -605,6 +611,7 @@ Executor::TargetWorkspace::~TargetWorkspace() {
     if (e.ple_pending_)
       (void)e.WaitPle(nullptr);
     e.FinishPrefetch();
+    e.CountSync();
     const auto status = hipStreamSynchronize(e.stream_);
     if (drain_status && status != hipSuccess)
       *drain_status = status;
@@ -791,6 +798,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     AssignError(error_msg, "session belongs to another executor");
     return false;
   }
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   PrefixCommit slots{*this, session,   keep,  session.spec_tokens_,
                      false, error_msg, logits};
   return session.CommitPrefix(runtime_.programs().sequence, keep, slots);
@@ -828,6 +836,7 @@ bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
     AssignError(error_msg, "invalid verification row");
     return false;
   }
+  CountSync();
   return Check(hipMemcpyAsync(logits.data(), VerificationLogits() + row * vocab,
                               logits.size_bytes(), hipMemcpyDeviceToHost,
                               stream_),

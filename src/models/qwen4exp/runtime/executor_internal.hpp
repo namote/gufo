@@ -105,6 +105,73 @@ struct Executor::TargetWorkspace {
   ~TargetWorkspace();
 };
 
+// Verification readbacks of one call (executor_mtp.cpp). Each queues the
+// same kernels and copies the one-session calls did; host copies, kept
+// candidates and penalty uploads wait for Flush, whose single
+// synchronization completes them all. A buffer that would overflow flushes
+// first, so a call synchronizes once per filled buffer. Queued work whose
+// upload sources live here is drained before they are released.
+class Executor::Readback {
+public:
+  explicit Readback(Executor& e) : e_(e), argmax_(e.s_.mtp_argmax) {}
+  Readback(const Readback&) = delete;
+  Readback& operator=(const Readback&) = delete;
+  ~Readback();
+  /// Complete rows [0, rows) of `device` (vocab floats each) into `host`,
+  /// through the pinned logits staging (max_logit_rows rows).
+  bool Rows(const float* device, std::uint32_t rows, float* host,
+            std::string* error);
+  /// Greedy predictions of rows [0, rows) of `logits` without penalties,
+  /// one launch for all rows, into out[0, rows).
+  bool Argmax(const float* logits, std::uint32_t rows, ArgmaxCandidate* out,
+              std::string* error);
+  /// One tile of GreedyMtpPredictions.
+  bool Greedy(const float* logits, const sampling::SamplerState& sampler,
+              std::span<const std::int32_t> drafts, ArgmaxCandidate* out,
+              std::string* error);
+  /// One tile of SampledMtpCandidates: row r's candidates are kept in
+  /// verified_candidates_[kept + r] and output[r] views them.
+  bool Sampled(const float* logits, const sampling::SamplerState& sampler,
+               std::span<const std::int32_t> drafts,
+               std::span<std::span<const sampling::LogitCandidate>> output,
+               std::size_t kept, std::string* error);
+  /// Completes every queued readback with one synchronization.
+  bool Flush(std::string* error);
+
+private:
+  /// Flushes unless `argmax`, `candidates` and `penalties` more entries and
+  /// `staged` more rows fit beside the queued ones.
+  bool Reserve(std::size_t argmax, std::size_t candidates,
+               std::size_t penalties, std::uint32_t staged, std::string* error);
+  /// Each row's sorted penalty history, Han offset and logit-bias row as
+  /// the target's tentative state reaches it (GreedyPenaltyRows).
+  static std::vector<sampling::TokenPenalty> PenaltyRows(
+      const sampling::SamplerState& sampler,
+      std::span<const std::int32_t> drafts, GreedyPenaltyRows* batch,
+      std::span<const std::vector<float>*> row_bias);
+  /// Uploads `penalties` after the queued ones and points `batch` at them.
+  bool Upload(std::vector<sampling::TokenPenalty> penalties,
+              GreedyPenaltyRows* batch, std::string* error);
+
+  Executor& e_;
+  ArgmaxCandidate* argmax_;
+  std::uint32_t staged_{0};
+  std::size_t argmax_rows_{0}, candidates_{0}, penalties_{0};
+  bool queued_{false};
+  std::vector<std::vector<sampling::TokenPenalty>> uploads_;
+  struct Copy {
+    const void* source;
+    void* destination;
+    std::size_t bytes;
+  };
+  std::vector<Copy> copies_;
+  struct Kept {
+    std::size_t first, count, row;
+    std::span<const sampling::LogitCandidate>* output;
+  };
+  std::vector<Kept> kept_;
+};
+
 constexpr std::uint64_t kSnapshotReuseBytes = 8ULL << 20;
 // Device memory kept free beyond the executor's own lazy scratch, for the
 // runtime and driver. Snapshot storage never grows into it.

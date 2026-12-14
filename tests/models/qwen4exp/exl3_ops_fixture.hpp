@@ -974,6 +974,9 @@ inline void SameBits(const std::vector<T>& a, const std::vector<T>& b,
 /// `q_bits` other than K/V's 7 splits the full path's Q/K/V group into
 /// separate projections, as c03 (Q 6 bits, K/V 8).
 void MtpExecutorCatchUp(bool batched, int q_bits = 7);
+/// Executor::MtpGreedyChain against per-depth MtpHeads and SubmitMtpBatch,
+/// with the catch-up folded into the chain when `fold`.
+void MtpGreedyChain(bool fold);
 void WideVerification();
 void WideVerificationCancel(bool kvarn);
 void WideDecodeAllocations();

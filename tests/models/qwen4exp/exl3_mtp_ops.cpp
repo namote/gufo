@@ -172,6 +172,99 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
   Require(equal, "MTP cache state after catch-up and continuation");
 }
 
+void MtpGreedyChain(bool fold) {
+  BeginCase(std::string("executor greedy draft chain") +
+            (fold ? " with catch-up" : ""));
+  MtpExecutorFixture f;
+  auto& exec = *f.exec;
+  using Access = gpu::ExecutorTestAccess;
+  constexpr unsigned kSessions = 3, kDepth = 4;
+  std::array<std::unique_ptr<gpu::Session>, kSessions> rounds, chain;
+  const std::array<std::vector<std::int32_t>, kSessions> catch_up{
+      {{11, 12, 13}, {21, 22}, {31, 32, 33}}};
+  std::string error;
+  for (unsigned i = 0; i < kSessions; ++i) {
+    rounds[i] =
+        exec.CreateSession(gufo::core::SessionMode::kSpeculative, 128, &error);
+    chain[i] =
+        exec.CreateSession(gufo::core::SessionMode::kSpeculative, 128, &error);
+    Require(rounds[i] && chain[i], error);
+    auto hidden = Input(8 * f.config.HcDim());
+    for (std::size_t j = 0; j < hidden.size(); ++j)
+      hidden[j] += 0.001F * static_cast<float>((j + 5 * i) % 13);
+    std::vector<std::int32_t> prefix(4 + i);
+    for (unsigned r = 0; r < prefix.size(); ++r)
+      prefix[r] = static_cast<std::int32_t>(40 + i * 10 + r);
+    for (auto* session : {rounds[i].get(), chain[i].get()}) {
+      Access::Hidden(*session, hidden);
+      Require(exec.MtpForward(*session, prefix, 0, {}, &error), error);
+    }
+  }
+  const auto items = [&](auto& sessions) {
+    std::vector<gpu::Executor::MtpBatchItem> out;
+    for (unsigned i = 0; i < kSessions; ++i)
+      out.push_back({sessions[i].get(), catch_up[i], 1, false});
+    return out;
+  };
+  // The per-depth rounds: the host reads each depth's tokens, then feeds
+  // them to the next bodies.
+  std::array<std::int32_t, kSessions> token{};
+  std::vector<std::int32_t> expected(kDepth * kSessions);
+  if (fold)
+    Require(exec.SubmitMtpBatch(items(rounds), &error), error);
+  for (unsigned d = 0; d < kDepth; ++d) {
+    std::array<gpu::Executor::MtpHeadItem, kSessions> heads;
+    for (unsigned i = 0; i < kSessions; ++i)
+      heads[i] = {rounds[i].get(), {.token = &token[i]}};
+    Require(exec.MtpHeads(heads, &error), error);
+    std::vector<gpu::Executor::MtpBatchItem> bodies;
+    for (unsigned i = 0; i < kSessions; ++i) {
+      expected[d * kSessions + i] = token[i];
+      bodies.push_back({rounds[i].get(), {&token[i], 1}, -1});
+    }
+    if (d + 1 < kDepth)
+      Require(exec.SubmitMtpBatch(bodies, &error), error);
+  }
+  // The device chain, with its single host wait.
+  std::array<std::int32_t, kSessions> unused{};
+  std::array<gpu::Executor::MtpHeadItem, kSessions> heads;
+  for (unsigned i = 0; i < kSessions; ++i)
+    heads[i] = {chain[i].get(), {.token = &unused[i]}};
+  const auto folded = items(chain);
+  std::vector<std::int32_t> actual(kDepth * kSessions, -1);
+  Require(exec.BeginMtpCycleDiagnostics(&error, false), error);
+  Require(exec.MtpGreedyChain(
+              heads,
+              fold ? std::span<const gpu::Executor::MtpBatchItem>(folded)
+                   : std::span<const gpu::Executor::MtpBatchItem>{},
+              kDepth, actual, &error),
+          error);
+  gpu::Executor::MtpCycleDiagnostics diagnostic;
+  Require(exec.EndMtpCycleDiagnostics(0, 0, &diagnostic, &error), error);
+  Require(diagnostic.host_syncs == 1,
+          "greedy draft chain waited for the stream " +
+              std::to_string(diagnostic.host_syncs) + " times");
+  Require(actual == expected, "greedy draft chain tokens differ from rounds");
+  bool equal = true;
+  for (unsigned i = 0; i < kSessions; ++i) {
+    const auto a = Access::ReadState(*rounds[i], f.config);
+    const auto b = Access::ReadState(*chain[i], f.config);
+    const auto stage = "greedy chain session=" + std::to_string(i);
+    equal = a.position == b.position && a.blocks == b.blocks &&
+            a.residual_valid == b.residual_valid && equal;
+    equal =
+        CompareBits(a.k, b.k, stage + " K cache", f.config.AttentionKvDim()) &&
+        equal;
+    equal =
+        CompareBits(a.v, b.v, stage + " V cache", f.config.AttentionKvDim()) &&
+        equal;
+    equal = CompareBits(a.pooled, b.pooled, stage + " pooled indexer keys",
+                        f.config.indexer_head_dim) &&
+            equal;
+  }
+  Require(equal, "greedy draft chain MTP state differs from rounds");
+}
+
 void MtpKvGroup() {
   namespace fast = gufo::hip;
   constexpr unsigned k = 256, q_width = 1024, kv_width = 512;

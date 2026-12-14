@@ -866,6 +866,85 @@ struct CpuMtp {
   CpuPass pass;
   NativeLane lane;
 };
+// A batched greedy draft chain runs every lane's heads and bodies for the
+// full width on the device, then replays each lane's stop and copy checks on
+// the host (Session::ProposalWork::ProposeBatch). The replay must give the
+// chains, widths and copies the per-depth round loop gives when it reads
+// each depth's tokens between rounds.
+void TestDeviceDraftChainReplay() {
+  struct Lane {
+    std::vector<TokenId> chain;
+    std::size_t width{};
+    std::uint32_t lookup{};
+  };
+  constexpr TokenId kStop = 99;
+  // A copy source: chain ends in 7 -> copy {8, 9} capped at the width.
+  const auto lookup = [](Lane& lane) {
+    if (lane.chain.back() != 7)
+      return false;
+    for (const TokenId t : {8, 9})
+      if (lane.chain.size() < lane.width) {
+        lane.chain.push_back(t);
+        ++lane.lookup;
+      }
+    lane.width = lane.chain.size();
+    return true;
+  };
+  for (std::size_t width = 2; width <= 8; ++width) {
+    for (unsigned pattern = 0; pattern < 64; ++pattern) {
+      constexpr std::size_t n = 4;
+      const std::size_t depth = width - 1;
+      // Depth-major tokens as MtpGreedyChain returns them; a lane keeps
+      // drafting past its stop on the device, so later tokens are noise.
+      std::vector<TokenId> grid(depth * n);
+      for (std::size_t k = 0; k < grid.size(); ++k) {
+        const auto v = (pattern * 7 + k * 13) % 23;
+        grid[k] = v == 0 ? kStop : v == 1 ? 7 : static_cast<TokenId>(10 + v);
+      }
+      std::vector<Lane> rounds(n), replay(n);
+      for (std::size_t j = 0; j < n; ++j)
+        rounds[j] = replay[j] = {{static_cast<TokenId>(j)}, width, 0};
+      // The per-depth loop: each round reads the next depth only for the
+      // lanes still drafting.
+      std::vector<std::size_t> next(n, 0);
+      for (;;) {
+        bool any = false;
+        for (std::size_t j = 0; j < n; ++j) {
+          auto& lane = rounds[j];
+          if (lane.chain.size() >= lane.width)
+            continue;
+          any = true;
+          lane.chain.push_back(grid[next[j]++ * n + j]);
+          if (lane.chain.back() == kStop) {
+            lane.width = lane.chain.size();
+            continue;
+          }
+          (void)lookup(lane);
+        }
+        if (!any)
+          break;
+      }
+      for (std::size_t j = 0; j < n; ++j) {
+        auto& lane = replay[j];
+        std::size_t d = 0;
+        Expect(gufo::models::qwen4exp::ProposeMtpChain(
+                   lane, [] { return std::pair{true, true}; },
+                   [&] { lane.chain.push_back(grid[d * n + j]); },
+                   [&] { return lane.chain.back() == kStop; },
+                   [&] { return lookup(lane); },
+                   [&] {
+                     ++d;
+                     return true;
+                   }),
+               "device chain replay failed");
+        Expect(lane.chain == rounds[j].chain && lane.width == rounds[j].width &&
+                   lane.lookup == rounds[j].lookup && d < depth,
+               "device chain replay differs from the per-depth rounds");
+      }
+    }
+  }
+}
+
 void TestPlannedGreedyProviders() {
   using Loop = spec::VerificationLoop;
   const std::vector<TokenId> prompt{1, 2}, generated{3, 4, 5, 6, 7, 8, 9};
@@ -1981,6 +2060,7 @@ int main() {
   TestPreparedProviderRows();
   TestGreedyGenerationMatchesAutoregression();
   TestPlannedGreedyProviders();
+  TestDeviceDraftChainReplay();
   TestSerialDeviceFrontier();
   TestNativeCommitPhases();
   TestStopTokensFollowTargetVocabulary();

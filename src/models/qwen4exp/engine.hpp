@@ -57,6 +57,7 @@ class Executor;
 class Session;
 class SnapshotState;
 struct PrefillCheckpoint;
+struct BatchReadback;
 using hip::ArgmaxCandidate;
 struct ExecutorTestAccess;  // GPU tests (session_test)
 }  // namespace rocm
@@ -726,6 +727,11 @@ private:
                                 std::string* error_msg);
   struct PendingDecode;
   struct ProposalWork;
+  /// Batched verification: accepts the anchor and names what ResolveDecode
+  /// reads from `pending`'s rows (from batch row `row`), for one
+  /// Executor::ReadBatch over every session of the batch.
+  rocm::BatchReadback PrepareResolve(const DecodeRequest& request,
+                                     PendingDecode& pending, std::uint32_t row);
   std::size_t ResolveDecode(const DecodeRequest& request,
                             PendingDecode& pending, std::string* error_msg);
   bool RetainTarget(const PendingDecode& pending, std::uint32_t keep,

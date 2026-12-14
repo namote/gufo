@@ -847,6 +847,8 @@ int main(int argc, char** argv) {
       MtpExecutorCatchUp(true);
       MtpExecutorCatchUp(false, 6);
       MtpExecutorCatchUp(true, 6);
+      MtpGreedyChain(false);
+      MtpGreedyChain(true);
       return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--wide-verification") {

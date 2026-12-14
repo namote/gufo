@@ -251,103 +251,272 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
   return true;
 }
 
+Executor::Readback::~Readback() {
+  // A failed call may leave copies and kernels reading uploads held here.
+  if (queued_)
+    (void)hipStreamSynchronize(e_.stream_);
+}
+
+bool Executor::Readback::Reserve(std::size_t argmax, std::size_t candidates,
+                                 std::size_t penalties, std::uint32_t staged,
+                                 std::string* error) {
+  if (argmax_rows_ + argmax > kVerificationArgmaxRows ||
+      candidates_ + candidates > e_.verification_candidate_capacity_ ||
+      penalties_ + penalties > e_.verification_penalty_capacity_ ||
+      staged_ + staged > e_.options_.max_logit_rows)
+    return Flush(error);
+  return true;
+}
+
+bool Executor::Readback::Flush(std::string* error) {
+  if (!queued_)
+    return true;
+  bool copied =
+      (argmax_rows_ == 0 ||
+       Check(hipMemcpyAsync(e_.verification_argmax_host_, argmax_,
+                            argmax_rows_ * sizeof(ArgmaxCandidate),
+                            hipMemcpyDeviceToHost, e_.stream_),
+             "greedy MTP predictions download", error)) &&
+      (candidates_ == 0 ||
+       Check(hipMemcpyAsync(e_.verification_candidates_host_,
+                            e_.verification_candidates_,
+                            candidates_ * sizeof(sampling::LogitCandidate),
+                            hipMemcpyDeviceToHost, e_.stream_),
+             "compact verification candidates", error));
+  // Drain even after a failed download before releasing the upload sources.
+  e_.CountSync();
+  const bool completed =
+      Check(hipStreamSynchronize(e_.stream_), "MTP verification", error);
+  queued_ = false;
+  if (copied && completed) {
+    for (const auto& copy : copies_)
+      std::memcpy(copy.destination, copy.source, copy.bytes);
+    for (const auto& kept : kept_) {
+      const auto* first = e_.verification_candidates_host_ + kept.first;
+      auto& rows = e_.verified_candidates_[kept.row];
+      rows.assign(first, first + kept.count);
+      *kept.output = rows;
+    }
+  }
+  copies_.clear();
+  kept_.clear();
+  uploads_.clear();
+  staged_ = 0;
+  argmax_rows_ = candidates_ = penalties_ = 0;
+  return copied && completed;
+}
+
+bool Executor::Readback::Rows(const float* device, std::uint32_t rows,
+                              float* host, std::string* error) {
+  const std::size_t vocab = e_.config().vocab_size;
+  const auto limit = e_.options_.max_logit_rows;
+  for (std::uint32_t first = 0; first < rows; first += limit) {
+    const auto count = std::min(limit, rows - first);
+    if (!Reserve(0, 0, 0, count, error))
+      return false;
+    auto* staged = e_.logits_host_ + std::size_t{staged_} * vocab;
+    const std::size_t bytes = std::size_t{count} * vocab * sizeof(float);
+    if (!Check(hipMemcpyAsync(staged, device + std::size_t{first} * vocab,
+                              bytes, hipMemcpyDeviceToHost, e_.stream_),
+               "verification rows download", error))
+      return false;
+    queued_ = true;
+    copies_.push_back({staged, host + std::size_t{first} * vocab, bytes});
+    staged_ += count;
+  }
+  return true;
+}
+
+bool Executor::Readback::Argmax(const float* logits, std::uint32_t rows,
+                                ArgmaxCandidate* out, std::string* error) {
+  const auto vocab = e_.config().vocab_size;
+  if (rows == 0 || rows > kVerificationArgmaxRows || e_.s_.mtp_ids == nullptr) {
+    AssignError(error, "invalid greedy MTP verification request");
+    return false;
+  }
+  if (!Reserve(rows, 0, 0, 0, error))
+    return false;
+  queued_ = true;
+  gufo::hip::LaunchBatchedGPUArgmax(
+      logits, e_.s_.mtp_ids, rows, e_.config().GenerationVocabSize(),
+      {reinterpret_cast<float*>(e_.s_.mtp_scratch_ids),
+       MtpCandidateWorkspaceSize(vocab)},
+      e_.stream_, vocab);
+  GatherArgmaxCandidates(logits, e_.s_.mtp_ids, argmax_ + argmax_rows_, rows,
+                         vocab, e_.stream_);
+  copies_.push_back({e_.verification_argmax_host_ + argmax_rows_, out,
+                     std::size_t{rows} * sizeof(ArgmaxCandidate)});
+  argmax_rows_ += rows;
+  return true;
+}
+
+std::vector<sampling::TokenPenalty> Executor::Readback::PenaltyRows(
+    const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
+    GreedyPenaltyRows* batch, std::span<const std::vector<float>*> row_bias) {
+  const auto rows = drafts.size();
+  std::vector<sampling::TokenPenalty> penalties;
+  penalties.reserve(rows * (sampler.penalties().size() + rows));
+  // Drafts may violate the target grammar. Only their conditional penalty
+  // history is needed here; FinishDecode checks each winner's grammar.
+  auto tentative = sampler.WithoutConstraint();
+  for (std::size_t row = 0; row < rows; ++row) {
+    const auto counts = tentative.penalties();
+    penalties.insert(penalties.end(), counts.begin(), counts.end());
+    batch->offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
+    // Each row's own offsets: a drafted reasoning end starts the answer.
+    batch->han_bias[row] = tentative.han_bias();
+    row_bias[row] = tentative.logit_bias();
+    if (row + 1 < rows)
+      tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+  }
+  return penalties;
+}
+
+bool Executor::Readback::Upload(std::vector<sampling::TokenPenalty> penalties,
+                                GreedyPenaltyRows* batch, std::string* error) {
+  if (!Reserve(0, 0, penalties.size(), 0, error))
+    return false;
+  // Only greedy verification grows the shared storage; nothing queued reads
+  // it after the flush above.
+  if (penalties.size() > e_.verification_penalty_capacity_) {
+    const auto capacity =
+        std::max(penalties.size(), 2 * e_.verification_penalty_capacity_);
+    sampling::TokenPenalty* allocated = nullptr;
+    if (!Check(hip::AllocateDevice(&allocated, capacity * sizeof(*allocated)),
+               "verification penalty allocation", error))
+      return false;
+    (void)hipFree(e_.verification_penalties_);
+    e_.verification_penalties_ = allocated;
+    e_.verification_penalty_capacity_ = capacity;
+  }
+  batch->penalties = e_.verification_penalties_ + penalties_;
+  if (penalties.empty())
+    return true;
+  queued_ = true;
+  const auto bytes = penalties.size() * sizeof(penalties.front());
+  const bool uploaded = Check(
+      hipMemcpyAsync(e_.verification_penalties_ + penalties_, penalties.data(),
+                     bytes, hipMemcpyHostToDevice, e_.stream_),
+      "verification penalty upload", error);
+  penalties_ += penalties.size();
+  uploads_.push_back(std::move(penalties));
+  return uploaded;
+}
+
+bool Executor::Readback::Greedy(const float* logits,
+                                const sampling::SamplerState& sampler,
+                                std::span<const std::int32_t> drafts,
+                                ArgmaxCandidate* out, std::string* error) {
+  const auto rows = static_cast<std::uint32_t>(drafts.size());
+  if (rows == 0 || rows > e_.options_.max_logit_rows || rows > kTileDrafts ||
+      e_.s_.mtp_ids == nullptr) {
+    AssignError(error, "invalid greedy MTP verification request");
+    return false;
+  }
+  if (!sampler.config().penalties_enabled())
+    return Argmax(logits, rows, out, error);
+  GreedyPenaltyRows batch{};
+  std::array<const std::vector<float>*, kTileDrafts> row_bias{};
+  auto penalties =
+      PenaltyRows(sampler, drafts, &batch, std::span(row_bias).first(rows));
+  // Make room for the predictions first: a flush after the upload would
+  // release it before the kernel below reads it.
+  if (!Reserve(rows, 0, penalties.size(), 0, error) ||
+      !Upload(std::move(penalties), &batch, error) ||
+      !e_.SetHanRows(sampler, &batch, std::span(row_bias).first(rows), error))
+    return false;
+  queued_ = true;
+  const auto& config = sampler.config();
+  PenalizedArgmax(
+      logits, batch, config.repeat_penalty, config.frequency_penalty,
+      config.presence_penalty,
+      reinterpret_cast<PenaltyArgmaxCandidate*>(e_.s_.mtp_scratch_ids),
+      argmax_ + argmax_rows_, rows, e_.config().GenerationVocabSize(),
+      e_.stream_, e_.config().vocab_size);
+  copies_.push_back({e_.verification_argmax_host_ + argmax_rows_, out,
+                     std::size_t{rows} * sizeof(ArgmaxCandidate)});
+  argmax_rows_ += rows;
+  return true;
+}
+
+bool Executor::Readback::Sampled(
+    const float* logits, const sampling::SamplerState& sampler,
+    std::span<const std::int32_t> drafts,
+    std::span<std::span<const sampling::LogitCandidate>> output,
+    std::size_t kept, std::string* error) {
+  const auto rows = output.size();
+  if (rows == 0 || rows > kTileDrafts || rows >= e_.options_.max_speculative ||
+      rows != drafts.size() || e_.verification_candidates_ == nullptr ||
+      !CanCompactMtpVerification(sampler)) {
+    AssignError(error, "invalid compact MTP verification request");
+    return false;
+  }
+  GreedyPenaltyRows batch{};
+  std::array<const std::vector<float>*, kTileDrafts> row_bias{};
+  auto penalties =
+      PenaltyRows(sampler, drafts, &batch, std::span(row_bias).first(rows));
+  const auto count = rows * kMtpCandidates + penalties.size();
+  if (count > e_.verification_candidate_capacity_ ||
+      penalties.size() > e_.verification_penalty_capacity_) {
+    AssignError(error, "invalid compact MTP verification request");
+    return false;
+  }
+  if (!Reserve(0, count, penalties.size(), 0, error) ||
+      !Upload(std::move(penalties), &batch, error) ||
+      !e_.SetHanRows(sampler, &batch, std::span(row_bias).first(rows), error))
+    return false;
+  queued_ = true;
+  VerificationCandidates(logits, batch, e_.s_.mtp_ids, e_.s_.mtp_scratch_ids,
+                         e_.verification_candidates_ + candidates_,
+                         static_cast<std::uint32_t>(rows),
+                         e_.config().GenerationVocabSize(), e_.stream_,
+                         e_.config().vocab_size);
+  if (e_.verified_candidates_.size() < kept + rows)
+    e_.verified_candidates_.resize(kept + rows);
+  for (std::size_t row = 0; row < rows; ++row)
+    kept_.push_back(
+        {candidates_ + row * kMtpCandidates + batch.offsets[row],
+         kMtpCandidates + batch.offsets[row + 1] - batch.offsets[row],
+         kept + row, &output[row]});
+  candidates_ += count;
+  return true;
+}
+
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     const sampling::SamplerState& sampler,
                                     std::span<const std::int32_t> drafts,
                                     std::string* error_msg) {
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   const auto rows = predictions.size();
+  const float* logits = VerificationLogits();
+  Readback reads(*this);
   if (rows > kTileDrafts &&
       rows < std::max(options_.max_speculative, wide_rows_) &&
       drafts.size() == rows) {
-    // Verify one penalty tile at a time, each with
-    // the penalty history of the drafts before it.
-    const float* previous = selected_logits_;
-    const float* logits = VerificationLogits();
+    // Plain rows take one argmax launch; penalties verify one tile at a
+    // time, each with the penalty history of the drafts before it.
+    if (!sampler.config().penalties_enabled())
+      return reads.Argmax(logits, static_cast<std::uint32_t>(rows),
+                          predictions.data(), error_msg) &&
+             reads.Flush(error_msg);
     auto tentative = sampler.WithoutConstraint();
-    bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += kTileDrafts) {
+    for (std::size_t first = 0; first < rows; first += kTileDrafts) {
       const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
-      selected_logits_ = logits + first * config().vocab_size;
-      ok = GreedyMtpPredictions(predictions.subspan(first, count), tentative,
-                                drafts.subspan(first, count), error_msg);
-      for (std::size_t i = first; ok && i < first + count; ++i)
+      if (!reads.Greedy(logits + first * config().vocab_size, tentative,
+                        drafts.subspan(first, count),
+                        predictions.data() + first, error_msg))
+        return false;
+      for (std::size_t i = first; i < first + count; ++i)
         tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
     }
-    selected_logits_ = previous;
-    return ok;
+    return reads.Flush(error_msg);
   }
-  if (rows == 0 || rows > options_.max_logit_rows || rows > kTileDrafts ||
-      drafts.size() != rows || s_.mtp_ids == nullptr) {
+  if (drafts.size() != rows) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
   }
-  // Proposal selection has finished. Its two ID buffers and argmax scratch
-  // can be reused until the next draft head overwrites them.
-  const auto vocab = config().vocab_size;
-  // Keep the host upload alive until the final stream synchronization. This
-  // workspace is shared, never part of a session or its persistent snapshot.
-  std::vector<sampling::TokenPenalty> penalties;
-  if (sampler.config().penalties_enabled()) {
-    penalties.reserve(rows * (sampler.penalties().size() + rows));
-    // Drafts may violate the target grammar. Only their conditional penalty
-    // history is needed here; FinishDecode checks each winner's grammar.
-    auto tentative = sampler.WithoutConstraint();
-    GreedyPenaltyRows batch{};
-    std::array<const std::vector<float>*, kTileDrafts> row_bias{};
-    for (std::size_t row = 0; row < rows; ++row) {
-      const auto counts = tentative.penalties();
-      penalties.insert(penalties.end(), counts.begin(), counts.end());
-      batch.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
-      // Each row's own offsets: a drafted reasoning end starts the answer.
-      batch.han_bias[row] = tentative.han_bias();
-      row_bias[row] = tentative.logit_bias();
-      if (row + 1 < rows)
-        tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
-    }
-    if (penalties.size() > verification_penalty_capacity_) {
-      const auto capacity =
-          std::max(penalties.size(), 2 * verification_penalty_capacity_);
-      sampling::TokenPenalty* allocated = nullptr;
-      if (!Check(hip::AllocateDevice(&allocated, capacity * sizeof(*allocated)),
-                 "verification penalty allocation", error_msg))
-        return false;
-      (void)hipFree(verification_penalties_);
-      verification_penalties_ = allocated;
-      verification_penalty_capacity_ = capacity;
-    }
-    batch.penalties = verification_penalties_;
-    if (!SetHanRows(sampler, &batch, std::span(row_bias).first(rows),
-                    error_msg))
-      return false;
-    if (!penalties.empty() &&
-        !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
-                              penalties.size() * sizeof(penalties.front()),
-                              hipMemcpyHostToDevice, stream_),
-               "verification penalty upload", error_msg))
-      return false;
-    const auto& penalties_config = sampler.config();
-    PenalizedArgmax(
-        VerificationLogits(), batch, penalties_config.repeat_penalty,
-        penalties_config.frequency_penalty, penalties_config.presence_penalty,
-        reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
-        s_.mtp_argmax, rows, config().GenerationVocabSize(), stream_, vocab);
-  } else {
-    gufo::hip::LaunchBatchedGPUArgmax(
-        VerificationLogits(), s_.mtp_ids, rows, config().GenerationVocabSize(),
-        {reinterpret_cast<float*>(s_.mtp_scratch_ids),
-         MtpCandidateWorkspaceSize(vocab)},
-        stream_, vocab);
-    GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
-                           static_cast<std::uint32_t>(rows), vocab, stream_);
-  }
-  const bool copied = Check(
-      hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
-                     predictions.size_bytes(), hipMemcpyDeviceToHost, stream_),
-      "greedy MTP predictions download", error_msg);
-  // Drain even after a failed download before releasing the upload source.
-  const bool completed = Check(hipStreamSynchronize(stream_),
-                               "greedy MTP verification", error_msg);
-  return copied && completed;
+  return reads.Greedy(logits, sampler, drafts, predictions.data(), error_msg) &&
+         reads.Flush(error_msg);
 }
 
 bool Executor::CanCompactWideVerification(const sampling::SamplerState& sampler,
@@ -376,84 +545,111 @@ bool Executor::SampledMtpCandidates(
     std::span<std::span<const sampling::LogitCandidate>> output,
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
     std::string* error_msg) {
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   const auto rows = output.size();
+  Readback reads(*this);
   if (rows > kTileDrafts &&
       rows < std::max(options_.max_speculative, wide_rows_) &&
       drafts.size() == rows && CanCompactWideVerification(sampler, rows)) {
-    // Verify one penalty tile at a time, each with
-    // the penalty history of the drafts before it, kept beyond the next
-    // piece's download.
-    const float* previous = selected_logits_;
+    // Verify one penalty tile at a time, each with the penalty history of
+    // the drafts before it.
     const float* logits = VerificationLogits();
     auto tentative = sampler.WithoutConstraint();
-    wide_candidates_.resize(std::max(wide_candidates_.size(), rows));
-    bool ok = true;
-    for (std::size_t first = 0; ok && first < rows; first += kTileDrafts) {
+    for (std::size_t first = 0; first < rows; first += kTileDrafts) {
       const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
-      std::array<std::span<const sampling::LogitCandidate>, kTileDrafts>
-          piece{};
-      selected_logits_ = logits + first * config().vocab_size;
-      ok = SampledMtpCandidates(std::span(piece).first(count), tentative,
-                                drafts.subspan(first, count), error_msg);
-      for (std::size_t i = 0; ok && i < count; ++i) {
-        auto& kept = wide_candidates_[first + i];
-        kept.assign(piece[i].begin(), piece[i].end());
-        output[first + i] = kept;
-        tentative.Accept(static_cast<sampling::TokenId>(drafts[first + i]));
-      }
+      if (!reads.Sampled(logits + first * config().vocab_size, tentative,
+                         drafts.subspan(first, count),
+                         output.subspan(first, count), first, error_msg))
+        return false;
+      for (std::size_t i = first; i < first + count; ++i)
+        tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
     }
-    selected_logits_ = previous;
-    return ok;
+    return reads.Flush(error_msg);
   }
-  if (rows == 0 || rows > kTileDrafts || rows >= options_.max_speculative ||
-      rows != drafts.size() || verification_candidates_ == nullptr ||
-      !CanCompactMtpVerification(sampler)) {
-    AssignError(error_msg, "invalid compact MTP verification request");
-    return false;
+  return reads.Sampled(VerificationLogits(), sampler, drafts, output, 0,
+                       error_msg) &&
+         reads.Flush(error_msg);
+}
+
+bool Executor::ReadBatch(std::span<const BatchReadback> items,
+                         std::string* error_msg) {
+  DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
+  const std::size_t vocab = config().vocab_size;
+  const auto limit = std::max(options_.max_logit_rows, wide_rows_);
+  for (const auto& item : items) {
+    const auto rows = item.logits
+                          ? item.rows
+                          : static_cast<std::uint32_t>(item.drafts.size());
+    if (rows == 0 || rows > limit || item.row > batch_rows_ ||
+        rows > batch_rows_ - item.row) {
+      AssignError(error_msg, "logit rows outside the completed decode batch");
+      return false;
+    }
+    if (!item.logits &&
+        (item.sampler == nullptr ||
+         (item.greedy.size() != rows && item.sampled.size() != rows) ||
+         (!item.greedy.empty() && !item.sampled.empty()))) {
+      AssignError(error_msg, "invalid batched MTP verification request");
+      return false;
+    }
   }
-  auto& penalties = verification_penalty_host_;
-  penalties.clear();
-  GreedyPenaltyRows batch{};
-  std::array<const std::vector<float>*, kTileDrafts> row_bias{};
-  auto tentative = sampler.WithoutConstraint();
-  for (std::size_t row = 0; row < rows; ++row) {
-    const auto counts = tentative.penalties();
-    penalties.insert(penalties.end(), counts.begin(), counts.end());
-    batch.offsets[row + 1] = penalties.size();
-    // Each row's own offsets: a drafted reasoning end starts the answer.
-    batch.han_bias[row] = tentative.han_bias();
-    row_bias[row] = tentative.logit_bias();
-    if (row + 1 < rows)
-      tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+  const auto logits_of = [&](const BatchReadback& item) {
+    return batch_logits_ + std::size_t{item.row} * vocab;
+  };
+  const auto plain = [](const BatchReadback& item) {
+    return !item.logits && !item.greedy.empty() &&
+           !item.sampler->config().penalties_enabled();
+  };
+  Readback reads(*this);
+  for (const auto& item : items)
+    if (item.logits &&
+        !reads.Rows(logits_of(item), item.rows, item.logits, error_msg))
+      return false;
+  // Plain greedy rows share one argmax over the batch rows they span; the
+  // rows between them cost a few reads, each its own launch would cost a
+  // launch pair.
+  std::uint32_t low = batch_rows_, high = 0;
+  for (const auto& item : items)
+    if (plain(item)) {
+      low = std::min(low, item.row);
+      high = std::max(
+          high, item.row + static_cast<std::uint32_t>(item.drafts.size()));
+    }
+  std::vector<ArgmaxCandidate> spanned;
+  const bool merged = low < high && high - low <= kVerificationArgmaxRows;
+  if (merged) {
+    for (const auto& item : items)
+      if (plain(item) && (item.drafts.size() > kTileDrafts ||
+                          item.drafts.size() > options_.max_logit_rows)) {
+        AssignError(error_msg, "invalid greedy MTP verification request");
+        return false;
+      }
+    spanned.resize(high - low);
+    if (!reads.Argmax(batch_logits_ + std::size_t{low} * vocab, high - low,
+                      spanned.data(), error_msg))
+      return false;
   }
-  batch.penalties = verification_penalties_;
-  if (!SetHanRows(sampler, &batch, std::span(row_bias).first(rows), error_msg))
+  std::size_t kept = 0;
+  for (const auto& item : items) {
+    if (item.logits || (merged && plain(item)))
+      continue;
+    if (!item.greedy.empty()) {
+      if (!reads.Greedy(logits_of(item), *item.sampler, item.drafts,
+                        item.greedy.data(), error_msg))
+        return false;
+    } else {
+      if (!reads.Sampled(logits_of(item), *item.sampler, item.drafts,
+                         item.sampled, kept, error_msg))
+        return false;
+      kept += item.sampled.size();
+    }
+  }
+  if (!reads.Flush(error_msg))
     return false;
-  if (!penalties.empty() &&
-      !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
-                            penalties.size() * sizeof(penalties[0]),
-                            hipMemcpyHostToDevice, stream_),
-             "compact verification penalties", error_msg))
-    return false;
-  VerificationCandidates(VerificationLogits(), batch, s_.mtp_ids,
-                         s_.mtp_scratch_ids, verification_candidates_, rows,
-                         config().GenerationVocabSize(), stream_,
-                         config().vocab_size);
-  const auto count = rows * kMtpCandidates + penalties.size();
-  const bool copied = Check(
-      hipMemcpyAsync(verification_candidates_host_, verification_candidates_,
-                     count * sizeof(sampling::LogitCandidate),
-                     hipMemcpyDeviceToHost, stream_),
-      "compact verification candidates", error_msg);
-  const bool completed =
-      Check(hipStreamSynchronize(stream_), "compact verification", error_msg);
-  if (!copied || !completed)
-    return false;
-  for (std::size_t row = 0; row < rows; ++row)
-    output[row] = {
-        verification_candidates_host_ + row * kMtpCandidates +
-            batch.offsets[row],
-        kMtpCandidates + batch.offsets[row + 1] - batch.offsets[row]};
+  for (const auto& item : items)
+    if (merged && plain(item))
+      std::copy_n(spanned.begin() + (item.row - low), item.greedy.size(),
+                  item.greedy.begin());
   return true;
 }
 

@@ -1138,7 +1138,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                "pinned draft token", error_msg) ||
         !Check(e->host_allocations_.Allocate(&e->mtp_candidates_host_,
                                              sizeof(MtpCandidateLogits)),
-               "pinned draft candidates", error_msg)) {
+               "pinned draft candidates", error_msg) ||
+        !Check(e->host_allocations_.Allocate(
+                   &e->verification_argmax_host_,
+                   kVerificationArgmaxRows * sizeof(ArgmaxCandidate)),
+               "pinned verification predictions", error_msg)) {
       return nullptr;
     }
     std::construct_at(e->mtp_candidates_host_);
@@ -1158,7 +1162,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                  "verification penalties", error_msg))
         return nullptr;
       e->verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
-      e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
+      e->verification_candidate_capacity_ = candidates;
     }
   }
   for (void* p : a) {
@@ -2133,16 +2137,22 @@ std::size_t Executor::EstimateExl3PrefillScratchBytes(const Config& config,
       .bytes;
 }
 
-bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg) {
-  if (diagnostics_active_ || !format_.descriptor_workspace) {
-    AssignError(error_msg,
-                "MTP cycle diagnostics require an idle descriptor executor");
+bool Executor::BeginMtpCycleDiagnostics(std::string* error_msg,
+                                        bool device_counts) {
+  if (diagnostics_active_ || (device_counts && !format_.descriptor_workspace)) {
+    AssignError(
+        error_msg,
+        device_counts
+            ? "MTP cycle diagnostics require an idle descriptor executor"
+            : "MTP cycle diagnostics are already active");
     return false;
   }
   if (!Check(hipStreamSynchronize(stream_), "diagnostic cycle start",
              error_msg))
     return false;
   cycle_diagnostics_ = {};
+  diagnostic_counts_ = device_counts;
+  diagnostic_syncs_ = 0;
   diagnostic_depth_ = 0;
   diagnostic_phase_ = nullptr;
   diagnostic_started_ = std::chrono::steady_clock::now();
@@ -2164,6 +2174,7 @@ bool Executor::EndMtpCycleDiagnostics(std::uint64_t committed_tokens,
     return false;
   cycle_diagnostics_.committed_tokens = committed_tokens;
   cycle_diagnostics_.drafts = drafts;
+  cycle_diagnostics_.host_syncs = diagnostic_syncs_;
   cycle_diagnostics_.wall_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - diagnostic_started_)
@@ -2207,12 +2218,17 @@ Executor::DiagnosticPhase::~DiagnosticPhase() {
     case DiagnosticStage::kCatchUp:
       d.catch_up_ms += ms;
       break;
+    case DiagnosticStage::kResolve:
+      d.resolve_ms += ms;
+      break;
   }
 }
 
 bool Executor::DiagnosticCount(const std::uint32_t* device,
                                std::uint64_t* total,
                                std::string* error_msg) const {
+  if (!diagnostic_counts_)
+    return true;
   std::uint32_t count = 0;
   if (!Check(hipMemcpyAsync(&count, device, sizeof(count),
                             hipMemcpyDeviceToHost, stream_),
