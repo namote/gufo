@@ -1641,6 +1641,11 @@ private:
   /// Orders the main stream after the queued prefetches (end of every Run
   /// pass, so of every capture).
   void JoinWeightPrefetch();
+  /// Joins the queued prefetches when a pass's body exits, however it exits.
+  struct PrefetchJoin {
+    Executor* executor;
+    ~PrefetchJoin() { executor->JoinWeightPrefetch(); }
+  };
   /// Zeroes the fused decode launches' counters (RouterFused, the fused GDN,
   /// HcMixQ8Fused) on stream_ after a pass failed part-way, so a launch that
   /// never ran to completion cannot leave them set for the next pass. Not while

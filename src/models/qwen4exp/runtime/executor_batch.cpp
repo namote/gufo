@@ -2050,6 +2050,18 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
         return false;
       if (!ProjectBatchInputs(l, rows, error, false, mixed))
         return false;
+      // As a one-session mixer plan's prefetch step: while the recurrence or
+      // attention runs, warm the FFN mixer's down projection and this
+      // layer's output projection (not under sparse attention). A vector
+      // pass only (PrefetchWeights' row rule).
+      if (mixer.recurrent ||
+          std::ranges::none_of(
+              std::span(segments).first(wide ? wide_rows.segments()
+                                             : items.size()),
+              [](const auto& seg) { return seg.pooled.sparse; }))
+        PrefetchWeights(rows, &DecodeMixerDown(l.hc_ffn), kPrefetchMixerBytes,
+                        mixer.recurrent ? &l.ssm_out : &l.attn_out,
+                        kPrefetchOutputBytes);
       std::uint32_t gdn_active = 0;
       // Sessions' per-query attention rows, attended in one launch after
       // their programs. A wide pass's segments read the groups and rows the
@@ -2224,6 +2236,11 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       if (!MoeBatch(l, base.mixed, base.block_out, rows, error, mixed,
                     runs_at(il)))
         return false;
+      // The next layer's attention mixer follows the MoE epilogue, as in a
+      // one-session pass.
+      if (il + 1 < c.num_layers)
+        PrefetchWeights(rows, &DecodeMixerDown(layers[il + 1].hc_attn),
+                        kPrefetchMixerBytes);
       const DeviceMixer* next = il + 1 == c.num_layers ? &model_->hc_head()
                                 : c.IsPleLayer(il + 1)
                                     ? nullptr
@@ -2297,7 +2314,12 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
   };
   CountSync();
   if (!runtime_.RunPacked(
-          s_, base, body,
+          s_, base,
+          [&] {
+            // The drain covers the pass's weight prefetches too.
+            const PrefetchJoin join{this};
+            return body();
+          },
           [&](hipError_t status) { return Check(status, error); },
           work.drain_status))
     return false;

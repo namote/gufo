@@ -14694,3 +14694,64 @@ Greedy batched c03 output varies with the overlap schedule, so judge c03
 greedy by acceptance and ms/round, not by one rep. Open lead: F16 rows at
 k 2560 with an odd row count (or 6) take the guarded tile-4 path at 1.5-2.6x
 the full-tile time (table above).
+
+### 2026-12-15 — Packed decode passes: graph replay rejected on host evidence, weight prefetch enabled (kept)
+
+Question: does graph replay (or less host work) for packed passes cut the
+1.4-1.5 ms "wall - kernel" of a 4-6 row Qwen4 step? Correction first: the
+1-row row of the 12-14 profile ran in the same `--sessions 6` server, so it
+was eager too (graphs capture only at decode concurrency 1); it is not a
+graph-vs-eager comparison.
+
+Host timing, LD_PRELOAD shim on every HIP launch/copy/sync call
+(`build/concurrency-20261214/itemh/hcalls.c`, analysis scripts in the same
+directory's runs `q4off6`, `q4t0`, `q4t1`), HEAD 1c03fd82a build, Qwen4
+UD-Q4_K_XL, C4. Speculative off, 4-row step 30.70 ms median: the host
+enqueues the whole pass in 2.97 ms (1290 launches, 2.18 ms inside launch
+calls, 6 small H2D copies 0.04 ms) and then waits 27.3 ms in the drain, so
+inside a pass the GPU never waits for the host. Host time with the decode
+stream idle after its syncs: 0.39 ms per 4-row step (4 per-session 1 MB
+logits D2H + sync, then ~0.25 ms engine work), 0.09 ms per 1-row step. MTP7
+C4: 0.39 ms (t=0) / 0.37 ms (t=1) per verify cycle, 8-9 decode-stream syncs
+per cycle, 0.8-1.0 % of active time; in-pass enqueue stays 7-10x shorter
+than the GPU time of every pass class (draft, MTP body, verify). The rest of
+"wall - kernel" is GPU-side dispatch/ramp between ~1300 dependent kernels.
+(A roctracer trace instead shows ~300 us per 36-byte H2D control copy: a
+tracing artifact, absent untraced.)
+
+Options: (a) capture per packed shape key (session slots x rows each) with
+every per-session operand (KV/GDN state tables, positions, the host-side
+`seg.start`/`KvarnEndsGroup` branches) moved to device descriptor tables:
+touches most batch kernels, MTP widths vary per cycle so keys rarely repeat,
+and the 12-13 entry found that capture in a multi-session executor slowed
+later eager launches 11 %. Upper bound of its gain: the launch-gap
+microbench (graph 1.83-1.98 vs stream 1.95-2.16 us/dispatch) gives
+~0.2 ms per 1300-kernel step, and dropping solo graph replay on q4 measured
+-0.1 % (12-13). Not built. (b) Fewer host gaps at the step boundary: at
+most ~0.4 ms per cycle (~1 %), engine work (per-session commit/rollback
+syncs), item B's scope. Not done here. (c) The cheap item kept: the packed
+target pass issued no decode weight prefetch (trace: 78 `PrefetchRanges`
+launches per one-session pass, 0 per packed pass). Same points as the
+one-session pass: after the batched input projections prefetch the FFN
+mixer's down projection (4 MiB) and the layer's output projection (12 MiB;
+not when any segment attends sparsely), after the MoE the next layer's
+attention mixer down (4 MiB); join before RunPacked's drain. Gated by
+PrefetchWeights' existing rule (decode_prefetch_, at most kVecBatch rows),
+so EXL3 (prefetch off) and >8-row passes are unchanged. +16 lines in
+`executor_batch.cpp`, one shared `PrefetchJoin` guard, ~80 launches/pass.
+
+Measured, 512 tokens/request, 2 reps per arm, preflight OK. Speculative off
+(`q4off6`), head 1c03fd82a vs candidate, order H C C H, tok/s mean:
+C1 57.5 / 57.5, C4 128.4 / 130.4 (+1.6 %), C6 153.9 / 156.0 (+1.4 %); every
+candidate rep above every head rep at C4/C6. Against deployed 89b4c349a
+(timing.sh B C C B): C4 121.4 -> 130.5, C6 142.9 -> 156.0, C1 57.5 -> 57.6.
+MTP7 C4 (`q4`), head vs candidate H C C H: t=0 195.8 / 194.0, t=1 140.8 /
+142.9; reps spread 181.6-205.7 (batched greedy acceptance moves with the
+overlap schedule), so no MTP effect is resolvable either way. timing.sh vs
+deployed: q4 t=0 183.0 -> 195.4, t=1 143.3 -> 140.7 (one 133.1 rep);
+c03 (prefetch off, unchanged by this) t=0 87.7 -> 90.9, t=1 82.4 -> 85.6.
+Raw: `build/concurrency-20261214/itemh/{ab,speed}`, `timing-*.log`.
+Adopted by net gain: AR packed +1.5 %, MTP within noise. Checks: session_test
+q4 and fng full, attention_ops, kvarn_ops (k6v6, k8v8), mtp_kv_executor,
+exl3_wide_verification, route_policy passed; spec == AR on q4, fng, c03 (3
+prompts each). No threshold changed.

@@ -30,10 +30,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
   // Every pass (and so every capture) ends with its weight prefetches
   // joined, however it exits.
   const auto body = [&] {
-    struct Join {
-      Executor* executor;
-      ~Join() { executor->JoinWeightPrefetch(); }
-    } join{this};
+    const PrefetchJoin join{this};
     return pass();
   };
   // Host counters must observe each executed operation. Captured/replayed
