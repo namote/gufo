@@ -14634,3 +14634,22 @@ aggregate tok/s, B C C B vs deployed 89b4c349a (candidate HEAD d18857ca8):
 - Conclusion: concurrent decode is bound by the verify forward, which the
   profile above puts at ~79-81 % of its 240 GB/s floor; the per-row
   attention/BF16/router launches are the remaining non-bandwidth cost.
+
+### 2026-12-14 — Overlap-schedule check: equal acceptance does not pin sampled tokens
+
+`qwen4exp_session_test --draft-vocab-only` (q4 + MTP Q8_0) failed "sampled
+member 3 depends on its overlap schedule" on perf/concurrent-decode and
+already on a2587bf43 (2026-12-11), so it is not a regression of this range.
+Trace of member 3 (JSON constraint): batched draft candidate logits differ
+from solo (cycle 4, mixed-head pair: draft 310 at 20.44 batched vs 20.52
+solo; all-small pairs differ by an ulp to ~0.03), the accepted batched
+draft-state difference recorded above. Counts stayed equal (drafted 2,
+accepted 1), but the rejected draft's deferred correction max(0, p - q)
+resampled 4131 instead of 3061 with the same RNG draw. Scoring a mixed
+batch's small-head rows with their own draft head (instead of the full-head
+gather) did not change this: the difference is in the batched MTP body.
+Test criterion changed: old "equal draft stats => equal tokens, RNG, logits";
+new: a member whose tokens differ with equal stats also counts as moved and
+is checked for valid output; an RNG-state equality requirement was dropped
+because a residual whose support shrinks to one token takes no draw
+(SamplingDistribution::Sample), so equal counts do not pin the draws.

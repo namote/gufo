@@ -1285,7 +1285,9 @@ void CheckPoolExhaustionInMtpCohort(const std::shared_ptr<qfn::Model>& model) {
 // differs by an ulp can change how many proposals it accepts, and with that
 // how many draws it takes from its RNG: from that cycle on its tokens, RNG,
 // logits and state legitimately differ from the solo reference. Such a row
-// leaves the exact comparison and is only checked for valid output.
+// leaves the exact comparison and is only checked for valid output. Equal
+// counts do not imply equal tokens: draws against other draft probabilities
+// can pick another proposal or residual correction.
 bool DraftStatsDiffer(const qfn::Session::SpeculativeStats& a,
                       const qfn::Session::SpeculativeStats& b) {
   return a.cycles != b.cycles || a.drafted != b.drafted ||
@@ -2423,11 +2425,15 @@ void CheckSampledDraftHead(const std::shared_ptr<qfn::Model>& model) {
       const auto& a = reference.sessions[i]->Statistics();
       const auto& b = run.sessions[i]->Statistics();
       // A member whose acceptance moved with its peers takes other draws
-      // (DraftStatsDiffer): only valid output is checked.
-      if (DraftStatsDiffer(a, b)) {
+      // (DraftStatsDiffer): only valid output is checked. Equal acceptance
+      // does not pin its tokens: the batched draft probabilities can move a
+      // proposal or a rejected draft's correction (max(0, p - q)), and with
+      // it the later draws.
+      if (DraftStatsDiffer(a, b) ||
+          reference.generated[i] != run.generated[i]) {
         const auto where = "overlap member " + std::to_string(i);
         RequireValidRow(*model, *run.sessions[i], run.generated[i], where);
-        std::cout << where << " acceptance moved with its peers: accepted "
+        std::cout << where << " draws moved with its peers: accepted "
                   << a.accepted << "/" << b.accepted << " drafted " << a.drafted
                   << "/" << b.drafted << '\n';
         ++moved;
