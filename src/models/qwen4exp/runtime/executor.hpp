@@ -1736,7 +1736,8 @@ private:
   };
   struct Scratch;
   /// Stages each session's control in `controls` (one per item) and, with
-  /// `stage_tokens`, the items' tokens in tokens_host_.
+  /// `stage_tokens`, the items' tokens in tokens_host_. The caller has
+  /// run AllocateBatch, which owns `controls` and the packed buffers.
   bool BeginMtpCohort(MtpCohort& cohort, Session::Control* controls,
                       bool stage_tokens, std::string* error);
   /// `device_tokens`, when set, holds one input token per item on the

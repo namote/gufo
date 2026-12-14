@@ -1286,7 +1286,9 @@ bool Executor::RunMtpCohort(std::span<const MtpBatchItem> items,
                       {.kv_only = item.kv_only}, error);
   }
   MtpCohort cohort{.items = items};
-  if (!BeginMtpCohort(cohort, batch_controls_, true, error))
+  // batch_controls_ is allocated on the first packed pass; read it after.
+  if (!AllocateBatch(error) ||
+      !BeginMtpCohort(cohort, batch_controls_, true, error))
     return false;
   const Scratch base = s_;
   CountSync();
@@ -1320,9 +1322,6 @@ bool Executor::BeginMtpCohort(MtpCohort& cohort, Session::Control* controls,
     if (!item.session->Cancelled())
       item.session->PreserveSnapshots(item.session->position_,
                                       item.session->mtp_.position);
-  if (!AllocateBatch(error)) {
-    return false;
-  }
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     auto& session = *item.session;
