@@ -14298,3 +14298,176 @@ questions. Relative to the previous candidate the q27 restart tail
 and timing variation remain risks. No new claim on sampled tool
 selection or large batch identity. Raw evidence under `gpu/v22`
 and `gpu/v22-pair2` through `gpu/v22-pair4` in the same run root.
+
+### 2026-12-14 — Retain a usable stable prefix for final-row retries
+
+On `fce15c82`, all 92 c03 acquires on the long and cancellation
+workload required the last prompt row to run. The other three
+profiles could use the complete prompt on all 348 acquires. A
+complete prompt on disk can serve a later request in another
+context. It cannot serve that exact retry. In the running c03
+process 172, 672 and 668 each incurred repeated disk reads,
+about 141/161/160 MB respectively.
+
+Keep an aligned stable prefix already destined for disk on its
+slot, using the existing retry point, memory budget, writer and
+spacing. The model capability is per request. Check after spacing
+so planning creates no additional prefill split. A partial point
+cannot decode. An in-place point within 64 tokens covers the
+off-step prompt end. No additional cache tier or state copy.
+Net +11 runtime lines across two implementation files and one
+comment update. The simpler disk-only path remains the fallback.
+
+**Regression tests with assertions**
+
+- Of 180 tokens, 175 stable, alignment four. The old binary had
+  to read 172 from disk after publication. The new path held 32
+  bytes and retained 1,376 on the device. In place after
+  publication, 172 from disk after reopening, all rows checked.
+  A warm target at 263 still declined before alignment.
+- One rewind arena, writer blocked on 88 of 97. An unconditional
+  hold lost the next turn's 168 rewind. Leave space for one
+  rewind of equal packed size. Now 88 from the queue, 168 in
+  place. The unaligned full 97 control still restores on disk
+  for a different context.
+- Two rewind arenas. Inject a failed write at 96. Reserving the
+  margin alone let 172 evict the sole copy at 96. Allow a new
+  optional prefix to reclaim only published copies of other
+  slots. The new turn writes normally and 96 restores in place.
+
+**Rejected restore hint**
+
+On the same gfx1151 host and ext4 NVMe, exercised the actual
+eight restore helpers and validating reader on synthetic payloads
+without GPU copies. Add a will-need hint before the first
+256 KiB read of each larger file. Fresh process then read again,
+same checksums and byte counts, normal page discard, no global
+cache flush. ABBA and BAAB twice. Medians in ms, eight runs per
+arm. First pass checks every payload, second reuses verification.
+
+| Files × bytes | First, current→hint | Second, current→hint |
+|---|---:|---:|
+| 64 × 4,194,304 | 43.30→43.85 | 42.52→43.60 |
+| 36 × 3,145,728 | 19.70→20.32 | 18.48→19.00 |
+| 30 × 2,097,152 | 11.41→12.43 | 10.67→11.12 |
+| 64 × 1,048,576 | 11.90→13.13 | 11.50→12.42 |
+| 512 × 524,288 | 98.03→61.01 | 53.00→60.62 |
+| 4,096 × 135,680 | 128.08→128.64 | 128.10→127.69 |
+
+The 512 KiB first pass was noisy, four wins out of eight,
+means 211.59→208.26 and maxima 480.17→572.99. The smallest
+files are a control with no added hint. At 1–4 MiB, the sizes
+of private pieces in these tests, the hint lost on both passes.
+Leave foreground reads unchanged. Scratch source and all times
+in `build/cache-improve-20261213-DWIfHv/readbench`.
+
+**Checks**
+
+Release `b060db1d` from `257699407` plus this change, pinned
+ROCm 10.1. Same 86 code objects and 6,829 device symbols as
+`e1918a6e`. Passed component cache, scheduler, HTTP, all 88 PR
+checks and 1,223-file format check. Address, leak and undefined
+behavior checks passed with GCC for component cache and scheduler,
+Clang for HTTP. Repeated 17 cache cases ten times, all passed.
+
+**c03, eight slots, 262,144 context, MTP**
+
+Same settings and history as `gpu/v22/c03`. All 12 suites passed,
+365/508 drafts vs 363/503. All comparable request and answer
+hashes matched. Of four identical requests, one prefilled 5,428 tokens and its
+three peers prefilled eight each. Of 1,457 measurements 142 flagged. Concurrency
+128.33→128.46 s, mean TTFT 4,287→4,278 ms, 152,483 prefilled.
+Long context 159.05→158.72 s. Cold 75.18→75.11 s. At 98,468
+resume and replay kept 27 tokens to prefill, TTFT 200/200→200/201 ms.
+
+The final JSON stop at 98,368 went from disk to an in-place
+restore, 508→59 ms, TTFT 614→160. One sampled replay lost the
+second live copy at 98,382. It restored the held 98,368 instead,
+22→36 prefilled, 132→208 ms. These 14 tokens accounted for both
+coverage differences. No additional split on cold prefill.
+
+First process, 30 held prefix captures, no staging refusals, displaced
+jobs or rejected holds. Publications 109→89, 37.82→32.02 GB of
+payload, 22.48→19.26 GB read from sources. Off-step prompt ends
+39→31, 6.17→5.69 GB. Summed writer filesystem 16.19→12.04 s,
+sync 3.88→1.80, yield 26.52→27.55 and transfer wait 31.70→47.28.
+The learned 98,352 alone waited 0.52→9.22 s in the background.
+Large writes fell from ten to nine, reading 4.46→4.32 GB from sources.
+
+Text, thinking tool and legacy tool after cancellation all reused
+172/672/668 from the queue at 103/142/151 ms, after restart the
+same from disk at 233/179/201. Nine restart reads on both. At
+172 and 2,444, file time 10→108 and 18→125 ms explains the
+restart flags. Live disk reads 9→10, file time 1,331→192 ms.
+The cancelled turn drops its held point. The first queued retry
+releases its references too. Two immediate repeats read disk this
+time, TTFT 102→143 and 143→174 ms. Still an opportunity there.
+
+Same arguments as the earlier `gpu/v12` state and streaming
+checks. Both passed and outputs matched. State 9.23→9.92 s,
+277/337 drafts. Four disk reads became memory hits. Two schema
+snapshots grew the pool by 192 MiB each, costing 46/55 ms on
+allocation and 2 ms per copy, TTFT 520/518→564/572. Streaming
+41.30→40.60 s, 2,341/2,856 drafts, no TTFT flags. Different
+intervening changes make this an indicative comparison only.
+
+Eight integer answers correct solo and again eight-way after
+restart. All text, reasoning, tools and finish matched. Versus
+`gpu/v22/answers-c03` solo 828→838 ms, MTP 404/442 on both,
+7,177 prefilled. Fanout 1,332→1,450 ms, 311/320→319/326,
+397 prefilled. All eight read disk, no held captures in that
+process. Different admission order, queue maximum 446→442 ms,
+different draft counts. Treat the one fanout slowdown as noisy.
+
+**Short c03 histories, installed `105bf1dd`**
+
+Frozen requests, temperature zero, seed one, 48 bodies per run.
+A ran installed first. After the flags B reversed the order.
+Same bodies and prompt counts on all four. Mean times in ms.
+
+| Build | First TTFT | Retry TTFT | Mean TTFT | Wall | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Installed A | 459.26 | 170.37 | 314.82 | 1,232.36 | 611.34 | 54.34 |
+| Candidate A | 456.66 | 146.78 | 301.72 | 1,188.24 | 616.65 | 56.41 |
+| Candidate B | 465.58 | 147.65 | 306.61 | 1,239.59 | 607.93 | 53.62 |
+| Installed B | 522.79 | 157.09 | 339.94 | 1,284.81 | 578.60 | 51.93 |
+| Installed combined | 491.03 | 163.73 | 327.38 | 1,258.58 | 594.55 | 53.12 |
+| Candidate combined | 461.12 | 147.21 | 304.17 | 1,213.91 | 612.26 | 54.98 |
+
+Retry median 137.86→118.02, p95 351.41→340.29. In memory
+36→44 of 48. The installed retry check failed once in B. Identical
+body `4fed45b39d41` on requests 32 and 33, both live at 2,679,
+23 prefilled. They paraphrased the same checkpoint constraint in
+50 and 48 tokens. In A, live then disk, both had the same text.
+Across orders installed also changed both replies at 44 and 45.
+No attribution to rounding from this evidence. Candidate matched
+all 48 retries and all 48 across orders. Also 48/48 each vs
+`fce15c82`. Across installed and candidate 66/96 text matches.
+
+TTFT/wall/post-first flags 11/20/22, repeated 5/6/7. At 11
+installed replayed seven from a rewind, candidate 27 from disk,
+101/103→176/177 ms. At 12 a different prior answer made the
+candidate prefill 90 vs 27 on installed, 140/139→342/346. At
+16 replayed 105 vs 85, 334/335→386/387. With matching previous
+answers TTFT 181→137 ms, edits 355→339. At 20, 96 generated
+on both candidate runs, same 1,620 n-gram disk reads, wall
+2,029→3,139 ms. Sampled drive read/write await 0.48/0.48→
+19.35/44.95 ms, decode 50.9→32.0 tok/s. Retained the outlier.
+
+Publications in A/B 50/50→34/34, yield 23.85/23.93→13.48/12.98 s,
+transfer wait 3.05/2.85→0.18/0.14, files 5.07/11.55→2.02/5.11.
+Sync 0.41/2.70. Versus `fce15c82` sources 7.36→5.27 GB per run,
+off-step ends 24→12, 3.86→1.82 GB. Two previously live retries
+now read disk at 2,376 and 2,140. Using the original slot for the
+first retry no longer leaves the same live answer on a spare slot.
+
+**Decision**
+
+Keep. Fewer writes and a faster 98K restore. Versus the preceding
+candidate accept the 76 ms sampled replay loss, short retry mean
+145.81→147.21 and wall 1,205.79→1,213.91 ms. Short mean TTFT
+305.08→304.17. Versus installed, retry −10.1%, wall −3.5%,
+overall TTFT p95 +2.1%, concurrency 177.20–182.07→128.46 s
+(−27.5–29.4%), 98K cancellation 926–941→200 ms. No change to
+model math, memory limits, disk format or test criteria. Results
+in `build/cache-improve-20261213-DWIfHv/gpu/{v25,v25-pair2}`.

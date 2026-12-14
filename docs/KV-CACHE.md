@@ -554,11 +554,17 @@ chunks are shared with the next checkpoint. An older binary rejects these
 manifests at startup and its orphan recovery removes them. The functional
 checkers exempt prompt ends from the spacing gaps, as learned boundaries.
 
-With device-retained rows and whole-prompt reuse the session keeps one
-prompt end in memory for immediate retries. Requests that require the
-final row use the ordinary disk write, leaving rewind space for earlier
-boundaries. For a held prompt the writer reads the same host arenas and
-retained rows.
+When the device can retain rows, a session can keep one retry point
+in memory. It keeps the complete prompt if the request can decode
+from it. A request that must run the last row can keep an aligned
+stable prefix it is already writing. The retry then processes the
+remaining tokens. This adds no prefill split. A held prefix within
+64 tokens of the end also covers the off-step prompt write.
+
+The writer uses the same host arenas and retained rows. Holding a
+prefix leaves room for a rewind of the same size while the writer
+owns those arenas. It can reclaim published copies. If space is
+still tight the prefix takes the ordinary disk path.
 Publication leaves the point in the existing rewind budget, even if the
 write finishes before the answer. It expires on replacement, slot reset
 or snapshot idle timeout. When space runs short, the least recently used

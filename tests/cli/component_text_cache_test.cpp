@@ -5293,8 +5293,8 @@ void StableBoundaryRewindServesADivergentTail() {
   }
 }
 void StableBoundaryRewindNeedsNoDiskOnly() {
-  // With a disk the stable boundary goes to disk as before: no rewind point
-  // is kept for it (StableRewind applies only without one).
+  // With a disk and whole-prompt reuse, keep the complete prompt.
+  // The stable boundary goes to disk without a rewind point.
   const TemporaryDirectory temp("gufo-component-stable-rewind-disk");
   const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
                                         .capacity_bytes = 1 << 22};
@@ -6072,10 +6072,97 @@ void RewindSharesRowsWithPendingCheckpoints() {
     retry->Invalidate();
   }
 }
-void FinalRowRequestLeavesRoomForRewind() {
-  // The first write stalls. Its full prompt cannot serve this context's
-  // retry. Keep it on disk for contexts that can decode it, leaving the
-  // sole rewind arena for a later turn that rewrites the reply.
+void FinalRowRetryUsesStableCheckpoint() {
+  // The context needs fresh logits on its last row. A disk-backed
+  // stable prefix already captured for the next turn can serve it.
+  const TemporaryDirectory temp("gufo-component-final-row-retry");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24,
+                                        .min_checkpoint_step_tokens = 128};
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->alignment = 4;
+  auto context = std::make_shared<TextPromptContext>();
+  context->requires_final_prompt_row = true;
+  std::vector<TextRunnerToken> prompt(180);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  const auto prefix = std::span(prompt).first(172);
+  const auto check = [&](ComponentTextCache& cache, bool disk_hit) {
+    auto retry = cache.Acquire(prompt, {}, context, true, 175, true);
+    assert(retry->cached_tokens() == prefix.size());
+    assert(retry->restored_from_disk() == disk_hit);
+    const auto& slot = dynamic_cast<State&>(retry->state()).slot;
+    assert(std::ranges::equal(runner->adapter->TargetRows(slot), prefix));
+    retry->Invalidate();
+  };
+  {
+    ComponentTextCache cache(runner, 1, disk);
+    StallRelease release{runner->gate};
+    auto turn = cache.Acquire(prompt, {}, context, true, 175, true);
+    CapturePrefix(*runner, *turn, prefix, 0, SnapshotPurpose::kContinuation);
+    const auto end = TakePrefix(*runner, *turn, prompt, prefix.size(),
+                                SnapshotPurpose::kContinuation);
+    CommitWithReply(*runner, *turn, prompt);
+    // The held prefix cannot decode as a complete prompt, even for
+    // a context that would otherwise allow it.
+    assert(cache.CachedPrefixTokens(prefix, nullptr) < prefix.size());
+    release.Release();
+    assert(WaitWritten(cache));
+    check(cache, false);
+    assert(!end);
+  }
+  ComponentTextCache reopened(runner, 1, disk);
+  assert(reopened.CachedPrefixTokens(prompt, nullptr) == prefix.size());
+  check(reopened, true);
+  // A nearby warm continuation still respects disk spacing. The
+  // planner checks this before aligning the requested boundary.
+  auto next = prompt;
+  next.resize(280, 11);
+  auto warm = reopened.Acquire(next, {}, context, true, 263, true);
+  assert(warm->cached_tokens() == 172 && warm->CaptureRefused(263));
+  warm->Invalidate();
+}
+void FinalRowPrefixPreservesUnpublishedRetry() {
+  // Two rewind arenas. An optional prefix must not evict the only
+  // copy of another slot's prompt to leave one arena free.
+  const TemporaryDirectory temp("gufo-component-final-row-pressure");
+  auto runner = std::make_shared<Runner>();
+  runner->retain_rows = true;
+  runner->retained_draft_end = 1 << 20;
+  runner->snapshot_bytes = 8 * runner->snapshot_arena_bytes;
+  ComponentTextCache cache(
+      runner, 2,
+      TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                 .capacity_bytes = 1 << 24});
+  std::atomic<bool> failed{};
+  runner->background_stream = [&] {
+    if (!failed.exchange(true))
+      throw std::runtime_error("injected retry write failure");
+  };
+  const std::vector<TextRunnerToken> first(96, 11), next(180, 12);
+  auto seed = cache.Acquire(first, {}, {}, true, 88, true);
+  CapturePrefix(*runner, *seed, first, 0, SnapshotPurpose::kContinuation);
+  CommitWithReply(*runner, *seed, first);
+  const bool written = WaitWritten(cache);
+  assert(written && failed);
+  runner->background_stream = {};
+  auto context = std::make_shared<TextPromptContext>();
+  context->requires_final_prompt_row = true;
+  auto turn = cache.Acquire(next, {}, context, true, 172, true);
+  CapturePrefix(*runner, *turn, std::span(next).first(172), 0,
+                SnapshotPurpose::kContinuation);
+  assert(WaitWritten(cache));
+  auto retry = cache.Acquire(first, {}, {}, true, 88, true);
+  assert(retry->cached_tokens() == first.size() &&
+         !retry->restored_from_disk());
+  retry->Invalidate();
+  turn->Invalidate();
+}
+void FinalRowRequestLeavesRoomForRewind(bool stable) {
+  // The first write stalls on either the full prompt or its usable
+  // stable prefix. Leave the sole rewind arena for a later turn
+  // that rewrites the reply.
   const TemporaryDirectory temp("gufo-component-final-row-rewind");
   const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
                                         .capacity_bytes = 1 << 24,
@@ -6090,17 +6177,23 @@ void FinalRowRequestLeavesRoomForRewind() {
   const std::vector<TextRunnerToken> first(97, 101), next(200, 101);
   ComponentTextCache cache(runner, 2, disk);
   StallRelease release{runner->gate};
-  auto seed = cache.Acquire(first, {}, context, true, first.size(), true);
-  CapturePrefix(*runner, *seed, first, 0, SnapshotPurpose::kContinuation);
+  const auto prefix = std::span(first).first(stable ? 88 : first.size());
+  auto seed = cache.Acquire(first, {}, context, true, prefix.size(), true);
+  CapturePrefix(*runner, *seed, prefix, 0, SnapshotPurpose::kContinuation);
+  if (stable) {
+    auto& slot = dynamic_cast<State&>(seed->state()).slot;
+    const auto tail = std::span(first).subspan(prefix.size());
+    runner->adapter->Append(slot, tail, tail);
+  }
   CommitWithReply(*runner, *seed, first);
   for (int i = 0; i < 400 && !runner->gate->entered; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   assert(runner->gate->entered);
   assert(cache.CachedPrefixTokens(first, context.get()) < first.size());
   auto turn = cache.Acquire(next, {}, context, true, 168, true);
-  assert(turn->cached_tokens() == 0);
-  CapturePrefix(*runner, *turn, std::span(next).first(168), 0,
-                SnapshotPurpose::kContinuation);
+  assert(turn->cached_tokens() == (stable ? prefix.size() : 0));
+  CapturePrefix(*runner, *turn, std::span(next).first(168),
+                turn->cached_tokens(), SnapshotPurpose::kContinuation);
   auto& state = dynamic_cast<State&>(turn->state());
   const auto tail = std::span(next).subspan(168);
   runner->adapter->Append(state.slot, tail, tail);
@@ -6111,10 +6204,11 @@ void FinalRowRequestLeavesRoomForRewind() {
   assert(retry->cached_tokens() == 168 && !retry->restored_from_disk());
   retry->Invalidate();
   auto whole = cache.Acquire(first, {}, {}, true, first.size(), true);
-  assert(whole->cached_tokens() == first.size());
+  assert(whole->cached_tokens() == prefix.size());
   assert(whole->restored_from_disk());
   const auto& restored = dynamic_cast<State&>(whole->state());
-  assert(std::ranges::equal(runner->adapter->TargetRows(restored.slot), first));
+  assert(
+      std::ranges::equal(runner->adapter->TargetRows(restored.slot), prefix));
 }
 void PublishedPromptEndYieldsToRewind() {
   // On the same slot a rewritten reply needs a new rewind point. The
@@ -6712,7 +6806,10 @@ int main(int argc, char** argv) {
       CASE(RepeatedFrontierKeepsTheRewindDecision(false)),
       CASE(RepeatedFrontierKeepsTheRewindDecision(true)),
       CASE(RewindSharesRowsWithPendingCheckpoints()),
-      CASE(FinalRowRequestLeavesRoomForRewind()),
+      CASE(FinalRowRetryUsesStableCheckpoint()),
+      CASE(FinalRowPrefixPreservesUnpublishedRetry()),
+      CASE(FinalRowRequestLeavesRoomForRewind(false)),
+      CASE(FinalRowRequestLeavesRoomForRewind(true)),
       CASE(RewindDropsRowsOfAnotherImage()),
       CASE(IdenticalPeerRestoresAHeldPromptEndIntoAnotherSlot()),
       CASE(ConcurrentForksShareTheLeadersCheckpoint()),

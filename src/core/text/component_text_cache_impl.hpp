@@ -468,10 +468,10 @@ struct ComponentTextCache::Impl {
     // The current rewind boundary was published and released. Its generated
     // reply frontier must not become a replacement disk write on idle/reset.
     bool frontier_dead{};
-    // The held prompt end of the request that left the live frontier (a
-    // prefix of live_tokens): its complete prompt, kept in host arenas and
-    // retained device rows like a rewind point, so an unchanged retry or a
-    // regenerate restores it in place. It stays until replaced, reset,
+    // A retry point on the live frontier. The complete prompt if it
+    // can decode the retry, or a disk-backed stable prefix when the
+    // last row must run. Like a rewind point it holds host arenas and
+    // retained device rows. It stays until replaced, reset,
     // idle past reassignment_snapshot_idle or evicted for space. A disk
     // writer reads the same pieces. Publication makes this point the
     // first to yield space to other captures.
@@ -510,8 +510,8 @@ struct ComponentTextCache::Impl {
         const bool held = point != e.rewind;
         // Below the prompt end (the next token is decoded from it), aligned
         // (prefill continues it exactly), and still the slot's own history.
-        // A held prompt end was captured after its first token, so it also
-        // decodes the next token of the same prompt.
+        // Only a complete prompt captured after the first token
+        // can decode the next token of the same prompt.
         const bool exact =
             held && point->decodes && whole && n == prompt.size();
         if (!n || (n >= prompt.size() && !exact) ||
@@ -598,7 +598,7 @@ struct ComponentTextCache::Impl {
   // in step with it, as a restore from a RAM checkpoint would. Device-row
   // pieces stay with their slot, which is executing.
   // Without a disk, a busy slot's rewind point at this prompt's stable
-  // boundary (StableRewind, which replaces the held prompt end) serves it
+  // boundary (StableBoundary, which replaces the held prompt end) serves it
   // too, within kUncoveredCaptureTokens of its end: the request prefills
   // the rest.
   [[nodiscard]] std::shared_ptr<RewindPoint> HeldElsewhere(
@@ -2393,7 +2393,7 @@ struct ComponentTextCache::Lease::Impl {
   // Copies deferred_rows into the point's arenas before the slot is
   // committed; drops the point when they do not fit or the copy fails.
   void CompleteRewindRows() noexcept;
-  // The held prompt end this request captured, its slot's at Commit.
+  // The retry point this request captured, its slot's at Commit.
   std::shared_ptr<RewindPoint> held_point;
   ContinuationLookup lookup_result;
   ComponentCacheMetrics metrics;
@@ -2412,9 +2412,9 @@ struct ComponentTextCache::Lease::Impl {
   // Whether a capture at `boundary` becomes this request's rewind point: a
   // boundary past the reused one and before the prompt end.
   [[nodiscard]] bool RewindEligible(std::size_t boundary) const {
-    return (rewind_wanted || StableRewind(boundary)) && cache->snapshot_pool &&
-           !write_back && !live_frontier && !before_reset &&
-           boundary > cached && boundary < prompt.size();
+    return (rewind_wanted || (!cache->queue && StableBoundary(boundary))) &&
+           cache->snapshot_pool && !write_back && !live_frontier &&
+           !before_reset && boundary > cached && boundary < prompt.size();
   }
   // Without a disk, this request's stable boundary (its last turn's, on the
   // prefill alignment) is its rewind point too: the conversation's next
@@ -2422,12 +2422,9 @@ struct ComponentTextCache::Lease::Impl {
   // nothing else keeps it. It replaces the held prompt end (NearRewind), so
   // the request still captures once; an unchanged retry prefills the few
   // framing tokens after it.
-  [[nodiscard]] bool StableRewind(std::size_t boundary) const {
-    // A short prompt's boundary is not kept: re-prefilling it costs less
-    // than a capture before the first token, and its held prompt end
-    // (captured after that token) still serves an unchanged retry.
-    return !cache->queue &&
-           stable >= ComponentTextCache::Impl::kUncoveredCaptureTokens &&
+  [[nodiscard]] bool StableBoundary(std::size_t boundary) const {
+    // A short prefix costs less to replay than to capture.
+    return stable >= ComponentTextCache::Impl::kUncoveredCaptureTokens &&
            boundary <= stable && stable - boundary < cache->prefill_alignment;
   }
   // Whether capture_tokens is this request's whole prompt, captured for the
@@ -2442,40 +2439,45 @@ struct ComponentTextCache::Lease::Impl {
   // Whether this request's rewind point lies within kUncoveredCaptureTokens
   // before `boundary`: it already serves a retry there in place, and goes to
   // disk before its slot is reset.
-  // Without a disk, so does the point at this request's stable boundary
-  // that it was served from in place (a retry): it stays on the slot. One
-  // restored from another slot (HeldElsewhere) is not this slot's.
+  // A held stable prefix also covers a retry on this slot. An in-place
+  // restore keeps the point, a restore from another slot does not.
   [[nodiscard]] bool NearRewind(std::size_t boundary) const {
     const auto near = [&](std::size_t tokens) {
       return tokens + ComponentTextCache::Impl::kUncoveredCaptureTokens >=
              boundary;
     };
     return (rewind_point && near(rewind_point->tokens.size())) ||
-           (rewound_in_place && StableRewind(cached) && near(cached));
+           (held_point && !held_point->decodes &&
+            near(held_point->tokens.size())) ||
+           (rewound_in_place && (!cache->queue || !whole_prompt) &&
+            StableBoundary(cached) && near(cached));
   }
-  // Whether a capture at `boundary` for `capture_purpose` is this request's
-  // complete prompt, past the reused boundary, unless its rewind point lies
-  // just before (NearRewind): the slot's held prompt end.
-  [[nodiscard]] bool PromptEndEligible(std::size_t boundary,
-                                       SnapshotPurpose capture_purpose) const {
-    return !write_back && !live_frontier && !before_reset &&
-           capture_purpose != SnapshotPurpose::kBranchPoint &&
-           capture_purpose != SnapshotPurpose::kHistory &&
-           boundary == prompt.size() && boundary > cached &&
-           !NearRewind(boundary);
+  // Hold a retry point past the reused boundary. If the final row must
+  // run, take the stable prefix only when already writing it to disk.
+  // This never asks the planner for an extra prefill split.
+  [[nodiscard]] bool RetryEligible(std::size_t boundary,
+                                   SnapshotPurpose capture_purpose) const {
+    if (write_back || live_frontier || before_reset ||
+        capture_purpose == SnapshotPurpose::kBranchPoint ||
+        capture_purpose == SnapshotPurpose::kHistory || boundary <= cached)
+      return false;
+    if (cache->queue && !whole_prompt)
+      return boundary < prompt.size() && StableBoundary(boundary) &&
+             boundary % cache->prefill_alignment == 0;
+    return boundary == prompt.size() && !NearRewind(boundary);
   }
   // On a cache without a disk it is kept in memory only (HeldBudget).
   [[nodiscard]] bool HeldEligible(std::size_t boundary,
                                   SnapshotPurpose capture_purpose) const {
     return cache->HeldBudget() && !cache->queue &&
-           PromptEndEligible(boundary, capture_purpose);
+           RetryEligible(boundary, capture_purpose);
   }
   // Keeps the slot's state at capture_tokens as this request's rewind point,
   // and queues it for the disk too when the disk step allows. Returns null
-  // when refused (logged). With `as_held`, it is the request's held prompt
-  // end instead. Without `on_disk` it is kept in memory only (HeldBudget,
-  // evicting other slots' held prompt ends). With it, it is the prompt
-  // end's disk write (an off-step prompt end with `off_step`), charged to
+  // when refused (logged). With `as_held`, it is the request's retry
+  // point. Without `on_disk` it is kept in memory only (HeldBudget,
+  // evicting other slots' held prompt ends). With it, it is a prompt
+  // write (an off-step prompt end with `off_step`), charged to
   // the rewind arenas like the write that shares its pieces. Refused
   // unless the adapter retains rows in device storage (the write then reads
   // what the ordinary capture would, plus host copies of the small

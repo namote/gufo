@@ -50,11 +50,10 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       return {};
     }
   }
-  // Keep the prompt end in the rewind budget only if it can serve
-  // an unchanged retry. A request that must run the final row, or
-  // cannot keep the point, still gets the ordinary disk write below.
-  if (whole_prompt && PromptEndEligible(capture_tokens.size(), purpose) &&
-      std::ranges::equal(capture_tokens, prompt))
+  // Share this disk capture with a retry if the slot can retain it.
+  // A refusal leaves the ordinary disk write below.
+  if (RetryEligible(capture_tokens.size(), purpose) &&
+      ComponentTextCache::Impl::Prefixes(capture_tokens, prompt))
     if (auto snapshot = CaptureRewind(true, true, off_step))
       return snapshot;
   const auto positions = cache->resources->adapter->Positions(slot.Execution());
@@ -501,7 +500,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   point->lineage = entry->history->Lineage();
   point->branch = entry->branch;
   point->persist = persist;
-  point->decodes = as_held;
+  point->decodes = as_held && n == prompt.size();
   // Host pieces, and the point's piece each fills.
   std::vector<SlotPiece> staged;
   std::vector<std::size_t> staged_at;
@@ -653,11 +652,20 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   const auto admit = [&](std::size_t staged_need) {
     const auto reserve = whole > staged_need ? whole - staged_need : 0;
     const auto need = staged_need + reserve;
+    // A held prefix is optional. Leave space for a rewind of this size
+    // even if the disk writer still owns the prefix when the reply changes.
+    const bool held_prefix = on_disk && !point->decodes;
+    auto limit = budget;
+    if (held_prefix) {
+      if (need > budget / 2)
+        return false;
+      limit -= need;
+    }
     for (;;) {
       auto charged = charged_bytes.load();
       bool fits = true;
       do {
-        if (charged + need > budget + std::min(credit, charged)) {
+        if (charged + need > limit + std::min(credit, charged)) {
           fits = false;
           break;
         }
@@ -671,7 +679,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
       // Reclaim a published copy before an unbacked retry point.
       if (cache->queue && !in_memory && EvictHeld(charged_bytes, true, as_held))
         continue;
-      if (!EvictHeld(charged_bytes, false))
+      if (held_prefix || !EvictHeld(charged_bytes, false))
         return false;
     }
   };
@@ -701,13 +709,14 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   if (as_held) {
     if (on_disk) {
       queued =
-          cache->PersistRewind(*entry, point, off_step, "prompt_end", true,
+          cache->PersistRewind(*entry, point, off_step,
+                               point->decodes ? "prompt_end" : "prompt", true,
                                off_step ? cache::CheckpointPurpose::kPromptEnd
                                         : cache::CheckpointPurpose::kPrompt,
                                false);
       if (!queued)
         return refused("not_queued", point->host_bytes);
-      // Counted as the prompt-end capture it replaces.
+      // Counted as the ordinary capture it replaces.
       ++metrics.captures;
       metrics.device_payload_bytes += point->device_bytes;
       const std::lock_guard lock(cache->mutex);

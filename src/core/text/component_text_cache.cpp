@@ -268,7 +268,7 @@ std::size_t ComponentTextCache::ReleaseIdleRewinds(
           idle.push_back(std::exchange(entry->prompt_end, {}));
         if (entry->previous)
           idle.push_back(std::exchange(entry->previous, {}));
-        // Without a disk, so do stable-boundary rewind points (StableRewind;
+        // Without a disk, so do stable-boundary rewind points (StableBoundary;
         // there is nowhere to write them first). A conversation that
         // rewrites its replies keeps its point until reassignment.
         if (!impl_->queue && entry->rewind && !entry->drops_reply)
