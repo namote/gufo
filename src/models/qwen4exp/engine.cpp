@@ -246,7 +246,10 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
-  m->batch_policy_.emplace(kDefaultMtpCosts, options.width_mode);
+  m->cycle_costs_.emplace(
+      MtpCostTableFor({c.num_layers, c.hidden_size, c.num_experts,
+                       c.num_experts_used, c.expert_ff}));
+  m->batch_policy_.emplace(*m->cycle_costs_, options.width_mode);
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
@@ -808,7 +811,8 @@ Session::Session(std::shared_ptr<Model> model,
                  std::unique_ptr<rocm::Session> session)
     : model_(std::move(model)),
       session_(std::move(session)),
-      draft_length_(kDefaultMtpCosts, model_->options_.max_draft_tokens,
+      draft_length_(model_->cycle_costs_->Table(),
+                    model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency(), model_->options_.width_mode),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
@@ -1275,9 +1279,10 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   if (MtpEnabled() && model_->draft_subset_) {
     // The next request's sampler/head is not known yet. Avoid discarding
     // existing scratch that either eligible policy can use after restore.
-    next_drafts = std::max(next_drafts,
-                           restored_policy.Choose(remaining ? remaining - 1 : 0,
-                                                  header.token_count, 0, true));
+    next_drafts = std::max(
+        next_drafts, restored_policy.Choose(
+                         remaining ? remaining - 1 : 0, header.token_count,
+                         {.kind = MtpCycleKind::kSampledSubset}));
   }
   if (!model_->executor_->RestoreSnapshot(
           *session_,
@@ -1982,7 +1987,6 @@ struct Session::PendingDecode {
   MtpCandidateLogits candidates;
   std::int32_t draft{0};
   bool draft_subset{false};  ///< this cycle drafts through the subset head
-  bool sampled_subset_cost{false};
   bool planned_greedy{false};
   /// Trailing chain tokens copied by prompt lookup (after the MTP drafts).
   std::uint32_t lookup{0};
@@ -1991,7 +1995,8 @@ struct Session::PendingDecode {
   /// Identical copy budget in isolated and batched execution; zero on the
   /// request's first speculative step.
   std::size_t lookup_cap{0};
-  std::uint32_t policy_concurrency{0};
+  /// How the length controller prices this cycle (MtpCyclePricing).
+  MtpPricing pricing;
   /// A copy-only cycle here may verify more than max_speculative() rows.
   bool wide{false};
   /// Row of the verification pass holding chain[0] (a batch offset).
@@ -2172,9 +2177,9 @@ bool Session::ProposalWork::ProposeOne(
   const bool allow_subset = MtpDraftSubsetAllowed(
       sampler.config().uses_random_sampling(),
       session.model_->DecodeConcurrency(), occupancy, batch_drafts.has_value());
-  pending->policy_concurrency = MtpPolicyConcurrency(
+  pending->pricing = MtpCyclePricing(
       sampler.config().uses_random_sampling(), sampler.config().seed >= 0,
-      batch_drafts.has_value(), occupancy);
+      batch_drafts.has_value(), occupancy, *session.model_->cycle_costs_);
   pending->planned_greedy =
       batch_drafts.has_value() && !sampler.config().uses_random_sampling();
   // A serial greedy cycle, on any session count, stops its chain by draft
@@ -2195,7 +2200,7 @@ bool Session::ProposalWork::ProposeOne(
           .ConfidenceApplies();
   const auto width = session.draft_length_.VerificationRows(
       cap, session.MtpEnabled(), batch_drafts, confidence_rule,
-      session.Position(), pending->policy_concurrency);
+      session.Position(), pending->pricing);
   if (width == 0) {
     result->stop = true;
     return true;
@@ -2304,15 +2309,14 @@ bool Session::ProposalWork::ProposeOne(
   // Keep the established costs within two blocks of the remaining budget.
   // Full target rows (for example, active tool constraints) also keep their
   // original costs; the smaller-head curve does not price their transfers.
-  pending->sampled_subset_cost =
-      sampled && gpu_verification && pending->draft_subset &&
-      std::min(max_tokens, room) > 2 * exec.max_speculative();
-  if (pending->sampled_subset_cost && !batch_drafts) {
+  if (sampled && gpu_verification && pending->draft_subset &&
+      std::min(max_tokens, room) > 2 * exec.max_speculative()) {
+    pending->pricing.kind = MtpCycleKind::kSampledSubset;
     // Price the head actually used, after vocabulary fallback and the copy
-    // bypass. The policy depends only on committed history, not timings.
-    pending->width = session.draft_length_.VerificationRows(
-        cap, true, batch_drafts, false, base, pending->policy_concurrency,
-        true);
+    // bypass. A seeded request's pricing reads no timings (MtpCyclePricing).
+    if (!batch_drafts)
+      pending->width = session.draft_length_.VerificationRows(
+          cap, true, batch_drafts, false, base, pending->pricing);
   }
   const bool candidates = sampled || confidence_rule || pending->scaled_greedy;
   // A confidence-rule cycle reads only the argmax and the candidates near
@@ -2580,10 +2584,9 @@ bool Session::PublishDecode(const DecodeRequest& request,
           // A target stop leaves the proposals after it unjudged.
           dflash_length_->Observe(keep - 1, result->stop ? keep - 1 : k - 1);
         } else {
-          draft_length_.Observe(
-              observed, result->stop || mtp_all ? observed : mtp_drafts, base,
-              pending.policy_concurrency, pending.sampled_subset_cost,
-              pending.planned_greedy);
+          draft_length_.Observe(observed,
+                                result->stop || mtp_all ? observed : mtp_drafts,
+                                base, pending.pricing, pending.planned_greedy);
         }
 
         if (pending.correction)
@@ -2803,7 +2806,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
       return true;
     }
     if (pending.lookup != 0)
-      model_->batch_policy_->SkipCycle();
+      model_->cycle_costs_->SkipCycle();
     float* logits = !pending.speculative       ? logits_.data()
                     : pending.gpu_verification ? nullptr
                                                : verify_logits_.data();
@@ -2845,9 +2848,29 @@ bool Session::DecodeStep(std::size_t max_tokens,
     }
     return finish();
   };
-  return core::speculative::VerificationLoop::RunPrepared(
+  const auto context = Position();
+  const auto cycle_start = std::chrono::steady_clock::now();
+  const bool ok = core::speculative::VerificationLoop::RunPrepared(
       provider, request, verify,
       [&] { return attempted_wide && session_->WidePassUndone(); });
+  // A serial cycle is a cohort cycle only for a lone request; a session
+  // stepping beside others (long proposals, a retried batch member) would
+  // charge its catch-up to the wrong chain.
+  auto& costs = *model_->cycle_costs_;
+  if (occupancy != 1) {
+    costs.SkipCycle();
+  } else if (ok && valid_ && !proposal.chain.empty() && proposal.lookup == 0 &&
+             MtpEnabled() && !dflash_length_) {
+    costs.Observe(1, context,
+                  proposal.speculative
+                      ? static_cast<std::uint32_t>(proposal.chain.size() - 1)
+                      : 0U,
+                  std::chrono::duration<float, std::milli>(
+                      std::chrono::steady_clock::now() - cycle_start)
+                      .count(),
+                  proposal.pricing.kind);
+  }
+  return ok;
 }
 
 template<class Request>
@@ -3134,7 +3157,10 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     r.session->ApplyDynamicAbliteration();
   std::optional<std::uint32_t> batch_drafts;
   std::uint32_t batch_context = 0;
-  auto& policy = *requests.front().session->model_->batch_policy_;
+  for (const auto& r : requests)
+    batch_context = std::max(batch_context, r.session->Position());
+  auto& model = *requests.front().session->model_;
+  auto& cycle_costs = *model.cycle_costs_;
   if (std::ranges::all_of(
           requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
       std::ranges::none_of(requests, [](const auto& request) {
@@ -3149,10 +3175,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                  static_cast<std::uint32_t>(
                      std::min<std::size_t>(cap, exec.max_speculative())) -
                      (cap != 0)};
-      batch_context = std::max(batch_context, r.session->Position());
     }
-    batch_drafts =
-        policy.Choose(std::span(rows).first(requests.size()), batch_context);
+    batch_drafts = model.batch_policy_->Choose(
+        std::span(rows).first(requests.size()), batch_context);
   }
   const auto cycle_start = std::chrono::steady_clock::now();
   std::vector<PendingDecode> proposals(requests.size());
@@ -3228,15 +3253,35 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         failure);
     const bool used_lookup = std::ranges::any_of(
         pending, [](const auto& p) { return p.lookup != 0; });
-    if (used_lookup)
-      policy.SkipCycle();
-    if (!used_lookup && batch_drafts && items.size() == requests.size() &&
-        std::ranges::all_of(
-            requests, [](const auto& r) { return r.outcome->completed; })) {
+    // An unplanned cohort (sampled) measures a width only when every row
+    // drafted it with the same kind of verification; mixed widths are not
+    // a cell of the cost table.
+    const auto& first = pending.front();
+    const auto drafts = [](const PendingDecode& p) {
+      return p.speculative && !p.chain.empty()
+                 ? static_cast<std::uint32_t>(p.chain.size() - 1)
+                 : 0U;
+    };
+    bool uniform = true;
+    for (std::size_t i = 0; i < requests.size() && !batch_drafts; ++i)
+      uniform = uniform && requests[i].session->MtpEnabled() &&
+                !requests[i].session->dflash_length_ &&
+                drafts(pending[i]) == drafts(first) &&
+                pending[i].pricing.kind == first.pricing.kind;
+    if (used_lookup || !uniform) {
+      cycle_costs.SkipCycle();
+    } else if (items.size() == requests.size() &&
+               std::ranges::all_of(requests, [](const auto& r) {
+                 return r.outcome->completed;
+               })) {
       const auto ms = std::chrono::duration<float, std::milli>(
                           std::chrono::steady_clock::now() - cycle_start)
                           .count();
-      policy.Observe(requests.size(), batch_context, *batch_drafts, ms);
+      if (batch_drafts)
+        cycle_costs.Observe(requests.size(), batch_context, *batch_drafts, ms);
+      else
+        cycle_costs.Observe(requests.size(), batch_context, drafts(first), ms,
+                            first.pricing.kind);
     }
     return true;
   };

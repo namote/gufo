@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <numeric>
@@ -11,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace gufo::core::speculative {
 
@@ -291,6 +293,147 @@ struct WidthPolicy {
     std::uint32_t last_full_width_{0};
   };
 
+  /// What a draft cycle verifies with. Greedy and sampled verification move
+  /// different data, and the sampled subset head is a smaller projection, so
+  /// each prices and measures separately.
+  enum class CycleKind : std::uint8_t { kGreedy, kSampled, kSampledSubset };
+  static constexpr std::size_t kCycleKinds = 3;
+
+  /// Milliseconds per draft cycle measured on this server, over the
+  /// provider's static table (the prior). A cell is one occupancy, context
+  /// bin and cycle kind; a width in it is measured after two usable samples,
+  /// since the first can include allocation or graph capture. An unmeasured
+  /// width is the prior scaled by the cell's measured plain cost, or by its
+  /// cheapest measured width when no plain cycle was measured (a chain that
+  /// never backs off to AR).
+  template<class Costs, unsigned Depths>
+  class CycleCosts {
+  public:
+    using Prices = decltype(std::declval<const Costs&>()(0U, 0U, false));
+    struct Cell {
+      std::array<float, Depths + 1> ms{};
+      std::array<unsigned, Depths + 1> samples{};
+      std::uint64_t cycles{0};
+      std::uint32_t last_drafts{0};
+      [[nodiscard]] bool Measured(unsigned width) const noexcept {
+        return samples[width] >= 2;
+      }
+    };
+
+    explicit CycleCosts(const Costs& prior) noexcept : prior_(&prior) {}
+
+    [[nodiscard]] const Costs& Table() const noexcept { return *prior_; }
+
+    /// The static table alone: a pure function of its arguments.
+    [[nodiscard]] static Prices Prior(const Costs& table, std::size_t occupancy,
+                                      std::uint32_t context,
+                                      CycleKind kind) noexcept {
+      return table(context, static_cast<unsigned>(occupancy),
+                   kind == CycleKind::kSampledSubset);
+    }
+
+    [[nodiscard]] Prices Price(std::size_t occupancy, std::uint32_t context,
+                               CycleKind kind) const noexcept {
+      auto prices = Prior(*prior_, occupancy, context, kind);
+      if (occupancy == 0 || occupancy > Costs::kMeasuredCohort)
+        return prices;
+      const auto& cell = At(occupancy, context, kind);
+      unsigned anchor = 0;
+      while (anchor <= Depths && !cell.Measured(anchor))
+        ++anchor;
+      const float scale =
+          anchor <= Depths ? cell.ms[anchor] / prices[anchor] : 1.0F;
+      for (unsigned width = 0; width <= Depths; ++width)
+        prices[width] =
+            cell.Measured(width) ? cell.ms[width] : prices[width] * scale;
+      return prices;
+    }
+
+    /// `occupancy` must be 1..Costs::kMeasuredCohort.
+    [[nodiscard]] const Cell& At(std::size_t occupancy, std::uint32_t context,
+                                 CycleKind kind) const noexcept {
+      return cells_[static_cast<std::size_t>(kind)][occupancy - 1]
+                   [ContextBin(context)];
+    }
+
+    /// The last two observed cycles ran this cohort, so the next one can
+    /// measure a width it repeats.
+    [[nodiscard]] bool Stable(std::size_t occupancy, std::uint32_t context,
+                              CycleKind kind) const noexcept {
+      return last_occupancy_ == occupancy &&
+             last_context_bin_ == ContextBin(context) && last_kind_ == kind &&
+             stable_cycles_ >= 2;
+    }
+
+    /// A cycle that measures no neural width (a prompt-lookup copy, mixed
+    /// widths in one pass, a pass outside any cohort). Neither it nor the
+    /// following catch-up is a sample.
+    void SkipCycle() noexcept {
+      last_occupancy_ = 0;
+      stable_cycles_ = 0;
+    }
+
+    void Observe(std::size_t occupancy, std::uint32_t context,
+                 std::uint32_t drafts, float ms,
+                 CycleKind kind = CycleKind::kGreedy) noexcept {
+      if (occupancy == 0 || occupancy > Costs::kMeasuredCohort ||
+          drafts > Depths || !std::isfinite(ms) || ms <= 0)
+        return;
+      const auto bin = ContextBin(context);
+      const bool same_cohort = last_occupancy_ == occupancy &&
+                               last_context_bin_ == bin && last_kind_ == kind;
+      stable_cycles_ = same_cohort ? std::min(stable_cycles_ + 1, 1000000U) : 1;
+      last_occupancy_ = occupancy;
+      last_context_bin_ = bin;
+      last_kind_ = kind;
+      auto& cell = cells_[static_cast<std::size_t>(kind)][occupancy - 1][bin];
+      // Catch-up belongs to the preceding chain. A transition from seven
+      // proposals to three still replays the longer chain, so it cannot
+      // measure the steady cost of three proposals (or of plain decoding).
+      if (!same_cohort || drafts != cell.last_drafts) {
+        cell.last_drafts = drafts;
+        ++cell.cycles;
+        return;
+      }
+      auto& count = cell.samples[drafts];
+      auto& estimate = cell.ms[drafts];
+      // Drop first-use graph/allocation cost once a warmed sample arrives.
+      if (count < 2)
+        estimate = ms;
+      else
+        estimate += 0.25F * (ms - estimate);
+      count = std::min(count + 1, 1000000U);
+      ++cell.cycles;
+    }
+
+  private:
+    static unsigned ContextBin(std::uint32_t context) noexcept {
+      unsigned bin = 0;
+      for (unsigned bound = 4096; context >= bound && bin < 7; bound *= 2)
+        ++bin;
+      return bin;
+    }
+    const Costs* prior_;
+    std::array<std::array<std::array<Cell, 8>, Costs::kMeasuredCohort>,
+               kCycleKinds>
+        cells_{};
+    std::size_t last_occupancy_{0};
+    unsigned last_context_bin_{0};
+    CycleKind last_kind_{CycleKind::kGreedy};
+    unsigned stable_cycles_{0};
+  };
+
+  /// How a chain prices its widths. `measured` is null when the widths must
+  /// replay (a seeded sampled request): the chain then reads only the static
+  /// table at `concurrency`, never a timing. `concurrency` 0 is the
+  /// configured session count.
+  template<class Costs, unsigned Depths>
+  struct ChainPricing {
+    std::uint32_t concurrency{0};
+    CycleKind kind{CycleKind::kGreedy};
+    const CycleCosts<Costs, Depths>* measured{nullptr};
+  };
+
   template<unsigned Depths>
   struct PrefixEvidence {
     std::array<float, Depths> successes;
@@ -302,13 +445,16 @@ struct WidthPolicy {
     std::uint32_t failed_depths{0};
   };
 
-  // Length depends on committed acceptance history, never request timings.
-  // Only the first rejected draft is an observed failure; its unverified tail
-  // and a fully accepted, budget-limited chain are censored observations.
+  // Length depends on committed acceptance history and on the cost the
+  // pricing names: the static table alone, or this server's measured cycle
+  // costs over it. Only the first rejected draft is an observed failure; its
+  // unverified tail and a fully accepted, budget-limited chain are censored
+  // observations.
   template<class Costs, unsigned Depths>
   class ChainHistory {
   public:
-    /// `costs` is the provider’s initial cycle-cost table.
+    using Pricing = ChainPricing<Costs, Depths>;
+    /// `costs` is the provider’s static cycle-cost table.
     ChainHistory(const Costs& costs, std::uint32_t limit,
                  std::uint32_t concurrency = 1,
                  WidthMode mode = WidthMode::kAdaptive)
@@ -319,10 +465,9 @@ struct WidthPolicy {
       Reset();
     }
 
-    [[nodiscard]] std::uint32_t Choose(
-        std::uint32_t budget, std::uint32_t context = 0,
-        std::uint32_t concurrency = 0,
-        bool sampled_subset = false) const noexcept {
+    [[nodiscard]] std::uint32_t Choose(std::uint32_t budget,
+                                       std::uint32_t context = 0,
+                                       Pricing pricing = {}) const noexcept {
       const auto cap = std::min(budget, limit_);
       if (mode_ == WidthMode::kFixed)
         return cap;
@@ -330,23 +475,22 @@ struct WidthPolicy {
         return 0;
       }
       // The first cycle has no measured head cost.
-      sampled_subset = sampled_subset && state_.explored_depth != 0;
+      if (pricing.kind == CycleKind::kSampledSubset &&
+          state_.explored_depth == 0)
+        pricing.kind = CycleKind::kSampled;
       // After a bounded AR interval, try one proposal to detect recovery.
-      return std::min(
-          cap,
-          std::max({1U, BestLength(cap, context, concurrency, sampled_subset),
-                    state_.probe_depth}));
+      return std::min(cap, std::max({1U, BestLength(cap, context, pricing),
+                                     state_.probe_depth}));
     }
 
     unsigned VerificationRows(unsigned cap, bool enabled,
                               std::optional<unsigned> joint, bool confidence,
-                              unsigned pos, unsigned concurrency,
-                              bool subset = false) const {
+                              unsigned pos, Pricing pricing = {}) const {
       if (!enabled || cap < 2)
         return cap;
       if (joint)
         return 1 + std::min(*joint, cap - 1);
-      const auto length = Choose(cap - 1, pos, concurrency, subset);
+      const auto length = Choose(cap - 1, pos, pricing);
       return 1 + (confidence && length ? std::min(cap - 1, limit_) : length);
     }
 
@@ -360,8 +504,7 @@ struct WidthPolicy {
     }
 
     void Observe(std::size_t accepted, std::size_t drafted,
-                 std::uint32_t context = 0, std::uint32_t concurrency = 0,
-                 bool sampled_subset = false,
+                 std::uint32_t context = 0, Pricing pricing = {},
                  bool recover_backoff = false) noexcept {
       if (drafted == 0)
         return;
@@ -396,7 +539,7 @@ struct WidthPolicy {
           std::max<std::uint32_t>(state_.explored_depth, observed);
       if (accepted < drafted)
         state_.failed_depths |= 1U << accepted;
-      if (BestLength(limit_, context, concurrency, sampled_subset) == 0)
+      if (BestLength(limit_, context, pricing) == 0)
         state_.retry_tokens = 16;
       else if (recover_backoff)
         // A profitable batch observation supersedes serial backoff.
@@ -450,13 +593,16 @@ struct WidthPolicy {
                  : state_.successes[depth] /
                        (state_.successes[depth] + state_.failures[depth]);
     }
-    [[nodiscard]] std::uint32_t BestLength(std::uint32_t cap,
-                                           std::uint32_t context,
-                                           std::uint32_t concurrency,
-                                           bool sampled_subset) const noexcept {
+    [[nodiscard]] std::uint32_t BestLength(
+        std::uint32_t cap, std::uint32_t context,
+        const Pricing& pricing) const noexcept {
+      const std::size_t concurrency =
+          pricing.concurrency == 0 ? concurrency_ : pricing.concurrency;
       const auto costs =
-          (*costs_)(context, concurrency == 0 ? concurrency_ : concurrency,
-                    sampled_subset);
+          pricing.measured
+              ? pricing.measured->Price(concurrency, context, pricing.kind)
+              : CycleCosts<Costs, Depths>::Prior(*costs_, concurrency, context,
+                                                 pricing.kind);
       float survival = 1.0F;
       float expected_tokens = 1.0F;  // The sampled target anchor.
       return WidthPolicy::Choose(WidthMode::kAdaptive, 0U,
@@ -479,11 +625,12 @@ struct WidthPolicy {
     PrefixEvidence<Depths> state_{};
   };
 
+  /// One draft width for a greedy cohort, priced by the shared measured
+  /// cycle costs (CycleCosts); the caller reports each cycle there.
   template<class Costs, unsigned Depths>
   class CohortHistory {
   public:
-    /// `costs` is the provider’s initial cycle-cost table.
-    explicit CohortHistory(const Costs& costs,
+    explicit CohortHistory(const CycleCosts<Costs, Depths>& costs,
                            WidthMode mode = WidthMode::kAdaptive) noexcept
         : mode_(mode), costs_(&costs) {}
 
@@ -496,7 +643,8 @@ struct WidthPolicy {
                                        std::uint32_t context) const noexcept {
       if (rows.empty() || rows.size() > Costs::kMeasuredCohort)
         return 0;
-      const auto& cell = CellFor(rows.size(), context);
+      constexpr auto kind = CycleKind::kGreedy;
+      const auto& cell = costs_->At(rows.size(), context, kind);
       std::uint32_t cap = Depths;
       for (const auto& row : rows)
         cap = std::min(cap, row.budget);
@@ -504,22 +652,15 @@ struct WidthPolicy {
         return cap;
       // Warm the plain baseline like every draft width. Its first sample can
       // include allocation and would scale every unmeasured width.
-      const bool stable = last_concurrency_ == rows.size() &&
-                          last_context_bin_ == ContextBin(context) &&
-                          stable_cycles_ >= 2;
-      if (stable && cell.samples[0] < 2)
+      const bool stable = costs_->Stable(rows.size(), context, kind);
+      if (stable && !cell.Measured(0))
         return 0;
       // Copies may leave all neural costs unmeasured. Qualify the cheapest
       // width before widening: transitions include the previous catch-up,
       // and the first usable sample can still contain lazy allocation work.
-      if (stable && cell.samples[1] < 2)
+      if (stable && !cell.Measured(1))
         return 1;
-      auto costs = (*costs_)(context, rows.size());
-      const float plain = costs[0];
-      const float scale = cell.samples[0] >= 2 ? cell.ms[0] / plain : 1.0F;
-      for (unsigned width = 0; width <= cap; ++width)
-        costs[width] =
-            cell.samples[width] >= 2 ? cell.ms[width] : costs[width] * scale;
+      const auto costs = costs_->Price(rows.size(), context, kind);
       const auto rate = [&](unsigned width) {
         float expected = 0;
         for (const auto& row : rows)
@@ -529,13 +670,14 @@ struct WidthPolicy {
       constexpr float margin = 1.01F;
       const unsigned best =
           WidthPolicy::Choose(WidthMode::kAdaptive, 0U, cap, rate, margin);
-      // Refresh a competitive plain baseline. A warmed winner that beats
-      // both measured and initial plain throughput needs no interruption.
+      // Refresh the plain baseline while the winner rests on the prior: an
+      // unmeasured width is priced by the plain cost's scale. A measured
+      // winner that beats the measured plain cost needs no interruption.
       // Finish a refresh once started: its first cycle pays catch-up.
       if (stable) {
         const auto phase = cell.cycles % 32;
-        if (phase == 0 && (cell.samples[best] < 2 ||
-                           rate(best) <= margin * rows.size() / plain))
+        if (phase == 0 &&
+            !(cell.Measured(best) && rate(best) > margin * rate(0)))
           return 0;
         if (phase == 1 && !cell.last_drafts)
           return 0;
@@ -548,76 +690,14 @@ struct WidthPolicy {
       // for two usable samples so its measured cost can inform the next choice.
       const auto probe_phase = cell.cycles % 16;
       if (stable && (probe_phase == 3 || probe_phase == 4) &&
-          cell.last_drafts != 0 && cell.samples[cell.last_drafts] < 2)
+          cell.last_drafts != 0 && !cell.Measured(cell.last_drafts))
         return std::min(cap, cell.last_drafts);
       return best;
     }
 
-    /// Lookup can widen verification and shorten neural drafting. Neither
-    /// that cycle nor its following catch-up measures a neural width's cost.
-    void SkipCycle() noexcept {
-      last_concurrency_ = 0;
-      stable_cycles_ = 0;
-    }
-
-    void Observe(std::size_t concurrency, std::uint32_t context,
-                 std::uint32_t drafts, float ms) noexcept {
-      if (concurrency == 0 || concurrency > Costs::kMeasuredCohort ||
-          drafts > Depths || !std::isfinite(ms) || ms <= 0)
-        return;
-      const auto bin = ContextBin(context);
-      const bool same_cohort =
-          last_concurrency_ == concurrency && last_context_bin_ == bin;
-      stable_cycles_ = same_cohort ? std::min(stable_cycles_ + 1, 1000000U) : 1;
-      last_concurrency_ = concurrency;
-      last_context_bin_ = bin;
-      auto& cell = CellFor(concurrency, context);
-      // Catch-up belongs to the preceding chain. A transition from seven
-      // proposals to three still replays the longer chain, so it cannot
-      // measure the steady cost of three proposals (or of plain decoding).
-      if (!same_cohort || drafts != cell.last_drafts) {
-        cell.last_drafts = drafts;
-        ++cell.cycles;
-        return;
-      }
-      cell.last_drafts = drafts;
-      auto& count = cell.samples[drafts];
-      auto& estimate = cell.ms[drafts];
-      // Drop first-use graph/allocation cost once a warmed sample arrives.
-      if (count < 2)
-        estimate = ms;
-      else
-        estimate += 0.25F * (ms - estimate);
-      count = std::min(count + 1, 1000000U);
-      ++cell.cycles;
-    }
-
   private:
-    struct Cell {
-      std::array<float, Depths + 1> ms{};
-      std::array<unsigned, Depths + 1> samples{};
-      std::uint64_t cycles{0};
-      std::uint32_t last_drafts{0};
-    };
-    static unsigned ContextBin(std::uint32_t context) noexcept {
-      unsigned bin = 0;
-      for (unsigned bound = 4096; context >= bound && bin < 7; bound *= 2)
-        ++bin;
-      return bin;
-    }
-    Cell& CellFor(std::size_t concurrency, std::uint32_t context) noexcept {
-      return cells_[concurrency - 1][ContextBin(context)];
-    }
-    const Cell& CellFor(std::size_t concurrency,
-                        std::uint32_t context) const noexcept {
-      return cells_[concurrency - 1][ContextBin(context)];
-    }
     WidthMode mode_;
-    const Costs* costs_;
-    std::array<std::array<Cell, 8>, Costs::kMeasuredCohort> cells_{};
-    std::size_t last_concurrency_{0};
-    unsigned last_context_bin_{0};
-    unsigned stable_cycles_{0};
+    const CycleCosts<Costs, Depths>* costs_;
   };
 
   struct Thresholds {

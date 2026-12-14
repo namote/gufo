@@ -356,7 +356,9 @@ private:
   std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_;
   std::shared_ptr<const adapt::LoraRegistry> loras_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
-  /// Set by Load from the profile's MTP cost table.
+  /// Set by Load over the MTP cost table measured for this size; every MTP
+  /// cycle reports to it, and both length policies price from it.
+  std::optional<MtpCycleCosts> cycle_costs_;
   std::optional<MtpBatchController> batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};

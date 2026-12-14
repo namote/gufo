@@ -18,25 +18,35 @@ namespace gufo::models::qwen4exp {
 inline constexpr unsigned kMeasuredMtpDrafts =
     std::extent_v<decltype(kMtpSampledSubsetMilliseconds), 1> - 1;
 
-/// The occupancy an unplanned draft cycle is priced at, or 0 for the
-/// configured session count. Greedy output does not depend on the width, and
-/// an unseeded sampled request has nothing to replay, so both price at the
-/// requests decoding now. A seeded sampled request keeps the configured count
-/// so it replays the same widths, and a planned batch keeps its plan's row.
-[[nodiscard]] constexpr std::uint32_t MtpPolicyConcurrency(
-    bool sampled, bool seeded, bool planned_batch,
-    std::uint32_t occupancy) noexcept {
-  return (sampled && seeded) || planned_batch ? 0 : occupancy;
-}
-
 using MtpLengthState =
     core::speculative::WidthPolicy::PrefixEvidence<kMeasuredMtpDrafts>;
+using MtpCycleCosts =
+    core::speculative::WidthPolicy::CycleCosts<MtpCostTable,
+                                               kMeasuredMtpDrafts>;
 using MtpLengthController =
     core::speculative::WidthPolicy::ChainHistory<MtpCostTable,
                                                  kMeasuredMtpDrafts>;
 using MtpBatchController =
     core::speculative::WidthPolicy::CohortHistory<MtpCostTable,
                                                   kMeasuredMtpDrafts>;
+using MtpPricing = MtpLengthController::Pricing;
+using MtpCycleKind = core::speculative::WidthPolicy::CycleKind;
+
+/// How an unplanned draft cycle prices its widths. Greedy output does not
+/// depend on the width, and an unseeded sampled request has nothing to
+/// replay, so both price at the requests decoding now with this server's
+/// measured cycle costs. A seeded sampled request replays the same widths:
+/// it prices from the static table alone at the configured session count, so
+/// its widths depend only on committed acceptance history. A planned batch
+/// keeps its plan's row.
+[[nodiscard]] inline MtpPricing MtpCyclePricing(
+    bool sampled, bool seeded, bool planned_batch, std::uint32_t occupancy,
+    const MtpCycleCosts& measured) noexcept {
+  const bool replay = sampled && seeded;
+  return {.concurrency = replay || planned_batch ? 0 : occupancy,
+          .kind = sampled ? MtpCycleKind::kSampled : MtpCycleKind::kGreedy,
+          .measured = replay ? nullptr : &measured};
+}
 
 /// Softmax probability of a drafted `token` over the head's reported top
 /// candidates, or -1 when the token is not among them (the draft is their

@@ -81,10 +81,44 @@ struct MtpCostTable {
 inline constexpr MtpCostTable kDefaultMtpCosts{
     kMtpCycleMilliseconds, kMtpSampledSubsetMilliseconds, 262144U};
 
+/// Qwen4-35B-A3B (UD-Q4_K_XL GGUF with its Q8_0 MTP file).
+/// TEMPORARY(unmeasured): these are the Flash-Next tables above. Replace them
+/// with a qwen4exp_gpu_probe --cost-audit measurement of this model (and its
+/// --sampled-head row); the measured cycle costs (CycleCosts) correct an
+/// unseeded request at run time, but a seeded sampled request prices from
+/// this table alone.
+inline constexpr MtpCostTable kQwen4MtpCosts{
+    kMtpCycleMilliseconds, kMtpSampledSubsetMilliseconds, 262144U};
+
+/// The decoder size a measured table belongs to (ARCHITECTURE: measured
+/// per-size data is keyed by shape).
+struct MtpCostShape {
+  std::uint32_t layers, hidden, experts, experts_used, expert_ff;
+  friend constexpr bool operator==(const MtpCostShape&,
+                                   const MtpCostShape&) = default;
+};
+struct MeasuredMtpCosts {
+  MtpCostShape shape;
+  const MtpCostTable* costs;
+};
+inline constexpr MeasuredMtpCosts kMeasuredMtpCosts[] = {
+    {{48, 2560, 512, 10, 640}, &kDefaultMtpCosts},  // Flash-Next
+    {{40, 2048, 256, 8, 512}, &kQwen4MtpCosts},     // Qwen4-35B-A3B
+};
+/// The table measured for this size; another size starts from the family
+/// default, and its measured cycle costs take over as they warm.
+[[nodiscard]] constexpr const MtpCostTable& MtpCostTableFor(
+    const MtpCostShape& shape) noexcept {
+  for (const auto& entry : kMeasuredMtpCosts)
+    if (entry.shape == shape)
+      return *entry.costs;
+  return kDefaultMtpCosts;
+}
+
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
 // and a greedy or unseeded sampled request uses the row for the requests
-// decoding with it (MtpPolicyConcurrency).
+// decoding with it (MtpCyclePricing).
 // Intermediate capacities use the next measured cohort. Context costs
 // interpolate, then extrapolate the measured QSA slope to the native limit.
 
