@@ -536,6 +536,8 @@ void PrepareAttentionKv(float* k, const float* v, const float* k_gamma,
 using hip::attention::Attention;
 using hip::attention::AttentionQueryRows;
 using hip::attention::GateRotatedContext;
+using hip::attention::GatheredAttention;
+using hip::attention::GatheredQueries;
 using hip::attention::IndexerDecodeFused;
 using hip::attention::IndexerFusedArgs;
 using hip::attention::IndexerFusedStateBytes;

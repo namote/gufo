@@ -188,6 +188,10 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
                       in.push_back(a.packed_gate ? qg : gates);
                     op(name, std::move(in), {ctx}, tile);
                   });
+  // A gathered record ends the program: the caller attends, rotates and
+  // gates every session's context rows at once.
+  if (a.gathered)
+    return BuildPlan(std::move(graph), kernels);
   if (a.kvarn && !a.queries)
     op("rotate_context", {ctx}, {ctx});
   if (a.staged)

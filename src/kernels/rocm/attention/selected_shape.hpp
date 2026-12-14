@@ -15,6 +15,15 @@ constexpr unsigned PerQueryClass(bool pair, bool compact, bool merge) {
 }
 constexpr unsigned kPerQueryClasses = PerQueryClass(true, true, true) + 1;
 
+/// The tiled per-query kernel (AttentionKernel: 256-wide heads, two or four
+/// query heads of one KV head per block). Other geometries take the common
+/// per-query map. GatheredAttention covers exactly this geometry.
+constexpr bool TiledPerQueryShape(std::uint32_t heads, std::uint32_t kv_heads,
+                                  std::uint32_t dim) {
+  return heads && kv_heads && heads % kv_heads == 0 && dim == 256 &&
+         (heads / kv_heads) % 4 == 0;
+}
+
 enum class WmmaPrefill : std::uint8_t { kNone, kGroup4, kGroup8, kGroup12 };
 
 constexpr WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,

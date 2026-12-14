@@ -23,17 +23,18 @@ namespace {
 /// marks at most budget = indexer_top_k / compress_ratio blocks per row and
 /// the executor passes that budget as `capacity`, so the guards below never
 /// trigger; they only keep a broken invariant from writing out of bounds.
-__global__ void CompactSelectionKernel(
+/// Row t of a launch whose `mask`, `lists` and `counts` address its row 0
+/// and `*start_pos` its position (GatheredAttention passes each session so).
+__device__ __forceinline__ void CompactSelectionRow(
     const std::uint32_t* mask, std::uint32_t mask_words,
-    const std::uint32_t* start_pos, std::uint32_t ratio, std::uint32_t* lists,
-    std::uint32_t* counts, std::uint32_t capacity) {
+    const std::uint32_t* start_pos, std::uint32_t t, std::uint32_t ratio,
+    std::uint32_t* lists, std::uint32_t* counts, std::uint32_t capacity) {
   // Each thread owns kWords consecutive mask words, so one pass covers
   // 256 * kWords * 32 blocks (131,072 tokens at ratio 4) and the loads are
   // issued together instead of one dependent window at a time.
   constexpr std::uint32_t kWords = 4;
   constexpr std::uint32_t kChunk = 256 * kWords;  // words per pass
   __shared__ std::uint32_t wave_total[8];
-  const std::uint32_t t = blockIdx.x;
   const std::uint32_t i = threadIdx.x;
   const std::uint32_t lane = i & 31u;
   const std::uint32_t wave = i >> 5u;
@@ -94,6 +95,14 @@ __global__ void CompactSelectionKernel(
   }
 }
 
+__global__ void CompactSelectionKernel(
+    const std::uint32_t* mask, std::uint32_t mask_words,
+    const std::uint32_t* start_pos, std::uint32_t ratio, std::uint32_t* lists,
+    std::uint32_t* counts, std::uint32_t capacity) {
+  CompactSelectionRow(mask, mask_words, start_pos, blockIdx.x, ratio, lists,
+                      counts, capacity);
+}
+
 /// grid (heads, queries), block 256 = head dim. Keys stream in tiles of 256
 /// positions: lane j scores key j of the tile, then lane d accumulates
 /// value column d with online softmax rescaling. In the sparse window the
@@ -111,14 +120,19 @@ __global__ void CompactSelectionKernel(
 /// Each tile's key rows are resolved once when its keys are dealt (the block
 /// table, or KVarN's plane and record), so a row load is one LDS read and one
 /// vector load, as with contiguous storage.
+/// The body serves query row t of a launch whose q, out, partials, mask,
+/// lists and counts address its row 0 and `*start_pos` its position: a
+/// gathered launch (GatheredAttention) passes each session's rows so, and
+/// every row keeps the one-session arithmetic.
 template<std::uint32_t kGroup, int kKvarn>
-__global__ void AttentionKernel(
+__device__ __forceinline__ void AttendQueryRow(
     const float* q, const __half* k_cache, const __half* v_cache,
     const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-    float* partials, const std::uint32_t* start_pos, std::uint32_t heads,
-    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
-    const std::uint32_t* lists, const std::uint32_t* counts,
-    std::uint32_t capacity, const std::uint32_t* kv_blocks, KvarnReadView kvarn,
+    float* partials, const std::uint32_t* start_pos, std::uint32_t t,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t ratio, const std::uint32_t* lists,
+    const std::uint32_t* counts, std::uint32_t capacity,
+    const std::uint32_t* kv_blocks, const KvarnReadView& kvarn,
     std::uint32_t dense_prefix) {
   constexpr std::uint32_t kTile = 256;
   constexpr std::uint32_t kWindow = 1024;  // blocks compacted per pass
@@ -141,7 +155,6 @@ __global__ void AttentionKernel(
   // A block serves kGroup query heads of one KV head: every K and V row it
   // loads feeds each head's unchanged arithmetic.
   const std::uint32_t h0 = blockIdx.x * kGroup;
-  const std::uint32_t t = blockIdx.y;
   const std::uint32_t pos = *start_pos + t;
   const std::uint32_t kvh = h0 / (heads / kv_heads);
   const std::uint32_t n_kv = pos + 1;
@@ -532,6 +545,73 @@ __global__ void AttentionKernel(
   }
 }
 
+template<std::uint32_t kGroup, int kKvarn>
+__global__ void AttentionKernel(
+    const float* q, const __half* k_cache, const __half* v_cache,
+    const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+    float* partials, const std::uint32_t* start_pos, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
+    const std::uint32_t* lists, const std::uint32_t* counts,
+    std::uint32_t capacity, const std::uint32_t* kv_blocks, KvarnReadView kvarn,
+    std::uint32_t dense_prefix) {
+  AttendQueryRow<kGroup, kKvarn>(q, k_cache, v_cache, mask, mask_words, out,
+                                 partials, start_pos, blockIdx.y, heads,
+                                 kv_heads, d, ratio, lists, counts, capacity,
+                                 kv_blocks, kvarn, dense_prefix);
+}
+
+/// The items of one gathered launch (kernel arguments) and the first launch
+/// row of each; launch row r belongs to the last item whose first row is at
+/// most r. The launch's gathered scratch (partials, lists, counts) starts at
+/// its row 0.
+struct GatheredLaunch {
+  GatheredQueries item[kGatheredQueryItems];
+  std::uint32_t row[kGatheredQueryItems];
+  std::uint32_t count;
+  __device__ std::uint32_t Find(std::uint32_t r) const {
+    std::uint32_t j = 0;
+    while (j + 1 < count && r >= row[j + 1])
+      ++j;
+    return j;
+  }
+};
+
+/// grid launch rows, block 256: CompactSelectionKernel of each item's rows.
+__global__ void GatheredCompactKernel(GatheredLaunch launch,
+                                      std::uint32_t mask_words,
+                                      std::uint32_t ratio, std::uint32_t* lists,
+                                      std::uint32_t* counts,
+                                      std::uint32_t capacity) {
+  const std::uint32_t j = launch.Find(blockIdx.x), first = launch.row[j];
+  const GatheredQueries& item = launch.item[j];
+  CompactSelectionRow(item.mask, mask_words, item.start_pos, blockIdx.x - first,
+                      ratio, lists + std::size_t{first} * capacity,
+                      counts + first, capacity);
+}
+
+/// grid (heads / kGroup, launch rows, splits), block 256: AttentionKernel of
+/// each item's rows over its own cache and positions.
+template<std::uint32_t kGroup, int kKvarn>
+__global__ void GatheredAttentionKernel(
+    GatheredLaunch launch, std::uint32_t mask_words, float* partials,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t ratio, const std::uint32_t* lists,
+    const std::uint32_t* counts, std::uint32_t capacity,
+    std::uint32_t dense_prefix) {
+  const std::uint32_t j = launch.Find(blockIdx.y), first = launch.row[j];
+  const GatheredQueries& item = launch.item[j];
+  const KvarnReadView view = item.kvarn;
+  const std::size_t part =
+      std::size_t{first} * heads * gridDim.z * (std::size_t{d} + 2);
+  AttendQueryRow<kGroup, kKvarn>(
+      item.q, kKvarn ? view.k_fp16 : item.k_cache,
+      kKvarn ? view.v_fp16 : item.v_cache, item.mask, mask_words, item.out,
+      partials + part, item.start_pos, blockIdx.y - first, heads, kv_heads, d,
+      ratio, lists ? lists + std::size_t{first} * capacity : nullptr,
+      counts ? counts + first : nullptr, capacity, item.kv_blocks, view,
+      dense_prefix);
+}
+
 struct SelectedPartials {
   const float* partials;
   float* output;
@@ -556,6 +636,21 @@ struct SelectedPartials {
     const auto row = std::size_t{token} * heads + head;
     return {partials + row * splits * (width + 2), output + row * width,
             width + 2};
+  }
+};
+/// SelectedPartials of a gathered launch: partial rows in launch order, each
+/// item's merged rows to its own context.
+struct GatheredPartials {
+  GatheredLaunch launch;
+  const float* partials;
+  unsigned heads, width, splits;
+  __device__ SelectedPartials::Row operator()(unsigned token,
+                                              unsigned head) const {
+    const auto j = launch.Find(token);
+    const auto row = std::size_t{token} * heads + head;
+    const auto local = std::size_t{token - launch.row[j]} * heads + head;
+    return {partials + row * splits * (width + 2),
+            launch.item[j].out + local * width, width + 2};
   }
 };
 template<unsigned Class, int Bits>
@@ -734,7 +829,7 @@ PerQueryLaunch ResolvePerQuery(unsigned shape, int bits, std::uint32_t heads,
   if (!heads || !kv_heads || heads % kv_heads || !d ||
       (bits && !KvarnSupportsHeadDim(d)))
     throw std::invalid_argument("invalid grouped attention head geometry");
-  const bool tiled = d == 256 && (heads / kv_heads) % 4 == 0;
+  const bool tiled = TiledPerQueryShape(heads, kv_heads, d);
   auto entry = [&]<int Bits>() -> PerQueryLaunch {
     return tiled ? QueryForShape<Bits>(shape) : RunSelectedRows<Bits>;
   };
@@ -766,6 +861,69 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
       q, k_cache, v_cache, mask, mask_words, out, partials, z, n_tokens,
       start_pos, heads, kv_heads, d, ratio, stream, lists, counts,
       list_capacity, kv_blocks, kvarn, dense_prefix);
+}
+
+void GatheredAttention(std::span<const GatheredQueries> items,
+                       std::uint32_t mask_words, float* partials,
+                       std::uint32_t splits, std::uint32_t* lists,
+                       std::uint32_t* counts, std::uint32_t list_capacity,
+                       std::uint32_t heads, std::uint32_t kv_heads,
+                       std::uint32_t d, std::uint32_t ratio, int kvarn_bits,
+                       std::uint32_t dense_prefix, hipStream_t stream) {
+  if (!TiledPerQueryShape(heads, kv_heads, d) || splits < 2 || !ratio ||
+      !partials || (kvarn_bits && !SupportedKvarnBits(kvarn_bits)))
+    throw std::invalid_argument("unsupported gathered attention");
+  std::size_t scratch = 0;  // gathered row of the next launch's row 0
+  for (std::size_t begin = 0; begin < items.size();) {
+    const unsigned shape = items[begin].shape;
+    const bool compact = (shape & 2) != 0;
+    if (shape >= kPerQueryClasses || !(shape & 4) ||
+        (compact && (!lists || !counts || !list_capacity)))
+      throw std::invalid_argument("unsupported gathered attention shape");
+    GatheredLaunch launch{};
+    std::uint32_t rows = 0;
+    for (; begin < items.size() && items[begin].shape == shape &&
+           launch.count < kGatheredQueryItems;
+         ++begin) {
+      if (!items[begin].rows)
+        continue;
+      launch.item[launch.count] = items[begin];
+      launch.row[launch.count++] = rows;
+      rows += items[begin].rows;
+    }
+    if (!rows)
+      continue;
+    float* part = partials + scratch * heads * splits * (std::size_t{d} + 2);
+    std::uint32_t* list = compact ? lists + scratch * list_capacity : nullptr;
+    std::uint32_t* count = compact ? counts + scratch : nullptr;
+    if (compact)
+      hipLaunchKernelGGL(GatheredCompactKernel, dim3(rows), dim3(kThreads), 0,
+                         stream, launch, mask_words, ratio, list, count,
+                         list_capacity);
+    const auto attend = [&]<int Bits>() {
+      // The session's own launch groups its heads by its row count
+      // (LaunchPerQuery); the shape carries that choice.
+      const auto run = [&]<std::uint32_t Group>() {
+        hipLaunchKernelGGL((GatheredAttentionKernel<Group, Bits>),
+                           dim3(heads / Group, rows, splits), dim3(kThreads), 0,
+                           stream, launch, mask_words, part, heads, kv_heads, d,
+                           ratio, list, count, compact ? list_capacity : 0,
+                           dense_prefix);
+      };
+      if (shape & 1)
+        run.template operator()<2>();
+      else
+        run.template operator()<4>();
+    };
+    if (!kvarn_bits)
+      attend.template operator()<0>();
+    else
+      DispatchKvarnBits(
+          kvarn_bits, [&]<int Bits>() { attend.template operator()<Bits>(); });
+    LaunchMerge<256>(GatheredPartials{launch, part, heads, d, splits}, rows,
+                     heads, splits, stream);
+    scratch += rows;
+  }
 }
 
 WmmaLaunch ResolveWmmaAttention(WmmaPrefill profile, bool masked,

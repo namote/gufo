@@ -2,6 +2,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <span>
+
 #include "src/core/quant/exl3/input_slabs.hpp"
 #include "src/kernels/rocm/attention/rope.hpp"
 #include "src/kernels/rocm/attention/selected_shape.hpp"
@@ -226,6 +228,44 @@ bool WmmaCausalAttention(
     std::uint32_t ratio, hipStream_t stream, bool last_only = false,
     const std::uint32_t* kv_blocks = nullptr,
     const KvarnReadView* kvarn = nullptr, std::uint32_t gate_stride = 0);
+
+/// One session's rows of a gathered per-query launch: its query rows
+/// ([row][heads][d]), context rows, mask rows ([row][mask_words]; null when
+/// the session attends densely), positions (`*start_pos`) and cache (FP16
+/// planes with their block table, or the KVarN view), as its own Attention
+/// launch takes them. `shape` is that launch's PerQueryClass.
+struct GatheredQueries {
+  const float* q{};
+  float* out{};
+  const std::uint32_t* mask{};
+  const std::uint32_t* start_pos{};
+  const __half* k_cache{};
+  const __half* v_cache{};
+  const std::uint32_t* kv_blocks{};
+  KvarnReadView kvarn{};
+  std::uint32_t rows{};
+  unsigned shape{};
+};
+/// Items one gathered launch carries in its arguments; more items launch
+/// again. A real limit of the launch (kernel argument space), defined once.
+inline constexpr unsigned kGatheredQueryItems = 8;
+
+/// Attention of several sessions' rows (decode or verification rows of one
+/// packed pass) in one launch per run of consecutive items of one shape (at
+/// most kGatheredQueryItems items) plus its split merge. Every row computes
+/// what its session's own Attention launch of that shape computes, to the
+/// bit. Items take consecutive rows of the gathered scratch in order:
+/// `partials` holds rows * heads * splits * (d + 2) floats, and for compact
+/// shapes `lists` rows * list_capacity and `counts` rows entries, rows
+/// being the items' total. Requires TiledPerQueryShape, splits > 1 and the
+/// merge bit in every shape; throws std::invalid_argument otherwise.
+void GatheredAttention(std::span<const GatheredQueries> items,
+                       std::uint32_t mask_words, float* partials,
+                       std::uint32_t splits, std::uint32_t* lists,
+                       std::uint32_t* counts, std::uint32_t list_capacity,
+                       std::uint32_t heads, std::uint32_t kv_heads,
+                       std::uint32_t d, std::uint32_t ratio, int kvarn_bits,
+                       std::uint32_t dense_prefix, hipStream_t stream);
 
 using PerQueryLaunch = decltype(&Attention);
 PerQueryLaunch ResolvePerQuery(unsigned shape, int kvarn_bits,

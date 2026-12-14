@@ -1591,6 +1591,14 @@ private:
   /// are their host-side counterparts for the eager-only decisions.
   struct AttentionCall;
   void PrepareAttentionPlans();
+  /// Per-query rows of a packed pass's sessions, recorded by their attention
+  /// programs (route::Gathered) for one GatheredAttention per layer.
+  struct AttentionGather {
+    std::array<GatheredQueries, kBatchSessions> items{};
+    std::uint32_t count{};
+  };
+  /// `gather`: record the per-query attention for AttendGathered instead of
+  /// launching it, where the program's shape takes the gathered route.
   bool Attention(const DeviceLayer& l, Session::AttentionState& s,
                  const float* x, float* out, std::uint32_t n_tokens,
                  const std::uint32_t* pos, const std::uint32_t* first_block,
@@ -1600,7 +1608,16 @@ private:
                  bool project_output = true,
                  std::uint32_t checkpoint_tokens = 0,
                  const std::uint16_t* mixed_rotated = nullptr,
-                 ConvertedRows mixed = {});
+                 ConvertedRows mixed = {}, AttentionGather* gather = nullptr);
+  /// Rows of every packed-pass lane (kBatchSessions lanes of at most
+  /// kDecodeRows rows) in GatheredAttention's scratch.
+  struct GatheredScratch {
+    std::size_t partials{}, lists{}, rows{};
+    [[nodiscard]] std::size_t Bytes() const {
+      return partials * sizeof(float) + (lists + rows) * sizeof(std::uint32_t);
+    }
+  };
+  [[nodiscard]] GatheredScratch GatheredAttentionScratch() const;
   /// Decode weight prefetch (upstream #1433): inside a Run pass of at most
   /// kVecBatch decode rows, queues reads of the first `a_bytes`/`b_bytes` of
   /// each weight on runtime_.prefetch.stream() once the main stream reaches
@@ -1735,6 +1752,11 @@ private:
     unsigned rows{0};
   };
   struct Scratch;
+  /// Attends the recorded rows of `gather` in GatheredAttention, then
+  /// rotates (KVarN) and gates their context rows as each session's program
+  /// would have; empties `gather`. `base` is the pass's scratch view.
+  bool AttendGathered(const DeviceLayer& l, AttentionGather& gather,
+                      const Scratch& base, std::string* error);
   /// Stages each session's control in `controls` (one per item) and, with
   /// `stage_tokens`, the items' tokens in tokens_host_. The caller has
   /// run AllocateBatch, which owns `controls` and the packed buffers.
@@ -2116,6 +2138,11 @@ private:
   // preparing the next layer. ForwardBatch drains before reusing this table.
   GdnBatchItem* batch_gdn_host_{nullptr};
   GdnBatchItem* batch_gdn_{nullptr};
+  /// GatheredAttentionScratch: split partials, then compacted lists and
+  /// counts, allocated with the batch when the attention gathers.
+  float* batch_attention_{nullptr};
+  std::uint32_t* batch_attention_lists_{nullptr};
+  std::uint32_t* batch_attention_counts_{nullptr};
   std::uint32_t batch_rows_{0};
   /// Rollback rows of a wide verification's later segments (ForwardWide).
   /// Only the session decoding alone verifies wide, and its Forward/Rollback

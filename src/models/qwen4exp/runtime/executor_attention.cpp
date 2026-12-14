@@ -58,6 +58,7 @@ struct Executor::AttentionCall {
   std::string* error_msg;
   const std::uint16_t* mixed_rotated;
   ConvertedRows mixed;
+  AttentionGather* gather;
   const Config& c = exec.config();
   const Scratch& b = exec.s_;
   const bool stage = program.layout.staged, stacked = layer.stacked,
@@ -317,6 +318,25 @@ struct Executor::AttentionCall {
         s.kv_blocks, kvarn ? &view : nullptr,
         exec.format_.dense_attention_prefix ? c.indexer_top_k : 0);
   }
+  // per_query's operands, recorded for the pass's gathered launch.
+  template<unsigned Class>
+  bool gather_query(const BoundLaunch&) {
+    if (gather == nullptr || gather->count == gather->items.size()) {
+      AssignError(error_msg, "gathered attention record unavailable");
+      return false;
+    }
+    gather->items[gather->count++] = {.q = b.q,
+                                      .out = b.ctx,
+                                      .mask = mask,
+                                      .start_pos = pos,
+                                      .k_cache = kvarn ? nullptr : s.k_cache,
+                                      .v_cache = kvarn ? nullptr : s.v_cache,
+                                      .kv_blocks = s.kv_blocks,
+                                      .kvarn = kvarn ? view : KvarnReadView{},
+                                      .rows = n_tokens,
+                                      .shape = Class};
+    return true;
+  }
   void rotate_context(const BoundLaunch&) {
     RotateHeadRows(b.ctx, n_tokens * c.num_heads, exec.stream_, c.head_dim);
   }
@@ -453,6 +473,9 @@ struct Executor::AttentionCall {
       (kernels.emplace(route::kQueryFamilies[I],
                        FamilyKernel<&AttentionCall::per_query<I>>),
        ...);
+      (kernels.emplace(route::kGatherFamilies[I],
+                       FamilyKernel<&AttentionCall::gather_query<I>>),
+       ...);
     }(std::make_index_sequence<route::kPerQueryClasses>{});
     MixerProjection::Bind<&AttentionCall::input, &DeviceLayer::attn_q,
                           &Scratch::qg>(kernels, "project_q", "project_q8_q");
@@ -565,6 +588,7 @@ void Executor::PrepareAttentionPlans() {
         .kvarn = kvarn,
         .compact_lists =
             c.compress_ratio == 4 && c.indexer_top_k >= c.compress_ratio,
+        .gathered = GatheredAttentionScratch().rows != 0,
         .q8_inputs =
             format_.stable_projections
                 ? 0U
@@ -586,14 +610,17 @@ void Executor::PrepareAttentionPlans() {
     prepare(model_->mtp());
 }
 
-bool Executor::Attention(
-    const DeviceLayer& l, Session::AttentionState& s, const float* x,
-    float* out, std::uint32_t n_tokens, const std::uint32_t* pos,
-    const std::uint32_t* first_block, std::uint32_t start_pos,
-    std::uint32_t pool_grid, std::uint32_t max_context, bool sparse,
-    std::string* error_msg, bool last_only, bool projections_ready,
-    bool project_output, std::uint32_t checkpoint_tokens,
-    const std::uint16_t* mixed_rotated, ConvertedRows mixed) {
+bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
+                         const float* x, float* out, std::uint32_t n_tokens,
+                         const std::uint32_t* pos,
+                         const std::uint32_t* first_block,
+                         std::uint32_t start_pos, std::uint32_t pool_grid,
+                         std::uint32_t max_context, bool sparse,
+                         std::string* error_msg, bool last_only,
+                         bool projections_ready, bool project_output,
+                         std::uint32_t checkpoint_tokens,
+                         const std::uint16_t* mixed_rotated,
+                         ConvertedRows mixed, AttentionGather* gather) {
   using namespace route;
   const auto& layer = *lora_pass_.plans->attention[LayerIndex(l)];
   const bool staged = s.kvarn_pass && s.kvarn_pass->prefill;
@@ -602,12 +629,14 @@ bool Executor::Attention(
   const unsigned mask_extent =
       AttentionMaskExtent(start_pos, n_tokens, config().indexer_top_k,
                           config().compress_ratio, mask_words_, sparse);
-  const unsigned key =
-      prefill_phase * Prefill | MatrixRows(n_tokens) * Wide |
-      (n_tokens <= 2) * Pair | staged * Staged | sparse * Sparse | mask_extent |
-      split_checkpoint * Checkpoint | last_only * Last |
-      projections_ready * Ready | project_output * Output | layer.term_key |
-      bool(s.index_k) * IndexRing | (n_tokens <= scratch_rows_) * FitsWorkspace;
+  const unsigned key = prefill_phase * Prefill | MatrixRows(n_tokens) * Wide |
+                       (n_tokens <= 2) * Pair | staged * Staged |
+                       sparse * Sparse | mask_extent |
+                       split_checkpoint * Checkpoint | last_only * Last |
+                       projections_ready * Ready | project_output * Output |
+                       layer.term_key | bool(s.index_k) * IndexRing |
+                       (n_tokens <= scratch_rows_) * FitsWorkspace |
+                       (gather != nullptr) * Gathered;
   const auto& program = (*layer.programs)[key];
   if (s.kvarn_pass && checkpoint_tokens) {
     AssignError(error_msg, "KVarN sessions take no in-pass checkpoints");
@@ -623,10 +652,77 @@ bool Executor::Attention(
   AttentionCall call{
       *this,     l,           s,         layer,         program,
       pass,      x,           out,       pos,           first_block,
-      pool_grid, max_context, error_msg, mixed_rotated, mixed};
+      pool_grid, max_context, error_msg, mixed_rotated, mixed,
+      gather};
   call.slabs.pass_rows = gufo::hip::Exl3FastPassRows(n_tokens);
   call.tiles = AttentionTileShapes(pass);
   return RunLayerPlan(program.launches, &call, error_msg);
+}
+
+Executor::GatheredScratch Executor::GatheredAttentionScratch() const {
+  const auto& c = config();
+  if (!TiledPerQueryShape(c.num_heads, c.num_kv_heads, c.head_dim))
+    return {};
+  const std::size_t rows = std::size_t{kBatchSessions} * kDecodeRows;
+  const std::size_t budget =
+      c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0;
+  return {.partials = rows * c.num_heads * kAttnSplits * (c.head_dim + 2),
+          .lists = rows * budget,
+          .rows = rows};
+}
+
+bool Executor::AttendGathered(const DeviceLayer& l, AttentionGather& gather,
+                              const Scratch& base, std::string* error) {
+  const auto& c = config();
+  const auto items = std::span(gather.items).first(gather.count);
+  gather.count = 0;
+  if (items.empty())
+    return true;
+  // The context rows each session's program would have rotated and gated,
+  // as runs of consecutive pass rows.
+  std::array<std::pair<std::uint32_t, std::uint32_t>, kBatchSessions> runs{};
+  std::size_t n_runs = 0;
+  for (const auto& item : items)
+    runs[n_runs++] = {
+        static_cast<std::uint32_t>((item.out - base.ctx) / c.AttentionQDim()),
+        item.rows};
+  std::sort(runs.begin(), runs.begin() + n_runs);
+  std::size_t merged = 0;
+  for (std::size_t i = 1; i < n_runs; ++i) {
+    if (runs[merged].first + runs[merged].second == runs[i].first)
+      runs[merged].second += runs[i].second;
+    else
+      runs[++merged] = runs[i];
+  }
+  n_runs = merged + 1;
+  // One launch per shape present (its head grouping follows each session's
+  // own row count).
+  std::stable_sort(items.begin(), items.end(),
+                   [](const GatheredQueries& a, const GatheredQueries& b) {
+                     return a.shape < b.shape;
+                   });
+  const bool kvarn = options_.kvarn && &l != &model_->mtp();
+  try {
+    GatheredAttention(
+        items, mask_words_, batch_attention_, kAttnSplits,
+        batch_attention_lists_, batch_attention_counts_,
+        c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
+        c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+        kvarn ? options_.kvarn_bits : 0,
+        format_.dense_attention_prefix ? c.indexer_top_k : 0, stream_);
+  } catch (const std::exception& ex) {
+    AssignError(error, ex.what());
+    return false;
+  }
+  for (std::size_t i = 0; i < n_runs; ++i) {
+    const auto [row, rows] = runs[i];
+    float* ctx = base.ctx + std::size_t{row} * c.AttentionQDim();
+    if (kvarn)
+      RotateHeadRows(ctx, rows * c.num_heads, stream_, c.head_dim);
+    SigmoidMul(ctx, base.attn_gate + std::size_t{row} * c.AttentionQDim(),
+               std::size_t{rows} * c.AttentionQDim(), stream_);
+  }
+  return true;
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

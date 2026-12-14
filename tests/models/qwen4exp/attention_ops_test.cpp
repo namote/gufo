@@ -10,6 +10,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -932,6 +933,105 @@ void CheckPositionPastMask() {
             << " mask bits: walk and lists ignore the following words\n";
 }
 
+// A packed pass's sessions attend in one gathered launch per per-query shape:
+// each session's rows must equal its own Attention launch to the bit, across
+// row counts (two- and four-head groups), positions, dense rows and compacted
+// sparse lists, with several sessions of one shape in a launch.
+void CheckGathered() {
+  namespace attn = gufo::hip::attention;
+  constexpr std::uint32_t kBudget = 512, kSplits = 8, mask_words = 96;
+  struct Lane {
+    std::uint32_t n, start;
+    bool sparse;
+    std::unique_ptr<HipBuffer<float>> q, own, gathered;
+    std::unique_ptr<HipBuffer<__half>> k, v;
+    std::unique_ptr<HipBuffer<std::uint32_t>> mask, pos;
+  };
+  // Launch order: two sessions of one shape share a launch; the others
+  // each start one.
+  std::vector<Lane> lanes;
+  for (const auto& [n, start, sparse] :
+       {std::tuple{3U, 9000U, false}, std::tuple{4U, 700U, false},
+        std::tuple{1U, 5000U, false}, std::tuple{5U, 8190U, true},
+        std::tuple{2U, 6001U, true}})
+    lanes.push_back({n, start, sparse});
+  std::uint32_t seed = 0x6A7E0001U, total = 0;
+  for (auto& lane : lanes) {
+    const std::uint32_t n_kv = lane.start + lane.n;
+    const std::size_t q_count = std::size_t{lane.n} * kQWidth,
+                      kv_count = std::size_t{n_kv} * kKvWidth;
+    lane.q = std::make_unique<HipBuffer<float>>(q_count);
+    lane.own = std::make_unique<HipBuffer<float>>(q_count);
+    lane.gathered = std::make_unique<HipBuffer<float>>(q_count);
+    lane.k = std::make_unique<HipBuffer<__half>>(kv_count);
+    lane.v = std::make_unique<HipBuffer<__half>>(kv_count);
+    lane.mask = std::make_unique<HipBuffer<std::uint32_t>>(std::size_t{lane.n} *
+                                                           mask_words);
+    lane.pos = std::make_unique<HipBuffer<std::uint32_t>>(1);
+    Upload(lane.q.get(), MakeValues(q_count, seed++, 4.0F));
+    for (auto* cache : {lane.k.get(), lane.v.get()}) {
+      const auto values = MakeValues(kv_count, seed++, 1.0F);
+      std::vector<__half> half(kv_count);
+      for (std::size_t i = 0; i < kv_count; ++i)
+        half[i] = __float2half(values[i]);
+      Upload(cache, half);
+    }
+    // Sparse rows select a random budget of their complete blocks.
+    std::vector<std::uint32_t> mask(std::size_t{lane.n} * mask_words);
+    std::uint32_t state = seed++;
+    for (std::uint32_t t = 0; lane.sparse && t < lane.n; ++t) {
+      const std::uint32_t complete = (lane.start + t + 1) / kRatio;
+      auto* row = mask.data() + std::size_t{t} * mask_words;
+      for (std::uint32_t selected = 0; selected < kBudget;) {
+        const auto block = NextRandom(&state) % complete;
+        if ((row[block / 32] & (1U << (block % 32))) == 0) {
+          row[block / 32] |= 1U << (block % 32);
+          ++selected;
+        }
+      }
+    }
+    Upload(lane.mask.get(), mask);
+    Upload(lane.pos.get(), std::vector<std::uint32_t>{lane.start});
+    total += lane.n;
+  }
+  // Each session alone, as its own program launches it.
+  HipBuffer<float> partials(std::size_t{total} * kHeads * kSplits * (kDim + 2));
+  HipBuffer<std::uint32_t> lists(std::size_t{total} * kBudget);
+  HipBuffer<std::uint32_t> counts(total);
+  std::vector<q::GatheredQueries> items;
+  for (auto& lane : lanes) {
+    q::Attention(
+        lane.q->get(), lane.k->get(), lane.v->get(),
+        lane.sparse ? lane.mask->get() : nullptr, mask_words, lane.own->get(),
+        partials.get(), kSplits, lane.n, lane.pos->get(), kHeads, kKvHeads,
+        kDim, kRatio, nullptr, lane.sparse ? lists.get() : nullptr,
+        lane.sparse ? counts.get() : nullptr, lane.sparse ? kBudget : 0);
+    items.push_back(
+        {.q = lane.q->get(),
+         .out = lane.gathered->get(),
+         .mask = lane.sparse ? lane.mask->get() : nullptr,
+         .start_pos = lane.pos->get(),
+         .k_cache = lane.k->get(),
+         .v_cache = lane.v->get(),
+         .rows = lane.n,
+         .shape = attn::PerQueryClass(lane.n <= 2, lane.sparse, true)});
+  }
+  CheckHip(hipDeviceSynchronize(), "per-session attention");
+  q::GatheredAttention(items, mask_words, partials.get(), kSplits, lists.get(),
+                       counts.get(), kBudget, kHeads, kKvHeads, kDim, kRatio, 0,
+                       0, nullptr);
+  CheckHip(hipDeviceSynchronize(), "gathered attention");
+  for (auto& lane : lanes) {
+    const std::size_t count = std::size_t{lane.n} * kQWidth;
+    const auto own = Download(lane.own.get(), count);
+    const auto gathered = Download(lane.gathered.get(), count);
+    if (std::memcmp(own.data(), gathered.data(), count * sizeof(float)) != 0)
+      throw std::runtime_error("gathered attention differs from its session");
+  }
+  std::cout << "gathered attention: " << lanes.size()
+            << " sessions equal their own launches\n";
+}
+
 void CheckChunks(std::uint32_t n, std::uint32_t split) {
   const std::size_t count = std::size_t(n) * kQWidth;
   HipBuffer<float> queries(count), gates(count), full(count), chunked(count);
@@ -1455,6 +1555,7 @@ int main(int argc, char** argv) {
     CheckSelectedShape(12, 3, 256, true);
     CheckWmmaLiveExtent();
     CheckPositionPastMask();
+    CheckGathered();
     CheckPreparation(1, 0, 64);
     CheckPreparation(8, 4096, 64);
     CheckPreparation(65, 131069, 64);

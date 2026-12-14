@@ -815,6 +815,35 @@ private:
              &view);
       first = last;
     }
+    if (!prefill && split) {
+      // Two sessions of one shape in one gathered launch, both reading this
+      // cache through the view: each equals the session's own launch.
+      Buffer<float> one(query.size()), two(query.size()),
+          scratch(2 * std::size_t{n} * kHeads * 8 * (kDim + 2));
+      Buffer<std::uint32_t> d_pos(1);
+      d_pos.Upload({start});
+      const q::GatheredQueries item{
+          .q = d_q.get(),
+          .out = one.get(),
+          .start_pos = d_pos.get(),
+          .kv_blocks = table_.get(),
+          .kvarn = view,
+          .rows = n,
+          .shape = hip::attention::PerQueryClass(n <= 2, false, true)};
+      auto other = item;
+      other.out = two.get();
+      const std::vector<q::GatheredQueries> items{item, other};
+      q::GatheredAttention(items, kMaskWords, scratch.get(), 8, nullptr,
+                           nullptr, 0, kHeads, kKvHeads, kDim, kRatio, bits, 0,
+                           nullptr);
+      CheckHip(hipDeviceSynchronize(), "gathered KVarN attention");
+      const auto own = out.Download();
+      for (const auto* gathered : {&one, &two})
+        if (std::memcmp(gathered->Download().data(), own.data(),
+                        own.size() * sizeof(float)) != 0)
+          throw std::runtime_error(
+              "gathered KVarN attention differs from its session");
+    }
     // The reference: per run of queries reading the same records, the
     // groups that ended before a prompt row's cell, or at or before a decode
     // or verification row.

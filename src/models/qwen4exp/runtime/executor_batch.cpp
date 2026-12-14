@@ -120,6 +120,14 @@ bool Executor::AllocateBatch(std::string* error) {
                      c.vocab_size * sizeof(float)),
              error))
     return false;
+  if (const auto gathered = GatheredAttentionScratch();
+      batch_attention_ == nullptr && gathered.rows) {
+    if (!Check(hip::AllocateDevice(&batch_attention_, gathered.Bytes()), error))
+      return false;
+    batch_attention_lists_ =
+        reinterpret_cast<std::uint32_t*>(batch_attention_ + gathered.partials);
+    batch_attention_counts_ = batch_attention_lists_ + gathered.lists;
+  }
   if (batch_controls_ == nullptr &&
       !Check(host_allocations_.Allocate(
                  &batch_controls_, kBatchSessions * sizeof(Session::Control)),
@@ -221,6 +229,8 @@ struct Executor::BatchCall {
   bool sparse{};
   unsigned inject_parts{1};
   ConvertedRows mixed{};
+  /// The pass's gathered per-query rows (AttendSegment), or null.
+  AttentionGather* gather{};
 
   const float* x{};
   float* out{};
@@ -497,8 +507,8 @@ struct Executor::BatchCall {
   bool AttendSegment() {
     return e.Attention(l, session->attention_[layer], e.s_.mixed,
                        e.s_.block_out, rows, position, first_block, start, pool,
-                       session->max_context_, sparse, error, false, true,
-                       false);
+                       session->max_context_, sparse, error, false, true, false,
+                       0, nullptr, {}, gather);
   }
   void FinishGroup() {
     const auto& attention = session->attention_[layer];
@@ -2008,6 +2018,10 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       if (!ProjectBatchInputs(l, rows, error, false, mixed))
         return false;
       std::uint32_t gdn_active = 0;
+      // Sessions' per-query attention rows, attended in one launch after
+      // their programs. A wide pass's segments read the groups and rows the
+      // earlier segments finish, so they attend in order.
+      AttentionGather gather;
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         auto& session = *item.session;
@@ -2113,6 +2127,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
             call.position = &seg.control->position;
             call.first_block = &seg.control->blocks;
             call.sparse = seg.pooled.sparse;
+            call.gather = wide ? nullptr : &gather;
             // Finish this group before the next verification segment reads
             // it.
             const bool finish = attention.kvarn_k && s + 1 < segs.size() &&
@@ -2126,6 +2141,8 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
         if (!mixer.Select(attend, recurrent))
           return false;
       }
+      if (!AttendGathered(l, gather, base, error))
+        return false;
       BatchCall call{*this, l, rows, error};
       call.base = &base;
       call.layer = il;

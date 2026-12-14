@@ -820,6 +820,7 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(batch_attention_);
   (void)hipFree(score_logits_);
   (void)hipFree(dflash_taps_);
   (void)hipFree(score_targets_);
@@ -1898,6 +1899,8 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 std::min(kDecodeRows, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
+  if (batch_attention_ == nullptr)
+    bytes += GatheredAttentionScratch().Bytes();
   const auto linear = c.LinearLayerCount();
   const auto ple = c.PleHistoryElements();
   const auto mutable_bytes = PlaceHistory(1).bytes;

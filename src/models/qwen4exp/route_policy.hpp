@@ -43,6 +43,7 @@ using hip::residual::HcWideMixerGeometry;
 using hip::attention::kPerQueryClasses;
 using hip::attention::kWmmaMaskTokens;
 using hip::attention::PerQueryClass;
+using hip::attention::TiledPerQueryShape;
 using hip::attention::WmmaPrefill;
 using hip::attention::WmmaPrefillContextLimit;
 using hip::attention::WmmaPrefillKernel;

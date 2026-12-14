@@ -33,7 +33,10 @@ enum AttentionFlag : unsigned {
   AdaptIndex = 4096,
   Terms = 8192,
   IndexRing = 16384,
-  FitsWorkspace = 32768
+  FitsWorkspace = 32768,
+  /// The caller attends the per-query rows of all its sessions in one
+  /// gathered launch after their programs (GatheredAttention).
+  Gathered = 65536
 };
 
 inline constexpr std::array<std::string_view, kPerQueryClasses> kQueryFamilies{
@@ -45,6 +48,16 @@ inline constexpr std::array<std::string_view, kPerQueryClasses> kQueryFamilies{
     "per_query_2_split",
     "per_query_4_list_split",
     "per_query_2_list_split"};
+/// The same classes recorded for a gathered launch instead of launched.
+inline constexpr std::array<std::string_view, kPerQueryClasses> kGatherFamilies{
+    "gather_query_4",
+    "gather_query_2",
+    "gather_query_4_list",
+    "gather_query_2_list",
+    "gather_query_4_split",
+    "gather_query_2_split",
+    "gather_query_4_list_split",
+    "gather_query_2_list_split"};
 
 struct AttentionWidths {
   std::uint32_t hidden{}, query{}, kv{}, index{}, index_queries{}, packed{};
@@ -54,7 +67,7 @@ struct AttentionWidths {
 struct AttentionLayout {
   bool staged, kvarn, sparse, last, ready, output, side, shared, slices,
       index_project, index_fused, index_ring, qkv_fused, grouped, stacked,
-      terms, queries, prepared, packed_gate, wmma, q8, rotated;
+      terms, queries, prepared, packed_gate, wmma, q8, rotated, gathered;
   unsigned q8_inputs, query_class;
   auto operator<=>(const AttentionLayout&) const = default;
 };
@@ -63,7 +76,7 @@ struct AttentionFeatures {
   bool stacked{}, exl3{}, fused_qkv{}, query_rows{}, prepare_packed{},
       prepare_split{}, wmma{}, q8{}, rotate{}, shared_index{}, index_slices{},
       fused_index{}, fused_tail{}, side_key{}, side_query{}, kvarn{},
-      compact_lists{};
+      compact_lists{}, gathered{};
   unsigned q8_inputs{};  // Q, K and V consumer bits in projection order.
   AttentionWidths widths{};
   auto operator<=>(const AttentionFeatures&) const = default;
@@ -95,6 +108,12 @@ inline AttentionLayout SelectAttention(const AttentionFeatures& f,
   const bool gate = !wmma || kvarn;
   const bool q8 = gate && output && !matrix && f.q8;
   const bool rotated = gate && output && !matrix && f.rotate;
+  // Ready vector rows of a packed pass on the tiled per-query kernel with
+  // split partials: the caller attends every session's rows in one launch
+  // and gates the context rows once (GatedAttentionProgram stops at the
+  // record).
+  const bool gathered = (key & Gathered) && f.gathered && ready && !matrix &&
+                        !staged && !output && !wmma;
   return {
       .staged = staged,
       .kvarn = kvarn,
@@ -118,6 +137,7 @@ inline AttentionLayout SelectAttention(const AttentionFeatures& f,
       .wmma = wmma,
       .q8 = q8,
       .rotated = rotated,
+      .gathered = gathered,
       .q8_inputs = !matrix && !ready && !f.stacked && !f.exl3 ? f.q8_inputs : 0,
       .query_class =
           wmma ? 0U
@@ -203,8 +223,10 @@ public:
       : PlanCache(
             Mask(f), [&](unsigned key) { return SelectAttention(f, key); },
             [&](const AttentionLayout& layout) {
+              const auto& names =
+                  layout.gathered ? kGatherFamilies : kQueryFamilies;
               return families::decoder::GatedAttentionProgram(
-                  layout, kernels, f.widths, kQueryFamilies[layout.query_class],
+                  layout, kernels, f.widths, names[layout.query_class],
                   IndexSelection{layout});
             }) {}
 
@@ -221,6 +243,8 @@ private:
       mask |= AdaptQkv | FitsWorkspace;
     if (!f.stacked && !f.exl3)
       mask |= Terms;
+    if (f.gathered)
+      mask |= Gathered;
     return mask;
   }
 };

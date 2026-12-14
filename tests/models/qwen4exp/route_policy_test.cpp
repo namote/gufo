@@ -811,6 +811,14 @@ constexpr auto kAttentionFamilies =
                                      "per_query_2_split",
                                      "per_query_4_list_split",
                                      "per_query_2_list_split",
+                                     "gather_query_4",
+                                     "gather_query_2",
+                                     "gather_query_4_list",
+                                     "gather_query_2_list",
+                                     "gather_query_4_split",
+                                     "gather_query_2_split",
+                                     "gather_query_4_list_split",
+                                     "gather_query_2_list_split",
                                      "rotate_context",
                                      "save_kv",
                                      "packed_gate",
@@ -959,6 +967,36 @@ void CheckAttentionSchedule() {
                    "rotate_context", "gate",         "output"};
     Require(calls == expected,
             "decode indexer order and join before KVarN scores");
+  }
+  {
+    // A packed pass's ready vector rows record their per-query attention
+    // for the pass's gathered launch and leave rotation and gate to it;
+    // every other shape, or a layer without the tiled geometry, launches.
+    auto g = f;
+    g.gathered = true;
+    const AttentionPrograms gathered(g, kernels), plain(f, kernels);
+    const unsigned batch = Ready | IndexRing | Gathered;
+    const auto calls = RunAttention(gathered[batch], 4096, 1, 2048).calls;
+    Require(gathered[batch].layout.gathered &&
+                calls == std::vector<std::string>{"prepare_qkv", "rotate_kv",
+                                                  "quant_boundary",
+                                                  "index_key_batch",
+                                                  "store_index", "rotate_q",
+                                                  "gather_query_4_split"},
+            "gathered decode rows record and stop before rotation and gate");
+    Require(gathered[batch | Pair].layout.query_class ==
+                    PerQueryClass(true, false, true) &&
+                RunAttention(gathered[batch | Pair | Sparse], 4096, 1, 2048)
+                        .calls.back() == "gather_query_2_list_split",
+            "gathered rows keep their own per-query class");
+    Require(
+        !gathered[(batch & ~Ready) | Output].layout.gathered &&
+            !gathered[batch | Wide].layout.gathered &&
+            !gathered[batch | Output].layout.gathered &&
+            !gathered[Ready | IndexRing].layout.gathered &&
+            !plain[batch].layout.gathered &&
+            RunAttention(plain[batch], 4096, 1, 2048).calls.back() == "gate",
+        "only gathered ready vector rows of a tiled layer gather");
   }
   for (bool q8 : {true, false}) {
     f.q8 = q8;
