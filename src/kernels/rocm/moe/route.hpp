@@ -19,16 +19,24 @@ using RouterFusedLaunch = void (*)(const void*, const float*, float*,
                                    std::int32_t*, float*, std::uint32_t,
                                    std::uint32_t, void*, hipStream_t);
 RouterFusedLaunch ResolveFusedRouter(core::GgmlType type);
+/// Experts one fused router launch selects among (its Select capacity).
+inline constexpr unsigned kRouterFusedExperts = 512;
 inline bool RouterFusedShape(const void* w, const void* x, unsigned rows,
                              unsigned m, unsigned k, unsigned experts,
                              unsigned used, const void* state) {
   return w && x && state && rows && rows <= 8 && k && experts &&
-         experts <= 512 && experts <= m && used && used <= experts &&
-         used <= 32;
+         experts <= kRouterFusedExperts && experts <= m && used &&
+         used <= experts && used <= 32;
 }
+/// LDS of a RouterFused block's selection (Select<kRouterFusedExperts>: its
+/// expert scores and 32 reduction slots), allocated statically per launch.
+inline constexpr std::size_t kRouterSelectBytes =
+    (kRouterFusedExperts + 32) * sizeof(float);
 /// LDS a RouterFused block may stage its token rows in: the 64 KiB of a
-/// workgroup less room for the selection's own (Select: 2.2 KiB).
-inline constexpr std::size_t kRouterStagedBytes = 60 * 1024;
+/// workgroup less the selection's own, so a larger selection shrinks the
+/// staged shapes (they fall back) instead of failing at launch.
+inline constexpr std::size_t kRouterStagedBytes =
+    64 * 1024 - kRouterSelectBytes;
 /// RouterFused stages its F32 token rows in LDS once per block when several
 /// rows share each weight row (every wave would otherwise re-read all of
 /// them, tokens * k * 4 bytes per weight row: 4 rows of k 2048 read 8x the

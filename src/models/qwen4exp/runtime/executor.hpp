@@ -1501,6 +1501,9 @@ private:
   /// Reuse or populate the F16 activation staging buffer.
   void PrepareHalfInput(hipStream_t stream, const float* x, std::uint32_t rows,
                         std::uint32_t cols) const;
+  /// Whether w's vector-row routes compute each row as its one-row pass
+  /// (decoder::DenseVectorRowsIndependent).
+  bool DenseVectorRows(const DeviceTensor& w) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// The F16 split-K scratch of the lane that owns `stream`.
@@ -1618,7 +1621,8 @@ private:
                  const std::uint16_t* mixed_rotated = nullptr,
                  ConvertedRows mixed = {}, AttentionGather* gather = nullptr);
   /// Rows of every packed-pass lane (kBatchSessions lanes of at most
-  /// kDecodeRows rows) in GatheredAttention's scratch.
+  /// kVecBatch vector rows) in GatheredAttention's scratch; empty unless
+  /// the config meets GatheredAttentionShape.
   struct GatheredScratch {
     std::size_t partials{}, lists{}, rows{};
     [[nodiscard]] std::size_t Bytes() const {

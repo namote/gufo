@@ -1073,10 +1073,13 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols,
                        hipMemcpyDeviceToHost),
              "small batch output");
     check(std::span(batch).first(std::size_t(n) * rows));
-    // A vector batch (a packed pass's run of sessions' rows, e.g. its PLE
-    // projections) computes every row to the bits of its one-row launch.
-    if (n <= 8 && std::memcmp(batch.data(), scalar.data(),
-                              std::size_t(n) * rows * sizeof(float)) != 0)
+    // The 16-bit vector-row Dense routes (kSmall and kStable both launch
+    // this SmallGemm; decoder::DenseVectorRowsIndependent) compute every
+    // row of a batch to the bits of its one-row launch, which a packed
+    // pass's PLE runs rely on. F32 makes no such claim.
+    if (type != q::WeightType::kF32 && n <= 8 &&
+        std::memcmp(batch.data(), scalar.data(),
+                    std::size_t(n) * rows * sizeof(float)) != 0)
       throw std::runtime_error(
           "small projection rows differ from one-row "
           "launches at n=" +

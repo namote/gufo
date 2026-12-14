@@ -40,6 +40,7 @@ using hip::residual::HcWideMixerGeometry;
          rotary == 64 && rows == 2 * (std::uint64_t{heads} + kv_heads) * dim;
 }
 
+using hip::attention::GatheredAttentionShape;
 using hip::attention::kPerQueryClasses;
 using hip::attention::kWmmaMaskTokens;
 using hip::attention::PerQueryClass;

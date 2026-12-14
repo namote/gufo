@@ -629,14 +629,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   const unsigned mask_extent =
       AttentionMaskExtent(start_pos, n_tokens, config().indexer_top_k,
                           config().compress_ratio, mask_words_, sparse);
-  const unsigned key = prefill_phase * Prefill | MatrixRows(n_tokens) * Wide |
-                       (n_tokens <= 2) * Pair | staged * Staged |
-                       sparse * Sparse | mask_extent |
-                       split_checkpoint * Checkpoint | last_only * Last |
-                       projections_ready * Ready | project_output * Output |
-                       layer.term_key | bool(s.index_k) * IndexRing |
-                       (n_tokens <= scratch_rows_) * FitsWorkspace |
-                       (gather != nullptr) * Gathered;
+  const unsigned key =
+      prefill_phase * Prefill | MatrixRows(n_tokens) * Wide |
+      (n_tokens <= 2) * Pair | staged * Staged | sparse * Sparse | mask_extent |
+      split_checkpoint * Checkpoint | last_only * Last |
+      projections_ready * Ready | project_output * Output | layer.term_key |
+      bool(s.index_k) * IndexRing |
+      (n_tokens <= scratch_rows_) * FitsWorkspace |
+      (gather != nullptr && batch_attention_ != nullptr) * Gathered;
   const auto& program = (*layer.programs)[key];
   if (s.kvarn_pass && checkpoint_tokens) {
     AssignError(error_msg, "KVarN sessions take no in-pass checkpoints");
@@ -661,9 +661,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
 
 Executor::GatheredScratch Executor::GatheredAttentionScratch() const {
   const auto& c = config();
-  if (!TiledPerQueryShape(c.num_heads, c.num_kv_heads, c.head_dim))
+  if (!route::GatheredAttentionShape(c.num_heads, c.num_kv_heads, c.head_dim,
+                                     c.compress_ratio, kAttnSplits))
     return {};
-  const std::size_t rows = std::size_t{kBatchSessions} * kDecodeRows;
+  // Gathered rows are vector rows (!MatrixRows): at most kVecBatch a lane.
+  const std::size_t rows = std::size_t{kBatchSessions} * kVecBatch;
   const std::size_t budget =
       c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0;
   return {.partials = rows * c.num_heads * kAttnSplits * (c.head_dim + 2),
@@ -702,14 +704,25 @@ bool Executor::AttendGathered(const DeviceLayer& l, AttentionGather& gather,
                      return a.shape < b.shape;
                    });
   const bool kvarn = options_.kvarn && &l != &model_->mtp();
+  // Launch in chunks whose rows fit the gathered scratch; every item is a
+  // vector run (at most kVecBatch rows), which always fits alone.
+  const std::size_t capacity = GatheredAttentionScratch().rows;
   try {
-    GatheredAttention(
-        items, mask_words_, batch_attention_, kAttnSplits,
-        batch_attention_lists_, batch_attention_counts_,
-        c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-        c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
-        kvarn ? options_.kvarn_bits : 0,
-        format_.dense_attention_prefix ? c.indexer_top_k : 0, stream_);
+    for (std::size_t begin = 0; begin < items.size();) {
+      std::size_t end = begin, rows = 0;
+      for (; end < items.size() && rows + items[end].rows <= capacity; ++end)
+        rows += items[end].rows;
+      if (end == begin)
+        throw std::length_error("gathered attention rows exceed scratch");
+      GatheredAttention(
+          items.subspan(begin, end - begin), mask_words_, batch_attention_,
+          kAttnSplits, batch_attention_lists_, batch_attention_counts_,
+          c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
+          c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+          kvarn ? options_.kvarn_bits : 0,
+          format_.dense_attention_prefix ? c.indexer_top_k : 0, stream_);
+      begin = end;
+    }
   } catch (const std::exception& ex) {
     AssignError(error, ex.what());
     return false;

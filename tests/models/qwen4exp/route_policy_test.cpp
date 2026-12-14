@@ -1526,6 +1526,26 @@ static void CheckDenseAndCombine() {
               trace(wide_half[DenseMatrix].launches, dense_names) ==
                   Names{"half", "hgemm"},
           "wide resident F16 uses the plain tile only for prefill");
+  // A packed pass merges PLE rows only where every vector-row route is the
+  // row-independent small GEMM (ple_key/ple_value: "small" or "stable").
+  using gufo::families::decoder::DenseVectorRowsIndependent;
+  const DensePlans plain_half({DenseWeight::kHalf}, kernels),
+      plain_bfloat({DenseWeight::kBfloat, false, true, true}, kernels);
+  Require(
+      DenseVectorRowsIndependent({DenseWeight::kHalf}) &&
+          DenseVectorRowsIndependent({DenseWeight::kHalf, true}) &&
+          DenseVectorRowsIndependent(
+              {DenseWeight::kBfloat, false, true, true}) &&
+          trace(plain_half[0].launches, dense_names) == Names{"small"} &&
+          trace(plain_half[DenseQ8 | DenseSide].launches, dense_names) ==
+              Names{"small"} &&
+          trace(plain_bfloat[DenseQ8].launches, dense_names) == Names{"small"},
+      "16-bit vector rows take the row-independent small GEMM");
+  Require(!DenseVectorRowsIndependent({DenseWeight::kQ8}) &&
+              !DenseVectorRowsIndependent({DenseWeight::kExl3}) &&
+              !DenseVectorRowsIndependent({DenseWeight::kQ6Head}) &&
+              !DenseVectorRowsIndependent({DenseWeight::kFloat}),
+          "other weights project each session's rows alone");
   constexpr auto hc_names = std::to_array<std::string_view>(
       {"settle_residual", "sum_half", "sum_vector", "sum_exl3", "ablate",
        "hc_moe_half", "next_mixer", "hc_wide", "hc_q8", "hc"});

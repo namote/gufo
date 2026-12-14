@@ -1989,10 +1989,13 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       if (c.IsPleLayer(il) && !WaitPle(error))
         return false;
       // The PLE projections of runs of consecutive segment rows, one read of
-      // the weights per run. A run grows while it stays a vector batch, the
-      // route each of its sessions takes alone, so every row keeps its solo
-      // arithmetic; a prompt-phase pass projects segment by segment.
+      // the weights per run. A run grows while it stays a vector batch and
+      // both weights' vector routes are row-independent (DenseVectorRows), so
+      // every row keeps its solo arithmetic; otherwise (and in a prompt-phase
+      // pass) each segment projects alone.
       if (c.IsPleLayer(il)) {
+        const bool merge =
+            DenseVectorRows(l.ple_key) && DenseVectorRows(l.ple_value);
         std::uint32_t first = 0, count = 0;
         const auto project = [&] {
           if (!count)
@@ -2003,7 +2006,7 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
         };
         for (std::size_t i = 0; i < items.size(); ++i)
           for (const auto& seg : segments_of(i)) {
-            if (count && (seg.offset != first + count ||
+            if (count && (!merge || seg.offset != first + count ||
                           MatrixRows(count + seg.count))) {
               if (!project())
                 return false;

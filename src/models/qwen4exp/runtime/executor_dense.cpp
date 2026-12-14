@@ -467,6 +467,7 @@ struct Executor::DensePrograms {
     bool half_route;
     std::array<Exl3DecodeKernels, 2> decode;
     const DenseRun::LibraryBands* library;
+    bool vector_rows;  ///< decoder::DenseVectorRowsIndependent
   };
   std::map<std::tuple<hipDataType, unsigned, unsigned>, DenseRun::LibraryBands>
       library;
@@ -679,7 +680,8 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
             &it->second, binding, ProjectionCall::Bind(!binding.parts.empty()),
             plain ? ResolvePlainPrefill(*plain) : nullptr,
             plain ? ResolveSmallGemm(*plain) : nullptr, packed, tiled,
-            packed_rows && geometry.half_gemm, decode, descriptors});
+            packed_rows && geometry.half_gemm, decode, descriptors,
+            decoder::DenseVectorRowsIndependent(geometry)});
   };
   auto mixer = [&](const DeviceMixer& m) {
     for (const auto* w : {&m.down, &m.down_q8, &m.up, &m.inject})
@@ -886,6 +888,10 @@ const DeviceMixer* Executor::NextMixer(std::uint32_t il,
   if (il + 1 >= c.num_layers || residual_projected || c.IsPleLayer(il + 1))
     return nullptr;
   return &model_->layers()[il + 1].hc_attn;
+}
+
+bool Executor::DenseVectorRows(const DeviceTensor& w) const {
+  return lora_pass_.plans->dense->weights.at(&w).vector_rows;
 }
 
 bool Executor::DenseF16Route(const DeviceTensor& w,

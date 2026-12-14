@@ -316,8 +316,15 @@ void CheckRouterFused(q::WeightType type, int tokens) {
   CheckHip(
       hipMemcpy(d_x, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
       "upload router input");
-  // per_row: the fused launch once per row, as one-row decode passes run it.
-  const auto run = [&](bool fused, bool per_row = false) {
+  // `input`: the token rows; a copy one float off 16-byte alignment takes
+  // the unstaged launch (RouterStagedRows needs float4 rows).
+  float* d_x_unaligned = nullptr;
+  CheckHip(hipMalloc(&d_x_unaligned, (x.size() + 1) * sizeof(float)),
+           "router unaligned input");
+  CheckHip(hipMemcpy(d_x_unaligned + 1, x.data(), x.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "upload router unaligned input");
+  const auto run = [&](bool fused, const float* input) {
     const std::size_t logits = std::size_t{8} * kRows;
     const std::size_t slots = std::size_t{8} * kUsed;
     float* d_logits = nullptr;
@@ -330,20 +337,13 @@ void CheckRouterFused(q::WeightType type, int tokens) {
     CheckHip(hipMemset(d_weights, 0x7F, slots * sizeof(float)), "fill");
     CheckHip(hipMemset(d_ids, 0x7F, slots * sizeof(std::int32_t)), "fill");
     for (int pass = 0; pass < 3; ++pass) {
-      if (per_row) {
-        for (int t = 0; t < tokens; ++t)
-          if (!q::RouterFused(d_w, type, d_x + std::size_t(t) * kK,
-                              d_logits + std::size_t(t) * kRows,
-                              d_ids + std::size_t(t) * kUsed,
-                              d_weights + std::size_t(t) * kUsed, 1, kRows, kK,
-                              kExperts, kUsed, d_state, nullptr))
-            throw std::runtime_error("RouterFused declined a one-row shape");
-      } else if (fused) {
-        if (!q::RouterFused(d_w, type, d_x, d_logits, d_ids, d_weights, tokens,
-                            kRows, kK, kExperts, kUsed, d_state, nullptr))
+      if (fused) {
+        if (!q::RouterFused(d_w, type, input, d_logits, d_ids, d_weights,
+                            tokens, kRows, kK, kExperts, kUsed, d_state,
+                            nullptr))
           throw std::runtime_error("RouterFused declined a decode shape");
       } else {
-        q::SmallGemm(d_w, type, d_x, d_logits, tokens, kRows, kK, nullptr);
+        q::SmallGemm(d_w, type, input, d_logits, tokens, kRows, kK, nullptr);
         q::RouterTopK(d_logits, kRows, d_ids, d_weights, tokens, kExperts,
                       kUsed, nullptr);
       }
@@ -370,14 +370,12 @@ void CheckRouterFused(q::WeightType type, int tokens) {
       for (int j = 0; j < kK; ++j)
         cpu[t * kRows + r] =
             std::fma(stored[r * kK + j], x[t * kK + j], cpu[t * kRows + r]);
-  // A batched launch (LDS-staged from two rows while the rows fit) computes
-  // every row, its IDs and weights to the bits of that row's own launch.
-  if (run(true) != run(true, true))
-    throw std::runtime_error(
-        "batched RouterFused rows differ from one-row "
-        "launches at " +
-        std::to_string(tokens) + " rows");
-  for (const auto& bytes : {run(false), run(true)}) {
+  // LDS staging (two rows on while they fit) reads the same values in the
+  // same order: logits, IDs and weights equal the unstaged launch's bits.
+  if (run(true, d_x) != run(true, d_x_unaligned + 1))
+    throw std::runtime_error("staged RouterFused differs from unstaged at " +
+                             std::to_string(tokens) + " rows");
+  for (const auto& bytes : {run(false, d_x), run(true, d_x)}) {
     const auto load = [&]<class T>(size_t word) {
       T v;
       std::memcpy(&v, bytes.data() + word * 4, 4);
@@ -440,6 +438,7 @@ void CheckRouterFused(q::WeightType type, int tokens) {
       throw std::runtime_error("RouterFused left its counters set");
   (void)hipFree(d_w);
   (void)hipFree(d_x);
+  (void)hipFree(d_x_unaligned);
   (void)hipFree(d_state);
 }
 

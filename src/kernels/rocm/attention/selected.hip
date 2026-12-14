@@ -870,7 +870,7 @@ void GatheredAttention(std::span<const GatheredQueries> items,
                        std::uint32_t heads, std::uint32_t kv_heads,
                        std::uint32_t d, std::uint32_t ratio, int kvarn_bits,
                        std::uint32_t dense_prefix, hipStream_t stream) {
-  if (!TiledPerQueryShape(heads, kv_heads, d) || splits < 2 || !ratio ||
+  if (!GatheredAttentionShape(heads, kv_heads, d, ratio, splits) ||
       !partials || (kvarn_bits && !SupportedKvarnBits(kvarn_bits)))
     throw std::invalid_argument("unsupported gathered attention");
   std::size_t scratch = 0;  // gathered row of the next launch's row 0

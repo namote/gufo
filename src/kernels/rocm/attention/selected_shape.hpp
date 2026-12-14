@@ -24,6 +24,16 @@ constexpr bool TiledPerQueryShape(std::uint32_t heads, std::uint32_t kv_heads,
          (heads / kv_heads) % 4 == 0;
 }
 
+/// GatheredAttention's shape rule, shared by its launcher and the plan gate
+/// that routes rows to it: the tiled geometry, compressed blocks
+/// (ratio > 0) and split partials (splits >= 2) it merges.
+constexpr bool GatheredAttentionShape(std::uint32_t heads,
+                                      std::uint32_t kv_heads, std::uint32_t dim,
+                                      std::uint32_t ratio,
+                                      std::uint32_t splits) {
+  return TiledPerQueryShape(heads, kv_heads, dim) && ratio > 0 && splits >= 2;
+}
+
 enum class WmmaPrefill : std::uint8_t { kNone, kGroup4, kGroup8, kGroup12 };
 
 constexpr WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,

@@ -100,6 +100,25 @@ constexpr DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
           .pieces = DensePieces::kScratch};
 }
 
+/// Whether a vector batch of rows (no DenseMatrix, DensePrefill or
+/// DenseWideHead key) computes each row to the bits of its one-row pass:
+/// every such route of a 16-bit weight runs the small row GEMM (kSmall or
+/// kStable: LaunchRows, each row's sum in the one-row order), which
+/// projection_ops_test pins bitwise. Callers may then project several
+/// sessions' rows at once.
+constexpr bool DenseVectorRowsIndependent(const DenseGeometry& g) {
+  if (g.weight != DenseWeight::kHalf && g.weight != DenseWeight::kBfloat)
+    return false;
+  for (unsigned key = 0; key < DenseWideHead; ++key) {
+    if (key & (DenseMatrix | DensePrefill))
+      continue;
+    const auto family = SelectDense(g, key).family;
+    if (family != DenseFamily::kSmall && family != DenseFamily::kStable)
+      return false;
+  }
+  return true;
+}
+
 // Dense programs are selected from the resident format, after any upload
 // conversion. The native-head role never binds the ordinary dense fallback.
 using DenseRegistry =

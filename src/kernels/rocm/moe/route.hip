@@ -18,6 +18,9 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
                                        int* ids, float* weights,
                                        unsigned experts, unsigned used,
                                        unsigned token) {
+  // RouterFused's staging budget (kRouterSelectBytes) counts these.
+  static_assert(Capacity != kRouterFusedExperts ||
+                (Capacity + 32) * sizeof(float) == kRouterSelectBytes);
   __shared__ float scratch[32];
   __shared__ float scores[Capacity];
   const float* row = logits + std::size_t(token) * stride;
@@ -135,7 +138,8 @@ __launch_bounds__(kThreads) __global__
     return;
   }
   FusedWait(&st->done, blocks);
-  Select<512>(logits, m, ids, weights, experts, used, blockIdx.x - blocks);
+  Select<kRouterFusedExperts>(logits, m, ids, weights, experts, used,
+                              blockIdx.x - blocks);
   __syncthreads();
   if (!threadIdx.x &&
       __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,

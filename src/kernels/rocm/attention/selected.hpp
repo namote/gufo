@@ -246,8 +246,9 @@ struct GatheredQueries {
   std::uint32_t rows{};
   unsigned shape{};
 };
-/// Items one gathered launch carries in its arguments; more items launch
-/// again. A real limit of the launch (kernel argument space), defined once.
+/// Items one gathered launch carries (its descriptor array, which sets the
+/// launch granularity: a packed pass's kBatchSessions sessions fill one
+/// launch); more items launch again, so it bounds no pass.
 inline constexpr unsigned kGatheredQueryItems = 8;
 
 /// Attention of several sessions' rows (decode or verification rows of one
