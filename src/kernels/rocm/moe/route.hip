@@ -131,9 +131,12 @@ __launch_bounds__(kThreads) __global__
       __syncthreads();
       input = reinterpret_cast<const float*>(staged_rows);
     }
-    if (row < m)
-      ProjectRow<type, tokens, 4, 4, true>(w, input, logits, m, k, row,
-                                           threadIdx.x % 32);
+    // Inlined: the staged and direct kernels share this instance, and a
+    // shared out-of-line call keeps sums[] in scratch (148 B at 8 rows).
+    if (row < m) {
+      [[clang::always_inline]] ProjectRow<type, tokens, 4, 4, true>(
+          w, input, logits, m, k, row, threadIdx.x % 32);
+    }
     FusedDone(&st->done);
     return;
   }
@@ -230,8 +233,8 @@ __global__ void CombineKernel(const T* experts, const float* weights,
     return;
   const std::size_t row = std::size_t(token) * used;
   float sum[Width];
-  CombineRow<Width, Order>(experts + row * dim + c, weights ? weights + row : nullptr,
-                    used, dim, sum);
+  CombineRow<Width, Order>(experts + row * dim + c,
+                           weights ? weights + row : nullptr, used, dim, sum);
   const std::size_t dst = std::size_t(token) * dim + c;
   if (shared)
     AddShared(sum, shared + dst,

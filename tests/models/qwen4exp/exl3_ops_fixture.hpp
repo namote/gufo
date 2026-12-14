@@ -280,6 +280,7 @@ struct ExecutorTestAccess {
                       static_cast<const void*>(exec.batch_controls_),
                       static_cast<const void*>(exec.batch_candidates_host_),
                       static_cast<const void*>(exec.batch_gdn_host_),
+                      static_cast<const void*>(exec.batch_attention_),
                       static_cast<const void*>(exec.wide_controls_),
                       exec.wide_allocations_.size(), exec.wide_segments_.size(),
                       exec.wide_state_.size(),
@@ -287,9 +288,10 @@ struct ExecutorTestAccess {
                       exec.verification_penalty_capacity_);
   }
   /// Device bytes ReserveDecodeScratch moves out of DeferredScratchBytes:
-  /// the batch logits and the wide segments past the first (rollback rows and
-  /// their mapped per-row pointer tables, one per recurrent state, convolution
-  /// history and PLE history) and their state.
+  /// the batch logits, the gathered attention's partials and lists (none
+  /// when the attention does not gather), and the wide segments past the
+  /// first (rollback rows and their mapped per-row pointer tables, one per
+  /// recurrent state, convolution history and PLE history) and their state.
   static std::size_t ReservedDecodeBytes(const Executor& exec) {
     const auto segments =
         (exec.max_copy_rows() + Executor::kWideSegmentRows - 1) /
@@ -304,6 +306,7 @@ struct ExecutorTestAccess {
                         (Executor::kWideSegmentRows - 1) * sizeof(float*);
     return std::size_t{8} * std::min(8U, exec.options_.max_logit_rows) *
                exec.config().vocab_size * sizeof(float) +
+           exec.GatheredAttentionScratch().Bytes() +
            (segments > 1
                 ? (segments - 1) *
                           (exec.WideSegmentFloats() * sizeof(float) + tables) +
