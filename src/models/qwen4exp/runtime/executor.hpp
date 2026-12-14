@@ -1567,9 +1567,17 @@ private:
   /// Waits for a prefetch in flight before another read; its rows stay
   /// claimable.
   void FinishPrefetch();
+  /// `projected`: PleProject already wrote this view's PLE key and value
+  /// rows (a packed pass projects runs of its sessions' rows at once).
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
            RollbackRows records, std::string* error_msg,
-           PrefillCheckpoint* checkpoint = nullptr);
+           PrefillCheckpoint* checkpoint = nullptr, bool projected = false);
+  /// The PLE key and value projections of `n_tokens` rows of s_. Their dense
+  /// routes compute each row as a pass of any vector width does, so rows of
+  /// several sessions share one read of the weights while the run stays a
+  /// vector batch (!MatrixRows).
+  bool PleProject(const DeviceLayer& l, std::uint32_t n_tokens,
+                  std::string* error_msg);
   struct GdnRun;
   void PrepareGdnPlans();
   /// Alpha/beta rows of independent decode rows projected apart from their

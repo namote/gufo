@@ -150,19 +150,24 @@ void Executor::FinishPrefetch() {
   }
 }
 
+bool Executor::PleProject(const DeviceLayer& l, std::uint32_t n,
+                          std::string* error_msg) {
+  const Config& c = config();
+  Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
+  return (format_.stable_projections || MatrixRows(n) ||
+          Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb,
+                   error_msg)) &&
+         Dense({stream_, exl3_}, l.ple_key, emb, s_.ple_key, error_msg) &&
+         Dense({stream_, exl3_}, l.ple_value, emb, s_.ple_value, error_msg);
+}
+
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, RollbackRows records, std::string* error_msg,
-                   PrefillCheckpoint* checkpoint) {
+                   PrefillCheckpoint* checkpoint, bool projected) {
   const Config& c = config();
   const std::uint32_t hc_dim = c.HcDim();
-  Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
-  if ((!format_.stable_projections && !MatrixRows(n) &&
-       !Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb,
-                 error_msg)) ||
-      !Dense({stream_, exl3_}, l.ple_key, emb, s_.ple_key, error_msg) ||
-      !Dense({stream_, exl3_}, l.ple_value, emb, s_.ple_value, error_msg)) {
+  if (!projected && !PleProject(l, n, error_msg))
     return false;
-  }
   RmsNormRows(s_.ple_key, l.ple_norm_key.f32(), s_.ple_key, n, hc_dim,
               c.hc_count, c.rms_eps, stream_);
   RmsNormRows(res, l.ple_norm_query.f32(), s_.ple_query, n, hc_dim, c.hc_count,

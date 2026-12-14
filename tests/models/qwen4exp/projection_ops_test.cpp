@@ -1073,6 +1073,14 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols,
                        hipMemcpyDeviceToHost),
              "small batch output");
     check(std::span(batch).first(std::size_t(n) * rows));
+    // A vector batch (a packed pass's run of sessions' rows, e.g. its PLE
+    // projections) computes every row to the bits of its one-row launch.
+    if (n <= 8 && std::memcmp(batch.data(), scalar.data(),
+                              std::size_t(n) * rows * sizeof(float)) != 0)
+      throw std::runtime_error(
+          "small projection rows differ from one-row "
+          "launches at n=" +
+          std::to_string(n));
     for (std::size_t i = std::size_t(n) * rows; i < batch.size(); ++i)
       if (std::bit_cast<std::uint32_t>(batch[i]) != 0xA5A5A5A5U)
         throw std::runtime_error("small projection overwrote its output guard");
@@ -1093,6 +1101,13 @@ void CheckStableGroupedProjections() {
     for (unsigned k : {131U, 320U, 512U, 2560U})
       for (bool unaligned : {false, true})
         CheckSmallProjection(type, 7, k, unaligned);
+  // Wide output geometries (PLE key/value, indexer key) on the split and
+  // full-tile row routes.
+  for (const auto& [type, rows, k] :
+       {std::tuple{q::WeightType::kF16, 2048U, 2048U},
+        std::tuple{q::WeightType::kF16, 1024U, 1536U},
+        std::tuple{q::WeightType::kBF16, 128U, 2048U}})
+    CheckSmallProjection(type, rows, k);
   std::cout << "Stable grouped projections: CPU dot products and guards "
                "passed\n";
 }

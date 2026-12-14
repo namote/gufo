@@ -1988,6 +1988,34 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       const auto& l = layers[il];
       if (c.IsPleLayer(il) && !WaitPle(error))
         return false;
+      // The PLE projections of runs of consecutive segment rows, one read of
+      // the weights per run. A run grows while it stays a vector batch, the
+      // route each of its sessions takes alone, so every row keeps its solo
+      // arithmetic; a prompt-phase pass projects segment by segment.
+      if (c.IsPleLayer(il)) {
+        std::uint32_t first = 0, count = 0;
+        const auto project = [&] {
+          if (!count)
+            return true;
+          s_ = RowScratch(base, first);
+          const LoraRowScope scope(*this, first);
+          return PleProject(l, count, error);
+        };
+        for (std::size_t i = 0; i < items.size(); ++i)
+          for (const auto& seg : segments_of(i)) {
+            if (count && (seg.offset != first + count ||
+                          MatrixRows(count + seg.count))) {
+              if (!project())
+                return false;
+              count = 0;
+            }
+            if (!count)
+              first = seg.offset;
+            count += seg.count;
+          }
+        if (!project())
+          return false;
+      }
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         if (item.session->Cancelled() || !c.IsPleLayer(il))
@@ -2007,7 +2035,8 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
               return false;
             records = seg.ple;
           }
-          if (!Ple(l, session, segs[s].count, s_.res, records, error))
+          if (!Ple(l, session, segs[s].count, s_.res, records, error, nullptr,
+                   true))
             return false;
         }
       }
