@@ -7,7 +7,6 @@
 #include "src/kernels/rocm/ggml/grouped.hpp"
 #include "src/kernels/rocm/ggml/projection.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
-#include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/moe/mapped_dot.hpp"
 #include "src/kernels/rocm/moe/plain.hpp"
 #include "src/kernels/rocm/moe/shape.hpp"
@@ -165,22 +164,6 @@ struct PackedRows {
     return sums[0][0];
   }
 };
-
-// moe kPackedPair (the wide decode batch's paired routed gate/up) lists
-// exactly the formats with this multi-token paired packed dot, so a format
-// added to kAffine cannot be left on the per-slab route unnoticed.
-template<Type... Formats>
-constexpr bool PackedPairMatchesDots() {
-  return ((PackedRows::kAffine<WeightFormat<Formats>> ==
-           moe::Supports(moe::kPackedPair, {Formats, 256, 256, 2, true})) &&
-          ...);
-}
-static_assert(PackedPairMatchesDots<
-              Type::kF32, Type::kF16, Type::kQ4_0, Type::kQ4_1, Type::kQ5_0,
-              Type::kQ5_1, Type::kQ8_0, Type::kQ8_1, Type::kQ2_K, Type::kQ3_K,
-              Type::kQ4_K, Type::kQ5_K, Type::kQ6_K, Type::kQ8_K,
-              Type::kIQ2_XXS, Type::kIQ4_NL, Type::kIQ3_S, Type::kIQ4_XS,
-              Type::kI32, Type::kBF16>());
 
 template<class X>
 struct DirectRows {

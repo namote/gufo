@@ -630,15 +630,11 @@ void Executor::PrepareBatchPlans() {
         moe::PairedBank(shared, moe::DescribeBank(l.shexp_gate)))
       plans.shared_projection = ggml::ResolvePackedProjection(
           ggml::PackedOp::kGated, *shared.format, shared.cols);
-    // A wide pass reads each routed bank once (expert-sorted packed rows)
-    // wherever its format has the paired packed dot; other banks run the
-    // decode route per kDecodeRows slab.
-    const auto gate_bank = moe::DescribeBank(l.ffn_gate_exps);
-    const bool packed_pair =
-        moe::Supports(moe::kPackedPair, gate_bank) &&
-        moe::PairedBank(gate_bank, moe::DescribeBank(l.ffn_up_exps));
+    const bool tiled_pair =
+        moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_gate_exps)) &&
+        moe::Supports(moe::kTiledPair, moe::DescribeBank(l.ffn_up_exps));
     const bool packed_router = ActivationStorage(l.router).packed_rows;
-    const bool paired = packed_pair && !(terms & route::kExpertTerms);
+    const bool paired = tiled_pair && !(terms & route::kExpertTerms);
     for (unsigned key = 0; key < std::size(plans.moe); ++key) {
       const bool serial = l.ffn_gate_exps.has_descriptor() || !(key & 1);
       const bool gated = plans.shared_projection && plans.shared_gate;

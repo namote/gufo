@@ -58,13 +58,6 @@ constexpr DenseLayout SelectDense(const DenseGeometry& g, unsigned key) {
             .convert = key & DenseTiled ? C::kNone : C::kTiled,
             .pieces =
                 key & DenseTiled ? DensePieces::kPass : DensePieces::kScratch};
-  // A batch wider than the decode piece projects every row in one launch:
-  // its jobs of rows run side by side over each weight row block, so the
-  // head is read once per pass, and each row keeps its one-row arithmetic.
-  if (g.weight == W::kQ6Head && (key & DenseBatch))
-    return {.family = F::kHead,
-            .convert = key & DenseQ8 ? C::kNone : C::kBatchRows,
-            .pieces = DensePieces::kPass};
   if (g.weight == W::kQ6Head)
     return {.family = F::kHead,
             .convert = key & DenseQ8 ? C::kNone : C::kRows,

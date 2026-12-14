@@ -109,8 +109,8 @@ struct Uploader : hip::MatrixUpload {
           max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
         break;
       case core::weights::ProjectionRows::kOther:
-        if (t.experts > 1 && hip::moe::Supports(hip::moe::kPackedPair,
-                                                hip::moe::DescribeBank(d)))
+        if (t.experts > 1 &&
+            hip::moe::Supports(hip::moe::kTiledPair, hip::moe::DescribeBank(d)))
           max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
         break;
     }
