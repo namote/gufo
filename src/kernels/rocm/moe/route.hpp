@@ -2,6 +2,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 #include "src/core/gguf_reader.hpp"
@@ -24,6 +25,17 @@ inline bool RouterFusedShape(const void* w, const void* x, unsigned rows,
   return w && x && state && rows && rows <= 8 && k && experts &&
          experts <= 512 && experts <= m && used && used <= experts &&
          used <= 32;
+}
+/// LDS a RouterFused block may stage its token rows in: the 64 KiB of a
+/// workgroup less room for the selection's own (Select: 2.2 KiB).
+inline constexpr std::size_t kRouterStagedBytes = 60 * 1024;
+/// RouterFused stages its F32 token rows in LDS once per block when several
+/// rows share each weight row (every wave would otherwise re-read all of
+/// them, tokens * k * 4 bytes per weight row: 4 rows of k 2048 read 8x the
+/// BF16 weights from L2) and they fit kRouterStagedBytes in float4 steps.
+constexpr bool RouterStagedRows(unsigned rows, unsigned k) {
+  return rows > 1 && k % 4 == 0 &&
+         std::size_t{rows} * k * sizeof(float) <= kRouterStagedBytes;
 }
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

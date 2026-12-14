@@ -105,7 +105,11 @@ struct RouterFusedState {
   unsigned exited;  ///< selection blocks finished
 };
 
-template<WeightType type, unsigned tokens>
+/// Staged (RouterStagedRows): each projection block first copies the token
+/// rows to LDS once, so its eight waves read them there instead of each
+/// re-reading tokens * k floats from L2 per weight row. The dots read the
+/// same values in the same order.
+template<WeightType type, unsigned tokens, bool Staged>
 __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
                            unsigned m, unsigned k, int* ids, float* weights,
@@ -113,11 +117,20 @@ __launch_bounds__(kThreads) __global__
   constexpr unsigned rows_per_block = kThreads / 32;
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
-  if (row < m && blockIdx.x < blocks)
-    ProjectRow<type, tokens, 4, 4, true>(w, x, logits, m, k, row,
-                                         threadIdx.x % 32);
   auto* st = static_cast<RouterFusedState*>(state);
   if (blockIdx.x < blocks) {
+    const float* input = x;
+    if constexpr (Staged) {
+      extern __shared__ float4 staged_rows[];
+      const auto* source = reinterpret_cast<const float4*>(x);
+      for (unsigned i = threadIdx.x; i < tokens * k / 4; i += kThreads)
+        staged_rows[i] = source[i];
+      __syncthreads();
+      input = reinterpret_cast<const float*>(staged_rows);
+    }
+    if (row < m)
+      ProjectRow<type, tokens, 4, 4, true>(w, input, logits, m, k, row,
+                                           threadIdx.x % 32);
     FusedDone(&st->done);
     return;
   }
@@ -139,10 +152,21 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
                         void* state, hipStream_t stream) {
   constexpr unsigned rows = kThreads / 32;
   const dim3 grid((m + rows - 1) / rows + tokens);
+  const bool staged = RouterStagedRows(tokens, k) &&
+                      reinterpret_cast<std::uintptr_t>(x) % 16 == 0;
   const auto launch = [&]<unsigned N>() {
-    hipLaunchKernelGGL((RouterFusedKernel<type, N>), grid, dim3(kThreads), 0,
-                       stream, w, x, logits, m, k, ids, weights, n_experts,
-                       top_k, state);
+    if constexpr (N > 1) {
+      if (staged) {
+        hipLaunchKernelGGL((RouterFusedKernel<type, N, true>), grid,
+                           dim3(kThreads), std::size_t{N} * k * sizeof(float),
+                           stream, w, x, logits, m, k, ids, weights, n_experts,
+                           top_k, state);
+        return;
+      }
+    }
+    hipLaunchKernelGGL((RouterFusedKernel<type, N, false>), grid,
+                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                       weights, n_experts, top_k, state);
   };
   switch (tokens) {
 #define GUFO_ROUTER_FUSED(n) \

@@ -316,7 +316,8 @@ void CheckRouterFused(q::WeightType type, int tokens) {
   CheckHip(
       hipMemcpy(d_x, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice),
       "upload router input");
-  const auto run = [&](bool fused) {
+  // per_row: the fused launch once per row, as one-row decode passes run it.
+  const auto run = [&](bool fused, bool per_row = false) {
     const std::size_t logits = std::size_t{8} * kRows;
     const std::size_t slots = std::size_t{8} * kUsed;
     float* d_logits = nullptr;
@@ -329,7 +330,15 @@ void CheckRouterFused(q::WeightType type, int tokens) {
     CheckHip(hipMemset(d_weights, 0x7F, slots * sizeof(float)), "fill");
     CheckHip(hipMemset(d_ids, 0x7F, slots * sizeof(std::int32_t)), "fill");
     for (int pass = 0; pass < 3; ++pass) {
-      if (fused) {
+      if (per_row) {
+        for (int t = 0; t < tokens; ++t)
+          if (!q::RouterFused(d_w, type, d_x + std::size_t(t) * kK,
+                              d_logits + std::size_t(t) * kRows,
+                              d_ids + std::size_t(t) * kUsed,
+                              d_weights + std::size_t(t) * kUsed, 1, kRows, kK,
+                              kExperts, kUsed, d_state, nullptr))
+            throw std::runtime_error("RouterFused declined a one-row shape");
+      } else if (fused) {
         if (!q::RouterFused(d_w, type, d_x, d_logits, d_ids, d_weights, tokens,
                             kRows, kK, kExperts, kUsed, d_state, nullptr))
           throw std::runtime_error("RouterFused declined a decode shape");
@@ -361,6 +370,13 @@ void CheckRouterFused(q::WeightType type, int tokens) {
       for (int j = 0; j < kK; ++j)
         cpu[t * kRows + r] =
             std::fma(stored[r * kK + j], x[t * kK + j], cpu[t * kRows + r]);
+  // A batched launch (LDS-staged from two rows while the rows fit) computes
+  // every row, its IDs and weights to the bits of that row's own launch.
+  if (run(true) != run(true, true))
+    throw std::runtime_error(
+        "batched RouterFused rows differ from one-row "
+        "launches at " +
+        std::to_string(tokens) + " rows");
   for (const auto& bytes : {run(false), run(true)}) {
     const auto load = [&]<class T>(size_t word) {
       T v;
