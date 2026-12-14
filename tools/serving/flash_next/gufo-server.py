@@ -23,8 +23,8 @@ STATE = ROOT / 'server-state.json'
 IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 MODEL = '/home/m2on/projects/models/llm/flash-next-exl3-gufo-c03'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261203-k8v8-han-extra'
-GUFO_SHA256 = '105bf1ddb121639e08216660a030513b536dcb2a4801829d1896bb2bc31b6bae'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261214-89b4c349a'
+GUFO_SHA256 = 'a25ae930139915788a66dc5d64bed198015a96934631f68dc693eb46305a5f8c'
 HC_MODE = 'q8-calibrated'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
@@ -47,7 +47,8 @@ DISK_MIN_FREE_BYTES = 100 * 2**30
 ENABLE_YARN = CONTEXT > 262144
 RAM_CACHE_BYTES = 0  # RAM checkpoint tier removed (c597eed1); kept for the state record
 SESSIONS = 8
-DRAFT_TOKENS = 6
+DRAFT_TOKENS = 7
+REASONING_EFFORT = 'xhigh'
 KV_CACHE_TYPE = 'kvarn-k8v8'
 KV_POOL_BYTES = 25 * 2**30
 DISK_CACHE_BYTES = 100 * 2**30
@@ -151,7 +152,7 @@ def build_command(state):
     command += [IMAGE_ID, 'serve', 'llm', '--host', BIND_HOST, '--port', '18740',
                 '--model', '/models/fnx/', '--served-model-name', 'gufo-flash-next',
                 '--speculative', 'mtp', '--mtp-model', '/models/fnx/', '--draft-tokens', str(DRAFT_TOKENS), '--think', 'on', '--typical-acceptance', 'off',
-                '--reasoning-effort', 'low',
+                '--reasoning-effort', REASONING_EFFORT,
                 *(['--enable-yarn'] if ENABLE_YARN else []), '--context', str(CONTEXT), '--sessions', str(SESSIONS),
                 '--kv-cache-type', KV_CACHE_TYPE,
                 '--kv-pool-bytes', str(KV_POOL_BYTES),
@@ -187,7 +188,7 @@ def supervise():
              'gpu_diagnostics_policy': 'log_only', 'runtime_resource_stop_guard': 'host_memory',
              'kv_pool_bytes': KV_POOL_BYTES, 'kv_cache_type': KV_CACHE_TYPE, 'hc_mode': HC_MODE,
              'enable_yarn': ENABLE_YARN, 'yarn_factor': CONTEXT / 262144 if ENABLE_YARN else 1, 'ram_cache_bytes': RAM_CACHE_BYTES,
-             'thinking': 'on', 'reasoning_effort': 'low', 'vision_model': VISION,
+             'thinking': 'on', 'reasoning_effort': REASONING_EFFORT, 'vision_model': VISION,
              'disk_cache_bytes': DISK_CACHE_BYTES, 'disk_cache_directory': str(CACHE_ROOT / 'continuations')}
     def persist():
         save(out / 'RUN.json', state)
