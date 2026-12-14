@@ -1734,6 +1734,7 @@ private:
     std::array<core::plan::AppendReceipt, kBatchSessions> writes;
     unsigned rows{0};
   };
+  struct Scratch;
   /// Stages each session's control in `controls` (one per item) and, with
   /// `stage_tokens`, the items' tokens in tokens_host_.
   bool BeginMtpCohort(MtpCohort& cohort, Session::Control* controls,
