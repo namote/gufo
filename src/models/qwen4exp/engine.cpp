@@ -2868,8 +2868,6 @@ bool Session::DecodeStep(std::size_t max_tokens,
       valid_ = true;
       return true;
     }
-    if (pending.lookup != 0)
-      model_->cycle_costs_->SkipCycle();
     float* logits = !pending.speculative       ? logits_.data()
                     : pending.gpu_verification ? nullptr
                                                : verify_logits_.data();
@@ -2916,23 +2914,27 @@ bool Session::DecodeStep(std::size_t max_tokens,
   const bool ok = core::speculative::VerificationLoop::RunPrepared(
       provider, request, verify,
       [&] { return attempted_wide && session_->WidePassUndone(); });
-  // A serial cycle is a cohort cycle only for a lone request; a session
-  // stepping beside others (long proposals, a retried batch member) would
-  // charge its catch-up to the wrong chain.
+  // A serial step is a one-row cohort cycle only when no other session is
+  // resident: beside others (long proposals, a retried batch member, a
+  // one-session group) its catch-up may belong to another chain.
+  const MtpCycleLane lane{
+      .completed = ok && valid_ && !proposal.chain.empty(),
+      .mtp = MtpEnabled() && !dflash_length_,
+      .lookup = proposal.lookup,
+      .drafts = proposal.speculative && !proposal.chain.empty()
+                    ? static_cast<std::uint32_t>(proposal.chain.size() - 1)
+                    : 0U,
+      .kind = proposal.pricing.kind};
   auto& costs = *model_->cycle_costs_;
-  if (occupancy != 1) {
-    costs.SkipCycle();
-  } else if (ok && valid_ && !proposal.chain.empty() && proposal.lookup == 0 &&
-             MtpEnabled() && !dflash_length_) {
-    costs.Observe(1, context,
-                  proposal.speculative
-                      ? static_cast<std::uint32_t>(proposal.chain.size() - 1)
-                      : 0U,
+  if (const auto sample = MtpCycleMeasures(std::span(&lane, 1), std::nullopt,
+                                           occupancy > 1 || residents > 1))
+    costs.Observe(1, context, sample->drafts,
                   std::chrono::duration<float, std::milli>(
                       std::chrono::steady_clock::now() - cycle_start)
                       .count(),
-                  proposal.pricing.kind);
-  }
+                  sample->kind);
+  else
+    costs.SkipCycle();
   return ok;
 }
 
@@ -3368,6 +3370,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   CycleTelemetry telemetry(exec);
   const auto cycle_start = std::chrono::steady_clock::now();
+  // Every exit that records no sample (a failed pass, a failed or partial
+  // lane, copies, mixed widths) makes the next cycle a transition.
+  bool measured_cycle = false;
   std::vector<PendingDecode> proposals(requests.size());
   MtpDraftProvider<DecodeRequest, PendingDecode, ProposalWork> provider{
       proposals, error_msg,    static_cast<std::uint32_t>(requests.size()),
@@ -3465,42 +3470,34 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
               r.session->PublishDecode(r, pending[i], keep, &r.outcome->error);
         },
         failure);
-    const bool used_lookup = std::ranges::any_of(
-        pending, [](const auto& p) { return p.lookup != 0; });
-    // An unplanned cohort (sampled) measures a width only when every row
-    // drafted it with the same kind of verification; mixed widths are not
-    // a cell of the cost table.
-    const auto& first = pending.front();
-    const auto drafts = [](const PendingDecode& p) {
-      return p.speculative && !p.chain.empty()
-                 ? static_cast<std::uint32_t>(p.chain.size() - 1)
-                 : 0U;
-    };
-    bool uniform = true;
-    for (std::size_t i = 0; i < requests.size() && !batch_drafts; ++i)
-      uniform = uniform && requests[i].session->MtpEnabled() &&
-                !requests[i].session->dflash_length_ &&
-                drafts(pending[i]) == drafts(first) &&
-                pending[i].pricing.kind == first.pricing.kind;
-    if (used_lookup || !uniform) {
-      cycle_costs.SkipCycle();
-    } else if (items.size() == requests.size() &&
-               std::ranges::all_of(requests, [](const auto& r) {
-                 return r.outcome->completed;
-               })) {
-      const auto ms = std::chrono::duration<float, std::milli>(
-                          std::chrono::steady_clock::now() - cycle_start)
-                          .count();
-      if (batch_drafts)
-        cycle_costs.Observe(requests.size(), batch_context, *batch_drafts, ms);
-      else
-        cycle_costs.Observe(requests.size(), batch_context, drafts(first), ms,
-                            first.pricing.kind);
+    std::array<MtpCycleLane, rocm::kBatchSessions> lanes{};
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      const auto& p = pending[i];
+      const auto& session = *requests[i].session;
+      lanes[i] = {
+          .completed = layout.Count(i) != 0 && requests[i].outcome->completed,
+          .mtp = session.MtpEnabled() && !session.dflash_length_,
+          .lookup = p.lookup,
+          .drafts = p.speculative && !p.chain.empty()
+                        ? static_cast<std::uint32_t>(p.chain.size() - 1)
+                        : 0U,
+          .kind = p.pricing.kind};
+    }
+    if (const auto sample = MtpCycleMeasures(
+            std::span(lanes).first(requests.size()), batch_drafts, false)) {
+      cycle_costs.Observe(requests.size(), batch_context, sample->drafts,
+                          std::chrono::duration<float, std::milli>(
+                              std::chrono::steady_clock::now() - cycle_start)
+                              .count(),
+                          sample->kind);
+      measured_cycle = true;
     }
     return true;
   };
   const bool ran = core::speculative::VerificationLoop::RunPreparedBatch(
       provider, requests, verify);
+  if (!measured_cycle)
+    cycle_costs.SkipCycle();
   if (telemetry.active()) {
     std::uint64_t committed = 0, drafted = 0;
     for (std::size_t i = 0; i < requests.size(); ++i) {

@@ -8,6 +8,8 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -216,11 +218,17 @@ void CheckPolicyConcurrency() {
 void CheckMtpCostTableSelection() {
   // The loaded size supplies its table; another size starts from the
   // family default.
+  static constexpr float kOther[3][5][8] = {};
+  static constexpr float kOtherSubset[3][8] = {};
+  static constexpr qfn::MtpCostTable other{kOther, kOtherSubset, 1048576U};
+  constexpr qfn::MtpCostShape small{40, 2048, 256, 8, 512};
+  const qfn::MeasuredMtpCosts tables[] = {
+      {{48, 2560, 512, 10, 640}, &qfn::kDefaultMtpCosts}, {small, &other}};
   Require(&qfn::MtpCostTableFor({48, 2560, 512, 10, 640}) ==
                   &qfn::kDefaultMtpCosts &&
-              &qfn::MtpCostTableFor({40, 2048, 256, 8, 512}) ==
-                  &qfn::kQwen4MtpCosts &&
-              &qfn::MtpCostTableFor({40, 2048, 256, 8, 640}) ==
+              &qfn::MtpCostTableFor(small) == &qfn::kDefaultMtpCosts &&
+              &qfn::MtpCostTableFor(small, tables) == &other &&
+              &qfn::MtpCostTableFor({40, 2048, 256, 8, 640}, tables) ==
                   &qfn::kDefaultMtpCosts,
           "MTP cost table was not selected by the decoder size");
 }
@@ -298,75 +306,108 @@ void CheckMeasuredCosts() {
 
 void CheckSeededWidthsIgnoreTimings() {
   // A seeded sampled request replays its widths: they depend on committed
-  // acceptance and the static table only. Drive two chains through the same
-  // acceptance history while their servers measure opposite timings.
-  qfn::MtpCycleCosts slow(kCosts), fast(kCosts);
-  qfn::MtpLengthController a(kCosts, 7, 4), b(kCosts, 7, 4),
-      table_only(kCosts, 7, 4);
-  for (unsigned cycle = 0; cycle < 96; ++cycle) {
-    const auto context = cycle * 1024;
-    const bool subset = cycle % 5 != 0;
-    const auto pa =
-        qfn::MtpCyclePricing(true, true, false, 1 + cycle % 4, slow);
-    const auto pb =
-        qfn::MtpCyclePricing(true, true, false, 1 + cycle % 4, fast);
-    auto pt = qfn::MtpPricing{.kind = Kind::kSampled};
-    auto ka = pa, kb = pb;
-    if (subset)
-      ka.kind = kb.kind = pt.kind = Kind::kSampledSubset;
-    const auto length = a.Choose(7, context, ka);
-    Require(length == b.Choose(7, context, kb) &&
-                length == table_only.Choose(7, context, pt),
+  // acceptance and the static table only. The server's measurements here
+  // make drafting unprofitable in every cell the request could read
+  // (occupancies 1..8, both sampled kinds), and an unseeded request does
+  // read them; the seeded one must choose exactly as with no measurements.
+  qfn::MtpCycleCosts slow(kCosts);
+  for (unsigned occupancy = 1; occupancy <= 8; ++occupancy)
+    for (const auto kind : {Kind::kSampled, Kind::kSampledSubset})
+      for (unsigned width = 0; width <= 7; ++width)
+        for (unsigned i = 0; i < 3; ++i)
+          slow.Observe(occupancy, 0, width, width ? 1000.0F * width : 10.0F,
+                       kind);
+  qfn::MtpLengthController seeded(kCosts, 7, 4), table(kCosts, 7, 4),
+      unseeded(kCosts, 7, 4);
+  bool unseeded_differs = false;
+  for (unsigned cycle = 0; cycle < 64; ++cycle) {
+    const auto occupancy = 1 + cycle % 4;
+    auto ps = qfn::MtpCyclePricing(true, true, false, occupancy, slow);
+    auto pu = qfn::MtpCyclePricing(true, false, false, occupancy, slow);
+    qfn::MtpPricing pt{.kind = Kind::kSampled};
+    if (cycle % 3 != 0)
+      ps.kind = pu.kind = pt.kind = Kind::kSampledSubset;
+    const auto length = seeded.Choose(7, 0, ps);
+    Require(length == table.Choose(7, 0, pt),
             "a seeded width depended on measured timings");
+    unseeded_differs |= unseeded.Choose(7, 0, pu) != length;
     const auto accepted = length == 0 ? 0 : (cycle * 7) % (length + 1);
-    a.Observe(accepted, length, context, ka);
-    b.Observe(accepted, length, context, kb);
-    table_only.Observe(accepted, length, context, pt);
+    seeded.Observe(accepted, length, 0, ps);
+    table.Observe(accepted, length, 0, pt);
+    unseeded.Observe(accepted, length, 0, pu);
     if (length == 0) {
-      a.ObserveArToken();
-      b.ObserveArToken();
-      table_only.ObserveArToken();
+      seeded.ObserveArToken();
+      table.ObserveArToken();
     }
-    slow.Observe(1, context, length, 500.0F + 100.0F * length);
-    fast.Observe(1, context, length, 5.0F + 0.1F * length);
-    const auto sa = a.State(), sb = b.State();
-    Require(sa.successes == sb.successes && sa.failures == sb.failures &&
-                sa.retry_tokens == sb.retry_tokens &&
-                sa.probe_depth == sb.probe_depth,
-            "seeded acceptance history depended on measured timings");
+    unseeded.ObserveArToken();
+    Require(seeded.State().retry_tokens == table.State().retry_tokens,
+            "a seeded AR backoff depended on measured timings");
   }
+  Require(unseeded_differs,
+          "the fixture's measurements did not reach an unseeded request");
 }
 
-void CheckPricingKeepsAcceptance() {
-  // Pricing only chooses how many drafts to verify; verification decides
-  // the output. Measured costs never touch the acceptance evidence, and
-  // every width stays within the budget, so greedy output stays the AR
-  // output whatever the server measures (the end-to-end check is
-  // qwen4exp_session_test).
-  qfn::MtpCycleCosts slow(kCosts), fast(kCosts);
+void CheckCycleMeasurement() {
+  // A cycle is a sample only when every lane completed with MTP and no
+  // copies, ran the planned width (or one shared width and kind), and no
+  // other session stepped between this one's cycles.
+  using Lane = qfn::MtpCycleLane;
+  const Lane done{
+      .completed = true, .mtp = true, .drafts = 3, .kind = Kind::kSampled};
+  const auto measures = [](std::initializer_list<Lane> lanes,
+                           std::optional<std::uint32_t> planned = {},
+                           bool others = false) {
+    return qfn::MtpCycleMeasures(std::span(lanes.begin(), lanes.size()),
+                                 planned, others);
+  };
+  const auto one = measures({done});
+  Require(one && one->drafts == 3 && one->kind == Kind::kSampled,
+          "a lone completed cycle was not measured");
+  Require(!measures({done}, {}, true),
+          "a step beside other residents was measured");
+  auto lane = done;
+  lane.completed = false;
+  Require(!measures({lane}) && !measures({done, lane}),
+          "a failed or partial cycle was measured");
+  lane = done;
+  lane.mtp = false;
+  Require(!measures({lane}), "a cycle without MTP drafts was measured");
+  lane = done;
+  lane.lookup = 2;
+  Require(!measures({done, lane}), "a cycle with copies was measured");
+  lane = done;
+  lane.drafts = 2;
+  Require(!measures({done, lane}), "mixed widths were measured");
+  lane = done;
+  lane.kind = Kind::kSampledSubset;
+  Require(!measures({done, lane}), "mixed verification kinds were measured");
+  const auto planned = measures({done, lane}, 5U);
+  Require(planned && planned->drafts == 5 && planned->kind == Kind::kGreedy,
+          "a planned cohort did not measure its planned width");
+  Require(!measures({}), "an empty cycle was measured");
+}
+
+void CheckStaleCosts() {
+  // A width left after an inflated sample is never repeated by the policy,
+  // so its estimate expires and the next two samples replace it.
+  qfn::MtpCycleCosts timings(kCosts);
   const auto prior = kCosts(0, 1);
-  for (unsigned width = 0; width <= 7; ++width)
-    for (unsigned i = 0; i < 3; ++i) {
-      slow.Observe(1, 0, width, prior[width] * (width ? 4.0F : 1.0F));
-      fast.Observe(1, 0, width, prior[0]);
-    }
-  qfn::MtpLengthController a(kCosts, 7), b(kCosts, 7);
-  for (unsigned cycle = 0; cycle < 64; ++cycle) {
-    const unsigned budget = cycle % 9;
-    const auto wa = a.Choose(budget, 0, {.concurrency = 1, .measured = &slow});
-    const auto wb = b.Choose(budget, 0, {.concurrency = 1, .measured = &fast});
-    Require(wa <= budget && wb <= budget && wa <= 7 && wb <= 7,
-            "a measured width exceeded the request budget");
-    const unsigned drafted = std::max(wa, wb);
-    const unsigned accepted = drafted == 0 ? 0 : cycle % (drafted + 1);
-    a.Observe(accepted, drafted, 0, {.measured = &slow});
-    b.Observe(accepted, drafted, 0, {.measured = &fast});
-    const auto sa = a.State(), sb = b.State();
-    Require(sa.successes == sb.successes && sa.failures == sb.failures &&
-                sa.explored_depth == sb.explored_depth &&
-                sa.failed_depths == sb.failed_depths,
-            "measured costs changed the acceptance evidence");
-  }
+  for (unsigned i = 0; i < 3; ++i)
+    timings.Observe(1, 0, 0, prior[0]);
+  for (unsigned i = 0; i < 3; ++i)
+    timings.Observe(1, 0, 3, 10000.0F);
+  Require(timings.Price(1, 0, Kind::kGreedy)[3] == 10000.0F,
+          "an inflated sample was not recorded");
+  for (unsigned i = 0; i <= qfn::MtpCycleCosts::kStaleCycles; ++i)
+    timings.Observe(1, 0, 1, prior[1]);
+  const auto prices = timings.Price(1, 0, Kind::kGreedy);
+  Require(std::abs(prices[3] - prior[3]) <= 1e-4F * prior[3] &&
+              std::abs(prices[1] - prior[1]) <= 1e-4F * prior[1],
+          "a stale width kept its inflated estimate");
+  for (unsigned i = 0; i < 3; ++i)
+    timings.Observe(1, 0, 3, prior[3]);
+  Require(timings.Price(1, 0, Kind::kGreedy)[3] == prior[3],
+          "a stale width did not restart from fresh samples");
 }
 
 void CheckCompactProposals() {
@@ -1234,7 +1275,8 @@ int main() {
     CheckMtpCostTableSelection();
     CheckMeasuredCosts();
     CheckSeededWidthsIgnoreTimings();
-    CheckPricingKeepsAcceptance();
+    CheckCycleMeasurement();
+    CheckStaleCosts();
     CheckCalibratedCosts();
     CheckSampledSubsetCosts();
     CheckBatchProfitability();

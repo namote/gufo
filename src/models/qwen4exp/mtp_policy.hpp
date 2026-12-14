@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -46,6 +47,41 @@ using MtpCycleKind = core::speculative::WidthPolicy::CycleKind;
   return {.concurrency = replay || planned_batch ? 0 : occupancy,
           .kind = sampled ? MtpCycleKind::kSampled : MtpCycleKind::kGreedy,
           .measured = replay ? nullptr : &measured};
+}
+
+/// One request's part of a finished decode cycle, as the cycle cost model
+/// sees it.
+struct MtpCycleLane {
+  bool completed{false};    ///< verified and published its rows
+  bool mtp{false};          ///< drafted by MTP (enabled, not DFlash)
+  std::uint32_t lookup{0};  ///< copied proposals
+  std::uint32_t drafts{0};  ///< verified MTP drafts (0 for plain decoding)
+  MtpCycleKind kind{MtpCycleKind::kGreedy};
+};
+struct MtpCycleSample {
+  std::uint32_t drafts;
+  MtpCycleKind kind;
+};
+/// The cost-table cell a finished cycle measures, or nothing; the caller
+/// then skips the cycle (MtpCycleCosts::SkipCycle), so the next one is a
+/// transition. A cycle measures a cell only when every lane completed with
+/// MTP and no copies, and either ran the planned width or, unplanned, the
+/// same width and verification kind. `others_resident`: other sessions step
+/// between this one's cycles (a lone step beside residents, a retried batch
+/// member), so its catch-up may belong to another chain.
+[[nodiscard]] inline std::optional<MtpCycleSample> MtpCycleMeasures(
+    std::span<const MtpCycleLane> lanes, std::optional<std::uint32_t> planned,
+    bool others_resident) noexcept {
+  if (lanes.empty() || others_resident)
+    return std::nullopt;
+  for (const auto& lane : lanes)
+    if (!lane.completed || !lane.mtp || lane.lookup != 0 ||
+        (!planned && (lane.drafts != lanes.front().drafts ||
+                      lane.kind != lanes.front().kind)))
+      return std::nullopt;
+  if (planned)
+    return MtpCycleSample{*planned, MtpCycleKind::kGreedy};
+  return MtpCycleSample{lanes.front().drafts, lanes.front().kind};
 }
 
 /// Softmax probability of a drafted `token` over the head's reported top

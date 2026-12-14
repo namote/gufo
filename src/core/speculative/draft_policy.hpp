@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace gufo::core::speculative {
@@ -305,18 +306,27 @@ struct WidthPolicy {
   /// since the first can include allocation or graph capture. An unmeasured
   /// width is the prior scaled by the cell's measured plain cost, or by its
   /// cheapest measured width when no plain cycle was measured (a chain that
-  /// never backs off to AR).
+  /// never backs off to AR). A width not sampled for kStaleCycles cycles of
+  /// its cell is unmeasured again: a width the policy left after a slow
+  /// sample is otherwise never repeated, so never re-measured.
   template<class Costs, unsigned Depths>
   class CycleCosts {
   public:
     using Prices = decltype(std::declval<const Costs&>()(0U, 0U, false));
+    static_assert(std::tuple_size_v<Prices> >= Depths + 1,
+                  "the cost table must price every width up to Depths");
+    static constexpr std::uint64_t kStaleCycles = 512;
     struct Cell {
       std::array<float, Depths + 1> ms{};
       std::array<unsigned, Depths + 1> samples{};
+      std::array<std::uint64_t, Depths + 1> sampled_at{};
       std::uint64_t cycles{0};
       std::uint32_t last_drafts{0};
       [[nodiscard]] bool Measured(unsigned width) const noexcept {
-        return samples[width] >= 2;
+        return samples[width] >= 2 && !Stale(width);
+      }
+      [[nodiscard]] bool Stale(unsigned width) const noexcept {
+        return cycles - sampled_at[width] > kStaleCycles;
       }
     };
 
@@ -397,13 +407,16 @@ struct WidthPolicy {
       }
       auto& count = cell.samples[drafts];
       auto& estimate = cell.ms[drafts];
+      // A stale estimate restarts like a new width.
+      if (cell.Stale(drafts))
+        count = 0;
       // Drop first-use graph/allocation cost once a warmed sample arrives.
       if (count < 2)
         estimate = ms;
       else
         estimate += 0.25F * (ms - estimate);
       count = std::min(count + 1, 1000000U);
-      ++cell.cycles;
+      cell.sampled_at[drafts] = ++cell.cycles;
     }
 
   private:
@@ -658,7 +671,10 @@ struct WidthPolicy {
       // Copies may leave all neural costs unmeasured. Qualify the cheapest
       // width before widening: transitions include the previous catch-up,
       // and the first usable sample can still contain lazy allocation work.
-      if (stable && !cell.Measured(1))
+      bool drafts_measured = false;
+      for (unsigned width = 1; width <= cap; ++width)
+        drafts_measured = drafts_measured || cell.Measured(width);
+      if (stable && !drafts_measured)
         return 1;
       const auto costs = costs_->Price(rows.size(), context, kind);
       const auto rate = [&](unsigned width) {
