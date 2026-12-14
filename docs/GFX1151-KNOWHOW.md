@@ -14549,3 +14549,88 @@ Accept q4 concurrency +0.7%, fng shared prefix +2.8% and the isolated
 restore delays in this pass. No staging refusals. Same 4 GiB capture
 limit, 48 jobs at eight sessions, spacing and test criteria. Logs in
 `build/cache-improve-20261213-DWIfHv/gpu/v28`.
+
+### 2026-12-14 — Qwen4 AR decode at 1 / 4 / 6 rows against the 240 GB/s ceiling (measurement only)
+
+HEAD 741302bee (build/merge), Qwen4-35B-A3B UD-Q4_K_XL, `serve` with
+`scripts/q4off.args` (`--speculative off`, LoRA ko, k8v8) and `--sessions 6`,
+`conc.py --conc 1,4,6 --temps 0 --tokens 128` (short prompts, context under
+~140 tokens). Per-kernel times from a serialized roctracer 10.1 trace
+(`AMD_SERIALIZE_KERNEL=3`; the image's rocprofv3 7.2.4 does not load under
+the Nix libc and the pinned rocprofiler 10.1 install is gone); kernel names
+and grids joined from the HIP API records by correlation id. Busy fraction
+from an unserialized trace; wall from an untraced run (server
+`decode_tps`). Bytes: device formats from the GGUF table (Q5_K/Q6_K dense
+and HC -> Q8_0, routed Q6_K down -> Q8_0 (trace shows type 8), router F32
+-> BF16, head Q6_K kept), MTP block excluded; routed "as read" = rows x 8
+expert slices, "(ideal)" = expected union of rows independent top-8 of 256.
+Scripts and traces: `build/concurrency-20261214/prof/` (`srv.sh`,
+`join.py`, `fam.py`, `table.py`, `bytes.py`, `final.py`).
+
+| rows | untraced wall ms/step | kernel ms (serialized) | wall - busy | as-read bytes | floor at 240 | wall vs floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 17.15 | 16.74 (16.16 with the side-stream weight prefetch) | ~1.0 ms | 3.24 GB | 13.5 ms | 79 % |
+| 4 | 31.60 | 30.19 | ~1.4 ms | 5.98 GB | 24.9 ms | 79 % |
+| 6 | 40.40 | 38.89 | ~1.5 ms | 7.81 GB | 32.6 ms | 81 % |
+
+Unserialized traced busy/span: 91 % (1 row), 84 % (4), 84 % (6); the
+traced span includes ~3 ms of API-tracing overhead at 4 rows, so the
+untraced host gap is the wall - kernel column. The "effective bandwidth is
+half the ceiling" hypothesis does not hold: kernels average 193-201 GB/s
+over the bytes they read, the wall 189 GB/s at 4 rows.
+
+| stage | µs 1 row | µs 4 rows | µs 6 rows | MB 1 row | MB 4 rows as read (ideal) | GB/s 1 / 4 rows | % of 240 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| routed gate/up (Q4_K x24 / Q5_K x16, PackedRows) | 1989 | 7568 | 11645 | 411 | 1644 (1569) | 207 / 217 | 86 / 91 |
+| dense proj (Q8_0 RowGemm) | 5815 | 6148 | 6264 | 1363 | 1363 | 234 / 222 | 98 / 92 |
+| routed down (Q5_K / Q8_0, DirectRows) | 1482 | 5022 | 6948 | 306 | 1225 (1169) | 207 / 244 | 86 / 102 |
+| HC mix (1 row fused HcMixQ8Fused 37.6 µs; 4 rows RowGemm pair 14.6+14.3) | 3000 | 2346 | 2569 | 364 | 364 | 121 / 155 | 51 / 65 |
+| GDN (1 row fused; 4 rows 5 kernels, GdnKernel 44 µs) | 724 | 1890 | 2555 | 130 (state) | 519 | 179 / 275 | over copy ceiling at 4 rows |
+| lm head (Q6_K, one launch) | 1757 | 1798 | 1910 | 417 | 417 | 237 / 232 | 99 / 97 |
+| attention (AttentionKernel 36 / 31 µs per row per layer) | 512 | 1734 | 2550 | – | – | – | latency bound |
+| BF16 LinearRows: PLE key/value + indexer k, RowGemm<1u> per row | 232 | 850 | 1256 | 47 | 189 (47) | – | per-row re-read |
+| shared expert (Q8_0) | 720 | 805 | 860 | 134 | 134 | 186 / 166 | 77 / 69 |
+| combine glue (HcCombine, HcMixEpilogue, Combine) | 21 | 783 | 856 | – | – | – | – |
+| router (RouterFused, BF16) | 305 | 714 | 823 | 42 | 42 | 138 / 59 | 57 / 24 |
+| other glue (norm, pack, act, embed, LoRA, PLE glue) | 183 | 534 | 652 | – | – | – | – |
+
+Reading: routed experts are 42 % of the 4-row step and already read at
+91-102 % of 240 GB/s; under uniform routing the union of 4 rows is 30.6 of
+32 slices, so one read per distinct expert saves at most ~0.5 ms per
+4-row step unless real routing overlaps far more (the trace carries no
+expert ids; measure that before any routed work). Targets, expected gain
+per 4-row step (6 rows):
+1. Attention rows in one launch per layer (today one AttentionKernel plus
+   prepare/rotate/merge/store per row; 31 µs each at ~140 tokens, KV bytes
+   negligible): 1734 -> ~600 µs, -1.1 ms (-1.8 ms).
+2. BF16 LinearRows (PLE key 33.6 MB, value 8.4 MB, indexer k) run as
+   RowGemm<1u> once per row: one multi-row pass reads 47 MB once,
+   850 -> ~250 µs, -0.6 ms (-1.0 ms).
+3. Router at 4 rows 17.8 µs/launch vs 7.6 at 1 row (59 GB/s on 1 MB):
+   to ~9 µs, -0.35 ms (-0.45 ms).
+Also open: host gap 1.4-1.5 ms per step (eager packed passes, no graph);
+batched decode runs no weight prefetch (it saves ~0.6 ms per token at 1
+row); HC pair 2346 µs vs the 21 µs/site stream floor recorded in C03b
+(-0.65 ms, earlier HC attempts found no gain); at 1 row the fused HC mixer
+(37.6 µs incl. MoE and HC combine) is ~4 µs above the split chain the
+first layer runs (RowGemm 11.5 + 10.9 + Apply + epilogue + combines,
+~33 µs), ~0.3 ms per token, a lead only.
+
+## 2026-12-14 — Concurrent decode round (perf/concurrent-decode): measured, mostly no gain
+
+Server, Qwen4-35B-A3B UD-Q4_K_XL (+ MTP Q8_0, draft 7, ko LoRA) and Flash-Next
+EXL3 c03, `--sessions 4`, 512 tokens/request, /v1/completions ignore_eos,
+aggregate tok/s, B C C B vs deployed 89b4c349a (candidate HEAD d18857ca8):
+- q4 greedy C1/C2/C4: 109.2/135.8/188.7 -> 110.1/144.1/195.3 (+1/+6/+3.5 %, C2 noisy);
+  t=1.0 C1/C2/C4: 91.3/107.2/139.5 -> 90.5/104.0/139.3 (flat).
+- c03 greedy C4 88.7 -> 89.4, t=1.0 C4 83.4 -> 84.6 (flat).
+- Draft off (candidate): q4 C1 57.4, C4 121 (t=0) / 120 (t=1); c03 C1 33.4, C4 71.6.
+  Drafts still win at C4 t=1.0 (q4 1.16x, c03 1.19x). LoRA on/off: no difference.
+- Telemetry `mtp_cycle` q4 C4 t=1.0: 42.5 ms/cycle = draft 2.7 + verify 37.7
+  (avg 5.7 rows; 3.2 drafts across 4 sessions) + resolve 1.9; 8.5 host syncs,
+  negligible time. One-sync readback and device greedy chains therefore cannot
+  move sampled C4; the once-per-pass Q5_K/Q6_K wide routes (>8 rows) were never
+  reached and were reverted (they also changed batch-vs-solo bits on fng).
+- Conclusion: concurrent decode is bound by the verify forward, which the
+  profile above puts at ~79-81 % of its 240 GB/s floor; the per-row
+  attention/BF16/router launches are the remaining non-bandwidth cost.
