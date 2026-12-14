@@ -14471,3 +14471,81 @@ overall TTFT p95 +2.1%, concurrency 177.20–182.07→128.46 s
 (−27.5–29.4%), 98K cancellation 926–941→200 ms. No change to
 model math, memory limits, disk format or test criteria. Results
 in `build/cache-improve-20261213-DWIfHv/gpu/{v25,v25-pair2}`.
+
+### 2026-12-14 — Component cache lifecycle cleanup
+
+Four runtime files lost 171 lines net vs `0852c80a6`. Six branch
+changes share a reset. One capture mode replaces four flags. Three
+paths share completion. Only idle writes with a slot fallback need
+two piece lists. Reserve and copy use one page layout. Deferred rows
+own their reservations. Rewind persistence takes up to 4 arguments
+instead of 7. Logging no longer controls idle backoff.
+
+Record hits and recency after decode validation. Failure at 180 tokens
+used to mark an empty slot as a hit. Now the test restores 96 valid
+rows or zero if absent. Empty last-row queries return zero. Page
+size overflow leaves all 192 live tokens usable.
+
+Release `a25ae930`, pinned ROCm 10.1. All 86 device objects and
+6,829 symbols match `e1918a6e`. Passed 7 CPU tests, 88 PR checks,
+ASan, UBSan and leak checks on cache, scheduler and HTTP, 57 cases
+ten times each and format checks. One serving pass vs recorded
+`fce15c82` runs, except c03 vs `b060db1d`.
+
+With a 1,039,765,236-byte fng write blocked, the waiter reused
+55,104/55,125 tokens. Retry and restart reused all 55,125.
+Wall 569→584, 420→420, 756→904 ms. Restart restore 314→382 ms,
+decode 56.1→47.0 tok/s.
+
+| Profile | Suites | Drafts accepted / proposed | Long s | Concurrency s | Phases flagged |
+|---|---:|---:|---:|---:|---:|
+| q4 MTP | 13/13 | 1,542/2,421 | 17.58→17.58 | 54.06→54.44 | 133/2,425 |
+| fng MTP | 12/12 | 392/501 | 128.14→128.13 | 108.51→108.35 | 52/1,438 |
+| c03 MTP | 12/12 | 365/508 | 158.72→157.89 | 128.46→128.27 | 31/1,457 |
+| q27 DFlash2 | 13/13 | 1,238/1,997 | 91.19→90.93 | 287.50→286.98 | 43/1,988 |
+| q4 MTP cancellation pass | 12/12 | 1,493/2,244 | 17.83→17.88 | — | 123/1,659 |
+
+q4 matched all 51 concurrent requests and both sets of nine long
+requests. All six cancellation checks passed twice. After restart the
+thinking hit went 532→564 and 564→532. A later write can retire 564.
+Only short uncached word outputs varied, 9 and 12 changes. Grouped
+matches to solo text and stop 23→23 and 23→16 of 28 (prior 15–23
+with this profile). Literal matches unchanged at 2/8 solo, 5/28 grouped.
+
+fng 8×262,144 matched 95/95. Cancellation hits 172/672/668, then
+186/672/668 on restart. Mean concurrent TTFT 3,629→3,638 ms. One
+retry read 709 tokens from disk after publication vs a queued copy,
+5→314 ms including 284 in file reads.
+
+c03 8×262,144 also matched 95/95. Hits 172/672/668 both live
+and after restart. Mean concurrency TTFT 4,278→4,281 ms. One
+289-token prefill took 396→748 ms on the same live hit. Snapshot
+3.1→2.8 ms. Against installed `105bf1dd`, fng and c03 matched all
+51 concurrent answers each in 137.93→108.35 and 177.20–182.07→128.27 s.
+As before, 6/8 timed long outputs per model matched installed.
+98K resume TTFT 2,016→215 and 926–941→200 ms. c03 cold TTFT
+74.08–74.18→75.09 and 74.83–75.32→76.41 s (+1.2–2.1%).
+
+q27 matched all 131 outputs. Structured 35.24→35.14 s, cancel
+326/347 then 347/347, queue 113/4 ms. One optional hold declined
+for space at 5,433 on both builds. A later legacy retry of 711
+kept 677 on the same slot, TTFT 116→386 ms. Same slot reuse,
+hit and answer on `133d2687` at 387 ms. After restart one 320 MB
+read took 26→508 ms in the filesystem, TTFT 80→568 ms.
+
+LoRA separate and interleaved passed 17+17. These prompts gave the
+same text with and without the adapter. fng and c03 passed all eight
+integer answers solo and at width eight after restart. Text, reasoning,
+tools and stop matched. Prefill 7,177 each then 0 and 397. Mean TTFT
+730→726 and 507→497 ms on fng, 838→834 and 1,450→1,393 ms on c03.
+
+fng stalls and shared prefix matched 24+18, MTP 1,658/2,408.
+102.69→102.55 and 70.46→72.43 s, 22/614 phases flagged. On one
+5,408-token hit, file reads took 38→779 ms and decode 51→893 ms.
+
+Keep the shared logic. Adding `RetrySpare` and host prefix handoff
+would cost 61 runtime lines without a measured gain for the pair.
+Accept q4 concurrency +0.7%, fng shared prefix +2.8% and the isolated
+restore delays in this pass. No staging refusals. Same 4 GiB capture
+limit, 48 jobs at eight sessions, spacing and test criteria. Logs in
+`build/cache-improve-20261213-DWIfHv/gpu/v28`.

@@ -19,13 +19,13 @@ std::size_t ComponentTextCache::Lease::cached_tokens() const noexcept {
 }
 std::size_t ComponentTextCache::Lease::restored_snapshot_bytes()
     const noexcept {
-  return impl_->restored;
+  return impl_->metrics.restored_bytes;
 }
 double ComponentTextCache::Lease::restore_ms() const noexcept {
   return impl_->restore_time;
 }
 bool ComponentTextCache::Lease::restored_from_disk() const noexcept {
-  return impl_->disk_hit;
+  return impl_->source == Impl::Source::kDisk;
 }
 ContinuationLookup ComponentTextCache::Lease::lookup() const noexcept {
   return impl_->lookup_result;
@@ -33,7 +33,7 @@ ContinuationLookup ComponentTextCache::Lease::lookup() const noexcept {
 bool ComponentTextCache::Lease::HasSnapshotFor(
     std::span<const ContinuationToken> tokens) const {
   // The rewind point this request was served from is that state, immutable.
-  if (impl_->rewound && tokens.size() == impl_->cached)
+  if (impl_->Rewound() && tokens.size() == impl_->cached)
     return true;
   const std::lock_guard lock(impl_->cache->mutex);
   return impl_->cache->index.HasCheckpoint(
@@ -170,7 +170,6 @@ std::size_t ComponentTextCache::Lease::PublishSnapshot(
     impl_->metrics.disk_enqueue_ms +=
         std::chrono::duration<double, std::milli>(Clock::now() - started)
             .count();
-    (void)queued;
     // No RAM copy is retained: the snapshot's bytes are on their way to disk.
     return 0;
   } catch (const std::exception& error) {
@@ -195,8 +194,7 @@ std::size_t ComponentTextCache::Lease::Commit(
   // the frontier does not extend, which Commit drops.
   if (impl_->rewind_point &&
       !ComponentTextCache::Impl::Prefixes(impl_->rewind_point->tokens, live)) {
-    impl_->deferred_rows.clear();
-    impl_->deferred_arenas.reset();
+    impl_->deferred_rows = {};
     impl_->rewind_point.reset();
   }
   impl_->CompleteRewindRows();
@@ -301,8 +299,8 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
       if (impl_->rewind_point)
         point = std::exchange(impl_->rewind_point, {});
       if (point)
-        (void)impl_->cache->PersistRewind(*impl_->entry, point, true,
-                                          "invalidated");
+        (void)impl_->cache->PersistRewind(
+            *impl_->entry, point, RewindWrite::kPreserve, "invalidated");
     }
     // The held prompt end goes with the reset.
     {
@@ -317,11 +315,7 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
     impl_->slot = {};
     impl_->entry->history.reset();
     const std::lock_guard lock(impl_->cache->mutex);
-    impl_->entry->branch.reset();
-    impl_->entry->durable.reset();
-    impl_->entry->written_back = 0;
-    impl_->entry->frontier_dead = false;
-    impl_->entry->write_back_tried = 0;
+    impl_->entry->SetBranch({});
     impl_->entry->busy = false;
   } catch (...) {
   }

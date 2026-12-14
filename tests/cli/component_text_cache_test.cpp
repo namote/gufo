@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -827,6 +828,7 @@ void PartialReuseRequestsRunTheirLastPromptToken() {
   };
   auto runner = std::make_shared<LastTokenRunner>();
   TextRunnerPool pool(runner, 1);
+  assert(pool.CachedPrefixTokens({}, nullptr) == 0);
   std::vector<TextRunnerToken> prompt(40);
   std::iota(prompt.begin(), prompt.end(), 10);
   {
@@ -4731,6 +4733,17 @@ void HoldPromptEnd(ComponentTextCache& cache, Runner& runner,
   }
   (void)lease->Commit(prompt, std::move(snapshot), prompt);
 }
+void OverflowingArenaSizeRefusesOnlyTheCapture() {
+  auto runner = std::make_shared<Runner>();
+  runner->snapshot_arena_bytes = std::numeric_limits<std::size_t>::max();
+  ComponentTextCache cache(runner, 1, {});
+  std::vector<TextRunnerToken> prompt(192, 3);
+  HoldPromptEnd(cache, *runner, prompt);
+  assert(cache.HeldPromptEndBytes() == 0);
+  prompt.push_back(4);
+  auto follow = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(follow->cached_tokens() == 192);
+}
 void HeldPromptEndMemoryReturns() {
   // The arenas and retained rows of a held prompt end return when its slot
   // is reset (Invalidate, reassignment to another prompt); a busy slot's is
@@ -5953,6 +5966,47 @@ void CommitWithReply(Runner& runner, ComponentTextCache::Lease& turn,
   runner.adapter->Append(state.slot, extra, extra);
   (void)turn.Commit({}, {}, prompt);
 }
+void DiskRestoreCommitsOnlyValidatedState(bool fallback) {
+  // The bytes arrived, but validating the next token failed. Neither
+  // the invalidated slot nor its restore metrics can describe a hit.
+  struct FailingRunner final : Runner {
+    bool HasDecodeFrontier(const TextRunnerState&) const override {
+      throw std::runtime_error("invalid decode state");
+    }
+  };
+  const TemporaryDirectory temp("gufo-component-disk-frontier");
+  auto runner = std::make_shared<FailingRunner>();
+  ComponentTextCache cache(
+      runner, 1,
+      TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                 .capacity_bytes = 1 << 24,
+                                 .min_checkpoint_step_tokens = 1});
+  const std::vector<TextRunnerToken> prompt(180, 13);
+  auto seed = cache.Acquire(prompt, {}, {}, true, 0, true);
+  const std::size_t prefix = fallback ? 96 : 0;
+  if (fallback) {
+    CapturePrefix(*runner, *seed, std::span(prompt).first(prefix), 0,
+                  SnapshotPurpose::kContinuation);
+    assert(WaitWritten(cache));
+  }
+  CapturePrefix(*runner, *seed, prompt, prefix, SnapshotPurpose::kContinuation);
+  assert(WaitWritten(cache));
+  seed->Invalidate();
+  assert(cache.CachedPrefixTokens(prompt, nullptr) == prompt.size());
+  std::unique_ptr<ComponentTextCache::Lease> retry;
+  const auto log = CaptureCacheLog(
+      [&] { retry = cache.Acquire(prompt, {}, {}, true, 0, true); });
+  assert(log.find("event=restore_failed source=disk tokens=180 ") !=
+         std::string::npos);
+  assert(log.find("event=disk_restore tokens=180 ") == std::string::npos);
+  assert(retry->cached_tokens() == prefix);
+  assert(retry->restored_from_disk() == fallback);
+  assert((retry->restored_snapshot_bytes() != 0) == fallback);
+  assert(retry->Metrics().reuse == (fallback ? "disk" : "none"));
+  const auto& slot = dynamic_cast<State&>(retry->state()).slot;
+  assert(std::ranges::equal(runner->adapter->TargetRows(slot),
+                            std::span(prompt).first(prefix)));
+}
 void RepeatedFrontierKeepsTheRewindDecision(bool same_length) {
   // A retry of the same prompt puts the same reply in a second slot.
   // Only this second request has seen the client rewrite the reply.
@@ -6791,6 +6845,8 @@ int main(int argc, char** argv) {
       CASE(SchedulerReleasesIdleRewind(false)),
       CASE(SchedulerReleasesIdleRewind(true)),
       CASE(FailedRewindFallsBackAndStaysExact()),
+      CASE(DiskRestoreCommitsOnlyValidatedState(false)),
+      CASE(DiskRestoreCommitsOnlyValidatedState(true)),
       CASE(RewindArenasAreChargedWhole()),
       CASE(RefusedReplacementKeepsTheOlderPoint()),
       CASE(QueuedWriteKeepsTheOlderPointsArenasCharged()),
@@ -6800,6 +6856,7 @@ int main(int argc, char** argv) {
       CASE(HeldPromptEndServesAnImmediateRetry()),
       CASE(HeldPromptEndsAreBoundedAndEvicted()),
       CASE(HeldPromptEndMemoryReturns()),
+      CASE(OverflowingArenaSizeRefusesOnlyTheCapture()),
       CASE(QueuedPromptEndServesARegenerate()),
       CASE(PublishedPromptEndYieldsToStaging()),
       CASE(PublishedPromptEndYieldsToRewind()),

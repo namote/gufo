@@ -7,13 +7,11 @@ namespace gufo::server {
 
 std::unique_ptr<TextRunnerSnapshot>
 ComponentTextCache::Lease::Impl::CaptureDurable() {
-  if (purpose != SnapshotPurpose::kBranchPoint &&
-      purpose != SnapshotPurpose::kHistory &&
-      RewindEligible(capture_tokens.size()) &&
-      std::equal(capture_tokens.begin(), capture_tokens.end(), prompt.begin()))
+  if (PromptCapture(purpose) && RewindEligible(capture_tokens.size()) &&
+      ComponentTextCache::Impl::Prefixes(capture_tokens, prompt))
     // An optional rewind point the arenas refused leaves the ordinary disk
     // capture, as without one.
-    if (auto snapshot = CaptureRewind())
+    if (auto snapshot = CaptureRewind(RewindWrite::kPrompt))
       return snapshot;
   if (!persist || !cache->queue || !cache->resources->copy_observed_rows ||
       purpose == SnapshotPurpose::kHistory) {
@@ -21,7 +19,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     // an unchanged retry restores it in place.
     if (HeldEligible(capture_tokens.size(), purpose) &&
         std::ranges::equal(capture_tokens, prompt))
-      if (auto snapshot = CaptureRewind(true))
+      if (auto snapshot = CaptureRewind(RewindWrite::kRetry))
         return snapshot;
     throw cache::ResourceExhausted();
   }
@@ -54,18 +52,20 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // A refusal leaves the ordinary disk write below.
   if (RetryEligible(capture_tokens.size(), purpose) &&
       ComponentTextCache::Impl::Prefixes(capture_tokens, prompt))
-    if (auto snapshot = CaptureRewind(true, true, off_step))
+    if (auto snapshot = CaptureRewind(off_step ? RewindWrite::kOffStepRetry
+                                               : RewindWrite::kRetry))
       return snapshot;
   const auto positions = cache->resources->adapter->Positions(slot.Execution());
   const auto descriptors = cache->resources->adapter->Components();
-  struct Copy {
-    cache::PayloadRequest request;
-    cache::DiskFileId file;
-    bool private_file;
-  };
-  // Every piece this capture writes, for a direct write that reads each one
-  // from the slot (or its host snapshot).
-  using Piece = SlotPiece;
+  const bool before_reset =
+      mode == CaptureMode::kReset || mode == CaptureMode::kResetOrHold;
+  const bool can_hold =
+      mode == CaptureMode::kIdle || mode == CaptureMode::kResetOrHold;
+  // A reset with a hold first tries a complete snapshot. Only an
+  // idle write needs both a staging list and a complete fallback.
+  bool direct = mode == CaptureMode::kResetOrHold;
+  const auto piece_bytes =
+      sizeof(SlotPiece) * (mode == CaptureMode::kIdle ? 2 : 1);
   std::size_t pieces = 0;
   for (const auto& d : descriptors) {
     const auto p =
@@ -84,9 +84,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
       sizeof(DurableCapture) + sizeof(ComponentSnapshot) +
           capture_tokens.size() * sizeof(cache::Token) + capture_input.size() +
           descriptors.size() * sizeof(cache::DiskComponent) +
-          pieces *
-              (sizeof(cache::DiskPayload) + sizeof(cache::PersistenceSource) +
-               sizeof(Copy) + sizeof(Piece) + 256));
+          pieces * (sizeof(cache::DiskPayload) +
+                    sizeof(cache::PersistenceSource) + piece_bytes + 256));
   auto durable = std::make_shared<DurableCapture>();
   durable->metadata = admission.Convert();
   durable->write_back = write_back;
@@ -101,21 +100,19 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   manifest.tokens = capture_tokens;
   manifest.purpose = purpose == SnapshotPurpose::kBranchPoint
                          ? cache::CheckpointPurpose::kLearned
-                     : live_frontier ? cache::CheckpointPurpose::kGenerated
-                     : off_step      ? cache::CheckpointPurpose::kPromptEnd
-                                     : cache::CheckpointPurpose::kPrompt;
+                     : mode != CaptureMode::kPrompt
+                         ? cache::CheckpointPurpose::kGenerated
+                     : off_step ? cache::CheckpointPurpose::kPromptEnd
+                                : cache::CheckpointPurpose::kPrompt;
   const auto files = cache->SelectChunkFiles(*entry, *durable, input);
   manifest.components.reserve(descriptors.size());
   durable->sources.reserve(pieces);
-  std::vector<Copy> copies;
-  copies.reserve(pieces);
-  std::vector<Piece> all_pieces;
-  all_pieces.reserve(pieces);
-  // A capture before a reset that may keep its slot does: the writer then
-  // reads every piece from it (SlotHold). Without the slot, the reset right
-  // after would retire every row it lends, so it lends none and stages them.
-  bool direct = before_reset && hold_slot;
-  const bool lend = !before_reset;
+  std::vector<SlotPiece> staged, all_pieces;
+  if (!direct)
+    staged.reserve(pieces);
+  if (can_hold)
+    all_pieces.reserve(pieces);
+  std::size_t staged_bytes = 0;
   // Whether a request may restore this capture while it is queued
   // (DurableCapture::restorable): no piece inherited from disk or read from
   // a held slot.
@@ -144,7 +141,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     std::shared_ptr<cache::BorrowedRows> rows;
     std::vector<std::shared_ptr<cache::BorrowedRows>> chunk_rows;
     if (completed) {
-      if (inherited != completed && !direct && !retains && lend) {
+      if (inherited != completed && !before_reset && !retains) {
         auto view = cache->resources->adapter->BorrowRowsView(
             slot.Execution(), d.id, inherited, completed);
         if (!view.empty())
@@ -171,15 +168,14 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                              : (end - first) * d.row_bytes;
       const auto file =
           cache->PayloadFile(pending, component.chunks.size(), private_file);
-      all_pieces.push_back({d.id, private_state, first, end, bytes,
-                            private_state ? std::size_t{1} : d.row_bytes, file,
-                            private_file});
+      const SlotPiece piece{d.id,  private_state,
+                            first, end,
+                            bytes, private_state ? std::size_t{1} : d.row_bytes,
+                            file,  private_file};
+      if (can_hold)
+        all_pieces.push_back(piece);
       if (direct)
         return cache::DiskPayload{file, bytes, 0};
-      const auto chunk =
-          private_file || chunk_rows.empty()
-              ? std::shared_ptr<cache::BorrowedRows>{}
-              : chunk_rows[(first - inherited) / d.rows_per_chunk];
       if (retains && !private_file) {
         auto retained = cache->resources->adapter->RetainRows(slot.Execution(),
                                                               d.id, first, end);
@@ -207,32 +203,20 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
           return cache::DiskPayload{file, bytes, 0};
         }
       }
-      if (rows && !private_file) {
-        durable->sources.emplace_back(false, file, bytes, d.row_bytes, rows,
-                                      (first - inherited) * d.row_bytes,
-                                      cache->resources->copy_observed_rows);
-        durable->restore_pieces.push_back({d.id,
-                                           false,
-                                           first,
-                                           end,
-                                           bytes,
-                                           nullptr,
-                                           {},
-                                           rows,
-                                           (first - inherited) * d.row_bytes});
-      } else if (chunk) {
-        durable->sources.emplace_back(false, file, bytes, d.row_bytes, chunk, 0,
+      const auto& view =
+          !private_file && !chunk_rows.empty()
+              ? chunk_rows[(first - inherited) / d.rows_per_chunk]
+              : rows;
+      if (!private_file && view) {
+        const auto offset = rows ? (first - inherited) * d.row_bytes : 0;
+        durable->sources.emplace_back(false, file, bytes, d.row_bytes, view,
+                                      offset,
                                       cache->resources->copy_observed_rows);
         durable->restore_pieces.push_back(
-            {d.id, false, first, end, bytes, nullptr, {}, chunk, 0});
+            {d.id, false, first, end, bytes, nullptr, {}, view, offset});
       } else {
-        const cache::PayloadRequest request{
-            d.id,
-            private_state  ? cache::ResourceCategory::kPrivateState
-            : private_file ? cache::ResourceCategory::kPrivateTail
-                           : cache::ResourceCategory::kBackingAssigned,
-            first, end, bytes};
-        copies.push_back({request, file, private_file});
+        staged.push_back(piece);
+        staged_bytes += bytes;
       }
       return cache::DiskPayload{file, bytes, 0};
     };
@@ -252,23 +236,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // copied now into host arenas (the snapshot pool), which the writer reads
   // and returns. A capture that may keep its slot does so instead when the
   // arenas have no room; any other capture is refused.
-  if (!direct && !copies.empty()) {
-    std::vector<SlotPiece> staged;
-    staged.reserve(copies.size());
-    std::size_t staged_bytes = 0;
-    for (const auto& copy : copies) {
-      const auto& r = copy.request;
-      const bool private_state =
-          r.category == cache::ResourceCategory::kPrivateState;
-      staged.push_back({r.component, private_state, r.first, r.end, r.bytes,
-                        private_state
-                            ? std::size_t{1}
-                            : std::ranges::find(descriptors, r.component,
-                                                &cache::ComponentDescriptor::id)
-                                  ->row_bytes,
-                        copy.file, copy.private_file});
-      staged_bytes += r.bytes;
-    }
+  if (!staged.empty()) {
     SnapshotStats stats;
     // Before a reset, rows older queued jobs observe from this slot get host
     // copies too (shared with these pieces where they hold the same rows).
@@ -283,22 +251,17 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                        reason +
                        " tokens=" + std::to_string(capture_tokens.size()) +
                        " bytes=" + std::to_string(staged_bytes) +
-                       " held_write=" + (hold_slot ? "true" : "false"));
+                       " held_write=" + (can_hold ? "true" : "false"));
       // A failed device copy fails the capture; only a lack of arena room
       // falls back to keeping the slot for the writer.
       if (reason == "copy_failed")
         throw std::runtime_error("capture staging copy failed");
-      if (!hold_slot)
+      if (!can_hold)
         throw cache::ResourceExhausted();
       direct = true;
     }
   }
-  if (direct && snapshot_slot) {
-    // Lent views, retained rows and staged copies taken above are released.
-    copies.clear();
-    durable->sources.clear();
-    durable->restore_pieces.clear();
-    durable->device_rows = false;
+  if (mode == CaptureMode::kResetOrHold) {
     const auto started = Clock::now();
     std::size_t bytes = 0;
     for (const auto& piece : all_pieces)
@@ -330,25 +293,16 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
               " shared_bytes=" + std::to_string(stats.shared_bytes) +
               " extra_bytes=" + std::to_string(stats.extra_bytes));
       durable->keeps_frontier = true;
-      // Every piece is a host copy now.
-      durable->restore_positions = positions;
-      durable->restorable = !inherits;
-      ++metrics.captures;
-      metrics.captured_checkpoint_ids.push_back(
-          durable->manifest.checkpoint.value);
-      auto snapshot = std::make_unique<ComponentSnapshot>();
-      snapshot->bytes = cache->CaptureCopyBytes(*entry->history, positions);
-      snapshot->durable = std::move(durable);
-      return snapshot;
+      direct = false;
+    } else {
+      Logger::Info("cache", "event=slot_snapshot_fallback reason=" + reason +
+                                fields + " held_write=true");
     }
-    Logger::Info("cache", "event=slot_snapshot_fallback reason=" + reason +
-                              fields + " held_write=true");
   }
   if (direct) {
     // The queue worker reads every piece from the slot through the bounded
     // disk staging; the sources keep it leased until the job is dropped. Lent
     // views, retained rows and staged copies taken above are released.
-    copies.clear();
     durable->sources.clear();
     durable->restore_pieces.clear();
     durable->device_rows = false;
@@ -395,18 +349,11 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                                         destination, stream);
           });
     }
-    ++metrics.captures;
-    metrics.captured_checkpoint_ids.push_back(
-        durable->manifest.checkpoint.value);
-    auto snapshot = std::make_unique<ComponentSnapshot>();
-    snapshot->bytes = cache->CaptureCopyBytes(*entry->history, positions);
-    snapshot->durable = std::move(durable);
-    return snapshot;
+  } else {
+    durable->restore_positions = positions;
+    durable->restorable = !inherits;
+    durable->decodes = CompletePrompt();
   }
-  durable->restore_positions = positions;
-  durable->restorable = !inherits;
-  // The complete prompt is captured after its first token.
-  durable->decodes = CompletePrompt();
   ++metrics.captures;
   metrics.captured_checkpoint_ids.push_back(durable->manifest.checkpoint.value);
   auto snapshot = std::make_unique<ComponentSnapshot>();
@@ -460,8 +407,9 @@ bool ComponentTextCache::Lease::Impl::EvictHeld(
 }
 
 std::unique_ptr<TextRunnerSnapshot>
-ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
-                                               bool off_step) {
+ComponentTextCache::Lease::Impl::CaptureRewind(RewindWrite write) {
+  const bool as_held = HoldsRetryPoint(write);
+  const bool on_disk = as_held && cache->queue;
   const auto started = Clock::now();
   const auto n = capture_tokens.size();
   auto& adapter = *cache->resources->adapter;
@@ -501,22 +449,8 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   point->branch = entry->branch;
   point->persist = persist;
   point->decodes = as_held && n == prompt.size();
-  // Host pieces, and the point's piece each fills.
-  std::vector<SlotPiece> staged;
-  std::vector<std::size_t> staged_at;
+  RewindCopy staged, deferred;
   std::size_t reused = 0;
-  const auto host = [&](SlotPiece piece) {
-    staged_at.push_back(point->pieces.size());
-    point->pieces.push_back({piece.component,
-                             piece.private_state,
-                             piece.first,
-                             piece.end,
-                             {},
-                             {},
-                             false});
-    point->host_bytes += piece.bytes;
-    staged.push_back(piece);
-  };
   // A disk prompt end reads what the ordinary capture would only where the
   // device retains rows: without retention (no KV pool) it would copy every
   // row to host memory, so that adapter keeps the ordinary capture. Rows of
@@ -527,24 +461,21 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   // request commits (CompleteRewindRows), off the first token's path: until
   // then the slot only appends after them, and nothing reads the point but
   // this request. Its private states and tails are copied now.
-  const bool defer_rows = !as_held && !on_disk && !cache->queue;
-  std::vector<std::pair<std::size_t, SlotPiece>> deferred;
-  // Counted in host_bytes once copied.
-  std::size_t deferred_bytes = 0;
+  auto& completed_rows = !as_held && !cache->queue ? deferred : staged;
   for (const auto& d : descriptors) {
     const auto p =
         std::ranges::find(positions, d.id, &cache::ComponentPosition::id);
     if (p == positions.end())
       throw std::logic_error("incomplete rewind capture positions");
     if (d.kind == cache::ComponentKind::kPrivateState) {
-      host({d.id,
-            true,
-            0,
-            0,
-            cache::PrivateStateBytes(d, p->valid_rows),
-            1,
-            {},
-            true});
+      staged.Add(*point, {d.id,
+                          true,
+                          0,
+                          0,
+                          cache::PrivateStateBytes(d, p->valid_rows),
+                          1,
+                          {},
+                          true});
       continue;
     }
     const auto completed = p->valid_rows / d.rows_per_chunk * d.rows_per_chunk;
@@ -572,25 +503,18 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
           continue;
         }
       }
-      if (defer_rows) {
-        deferred.emplace_back(
-            point->pieces.size(),
-            SlotPiece{d.id, false, first, end, bytes, d.row_bytes, {}, false});
-        point->pieces.push_back({d.id, false, first, end, {}, {}, false});
-        deferred_bytes += bytes;
-        continue;
-      }
-      host({d.id, false, first, end, bytes, d.row_bytes, {}, false});
+      completed_rows.Add(
+          *point, {d.id, false, first, end, bytes, d.row_bytes, {}, false});
     }
     if (completed != p->valid_rows)
-      host({d.id,
-            false,
-            completed,
-            p->valid_rows,
-            (p->valid_rows - completed) * d.row_bytes,
-            d.row_bytes,
-            {},
-            true});
+      staged.Add(*point, {d.id,
+                          false,
+                          completed,
+                          p->valid_rows,
+                          (p->valid_rows - completed) * d.row_bytes,
+                          d.row_bytes,
+                          {},
+                          true});
   }
   // Rewind points of all slots, and their queued disk writes, together
   // occupy at most a quarter of the snapshot arenas, which reassignment
@@ -604,8 +528,8 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
       in_memory ? cache->HeldBudget() : cache->RewindArenaBudget();
   auto& charged_bytes =
       in_memory ? cache->held_arena_bytes : cache->rewind_arena_bytes;
-  if (point->host_bytes + deferred_bytes > (in_memory ? budget / 4 : budget))
-    return refused("host_cap", point->host_bytes + deferred_bytes);
+  if (staged.bytes + deferred.bytes > (in_memory ? budget / 4 : budget))
+    return refused("host_cap", staged.bytes + deferred.bytes);
   point->metadata =
       cache->ledger
           .Reserve(cache::ResourceCategory::kMetadata,
@@ -641,13 +565,13 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   // copied whole: the point is charged the arenas one copy of all its host
   // pieces would take (packed as HostCopy packs them), and the part beyond
   // the staged pieces' is reserved for the rows (CompleteRewindRows).
-  const auto whole = deferred.empty() ? std::size_t{0} : [&] {
-    auto all = staged;
-    all.reserve(all.size() + deferred.size());
-    for (const auto& [index, piece] : deferred)
-      all.push_back(piece);
-    return PackedArenaBytes(all);
-  }();
+  std::size_t whole = 0;
+  if (!deferred.pieces.empty()) {
+    ArenaPacking packing(*cache->resources);
+    for (const auto* copy : {&staged, &deferred})
+      for (const auto& piece : copy->pieces)
+        whole += packing.Place(piece.bytes).allocation;
+  }
   std::size_t reserved = 0;
   const auto admit = [&](std::size_t staged_need) {
     const auto reserve = whole > staged_need ? whole - staged_need : 0;
@@ -662,15 +586,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
       limit -= need;
     }
     for (;;) {
-      auto charged = charged_bytes.load();
-      bool fits = true;
-      do {
-        if (charged + need > limit + std::min(credit, charged)) {
-          fits = false;
-          break;
-        }
-      } while (!charged_bytes.compare_exchange_weak(charged, charged + need));
-      if (fits) {
+      if (ArenaCharge::Reserve(charged_bytes, need, limit, credit)) {
         arenas->charge.charged = &charged_bytes;
         arenas->charge.bytes = need;
         reserved = reserve;
@@ -690,30 +606,17 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
   const bool share_rows = cache->queue && !as_held && !point->device_bytes;
   // HostCopy admits nothing without staged pieces: deferred rows are still
   // reserved here.
-  if (staged.empty() && !deferred.empty() && !admit(0))
-    return refused("arena_budget", point->host_bytes);
+  if (staged.pieces.empty() && !deferred.pieces.empty() && !admit(0))
+    return refused("arena_budget", staged.bytes);
   if (const auto reason =
-          HostCopy(staged, nullptr, stats, share_rows, arenas, admit);
+          HostCopy(staged.pieces, nullptr, stats, share_rows, arenas, admit);
       !reason.empty())
-    return refused(reason, point->host_bytes);
-  point->arena_bytes = arenas->charge.bytes;
-  point->arenas = arenas;
-  point->host_pieces = staged.size();
-  for (std::size_t i = 0; i < staged.size(); ++i) {
-    auto& piece = point->pieces[staged_at[i]];
-    const auto* data = static_cast<const std::byte*>(arenas->arenas[i].get());
-    piece.bytes = {data, staged[i].bytes};
-    piece.owner = std::shared_ptr<const void>(arenas, data);
-  }
+    return refused(reason, staged.bytes);
+  staged.Attach(*point, arenas, 0);
   std::size_t queued = 0;
   if (as_held) {
     if (on_disk) {
-      queued =
-          cache->PersistRewind(*entry, point, off_step,
-                               point->decodes ? "prompt_end" : "prompt", true,
-                               off_step ? cache::CheckpointPurpose::kPromptEnd
-                                        : cache::CheckpointPurpose::kPrompt,
-                               false);
+      queued = cache->PersistRewind(*entry, point, write);
       if (!queued)
         return refused("not_queued", point->host_bytes);
       // Counted as the ordinary capture it replaces.
@@ -740,11 +643,9 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
           superseded = std::exchange(entry->rewind, {});
       }
       rewind_point = point;
-      deferred_rows = std::move(deferred);
-      deferred_reserved = reserved;
-      // Its arenas, with the reservation, until the rows are copied (with no
-      // staged piece nothing else holds them).
-      deferred_arenas = deferred_rows.empty() ? nullptr : arenas;
+      deferred_rows = deferred.pieces.empty()
+                          ? DeferredRows{}
+                          : DeferredRows{std::move(deferred), arenas, reserved};
       // Released after `superseded`, outside the lock.
       std::string kept;
       const auto replaced = cache->KeepSuperseded(*entry, superseded, kept);
@@ -752,9 +653,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
         Logger::Info("cache", kept);
     }
     // Also on the disk when its step allows, from the same pieces.
-    queued = persist && cache->queue
-                 ? cache->PersistRewind(*entry, point, false, "prompt")
-                 : 0;
+    queued = cache->PersistRewind(*entry, point, write);
   }
   metrics.captured_bytes += point->host_bytes;
   metrics.copied_payload_bytes += point->host_bytes;
@@ -768,7 +667,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
           " device_bytes=" + std::to_string(point->device_bytes) +
           " pieces=" + std::to_string(point->pieces.size()) +
           " shared_pieces=" + std::to_string(reused) + " deferred_pieces=" +
-          std::to_string(as_held ? 0 : deferred_rows.size()) +
+          std::to_string(as_held ? 0 : deferred_rows.copy.pieces.size()) +
           " alloc_ms=" + std::to_string(stats.alloc_ms) +
           " allocated_bytes=" + std::to_string(stats.allocated_bytes) +
           " copy_ms=" + std::to_string(stats.copy_ms) + " ms=" +
@@ -784,46 +683,22 @@ ComponentTextCache::Lease::Impl::CaptureRewind(bool as_held, bool on_disk,
 }
 
 void ComponentTextCache::Lease::Impl::CompleteRewindRows() noexcept {
-  if (deferred_rows.empty())
+  if (!deferred_rows.arenas)
     return;
-  auto pending = std::move(deferred_rows);
-  deferred_rows.clear();
-  // Already in the point's charge (CaptureRewind admitted the rows).
-  const auto reserved = std::exchange(deferred_reserved, 0);
-  // Released at the end: the copied pieces then own the arenas.
-  const auto held_arenas = std::exchange(deferred_arenas, {});
+  auto [pending, arenas, reserved] = std::exchange(deferred_rows, {});
   if (!rewind_point)
     return;
   const auto started = Clock::now();
   auto& point = *rewind_point;
   std::string reason;
   SnapshotStats stats;
-  std::size_t bytes = 0;
+  const auto bytes = pending.bytes;
   // Rewind-arena bytes admitted for these rows and not yet handed to the
   // point's arenas: refunded on any failure.
   std::size_t taken = 0;
   try {
-    // The point's arenas (none when its boundary staged nothing: they are
-    // made here, charged to the rewind arenas like the others).
-    auto arenas = point.arenas.lock();
-    if (!arenas)
-      arenas = held_arenas;
-    if (!arenas) {
-      arenas = std::make_shared<RewindArenas>();
-      point.arenas = arenas;
-      point.arena_bytes = 0;
-      point.host_pieces = 0;
-    }
-    if (!arenas->charge.charged)
-      arenas->charge.charged = &cache->rewind_arena_bytes;
     if (arenas->charge.charged != &cache->rewind_arena_bytes)
       reason = "arenas";
-    std::vector<SlotPiece> pieces;
-    pieces.reserve(pending.size());
-    for (const auto& [index, piece] : pending) {
-      pieces.push_back(piece);
-      bytes += piece.bytes;
-    }
     // The reservation covers them, or nearly: HostCopy may pack the
     // pieces in another order, which a standard arena more absorbs (taken
     // whatever the budget, as the boundary's single copy would have). The
@@ -841,19 +716,15 @@ void ComponentTextCache::Lease::Impl::CompleteRewindRows() noexcept {
         taken = extra;
         return true;
       }
-      const auto budget = cache->RewindArenaBudget();
-      auto charged = cache->rewind_arena_bytes.load();
-      do {
-        if (charged + extra > budget)
-          return false;
-      } while (!cache->rewind_arena_bytes.compare_exchange_weak(
-          charged, charged + extra));
+      if (!ArenaCharge::Reserve(cache->rewind_arena_bytes, extra,
+                                cache->RewindArenaBudget()))
+        return false;
       taken = extra;
       return true;
     };
     const auto first = arenas->arenas.size();
     if (reason.empty())
-      reason = HostCopy(pieces, nullptr, stats, false, arenas, admit);
+      reason = HostCopy(pending.pieces, nullptr, stats, false, arenas, admit);
     if (reason.empty()) {
       // Handed to the point's holder first, which returns it with its
       // arenas whatever follows.
@@ -862,16 +733,7 @@ void ComponentTextCache::Lease::Impl::CompleteRewindRows() noexcept {
         arenas->charge.bytes -= refund;
         cache->rewind_arena_bytes.fetch_sub(refund);
       }
-      point.arena_bytes = arenas->charge.bytes;
-      for (std::size_t i = 0; i < pending.size(); ++i) {
-        auto& piece = point.pieces[pending[i].first];
-        const auto* data =
-            static_cast<const std::byte*>(arenas->arenas[first + i].get());
-        piece.bytes = {data, pending[i].second.bytes};
-        piece.owner = std::shared_ptr<const void>(arenas, data);
-      }
-      point.host_pieces += pending.size();
-      point.host_bytes += bytes;
+      pending.Attach(point, arenas, first);
       metrics.captured_bytes += bytes;
       metrics.copied_payload_bytes += bytes;
     }
@@ -959,12 +821,6 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
   // private, by file ID), so each arena returns as early as it can. Each
   // piece starts on a page, keeping device reads on the fast path; a piece
   // larger than an arena takes one of its own.
-  constexpr std::size_t kPage = 4096;
-  const auto page = [](std::size_t bytes) {
-    return (bytes + kPage - 1) / kPage * kPage;
-  };
-  const auto arena_bytes = page(
-      std::max<std::size_t>(resources.reassignment_snapshot_arena_bytes, 1));
   // Rows of this slot that disk jobs still queued or writing observe (a
   // prompt-end capture): the reset would retire them unread, so they get host
   // copies too. Rows the frontier snapshot copies are shared from it; only
@@ -1052,7 +908,7 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
   std::vector<std::size_t> order(pieces.size());
   std::iota(order.begin(), order.end(), 0);
   // Stable: pieces with equal keys (a rewind point's chunks) keep their
-  // order, as PackedArenaBytes assumes.
+  // order, as the deferred reservation assumes.
   std::ranges::stable_sort(order, [&](auto a, auto b) {
     return std::tie(pieces[a].private_file, pieces[a].file) <
            std::tie(pieces[b].private_file, pieces[b].file);
@@ -1067,22 +923,12 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
   };
   std::vector<Placement> placement(order.size());
   std::vector<std::size_t> sizes;
-  // End of the pieces in the last standard arena; none open at first.
-  std::optional<std::size_t> used;
+  ArenaPacking packing(resources);
   for (const auto i : order) {
-    const auto bytes = item(i).bytes;
-    if (bytes > arena_bytes) {
-      sizes.push_back(page(bytes));
-      placement[i] = {sizes.size() - 1, 0};
-      used.reset();
-      continue;
-    }
-    if (!used || page(*used) > arena_bytes - bytes) {
-      sizes.push_back(arena_bytes);
-      used = 0;
-    }
-    placement[i] = {sizes.size() - 1, page(*used)};
-    used = page(*used) + bytes;
+    const auto [allocation, offset] = packing.Place(item(i).bytes);
+    if (allocation)
+      sizes.push_back(allocation);
+    placement[i] = {sizes.size() - 1, offset};
   }
   const auto started = Clock::now();
   stats.plan_ms =
@@ -1092,12 +938,7 @@ std::string ComponentTextCache::Lease::Impl::HostCopy(
   const auto need = std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
   if (admit && !admit(need))
     return "arena_budget";
-  const auto take = [&] {
-    return cache->snapshot_pool->Take(sizes, [&](std::size_t bytes) {
-      return bytes <= HostSnapshotCeilingBytes() &&
-             (!resources.snapshot_room || resources.snapshot_room(bytes));
-    });
-  };
+  const auto take = [&] { return cache->TakeSnapshotArenas(sizes); };
   auto taken = take();
   // A published copy yields to staging before we displace any queued
   // write. Leave the slot's only copy alone. Skip oversized requests.

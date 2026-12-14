@@ -60,7 +60,7 @@ bool ComponentTextCache::CaptureBeforeReset(std::size_t index,
     // No later prompt of this conversation continues the frontier: its
     // rewind point is what goes to disk.
     if (point) {
-      (void)impl_->PersistRewind(*entry, point, true, reason);
+      (void)impl_->PersistRewind(*entry, point, RewindWrite::kPreserve, reason);
       if (held_out)
         *held_out = false;
       const std::lock_guard lock(impl_->mutex);
@@ -88,11 +88,8 @@ bool ComponentTextCache::CaptureBeforeReset(std::size_t index,
         impl_.get(), entry, entry->slot->Acquire(location), tokens,
         std::move(input), tokens.size()));
     lease.impl_->write_back = write_back;
-    lease.impl_->live_frontier = true;
-    lease.impl_->before_reset = true;
-    lease.impl_->hold_slot = hold;
-    // Only admission holds here: copy the state out instead where it can.
-    lease.impl_->snapshot_slot = hold;
+    lease.impl_->mode = hold ? Lease::Impl::CaptureMode::kResetOrHold
+                             : Lease::Impl::CaptureMode::kReset;
     lease.impl_->persist = persist;
     try {
       if (!lease.TryReserveSnapshot(lease.CaptureBytes(), tokens.size(), false,
@@ -189,12 +186,11 @@ bool ComponentTextCache::PrepareAdmission(
   Impl::Entry* entry = nullptr;
   {
     const std::lock_guard lock(impl_->mutex);
+    const auto input = Inputs(prompt.size(), context);
     const auto found =
-        impl_->Lookup({impl_->identity, prompt, Inputs(prompt.size(), context),
-                       stable, reuse});
+        impl_->Lookup({impl_->identity, prompt, input, stable, reuse});
     // Acquire continues an idle slot from its rewind point.
-    if (reuse && impl_->FindRewind(found, prompt,
-                                   Inputs(prompt.size(), context), context))
+    if (reuse && impl_->FindRewind(found, prompt, input, context))
       return true;
     if (found.selected && found.selected->live) {
       const auto& live =
@@ -215,11 +211,9 @@ bool ComponentTextCache::PrepareAdmission(
     for (std::size_t i = 0; i < impl_->entries.size(); ++i)
       if (impl_->entries[i].get() == entry)
         uncovered = impl_->UncoveredLive(i);
-    if (!uncovered || (entry->held_tried == uncovered->tokens.size() &&
-                       entry->held_branch == entry->branch))
+    if (!uncovered || entry->held_tried == uncovered->tokens.size())
       return true;
     entry->held_tried = uncovered->tokens.size();
-    entry->held_branch = entry->branch;
     entry->busy = true;
   }
   const bool writing = CaptureBeforeReset(
@@ -340,7 +334,7 @@ std::size_t ComponentTextCache::ReleaseIdleRewinds(
     // exact boundary. Failures retain the point; PersistRewind bounds idle
     // attempts until another turn commits.
     if (uncovered)
-      (void)impl_->PersistRewind(*entry, uncovered, true, "idle", true);
+      (void)impl_->PersistRewind(*entry, uncovered, RewindWrite::kReleaseIdle);
   }
   return released;
 }
@@ -370,9 +364,12 @@ std::size_t ComponentTextCache::WriteBackIdle(
           point = entry->rewind;
       }
       if (point) {
-        const auto reason =
-            idle_for == std::chrono::milliseconds::zero() ? "shutdown" : "idle";
-        queued += impl_->PersistRewind(*entry, point, true, reason) != 0;
+        const auto bytes =
+            idle_for == std::chrono::milliseconds::zero()
+                ? impl_->PersistRewind(*entry, point, RewindWrite::kPreserve,
+                                       "shutdown")
+                : impl_->PersistRewind(*entry, point, RewindWrite::kIdle);
+        queued += bytes != 0;
         continue;
       }
     }
@@ -441,8 +438,7 @@ std::size_t ComponentTextCache::WriteBackIdle(
           impl_.get(), entry, entry->slot->Acquire(location), tokens,
           std::move(input), tokens.size()));
       lease.impl_->write_back = true;
-      lease.impl_->live_frontier = true;
-      lease.impl_->hold_slot = true;
+      lease.impl_->mode = Lease::Impl::CaptureMode::kIdle;
       lease.impl_->capture_tokens = tokens;
       try {
         if (auto snapshot = lease.impl_->CaptureDurable()) {
@@ -505,16 +501,16 @@ ComponentTextCache::RowReclaim ComponentTextCache::ReclaimRows(
   std::optional<cache::BorrowedLocation> protected_live;
   {
     const std::lock_guard lock(impl_->mutex);
-    auto found = impl_->Lookup({impl_->identity, prompt,
-                                Inputs(prompt.size(), context), stable, reuse});
+    const auto input = Inputs(prompt.size(), context);
+    const auto found =
+        impl_->Lookup({impl_->identity, prompt, input, stable, reuse});
     // Token-equal cold executions can own distinct physical blocks; only the
     // selected live frontier serves this request, including its image
     // identity and stable boundary.
     if (found.selected)
       protected_live = found.selected->live;
     if (reuse)
-      if (const auto choice = impl_->FindRewind(
-              found, prompt, Inputs(prompt.size(), context), context))
+      if (const auto choice = impl_->FindRewind(found, prompt, input, context))
         protected_live = impl_->entries[choice->index]->live_location;
   }
   while (!enough()) {
@@ -616,17 +612,9 @@ ComponentTextCache::RowReclaim ComponentTextCache::ReclaimRows(
     impl_->DropRewind(*entry, "row_capacity");
     {
       const std::lock_guard lock(impl_->mutex);
-      entry->branch = std::make_shared<const ExecutionBranch>();
-      entry->durable.reset();
-      entry->written_back = 0;
-      entry->write_back_tried = 0;
-      entry->frontier_dead = false;
+      entry->SetBranch(std::make_shared<const ExecutionBranch>());
       live_tokens = entry->live_tokens.size();
-      if (entry->live) {
-        impl_->index.Erase(*entry->live);
-        entry->live.reset();
-        entry->live_tokens.clear();
-      }
+      entry->EraseLive(impl_->index);
     }
     try {
       // A cold lease resets the slot, which returns its rows; dropping the
@@ -814,18 +802,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     {
       const std::lock_guard lock(impl_->mutex);
       if (!live) {
-        entry->branch = std::make_shared<const ExecutionBranch>();
-        entry->durable.reset();
-        entry->written_back = 0;
-        entry->write_back_tried = 0;
-        entry->frontier_dead = false;
+        entry->SetBranch(std::make_shared<const ExecutionBranch>());
         entry->drops_reply = false;
       }
-      if (entry->live) {
-        impl_->index.Erase(*entry->live);
-        entry->live.reset();
-        entry->live_tokens.clear();
-      }
+      entry->EraseLive(impl_->index);
       if (live) {
         reply_starts = std::move(entry->reply_starts);
         reply_ends = std::move(entry->reply_ends);
@@ -890,31 +870,29 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         }
       }
     }
-    if (live && !rewind && !decodable(found.selected->boundary)) {
-      // The restore or reset below overwrites the live rows: disk jobs still
-      // reading rows it lent them get host copies first.
+    const auto restored_history = [&] {
+      return std::make_unique<cache::ExecutionHistory>(
+          cache::ExecutionHistory::RestoredUnshared(
+              impl_->ledger, impl_->resources->adapter->Components(),
+              impl_->identity));
+    };
+    const bool discard_live =
+        live && !rewind && !decodable(found.selected->boundary);
+    if (discard_live || rewind) {
+      // A reset or rewind overwrites rows still lent to queued writes.
       try {
         Lease::Impl::SnapshotStats stats;
         (void)request.HostCopy({}, nullptr, stats);
       } catch (...) {
       }
+    }
+    if (discard_live) {
       live.reset();
       impl_->DropRewind(*entry, "restore");
       const std::lock_guard lock(impl_->mutex);
-      entry->branch = std::make_shared<const ExecutionBranch>();
-      entry->durable.reset();
-      entry->written_back = 0;
-      entry->write_back_tried = 0;
-      entry->frontier_dead = false;
+      entry->SetBranch(std::make_shared<const ExecutionBranch>());
     }
     if (rewind) {
-      // Rows of the frontier past the point are overwritten: disk jobs
-      // still reading rows it lent them get host copies first.
-      try {
-        Lease::Impl::SnapshotStats stats;
-        (void)request.HostCopy({}, nullptr, stats);
-      } catch (...) {
-      }
       const auto n = rewind->tokens.size();
       try {
         request.Rewind(*rewind);
@@ -937,13 +915,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                                    .count()));
         // A new execution shares only the point just restored and any
         // durable ancestor within it. The old suffix belongs to its branch.
-        entry->history = std::make_unique<cache::ExecutionHistory>(
-            cache::ExecutionHistory::RestoredUnshared(
-                impl_->ledger, impl_->resources->adapter->Components(),
-                impl_->identity));
-        request.rewound = true;
-        request.rewound_in_place = bool(live);
-        request.restored = rewind->host_bytes;
+        entry->history = restored_history();
         // Released after the lock below.
         std::shared_ptr<RewindPoint> stale_prompt_end, stale_rewind,
             stale_previous;
@@ -960,14 +932,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         const auto restored =
             queued ? queued->capture->manifest.checkpoint
                    : cache::CheckpointId{rewind->pending_checkpoint};
-        entry->branch = std::make_shared<const ExecutionBranch>(restored);
-        if (entry->durable &&
-            (entry->durable->Manifest().tokens.size() > n ||
-             !Impl::Prefixes(entry->durable->Manifest().tokens, prompt)))
-          entry->durable.reset();
-        entry->written_back = 0;
-        entry->write_back_tried = 0;
-        entry->frontier_dead = false;
+        entry->SetBranch(std::make_shared<const ExecutionBranch>(restored),
+                         prompt.first(n));
         // Reply edges past the point belong to the abandoned frontier.
         std::erase_if(reply_starts, [&](std::size_t at) { return at >= n; });
         std::erase_if(reply_ends, [&](std::size_t at) { return at > n; });
@@ -980,9 +946,6 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                            CurrentExceptionReason() + "\"");
         } catch (...) {
         }
-        request.rewound = false;
-        request.rewound_in_place = false;
-        request.restored = 0;
         if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
           throw;
         clean = true;
@@ -990,21 +953,19 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         rewind.reset();
         impl_->DropRewind(*entry, "restore_failed");
         const std::lock_guard lock(impl_->mutex);
-        entry->branch = std::make_shared<const ExecutionBranch>();
-        entry->durable.reset();
-        entry->written_back = 0;
-        entry->write_back_tried = 0;
-        entry->frontier_dead = false;
+        entry->SetBranch(std::make_shared<const ExecutionBranch>());
       }
     }
-    // A cold slot restored from another slot's held prompt end
-    // (HeldElsewhere) is served too.
-    bool restored = bool(live) || bool(rewind);
-    if (!live && rewind)
+    using Source = Lease::Impl::Source;
+    if (rewind) {
+      request.source = live ? Source::kInPlaceRewind : Source::kRewind;
       request.cached = rewind->tokens.size();
+      request.metrics.restored_bytes = rewind->host_bytes;
+    } else if (live) {
+      request.source = Source::kLive;
+      request.cached = found.selected->boundary;
+    }
     if (live) {
-      request.cached =
-          rewind ? rewind->tokens.size() : found.selected->boundary;
       request.reply_starts = std::move(reply_starts);
       request.reply_ends = std::move(reply_ends);
       // The disk catalog evicts least recently used first. A conversation
@@ -1015,63 +976,53 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         impl_->catalog->Touch(entry->durable->Manifest().checkpoint);
     }
     for (const auto& candidate : found.candidates) {
-      if (restored || (cancelled && cancelled()))
+      if (request.source != Source::kCold || (cancelled && cancelled()))
         break;
-      if (!impl_->CanRestore(candidate, prompt.size(), whole_prompt))
+      if (!candidate.durable || !impl_->streaming ||
+          !impl_->CanRestore(candidate, prompt.size(), whole_prompt))
         continue;
       try {
-        if (candidate.durable && impl_->streaming) {
-          clean = false;
-          cache::TransferTiming timing;
-          const auto id = candidate.durable->Manifest().checkpoint;
-          restored = impl_->streaming->Restore(
-              id, impl_->digest, *impl_->resources->adapter,
-              request.slot.Execution(), timing, {}, {},
-              [this](bool private_file, cache::DiskFileId file) {
-                const std::lock_guard lock(impl_->mutex);
-                impl_->catalog->Invalidate(private_file, file);
-              });
-          if (restored) {
-            request.disk_hit = true;
-            request.restored = timing.bytes;
-            Logger::Info(
-                "cache",
-                "schema=component-cache-v1 event=disk_restore tokens=" +
-                    std::to_string(candidate.boundary) +
-                    " bytes=" + std::to_string(timing.bytes) + " pieces=" +
-                    std::to_string(timing.pieces) + " stream_acquire_ms=" +
-                    std::to_string(timing.stream_acquire_ns / 1e6) +
-                    " stream_wait_ms=" +
-                    std::to_string(timing.stream_wait_ns / 1e6) +
-                    " filesystem_ms=" +
-                    std::to_string(timing.filesystem_ns / 1e6) +
-                    " checksum_ms=" + std::to_string(timing.checksum_ns / 1e6) +
-                    " staging_wait_ms=" +
-                    std::to_string(timing.staging_wait_ns / 1e6));
-            entry->history = std::make_unique<cache::ExecutionHistory>(
-                cache::ExecutionHistory::RestoredUnshared(
-                    impl_->ledger, impl_->resources->adapter->Components(),
-                    impl_->identity));
-            const std::lock_guard lock(impl_->mutex);
-            impl_->catalog->Touch(id);
-          }
-        }
-        if (restored && !decodable(candidate.boundary)) {
+        clean = false;
+        cache::TransferTiming timing;
+        const auto id = candidate.durable->Manifest().checkpoint;
+        const bool loaded = impl_->streaming->Restore(
+            id, impl_->digest, *impl_->resources->adapter,
+            request.slot.Execution(), timing, {}, {},
+            [this](bool private_file, cache::DiskFileId file) {
+              const std::lock_guard lock(impl_->mutex);
+              impl_->catalog->Invalidate(private_file, file);
+            });
+        if (!loaded)
+          continue;
+        if (!decodable(candidate.boundary)) {
           if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
             throw std::runtime_error("component restore reset failed");
-          entry->history.reset();
-          request.restored = 0;
-          request.disk_hit = false;
-          restored = false;
+          clean = true;
           continue;
         }
-        if (restored) {
-          request.cached = candidate.boundary;
-          const std::lock_guard lock(impl_->mutex);
-          // This execution's durable lineage, for chunk reuse and recency of
-          // later live turns.
-          entry->durable = candidate.durable;
-        }
+        auto history = restored_history();
+        Logger::Info(
+            "cache",
+            "schema=component-cache-v1 event=disk_restore tokens=" +
+                std::to_string(candidate.boundary) +
+                " bytes=" + std::to_string(timing.bytes) + " pieces=" +
+                std::to_string(timing.pieces) + " stream_acquire_ms=" +
+                std::to_string(timing.stream_acquire_ns / 1e6) +
+                " stream_wait_ms=" +
+                std::to_string(timing.stream_wait_ns / 1e6) +
+                " filesystem_ms=" + std::to_string(timing.filesystem_ns / 1e6) +
+                " checksum_ms=" + std::to_string(timing.checksum_ns / 1e6) +
+                " staging_wait_ms=" +
+                std::to_string(timing.staging_wait_ns / 1e6));
+        // Mark a hit only after validation. A failure must leave the
+        // next candidate (or a fresh execution) eligible.
+        const std::lock_guard lock(impl_->mutex);
+        impl_->catalog->Touch(id);
+        entry->durable = candidate.durable;
+        entry->history.swap(history);
+        request.source = Source::kDisk;
+        request.cached = candidate.boundary;
+        request.metrics.restored_bytes = timing.bytes;
       } catch (...) {
         // The next candidate is tried, so a failed restore only shortens the
         // reuse; name it so that shorter reuse is never silent.
@@ -1087,10 +1038,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
           throw;
         clean = true;
-        request.restored = 0;
       }
     }
-    if (!restored) {
+    if (request.source == Source::kCold) {
       if (!clean &&
           !impl_->resources->adapter->Invalidate(request.slot.Execution()))
         throw std::runtime_error("component cold initialization failed");
@@ -1103,25 +1053,23 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     impl_->runner->SetPromptContext(*request.state, context);
     request.state->ReconcileCheckpoint(request.cached);
     request.restore_time =
-        request.restored
+        request.metrics.restored_bytes
             ? std::chrono::duration<double, std::milli>(Clock::now() - started)
                   .count()
             : 0;
-    request.metrics.reuse = request.rewound    ? "rewind"
-                            : live             ? "live"
-                            : request.disk_hit ? "disk"
-                                               : "none";
+    request.metrics.reuse = request.Rewound()                 ? "rewind"
+                            : request.source == Source::kLive ? "live"
+                            : request.source == Source::kDisk ? "disk"
+                                                              : "none";
     request.metrics.selection_reason = static_cast<std::uint32_t>(found.reason);
     request.metrics.selected = request.cached;
-    request.metrics.restored_bytes = request.restored;
     for (const auto& candidate : found.candidates) {
       auto& deepest = candidate.live ? request.metrics.deepest_live
                                      : request.metrics.deepest_disk;
       deepest = std::max(deepest, static_cast<std::size_t>(candidate.boundary));
     }
-    std::size_t nearest = 0;
-    for (const auto& candidate : found.candidates)
-      nearest = std::max(nearest, static_cast<std::size_t>(candidate.boundary));
+    const auto nearest =
+        std::max(request.metrics.deepest_live, request.metrics.deepest_disk);
     request.lookup_result = {request.cached      ? ""
                              : !reuse            ? "disabled"
                              : common || nearest ? "no_compatible_boundary"
@@ -1130,9 +1078,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                              request.cached ? request.cached : nearest};
     Logger::Info("cache",
                  "schema=component-cache-v1 event=acquire reuse=" +
-                     request.metrics.reuse +
-                     " selected_tokens=" + std::to_string(request.cached) +
-                     " restored_bytes=" + std::to_string(request.restored) +
+                     request.metrics.reuse + " selected_tokens=" +
+                     std::to_string(request.cached) + " restored_bytes=" +
+                     std::to_string(request.metrics.restored_bytes) +
                      " prompt_tokens=" + std::to_string(prompt.size()) +
                      " live_agreed=" + std::to_string(live_agreed) +
                      " whole_prompt=" + (whole_prompt ? "1" : "0"));
@@ -1165,11 +1113,10 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   const auto held = impl_->HeldElsewhere(prompt, input, whole);
   if (!choice && held)
     best = std::max(best, held->tokens.size());
-  // Nor is a queued write Acquire restores from its captured bytes, which it
-  // does when no slot's point serves the prompt (QueuedPoint).
-  const auto queued =
-      choice || held ? nullptr : impl_->QueuedPoint(prompt, input, whole);
-  if (queued)
+  // Acquire tries a queued copy after slot points. Its owned pieces
+  // may also serve other waiters while the first uses the slot.
+  const auto queued = impl_->QueuedPoint(prompt, input, whole);
+  if (!choice && !held && queued)
     best = std::max(best, queued->manifest.tokens.size());
   // What any number of waiting requests can restore: not an idle slot's live
   // frontier or in-place point, which serves the first of them only, nor a
@@ -1177,10 +1124,8 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   std::size_t shared = indexed.stored;
   if (held)
     shared = std::max(shared, held->tokens.size());
-  if (const auto point =
-          queued ? queued : impl_->QueuedPoint(prompt, input, whole);
-      point && point->OwnsItsPieces())
-    shared = std::max(shared, point->manifest.tokens.size());
+  if (queued && queued->OwnsItsPieces())
+    shared = std::max(shared, queued->manifest.tokens.size());
   shared = std::min(shared, best);
   std::optional<TextPendingPublication> selected;
   for (const auto& capture : impl_->pending_durable) {
@@ -1250,7 +1195,9 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
 std::size_t ComponentTextCache::CachedPrefixTokens(
     std::span<const ContinuationToken> prompt, const TextPromptContext* context,
     bool common) const {
-  // An optional estimate: without metadata room it is zero, not an error.
+  if (prompt.empty())
+    return 0;
+  // Without metadata room the optional estimate is zero.
   try {
     return CachedPrefixTokensOrThrow(prompt, context, common);
   } catch (const std::exception&) {
@@ -1285,15 +1232,12 @@ std::size_t ComponentTextCache::CachedPrefixTokensOrThrow(
     }
     return longest;
   }
+  const bool whole = impl_->runner->ReusesWholePrompt(context);
   auto cached = impl_->index.CachedPrefixTokens(query);
-  if (const auto choice = impl_->FindRewind(
-          prompt, input, 0, 0, impl_->runner->ReusesWholePrompt(context)))
+  if (const auto choice = impl_->FindRewind(prompt, input, 0, 0, whole))
     cached = std::max<cache::Rows>(cached, choice->boundary);
-  if (const auto point = impl_->HeldElsewhere(
-          prompt, input, impl_->runner->ReusesWholePrompt(context)))
+  if (const auto point = impl_->HeldElsewhere(prompt, input, whole))
     cached = std::max<cache::Rows>(cached, point->tokens.size());
-  return cached >= prompt.size() && !impl_->runner->ReusesWholePrompt(context)
-             ? prompt.size() - 1
-             : cached;
+  return cached >= prompt.size() && !whole ? prompt.size() - 1 : cached;
 }
 }  // namespace gufo::server
