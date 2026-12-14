@@ -14653,3 +14653,44 @@ new: a member whose tokens differ with equal stats also counts as moved and
 is checked for valid output; an RNG-state equality requirement was dropped
 because a residual whose support shrinks to one token takes no draw
 (SamplingDistribution::Sample), so equal counts do not pin the draws.
+
+### 2026-12-14 — c03 C4 greedy regression from merged PLE runs: stage the coherent n-gram rows in device memory (kept)
+
+After 7fe000d6a (PLE key/value projected once per run of consecutive packed
+rows, up to 8), Flash-Next EXL3 c03 C4 greedy fell 89.1 -> 84.9 tok/s while
+Qwen4 gained. Knock-out A/B (temporary env knobs, one server run per arm,
+`conc.py --conc 4 --temps 0 --tokens 512`, scripts `build/concurrency-20261214/scripts/ab.sh`,
+logs `ab/r1..r3`): router LDS staging off 84.3-87.1, gathered attention off
+85.2-85.8, PLE merge off 88.7-91.7 vs cand 84.3-88.0 and base 87.5-89.9.
+Cause from a roctracer trace of c03 C4 (`prof/c03tr.sh`, `prof/c03sum.py`):
+the 8-row PLE key launch (`RowGemm<8>` full tile, F16 10240 x 2560) took
+3.1-9.3 ms (median 5.0) in situ; RowGemm total 1611 ms with the merge vs
+1110 ms without over the same run. The projection input `s_.ple_emb` is the
+coherent mapped host n-gram buffer, and the F16/BF16 row GEMM reads every
+input row once per weight row block. Microbench (`bench/ple_rows.hip`, cold
+weights, us per launch at 1..8 rows):
+
+| shape | x in | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| F16 10240x2560 | device | 460 | 425 | 671 | 434 | 1133 | 879 | 1246 | 489 |
+| F16 10240x2560 | coherent | 472 | 432 | 516 | 450 | 806 | 891 | 843 | 2344 |
+| F16 2560x2560 | device | 160 | 145 | 241 | 147 | 304 | 171 | 320 | 155 |
+| F16 8192x2048 (wide rows) | device | 325 | 326 | 328 | 327 | 358 | 361 | 367 | 375 |
+| F16 8192x2048 (wide rows) | coherent | 326 | 335 | 353 | 377 | 417 | 509 | 582 | 645 |
+
+Fix (no shape rule needed): `PleProject` copies the n rows to a device
+scratch slot (`Scratch::ple_rows`, carved per row outside the overlay) with
+one `hipMemcpyAsync` before Quantize/Dense; bits unchanged (same values).
+Simpler alternative rejected: gating the merge to <= 4 rows keeps the
+coherent re-read (still 2x at 8 rows on q4's shape) and the separate weight
+reads. A/B after the fix (ab/r3): c03 C4 greedy base 88.1/88.4/87.5/89.5,
+cand 88.9/90.5/89.3/91.1 (merge on) vs 89.2/89.9/88.4/89.2 (merge off, same
+staging), so the merge now pays. Final B C C B (`logs/p4-timing.log`, HEAD
+a00e81056 + this change vs deployed 89b4c349a, 512 tokens, C4): q4 t=0
+186.4 -> 196.2 (+5.3 %), t=1 139.4 -> 143.2 (+2.7 %); c03 t=0 88.2 ->
+88.6 (89.7 without one rep whose batched greedy acceptance fell to 0.59,
+ms/round 164; every other rep 0.65-0.69), t=1 83.4 -> 86.3 (+3.5 %).
+Greedy batched c03 output varies with the overlap schedule, so judge c03
+greedy by acceptance and ms/round, not by one rep. Open lead: F16 rows at
+k 2560 with an odd row count (or 6) take the guarded tile-4 path at 1.5-2.6x
+the full-tile time (table above).

@@ -1941,6 +1941,9 @@ private:
     std::uint32_t* attn_counts;  ///< selected blocks per narrow-batch row
     // ple
     float* ple_emb;
+    /// Device copy of the ple_emb rows: the projections read their input
+    /// once per weight row block, and ple_emb is coherent host memory.
+    float* ple_rows;
     float* ple_key;
     float* ple_value;
     float* ple_query;

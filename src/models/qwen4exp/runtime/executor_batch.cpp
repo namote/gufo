@@ -86,6 +86,7 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   s.AttentionStage(c, mask_words_, slice);
   if (c.ple_layer >= 0) {
     s.ple_emb += r * c.PleEmbeddingDim();
+    s.ple_rows += r * c.PleEmbeddingDim();
     s.ple_key += r * c.HcDim();
     s.ple_value += r * c.hidden_size;
     s.ple_query += r * c.HcDim();

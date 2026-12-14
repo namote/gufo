@@ -1055,9 +1055,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, HcMixQ8FusedStateBytes(c.hidden_size, c.hc_low_rank), error_msg);
   if (c.ple_layer >= 0) {
-    // The quantizer reads each n-gram row once. On this UMA target it can
-    // consume the coherent reader buffer directly, without another device
-    // allocation or upload. Its address stays fixed for graph replay; the
+    // The n-gram reader writes this coherent buffer; PleProject copies its
+    // rows to device scratch (ple_rows) once before the projections read
+    // them. Its address stays fixed for graph replay; the
     // next-chunk prefetch uses separate storage until this forward finishes.
     // Both scratch sets share it, so it holds the widest pass.
     void* pinned = nullptr;
@@ -1263,6 +1263,8 @@ bool Executor::CarveRows(Scratch& s, RowExtras& extras, std::uint32_t rows,
   w(s.block_out, hidden);
   w(s.hc_defer_w, c.hc_count);
   w(s.xn_scale, c.hc_count);
+  if (c.ple_layer >= 0)
+    w(s.ple_rows, c.PleEmbeddingDim());
   // GDN, attention and routed experts use sequential main-stream stages.
   // The HC gate must survive the PLE output at the start of the stage.
   w.Overlay(

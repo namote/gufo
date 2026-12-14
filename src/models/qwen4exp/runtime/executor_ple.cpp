@@ -153,9 +153,18 @@ void Executor::FinishPrefetch() {
 bool Executor::PleProject(const DeviceLayer& l, std::uint32_t n,
                           std::string* error_msg) {
   const Config& c = config();
-  Q8Input emb{s_.ple_emb, nullptr, n, c.PleEmbeddingDim()};
+  // The float routes read every input row once per weight row block; from
+  // the coherent n-gram buffer that read crosses the fabric uncached (8 rows
+  // of the 10240 x 2560 F16 key: 2.3 ms against 0.49 from device memory), so
+  // the rows are copied to device scratch once first.
+  const std::size_t dim = c.PleEmbeddingDim();
+  if (!Check(hipMemcpyAsync(s_.ple_rows, s_.ple_emb, n * dim * sizeof(float),
+                            hipMemcpyDefault, stream_),
+             "PLE row staging", error_msg))
+    return false;
+  Q8Input emb{s_.ple_rows, nullptr, n, c.PleEmbeddingDim()};
   return (format_.stable_projections || MatrixRows(n) ||
-          Quantize(stream_, s_.ple_emb, n, c.PleEmbeddingDim(), &emb,
+          Quantize(stream_, s_.ple_rows, n, c.PleEmbeddingDim(), &emb,
                    error_msg)) &&
          Dense({stream_, exl3_}, l.ple_key, emb, s_.ple_key, error_msg) &&
          Dense({stream_, exl3_}, l.ple_value, emb, s_.ple_value, error_msg);
