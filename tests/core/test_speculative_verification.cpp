@@ -945,6 +945,60 @@ void TestDeviceDraftChainReplay() {
   }
 }
 
+// A shared verification readback places each lane's compact candidates at
+// rows numbered from zero per call. After a failed shared read, every lane
+// that passes must get its rows from one final shared call, never from its
+// lone retry, or two lanes would view the same rows.
+void TestReadLanesKeepsOneCandidateRowsPerLane() {
+  struct Item {
+    int id;
+    bool bad;
+    const int** view;
+  };
+  std::vector<int> rows(8, -1);
+  unsigned calls = 0;
+  const auto read = [&](std::span<const Item> items, std::string* error) {
+    ++calls;
+    for (const auto& item : items)
+      if (item.bad) {
+        *error = "lane " + std::to_string(item.id);
+        return false;
+      }
+    if (items.size() == 1 && items.front().id == 9)
+      throw std::runtime_error("thrown");
+    std::size_t kept = 0;
+    for (const auto& item : items) {
+      rows[kept] = item.id;
+      *item.view = &rows[kept++];
+    }
+    return true;
+  };
+  for (const bool thrown : {false, true}) {
+    const int* a = nullptr;
+    const int* b = nullptr;
+    const int* c = nullptr;
+    const int* d = nullptr;
+    std::vector<Item> lanes{{1, false, &a},
+                            {2, true, &b},
+                            {3, false, &c},
+                            {thrown ? 9 : 4, false, &d}};
+    std::vector<std::string> errors(lanes.size());
+    calls = 0;
+    m::qwen4exp::ReadLanes(std::span<const Item>(lanes), read,
+                           std::span(errors));
+    Expect(errors[0].empty() && errors[1] == "lane 2" && errors[2].empty(),
+           "ReadLanes failed a passing lane or lost a lane's own error");
+    Expect(a != nullptr && *a == 1 && c != nullptr && *c == 3,
+           "ReadLanes left a lane viewing another lane's candidates");
+    if (thrown)
+      Expect(errors[3] == "thrown", "ReadLanes lost a thrown lane error");
+    else
+      Expect(errors[3].empty() && *d == 4,
+             "ReadLanes left a lane viewing another lane's candidates");
+    Expect(calls == 1 + lanes.size() + 1, "ReadLanes call count");
+  }
+}
+
 void TestPlannedGreedyProviders() {
   using Loop = spec::VerificationLoop;
   const std::vector<TokenId> prompt{1, 2}, generated{3, 4, 5, 6, 7, 8, 9};
@@ -2061,6 +2115,7 @@ int main() {
   TestGreedyGenerationMatchesAutoregression();
   TestPlannedGreedyProviders();
   TestDeviceDraftChainReplay();
+  TestReadLanesKeepsOneCandidateRowsPerLane();
   TestSerialDeviceFrontier();
   TestNativeCommitPhases();
   TestStopTokensFollowTargetVocabulary();

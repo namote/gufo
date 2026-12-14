@@ -392,6 +392,27 @@ void BatchReadbackLanes() {
            (a.empty() ||
             std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
   };
+  // An independent host reference for the tiled penalized lane: row r is
+  // the host greedy choice over its F32 logits under the history plus the
+  // drafts before it, so the history must cross the 7-row tile boundary.
+  const auto generation = f.config.GenerationVocabSize();
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    if (lanes[i].kind != Kind::kPenalized)
+      continue;
+    Require(lanes[i].drafts > 7, "penalized lane does not span two tiles");
+    auto tentative = samplers[i];
+    for (std::uint32_t r = 0; r < lanes[i].drafts; ++r) {
+      const auto row = std::span<const float>(logits).subspan(
+          (lanes[i].row + r) * vocab, generation);
+      auto probe = tentative;  // greedy: Sample neither draws nor accepts
+      const auto token = probe.Sample(row);
+      Require(static_cast<std::int32_t>(token) == batch_greedy[i][r].index,
+              "tiled penalized prediction differs from the host reference "
+              "at row " +
+                  std::to_string(r));
+      tentative.Accept(static_cast<sm::TokenId>(drafts[i][r]));
+    }
+  }
   for (std::size_t i = 0; i < lanes.size(); ++i) {
     const auto where = "lane " + std::to_string(i);
     Require(same(greedy[i], batch_greedy[i]),

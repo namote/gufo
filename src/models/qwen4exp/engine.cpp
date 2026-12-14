@@ -3415,30 +3415,18 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         r.outcome->error = e.what();
       }
     }
-    // A failed shared readback is retried lane by lane, so only the lanes
-    // whose own readback fails (or throws) fail. A retry rewrites a lane's
-    // outputs whole; a lane failing alone keeps its own error.
-    const auto read = [&](std::span<const rocm::BatchReadback> lanes,
-                          std::string* read_error) {
-      try {
-        return exec.ReadBatch(lanes, read_error);
-      } catch (const std::exception& e) {
-        *read_error = e.what();
-        return false;
-      }
-    };
-    std::string read_error;
-    if (!reads.empty() && !read(reads, &read_error))
-      for (std::size_t j = 0; j < reads.size(); ++j) {
-        std::string lane_error = read_error;
-        if (reads.size() > 1) {
-          lane_error.clear();
-          if (read(std::span(&reads[j], 1), &lane_error))
-            continue;
-        }
-        requests[readers[j]].outcome->error =
-            lane_error.empty() ? "verification readback failed" : lane_error;
-      }
+    // One shared readback; a failure fails only the lanes that fail alone
+    // (ReadLanes).
+    std::vector<std::string> read_errors(reads.size());
+    ReadLanes(
+        std::span<const rocm::BatchReadback>(reads),
+        [&](std::span<const rocm::BatchReadback> lanes, std::string* error) {
+          return exec.ReadBatch(lanes, error);
+        },
+        std::span(read_errors));
+    for (std::size_t j = 0; j < reads.size(); ++j)
+      if (!read_errors[j].empty())
+        requests[readers[j]].outcome->error = std::move(read_errors[j]);
     std::vector<std::size_t> keeps(requests.size());
     auto failure = [&](std::size_t i, std::exception_ptr err) {
       try {
