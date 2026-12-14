@@ -529,6 +529,61 @@ void QuarantineRacingPublication() {
     assert(f.disk.Stats().managed_bytes == 0);
   }
 }
+// A deferred retirement takes its victim out of lookup at once and leaves
+// its unlinks and syncs for after the owner's lock: meanwhile lookups,
+// opens and retirement attempts on other threads return without waiting
+// for that disk work (held here as long as the test likes), and no
+// publication or retirement can touch the files it is about to remove.
+void DeferredRetirementLeavesLookupFirst() {
+  TieredFixture f;
+  f.Append(8, 4);
+  auto first = f.Capture();
+  auto a = f.Publish(*first);
+  (void)f.index.Insert(f.adapter.CompatibilityIdentity(), a);
+  f.Append(8, 8);
+  auto second = f.Capture();
+  auto b = f.Publish(*second);
+  (void)f.index.Insert(f.adapter.CompatibilityIdentity(), b);
+  const auto shared = a->Manifest().components[0].chunks[0];
+  assert(shared == b->Manifest().components[0].chunks[0]);
+  const auto shared_path =
+      f.directory.path / "v2/chunks" / DiskFileName(shared.file);
+  const auto manifest_path = f.directory.path / "v2/manifests" /
+                             DiskFileName(TieredFile(4, first->Id().value));
+  assert(fs::exists(manifest_path));
+  const auto before = f.disk.Stats().managed_bytes;
+  std::shared_ptr<const DiskDescription> evicted;
+  DiskRetirement retirement;
+  assert(f.catalog.EvictOne(&evicted, &retirement));
+  assert(retirement && evicted);
+  assert(evicted->Manifest().checkpoint == first->Id());
+  // Retired from every lookup; its files are still there.
+  assert(!f.catalog.Find(first->Id()) && !a->Pin());
+  assert(!f.disk.Open(first->Id()) && f.catalog.Size() == 1);
+  assert(fs::exists(manifest_path) && fs::exists(shared_path));
+  assert(f.disk.Stats().managed_bytes == before);
+  auto other = std::async(std::launch::async, [&] {
+    return f.catalog.Find(second->Id()) && f.disk.Open(second->Id()) &&
+           b->Pin() &&
+           f.disk.TryRetire(second->Id(), b->Epoch()) ==
+               DiskRetireResult::kBusy;
+  });
+  assert(other.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  assert(other.get());
+  retirement.Finish();
+  assert(!retirement);
+  // The manifest is gone; the chunk the survivor shares stays.
+  assert(!fs::exists(manifest_path) && fs::exists(shared_path));
+  assert(f.disk.Stats().managed_bytes < before);
+  assert(f.disk.Open(second->Id()));
+  {
+    // Destruction finishes an unfinished retirement.
+    DiskRetirement last;
+    assert(f.catalog.EvictOne(nullptr, &last) && last);
+    assert(!f.disk.Open(second->Id()) && fs::exists(shared_path));
+  }
+  assert(!fs::exists(shared_path) && f.disk.Stats().managed_bytes == 0);
+}
 }  // namespace
 // Upstream #1471, adapted to the LRU catalog: past its allowance the owner
 // retires least recently used checkpoints, one EvictOne at a time, until the
@@ -655,5 +710,6 @@ int main() {
   CatalogAdmissionFailures();
   EvictionDoesNotWaitForYieldingWriter();
   QuarantineRacingPublication();
+  DeferredRetirementLeavesLookupFirst();
   MetadataAllowance();
 }

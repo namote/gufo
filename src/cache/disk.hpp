@@ -57,7 +57,8 @@ struct DiskManifest {
 
 namespace detail {
 struct DiskAvailability;
-}
+struct DiskRetirementState;
+}  // namespace detail
 class DurableEntry {
 public:
   DurableEntry() = default;
@@ -178,6 +179,32 @@ public:
   DiskFileId file;
 };
 enum class DiskRetireResult { kRetired, kMissing, kPinned, kBusy };
+// The disk half of a retirement begun by TryRetire with a deferral: its
+// checkpoint already left the store's index (no Pin, Open or Describe finds
+// it), and it holds the store's I/O lock until Finish, so no publication or
+// other retirement claims or removes the files it is about to remove.
+// Finish unlinks and syncs the manifest, then removes and syncs the
+// dependencies no remaining checkpoint references, and throws what that
+// throws (the store then recovers before its next publication or
+// retirement, as after any failed retirement). Callers finish it after
+// releasing their own lock, on the thread that began it, before calling
+// the store again; destruction finishes an unfinished one, ignoring errors.
+class DiskRetirement {
+public:
+  DiskRetirement() noexcept;
+  DiskRetirement(DiskRetirement&&) noexcept;
+  DiskRetirement& operator=(DiskRetirement&&) noexcept;
+  DiskRetirement(const DiskRetirement&) = delete;
+  DiskRetirement& operator=(const DiskRetirement&) = delete;
+  ~DiskRetirement();
+  // True while its disk work is pending.
+  explicit operator bool() const { return bool(state_); }
+  void Finish();
+
+private:
+  friend class DiskStore;
+  std::unique_ptr<detail::DiskRetirementState> state_;
+};
 // The entry's manifest, shared with its charge, plus a dependency pin. The
 // store must outlive this snapshot and every read using it. It remains stable
 // across concurrent index changes.
@@ -276,7 +303,12 @@ public:
   // Returns false for a missing or pinned checkpoint. Unlinks and fsyncs its
   // manifest before releasing any dependency; shared chunks remain referenced.
   bool Retire(CheckpointId);
-  [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch);
+  // Without `deferred`, retires durably before returning. With it, a
+  // kRetired result only removes the checkpoint from the index under the
+  // short index lock and leaves the unlinks and syncs in `*deferred` (see
+  // DiskRetirement); work still pending there is finished first.
+  [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch,
+                                           DiskRetirement* deferred = nullptr);
   // Explicitly schedule a worker after complete startup discovery. Errors are
   // delivered by WaitForReclamation(); destruction joins the worker.
   // After a publication or retirement of this process fails, the next
@@ -291,6 +323,7 @@ public:
 #endif
 
 private:
+  friend struct detail::DiskRetirementState;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

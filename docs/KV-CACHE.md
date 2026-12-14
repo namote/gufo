@@ -848,8 +848,11 @@ bounded by `max(--cache-disk-bytes / 64, 16 MiB)` (1.56 GiB for 100 GiB),
 leaving the 256 MiB base for the index, histories and queued writes. Once a
 publication takes the tracked disk metadata over that allowance, the
 persistence writer retires least recently used disk checkpoints, one per hold
-of the cache lock (never more than one retirement blocks admission) and at
-most 16 per publication, until it is an eighth below the allowance. Startup
+of the cache lock and at most 16 per publication, until it is an eighth below
+the allowance. The lock covers only taking the victim out of the catalog,
+index and store lookup; its unlinks and directory syncs run after the lock is
+released (under the store's I/O lock), so a running decode's capture checks
+never wait for retirement I/O. Startup
 does the same to recovered checkpoints after orphan reclamation. Retirement
 is advisory: a failure is logged and nothing else changes. Without it a full
 ledger refused every later publication and commit (upstream #1471, adapted

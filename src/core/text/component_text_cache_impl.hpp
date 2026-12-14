@@ -1458,9 +1458,11 @@ struct ComponentTextCache::Impl {
   // Queue worker, after a publication was tracked: once disk metadata is
   // over its allowance, retires least recently used checkpoints until it is
   // an eighth below (over later publications if needed: metadata_fitting),
-  // at most kMetadataEvictions per publication and one per
-  // hold of the mutex (as ReclaimDisk does), so admission never waits for
-  // more than one retirement's unlinks and syncs. Advisory.
+  // at most kMetadataEvictions per publication. Each victim leaves the
+  // catalog under the mutex; its unlinks and syncs (0.5-1 s for a deep
+  // conversation) run after it is released (as in ReclaimDisk and
+  // SupersedePromptEnds), so a decode step's capture checks never wait for
+  // them. Advisory.
   void FitDiskMetadata() noexcept {
     try {
       {
@@ -1470,16 +1472,20 @@ struct ComponentTextCache::Impl {
         metadata_fitting = true;
       }
       for (std::size_t i = 0; i < cache::DiskCatalog::kMetadataEvictions; ++i) {
-        const std::lock_guard lock(mutex);
-        std::shared_ptr<const cache::DiskDescription> evicted;
-        if (!catalog->AboveMetadataTarget()) {
-          metadata_fitting = false;
-          return;
+        cache::DiskRetirement retirement;
+        {
+          const std::lock_guard lock(mutex);
+          std::shared_ptr<const cache::DiskDescription> evicted;
+          if (!catalog->AboveMetadataTarget()) {
+            metadata_fitting = false;
+            return;
+          }
+          if (!catalog->EvictOne(&evicted, &retirement))
+            return;
+          if (evicted)
+            LogDiskEviction(*evicted, "metadata");
         }
-        if (!catalog->EvictOne(&evicted))
-          return;
-        if (evicted)
-          LogDiskEviction(*evicted, "metadata");
+        retirement.Finish();
       }
     } catch (...) {
       // Retirement is advisory; a failed one leaves the checkpoints.
@@ -1504,8 +1510,8 @@ struct ComponentTextCache::Impl {
   // kPromptEndsPerSession per session. A prompt end that is a slot's
   // durable ancestor stays (that slot's next capture shares its chunk
   // files), as does a pinned or busy one; each is retried at the next
-  // publication. One retirement per hold of the mutex, as FitDiskMetadata.
-  // Advisory.
+  // publication. One retirement per hold of the mutex, its disk work after
+  // it, as FitDiskMetadata. Advisory.
   void SupersedePromptEnds(const DurableCapture* capture) noexcept {
     try {
       std::vector<std::pair<cache::CheckpointId, const char*>> victims;
@@ -1568,26 +1574,31 @@ struct ComponentTextCache::Impl {
         }
       }
       for (const auto& [id, reason] : victims) {
-        const std::lock_guard lock(mutex);
-        std::shared_ptr<const cache::DiskDescription> retired;
-        const auto result = catalog->Retire(id, &retired);
-        if (result == cache::DiskRetireResult::kBusy ||
-            result == cache::DiskRetireResult::kPinned)
-          continue;
-        std::erase(prompt_ends, id);
-        if (retired)
-          Logger::Info(
-              "cache",
-              std::string("schema=component-cache-v1 event=disk_evicted "
-                          "reason=") +
-                  reason + " checkpoint_id=" + std::to_string(id.value) +
-                  " tokens=" +
-                  std::to_string(retired->Manifest().tokens.size()) +
-                  " payload_bytes=" +
-                  std::to_string(PayloadBytes(retired->Manifest())) +
-                  (capture ? " for_tokens=" +
-                                 std::to_string(capture->manifest.tokens.size())
-                           : std::string()));
+        cache::DiskRetirement retirement;
+        {
+          const std::lock_guard lock(mutex);
+          std::shared_ptr<const cache::DiskDescription> retired;
+          const auto result = catalog->Retire(id, &retired, &retirement);
+          if (result == cache::DiskRetireResult::kBusy ||
+              result == cache::DiskRetireResult::kPinned)
+            continue;
+          std::erase(prompt_ends, id);
+          if (retired)
+            Logger::Info(
+                "cache",
+                std::string("schema=component-cache-v1 event=disk_evicted "
+                            "reason=") +
+                    reason + " checkpoint_id=" + std::to_string(id.value) +
+                    " tokens=" +
+                    std::to_string(retired->Manifest().tokens.size()) +
+                    " payload_bytes=" +
+                    std::to_string(PayloadBytes(retired->Manifest())) +
+                    (capture
+                         ? " for_tokens=" +
+                               std::to_string(capture->manifest.tokens.size())
+                         : std::string()));
+        }
+        retirement.Finish();
       }
     } catch (...) {
       // Retirement is advisory; a failed one leaves the checkpoint.
@@ -1704,10 +1715,16 @@ struct ComponentTextCache::Impl {
                                         "reason=") +
                                 error.what());
     }
-    const std::lock_guard lock(mutex);
     std::shared_ptr<const cache::DiskDescription> evicted;
-    if (!catalog->EvictOne(&evicted))
-      return false;
+    cache::DiskRetirement retirement;
+    {
+      const std::lock_guard lock(mutex);
+      if (!catalog->EvictOne(&evicted, &retirement))
+        return false;
+    }
+    // The victim left lookup under the mutex; its unlinks and syncs, which
+    // credit the room this publication waits for, run outside it.
+    retirement.Finish();
     if (evicted) {
       const auto& victim = evicted->Manifest();
       Logger::Info(

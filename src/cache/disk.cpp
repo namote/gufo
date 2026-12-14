@@ -613,7 +613,12 @@ struct DiskStore::Impl {
   std::chrono::steady_clock::time_point next_reclaim{};
   static constexpr std::chrono::seconds kReclaimRetryInterval{30};
   std::uint64_t next_epoch{1};
-  DiskRetireResult Retire(CheckpointId, std::uint64_t);
+  // Retirement's two halves, both under the I/O lock: Detach removes the
+  // entry from the index (short index lock, no I/O beyond pending
+  // recovery); FinishRetire does its unlinks and directory syncs.
+  DiskRetireResult Detach(CheckpointId, std::uint64_t epoch,
+                          DurableEntry& retired);
+  void FinishRetire(const DurableEntry& retired);
   mutable std::timed_mutex mutex;
   mutable std::mutex index_mutex;
   mutable std::mutex stats_mutex;
@@ -2027,9 +2032,10 @@ DiskReadPin DiskStore::Pin(CheckpointId id, std::uint64_t epoch) const {
     }
   return pin;
 }
-DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
+DiskRetireResult DiskStore::Impl::Detach(CheckpointId id, std::uint64_t epoch,
+                                         DurableEntry& retired) {
   RecoverIfPending();
-  std::unique_lock index_guard(index_mutex);
+  std::lock_guard index_guard(index_mutex);
   auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
     return e.manifest_->checkpoint == id;
   });
@@ -2037,54 +2043,69 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
     return DiskRetireResult::kMissing;
   if (it->pin_.use_count() > 1)
     return DiskRetireResult::kPinned;
-  // The retired files no other entry references, found in one pass over
-  // the remaining manifests (the batching of upstream #1448, applied to
-  // retirement): one Referenced() scan per file cost the retired files
-  // times every stored reference, seconds for a deep Flash-Next lineage.
-  // Entries change only under the I/O lock this holds. Collected before
-  // anything changes, so a failed allocation leaves the store as it was.
-  using Key = std::pair<bool, DiskFileId>;
-  std::vector<Key> files;
-  for (const auto& c : it->manifest_->components) {
-    for (const auto& p : c.chunks)
-      files.emplace_back(false, p.file);
-    for (auto p : {c.tail, c.private_state})
-      if (p)
-        files.emplace_back(true, p->file);
-  }
-  std::ranges::sort(files);
-  files.erase(std::ranges::unique(files).begin(), files.end());
-  std::vector<bool> shared(files.size());
   // Remove the index claim before attempting unlink: an I/O error can report
   // an uncertain outcome even when the directory entry has disappeared. Keep
   // dependencies untouched until the manifest-directory barrier succeeds.
-  auto retired = std::move(*it);
+  retired = std::move(*it);
   entries.erase(it);
-  index_guard.unlock();
+  return DiskRetireResult::kRetired;
+}
+void DiskStore::Impl::FinishRetire(const DurableEntry& retired) {
   try {
+    // Which of its chunk files a remaining entry still references. Startup
+    // (ValidateReferences) and every publication (ValidateCandidate) admit
+    // a chunk file in two entries only with the same compatibility,
+    // lineage, component, layout and first row, and never a private file
+    // in two: so only entries of the retired lineage can share a chunk,
+    // each at the same component and index. One indexed comparison per
+    // chunk of each such entry replaces a binary search over the retired
+    // files for every reference in the store, the likely bulk of the ~1 s
+    // retirements seen with ~340 checkpoints of one 490k-token
+    // conversation. Entries change only under the I/O lock this holds.
+    // Allocated before any unlink.
+    const auto& m = *retired.manifest_;
+    std::vector<std::vector<bool>> shared(m.components.size());
+    for (std::size_t c = 0; c < m.components.size(); ++c)
+      shared[c].resize(m.components[c].chunks.size());
+    for (const auto& entry : entries) {
+      const auto& other = *entry.manifest_;
+      if (other.lineage != m.lineage || other.compatibility != m.compatibility)
+        continue;
+      for (std::size_t c = 0; c < m.components.size(); ++c) {
+        const auto& mine = m.components[c];
+        for (const auto& theirs : other.components) {
+          if (theirs.descriptor.id != mine.descriptor.id)
+            continue;
+          const auto n = std::min(mine.chunks.size(), theirs.chunks.size());
+          for (std::size_t k = 0; k < n; ++k)
+            if (theirs.chunks[k].file == mine.chunks[k].file)
+              shared[c][k] = true;
+        }
+      }
+    }
+    // Dependencies stay until the manifest-directory barrier succeeds.
     Remove(manifests, DiskFileName(retired.file_));
     Sync(manifests);
-    const auto mark = [&](bool is_private, DiskFileId file) {
-      const auto found = std::ranges::lower_bound(files, Key{is_private, file});
-      if (found != files.end() && *found == Key{is_private, file})
-        shared[found - files.begin()] = true;
-    };
-    if (!files.empty())
-      for (const auto& entry : entries)
-        for (const auto& c : entry.manifest_->components) {
-          for (const auto& p : c.chunks)
-            mark(false, p.file);
-          for (auto p : {c.tail, c.private_state})
-            if (p)
-              mark(true, p->file);
+    // A directory this retirement removed nothing from needs no barrier: a
+    // superseded prompt end shares every chunk with its successor.
+    bool chunks_changed{}, private_changed{};
+    for (std::size_t c = 0; c < m.components.size(); ++c) {
+      const auto& component = m.components[c];
+      for (std::size_t k = 0; k < component.chunks.size(); ++k)
+        if (!shared[c][k]) {
+          Remove(chunks, DiskFileName(component.chunks[k].file));
+          chunks_changed = true;
         }
-    for (std::size_t i = 0; i < files.size(); ++i)
-      if (!shared[i])
-        Remove(files[i].first ? private_files : chunks,
-               DiskFileName(files[i].second));
-    Sync(chunks);
-    Sync(private_files);
-    return DiskRetireResult::kRetired;
+      for (const auto& p : {component.tail, component.private_state})
+        if (p) {
+          Remove(private_files, DiskFileName(p->file));
+          private_changed = true;
+        }
+    }
+    if (chunks_changed)
+      Sync(chunks);
+    if (private_changed)
+      Sync(private_files);
   } catch (...) {
     // Both checkpoint identities and freed payload capacity remain uncertain
     // until every deletion has crossed its directory durability barrier.
@@ -2093,16 +2114,71 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
     throw;
   }
 }
+namespace detail {
+// A deferred retirement: the detached entry and the I/O lock (released
+// last) its disk work runs under.
+struct DiskRetirementState {
+  std::unique_lock<std::timed_mutex> io;
+  DiskStore::Impl* store{};
+  DurableEntry retired;
+  void Finish() { store->FinishRetire(retired); }
+};
+}  // namespace detail
+DiskRetirement::DiskRetirement() noexcept = default;
+DiskRetirement::DiskRetirement(DiskRetirement&&) noexcept = default;
+DiskRetirement& DiskRetirement::operator=(DiskRetirement&& other) noexcept {
+  if (this != &other) {
+    try {
+      Finish();
+    } catch (...) {
+    }
+    state_ = std::move(other.state_);
+  }
+  return *this;
+}
+DiskRetirement::~DiskRetirement() {
+  try {
+    Finish();
+  } catch (...) {
+    // The store flagged recovery; its next mutation reclaims.
+  }
+}
+void DiskRetirement::Finish() {
+  if (!state_)
+    return;
+  // Released (entry, then I/O lock) whether or not the work succeeds.
+  const auto state = std::move(state_);
+  state->Finish();
+}
 
 bool DiskStore::Retire(CheckpointId id) {
   std::lock_guard guard(impl_->mutex);
-  return impl_->Retire(id, 0) == DiskRetireResult::kRetired;
+  DurableEntry retired;
+  if (impl_->Detach(id, 0, retired) != DiskRetireResult::kRetired)
+    return false;
+  impl_->FinishRetire(retired);
+  return true;
 }
-DiskRetireResult DiskStore::TryRetire(CheckpointId id, std::uint64_t epoch) {
+DiskRetireResult DiskStore::TryRetire(CheckpointId id, std::uint64_t epoch,
+                                      DiskRetirement* deferred) {
+  if (deferred)
+    deferred->Finish();
+  // Allocated before detaching, so a deferral cannot fail after it.
+  auto state = std::make_unique<detail::DiskRetirementState>();
   std::unique_lock guard(impl_->mutex, std::try_to_lock);
   if (!guard.owns_lock())
     return DiskRetireResult::kBusy;
-  return impl_->Retire(id, epoch);
+  const auto result = impl_->Detach(id, epoch, state->retired);
+  if (result != DiskRetireResult::kRetired)
+    return result;
+  if (!deferred) {
+    impl_->FinishRetire(state->retired);
+    return result;
+  }
+  state->store = impl_.get();
+  state->io = std::move(guard);
+  deferred->state_ = std::move(state);
+  return result;
 }
 void DiskStore::Invalidate(CheckpointId id, std::uint64_t epoch) {
   std::lock_guard guard(impl_->index_mutex);

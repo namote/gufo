@@ -24,7 +24,8 @@ using DiskEvictionVisitor =
 // catalog counts what the store and it hold per tracked checkpoint
 // (MetadataBytes). Once that exceeds `metadata_allowance_bytes`
 // (OverMetadataAllowance), the owner retires least recently used
-// checkpoints with EvictOne, one per hold of its own lock, while
+// checkpoints with EvictOne, one per hold of its own lock (the disk work
+// deferred past it), while
 // AboveMetadataTarget (an eighth below the allowance), at most
 // kMetadataEvictions per publication; Track itself never retires, so no
 // unlink or directory sync runs inside it. SIZE_MAX (the default) is no
@@ -46,13 +47,20 @@ public:
   // Evict oldest unpinned entry. Busy writers cause an immediate false result;
   // capacity is credited only after DiskStore's durable retirement succeeds.
   // `evicted`, when given, receives the retired entry's description.
-  bool EvictOne(std::shared_ptr<const DiskDescription>* evicted = nullptr);
+  // With `deferred`, the victim leaves the catalog, index and store lookup
+  // here and its unlinks and syncs wait in `*deferred` (DiskRetirement),
+  // for the owner to finish after releasing its lock: lookups and captures
+  // serialized by that lock never wait for retirement I/O.
+  bool EvictOne(std::shared_ptr<const DiskDescription>* evicted = nullptr,
+                DiskRetirement* deferred = nullptr);
   // Retires checkpoint `id` as EvictOne retires its victim: kRetired once
-  // the store retired it durably, kMissing when the catalog no longer holds
-  // it (it leaves lookup either way), kPinned or kBusy when it stays.
+  // the store retired it durably (or detached it, with `deferred`),
+  // kMissing when the catalog no longer holds it (it leaves lookup either
+  // way), kPinned or kBusy when it stays.
   DiskRetireResult Retire(
       CheckpointId id,
-      std::shared_ptr<const DiskDescription>* retired = nullptr);
+      std::shared_ptr<const DiskDescription>* retired = nullptr,
+      DiskRetirement* deferred = nullptr);
   // Reverse dependency quarantine is immediate, with no I/O-lock wait. Retire
   // quarantined manifests at a later idle boundary after reader pins settle.
   void Invalidate(bool private_file, DiskFileId);

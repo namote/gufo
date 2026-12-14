@@ -213,14 +213,15 @@ void DiskCatalog::Touch(CheckpointId id) {
   it->second.used = used;
   impl_->lru.insert(std::move(node));
 }
-bool DiskCatalog::EvictOne(std::shared_ptr<const DiskDescription>* evicted) {
+bool DiskCatalog::EvictOne(std::shared_ptr<const DiskDescription>* evicted,
+                           DiskRetirement* deferred) {
   Reconcile();
   for (auto it = impl_->lru.begin(); it != impl_->lru.end();) {
     auto record = impl_->records.find(it->second);
     ++it;
     const auto& description = *record->second.description;
     auto result = impl_->store->TryRetire(description.Manifest().checkpoint,
-                                          description.Epoch());
+                                          description.Epoch(), deferred);
     if (result == DiskRetireResult::kBusy)
       return false;
     if (result == DiskRetireResult::kPinned)
@@ -237,13 +238,14 @@ bool DiskCatalog::EvictOne(std::shared_ptr<const DiskDescription>* evicted) {
   return false;
 }
 DiskRetireResult DiskCatalog::Retire(
-    CheckpointId id, std::shared_ptr<const DiskDescription>* retired) {
+    CheckpointId id, std::shared_ptr<const DiskDescription>* retired,
+    DiskRetirement* deferred) {
   auto record = impl_->records.find(id.value);
   if (record == impl_->records.end())
     return DiskRetireResult::kMissing;
   const auto& description = *record->second.description;
   const auto result = impl_->store->TryRetire(description.Manifest().checkpoint,
-                                              description.Epoch());
+                                              description.Epoch(), deferred);
   if (result == DiskRetireResult::kBusy || result == DiskRetireResult::kPinned)
     return result;
   impl_->index->RemoveDurable(description);
