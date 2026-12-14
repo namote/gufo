@@ -33,20 +33,21 @@ using MtpBatchController =
 using MtpPricing = MtpLengthController::Pricing;
 using MtpCycleKind = core::speculative::WidthPolicy::CycleKind;
 
-/// How an unplanned draft cycle prices its widths. Greedy output does not
-/// depend on the width, and an unseeded sampled request has nothing to
-/// replay, so both price at the requests decoding now with this server's
-/// measured cycle costs. A seeded sampled request replays the same widths:
-/// it prices from the static table alone at the configured session count, so
-/// its widths depend only on committed acceptance history. A planned batch
-/// keeps its plan's row.
+/// How an unplanned draft cycle prices its widths. An unseeded request
+/// prices with this server's measured cycle costs. A seed asks for a
+/// reproducible run, draft statistics and restored snapshots included, so a
+/// seeded request prices from the static table alone: its widths depend
+/// only on committed acceptance history. Greedy output does not depend on
+/// the width, so greedy cycles price at the requests decoding now; a seeded
+/// sampled request also keeps the configured session count, so it replays
+/// the same widths (and draws) in any batch. A planned batch keeps its
+/// plan's row.
 [[nodiscard]] inline MtpPricing MtpCyclePricing(
     bool sampled, bool seeded, bool planned_batch, std::uint32_t occupancy,
     const MtpCycleCosts& measured) noexcept {
-  const bool replay = sampled && seeded;
-  return {.concurrency = replay || planned_batch ? 0 : occupancy,
+  return {.concurrency = (sampled && seeded) || planned_batch ? 0 : occupancy,
           .kind = sampled ? MtpCycleKind::kSampled : MtpCycleKind::kGreedy,
-          .measured = replay ? nullptr : &measured};
+          .measured = seeded ? nullptr : &measured};
 }
 
 /// One request's part of a finished decode cycle, as the cycle cost model

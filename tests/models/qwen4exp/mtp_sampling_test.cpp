@@ -189,9 +189,10 @@ void CheckOccupancyOverride() {
 }
 
 void CheckPolicyConcurrency() {
-  // Greedy and unseeded sampled cycles price at the live occupancy with the
-  // measured costs; seeded sampled cycles keep the configured row and read
-  // no timings; planned batches keep the configured row.
+  // Unseeded cycles price with the measured costs, seeded ones never read
+  // timings. Greedy and unseeded sampled cycles price at the live
+  // occupancy; seeded sampled cycles and planned batches keep the
+  // configured row.
   const qfn::MtpCycleCosts timings(kCosts);
   const auto pricing = [&](bool sampled, bool seeded, bool planned,
                            std::uint32_t occupancy) {
@@ -199,7 +200,8 @@ void CheckPolicyConcurrency() {
   };
   Require(pricing(false, false, false, 1).concurrency == 1 &&
               pricing(false, true, false, 3).concurrency == 3 &&
-              pricing(false, true, false, 3).measured == &timings &&
+              pricing(false, false, false, 3).measured == &timings &&
+              pricing(false, true, false, 3).measured == nullptr &&
               pricing(false, true, false, 3).kind == Kind::kGreedy,
           "an unplanned greedy cycle did not price at its occupancy");
   Require(pricing(true, false, false, 1).concurrency == 1 &&
