@@ -977,6 +977,7 @@ const std::uint32_t* DeviceTokenSet::Get(
   if (set == source_ && vocab_size == vocab_size_)
     return words_;
   // The previous copy may still be read by queued work.
+  ++synchronizations_;
   HIP_CHECK(hipStreamSynchronize(stream));
   if (words_ != nullptr) {
     HIP_CHECK(hipFree(words_));
@@ -990,6 +991,7 @@ const std::uint32_t* DeviceTokenSet::Get(
   HIP_CHECK(hipMalloc(&words_, bytes));
   HIP_CHECK(hipMemcpyAsync(words_, words.data(), bytes, hipMemcpyHostToDevice,
                            stream));
+  ++synchronizations_;
   HIP_CHECK(hipStreamSynchronize(stream));
   source_ = set;
   vocab_size_ = vocab_size;
@@ -1029,6 +1031,7 @@ DeviceLogitBias::Rows DeviceLogitBias::Get(
   if (bias == source_ && vocab_size == vocab_size_)
     return {reasoning_, answer_};
   // The previous rows may still be read by queued work.
+  ++synchronizations_;
   HIP_CHECK(hipStreamSynchronize(stream));
   source_.reset();
   reasoning_ = nullptr;
@@ -1051,6 +1054,7 @@ DeviceLogitBias::Rows DeviceLogitBias::Get(
     HIP_CHECK(hipMemcpyAsync(*buffer, staging_.data(),
                              vocab_size * sizeof(float), hipMemcpyHostToDevice,
                              stream));
+    ++synchronizations_;
     HIP_CHECK(hipStreamSynchronize(stream));
     return *buffer;
   };

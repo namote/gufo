@@ -238,6 +238,11 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
   if (settings.han_bias() == 0 && !settings.logit_bias_active())
     return true;
   const auto vocab = config().vocab_size;
+  // A new token set or bias upload waits for the stream inside Get.
+  const auto waits = [&] {
+    return han_tokens_.Synchronizations() + logit_bias_.Synchronizations();
+  };
+  const auto before = waits();
   try {
     if (settings.han_bias() != 0)
       rows->han_tokens = han_tokens_.Get(settings.han_tokens, vocab, stream_);
@@ -245,9 +250,11 @@ bool Executor::SetHanRows(const sampling::SamplerState& sampler,
       rows->logit_bias[row] =
           logit_bias_.Row(settings.logit_bias, row_bias[row], vocab, stream_);
   } catch (const std::exception& exception) {
+    CountSyncs(waits() - before);
     AssignError(error_msg, exception.what());
     return false;
   }
+  CountSyncs(waits() - before);
   return true;
 }
 
@@ -330,23 +337,82 @@ bool Executor::Readback::Rows(const float* device, std::uint32_t rows,
 bool Executor::Readback::Argmax(const float* logits, std::uint32_t rows,
                                 ArgmaxCandidate* out, std::string* error) {
   const auto vocab = e_.config().vocab_size;
-  if (rows == 0 || rows > kVerificationArgmaxRows || e_.s_.mtp_ids == nullptr) {
+  if (rows == 0 || e_.s_.mtp_ids == nullptr) {
     AssignError(error, "invalid greedy MTP verification request");
     return false;
   }
-  if (!Reserve(rows, 0, 0, 0, error))
+  // The predictions buffer holds kVerificationArgmaxRows rows; wider spans
+  // take one launch per filled buffer.
+  for (std::uint32_t first = 0; first < rows;
+       first += kVerificationArgmaxRows) {
+    const auto count = std::min(
+        static_cast<std::uint32_t>(kVerificationArgmaxRows), rows - first);
+    const float* tile = logits + std::size_t{first} * vocab;
+    if (!Reserve(count, 0, 0, 0, error))
+      return false;
+    queued_ = true;
+    gufo::hip::LaunchBatchedGPUArgmax(
+        tile, e_.s_.mtp_ids, count, e_.config().GenerationVocabSize(),
+        {reinterpret_cast<float*>(e_.s_.mtp_scratch_ids),
+         MtpCandidateWorkspaceSize(vocab)},
+        e_.stream_, vocab);
+    GatherArgmaxCandidates(tile, e_.s_.mtp_ids, argmax_ + argmax_rows_, count,
+                           vocab, e_.stream_);
+    copies_.push_back({e_.verification_argmax_host_ + argmax_rows_, out + first,
+                       std::size_t{count} * sizeof(ArgmaxCandidate)});
+    argmax_rows_ += count;
+  }
+  return true;
+}
+
+bool Executor::Readback::GreedyRows(const float* logits,
+                                    const sampling::SamplerState& sampler,
+                                    std::span<const std::int32_t> drafts,
+                                    ArgmaxCandidate* out, std::string* error) {
+  const auto rows = drafts.size();
+  if (!sampler.config().penalties_enabled())
+    return Argmax(logits, static_cast<std::uint32_t>(rows), out, error);
+  if (rows <= kTileDrafts)
+    return Greedy(logits, sampler, drafts, out, error);
+  // Penalties verify one tile at a time, each with the penalty history of
+  // the drafts before it.
+  auto tentative = sampler.WithoutConstraint();
+  const std::size_t vocab = e_.config().vocab_size;
+  for (std::size_t first = 0; first < rows; first += kTileDrafts) {
+    const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
+    if (!Greedy(logits + first * vocab, tentative, drafts.subspan(first, count),
+                out + first, error))
+      return false;
+    for (std::size_t i = first; i < first + count; ++i)
+      tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
+  }
+  return true;
+}
+
+bool Executor::Readback::SampledRows(
+    const float* logits, const sampling::SamplerState& sampler,
+    std::span<const std::int32_t> drafts,
+    std::span<std::span<const sampling::LogitCandidate>> output,
+    std::size_t kept, std::string* error) {
+  const auto rows = output.size();
+  if (rows <= kTileDrafts)
+    return Sampled(logits, sampler, drafts, output, kept, error);
+  if (drafts.size() != rows || !CanCompactWideVerification(sampler, rows)) {
+    AssignError(error, "invalid compact MTP verification request");
     return false;
-  queued_ = true;
-  gufo::hip::LaunchBatchedGPUArgmax(
-      logits, e_.s_.mtp_ids, rows, e_.config().GenerationVocabSize(),
-      {reinterpret_cast<float*>(e_.s_.mtp_scratch_ids),
-       MtpCandidateWorkspaceSize(vocab)},
-      e_.stream_, vocab);
-  GatherArgmaxCandidates(logits, e_.s_.mtp_ids, argmax_ + argmax_rows_, rows,
-                         vocab, e_.stream_);
-  copies_.push_back({e_.verification_argmax_host_ + argmax_rows_, out,
-                     std::size_t{rows} * sizeof(ArgmaxCandidate)});
-  argmax_rows_ += rows;
+  }
+  // One penalty tile at a time, each with the history of the drafts before.
+  auto tentative = sampler.WithoutConstraint();
+  const std::size_t vocab = e_.config().vocab_size;
+  for (std::size_t first = 0; first < rows; first += kTileDrafts) {
+    const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
+    if (!Sampled(logits + first * vocab, tentative,
+                 drafts.subspan(first, count), output.subspan(first, count),
+                 kept + first, error))
+      return false;
+    for (std::size_t i = first; i < first + count; ++i)
+      tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
+  }
   return true;
 }
 
@@ -488,34 +554,15 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     std::string* error_msg) {
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   const auto rows = predictions.size();
-  const float* logits = VerificationLogits();
-  Readback reads(*this);
-  if (rows > kTileDrafts &&
-      rows < std::max(options_.max_speculative, wide_rows_) &&
-      drafts.size() == rows) {
-    // Plain rows take one argmax launch; penalties verify one tile at a
-    // time, each with the penalty history of the drafts before it.
-    if (!sampler.config().penalties_enabled())
-      return reads.Argmax(logits, static_cast<std::uint32_t>(rows),
-                          predictions.data(), error_msg) &&
-             reads.Flush(error_msg);
-    auto tentative = sampler.WithoutConstraint();
-    for (std::size_t first = 0; first < rows; first += kTileDrafts) {
-      const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
-      if (!reads.Greedy(logits + first * config().vocab_size, tentative,
-                        drafts.subspan(first, count),
-                        predictions.data() + first, error_msg))
-        return false;
-      for (std::size_t i = first; i < first + count; ++i)
-        tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
-    }
-    return reads.Flush(error_msg);
-  }
-  if (drafts.size() != rows) {
+  if (drafts.size() != rows ||
+      (rows > kTileDrafts &&
+       rows >= std::max(options_.max_speculative, wide_rows_))) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
   }
-  return reads.Greedy(logits, sampler, drafts, predictions.data(), error_msg) &&
+  Readback reads(*this);
+  return reads.GreedyRows(VerificationLogits(), sampler, drafts,
+                          predictions.data(), error_msg) &&
          reads.Flush(error_msg);
 }
 
@@ -547,27 +594,14 @@ bool Executor::SampledMtpCandidates(
     std::string* error_msg) {
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   const auto rows = output.size();
-  Readback reads(*this);
   if (rows > kTileDrafts &&
-      rows < std::max(options_.max_speculative, wide_rows_) &&
-      drafts.size() == rows && CanCompactWideVerification(sampler, rows)) {
-    // Verify one penalty tile at a time, each with the penalty history of
-    // the drafts before it.
-    const float* logits = VerificationLogits();
-    auto tentative = sampler.WithoutConstraint();
-    for (std::size_t first = 0; first < rows; first += kTileDrafts) {
-      const auto count = std::min<std::size_t>(kTileDrafts, rows - first);
-      if (!reads.Sampled(logits + first * config().vocab_size, tentative,
-                         drafts.subspan(first, count),
-                         output.subspan(first, count), first, error_msg))
-        return false;
-      for (std::size_t i = first; i < first + count; ++i)
-        tentative.Accept(static_cast<sampling::TokenId>(drafts[i]));
-    }
-    return reads.Flush(error_msg);
+      rows >= std::max(options_.max_speculative, wide_rows_)) {
+    AssignError(error_msg, "invalid compact MTP verification request");
+    return false;
   }
-  return reads.Sampled(VerificationLogits(), sampler, drafts, output, 0,
-                       error_msg) &&
+  Readback reads(*this);
+  return reads.SampledRows(VerificationLogits(), sampler, drafts, output, 0,
+                           error_msg) &&
          reads.Flush(error_msg);
 }
 
@@ -575,7 +609,9 @@ bool Executor::ReadBatch(std::span<const BatchReadback> items,
                          std::string* error_msg) {
   DiagnosticPhase diagnostic(*this, DiagnosticStage::kResolve);
   const std::size_t vocab = config().vocab_size;
-  const auto limit = std::max(options_.max_logit_rows, wide_rows_);
+  const auto limit =
+      std::max(options_.max_logit_rows,
+               wide_lease_.owner ? wide_lease_.rows.count : wide_rows_);
   for (const auto& item : items) {
     const auto rows = item.logits
                           ? item.rows
@@ -618,12 +654,6 @@ bool Executor::ReadBatch(std::span<const BatchReadback> items,
   std::vector<ArgmaxCandidate> spanned;
   const bool merged = low < high && high - low <= kVerificationArgmaxRows;
   if (merged) {
-    for (const auto& item : items)
-      if (plain(item) && (item.drafts.size() > kTileDrafts ||
-                          item.drafts.size() > options_.max_logit_rows)) {
-        AssignError(error_msg, "invalid greedy MTP verification request");
-        return false;
-      }
     spanned.resize(high - low);
     if (!reads.Argmax(batch_logits_ + std::size_t{low} * vocab, high - low,
                       spanned.data(), error_msg))
@@ -634,12 +664,12 @@ bool Executor::ReadBatch(std::span<const BatchReadback> items,
     if (item.logits || (merged && plain(item)))
       continue;
     if (!item.greedy.empty()) {
-      if (!reads.Greedy(logits_of(item), *item.sampler, item.drafts,
-                        item.greedy.data(), error_msg))
+      if (!reads.GreedyRows(logits_of(item), *item.sampler, item.drafts,
+                            item.greedy.data(), error_msg))
         return false;
     } else {
-      if (!reads.Sampled(logits_of(item), *item.sampler, item.drafts,
-                         item.sampled, kept, error_msg))
+      if (!reads.SampledRows(logits_of(item), *item.sampler, item.drafts,
+                             item.sampled, kept, error_msg))
         return false;
       kept += item.sampled.size();
     }

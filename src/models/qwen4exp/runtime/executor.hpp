@@ -1404,9 +1404,10 @@ private:
   /// MtpCycleDiagnostics::host_syncs of the active cycle.
   mutable std::uint64_t diagnostic_syncs_{0};
   /// Counts one host wait for the stream in an active diagnostic cycle.
-  void CountSync() const noexcept {
+  void CountSync() const noexcept { CountSyncs(1); }
+  void CountSyncs(std::uint64_t waits) const noexcept {
     if (diagnostics_active_)
-      ++diagnostic_syncs_;
+      diagnostic_syncs_ += waits;
   }
   bool DiagnosticCount(const std::uint32_t* device, std::uint64_t* total,
                        std::string* error_msg) const;

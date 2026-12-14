@@ -1594,8 +1594,12 @@ bool Executor::MtpGreedyChain(std::span<const MtpHeadItem> heads,
       if (!CheckMtpBodies(body.items, error))
         return false;
       auto* controls = chain_controls_ + d * n;
-      // The host advances each session's draft position now; a failed pass
-      // fails the whole chain (its sessions' epochs already moved).
+      // The host advances each session's draft position now, before the
+      // drain. Every queued write began with AppendReceipt::BeginWrite,
+      // which moved that session's mutation epoch, so on any later failure
+      // (a pass, the drain, a token check) RunIsolatedBatch fails and
+      // invalidates exactly those sessions; a session none of whose writes
+      // began keeps its epoch and is retried alone.
       if (!BeginMtpCohort(body, controls, false, error) ||
           !QueueMtpCohort(body, base, false, base.mtp_token, controls, error))
         return false;

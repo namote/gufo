@@ -3133,7 +3133,8 @@ Session::ProposalWork::ProposeBatch(
                         pending[i].chain.size() < pending[i].width);
     }
   }
-  // Token-only greedy drafts of one width need nothing from the host
+  // Token-only greedy drafts of one width and one body cohort (equal
+  // HasBodyTerms, as SubmitMtpBatch would pack them) need nothing from the host
   // between depths: the next body reads the previous head's argmax on the
   // device (Executor::MtpGreedyChain), and the stop, copy and width checks
   // below replay on the host after the chain exactly as between depths.
@@ -3147,9 +3148,12 @@ Session::ProposalWork::ProposeBatch(
     if (requests[i].session->session_->Cancelled() || !p.speculative ||
         p.chain.size() >= p.width)
       continue;
-    device_chain =
-        device_chain && !p.sampled && !p.scaled_greedy && p.chain.size() == 1 &&
-        (chain_lanes.empty() || p.width == pending[chain_lanes.front()].width);
+    device_chain = device_chain && !p.sampled && !p.scaled_greedy &&
+                   p.chain.size() == 1 &&
+                   (chain_lanes.empty() ||
+                    (p.width == pending[chain_lanes.front()].width &&
+                     requests[i].session->session_->HasBodyTerms() ==
+                         chain_heads.front().session->HasBodyTerms()));
     chain_heads.push_back(
         {requests[i].session->session_.get(),
          {.token = &p.draft, .draft_subset = p.draft_subset}});
@@ -3279,7 +3283,8 @@ namespace {
 // telemetry log (GUFO_DISPATCH_TELEMETRY): host synchronizations, chosen
 // width, occupancy and the draft, verify and resolve times. Off, a cycle
 // pays one cached flag check. On, the cycle also waits for the stream at
-// its start and end.
+// its start and end, and the executor skips its HIP graphs while the cycle
+// is measured: times are attribution, not production speed.
 class CycleTelemetry {
 public:
   explicit CycleTelemetry(rocm::Executor& exec)
@@ -3410,13 +3415,30 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         r.outcome->error = e.what();
       }
     }
-    if (!reads.empty()) {
-      std::string read_error;
-      if (!exec.ReadBatch(reads, &read_error))
-        for (const auto i : readers)
-          requests[i].outcome->error =
-              read_error.empty() ? "verification readback failed" : read_error;
-    }
+    // A failed shared readback is retried lane by lane, so only the lanes
+    // whose own readback fails (or throws) fail. A retry rewrites a lane's
+    // outputs whole; a lane failing alone keeps its own error.
+    const auto read = [&](std::span<const rocm::BatchReadback> lanes,
+                          std::string* read_error) {
+      try {
+        return exec.ReadBatch(lanes, read_error);
+      } catch (const std::exception& e) {
+        *read_error = e.what();
+        return false;
+      }
+    };
+    std::string read_error;
+    if (!reads.empty() && !read(reads, &read_error))
+      for (std::size_t j = 0; j < reads.size(); ++j) {
+        std::string lane_error = read_error;
+        if (reads.size() > 1) {
+          lane_error.clear();
+          if (read(std::span(&reads[j], 1), &lane_error))
+            continue;
+        }
+        requests[readers[j]].outcome->error =
+            lane_error.empty() ? "verification readback failed" : lane_error;
+      }
     std::vector<std::size_t> keeps(requests.size());
     auto failure = [&](std::size_t i, std::exception_ptr err) {
       try {

@@ -172,9 +172,9 @@ void MtpExecutorCatchUp(bool batched, int q_bits) {
   Require(equal, "MTP cache state after catch-up and continuation");
 }
 
-void MtpGreedyChain(bool fold) {
+void MtpGreedyChain(bool fold, bool cancel) {
   BeginCase(std::string("executor greedy draft chain") +
-            (fold ? " with catch-up" : ""));
+            (fold ? " with catch-up" : "") + (cancel ? " cancelled lane" : ""));
   MtpExecutorFixture f;
   auto& exec = *f.exec;
   using Access = gpu::ExecutorTestAccess;
@@ -225,7 +225,11 @@ void MtpGreedyChain(bool fold) {
     if (d + 1 < kDepth)
       Require(exec.SubmitMtpBatch(bodies, &error), error);
   }
-  // The device chain, with its single host wait.
+  // The device chain, with its single host wait. A lane cancelled before
+  // it drafts nothing and leaves its tokens; its peers draft as before.
+  constexpr unsigned kCancelled = kSessions - 1;
+  if (cancel)
+    chain[kCancelled]->SetCancellationCheck([] { return true; });
   std::array<std::int32_t, kSessions> unused{};
   std::array<gpu::Executor::MtpHeadItem, kSessions> heads;
   for (unsigned i = 0; i < kSessions; ++i)
@@ -244,9 +248,11 @@ void MtpGreedyChain(bool fold) {
   Require(diagnostic.host_syncs == 1,
           "greedy draft chain waited for the stream " +
               std::to_string(diagnostic.host_syncs) + " times");
+  for (unsigned d = 0; cancel && d < kDepth; ++d)
+    expected[d * kSessions + kCancelled] = -1;
   Require(actual == expected, "greedy draft chain tokens differ from rounds");
   bool equal = true;
-  for (unsigned i = 0; i < kSessions; ++i) {
+  for (unsigned i = 0; i < (cancel ? kCancelled : kSessions); ++i) {
     const auto a = Access::ReadState(*rounds[i], f.config);
     const auto b = Access::ReadState(*chain[i], f.config);
     const auto stage = "greedy chain session=" + std::to_string(i);
@@ -263,6 +269,143 @@ void MtpGreedyChain(bool fold) {
             equal;
   }
   Require(equal, "greedy draft chain MTP state differs from rounds");
+}
+
+void BatchReadbackLanes() {
+  BeginCase("executor batched verification readback");
+  // Sixteen verified rows per lane and sixteen staged host rows, so two
+  // ten-row host lanes and the sampled lanes below each fill a buffer.
+  MtpExecutorFixture f(16, 128, 6, false, 0, 128, 16);
+  auto& exec = *f.exec;
+  using Access = gpu::ExecutorTestAccess;
+  namespace sm = gufo::sampling;
+  const std::size_t vocab = f.config.vocab_size;
+  enum class Kind { kPlain, kPenalized, kSampled, kRows };
+  struct Lane {
+    Kind kind;
+    std::uint32_t row, drafts;
+  };
+  // Tiled lanes draft more than kTileDrafts (7) rows.
+  const std::array<Lane, 7> lanes{{{Kind::kPlain, 0, 3},
+                                   {Kind::kPenalized, 3, 10},
+                                   {Kind::kSampled, 13, 3},
+                                   {Kind::kRows, 16, 10},
+                                   {Kind::kPlain, 26, 9},
+                                   {Kind::kSampled, 35, 10},
+                                   {Kind::kRows, 45, 10}}};
+  const std::uint32_t rows = 55;
+  std::mt19937 rng(77);
+  std::vector<float> logits(rows * vocab);
+  for (auto& value : logits)
+    value = static_cast<float>(static_cast<int>(rng() % 4001) - 2000) * 0.004F;
+  // Room for one sampled tile and a little more: the sampled lanes flush.
+  Access::BatchLogits(exec, logits, 16, 7 * q::kMtpCandidates + 128);
+  const std::vector<sm::TokenId> history{5, 9, 5, 17};
+  std::vector<sm::SamplerState> samplers;
+  std::vector<std::vector<std::int32_t>> drafts;
+  for (const auto& lane : lanes) {
+    sm::SamplingConfig config;
+    config.repeat_penalty = 1.0F;
+    config.frequency_penalty = config.presence_penalty = 0.0F;
+    if (lane.kind == Kind::kPenalized) {
+      config.repeat_penalty = 1.3F;
+      config.presence_penalty = 0.5F;
+      config.repeat_last_n = 8;
+    }
+    if (lane.kind == Kind::kSampled) {
+      config.temperature = 0.8F;
+      config.top_k = 20;
+      config.presence_penalty = 0.3F;
+      config.seed = 3;
+    }
+    samplers.emplace_back(config, history);
+    auto& d = drafts.emplace_back(lane.drafts);
+    for (std::uint32_t i = 0; i < lane.drafts; ++i)
+      d[i] = static_cast<std::int32_t>((lane.row * 31 + i * 37 + 5) % 256);
+  }
+  // Each lane alone, as ResolveDecode reads it.
+  std::string error;
+  std::vector<std::vector<gufo::hip::ArgmaxCandidate>> greedy(lanes.size());
+  std::vector<std::vector<std::vector<sm::LogitCandidate>>> sampled(
+      lanes.size());
+  std::vector<std::vector<float>> host(lanes.size());
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const auto& lane = lanes[i];
+    const auto n = lane.drafts;
+    if (lane.kind == Kind::kRows) {
+      host[i].resize(n * vocab);
+      Require(exec.SelectBatchLogits(lane.row, n, host[i].data(), &error),
+              error);
+      continue;
+    }
+    Require(exec.SelectBatchLogits(lane.row, n, nullptr, &error), error);
+    if (lane.kind == Kind::kSampled) {
+      std::vector<std::span<const sm::LogitCandidate>> views(n);
+      Require(exec.SampledMtpCandidates(views, samplers[i], drafts[i], &error),
+              error);
+      for (const auto view : views)
+        sampled[i].emplace_back(view.begin(), view.end());
+    } else {
+      greedy[i].resize(n);
+      Require(
+          exec.GreedyMtpPredictions(greedy[i], samplers[i], drafts[i], &error),
+          error);
+    }
+  }
+  // All lanes in one ReadBatch.
+  std::vector<std::vector<gufo::hip::ArgmaxCandidate>> batch_greedy(
+      lanes.size());
+  std::vector<std::vector<std::span<const sm::LogitCandidate>>> batch_sampled(
+      lanes.size());
+  std::vector<std::vector<float>> batch_host(lanes.size());
+  std::vector<gpu::BatchReadback> reads;
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const auto& lane = lanes[i];
+    gpu::BatchReadback read{.row = lane.row};
+    if (lane.kind == Kind::kRows) {
+      batch_host[i].resize(lane.drafts * vocab);
+      read.logits = batch_host[i].data();
+      read.rows = lane.drafts;
+    } else {
+      read.sampler = &samplers[i];
+      read.drafts = drafts[i];
+      if (lane.kind == Kind::kSampled) {
+        batch_sampled[i].resize(lane.drafts);
+        read.sampled = batch_sampled[i];
+      } else {
+        batch_greedy[i].resize(lane.drafts);
+        read.greedy = batch_greedy[i];
+      }
+    }
+    reads.push_back(read);
+  }
+  Require(exec.BeginMtpCycleDiagnostics(&error, false), error);
+  Require(exec.ReadBatch(reads, &error), error);
+  gpu::Executor::MtpCycleDiagnostics diagnostic;
+  Require(exec.EndMtpCycleDiagnostics(0, 0, &diagnostic, &error), error);
+  // Full buffers flush early, so more than one wait, but fewer than lanes.
+  std::cout << "batched readback host_syncs=" << diagnostic.host_syncs << '\n';
+  Require(diagnostic.host_syncs > 1 && diagnostic.host_syncs < lanes.size(),
+          "batched readback did not fill and flush its buffers");
+  const auto same = [](const auto& a, const auto& b) {
+    return a.size() == b.size() &&
+           (a.empty() ||
+            std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+  };
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const auto where = "lane " + std::to_string(i);
+    Require(same(greedy[i], batch_greedy[i]),
+            "batched greedy predictions differ at " + where);
+    Require(same(host[i], batch_host[i]),
+            "batched host rows differ at " + where);
+    Require(sampled[i].size() == batch_sampled[i].size(),
+            "batched candidate rows differ at " + where);
+    for (std::size_t r = 0; r < sampled[i].size(); ++r)
+      Require(same(sampled[i][r],
+                   std::vector<sm::LogitCandidate>(batch_sampled[i][r].begin(),
+                                                   batch_sampled[i][r].end())),
+              "batched candidates differ at " + where);
+  }
 }
 
 void MtpKvGroup() {

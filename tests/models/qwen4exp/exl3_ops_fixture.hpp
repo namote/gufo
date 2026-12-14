@@ -235,6 +235,25 @@ struct ExecutorTestAccess {
       throw std::runtime_error("recurrent chain: " + error);
     return RawGdnState(session, c);
   }
+  /// Stands in for a completed decode batch: `logits` (vocab floats per
+  /// row) as its output rows, verified rows up to `wide_rows`, and the
+  /// compact candidate buffer cut to `candidates` so readbacks fill it.
+  static void BatchLogits(Executor& exec, std::span<const float> logits,
+                          std::uint32_t wide_rows, std::size_t candidates) {
+    std::string error;
+    if (!exec.AllocateBatch(&error))
+      throw std::runtime_error(error);
+    const auto rows = logits.size() / exec.config().vocab_size;
+    if (rows > std::size_t{kBatchSessions} *
+                   std::min(kDecodeRows, exec.options_.max_logit_rows))
+      throw std::runtime_error("batch logits exceed the decode batch");
+    Hip(hipMemcpy(exec.batch_logits_, logits.data(), logits.size_bytes(),
+                  hipMemcpyHostToDevice));
+    exec.batch_rows_ = static_cast<std::uint32_t>(rows);
+    exec.wide_rows_ = wide_rows;
+    exec.verification_candidate_capacity_ =
+        std::min(exec.verification_candidate_capacity_, candidates);
+  }
   static State ReadState(const Session& session, const Config& config) {
     const auto& m = session.mtp_;
     return {Read<std::uint16_t>(
@@ -975,8 +994,11 @@ inline void SameBits(const std::vector<T>& a, const std::vector<T>& b,
 /// separate projections, as c03 (Q 6 bits, K/V 8).
 void MtpExecutorCatchUp(bool batched, int q_bits = 7);
 /// Executor::MtpGreedyChain against per-depth MtpHeads and SubmitMtpBatch,
-/// with the catch-up folded into the chain when `fold`.
-void MtpGreedyChain(bool fold);
+/// with the catch-up folded into the chain when `fold`, and one lane
+/// cancelled before the chain when `cancel`.
+void MtpGreedyChain(bool fold, bool cancel = false);
+/// Executor::ReadBatch over mixed lanes against each lane read alone.
+void BatchReadbackLanes();
 void WideVerification();
 void WideVerificationCancel(bool kvarn);
 void WideDecodeAllocations();

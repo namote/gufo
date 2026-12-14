@@ -83,11 +83,16 @@ public:
   [[nodiscard]] const std::uint32_t* Get(
       const std::shared_ptr<const sampling::TokenSet>& set,
       std::size_t vocab_size, hipStream_t stream);
+  /// Host waits for `stream` made by Get so far (callers' sync counts).
+  [[nodiscard]] std::uint64_t Synchronizations() const noexcept {
+    return synchronizations_;
+  }
 
 private:
   std::shared_ptr<const sampling::TokenSet> source_;
   std::uint32_t* words_{nullptr};
   std::size_t vocab_size_{0};
+  std::uint64_t synchronizations_{0};
 };
 
 /// A device copy of a host LogitBias: one row of `vocab_size` floats per
@@ -124,6 +129,10 @@ public:
     return Row(sampler.config().logit_bias, sampler.logit_bias(), vocab_size,
                stream);
   }
+  /// Host waits for `stream` made by Get so far (callers' sync counts).
+  [[nodiscard]] std::uint64_t Synchronizations() const noexcept {
+    return synchronizations_;
+  }
 
 private:
   void Release() noexcept;
@@ -136,6 +145,7 @@ private:
   const float* answer_{nullptr};
   std::size_t vocab_size_{0};
   std::vector<float> staging_;
+  std::uint64_t synchronizations_{0};
 };
 
 /// Adds bias[t] to logits[t] for every token of one row of `vocab_size`

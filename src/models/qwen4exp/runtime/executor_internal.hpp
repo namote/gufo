@@ -122,7 +122,7 @@ public:
   bool Rows(const float* device, std::uint32_t rows, float* host,
             std::string* error);
   /// Greedy predictions of rows [0, rows) of `logits` without penalties,
-  /// one launch for all rows, into out[0, rows).
+  /// one launch per kVerificationArgmaxRows rows, into out[0, rows).
   bool Argmax(const float* logits, std::uint32_t rows, ArgmaxCandidate* out,
               std::string* error);
   /// One tile of GreedyMtpPredictions.
@@ -135,6 +135,18 @@ public:
                std::span<const std::int32_t> drafts,
                std::span<std::span<const sampling::LogitCandidate>> output,
                std::size_t kept, std::string* error);
+  /// Greedy predictions of drafts.size() rows: plain rows through Argmax,
+  /// penalized rows through Greedy one tile at a time, each tile with the
+  /// tentative history of the drafts before it.
+  bool GreedyRows(const float* logits, const sampling::SamplerState& sampler,
+                  std::span<const std::int32_t> drafts, ArgmaxCandidate* out,
+                  std::string* error);
+  /// Compact candidates of output.size() rows through Sampled, tiled as
+  /// GreedyRows; rows past one tile need CanCompactWideVerification.
+  bool SampledRows(const float* logits, const sampling::SamplerState& sampler,
+                   std::span<const std::int32_t> drafts,
+                   std::span<std::span<const sampling::LogitCandidate>> output,
+                   std::size_t kept, std::string* error);
   /// Completes every queued readback with one synchronization.
   bool Flush(std::string* error);
 
