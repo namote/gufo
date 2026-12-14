@@ -14755,3 +14755,50 @@ Adopted by net gain: AR packed +1.5 %, MTP within noise. Checks: session_test
 q4 and fng full, attention_ops, kvarn_ops (k6v6, k8v8), mtp_kv_executor,
 exl3_wide_verification, route_policy passed; spec == AR on q4, fng, c03 (3
 prompts each). No threshold changed.
+
+### 2026-12-15 — c03 decode wait for the n-gram (PLE) rows: about 1 %, disk-bound, recorded and stopped
+
+Question: how long do c03 decode steps wait for the n-gram rows, and is it
+CPU dequantization or disk? Temporary probe (env-gated counters in
+`NgramTable` and `WaitPle`/`PleInput::Prepare`, not committed; patch
+`build/concurrency-20261214/ple/probe.patch`, load `ple/load.py`, logs
+`ple/probe/`). HEAD 6ded034ea, c03 production args (`c03.args`, MTP draft
+7, `--sessions 4`), temperature 1.0, distinct essay prompts, 1,280 tokens
+per request. Cold = first requests after server start; warm = the next
+phase in the same server. 20 s windows.
+
+| | C1 cold | C1 warm | C4 cold | C4 warm |
+|---|---:|---:|---:|---:|
+| step (verify pass) ms | ~43 | ~43 | ~69-73 | ~61-78 |
+| host wall in WaitPle, ms/step | 0.39 | 0.41-0.42 | 0.74-0.76 | 0.57-0.81 |
+| share of wall | 0.9 % | 1.0 % | 1.0-1.1 % | 0.9-1.0 % |
+| Prepare (hash + cache-hit decode, before enqueue), ms/step | 0.06 | 0.08 | 0.15-0.20 | 0.17-0.25 |
+| rows/step (16 per token) | 41-50 | 52 | 110-133 | 107-137 |
+| row-cache hits | 8-15 % | 17 % | 12-22 % | 19-25 % |
+| disk reads | 85-92 % | 83 % | 78-87 % | 75-81 % |
+| disk read latency avg (max) µs | 240-305 (2,900) | 237 (860) | 340-510 (6,900) | 300-580 (1,240; one 32.8 ms) |
+| gather start to done, avg µs | 505-510 | 505 | 880-1,190 | 700-960 |
+
+- Decode has no next-step prefetch (`PrefetchPle` is prefill-only); every
+  decode gather starts at the pass's `Prepare`, and 98-100 % of steps block in
+  `WaitPle` (> 20 µs) when the trunk reaches the PLE layer (layer 2; the
+  graph prefix covers layers 0-1 at C1).
+- CPU dequantization is not the cost: about 9 µs per row on the reader threads,
+  in parallel with the reads. Only cache hits decode on the calling thread,
+  inside `Prepare` (0.2-0.3 %). Duplicate rows are almost never seen (< 0.3 %).
+- The wait is disk latency. About 50 (C1) and 100 (C4) direct 4 KiB reads per
+  step complete at queue depth near their count, and the gather waits for the
+  slowest read.
+- Decision: record and stop. The whole exposed wait is about 1 % (C1 0.95 %,
+  C4 0.9-1.1 %). No cheap design recovers most of it:
+  - GPU gather and dequantization removes only CPU work that is already off
+    the critical path.
+  - A larger row cache does not shorten a gather that still has about 75 %
+    misses, because the gather lasts as long as its slowest miss. The 51.8 GB
+    table does not fit in RAM next to the model and KV pools.
+  - Draft rows are known only after the draft passes. Starting the committed
+    token's rows (or each draft depth's rows) earlier still leaves the last
+    depth's reads exposed, at about 0.3-0.5 ms. That recovers at most
+    about 0.5 %, under the 1 % bar.
+- Re-open if step times fall enough that the 0.4-0.8 ms wait passes about 2 %,
+  or if decode gathers gain a source known before the draft.
