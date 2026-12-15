@@ -566,8 +566,8 @@ public:
     /// and continuation payloads carry the same format.
     GdnStateFormat recurrent_state{GdnStateFormat::kFp32};
     /// Layers whose output a DFlash-2 drafter reads (target_layer_ids,
-    /// ascending); empty without a drafter. Passes of speculative sessions
-    /// capture them (DFlashTaps()).
+    /// ascending), as the next layer's block input; empty without a
+    /// drafter. Passes of speculative sessions capture them (DFlashTaps()).
     std::vector<std::uint32_t> dflash_layers;
     /// Rows of the tap buffer: a pass keeps its last dflash_rows rows (a
     /// drafter attends one window), a batch all of its rows.
@@ -578,7 +578,9 @@ public:
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
   /// The DFlash-2 taps of the last pass that captured them, on the device:
   /// buffer row r holds pass row DFlashTapFirstRow() + r as
-  /// [dflash_layers][hidden] floats (HcStreamMean of the layer output).
+  /// [dflash_layers][hidden] floats: for tap layer L, the block input of
+  /// layer L + 1 (the HC-mixed single row its attention or recurrent mixer
+  /// reads, which carries layer L's output).
   /// Valid until the next pass; DFlashTapRows() rows, zero when none.
   [[nodiscard]] const float* DFlashTaps() const noexcept {
     return dflash_taps_;
@@ -2291,14 +2293,15 @@ private:
   float* dflash_taps_{nullptr};
   std::uint32_t dflash_tap_first_{0};
   std::uint32_t dflash_tap_rows_{0};
-  /// Whether layer `il` is a tap layer, and its slot in a tap row.
+  /// Whether layer `il`'s block input is a tap (layer il - 1 is a tap
+  /// layer), and its slot in a tap row.
   [[nodiscard]] std::optional<std::uint32_t> DFlashTapSlot(
       std::uint32_t il) const noexcept;
-  /// Writes the taps of tap layer `il` for pass rows [first, first + rows)
-  /// of `res` (the materialized post-layer residual of every row) to buffer
-  /// rows [0, rows). Device work only: graph replays repeat it, so the pass
-  /// Target submissions record dflash_tap_*_.
-  void CaptureDFlashTaps(std::uint32_t il, const float* res,
+  /// Writes the taps layer `il`'s block input carries for pass rows
+  /// [first, first + rows) of `mixed` (that F32 block input,
+  /// [rows][hidden]) to buffer rows [0, rows). Device work only: graph replays
+  /// repeat it, so the pass Target submissions record dflash_tap_*_.
+  void CaptureDFlashTaps(std::uint32_t il, const float* mixed,
                          std::uint32_t first, std::uint32_t rows) const;
   std::int32_t* score_targets_{nullptr};
   std::int32_t* score_targets_host_{nullptr};

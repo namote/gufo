@@ -310,10 +310,15 @@ struct Executor::TrunkCall : TargetOperands {
       return false;
     }
     const bool every_row = session.observe_all_rows_;
+    // A DFlash-2 tap after the previous layer reads this layer's block
+    // input: the F32 `mixed` rows HcMix (or the previous combine's fused
+    // next mixer) writes.
+    const bool tap = session.dflash_taps_ && e.DFlashTapSlot(il).has_value();
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input
     // directly.
-    const bool half_only = n <= e.scratch_rows_ && e.HalfOnlyMixer(l, n);
+    const bool half_only =
+        !tap && n <= e.scratch_rows_ && e.HalfOnlyMixer(l, n);
     // The mixer's EXL3 decode projections of `mixed`.
     const auto mixer_rotate = mixer.Select(
         [&] { return MixerRotate{{&l.attn_q, &l.attn_k, &l.attn_v}, 3}; },
@@ -328,6 +333,11 @@ struct Executor::TrunkCall : TargetOperands {
                 &mixed_rotated, xn_input, &mixed);
     if (!mixed_ok)
       return false;
+    if (tap) {
+      // A drafter attends one window: keep the pass's last rows.
+      const auto rows = std::min(n, e.options_.dflash_rows);
+      e.CaptureDFlashTaps(il, scratch.mixed, n - rows, rows);
+    }
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile. An
     // all-rows observer (answer collection) reads every row of every layer:
@@ -344,7 +354,6 @@ struct Executor::TrunkCall : TargetOperands {
     const auto il = op.reads.front().index;
     const auto& l = layers[il];
     const bool every_row = session.observe_all_rows_;
-    const bool tap = session.dflash_taps_ && e.DFlashTapSlot(il).has_value();
     // Nonzero residual strengths project the post-layer residual after the
     // FFN combine. That combine then forms no norm (nor inject partials) of
     // the next mixer, as before a PLE layer: the next mixer normalizes the
@@ -354,10 +363,9 @@ struct Executor::TrunkCall : TargetOperands {
     // The next layer's attention mixer, when it follows this layer's last
     // combine in this pass with nothing reading the residual in between:
     // a decode combine (and MoE epilogue) then joins its fused launch.
-    // A DFlash-2 tap reads the residual after this layer too.
     const DeviceMixer* const next_mixer =
         next_norm != nullptr && il + 1 < frame.visit_end &&
-                !session.activation_observer_ && !detect && !tap
+                !session.activation_observer_ && !detect
             ? &layers[il + 1].hc_attn
             : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
@@ -432,12 +440,6 @@ struct Executor::TrunkCall : TargetOperands {
                  error_msg))
         return false;
       session.activation_observer_(il, row);
-    }
-    if (tap) {
-      // A drafter attends one window: keep the pass's last rows.
-
-      const auto rows = std::min(n, e.options_.dflash_rows);
-      e.CaptureDFlashTaps(il, scratch.res, n - rows, rows);
     }
     if (detect)
       e.ScoreDetectors(il,

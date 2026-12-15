@@ -521,7 +521,8 @@ void ReferenceModel::Moe(const LayerWeights& l, std::span<const float> x,
 
 bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
                           std::span<float> hc_out, std::string* error_msg,
-                          std::span<float> head_in) {
+                          std::span<float> head_in,
+                          std::span<float> block_inputs) {
   if (position_ >= max_context_) {
     if (error_msg != nullptr) {
       *error_msg = "reference context is full";
@@ -536,6 +537,13 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
   }
   const std::uint32_t hidden = c_.hidden_size;
   const std::uint32_t hc_dim = c_.HcDim();
+  if (!block_inputs.empty() &&
+      block_inputs.size() != std::size_t{c_.num_layers} * hidden) {
+    if (error_msg != nullptr) {
+      *error_msg = "block inputs need num_layers * hidden floats";
+    }
+    return false;
+  }
 
   // The wide residual starts as hc identical copies of the embedding.
   std::vector<float> embd(hidden);
@@ -556,6 +564,9 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
       return false;
     }
     HcMix(l.hc_attn, res, mixed, inject);
+    if (!block_inputs.empty())
+      std::copy(mixed.begin(), mixed.end(),
+                block_inputs.begin() + std::size_t{il} * hidden);
     if (l.linear) {
       LinearAttention(l, linear_[il], mixed, block_out);
     } else {

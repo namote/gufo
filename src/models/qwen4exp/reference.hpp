@@ -32,11 +32,15 @@ public:
   /// the output distribution when non-empty. `hc_out` (hc_dim floats) receives
   /// the final wide residual, the MTP block's hidden input. `head_in`
   /// (hidden floats) receives the output head's input row (a LoRA oracle's
-  /// x in W x + scale B A x).
+  /// x in W x + scale B A x). `block_inputs` (num_layers * hidden floats)
+  /// receives every layer's block input: the HC-mixed row its attention or
+  /// recurrent mixer reads (layer L + 1's is a DFlash-2 drafter's tap of
+  /// layer L).
   [[nodiscard]] bool Step(std::int32_t token, std::span<float> logits,
                           std::span<float> hc_out = {},
                           std::string* error_msg = nullptr,
-                          std::span<float> head_in = {});
+                          std::span<float> head_in = {},
+                          std::span<float> block_inputs = {});
 
   /// Independent scalar predictor. An empty hidden input uses the previous
   /// predictor residual; otherwise use the supplied pre-head trunk stream.

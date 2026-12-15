@@ -1,12 +1,17 @@
 #include "src/families/qwen/draft_artifact.hpp"
 // DFlash-2 on the Qwen4 (qwen4exp) target, on the GPU:
+//   0. the target's taps (tap layer L's output as layer L + 1's block
+//      input, the HC-mixed row its mixer reads) against the scalar F32
+//      reference model, for a prompt pass and a one-row pass;
 //   1. the shared drafter's block forward against the scalar F32 reference
 //      (dflash_reference.hpp) on the real drafter, with and without a
 //      history gap;
 //   2. greedy DFlash decoding equal to greedy AR decoding (a prefilled
 //      continuation and a restored snapshot included);
 //   3. a mixed batch (DFlash greedy and sampled, AR greedy) whose greedy rows
-//      equal their AR decodes;
+//      equal their AR decodes while every cohort fits kDecodeRows rows (a
+//      wider pass takes the matrix routes, KNOWHOW 2026-12-10: a narrow
+//      DFlash + AR cohort is compared exactly), and decode valid tokens;
 //   4. a speculative continuation slot plans and takes an in-pass prefill
 //      checkpoint (a DFlash-2 slot has no draft frontier);
 //   5. with --lora ADAPTER (an output-head LoRA): the drafter's block logits
@@ -34,6 +39,10 @@
 #include "src/families/qwen/dflash/executor.hpp"
 #include "src/models/qwen4exp/continuation_adapter.hpp"
 #include "src/models/qwen4exp/engine.hpp"
+#include "src/models/qwen4exp/native_metadata.hpp"
+#include "src/models/qwen4exp/ngram.hpp"
+#include "src/models/qwen4exp/reference.hpp"
+#include "src/models/qwen4exp/runtime/executor.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
@@ -52,6 +61,7 @@ struct ExecutorTestAccess {
       qwen4exp::Session& session) {
     return session.dflash_.get();
   }
+  static const Executor& Target(const Model& model) { return *model.executor_; }
 };
 }  // namespace gufo::models::qwen4exp::rocm
 
@@ -95,6 +105,99 @@ std::vector<float> Features(std::size_t rows, std::size_t width,
   for (std::size_t i = 0; i < f.size(); ++i)
     f[i] = std::sin(static_cast<float>(i * 7 + salt * 131 + 3)) * 2.0F;
   return f;
+}
+
+/// Test 0. The taps a speculative session's passes capture equal, for each
+/// tap layer L, layer L + 1's block input in the scalar F32 reference: a
+/// prompt pass of several rows, then a one-row pass. The cosine against
+/// layer L's own block input is printed beside it to show the check tells
+/// layers apart.
+void TestTaps(qfn::Model& model, const std::string& path,
+              std::span<const std::int32_t> prompt) {
+  std::string error;
+  auto reader = qfn::OpenArtifactMetadata(path, &error);
+  Expect(reader != nullptr, "reference metadata: " + error);
+  if (!reader)
+    return;
+  auto weights = qfn::ModelWeights::Bind(*reader, &error);
+  Expect(weights.has_value(), "reference weights: " + error);
+  if (!weights)
+    return;
+  const auto& c = weights->config;
+  std::unique_ptr<qfn::NgramTable> ngram;
+  if (c.ple_layer >= 0) {
+    ngram = qfn::NgramTable::ForModel(path, *reader, *weights, {}, &error);
+    Expect(ngram != nullptr, "reference n-gram table: " + error);
+    if (!ngram)
+      return;
+  }
+  const auto drafter = Access::DFlash(model);
+  if (!drafter)
+    return;
+  const auto& layers = drafter->GetDFlashConfig().target_layer_ids;
+  const std::size_t hidden = c.hidden_size;
+  const std::size_t width = layers.size() * hidden;
+
+  // Reference rows: the block input of every layer at every position.
+  qfn::ReferenceModel ref(*weights, ngram.get(),
+                          static_cast<std::uint32_t>(prompt.size()));
+  std::vector<std::vector<float>> blocks(prompt.size());
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    blocks[i].resize(std::size_t{c.num_layers} * hidden);
+    std::string ref_error;
+    Expect(ref.Step(prompt[i], {}, {}, &ref_error, {}, blocks[i]),
+           "reference step: " + ref_error);
+  }
+
+  auto session =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  Expect(session != nullptr, "tap session: " + error);
+  if (!session)
+    return;
+  const auto& exec = Access::Target(model);
+  const auto check = [&](std::size_t first_position, std::size_t rows,
+                         std::string_view label) {
+    Expect(exec.DFlashTapRows() >= rows, std::string(label) + ": taps kept");
+    if (exec.DFlashTapRows() < rows)
+      return;
+    std::vector<float> taps(rows * width);
+    const auto skip = exec.DFlashTapRows() - rows;
+    Expect(hipMemcpy(taps.data(), exec.DFlashTaps() + skip * width,
+                     taps.size() * sizeof(float),
+                     hipMemcpyDeviceToHost) == hipSuccess,
+           "tap download");
+    double worst = 1.0, neighbour = -1.0;
+    for (std::size_t r = 0; r < rows; ++r)
+      for (std::size_t slot = 0; slot < layers.size(); ++slot) {
+        const auto expected = std::span<const float>(
+            blocks[first_position + r].data() + (layers[slot] + 1) * hidden,
+            hidden);
+        const auto actual = std::span<const float>(
+            taps.data() + r * width + slot * hidden, hidden);
+        const auto a = Compare(expected, actual);
+        worst = std::min(worst, a.cosine);
+        neighbour = std::max(
+            neighbour,
+            Compare(std::span<const float>(blocks[first_position + r].data() +
+                                               layers[slot] * hidden,
+                                           hidden),
+                    actual)
+                .cosine);
+        Expect(a.cosine > 0.99 && a.relative < 0.15,
+               std::string(label) + ": tap row " + std::to_string(r) +
+                   " layer " + std::to_string(layers[slot]) +
+                   " equals the reference input of the next block (cos " +
+                   std::to_string(a.cosine) + ")");
+      }
+    std::cout << "  " << label << ": " << rows
+              << " rows, worst tap cos vs reference block input " << worst
+              << " (best vs the tap layer's own " << neighbour << ")\n";
+  };
+  const auto head = prompt.first(prompt.size() - 1);
+  Expect(session->Sync(head, &error), "tap prompt sync: " + error);
+  check(0, head.size(), "prompt pass");
+  Expect(session->Sync(prompt, &error), "tap one-row sync: " + error);
+  check(head.size(), 1, "one-row pass");
 }
 
 /// Test 1. A real drafter block against the scalar reference: the GPU's own
@@ -298,6 +401,59 @@ void TestMixedBatch(qfn::Model& model,
   for (std::size_t i = 0; i < 3; ++i)
     expected.push_back(GreedyAr(model, prompts[i], kTokens));
   std::string error;
+  {
+    // A narrow cohort: a DFlash greedy row and an AR greedy row, each step's
+    // budget capped so the pass stays within kDecodeRows rows, decode
+    // exactly as they do alone.
+    constexpr std::size_t kBudget = qfn::rocm::kDecodeRows / 2;
+    auto spec = model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096,
+                                    &error);
+    auto ar = model.CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                  4096, &error);
+    Expect(spec && ar && spec->Sync(prompts[0], &error) &&
+               ar->Sync(prompts[2], &error),
+           "narrow batch sessions: " + error);
+    if (!spec || !ar)
+      return;
+    std::vector<gufo::sampling::SamplerState> samplers(2);
+    std::vector<std::vector<std::int32_t>> got(2);
+    qfn::Session* members[] = {spec.get(), ar.get()};
+    for (int step = 0; step < 200; ++step) {
+      std::vector<qfn::Session::DecodeResult> results(2);
+      std::vector<qfn::Session::BatchOutcome> outcomes(2);
+      std::vector<qfn::Session::DecodeRequest> requests;
+      for (std::size_t i = 0; i < 2; ++i)
+        if (got[i].size() < kTokens)
+          requests.push_back({members[i],
+                              std::min(kBudget, kTokens - got[i].size()),
+                              &samplers[i], &results[i], true, &outcomes[i]});
+      if (requests.empty())
+        break;
+      (void)qfn::Session::DecodeBatch(requests, &error);
+      bool failed = false;
+      for (std::size_t i = 0; i < 2; ++i) {
+        if (got[i].size() >= kTokens)
+          continue;
+        failed |= !outcomes[i].completed;
+        got[i].insert(got[i].end(), results[i].tokens.begin(),
+                      results[i].tokens.end());
+        if (results[i].stop)
+          got[i].resize(kTokens, -1);
+      }
+      Expect(!failed, "narrow batch row completes");
+      if (failed)
+        break;
+    }
+    const auto trimmed = [](std::vector<std::int32_t> v) {
+      std::erase(v, -1);
+      return v;
+    };
+    Expect(trimmed(got[0]) == expected[0],
+           "narrow batch: DFlash greedy row equals AR");
+    Expect(trimmed(got[1]) == expected[2],
+           "narrow batch: AR greedy row equals AR alone");
+    Expect(spec->Statistics().accepted > 0, "narrow batch: DFlash accepts");
+  }
   std::vector<std::unique_ptr<qfn::Session>> sessions;
   const gufo::core::SessionMode modes[] = {
       gufo::core::SessionMode::kSpeculative,
@@ -320,7 +476,16 @@ void TestMixedBatch(qfn::Model& model,
   samplers.emplace_back(sampled_config);
   std::vector<std::vector<std::int32_t>> outputs(4);
   std::vector<bool> done(4, false);
+  // Tokens each row decoded before the first cohort wider than kDecodeRows
+  // rows (rows = the sum of 1 + new drafts over the members, from the
+  // statistics; it overcounts only).
+  std::vector<std::size_t> exact(4, kTokens);
+  bool wide = false;
   for (int step = 0; step < 400; ++step) {
+    std::vector<std::uint64_t> drafted(4);
+    for (std::size_t i = 0; i < 4; ++i)
+      drafted[i] = sessions[i]->Statistics().drafted;
+    const auto before = outputs;
     std::vector<qfn::Session::DecodeResult> results(4);
     std::vector<qfn::Session::BatchOutcome> outcomes(4);
     std::vector<qfn::Session::DecodeRequest> requests;
@@ -335,6 +500,14 @@ void TestMixedBatch(qfn::Model& model,
     if (requests.empty())
       break;
     (void)qfn::Session::DecodeBatch(requests, &error);
+    std::uint64_t rows = 0;
+    for (const auto i : index)
+      rows += 1 + sessions[i]->Statistics().drafted - drafted[i];
+    if (!wide && rows > qfn::rocm::kDecodeRows) {
+      wide = true;
+      for (std::size_t i = 0; i < 4; ++i)
+        exact[i] = before[i].size();
+    }
     for (const auto i : index) {
       Expect(outcomes[i].completed, "batch row: " + outcomes[i].error);
       if (!outcomes[i].completed) {
@@ -346,9 +519,22 @@ void TestMixedBatch(qfn::Model& model,
       done[i] = results[i].stop || outputs[i].size() >= kTokens;
     }
   }
-  for (std::size_t i = 0; i < 3; ++i)
-    Expect(outputs[i] == expected[i],
-           "batched greedy row " + std::to_string(i) + " equals AR");
+  for (std::size_t i = 0; i < 3; ++i) {
+    const auto n = std::min({exact[i], outputs[i].size(), expected[i].size()});
+    Expect(std::equal(outputs[i].begin(), outputs[i].begin() + n,
+                      expected[i].begin()) &&
+               (wide || outputs[i] == expected[i]),
+           "batched greedy row " + std::to_string(i) + " equals AR (" +
+               std::to_string(n) + " tokens before a wide cohort)");
+    Expect(!outputs[i].empty() && outputs[i].size() <= kTokens &&
+               std::ranges::all_of(outputs[i],
+                                   [&](std::int32_t t) {
+                                     return t >= 0 &&
+                                            static_cast<std::uint32_t>(t) <
+                                                model.VocabSize();
+                                   }),
+           "batched greedy row " + std::to_string(i) + " decodes valid tokens");
+  }
   Expect(!outputs[3].empty() &&
              std::ranges::all_of(outputs[3],
                                  [&](std::int32_t t) {
@@ -359,6 +545,7 @@ void TestMixedBatch(qfn::Model& model,
   for (std::size_t i = 0; i < 4; ++i) {
     const auto& s = sessions[i]->Statistics();
     std::cout << "  batch row " << i << ": tokens=" << outputs[i].size()
+              << " exact=" << std::min(exact[i], outputs[i].size())
               << " drafted=" << s.drafted << " accepted=" << s.accepted << '\n';
   }
   Expect(sessions[0]->Statistics().accepted > 0 &&
@@ -505,8 +692,6 @@ int main(int argc, char** argv) {
     std::cerr << "load: " << error << '\n';
     return 1;
   }
-  std::cout << "draft forward vs reference\n";
-  TestDraftForward(*model, argv[4]);
   const std::vector<std::vector<std::int32_t>> prompts{
       model->Tokenize("<|im_start|>user\nWrite a C function that reverses a "
                       "singly linked list, with comments.<|im_end|>\n"
@@ -517,6 +702,15 @@ int main(int argc, char** argv) {
       model->Tokenize("The quick brown fox jumps over the lazy dog. "
                       "Once upon a time, in a small village by the sea,"),
   };
+  std::cout << "taps vs reference block inputs\n";
+  {
+    // A short prompt: the scalar reference decodes every weight per token.
+    const auto& full = prompts[1];
+    TestTaps(*model, argv[2],
+             std::span(full).first(std::min<std::size_t>(full.size(), 6)));
+  }
+  std::cout << "draft forward vs reference\n";
+  TestDraftForward(*model, argv[4]);
   std::cout << "greedy DFlash vs AR\n";
   TestGreedyEquality(*model, prompts[0]);
   std::cout << "mixed batch\n";

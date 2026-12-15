@@ -2048,6 +2048,8 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error, xn_input, &mixed))
         return false;
+      if (taps)
+        CaptureDFlashTaps(il, base.mixed, 0, rows);
       if (!ProjectBatchInputs(l, rows, error, false, mixed))
         return false;
       // As a one-session mixer plan's prefetch step: while the recurrence or
@@ -2276,11 +2278,6 @@ bool Executor::SubmitPackedTarget(std::span<const LaneRequest> items,
       }
       if (detect)
         ScoreDetectors(il, base.res, 0, rows);
-      // Every row of a batch (at most kBatchSessions * kDecodeRows) fits the
-      // tap buffer; sessions find theirs at their batch offset.
-      if (taps) {
-        CaptureDFlashTaps(il, base.res, 0, rows);
-      }
       return true;
     };
     PackedTrunk trunk{std::cref(mix), std::cref(feed)};

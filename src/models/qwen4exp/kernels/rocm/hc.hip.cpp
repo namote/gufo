@@ -300,17 +300,6 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
   return false;
 }
 
-void HcStreamMean(const float* res, float* out, std::uint32_t rows,
-                  std::uint32_t hidden, std::uint32_t streams,
-                  std::size_t out_stride, hipStream_t stream) {
-  if (rows == 0)
-    return;
-  const std::size_t total = std::size_t{rows} * hidden;
-  hipLaunchKernelGGL(
-      HcStreamMeanKernel, dim3(static_cast<unsigned>((total + 255) / 256)),
-      dim3(256), 0, stream, res, out, rows, hidden, streams, out_stride);
-}
-
 // Loaded at executor creation (code_objects.hpp).
 const CodeObjectAnchor kCodeObject{HcCombineKernel<float>};
 

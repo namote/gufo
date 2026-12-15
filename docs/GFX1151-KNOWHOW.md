@@ -14835,3 +14835,36 @@ Decision:
 - **BF16 table: kept as an option, not the default and not deployed.** Same speed (AR equal; MTP C1 +0.8 % greedy, +2.8 % at t=1, C4 −5 % / 0 % at t=1 with the IQ4 reps 131.6-134.5 against 127.9-131.4), and NLL equal within noise. The differences come from different greedy/seeded texts, not from a systematic acceptance change. It costs 41 GB of extra files and no RAM.
 - **DFlash-2 does not replace MTP.** At the production setting (t=1, ko LoRA) MTP leads C1 by 83-85 vs 77-78 tok/s and C4 by 128-135 vs 95. DFlash-2 keeps its acceptance at t=1 (2.0-2.07 vs MTP's 1.63) but pays a wider verify and a 5-layer drafter per step. The card's block 8 (`--draft-policy fixed`) is 10 % slower than the cost policy. The Dec 5 open item stands: give Qwen4 its own block-length cost table (the 27B table is used now).
 - **Spark gap not explained by the table.** The BF16 table does not raise DFlash-2 acceptance (2.14 vs 2.11 greedy, 2.00 vs 2.07 at t=1). The user's Spark (vLLM, NVFP4 target, the same drafter file sha256 50dd263e.., 7 speculative tokens, probabilistic draft sampling and block rejection, NVFP4 drafter MLP + FP8 head trimmed to 98,304 tokens, BF16 n-gram table offloaded to disk, t=1.0 top-p 0.95 top-k 20 min-p 0.05 presence 1.5; tap = each tapped layer's mixed single-stream attention input) logged a mean acceptance length of 1.30 over the last hour (49 windows, median 1.24, max 2.43), below our 2.0. Its speed comes from cheaper verify and draft steps, not acceptance. Not chased here.
+
+### 2026-12-16 — Qwen4 DFlash-2 taps: layer L's output as layer L + 1's HC-mixed block input (kept)
+
+Question (item K): community Spark reports say the drafter was trained on the HC-mixed *block input* rather than a reduction of the HC streams. Definition used: for drafter id L (`target_layer_ids` 19, 23, 27, 31, 35), the tap is the single row layer L + 1's attention / recurrent mixer reads, `HcMix(hc_attn[L+1], res)`: grouped RMSNorm of each stream with the mixer's gamma, sigmoid-gated, averaged over the streams, taken after any PLE injection (PLE is layer 2, no tap is near it). This is layer L's output as the next block reads it, the usual DFlash meaning of id L (output of layer L). Raw evidence: `build/concurrency-20261214/itemk/` (`probe/`, `mx/`, `spec/`, `dflash-test*.log`, `session-q4.log`; scripts `k_matrix.sh`, `k_spec.sh`, `k_al.py`).
+
+Candidate probe (Q8_0 drafter, BF16 table, ko LoRA, 16 chat prompts, greedy, 512 tokens; AL = n / rounds = tokens per verify): old tap (stream mean of layer L output, item J) 2.14; block input of layer L 1.89; **layer L + 1 2.62**; layer L + 2 1.87. L + 1 wins by 22 %; the two neighbours lose to the old tap.
+
+Implementation: `TrunkCall::Mix` and the packed pass's mix capture the F32 `mixed` rows right after the HC mix of a layer whose predecessor is a tap layer (`DFlashTapSlot`), with the shared `hip::moe::CopyRows2D` (one launch, strided into the tap rows). `HcStreamMean` (kernel and wrapper) is deleted. The previous combine's fused next mixer (`HcMixQ8Fused`) writes F32 `mixed` too, so the tap no longer turns off next-mixer fusion or the rounded MoE sum (`MoeSumJoinsMixer`): a DFlash session's trunk now runs AR's arithmetic. At a tap layer the wide prefill route also writes the F32/Q8 copies of `mixed` (`half_only` off): extra stores at 5 layers, consumers unchanged. Simpler alternative kept out: reading the residual after layer L and running a second HC mix for the tap (5 extra mixes per pass, fusion still off).
+
+Correctness:
+- `qwen4exp_dflash_test` (Q8_0 drafter, ko LoRA) passes. New check: taps vs the scalar F32 reference's block input of layer L + 1 (`ReferenceModel::Step` `block_inputs`), 5-row prompt pass worst cos 1.00, one-row pass 0.99; the same taps vs layer L's own block input 0.79 / 0.72.
+- Greedy DFlash-2 == AR: 3/3 prompts with the BF16 table (`k_spec.sh`, "Once upon a time" included, which differed in item J), and in dflash_test the single-session, prefilled-continuation, restored-snapshot and LoRA cases. At HEAD (old tap) dflash_test failed greedy DFlash == AR and LoRA DFlash == AR: the fusion difference recorded in item J. That open item is closed.
+- dflash_test's mixed batch (3 DFlash + 1 AR) failed rows 0 and 2 at HEAD too: every cohort is wider than 8 rows, and the 2026-12-10 criterion (a row in a pass of more than 8 rows may differ from solo) was never applied to this test. Criterion changed in the test: exact equality for a narrow DFlash + AR cohort (per-step budget 4, at most 5 rows) and for tokens before the first wide cohort; valid tokens after.
+- `qwen4exp_session_test` q4 (MTP) passes.
+
+Matrix (same harness as item J: Qwen4 UD-Q4_K_XL, k8v8, think on, sessions 4, ko LoRA, BF16 table, 16 chat prompts, 512 tokens; C1 mean of 16 sequential, C4 mean of 2 aggregate reps; TPV = n / (n − accepted)):
+
+| arm | t | TPV ko / en / code / math | TPV all | C1 tok/s | C4 tok/s |
+|---|---|---|---|---|---|
+| DFlash-2 Q8_0, old tap (item J) | 0 | 1.51 / 1.85 / 2.58 / 4.01 | 2.14 | 84.2 | 95.5 |
+| DFlash-2 Q8_0, new tap | 0 | 1.78 / 2.19 / 3.42 / 5.14 | 2.61 | 102.9 | 114.8 (111.5 / 118.0) |
+| DFlash-2 Q8_0, new tap, fixed 3 drafts | 0 | 1.77 / 2.11 / 2.85 / 3.45 | 2.35 | 92.9 | 119.2 |
+| MTP 7 (item J, 2 reps) | 0 | 1.45 / 1.96 / 2.96 / 4.41 | 2.23 | 105.6-105.7 | 142.0-142.7 |
+| DFlash-2 Q8_0, old tap (item J) | 1 | 1.46 / 1.75 / 2.30 / 3.57 | 2.00 | 77.0 | 94.8 |
+| DFlash-2 Q8_0, new tap | 1 | 1.69 / 2.12 / 2.94 / 4.73 | 2.44 | 93.2 | 109.0 (104.1 / 114.0) |
+| DFlash-2 Q8_0, new tap, fixed 3 drafts | 1 | 1.97 / 2.06 / 2.62 / 3.46 | 2.37 | 91.2 | 113.3 |
+| MTP 7 (item J, 2 reps) | 1 | 1.26 / 1.42 / 1.86 / 2.69 | 1.64 | 85.2 | 127.9-131.4 |
+
+Decision:
+- **New tap kept** (no switch for the old one): against the old tap, acceptance +22 % (greedy) / +22 % (t=1), C1 +22 % / +21 %, C4 +20 % / +15 %, and greedy DFlash-2 is now bit-equal to AR. No loss on any type.
+- **DFlash-2 vs MTP (production)**: at t=1 DFlash-2 now leads C1 (93.2 vs 85.2, +9 %) and keeps 1.5x MTP's acceptance, but loses C4 (109 vs 128-131, −15 to −17 %); greedy it is 3 % behind at C1 and 19 % at C4. Production serves 4 sessions, so MTP stays the default; DFlash-2 is the better choice for single-stream sampled use. Its C4 loss is the wider verify (up to 8 rows per member, so a C4 cohort takes the matrix routes) plus a 5-layer drafter per step.
+- **Draft length**: fixed 3 drafts beats the cost policy only at C4 (+4 %), and loses C1 (−10 % greedy, −2 % t=1); the policy stays. A Qwen4 block-length cost table (the 27B table prices it now) remains the open item that could take the C4 gain without the C1 loss.
+- Not measured: depth prefill with the tap (the Dec 5 14 % loss came from fusion off at tap layers, which is gone; the wide route now writes F32/Q8 `mixed` at 5 layers).

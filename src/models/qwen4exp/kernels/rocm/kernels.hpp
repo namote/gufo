@@ -228,13 +228,6 @@ struct PrefetchRanges {
 void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
                                 std::uint32_t blocks, hipStream_t stream);
 
-/// out[t * out_stride + d] = the mean over the `streams` HC streams of
-/// res[t][s][d]: a DFlash-2 drafter's view of the residual (the target layer
-/// output it was trained on, strix-llama.cpp hc_stream_mean).
-void HcStreamMean(const float* res, float* out, std::uint32_t rows,
-                  std::uint32_t hidden, std::uint32_t streams,
-                  std::size_t out_stride, hipStream_t stream);
-
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
 hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
                                                    unsigned width);

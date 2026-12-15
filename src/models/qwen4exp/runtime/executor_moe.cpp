@@ -561,12 +561,11 @@ Executor::FfnRoutes Executor::FfnRoutesFor(const DeviceLayer& l, unsigned rows,
 bool Executor::MoeSumJoinsMixer(const Session& session, std::uint32_t il,
                                 std::uint32_t rows) const {
   // TrunkCall::Feed's next_mixer: the next attention mixer, with no
-  // residual projection, observer, detector or DFlash tap in between.
+  // residual projection, observer or detector in between.
   const auto& l = model_->layers()[il];
   const auto* next = NextMixer(il, ResidualAbliteration(session) != nullptr);
   if (prefill_phase || next == nullptr || next->norm.empty() ||
-      session.activation_observer_ || Detects(session) ||
-      (session.dflash_taps_ && DFlashTapSlot(il).has_value()))
+      session.activation_observer_ || Detects(session))
     return false;
   // MoeFinish::kReturnVec (F32 rows deferred to the combine), fused by the
   // combine unless the MLP output is ablated (CombineKey::Ablate).
