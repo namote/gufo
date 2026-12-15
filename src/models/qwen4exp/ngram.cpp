@@ -153,9 +153,27 @@ void NgramTable::Start() {
   }
 }
 
+namespace {
+std::string PleTensor(const Config& config) {
+  return "model.language_model.layers." + std::to_string(config.ple_layer) +
+         ".ple.ple_embedding.ngram_embedding";
+}
+}  // namespace
+
 std::unique_ptr<NgramTable> NgramTable::ForModel(
     const std::filesystem::path& model_path, const core::GgufReader& reader,
-    const ModelWeights& weights, std::string* error_msg) {
+    const ModelWeights& weights, const std::filesystem::path& table_source,
+    std::string* error_msg) {
+  if (!table_source.empty())
+    try {
+      return OpenRowShards(
+          core::weights::FindRowShards(table_source, PleTensor(weights.config)),
+          weights.config, error_msg);
+    } catch (const std::exception& e) {
+      if (error_msg)
+        *error_msg = e.what();
+      return nullptr;
+    }
   if (reader.GetMetadataBool(quant::exl3::kNativeKey).value_or(false))
     try {
       return OpenExl3(quant::exl3::NgramTable::PackFiles(model_path),
@@ -177,9 +195,7 @@ void ValidateNativeNgram(const quant::exl3::NgramTable& native,
       config.ple_ngram_size > config.ple_multipliers.size())
     throw std::invalid_argument("model and table hash geometry differ");
   native.Validate(
-      "model.language_model.layers." + std::to_string(config.ple_layer) +
-          ".ple.ple_embedding.ngram_embedding",
-      config.ple_rows, config.ple_head_dim,
+      PleTensor(config), config.ple_rows, config.ple_head_dim,
       std::span(config.ple_head_offsets).first(config.ple_heads),
       std::span(config.ple_head_vocab).first(config.ple_heads),
       std::span(config.ple_multipliers).first(config.ple_ngram_size));
@@ -199,26 +215,11 @@ std::unique_ptr<NgramTable> NgramTable::OpenExl3(
                          error_msg);
     if (!table)
       return nullptr;
-    // Every part gets its own handle with the first part's I/O mode, since
-    // reads are aligned for direct I/O exactly when the table uses it.
-    table->segment_files_.reserve(native.files.size());
-    for (const auto& part : native.files) {
-      bool direct = false;
-      auto handle =
-          platform::ReopenRandomReadFile(part.PlatformHandle(), direct);
-      if (platform::FileValid(handle) && direct != table->direct_) {
-        platform::CloseFile(handle);
-        handle = platform::kInvalidFile;
-      }
-      if (!platform::FileValid(handle) && !table->direct_)
-        handle = platform::DuplicateFile(part.PlatformHandle());
-      if (!platform::FileValid(handle)) {
-        if (error_msg)
-          *error_msg = "cannot open n-gram table part";
-        return nullptr;
-      }
-      table->segment_files_.push_back(handle);
-    }
+    std::vector<platform::PlatformFile> parts;
+    for (const auto& part : native.files)
+      parts.push_back(part.PlatformHandle());
+    if (!table->OpenSegmentFiles(parts, error_msg))
+      return nullptr;
     table->ring_bits_ = native.bits;
     table->segments_ = std::move(native.segments);
     table->head_offsets_ = std::move(native.offsets);
@@ -233,6 +234,96 @@ std::unique_ptr<NgramTable> NgramTable::OpenExl3(
       *error_msg = e.what();
     return nullptr;
   }
+}
+
+bool NgramTable::OpenSegmentFiles(std::span<const platform::PlatformFile> parts,
+                                  std::string* error_msg) {
+  // Every part reads in one I/O mode, since reads are aligned for direct I/O
+  // exactly when the table uses it. A part without direct I/O (another
+  // filesystem) turns the whole table buffered.
+  const auto close_all = [this] {
+    for (const auto file : segment_files_)
+      platform::CloseFile(file);
+    segment_files_.clear();
+  };
+  for (const auto part : parts) {
+    bool direct = false;
+    auto handle = platform::ReopenRandomReadFile(part, direct);
+    if (platform::FileValid(handle) && direct != direct_) {
+      platform::CloseFile(handle);
+      handle = platform::kInvalidFile;
+    }
+    if (!platform::FileValid(handle) && direct_) {
+      close_all();
+      direct_ = false;
+      return OpenSegmentFiles(parts, error_msg);
+    }
+    if (!platform::FileValid(handle))
+      handle = platform::DuplicateFile(part);
+    if (!platform::FileValid(handle)) {
+      const auto index = segment_files_.size();
+      close_all();
+      if (error_msg)
+        *error_msg = "n-gram table: cannot open part " + std::to_string(index);
+      return false;
+    }
+    segment_files_.push_back(handle);
+  }
+  return true;
+}
+
+std::unique_ptr<NgramTable> NgramTable::OpenRowShards(
+    const core::weights::RowShards& shards, const Config& config,
+    std::string* error_msg) {
+  const auto fail = [&](const std::string& why) {
+    if (error_msg)
+      *error_msg = "n-gram table: " + why;
+    return nullptr;
+  };
+  // Hashes address the first ple_rows rows; a table may be padded past them
+  // (Qwen4's holds 160003584 rows for 160003086 hashed ones), as the GGUF
+  // and native tables are.
+  if (shards.width != config.ple_head_dim || shards.rows < config.ple_rows)
+    return fail("table is " + std::to_string(shards.rows) + " x " +
+                std::to_string(shards.width) + ", model needs " +
+                std::to_string(config.ple_rows) + " x " +
+                std::to_string(config.ple_head_dim));
+  if (shards.shards.empty() || shards.files.empty() ||
+      shards.rows > std::numeric_limits<std::uint32_t>::max())
+    return fail("invalid row shards");
+  const auto* layout = core::weights::ResolveNgramRow(
+      shards.type, static_cast<unsigned>(shards.width));
+  if (!layout)
+    return fail("unsupported row format");
+  std::vector<platform::PlatformFile> parts;
+  const auto close = [&] {
+    for (const auto part : parts)
+      platform::CloseFile(part);
+  };
+  for (const auto& path : shards.files) {
+    std::string why;
+    parts.push_back(platform::OpenReadFile(path, &why));
+    if (!platform::FileValid(parts.back())) {
+      parts.pop_back();
+      close();
+      return fail("cannot open " + path.string() + ": " + why);
+    }
+  }
+  // Rows never straddle a shard: each read stays inside one tensor, and the
+  // direct-I/O window around it is page aligned in ReadOne.
+  auto table = Prepare(
+      parts.front(), 0, shards.rows, config.ple_head_dim, layout->decode,
+      std::size_t{config.ple_head_dim / layout->block} * layout->bytes,
+      error_msg);
+  if (table && !table->OpenSegmentFiles(parts, error_msg))
+    table.reset();
+  close();
+  if (!table)
+    return nullptr;
+  table->segments_ = shards.shards;
+  table->source_files_ = shards.files;
+  table->Start();
+  return table;
 }
 
 void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
@@ -319,7 +410,7 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   }
   std::uint64_t offset = base_offset_ + row * row_bytes_;
   platform::PlatformFile file = file_;
-  if (ring_bits_) {
+  if (!segments_.empty()) {
     const auto it = std::upper_bound(
         segments_.begin(), segments_.end(), row,
         [](std::uint32_t r, const auto& segment) { return r < segment.first; });

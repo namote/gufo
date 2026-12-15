@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/core/platform/mapped_file.hpp"
+#include "src/core/weights/row_shards.hpp"
 
 namespace gufo::quant::exl3 {
 
@@ -16,10 +17,7 @@ namespace gufo::quant::exl3 {
 // Keep compressed rows on disk, including non-contiguous shard tensors and
 // tables split over several safetensors files.
 struct NgramTable {
-  struct Segment {
-    std::uint64_t first, rows, offset;
-    std::uint32_t file;  ///< index into `files`
-  };
+  using Segment = core::weights::RowShard;  ///< `file` indexes `files`
   std::vector<platform::ReadOnlyMappedFile> files;
   std::string prefix;
   unsigned bits{0};

@@ -78,6 +78,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
+| `--ngram-table` | Off: the model file's own PLE n-gram table; Qwen4/Flash-Next only |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh` |
@@ -194,6 +195,26 @@ the
 [accuracy check](https://github.com/gufo-org/gufo/pull/350#issuecomment-6234093998)
 and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
+
+`--ngram-table PATH` reads the per-layer-embedding n-gram table of Qwen4
+(and Flash-Next) from the original release's BF16 safetensors instead of the
+model file, whose UD GGUF stores it as IQ4_NL. `PATH` is the release's
+`model.safetensors.index.json`, one of its shard files (the index beside it is
+used) or their directory; a single `model.safetensors` without an index also
+works. The table is the model's own tensor
+`model.language_model.layers.<ple layer>.ple.ple_embedding.ngram_embedding`,
+as one `.weight` or as `.shard_0.weight`, `.shard_1.weight`, ... stacked in
+order; only the files holding it need to be present (about 41 GB for Qwen4).
+The server refuses to start when a shard is missing, truncated, not BF16, or
+when the stacked table is narrower or wider than the model's PLE head or
+holds fewer rows than its hash heads address (padding rows past them, as in
+Qwen4's 160,003,584-row table, are accepted). Rows are
+read on demand with direct I/O like the built-in table, so the table does not
+occupy memory. The startup log reports `event=ngram_table`. Continuation
+identity includes it (`ngram_table=safetensors-bf16`), and with `--cache-disk`
+the model fingerprint also covers each table file's path, size and
+modification time (hashing their bytes would read the whole release at every
+start), so replacing or touching them only starts a cold cache.
 
 `--hc-mode fp16|q8|q8-calibrated` selects how Flash-Next's hyper-connection
 mixers compute their down/up projections. `fp16` (default) keeps the stored F16

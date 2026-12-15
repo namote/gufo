@@ -14802,3 +14802,36 @@ phase in the same server. 20 s windows.
     about 0.5 %, under the 1 % bar.
 - Re-open if step times fall enough that the 0.4-0.8 ms wait passes about 2 %,
   or if decode gathers gain a source known before the draft.
+
+### 2026-12-15 — Qwen4 with the original BF16 n-gram table (`--ngram-table`), MTP vs DFlash-2: no gain, not adopted as default
+
+Question (item J): does the UD GGUF's IQ4_NL PLE n-gram table (`per_layer_token_embd`, 160,003,584 x 128) lower MTP or DFlash-2 acceptance, which would explain the user's DGX Spark DFlash-2 speed? New option `--ngram-table PATH` reads the release's 128 BF16 shard tensors (`...ngram_embedding.shard_{i}.weight`, 1,250,028 rows each, model-00001..00011) through `core::weights::FindRowShards` + the existing `NgramTable` segment reader (direct I/O, 4 KiB windows, one 256 B row per read vs 72 B for IQ4_NL). Shard stacking is shared with the EXL3 table (`ShardNames`). The table holds 498 padding rows past the 160,003,086 the hash heads address; the loader accepts a padded table and refuses a short or differently wide one. Raw evidence: `build/concurrency-20261214/itemj/` (`QUICK.md`, `spec2/`, `nll/`, `quick/`, `mx/`; scripts `j_*.sh`, `j_acc.py`, `j_sum.py`).
+
+- Download state: model-00011 was truncated (3,495,247,872 of 3,657,863,056 B, download stopped 12-04) and missed the last 4 shard tensors. The missing range was fetched; files 00001-00011 now match the Hugging Face LFS sha256.
+- Row order (independent pure-Python reader, real files): 132 rows (first and last row of every 9th shard and 100 random rows), BF16 vs IQ4_NL-dequantized: cos min 0.9959, mean 0.9971; norm ratio 1.001 (0.992-1.009). Pairing each row with the next one gives cos 0.02. CPU unit test `qwen4exp_ngram_test` (TestRowShards): two files out of order, a sibling index, the directory form, a lone `model.safetensors`, rows across shard edges and 4 KiB pages, gap, truncation, short and wide tables refused, cosine against an IQ4_NL copy above 0.99.
+- Correctness, q4 + k8v8 greedy, BF16 table: MTP == AR on 3/3 prompts. DFlash-2 (BF16 and Q8_0 drafter) == AR on 2/3. "Once upon a time" differs at the 4th generated token with the IQ4 table too, so this is not the table: tap layers turn off next-mixer fusion (`executor_forward.cpp` `next_mixer ... && !tap`), so a DFlash session's trunk rounds differently from an AR session, and a near-tie flips. Open: greedy DFlash-2 is not bit-equal to AR. Either AR takes the same unfused path, or the tap reads the residual inside the fused launch. The second also recovers the 14 % prefill loss recorded on Dec 5. `qwen4exp_session_test` q4 (default table, MTP sidecar) passes; `qwen4exp_ngram_test` and `qwen4exp_native_test` pass.
+- NLL (`qwen4exp_gpu_probe --nll`, k8v8, batch 2048), IQ4 / BF16 table: English docs 3,694 positions 2.065946 / 2.068240; Korean prose 5,576 positions 2.623746 / 2.624295; holdout mix (ko, math, tool, code, multilingual) 3,111 positions 1.109266 / 1.103516. The weighted mean difference is -0.0005, inside the ±0.002 noise recorded for KV formats.
+- Table read cost: AR C1 greedy, 512 tokens, 58.3-58.4 tok/s on both tables. Row cache: 55.6 % of rows go to disk with both tables (`ngram_disk_reads`/`ngram_rows`: 280,641/504,672 IQ4 vs 280,212/503,296 BF16), although the 128 MiB cache holds 3.6x fewer BF16 rows.
+
+Matrix: Qwen4 UD-Q4_K_XL, k8v8, `--think on`, `--sessions 4`, ko LoRA default unless "no LoRA", 16 chat prompts (4 Korean, 4 English, 4 code, 4 math), 512 tokens, seeded. C1 = mean decode tok/s of the 16 sequential requests; C4 = aggregate of 4 concurrent (one per type), 2 reps. TPV = tokens per verify = n / (n − accepted). MTP arms ran B C C B; both reps are listed.
+
+| arm | t | TPV ko / en / code / math | TPV all | C1 tok/s | C4 tok/s |
+|---|---|---|---|---|---|
+| MTP 7, IQ4 table | 0 | 1.38 / 1.94 / 2.76 / 4.49 | 2.16 | 104.9 / 104.8 | 142.9 / 147.8 |
+| MTP 7, BF16 table | 0 | 1.45 / 1.96 / 2.96 / 4.41 | 2.23 | 105.7 / 105.6 | 142.7 / 142.0 |
+| MTP 7, IQ4 table | 1 | 1.31 / 1.42 / 1.75 / 2.54 | 1.63 | 82.9 / 82.8 | 134.5 / 131.6 |
+| MTP 7, BF16 table | 1 | 1.26 / 1.42 / 1.86 / 2.69 | 1.64 | 85.2 / 85.2 | 127.9 / 131.4 |
+| MTP 7, IQ4, no LoRA | 0 / 1 | - | 2.23 / 1.58 | 106.7 / 82.4 | 146.3 / 132.4 |
+| MTP 7, BF16, no LoRA | 0 / 1 | - | 2.26 / 1.70 | 106.9 / 87.7 | 144.8 / 132.8 |
+| DFlash-2 Q8_0, IQ4 table | 0 | 1.50 / 1.88 / 2.39 / 4.02 | 2.11 | 83.1 | 98.7 |
+| DFlash-2 Q8_0, BF16 table | 0 | 1.51 / 1.85 / 2.58 / 4.01 | 2.14 | 84.2 | 95.5 |
+| DFlash-2 Q8_0, IQ4 table | 1 | 1.57 / 1.78 / 2.32 / 3.65 | 2.07 | 78.0 | 95.2 |
+| DFlash-2 Q8_0, BF16 table | 1 | 1.46 / 1.75 / 2.30 / 3.57 | 2.00 | 77.0 | 94.8 |
+| DFlash-2 Q8_0, BF16, fixed block 8 | 0 / 1 | - | 2.22 / 2.09 | 74.9 / 69.0 | 77.7 / 75.1 |
+
+Quick check (`/v1/completions`, one essay prompt, C1 greedy, IQ4 table): DFlash-2 BF16 drafter 58.3 tok/s, Q8_0 drafter 67.7, the same acceptance (268 rounds, 244 of ~880 accepted); MTP 112.6. The BF16 drafter is dropped from the matrix because it only loses.
+
+Decision:
+- **BF16 table: kept as an option, not the default and not deployed.** Same speed (AR equal; MTP C1 +0.8 % greedy, +2.8 % at t=1, C4 −5 % / 0 % at t=1 with the IQ4 reps 131.6-134.5 against 127.9-131.4), and NLL equal within noise. The differences come from different greedy/seeded texts, not from a systematic acceptance change. It costs 41 GB of extra files and no RAM.
+- **DFlash-2 does not replace MTP.** At the production setting (t=1, ko LoRA) MTP leads C1 by 83-85 vs 77-78 tok/s and C4 by 128-135 vs 95. DFlash-2 keeps its acceptance at t=1 (2.0-2.07 vs MTP's 1.63) but pays a wider verify and a 5-layer drafter per step. The card's block 8 (`--draft-policy fixed`) is 10 % slower than the cost policy. The Dec 5 open item stands: give Qwen4 its own block-length cost table (the 27B table is used now).
+- **Spark gap not explained by the table.** The BF16 table does not raise DFlash-2 acceptance (2.14 vs 2.11 greedy, 2.00 vs 2.07 at t=1). The user's Spark (vLLM, NVFP4 target, the same drafter file sha256 50dd263e.., 7 speculative tokens, probabilistic draft sampling and block rejection, NVFP4 drafter MLP + FP8 head trimmed to 98,304 tokens, BF16 n-gram table offloaded to disk, t=1.0 top-p 0.95 top-k 20 min-p 0.05 presence 1.5; tap = each tapped layer's mixed single-stream attention input) logged a mean acceptance length of 1.30 over the last hour (49 windows, median 1.24, max 2.43), below our 2.0. Its speed comes from cheaper verify and draft steps, not acceptance. Not chased here.

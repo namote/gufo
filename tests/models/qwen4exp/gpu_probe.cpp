@@ -3,7 +3,7 @@
 //
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
 //           [--batch T] [--context N] [--yarn-factor F] [--dump logits.bin]
-//           [--logit-rows N] [--nll nll.bin]
+//           [--logit-rows N] [--nll nll.bin] [--ngram-table SOURCE]
 // The dump holds the last 64 rows of the final prefill pass, or with
 // --logit-rows the last N rows of every pass in position order. --nll
 // writes each position's negative log likelihood of the next prompt token
@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
   std::string dump_path;
   std::uint32_t every_pass_rows = 0;  ///< --logit-rows: rows kept per pass
   std::string nll_path;
+  std::string ngram_table;  ///< --ngram-table, as `gufo serve` takes it
   std::string mtp_path;
   std::string decode_text;
   std::string decode_ids_path;
@@ -286,6 +287,8 @@ int main(int argc, char** argv) {
       every_pass_rows = rows;
     } else if (arg == "--nll") {
       nll_path = next();
+    } else if (arg == "--ngram-table") {
+      ngram_table = next();
     } else if (arg == "--recurrent-state") {
       const auto value = next();
       if (value != "fp32" && value != "fp16") {
@@ -441,7 +444,8 @@ int main(int argc, char** argv) {
   }
   std::unique_ptr<q::NgramTable> ngram;
   if (c.ple_layer >= 0) {
-    ngram = q::NgramTable::ForModel(model_path, *reader, *weights, &error);
+    ngram = q::NgramTable::ForModel(model_path, *reader, *weights, ngram_table,
+                                    &error);
     if (!ngram) {
       std::fprintf(stderr, "n-gram table failed: %s\n", error.c_str());
       return 1;

@@ -437,7 +437,8 @@ int main(int argc, char** argv) {
     Require(c.vocab_size == 248320, "unexpected Flash-Next vocabulary");
     std::unique_ptr<q::NgramTable> ngram;
     if (c.ple_layer >= 0) {
-      ngram = q::NgramTable::ForModel(model_path, *reader, *weights, &error);
+      ngram =
+          q::NgramTable::ForModel(model_path, *reader, *weights, {}, &error);
       Require(bool(ngram), error);
     }
     auto device = q::rocm::DeviceModel::Upload(*weights, *reader, nullptr,

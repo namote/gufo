@@ -152,13 +152,22 @@ public:
          .recurrent_state = models::qwen4exp::rocm::GdnStateFormatName(
              model_->RecurrentState()),
          .process_instance = model_.get(),
-         .layout = {{"hc_mode",
-                     models::qwen4exp::HcModeName(model_->hc_mode())},
-                    {"kv_storage", model_->KvCacheName()}}},
+         .layout = Layout()},
         draft);
     if (!artifact_fingerprint.empty())
       persistence_ =
           TextRunnerPersistenceDescriptor{component_identity_, payload};
+  }
+
+  /// Continuation layout fields; an n-gram table replacement adds one, so
+  /// identities without it stay as they were.
+  [[nodiscard]] std::vector<IdentityField> Layout() const {
+    std::vector<IdentityField> layout{
+        {"hc_mode", models::qwen4exp::HcModeName(model_->hc_mode())},
+        {"kv_storage", model_->KvCacheName()}};
+    if (!model_->NgramTableName().empty())
+      layout.emplace_back("ngram_table", model_->NgramTableName());
+    return layout;
   }
 
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
@@ -907,6 +916,9 @@ public:
     if (model_->hc_mode() != fn::kDefaultHcMode)
       identity.deviations.push_back(
           "hc-mode " + std::string(fn::HcModeName(model_->hc_mode())));
+    if (!model_->NgramTableName().empty())
+      identity.deviations.push_back("ngram-table " +
+                                    std::string(model_->NgramTableName()));
     if (config.rope_scaling.Enabled())
       identity.deviations.push_back("yarn");
     if (model_->PrefillThroughCapacity() < 4224)
@@ -1274,6 +1286,9 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   const auto hc_mode = hc == spec.model_options.end()
                            ? std::nullopt
                            : models::qwen4exp::ParseHcMode(hc->second);
+  const auto ngram = spec.model_options.find("ngram-table");
+  const auto ngram_table =
+      ngram == spec.model_options.end() ? std::string{} : ngram->second;
   const auto qwen4exp_native_context = profile_config->context_length;
   const auto max_context = spec.max_context;
   // Static YaRN changes every request, so a context above Flash-Next's
@@ -1336,6 +1351,7 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
           .width_mode = spec.speculative_config.width_mode,
           .max_draft_tokens = spec.speculative_config.max_draft_tokens,
           .vision_model_path = spec.vision_model_path,
+          .ngram_table_path = ngram_table,
           .decode_concurrency = static_cast<std::uint32_t>(
               std::clamp<std::size_t>(spec.session_count, 1, 8)),
           .rope_scaling = rope_scaling,
@@ -1442,6 +1458,10 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   Logger::Info("loader",
                "event=hc_mode mode=" +
                    std::string(models::qwen4exp::HcModeName(model->hc_mode())));
+  if (!ngram_table.empty())
+    Logger::Info("loader", "event=ngram_table format=" +
+                               std::string(model->NgramTableName()) +
+                               " source=" + ngram_table);
   if (rope_scaling) {
     Logger::Info(
         "loader",
@@ -1458,6 +1478,30 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
                            &spec.disk_cache_config.model_artifact_fingerprint,
                            error, models::qwen::ArtifactIdentity)) {
     return false;
+  }
+  // A replaced n-gram table is part of the weights, so durable states name
+  // its files. Hashing their tens of GB at every start would read the whole
+  // release; the absolute path, size and modification time change whenever
+  // the bytes are replaced (a touched copy only costs a cold cache).
+  if (DiskCacheEnabled(spec.disk_cache_config) &&
+      !model->NgramTableFiles().empty()) {
+    try {
+      std::string parts = spec.disk_cache_config.model_artifact_fingerprint +
+                          "\nngram-table-v1";
+      for (const auto& file : model->NgramTableFiles())
+        parts += "\n" + std::filesystem::absolute(file).string() + "\n" +
+                 std::to_string(std::filesystem::file_size(file)) + "\n" +
+                 std::to_string(std::filesystem::last_write_time(file)
+                                    .time_since_epoch()
+                                    .count());
+      spec.disk_cache_config.model_artifact_fingerprint = crypto::Sha256Hex(
+          std::span(reinterpret_cast<const std::uint8_t*>(parts.data()),
+                    parts.size()));
+    } catch (const std::exception& e) {
+      SetError(error,
+               std::string("Failed to fingerprint --ngram-table: ") + e.what());
+      return false;
+    }
   }
   if (DiskCacheEnabled(spec.disk_cache_config) &&
       (spec.speculative_config.backend == TextSpeculativeBackend::kMtp ||

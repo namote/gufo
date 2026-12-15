@@ -270,8 +270,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   if (c.ple_layer >= 0) {
-    m->ngram_ =
-        NgramTable::ForModel(model_path, *m->reader_, *m->weights_, error_msg);
+    m->ngram_ = NgramTable::ForModel(model_path, *m->reader_, *m->weights_,
+                                     options.ngram_table_path, error_msg);
     if (!m->ngram_) {
       return nullptr;
     }

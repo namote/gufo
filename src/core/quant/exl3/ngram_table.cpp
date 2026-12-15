@@ -194,22 +194,15 @@ NgramTable NgramTable::Open(std::span<const std::filesystem::path> paths,
       Fail("invalid hash head range");
   }
   std::uint64_t first = 0;
-  const bool single = entries.contains(prefix + ".trellis");
-  for (std::size_t i = 0;; ++i) {
-    const auto key =
-        prefix +
-        (single ? ".trellis" : ".shard_" + std::to_string(i) + ".trellis");
-    const auto it = entries.find(key);
-    if (it == entries.end())
-      break;
-    const auto& e = it->second;
+  for (const auto& key : core::weights::ShardNames(
+           prefix, ".trellis",
+           [&](const std::string& t) { return entries.contains(t); })) {
+    const auto& e = entries.find(key)->second;
     if (e.dtype != "I16" || e.shape.size() != 2 ||
         e.shape[1] * 2 != row_bytes || e.shape[0] > out.rows - first)
       Fail("invalid row tensor");
     out.segments.push_back({first, e.shape[0], e.begin, e.file});
     first += e.shape[0];
-    if (single)
-      break;
   }
   if (first != out.rows || entries.size() != out.segments.size() + 4)
     Fail("missing, extra or incomplete shard tensors");

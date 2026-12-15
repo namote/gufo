@@ -104,7 +104,7 @@ template<class Set>
 void RegisterModelOption(ArgParser& parser,
                          const server::TextModelOption& option, Set set) {
   parser.AddCustomOption(
-      "", option.flag, "MODE", option.help, "Model",
+      "", option.flag, option.metavar, option.help, "Model",
       [&option, set](std::string_view, std::string_view value,
                      std::string* error) {
         if (!option.accepts(value)) {

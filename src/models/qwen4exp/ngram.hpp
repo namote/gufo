@@ -18,6 +18,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/quant/exl3/ngram_table.hpp"
 #include "src/core/weights/ngram_rows.hpp"
+#include "src/core/weights/row_shards.hpp"
 #include "src/models/qwen4exp/config.hpp"
 #include "src/models/qwen4exp/weights.hpp"
 
@@ -102,11 +103,19 @@ public:
       std::span<const std::filesystem::path> files, const Config& config,
       std::string* error_msg = nullptr);
 
-  /// The PLE table of a bound model: a native EXL3 pack's n-gram table
-  /// files, otherwise the GGUF ple_table of `reader`.
+  /// A table stored as safetensors row tensors (core::weights::FindRowShards)
+  /// whose width and row count match the model's PLE geometry.
+  [[nodiscard]] static std::unique_ptr<NgramTable> OpenRowShards(
+      const core::weights::RowShards& shards, const Config& config,
+      std::string* error_msg = nullptr);
+
+  /// The PLE table of a bound model: `table_source` when given (OpenRowShards
+  /// on the model's own n-gram tensor name, `--ngram-table`), else a native
+  /// EXL3 pack's n-gram table files, otherwise the GGUF ple_table of `reader`.
   [[nodiscard]] static std::unique_ptr<NgramTable> ForModel(
       const std::filesystem::path& model_path, const core::GgufReader& reader,
-      const ModelWeights& weights, std::string* error_msg = nullptr);
+      const ModelWeights& weights, const std::filesystem::path& table_source,
+      std::string* error_msg = nullptr);
 
   /// Gathers `rows.size()` rows into `out` (rows.size() * row_dim floats).
   /// Duplicate ids are read once. Returns false on any failed read.
@@ -128,6 +137,11 @@ public:
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
   [[nodiscard]] std::size_t RowBytes() const noexcept { return row_bytes_; }
+  /// The files OpenRowShards read the table from (empty otherwise).
+  [[nodiscard]] std::span<const std::filesystem::path> SourceFiles()
+      const noexcept {
+    return source_files_;
+  }
 
 private:
   NgramTable() = default;
@@ -139,6 +153,10 @@ private:
       std::uint64_t rows, std::uint32_t row_dim,
       core::weights::NgramRowDecoder decode, std::size_t row_bytes,
       std::string* error_msg);
+  /// Opens one handle per part file in the table's own I/O mode, so the
+  /// aligned reads of direct I/O hold for every part.
+  [[nodiscard]] bool OpenSegmentFiles(
+      std::span<const platform::PlatformFile> parts, std::string* error_msg);
   /// Starts the resident readers (and the warmer for direct I/O).
   void Start();
 
@@ -185,8 +203,11 @@ private:
   std::uint32_t row_dim_{0};
   std::size_t row_bytes_{0};
   unsigned ring_bits_{0};
-  std::vector<quant::exl3::NgramTable::Segment> segments_;
-  /// One handle per native table part (segments_[i].file indexes it).
+  /// Row runs of a table split over tensors or files; empty when the table
+  /// is one run at base_offset_ of file_.
+  std::vector<core::weights::RowShard> segments_;
+  std::vector<std::filesystem::path> source_files_;
+  /// One handle per table part (segments_[i].file indexes it).
   std::vector<platform::PlatformFile> segment_files_;
   std::vector<std::uint64_t> head_offsets_;
   std::vector<float> head_bias_;

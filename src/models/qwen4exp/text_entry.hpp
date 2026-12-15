@@ -8,12 +8,20 @@
 namespace gufo::server::qwen4exp_factory {
 bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
+inline constexpr TextModelOption kOptions[]{
+    models::qwen4exp::kHcModeOption,
+    {"--ngram-table",
+     "Read Qwen4's PLE n-gram table from the original safetensors instead "
+     "of the model file: model.safetensors.index.json, one of its shard "
+     "files, or their directory (default: the model file's own table)",
+     "--ngram-table needs a path",
+     [](std::string_view v) { return !v.empty(); }, "PATH"}};
 inline constexpr TextModelFactory entry{
     .storage = {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true,
                 true, true, cli::KvCacheType::kFp16, true, true, false},
     .native_type = "qwen4_exp_text",
     .open_native = models::qwen4exp::OpenArtifactMetadata,
-    .options = std::span(&models::qwen4exp::kHcModeOption, 1),
+    .options = kOptions,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,
 #endif

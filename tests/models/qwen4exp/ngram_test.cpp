@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,8 @@
 #include <vector>
 
 #include "src/core/platform/fs.hpp"
+#include "src/core/quant/exl3/format.hpp"
+#include "src/core/weights/row_shards.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace q = gufo::models::qwen4exp;
@@ -558,7 +561,252 @@ void TestCounters() {
 }
 }  // namespace
 
+// The PLE table split into BF16 shard tensors over two safetensors files
+// (the original release's layout): every row reads back from its shard in
+// index order, whichever path names the table, and agrees with an IQ4_NL
+// table of the same values to IQ4 error.
+float ShardValue(std::uint64_t row, std::uint32_t col) {
+  return std::sin(static_cast<float>(row) * 0.37F +
+                  static_cast<float>(col) * 0.11F) +
+         0.01F * static_cast<float>(row % 7);
+}
+
+std::uint16_t Bfloat(float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, 4);
+  return static_cast<std::uint16_t>(bits >> 16);
+}
+
+float FromBfloat(std::uint16_t h) {
+  const std::uint32_t bits = std::uint32_t{h} << 16;
+  float v = 0;
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
+
+struct ShardTensor {
+  std::string name;
+  std::uint64_t first, rows;
+};
+
+// Writes BF16 [rows, dim] tensors holding ShardValue rows; the header is
+// padded so the payload, and so every row, sits off the 4 KiB grid.
+void WriteShards(const std::filesystem::path& path, std::uint32_t dim,
+                 std::span<const ShardTensor> tensors) {
+  std::string header = "{";
+  std::uint64_t at = 0;
+  for (const auto& t : tensors) {
+    const auto bytes = t.rows * dim * 2;
+    header += (header.size() > 1 ? "," : "") + std::string("\"") + t.name +
+              "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(t.rows) +
+              "," + std::to_string(dim) + "],\"data_offsets\":[" +
+              std::to_string(at) + "," + std::to_string(at + bytes) + "]}";
+    at += bytes;
+  }
+  header += "}";
+  header.resize(4096 + 90 - 8, ' ');
+  std::ofstream out(path, std::ios::binary);
+  const std::uint64_t length = header.size();
+  out.write(reinterpret_cast<const char*>(&length), 8);
+  out.write(header.data(), static_cast<std::streamsize>(header.size()));
+  for (const auto& t : tensors)
+    for (std::uint64_t r = t.first; r < t.first + t.rows; ++r)
+      for (std::uint32_t i = 0; i < dim; ++i) {
+        const auto h = Bfloat(ShardValue(r, i));
+        out.write(reinterpret_cast<const char*>(&h), 2);
+      }
+  Check(out.good(), "safetensors shard fixture written");
+}
+
+void WriteIndex(const std::filesystem::path& path,
+                std::span<const std::pair<std::string, std::string>> map) {
+  std::string json = "{\"metadata\":{},\"weight_map\":{";
+  for (std::size_t i = 0; i < map.size(); ++i)
+    json += (i ? "," : "") + std::string("\"") + map[i].first + "\":\"" +
+            map[i].second + "\"";
+  json += "}}";
+  std::ofstream(path) << json;
+}
+
+void TestRowShards() {
+  constexpr std::uint32_t dim = 128;  // 256-byte rows, Qwen4's PLE width
+  const std::string name =
+      "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+  const std::array<ShardTensor, 3> shards{
+      {{name + ".shard_0.weight", 0, 700},
+       {name + ".shard_1.weight", 700, 900},
+       {name + ".shard_2.weight", 1600, 450}}};
+  constexpr std::uint64_t rows = 2050;
+  TemporaryDirectory temp("qwen-ngram-shards");
+  const auto dir = temp.path() / "original";
+  std::filesystem::create_directory(dir);
+  const std::array<ShardTensor, 3> first{
+      {shards[0], {"model.other.weight", 0, 3}, shards[2]}};
+  WriteShards(dir / "model-00001-of-00002.safetensors", dim, first);
+  WriteShards(dir / "model-00002-of-00002.safetensors", dim,
+              std::span(shards).subspan(1, 1));
+  const std::array<std::pair<std::string, std::string>, 4> map{
+      {{shards[0].name, "model-00001-of-00002.safetensors"},
+       {"model.other.weight", "model-00001-of-00002.safetensors"},
+       {shards[1].name, "model-00002-of-00002.safetensors"},
+       {shards[2].name, "model-00001-of-00002.safetensors"}}};
+  WriteIndex(dir / "model.safetensors.index.json", map);
+
+  q::Config c;
+  c.ple_layer = 1;
+  c.ple_head_dim = dim;
+  c.ple_rows = rows;
+
+  // Every row once, shuffled, plus duplicates; above kBatchJobs so the
+  // sorted file-order path runs too.
+  std::vector<std::uint32_t> ids(rows + 40);
+  for (std::size_t i = 0; i < ids.size(); ++i)
+    ids[i] = static_cast<std::uint32_t>((i * 1031 + 5) % rows);
+  const auto check_rows = [&](q::NgramTable& table,
+                              std::span<const std::uint32_t> wanted,
+                              const char* what) {
+    std::vector<float> out(wanted.size() * dim, -1.0F);
+    Check(table.Read(wanted, out), what);
+    for (std::size_t j = 0; j < wanted.size(); ++j)
+      for (std::uint32_t i = 0; i < dim; ++i)
+        Check(out[j * dim + i] == FromBfloat(Bfloat(ShardValue(wanted[j], i))),
+              what);
+  };
+  for (const auto& source : {dir / "model.safetensors.index.json",
+                             dir / "model-00002-of-00002.safetensors", dir}) {
+    std::string error;
+    auto table = q::NgramTable::OpenRowShards(
+        gufo::core::weights::FindRowShards(source, name), c, &error);
+    Check(table != nullptr, error.c_str());
+    if (!table)
+      continue;
+    check_rows(*table, ids, "sharded BF16 rows in index order");
+    const std::array<std::uint32_t, 6> edges{0, 699, 700, 1599, 1600, 2049};
+    check_rows(*table, edges, "rows at shard boundaries");
+  }
+
+  // An IQ4_NL copy of the same rows (nearest codebook value, scale from
+  // the block's largest magnitude) agrees row for row.
+  {
+    constexpr std::array<int, 16> values{-127, -104, -83, -65, -49, -35,
+                                         -22,  -10,  1,   13,  25,  38,
+                                         53,   69,   89,  113};
+    const auto iq4 = temp.path() / "iq4.bin";
+    {
+      std::ofstream out(iq4, std::ios::binary);
+      for (std::uint64_t r = 0; r < rows; ++r)
+        for (std::uint32_t b = 0; b < dim / 32; ++b) {
+          float amax = 0, max = 0;
+          for (std::uint32_t i = 0; i < 32; ++i) {
+            const float v = ShardValue(r, b * 32 + i);
+            if (std::fabs(v) > amax) {
+              amax = std::fabs(v);
+              max = v;
+            }
+          }
+          const float d = max / -127.0F;
+          const auto half = gufo::quant::exl3::HalfFromDouble(d);
+          const float dq = gufo::quant::exl3::HalfToDouble(half);
+          out.write(reinterpret_cast<const char*>(&half), 2);
+          std::array<std::uint8_t, 32> q{};
+          for (std::uint32_t i = 0; i < 32; ++i) {
+            const float v = ShardValue(r, b * 32 + i);
+            float best = INFINITY;
+            for (std::uint8_t k = 0; k < 16; ++k)
+              if (std::fabs(values[k] * dq - v) < best) {
+                best = std::fabs(values[k] * dq - v);
+                q[i] = k;
+              }
+          }
+          for (std::uint32_t i = 0; i < 16; ++i)
+            out.put(static_cast<char>(q[i] | (q[i + 16] << 4)));
+        }
+    }
+    std::string error;
+    auto quantized =
+        OpenTable(iq4, 0, rows, dim, gufo::core::GgmlType::kIQ4_NL, &error);
+    auto bfloat = q::NgramTable::OpenRowShards(
+        gufo::core::weights::FindRowShards(dir, name), c, &error);
+    Check(quantized && bfloat, "both tables open");
+    if (quantized && bfloat) {
+      std::vector<float> a(ids.size() * dim), b(ids.size() * dim);
+      Check(quantized->Read(ids, a) && bfloat->Read(ids, b), "both gathers");
+      double worst = 1;
+      for (std::size_t j = 0; j < ids.size(); ++j) {
+        double dot = 0, na = 0, nb = 0;
+        for (std::uint32_t i = 0; i < dim; ++i) {
+          dot += double{a[j * dim + i]} * b[j * dim + i];
+          na += double{a[j * dim + i]} * a[j * dim + i];
+          nb += double{b[j * dim + i]} * b[j * dim + i];
+        }
+        worst = std::min(worst, dot / std::sqrt(na * nb));
+      }
+      Check(worst > 0.99, "BF16 and IQ4_NL rows agree row for row");
+    }
+  }
+
+  // One unsharded `.weight` in a lone model.safetensors (no index).
+  {
+    const auto lone = temp.path() / "lone";
+    std::filesystem::create_directory(lone);
+    const std::array<ShardTensor, 1> whole{{{name + ".weight", 0, rows}}};
+    WriteShards(lone / "model.safetensors", dim, whole);
+    std::string error;
+    auto table = q::NgramTable::OpenRowShards(
+        gufo::core::weights::FindRowShards(lone, name), c, &error);
+    Check(table != nullptr, error.c_str());
+    if (table)
+      check_rows(*table, ids, "unsharded BF16 table");
+  }
+
+  // Refusals: a model of another geometry, a gap in the shard numbers, a
+  // missing source and a truncated (partially downloaded) file.
+  {
+    q::Config other = c;
+    other.ple_rows = rows + 1;
+    std::string error;
+    Check(q::NgramTable::OpenRowShards(
+              gufo::core::weights::FindRowShards(dir, name), other, &error) ==
+                  nullptr &&
+              error.find("model needs") != std::string::npos,
+          "table shorter than the hashed rows refused");
+    other.ple_rows = rows - 1;
+    Check(q::NgramTable::OpenRowShards(
+              gufo::core::weights::FindRowShards(dir, name), other, &error) !=
+              nullptr,
+          "table padded past the hashed rows accepted");
+    other.ple_head_dim = dim / 2;
+    Check(q::NgramTable::OpenRowShards(
+              gufo::core::weights::FindRowShards(dir, name), other, &error) ==
+              nullptr,
+          "width mismatch refused");
+  }
+  const auto refused = [&](const std::filesystem::path& source,
+                           const char* what) {
+    bool threw = false;
+    try {
+      (void)gufo::core::weights::FindRowShards(source, name);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Check(threw, what);
+  };
+  const auto gap = temp.path() / "gap";
+  std::filesystem::create_directory(gap);
+  std::filesystem::copy(dir / "model-00001-of-00002.safetensors", gap);
+  const std::array<std::pair<std::string, std::string>, 2> gap_map{
+      {{shards[0].name, "model-00001-of-00002.safetensors"},
+       {shards[2].name, "model-00001-of-00002.safetensors"}}};
+  WriteIndex(gap / "model.safetensors.index.json", gap_map);
+  refused(gap, "shard gap refused");
+  refused(temp.path() / "missing", "missing source refused");
+  std::filesystem::resize_file(dir / "model-00002-of-00002.safetensors",
+                               4096 + 90 + 1000);
+  refused(dir, "truncated shard file refused");
+}
+
 int main() {
+  TestRowShards();
   TestReplacedPath();
   TestHash();
   TestTable();

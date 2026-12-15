@@ -325,6 +325,7 @@ add_library(gufo_core STATIC
   src/eval/regrade.cpp
   src/core/hip/hipblaslt_plan_database.cpp
   src/core/weights/reencode.cpp
+  src/core/weights/row_shards.cpp
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
   src/core/quant/rotation.cpp

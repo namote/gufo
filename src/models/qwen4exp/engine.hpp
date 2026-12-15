@@ -83,6 +83,9 @@ struct ModelOptions {
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = core::speculative::kDefaultDraftTokens;
   std::string vision_model_path;
+  /// `--ngram-table`: read the PLE n-gram rows from these safetensors
+  /// (NgramTable::ForModel) instead of the artifact's own table.
+  std::string ngram_table_path;
   /// Serving capacity for graph capture and MTP pricing. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
   std::uint32_t decode_concurrency = 1;
@@ -293,6 +296,19 @@ public:
   }
   /// The mixers' compute mode (ModelOptions::hc_mode).
   [[nodiscard]] HcMode hc_mode() const noexcept { return options_.hc_mode; }
+  /// Row format of the PLE n-gram table when `--ngram-table` replaced the
+  /// artifact's own; empty otherwise. It changes every output, so it keys
+  /// continuation identity.
+  /// The files of a `--ngram-table` replacement, for disk-cache identity.
+  [[nodiscard]] std::span<const std::filesystem::path> NgramTableFiles()
+      const noexcept {
+    return ngram_ ? ngram_->SourceFiles()
+                  : std::span<const std::filesystem::path>{};
+  }
+  [[nodiscard]] std::string_view NgramTableName() const noexcept {
+    return options_.ngram_table_path.empty() ? std::string_view{}
+                                             : "safetensors-bf16";
+  }
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }

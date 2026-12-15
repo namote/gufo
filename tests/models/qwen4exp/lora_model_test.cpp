@@ -584,7 +584,8 @@ int main(int argc, char** argv) {
     const auto& c = weights->config;
     std::unique_ptr<qfn::NgramTable> ngram;
     if (c.ple_layer >= 0) {
-      ngram = qfn::NgramTable::ForModel(args.model, *reader, *weights, &error);
+      ngram =
+          qfn::NgramTable::ForModel(args.model, *reader, *weights, {}, &error);
       Require(ngram != nullptr, error);
     }
 
