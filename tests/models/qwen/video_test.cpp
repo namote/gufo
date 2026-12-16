@@ -2,6 +2,7 @@
 // timestamps against values computed from the processor definition
 // (Qwen3VLVideoProcessor with the checkpoints' video_preprocessor_config.json),
 // container decoding (H.264/MP4, VP9/WebM, an audio track, display rotation),
+// the license of the linked FFmpeg libraries (LGPL only, THIRD_PARTY_NOTICES),
 // prompt framing, positions and cache identity. With an mmproj argument it
 // also compares the GPU encoder's frame-pair forward with an F32 CPU forward
 // written from the model definition.
@@ -34,6 +35,13 @@
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/image_cache.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libswscale/swscale.h>
+}
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -68,6 +76,22 @@ std::shared_ptr<const std::vector<std::uint8_t>> ReadFixture(
     std::string_view name) {
   return std::make_shared<const std::vector<std::uint8_t>>(
       gufo::core::ReadImageFile(Fixtures() / name));
+}
+
+// The FFmpeg libraries loaded at run time must be the LGPL-2.1-or-later
+// build (.devops/nix/ffmpeg-lgpl.nix): a GPL, version3 or nonfree build would
+// change the license of the linked binary.
+void TestLicense() {
+  constexpr std::string_view kLgpl = "LGPL version 2.1 or later";
+  for (const char* license : {avformat_license(), avcodec_license(),
+                              avutil_license(), swscale_license()})
+    Require(license == kLgpl,
+            "linked FFmpeg license is LGPL 2.1: " + std::string(license));
+  const std::string configuration = avcodec_configuration();
+  for (std::string_view flag :
+       {"--enable-gpl", "--enable-version3", "--enable-nonfree"})
+    Require(configuration.find(flag) == std::string::npos,
+            "linked FFmpeg configured without " + std::string(flag));
 }
 
 // make_fixtures.py: frame i is one solid color.
@@ -661,11 +685,14 @@ int main(int argc, char** argv) {
   try {
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     if (args.empty()) {
+      TestLicense();
       TestSampling();
       TestDecoding();
       TestTransport();
       TestPrompt();
-      std::cout << "video sampling, decoding, transport and prompt: passed\n";
+      std::cout << "FFmpeg " << av_version_info() << ", " << avcodec_license()
+                << "\nvideo license, sampling, decoding, transport and prompt: "
+                   "passed\n";
       return 0;
     }
     if (args.size() == 4 && args[0] == "--decode-time")

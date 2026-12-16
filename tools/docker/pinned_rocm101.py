@@ -40,7 +40,7 @@ import sys
 IMAGE = "sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468"
 IMAGE_TAG = "ai-tools/gufo-eval:native-exl3-vision-rocm101"
 NIX_VOLUME = "gufo-nix"
-ENV = "/nix/store/65ksrp4rfgpz1wfyxdqfs3syl2m13p80-gufo-0-unstable-dirty-env"
+ENV = "/nix/store/fc0cyhs7rwg54ix096d9qvl9dwnhb4x3-gufo-0-unstable-dirty-env"
 ROCR_LIB = "/nix/store/88jjsz00km321bcl9851aiwwdig79b4l-rocm-runtime-10.1/lib"
 GLIBC = "/nix/store/pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57"
 GCC_PREFIX = "/nix/store/l3msfz6rylwsyhnjzsbr8ylfshh1xw5f-gcc-prefix"

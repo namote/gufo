@@ -299,7 +299,7 @@ limits disallow those pins. Gufo leaves `HSA_USERPTR_FOR_PAGED_MEM` unchanged.
 | hipCUB, rocPRIM, rocWMMA headers | Compiled GPU kernels |
 | ICU, libcurl, OpenSSL, libpng, libjpeg, libwebp | Tokenization, HTTPS, hashing and images |
 | libsndfile, libsoxr | Audio decoding and reference-compatible resampling |
-| FFmpeg libavformat, libavcodec, libavutil, libswscale | Video input decoding (chat `video_url`); linked |
+| FFmpeg libavformat, libavcodec, libavutil, libswscale | Video input decoding (chat `video_url`); dynamically linked, LGPL-2.1-or-later build only |
 | FFmpeg and ffprobe | Video/audio output; invoked as separate executables |
 
 Install ROCm using [AMD's Linux instructions](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/).
@@ -311,7 +311,19 @@ For example, on Debian/Ubuntu the ordinary system libraries are:
 ```sh
 sudo apt install build-essential cmake ninja-build pkg-config \
   libicu-dev libcurl4-openssl-dev libssl-dev libpng-dev libjpeg-dev libwebp-dev libsndfile1-dev libsoxr-dev \
-  libavformat-dev libavcodec-dev libswscale-dev ffmpeg
+  nasm libdav1d-dev ffmpeg
+
+# FFmpeg libraries for video input, LGPL-only: distribution libav* packages
+# are GPL builds, which would make the linked binary GPL. These are the flags
+# of .devops/nix/ffmpeg-lgpl.nix (the Nix build: nix build .#ffmpeg-lgpl).
+curl -L https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz | tar xJ
+(cd ffmpeg-9.0.2 && ./configure --prefix="$HOME/.local/ffmpeg-lgpl" \
+  --enable-shared --disable-static --disable-autodetect --disable-everything \
+  --disable-programs --disable-doc --disable-network --disable-avdevice \
+  --disable-avfilter --disable-swresample --enable-zlib --enable-libdav1d \
+  --enable-demuxer=mov,matroska --enable-decoder=h264,hevc,vp8,vp9,libdav1d \
+  --enable-parser=h264,hevc,vp8,vp9,av1 && make -j8 install)
+export PKG_CONFIG_PATH="$HOME/.local/ffmpeg-lgpl/lib/pkgconfig"
 
 # ROCm libraries from the table, named as AMD's repository ships them.
 sudo apt install hipblas-dev hipblaslt-dev rocblas-dev \

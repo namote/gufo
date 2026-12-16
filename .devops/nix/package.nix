@@ -13,6 +13,7 @@
   libsndfile,
   soxr,
   openssl,
+  ffmpeg-lgpl,
   ffmpeg-headless,
   ccache,
   rocmPackages,
@@ -77,7 +78,9 @@ stdenv.mkDerivation {
     libsndfile
     soxr
     openssl
-    ffmpeg-headless
+    # Linked for video input: LGPL-only (ffmpeg-lgpl.nix). ffmpeg-headless
+    # (GPL) stays out of the link and only supplies the executables below.
+    ffmpeg-lgpl
     rocmPackages.clr
     rocmPackages.hipblas
     rocmPackages.hipblaslt
@@ -143,7 +146,7 @@ stdenv.mkDerivation {
   '';
 
   passthru = {
-    inherit releaseVersion revision rocmPackages rocmRuntime;
+    inherit releaseVersion revision rocmPackages rocmRuntime ffmpeg-lgpl;
     toolchain = {
       targetPlatform = "x86_64-linux";
       targetGpu = "gfx1151";

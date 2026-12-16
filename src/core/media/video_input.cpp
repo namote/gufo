@@ -7,6 +7,7 @@ extern "C" {
 #include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 #include <libavutil/mem.h>
 #include <libswscale/swscale.h>
 }
@@ -107,6 +108,14 @@ struct Demuxer {
   Demuxer& operator=(const Demuxer&) = delete;
   // `io` points at `memory`.
   explicit Demuxer(std::span<const std::uint8_t> bytes) : memory{bytes} {
+    // FFmpeg logs to stderr; keep warnings and errors only. The LGPL build
+    // has no file protocol, so every open of custom I/O would log at info
+    // level that the protocol is unknown.
+    static const bool quiet = [] {
+      av_log_set_level(AV_LOG_WARNING);
+      return true;
+    }();
+    (void)quiet;
     auto* buffer = static_cast<std::uint8_t*>(av_malloc(kIoBuffer));
     if (buffer == nullptr)
       throw std::bad_alloc();

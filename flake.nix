@@ -166,6 +166,8 @@
                 # binary cache already holds.
                 inherit (pkgs.${system}) ccache;
               };
+          # The LGPL-only FFmpeg libraries Gufo links (video input).
+          ffmpeg-lgpl = gufoPackages.${system}.ffmpeg-lgpl;
           # Optional benchmark packages: excluded from Gufo, the default
           # development shell and hosted checks.
           llama-cpp-reference = llamaReferences.${system}.release;
@@ -183,7 +185,8 @@
             packages = [
               (pythonTools system)
               pkgs.${system}.clang-tools
-              pkgs.${system}.ffmpeg-headless
+              # Executables only: the linked libraries are ffmpeg-lgpl.
+              pkgs.${system}.ffmpeg-headless.bin
               pkgs.${system}.sox
               pkgs.${system}.rocmPackages.rocprofiler-sdk
               pkgs.${system}.sqlite
@@ -361,7 +364,7 @@
               pkgsSys.libsndfile
               pkgsSys.soxr
               pkgsSys.openssl
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg-lgpl
             ];
             src = staticAnalysisSource;
           } ''
@@ -481,7 +484,7 @@
               pkgsSys.libsndfile
               pkgsSys.soxr
               pkgsSys.openssl
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg-lgpl
             ];
             src = testSource;
           } ''

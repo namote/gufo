@@ -42,12 +42,28 @@ closure used for the Flash-Next B1–B7 builds and GPU passes: image
 (`sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468`),
 the `gufo-nix` Docker volume read-only at `/nix`, the exported variables of the
 stored development environment
-`/nix/store/65ksrp4rfgpz1wfyxdqfs3syl2m13p80-gufo-0-unstable-dirty-env`, and
+`/nix/store/fc0cyhs7rwg54ix096d9qvl9dwnhb4x3-gufo-0-unstable-dirty-env`, and
 `LD_LIBRARY_PATH` set to the ROCm 10.1 runtime
 `/nix/store/88jjsz00km321bcl9851aiwwdig79b4l-rocm-runtime-10.1/lib`. Every
 container runs as `1000:1000` with no network. CPU containers have 16 GiB
 and 8 CPUs and no devices. GPU containers add `/dev/kfd`, `/dev/dri`,
 `--ipc host`, the render and kfd groups, and 100 GiB.
+
+The stored environment is the dev environment of `packages.x86_64-linux.default`
+(the gufo package, not the dev shell), made in the `nixos/nix` image with the
+volume mounted read-write and a copy of the tracked tree at `/src`, and kept
+as a GC root by the profile `/nix/var/nix/profiles/gufo-dev-env`:
+
+```sh
+docker run --rm -v gufo-nix:/nix -v "$TREE:/src:ro" \
+  -e NIX_CONFIG=$'experimental-features = nix-command flakes\naccept-flake-config = true' \
+  nixos/nix nix print-dev-env --json --profile /nix/var/nix/profiles/gufo-dev-env \
+  path:/src#packages.x86_64-linux.default >/dev/null
+```
+
+After it changes, update `ENV` and reconfigure each `DIR/obj` without its
+`CMakeFiles/<cmake version>`: CMake caches the compiler's implicit link
+directories (and so the binary's RUNPATH) there.
 
 ```sh
 tools/docker/build.sh [--build-dir DIR] [targets...]   # incremental CPU build of DIR/obj

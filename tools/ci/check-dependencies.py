@@ -38,6 +38,13 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "ICU",
     "curl / libcurl",
     "FFmpeg",
+    "FFmpeg libraries",
+    "dav1d",
+}
+
+# Linked libraries whose license must stay exactly this, so the binary stays MIT.
+REQUIRED_LINKED_LICENSES = {
+    "FFmpeg libraries": "LGPL-2.1-or-later",
 }
 
 REQUIRED_EVALUATION_COMPONENTS = {
@@ -99,6 +106,13 @@ def verify_dependencies(
                 f"{notices_file.name}"
             )
 
+    for name, spdx in REQUIRED_LINKED_LICENSES.items():
+        if name in components and components[name]["spdx"] != spdx:
+            errors.append(
+                f"Linked component '{name}' must be '{spdx}', "
+                f"not '{components[name]['spdx']}'"
+            )
+
     # 2. Check package.nix inputs consistency
     for nix_file in (package_nix_file, flake_nix_file):
         if not nix_file.is_file():
@@ -111,6 +125,7 @@ def verify_dependencies(
             "icu",
             "curl",
             "ffmpeg-headless",
+            "ffmpeg-lgpl",
         ]:
             if dep not in pkg_content:
                 errors.append(f"Expected dependency '{dep}' missing from {package_nix_file.name}")

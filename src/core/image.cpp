@@ -507,15 +507,15 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
                 : "image data URL must be base64-encoded");
     const std::string media = header.substr(0, header.find(';'));
     if (video   ? (media != "video/mp4" && media != "video/webm" &&
-                   media != "video/quicktime" && media != "video/x-matroska")
+                 media != "video/quicktime" && media != "video/x-matroska")
         : audio ? (media != "audio/wav" && media != "audio/x-wav" &&
                    media != "audio/mpeg" && media != "audio/mp3" &&
                    media != "audio/flac" && media != "audio/ogg")
                 : (media != "image/png" && media != "image/jpeg" &&
                    media != "image/jpg" && media != "image/webp"))
       throw std::invalid_argument(
-          video   ? "video data URL type \"" + media +
-                        "\" is not supported; use MP4 or WebM"
+          video ? "video data URL type \"" + media +
+                      "\" is not supported; use MP4 or WebM"
           : audio ? "unsupported audio data URL type"
                   : "image data URL type \"" + media +
                         "\" is not supported; use PNG, JPEG or WebP");
