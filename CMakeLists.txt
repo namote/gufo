@@ -89,6 +89,9 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
 pkg_check_modules(SOXR REQUIRED IMPORTED_TARGET soxr)
+# Video input: demux and decode frames (src/core/media/video_input.cpp).
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET
+  libavformat libavcodec libavutil libswscale)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
   "FFmpeg executable used for generated media")
@@ -293,6 +296,7 @@ add_library(gufo_core STATIC
   src/core/adapt/session_adaptation.cpp
   src/core/image.cpp
   src/core/media/image_resize.cpp
+  src/core/media/video_input.cpp
   src/core/crypto/sha256.cpp
   src/core/device_code_identity.cpp
   src/core/weight_tensors.cpp
@@ -341,7 +345,7 @@ target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 # (src/core/quant/exl3/coverage.cpp).
 target_link_libraries(gufo_core PUBLIC gufo_cache gufo_platform gufo_logging ICU::uc ICU::i18n
   Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
-  OpenSSL::Crypto)
+  OpenSSL::Crypto PkgConfig::LIBAV)
 
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)

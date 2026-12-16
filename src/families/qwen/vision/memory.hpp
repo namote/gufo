@@ -58,11 +58,13 @@ struct ImageMemory {
 /// Allocation sizes in Encoder::Encode, excluding resident weights, CPU input
 /// and implementation-owned BLAS workspace. Admission retains separate device
 /// and host headroom for the runtime. RGB upload's pinned copy is included.
+/// `frames` is 2 for a video frame pair, whose frames upload together.
 inline ImageMemory EstimateImageMemory(std::uint32_t width,
                                        std::uint32_t height,
                                        std::uint32_t output_width,
-                                       bool native_exl3 = false) {
-  if (output_width > 65536 || output_width == 0)
+                                       bool native_exl3 = false,
+                                       std::uint32_t frames = 1) {
+  if (output_width > 65536 || output_width == 0 || frames == 0 || frames > 2)
     throw std::invalid_argument("invalid vision memory geometry");
   const auto plan = PlanImageEncoding(width, height);
   const std::size_t pixels = std::size_t{width} * height;
@@ -74,7 +76,7 @@ inline ImageMemory EstimateImageMemory(std::uint32_t width,
   // Whole image: RGB, pinned upload (at most 16 MiB), FP32 residual, Q/K/V,
   // attention output, one attention tile's scores/probabilities/output.
   const std::size_t whole =
-      pixels * 3 + std::min(pixels * 3, std::size_t{16} << 20) +
+      pixels * 3 * frames + std::min(pixels * 3, std::size_t{16} << 20) +
       count * 1152 * 4 + 3 * count * 1152 * 2 + count * 1152 * 2 +
       16 * tile * count * (4 + 2) + tile * 1152 * 4;
   // One chunk: FP32 projection output and 16-bit normalized/activated input.

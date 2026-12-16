@@ -1562,6 +1562,50 @@ checks must run in a separate authorized window, not beside live production.
 Streaming objects use `chat.completion.chunk` and end with the compatibility
 sentinel expected by common clients.
 
+### Video input
+
+Qwen models with a loaded vision encoder (Qwen4, Qwen3.8 Flash-Next and
+Qwen3.8 27B) accept video parts in `user` and `tool` messages of
+`/v1/chat/completions`:
+
+```json
+{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,...", "fps": 2}}
+```
+
+`url` is a base64 data URL (`video/mp4`, `video/webm`, `video/quicktime`,
+`video/x-matroska`) or a public HTTPS URL, read with the same destination
+checks as images. Encoded videos share their own 64 MiB request budget and the
+request's 15-second read deadline; decoding all videos of a request has 60
+seconds. A base64 video also counts toward the request body, 8 MiB by default
+(about 6 MB of video): raise `--max-request-bytes` to send larger data URLs,
+or send an HTTPS URL. MP4/MOV and
+Matroska/WebM containers with H.264, HEVC, VP8, VP9 or AV1 video are decoded.
+Only the video stream is read: an audio track is ignored (the models have no
+audio encoder), and it costs no decode time. Phone videos are shown upright
+from their display rotation.
+
+Sampling follows the checkpoint's video processor: `fps` frames per second
+(default 2, any positive rate up to 1000) of the source rate (24 when the
+container states none), at least 4 and at most 768 frames and never more
+than the video holds, spread uniformly over the whole video. A video with
+fewer than 2 frames is rejected. All sampled frames share one size whose
+total over the frames lies between 4,096 and 25,165,824 pixels, in multiples
+of 32 pixels; frames are paired in time (an odd last frame is repeated). Each
+pair becomes `<t seconds><|vision_start|>` plus one soft token per 32x32
+pixels and `<|vision_end|>`, where `t` is the pair's mean time to one
+decimal, so the model sees the order and timing of the frames. For example
+a 10-second 640x360 clip sampled at 2 fps gives 10 pairs of 640x352 frames,
+2,200 soft tokens plus about 100 framing tokens. Video tokens count toward
+the context and `usage.prompt_tokens`; a video that does not fit the context
+is rejected. `/v1/models` lists `video` in `input_modalities` and `/props`
+sets `modalities.video` when video parts are accepted.
+
+The decoded, sampled and resized frames are reused across requests that send
+the same bytes at the same `fps` (a separate 256 MiB CPU cache beside the
+image cache; `cache_prompt: false` bypasses it). The continuation identity
+covers every frame's pixels and the frame layout, so two videos never share a
+cached continuation even with identical text.
+
 ### Prompt progress
 
 Streaming `/v1/chat/completions`, `/v1/completions` and `/v1/responses` requests accept
@@ -2141,7 +2185,8 @@ Verify with `tests/functional/openai_sdk.py --suite tools`,
 `GET /v1/models` lists the configured text model and ready audio, video,
 image, and embedding services. Entries provide `id`, `object`, `created` and `owned_by`; the text
 entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
-for text-only serving or `["text", "image"]` when a vision encoder is loaded.
+for text-only serving or `["text", "image", "video"]` when a vision encoder is
+loaded and the model accepts video parts.
 Image support reflects the loaded projector, not the model name; launching a
 vision-capable model without its projector advertises text only. Audio/video
 entries describe their capability. Send the returned model ID in requests.
@@ -2209,7 +2254,9 @@ as the bearer credential when it is set.
 
 Qwen image inputs have no fixed image-count cap. Their expanded tokens must fit
 the model context; image-byte, pixel, request-body and read-time budgets still
-apply to the submitted history, including base64 images.
+apply to the submitted history, including base64 images. Videos are bounded
+the same way, by their own byte budget and the frame and pixel bounds of
+[video input](#video-input).
 
 The HTTP transport bounds connection count and request-body size. The scheduler
 bounds admission and output buffering and propagates client cancellation to

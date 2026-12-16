@@ -50,8 +50,8 @@ public:
     output_.append(text);
   }
 
-  // A message's content: text parts as data, each image as the vision
-  // placeholder run (control tokens) at its recorded offset.
+  // A message's content: text parts as data, each image or video as the
+  // vision placeholder run (control tokens) at its recorded offset.
   void Content(const ChatMessage& message, bool trim) {
     if (message.images.empty()) {
       Data(trim ? TrimReasoning(message.content)
@@ -65,7 +65,7 @@ public:
       output_.append(kVisionStart);
       if (image_offsets_ != nullptr)
         image_offsets_->push_back(output_.size());
-      output_.append(kImagePad).append(kVisionEnd);
+      output_.append(image.video ? kVideoPad : kImagePad).append(kVisionEnd);
       cursor = image.offset;
     }
     Data(std::string_view(message.content).substr(cursor));

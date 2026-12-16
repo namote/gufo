@@ -347,6 +347,8 @@ public:
   }
   /// Whether the loaded backend accepts image inputs in chat requests.
   [[nodiscard]] virtual bool supports_images() const { return false; }
+  /// Whether the loaded backend accepts video_url parts in chat requests.
+  [[nodiscard]] virtual bool supports_videos() const { return false; }
   /// Whether the model writes a turn as blocks and renders
   /// ChatMessage::parts in order (TextModelRunner::ReplaysTurnBlocks): request
   /// parsing then joins a Responses reasoning item after an answer to that

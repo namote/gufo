@@ -399,6 +399,15 @@ bool InferenceBackend::supports_images() const {
 #endif
 }
 
+bool InferenceBackend::supports_videos() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr && state->supports_videos;
+#else
+  return false;
+#endif
+}
+
 bool InferenceBackend::replays_turn_blocks() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();

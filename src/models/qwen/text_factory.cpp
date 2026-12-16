@@ -1115,6 +1115,7 @@ bool Install(std::shared_ptr<const hip::QwenGpuModel> model, TextModelSpec spec,
     PrepareVision(model->VisionEncoder());
     loaded.preset = model->SamplingPreset();
     loaded.supports_images = model->VisionEncoder() != nullptr;
+    loaded.supports_videos = loaded.supports_images;
     loaded.abliteration =
         DescribeAbliteration(ListProfiles(model->Abliteration()));
     loaded.loras = model->Loras();

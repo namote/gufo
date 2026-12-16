@@ -8,22 +8,27 @@ __device__ inline uint2 PatchCoordinate(unsigned token, unsigned grid_width,
   return {group % (grid_width / merge) * merge + token % merge,
           group / (grid_width / merge) * merge + token % area / merge};
 }
-// Per-channel normalization and temporal replication are independent of patch
-// ordering. A partial patch reads the caller's padding value.
+// Per-channel normalization and temporal frames are independent of patch
+// ordering. Temporal frame t reads `pixels + t * frame_stride`; a zero stride
+// replicates one image over all frames. A partial patch reads the caller's
+// padding value.
 template<class T, class Normalize>
 void Patchify(const uint8_t* pixels, T* patches, unsigned width,
               unsigned height, unsigned grid_width, unsigned size,
               unsigned frames, unsigned merge, unsigned begin, unsigned rows,
-              float fill, hipStream_t stream, Normalize normalize) {
+              float fill, hipStream_t stream, Normalize normalize,
+              size_t frame_stride = 0) {
   const unsigned plane = size * size, inner = 3 * frames * plane;
   elementwise::Transform(
       size_t(rows) * inner, stream, [=] __device__(size_t i) {
         const auto cell = PatchCoordinate(begin + i / inner, grid_width, merge);
         const unsigned e = i % inner, c = e / (frames * plane),
+                       t = (e / plane) % frames,
                        y = cell.y * size + (e % plane) / size,
                        x = cell.x * size + e % size;
         const float value = (x < width && y < height)
-                                ? float(pixels[(size_t(y) * width + x) * 3 + c])
+                                ? float(pixels[t * frame_stride +
+                                               (size_t(y) * width + x) * 3 + c])
                                 : fill;
         patches[i] = T(normalize(value, c));
       });

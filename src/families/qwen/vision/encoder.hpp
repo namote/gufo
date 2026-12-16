@@ -56,10 +56,14 @@ public:
   /// Serialized by the owning model scheduler. Pixel grid is already resized.
   /// Uploads the weights if Upload has not. Scratch follows
   /// PlanImageEncoding (memory.hpp): row-local stages run in bounded chunks,
-  /// whole-image buffers grow linearly with the patch count.
+  /// whole-image buffers grow linearly with the patch count. `next` is the
+  /// second temporal frame of a video frame pair (same size); an image fills
+  /// both temporal slots with itself. Attention spans one frame pair, as the
+  /// definition separates frame pairs in the vision sequence.
   [[nodiscard]] std::shared_ptr<const Embedding> Encode(
       const core::Image& image, const Observer& observer = {},
-      const CancellationCheck& is_cancelled = {});
+      const CancellationCheck& is_cancelled = {},
+      const core::Image* next = nullptr);
 
 private:
   struct Impl;

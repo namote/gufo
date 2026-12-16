@@ -12,6 +12,7 @@
 #include "src/core/chat/message.hpp"
 #include "src/core/image.hpp"
 #include "src/core/media/image_cache.hpp"
+#include "src/families/qwen/vision/video.hpp"
 
 namespace gufo::models::qwen::vision {
 
@@ -37,9 +38,17 @@ public:
       const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
       tokenization::ChatMessage::ImageDetail detail);
   [[nodiscard]] Stats GetStats() const { return cache_.Stats(); }
+  /// Sampled video frames, under their own byte budget.
+  [[nodiscard]] std::shared_ptr<const PreparedVideo> GetVideo(
+      const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
+      double fps, std::chrono::steady_clock::time_point deadline) {
+    return video_.Get(encoded, fps, deadline);
+  }
+  [[nodiscard]] Stats GetVideoStats() const { return video_.GetStats(); }
 
 private:
   core::ImageResultCache<core::EncodedImageKey, core::Image> cache_;
+  VideoCache video_;
 };
 
 }  // namespace gufo::models::qwen::vision

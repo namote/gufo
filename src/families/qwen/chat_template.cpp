@@ -170,11 +170,16 @@ void AppendContent(std::string& output, std::vector<ContentSpan>* spans,
   }
 }
 
+struct VisionCount {
+  std::size_t images{0};
+  std::size_t videos{0};
+};
+
 // Keep images inside their owning message, including grouped tool results.
 // Only the inserted vision markers are framing; surrounding text stays literal.
 bool AppendMessageContent(std::string& output, const ChatMessage& message,
                           const ChatTemplateOptions& options,
-                          std::size_t& image_count,
+                          VisionCount& vision_count,
                           std::vector<std::size_t>* image_offsets,
                           std::vector<ContentSpan>* content_spans) {
   if (message.images.empty()) {
@@ -190,12 +195,15 @@ bool AppendMessageContent(std::string& output, const ChatMessage& message,
     AppendContent(rendered, &spans,
                   std::string_view(message.content)
                       .substr(cursor, image.offset - cursor));
-    ++image_count;
+    // Pictures and videos are numbered separately.
+    auto& count = image.video ? vision_count.videos : vision_count.images;
+    ++count;
     if (options.add_vision_id)
-      rendered.append("Picture " + std::to_string(image_count) + ": ");
+      rendered.append((image.video ? "Video " : "Picture ") +
+                      std::to_string(count) + ": ");
     rendered.append(kVisionStart);
     offsets.push_back(rendered.size());
-    rendered.append(kImagePad).append(kVisionEnd);
+    rendered.append(image.video ? kVideoPad : kImagePad).append(kVisionEnd);
     cursor = image.offset;
   }
   AppendContent(rendered, &spans,
@@ -542,7 +550,7 @@ std::optional<std::string> QwenChatTemplate::Render(
     return std::nullopt;
   }
 
-  std::size_t image_count = 0;
+  VisionCount vision_count;
   std::optional<std::size_t> mutable_reasoning;
   // Agent clients may end every request with a user message that the next
   // request replaces (per-turn runtime context) rather than keeps. A
@@ -566,7 +574,7 @@ std::optional<std::string> QwenChatTemplate::Render(
              messages[message_index].role == ChatRole::kTool) {
         const auto& tool_message = messages[message_index];
         output.append("<tool_response>\n");
-        AppendMessageContent(output, tool_message, options, image_count,
+        AppendMessageContent(output, tool_message, options, vision_count,
                              image_offsets, content_spans);
         output.append("\n</tool_response>");
         ++message_index;
@@ -616,7 +624,7 @@ std::optional<std::string> QwenChatTemplate::Render(
       AppendContent(output, content_spans, msg.content);
       has_content = !msg.content.empty();
     } else {
-      has_content = AppendMessageContent(output, msg, options, image_count,
+      has_content = AppendMessageContent(output, msg, options, vision_count,
                                          image_offsets, content_spans);
     }
     if (msg.role == ChatRole::kAssistant && !msg.tool_calls.empty()) {

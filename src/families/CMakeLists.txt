@@ -6,6 +6,7 @@ target_sources(gufo_core PRIVATE
   qwen/vision/config.cpp
   qwen/vision/image_cache.cpp
   qwen/vision/prompt.cpp
+  qwen/vision/video.cpp
   qwen/tokenizer.cpp
   qwen/chat_template.cpp
   qwen/chat_template_artifact.cpp

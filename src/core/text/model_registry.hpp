@@ -71,6 +71,7 @@ struct LoadedTextModel {
   std::shared_ptr<TextModelRunner> runner;
   sampling::TextModelPreset preset{sampling::TextModelPreset::kUnspecified};
   bool supports_images{};
+  bool supports_videos{};
   bool supports_typical_acceptance{};
   bool supports_logit_bias{};
   std::string hc_mode;

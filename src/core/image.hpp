@@ -14,6 +14,7 @@ namespace gufo::core {
 
 inline constexpr std::size_t kMaxEncodedImageBytes = 20 * 1024 * 1024;
 inline constexpr std::size_t kMaxImagePixels = 32 * 1024 * 1024;
+inline constexpr std::size_t kMaxEncodedVideoBytes = 64 * 1024 * 1024;
 
 struct Image {
   std::uint32_t width{0};
@@ -31,7 +32,11 @@ struct ImageReadBudget {
   /// False when the loaded model takes no image input; reading is refused
   /// before any data URL is decoded or any URL is fetched.
   bool accepts_images{true};
+  /// False when the loaded model takes no video input.
+  bool accepts_videos{false};
   std::size_t remaining_bytes{kMaxEncodedImageBytes};
+  /// Encoded video bytes, counted apart from images and audio.
+  std::size_t remaining_video_bytes{kMaxEncodedVideoBytes};
   std::chrono::steady_clock::time_point deadline{
       std::chrono::steady_clock::now() + std::chrono::seconds(15)};
 };
@@ -44,6 +49,10 @@ struct ImageReadBudget {
 [[nodiscard]] std::vector<std::uint8_t> ReadImageUrl(std::string_view url,
                                                      ImageReadBudget& budget);
 [[nodiscard]] std::vector<std::uint8_t> ReadImageUrl(std::string_view url);
+/// Videos use the same reader and destination checks with their own byte
+/// budget: MP4, QuickTime, Matroska and WebM data URLs or public HTTPS.
+[[nodiscard]] std::vector<std::uint8_t> ReadVideoUrl(std::string_view url,
+                                                     ImageReadBudget& budget);
 /// Audio uses the same bounded reader and destination checks. Supports raw
 /// base64, audio data URLs and public HTTPS. The decoder checks the bytes.
 [[nodiscard]] std::vector<std::uint8_t> ReadAudioUrl(std::string_view url,

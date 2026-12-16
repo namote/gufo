@@ -14868,3 +14868,26 @@ Decision:
 - **DFlash-2 vs MTP (production)**: at t=1 DFlash-2 now leads C1 (93.2 vs 85.2, +9 %) and keeps 1.5x MTP's acceptance, but loses C4 (109 vs 128-131, −15 to −17 %); greedy it is 3 % behind at C1 and 19 % at C4. Production serves 4 sessions, so MTP stays the default; DFlash-2 is the better choice for single-stream sampled use. Its C4 loss is the wider verify (up to 8 rows per member, so a C4 cohort takes the matrix routes) plus a 5-layer drafter per step.
 - **Draft length**: fixed 3 drafts beats the cost policy only at C4 (+4 %), and loses C1 (−10 % greedy, −2 % t=1); the policy stays. A Qwen4 block-length cost table (the 27B table prices it now) remains the open item that could take the C4 gain without the C1 loss.
 - Not measured: depth prefill with the tap (the Dec 5 14 % loss came from fusion off at tap layers, which is gone; the wide route now writes F32/Q8 `mixed` at 5 layers).
+
+## 2026-12-16 — Video input for Qwen chat (`video_url`), measured costs
+
+Qwen4 UD-Q4_K_XL + `mmproj-BF16.gguf`, server args as `q4.args` (MTP 7, k8v8, 4 sessions, ko LoRA), greedy requests, think off. Build `build/merge`, image `e7a761a40187` (FFmpeg 6.1.1 libs). Evidence: `build/concurrency-20261214/itemL/out*/`.
+
+Definition (Qwen3VLVideoProcessor + `video_preprocessor_config.json`, identical for Qwen4, Qwen3.8 Flash-Next and 27B): fps 2, 4-768 frames, linspace indices rounded half to even, all frames one size with 4,096 <= t_bar*h*w <= 25,165,824 (multiples of 32), frame pairs are one encoder input each (temporal patch 2; attention per pair), `<t seconds>` (pair midpoint, `%.1f`) before each pair's `<|vision_start|>pads<|vision_end|>`, mRoPE grid t=1 per pair.
+
+Decoding choice: linked libavformat/libavcodec/libswscale (about 330 lines, no image change: the serving image already ships the libs; in-process, video stream only, audio packets discarded by the demuxer) vs spawning the `ffmpeg` executable (subprocess leaf to move out of minimax_h3, ffprobe pass, rawvideo pipe; the serving image has no `ffmpeg` binary, so an image change; about 50 ms spawn per request). Took the linked libraries. License note: the Nix and Ubuntu FFmpeg builds include GPL components, so a binary linking them is GPL-3.0 combined.
+
+| measurement | value |
+|---|---|
+| encoder frame pair vs F32 CPU reference (96x64, 27 blocks + merger) | min row cosine >= 0.995; (a,b) vs (b,a) reference 0.74 = F32 (a,b) vs (b,a), so temporal order is right |
+| vision encode per frame pair, 640x352 / 832x480 / 1280x704 / 1920x1088 | 95 / 204 / 878 / 4,260 ms (220 / 390 / 880 / 2,040 tokens) |
+| CPU decode + sample + resize, 60 s 720p30 H.264 (120 frames -> 608x320) | 1.52-1.66 s |
+| same, 20 s 1080p30 VP9 (40 frames -> 1056x576) | 1.25-1.29 s |
+| same, 5 s 640x360 H.264 with / without an AAC track | 47-51 / 45-51 ms (audio costs nothing) |
+| 60 s 720p video request: 11,960 prompt tokens | prepare 1.62 s + prefill (with encode) 9.08 s = 0.18 s per video second; repeat request 0.06 s prefill (cached) |
+| 20 s 1080p VP9 request: 12,080 prompt tokens | prepare 1.27 s + prefill 12.0 s |
+| text prefill reference, 10,027 tokens | 3.31 s |
+
+So the vision encoder, not the language prefill, dominates video prefill (about 5 of the 9 s at 608x320 and most of the 12 s at 1056x576); the per-pair encoder runs at about 7.6 TFLOPS at 880 patches and falls off at large frames. Batching pairs into one encode or a faster encoder attention is the open item.
+
+Correctness (synthetic videos, greedy): moving red square direction, a per-second counter (1-5), a red/green/blue sequence (VP9) and the counter with an AAC track are all answered correctly by video; the same frames sent as separate images answer the square and colors correctly and the counter as "1, 1, 2, 2, ..." (no timing). The audio-track variant gives the same tokens and reuses the continuation (identical frames). Two different videos with the same question share no cached tokens. Text (3 prompts) and image chat are token-identical to production `89b4c349a`; `qwen4exp_session_test` q4 passes.

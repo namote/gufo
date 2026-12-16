@@ -49,6 +49,7 @@ public:
   [[nodiscard]] bool ready() const override;
   [[nodiscard]] bool device_lost() const override;
   [[nodiscard]] bool supports_images() const override;
+  [[nodiscard]] bool supports_videos() const override;
   [[nodiscard]] bool replays_turn_blocks() const override;
   [[nodiscard]] std::vector<AbliterationInfo> abliteration_profiles()
       const override;

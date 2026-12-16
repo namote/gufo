@@ -10,6 +10,15 @@ endfunction()
 add_qwen_cpu_test(qwen_vision_cache_test
   tests/models/qwen/vision_cache_test.cpp
   "cpu;vision;qwen;correctness")
+add_qwen_cpu_test(qwen_video_test
+  tests/models/qwen/video_test.cpp
+  "cpu;vision;video;qwen;correctness")
+target_compile_definitions(qwen_video_test PRIVATE
+  GUFO_VIDEO_FIXTURES="${PROJECT_SOURCE_DIR}/tests/fixtures/qwen_video")
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+  target_link_libraries(qwen_video_test PRIVATE OpenMP::OpenMP_CXX)
+endif()
 add_qwen_cpu_test(qwen_tokenizer_test
   tests/models/qwen/tokenization/tokenizer_test.cpp
   "cpu;tokenization;qwen")

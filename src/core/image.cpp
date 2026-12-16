@@ -319,10 +319,11 @@ Image Orient(Image image, unsigned orientation) {
 constexpr std::string_view kBase64 =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-std::vector<std::uint8_t> DecodeBase64(std::string_view input) {
+std::vector<std::uint8_t> DecodeBase64(
+    std::string_view input, std::size_t limit = kMaxEncodedImageBytes) {
   if (input.empty() || input.size() % 4 != 0 ||
-      input.size() > ((kMaxEncodedImageBytes + 2) / 3) * 4) {
-    throw std::invalid_argument("invalid or oversized base64 image");
+      input.size() > ((limit + 2) / 3) * 4) {
+    throw std::invalid_argument("invalid or oversized base64 media");
   }
   std::vector<std::uint8_t> output;
   output.reserve(input.size() / 4 * 3);
@@ -355,8 +356,8 @@ std::vector<std::uint8_t> DecodeBase64(std::string_view input) {
     if (padding == 0)
       output.push_back(static_cast<std::uint8_t>(bits));
   }
-  if (output.size() > kMaxEncodedImageBytes) {
-    throw std::invalid_argument("image exceeds encoded byte limit");
+  if (output.size() > limit) {
+    throw std::invalid_argument("media exceeds encoded byte limit");
   }
   return output;
 }
@@ -417,22 +418,29 @@ std::vector<std::uint8_t> ReadImageFile(const std::filesystem::path& path) {
   return bytes;
 }
 
+namespace {
+enum class Media { kImage, kAudio, kVideo };
+}
 static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
                                               ImageReadBudget& budget,
-                                              bool audio);
+                                              Media kind);
 
 std::vector<std::uint8_t> ReadImageUrl(std::string_view url,
                                        ImageReadBudget& budget) {
-  return ReadMediaUrl(url, budget, false);
+  return ReadMediaUrl(url, budget, Media::kImage);
+}
+std::vector<std::uint8_t> ReadVideoUrl(std::string_view url,
+                                       ImageReadBudget& budget) {
+  return ReadMediaUrl(url, budget, Media::kVideo);
 }
 std::vector<std::uint8_t> ReadAudioUrl(std::string_view url,
                                        ImageReadBudget& budget) {
   if (url.starts_with("data:") || url.starts_with("https://") ||
       url.starts_with("http://") || url.starts_with("file:"))
-    return ReadMediaUrl(url, budget, true);
+    return ReadMediaUrl(url, budget, Media::kAudio);
   // Raw base64 has no scheme. The strict decoder rejects paths and bad padding.
   return ReadMediaUrl("data:audio/wav;base64," + std::string(url), budget,
-                      true);
+                      Media::kAudio);
 }
 std::vector<std::uint8_t> ReadImageUrl(std::string_view url) {
   ImageReadBudget budget;
@@ -465,19 +473,27 @@ bool IsPublicImageAddress(std::span<const std::uint8_t> address) noexcept {
 
 static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
                                               ImageReadBudget& budget,
-                                              bool audio) {
-  if (!budget.accepts_images)
-    throw std::invalid_argument("model does not support image input");
+                                              Media kind) {
+  const bool audio = kind == Media::kAudio;
+  const bool video = kind == Media::kVideo;
+  if (video ? !budget.accepts_videos : !budget.accepts_images)
+    throw std::invalid_argument(video ? "model does not support video input"
+                                      : "model does not support image input");
+  auto& remaining_bytes =
+      video ? budget.remaining_video_bytes : budget.remaining_bytes;
   const auto remaining_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           budget.deadline - std::chrono::steady_clock::now())
           .count();
-  if (budget.remaining_bytes == 0 || remaining_ms <= 0)
-    throw std::invalid_argument("request image byte or time budget exceeded");
+  if (remaining_bytes == 0 || remaining_ms <= 0)
+    throw std::invalid_argument(
+        video ? "request video byte or time budget exceeded"
+              : "request image byte or time budget exceeded");
   if (url.starts_with("data:")) {
     const auto comma = url.find(',');
     if (comma == std::string_view::npos || comma > 256)
-      throw std::invalid_argument("image data URL has no data");
+      throw std::invalid_argument(video ? "video data URL has no data"
+                                        : "image data URL has no data");
     // A media type, parameters and ";base64", case-insensitive (RFC 2397).
     // Clients differ in case, "image/jpg" and parameters such as a file
     // name; the decoder tells the formats apart by their bytes anyway.
@@ -486,32 +502,41 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
       return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     });
     if (!header.ends_with(";base64"))
-      throw std::invalid_argument("image data URL must be base64-encoded");
-    const std::string media = header.substr(0, header.find(';'));
-    if (audio ? (media != "audio/wav" && media != "audio/x-wav" &&
-                 media != "audio/mpeg" && media != "audio/mp3" &&
-                 media != "audio/flac" && media != "audio/ogg")
-              : (media != "image/png" && media != "image/jpeg" &&
-                 media != "image/jpg" && media != "image/webp"))
       throw std::invalid_argument(
-          audio ? "unsupported audio data URL type"
-                : "image data URL type \"" + media +
-                      "\" is not supported; use PNG, JPEG or WebP");
+          video ? "video data URL must be base64-encoded"
+                : "image data URL must be base64-encoded");
+    const std::string media = header.substr(0, header.find(';'));
+    if (video   ? (media != "video/mp4" && media != "video/webm" &&
+                   media != "video/quicktime" && media != "video/x-matroska")
+        : audio ? (media != "audio/wav" && media != "audio/x-wav" &&
+                   media != "audio/mpeg" && media != "audio/mp3" &&
+                   media != "audio/flac" && media != "audio/ogg")
+                : (media != "image/png" && media != "image/jpeg" &&
+                   media != "image/jpg" && media != "image/webp"))
+      throw std::invalid_argument(
+          video   ? "video data URL type \"" + media +
+                        "\" is not supported; use MP4 or WebM"
+          : audio ? "unsupported audio data URL type"
+                  : "image data URL type \"" + media +
+                        "\" is not supported; use PNG, JPEG or WebP");
     const auto encoded = url.substr(comma + 1);
     // Check the decoded size before allocating, including base64 padding.
     const auto padding = encoded.ends_with("==")  ? 2U
                          : encoded.ends_with("=") ? 1U
                                                   : 0U;
     if (encoded.size() / 4 * 3 < padding ||
-        encoded.size() / 4 * 3 - padding > budget.remaining_bytes)
-      throw std::invalid_argument("request image byte budget exceeded");
-    auto bytes = DecodeBase64(encoded);
-    budget.remaining_bytes -= bytes.size();
+        encoded.size() / 4 * 3 - padding > remaining_bytes)
+      throw std::invalid_argument(video ? "request video byte budget exceeded"
+                                        : "request image byte budget exceeded");
+    auto bytes = DecodeBase64(
+        encoded, video ? kMaxEncodedVideoBytes : kMaxEncodedImageBytes);
+    remaining_bytes -= bytes.size();
     return bytes;
   }
   if (!url.starts_with("https://") || url.size() > 8192) {
     throw std::invalid_argument(
-        "image URL must use HTTPS or a base64 data URL");
+        video ? "video URL must use HTTPS or a base64 data URL"
+              : "image URL must use HTTPS or a base64 data URL");
   }
   const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(
       curl_easy_init(), curl_easy_cleanup);
@@ -536,8 +561,7 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
       std::min(5000L, static_cast<long>(remaining_ms)));
   set(CURLOPT_NOSIGNAL, 1L);
   set(CURLOPT_FAILONERROR, 1L);
-  set(CURLOPT_MAXFILESIZE_LARGE,
-      static_cast<curl_off_t>(budget.remaining_bytes));
+  set(CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(remaining_bytes));
   set(
       CURLOPT_OPENSOCKETFUNCTION,
       +[](void*, curlsocktype purpose,
@@ -566,8 +590,8 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
       });
   struct Download {
     std::vector<std::uint8_t>& bytes;
-    ImageReadBudget& budget;
-  } download{bytes, budget};
+    std::size_t& remaining;
+  } download{bytes, remaining_bytes};
   set(CURLOPT_WRITEDATA, &download);
   set(
       CURLOPT_WRITEFUNCTION,
@@ -575,11 +599,11 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
           void* opaque) -> std::size_t {
         auto& state = *static_cast<Download*>(opaque);
         auto& output = state.bytes;
-        if (size != 0 && count > state.budget.remaining_bytes / size) {
+        if (size != 0 && count > state.remaining / size) {
           return 0;
         }
         const std::size_t length = size * count;
-        state.budget.remaining_bytes -= length;
+        state.remaining -= length;
         try {
           output.insert(output.end(), data, data + length);
         } catch (...) {
@@ -589,7 +613,8 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
       });
   if (curl_easy_perform(curl.get()) != CURLE_OK || bytes.empty()) {
     throw std::invalid_argument(
-        "cannot download image within size/time limits");
+        video ? "cannot download video within size/time limits"
+              : "cannot download image within size/time limits");
   }
   return bytes;
 }

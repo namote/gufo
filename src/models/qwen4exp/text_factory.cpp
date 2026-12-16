@@ -291,7 +291,8 @@ public:
       const auto memory = models::qwen::vision::EstimateImageMemory(
           input.pixels->width, input.pixels->height,
           model_->config().hidden_size,
-          model_->VisionEncoder() && model_->VisionEncoder()->IsExl3());
+          model_->VisionEncoder() && model_->VisionEncoder()->IsExl3(),
+          input.next ? 2 : 1);
       if (memory.embedding_bytes >
           std::numeric_limits<std::size_t>::max() - claim.persistent_bytes)
         throw std::length_error("image request memory size overflows");
@@ -1222,6 +1223,7 @@ bool Install(std::shared_ptr<models::qwen4exp::Model> model,
     PrepareVision(model->VisionEncoder());
     loaded.preset = sampling::TextModelPreset::kQwen38;
     loaded.supports_images = model->VisionEncoder() != nullptr;
+    loaded.supports_videos = loaded.supports_images;
     loaded.abliteration =
         DescribeAbliteration(ListProfiles(model->AbliterationProfiles()));
     loaded.collection = [model](WhenIdle idle, BetweenSteps between) {

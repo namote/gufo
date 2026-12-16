@@ -623,7 +623,7 @@ Encoder::Embedding::~Embedding() {
 
 std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     const core::Image& image, const Observer& observer,
-    const CancellationCheck& is_cancelled) {
+    const CancellationCheck& is_cancelled, const core::Image* next) {
   const auto check_cancelled = [&] {
     if (is_cancelled && is_cancelled())
       throw std::runtime_error("vision encoding cancelled");
@@ -635,6 +635,10 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       image.pixels.size() != std::size_t{image.width} * image.height * 3) {
     throw std::invalid_argument("vision encoder requires a resized RGB32 grid");
   }
+  if (next != nullptr &&
+      (next->width != image.width || next->height != image.height ||
+       next->pixels.size() != image.pixels.size()))
+    throw std::invalid_argument("video frame pair sizes differ");
   impl_->Upload();
   const auto plan = PlanImageEncoding(image.width, image.height);
   const auto encode = [&]<class T>() -> std::shared_ptr<const Embedding> {
@@ -660,7 +664,8 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       impl_->Gemm(name, input, output, rows, out, in, projection.get());
     };
     const unsigned max_ffn = impl_->exl3 ? 4352U : kFfn;
-    Allocation pixels(image.pixels.size());
+    const std::size_t frame_bytes = image.pixels.size();
+    Allocation pixels(frame_bytes * (next != nullptr ? 2 : 1));
     Allocation hidden(std::size_t{count} * kHidden * sizeof(float));
     Allocation work(std::size_t{chunk} * std::max(max_ffn, 3 * kHidden) *
                     sizeof(float));
@@ -679,16 +684,21 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     {
       // The input image can outlive encoding as part of a cached prompt.
       // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
-      PinnedUpload upload(stream, std::min(kUploadChunk, image.pixels.size()));
-      upload.Copy(pixels.data(), image.pixels.data(), image.pixels.size());
+      PinnedUpload upload(stream, std::min(kUploadChunk, frame_bytes));
+      upload.Copy(pixels.data(), image.pixels.data(), frame_bytes);
+      if (next != nullptr)
+        upload.Copy(pixels.As<std::uint8_t>() + frame_bytes,
+                    next->pixels.data(), frame_bytes);
     }
     float* const residual = hidden.As<float>();
     for_chunks([&](unsigned begin, unsigned rows) {
       patch::Patchify(pixels.As<std::uint8_t>(), normalized.As<T>(),
                       image.width, image.height, image.width / 16, 16, 2, 2,
-                      begin, rows, 0, stream, [] __device__(float x, unsigned) {
+                      begin, rows, 0, stream,
+                      [] __device__(float x, unsigned) {
                         return (x * (1.F / 255.F) - .5F) / .5F;
-                      });
+                      },
+                      next != nullptr ? frame_bytes : 0);
       gemm("patch", normalized.As<T>(), residual + begin * kHidden, rows,
            kHidden, kPatchDim);
     });

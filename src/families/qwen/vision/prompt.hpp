@@ -41,12 +41,16 @@ struct RopeLayout {
   bool operator==(const RopeLayout&) const = default;
 };
 
+/// One encoder input: an image, or one temporal pair of video frames.
 struct PreparedImage {
   /// Immutable resized RGB8 shared with CPU preprocessing reuse. Temporal
   /// repetition happens on GPU; continuation snapshots do not retain pixels.
   std::shared_ptr<const core::Image> pixels;
   ImageGrid grid;
   std::array<std::uint8_t, 32> prefix_identity{};
+  /// The second frame of a video frame pair, the same size as `pixels`;
+  /// null for an image, whose single frame fills both temporal slots.
+  std::shared_ptr<const core::Image> next;
 };
 
 enum class SystemPrefixMethod { kNone, kRendered, kHoistedProbe };

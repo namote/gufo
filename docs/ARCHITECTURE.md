@@ -200,7 +200,12 @@ before advancing positions and pooled-row counters. Packed decode and wide
 verification still resolve an append receipt per lane.
 
 Vision transformers share patch-budget scaling and the pre-normalized block
-schedule. Attention consumes Q/K/V from all chunks before their workspace is
+schedule. Video input reuses the image path: core media decodes the sampled
+frames (linked libav, video stream only), the Qwen vision family samples and
+resizes them per the checkpoint's video processor and turns each temporal
+frame pair into one encoder input with its own grid, position layout and
+cache identity, framed by timestamp text. The patch transform reads the
+pair's two frames; an image repeats its one frame. Attention consumes Q/K/V from all chunks before their workspace is
 reused for the row-local residual projection and feed-forward block.
 
 Block bindings declare slot codecs for snapshot regions and grouped state

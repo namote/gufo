@@ -399,6 +399,38 @@ bool ParseContent(const json::Value* content,
       }
       continue;
     }
+    if (type == "video_url") {
+      const auto* video = part.find("video_url");
+      const auto* url =
+          video != nullptr && video->is_object() ? video->find("url") : nullptr;
+      if ((message->role != tokenization::ChatRole::kUser &&
+           message->role != tokenization::ChatRole::kTool) ||
+          url == nullptr || !url->is_string()) {
+        *error = "video_url requires a user or tool message and a string URL";
+        return false;
+      }
+      // Frames per second to sample; the model's default when omitted.
+      double fps = 0;
+      if (const auto* rate = video->find("fps"); rate != nullptr) {
+        fps = rate->as_double();
+        if (!rate->is_number() || !(fps > 0) || fps > 1000) {
+          *error = "video_url.fps must be a number above 0 and at most 1000";
+          return false;
+        }
+      }
+      try {
+        tokenization::ChatMessage::ImagePart part_video{
+            output->size(), std::make_shared<const std::vector<std::uint8_t>>(
+                                core::ReadVideoUrl(url->get_str(), budget))};
+        part_video.video = true;
+        part_video.fps = fps;
+        message->images.push_back(std::move(part_video));
+      } catch (const std::exception& exception) {
+        *error = exception.what();
+        return false;
+      }
+      continue;
+    }
     if (type == "thinking") {
       // An earlier thought of an assistant turn, in its place among the text
       // parts (the block renderer's form, upstream #1427).
@@ -415,7 +447,7 @@ bool ParseContent(const json::Value* content,
       continue;
     }
     if (type != "text" && type != "input_text") {
-      *error = "message content parts must use text or image_url";
+      *error = "message content parts must use text, image_url or video_url";
       return false;
     }
     const json::Value* text = part.find("text");
@@ -1049,6 +1081,7 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   }
   core::ImageReadBudget image_budget;
   image_budget.accepts_images = backend.supports_images();
+  image_budget.accepts_videos = backend.supports_videos();
   for (const auto& item : messages->items()) {
     tokenization::ChatMessage message;
     std::string parse_error;

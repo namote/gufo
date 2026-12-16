@@ -56,12 +56,18 @@ struct ChatMessage {
   /// model's minimum size is larger; the other OpenAI `image_url.detail`
   /// values behave as `kAuto`.
   enum class ImageDetail : std::uint8_t { kAuto, kLow };
+  /// One visual part, an image or a video, in input order.
   struct ImagePart {
     /// Insert an image before this byte of content. Equal offsets preserve
     /// input order; image-only messages use offset zero.
     std::size_t offset{0};
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
     ImageDetail detail{ImageDetail::kAuto};
+    /// The bytes are a video container rather than one image.
+    bool video{false};
+    /// Requested video sampling rate in frames per second; zero selects the
+    /// model's default.
+    double fps{0};
   };
   std::vector<ImagePart> images;
 

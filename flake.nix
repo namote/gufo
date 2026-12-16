@@ -361,6 +361,7 @@
               pkgsSys.libsndfile
               pkgsSys.soxr
               pkgsSys.openssl
+              pkgsSys.ffmpeg-headless
             ];
             src = staticAnalysisSource;
           } ''
@@ -480,6 +481,7 @@
               pkgsSys.libsndfile
               pkgsSys.soxr
               pkgsSys.openssl
+              pkgsSys.ffmpeg-headless
             ];
             src = testSource;
           } ''

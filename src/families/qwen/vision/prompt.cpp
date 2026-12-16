@@ -1,6 +1,7 @@
 #include "src/families/qwen/vision/prompt.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 #include "src/core/media/image_resize.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/image_cache.hpp"
+#include "src/families/qwen/vision/video.hpp"
 #include "src/families/vision/image_grid.hpp"
 
 namespace gufo::models::qwen::vision {
@@ -225,33 +227,79 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
        encoder_identity.size()});
   std::size_t cursor = 0;
   std::size_t index = 0;
+  // Video framing: per frame pair "<t seconds><|vision_start|>", the pads,
+  // then <|vision_end|>, all inside the template's own vision markers.
+  tokenization::TokenizerOptions framing = tok_options;
+  framing.parse_special_tokens = true;
+  const auto append_framing = [&](std::string_view text) {
+    const auto tokens = tokenizer.Encode(text, framing);
+    if (tokens.size() > max_context - prompt.tokens.size())
+      throw std::length_error("video tokens exceed model context");
+    prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
+  };
+  // One decode budget for all videos of the prompt.
+  const auto video_deadline =
+      std::chrono::steady_clock::now() + kVideoDecodeTime;
+  const auto append_grid = [&](std::shared_ptr<const core::Image> pixels,
+                               std::shared_ptr<const core::Image> next,
+                               std::uint32_t token) {
+    const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
+                         pixels->height / kResizeFactor,
+                         pixels->width / kResizeFactor};
+    const auto count = std::size_t{grid.height} * grid.width;
+    if (count > max_context - prompt.tokens.size()) {
+      throw std::length_error(next ? "video tokens exceed model context"
+                                   : "image tokens exceed model context");
+    }
+    HashU32(identity, grid.offset);
+    HashU32(identity, grid.height);
+    HashU32(identity, grid.width);
+    identity.Update(pixels->pixels);
+    if (next) {
+      constexpr auto tag = kVideoPreprocessingVersion;
+      identity.Update(
+          {reinterpret_cast<const std::uint8_t*>(tag.data()), tag.size()});
+      identity.Update(next->pixels);
+    }
+    prompt.tokens.insert(prompt.tokens.end(), count, token);
+    prompt.rope.images.push_back(grid);
+    prompt.images.push_back(
+        {std::move(pixels), grid, identity.Digest(), std::move(next)});
+  };
   for (const auto& message : messages) {
     for (const auto& image : message.images) {
       if (encoder_identity.empty()) {
         throw std::invalid_argument(
-            "image input requires the model's matching mmproj");
+            image.video ? "video input requires the model's matching mmproj"
+                        : "image input requires the model's matching mmproj");
       }
       if (index >= offsets.size())
         throw std::logic_error("image rendering lost a part");
       append(cursor, offsets[index]);
+      if (image.video) {
+        const auto pad = tokenizer.FindSpecialToken(tokenization::kVideoPad);
+        if (!pad)
+          throw std::invalid_argument("tokenizer has no video pad token");
+        const auto video =
+            image_cache
+                ? image_cache->GetVideo(image.bytes, image.fps, video_deadline)
+                : std::make_shared<const PreparedVideo>(
+                      PrepareVideo(*image.bytes, image.fps, video_deadline));
+        for (std::size_t group = 0; group < video->timestamps.size(); ++group) {
+          append_framing(TimestampText(video->timestamps[group]) +
+                         std::string(tokenization::kVisionStart));
+          append_grid(video->frames[2 * group], video->frames[2 * group + 1],
+                      static_cast<std::uint32_t>(*pad));
+          append_framing(tokenization::kVisionEnd);
+        }
+        cursor = offsets[index++] + tokenization::kVideoPad.size();
+        continue;
+      }
       auto pixels = image_cache
                         ? image_cache->Get(image.bytes, image.detail)
                         : std::make_shared<const core::Image>(ResizeImage(
                               core::DecodeImage(*image.bytes), image.detail));
-      const ImageGrid grid{static_cast<std::uint32_t>(prompt.tokens.size()),
-                           pixels->height / kResizeFactor,
-                           pixels->width / kResizeFactor};
-      const auto count = std::size_t{grid.height} * grid.width;
-      if (count > max_context - prompt.tokens.size()) {
-        throw std::length_error("image tokens exceed model context");
-      }
-      HashU32(identity, grid.offset);
-      HashU32(identity, grid.height);
-      HashU32(identity, grid.width);
-      identity.Update(pixels->pixels);
-      prompt.tokens.insert(prompt.tokens.end(), count, kImageToken);
-      prompt.rope.images.push_back(grid);
-      prompt.images.push_back({std::move(pixels), grid, identity.Digest()});
+      append_grid(std::move(pixels), nullptr, kImageToken);
       cursor = offsets[index++] + tokenization::kImagePad.size();
     }
   }

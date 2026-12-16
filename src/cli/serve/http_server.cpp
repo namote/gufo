@@ -855,6 +855,8 @@ HttpResponse ListModels(const TextBackends& backends,
       input_modalities.push_back("text");
       if (backend->supports_images())
         input_modalities.push_back("image");
+      if (backend->supports_videos())
+        input_modalities.push_back("video");
       json::Value architecture = json::Value::object();
       architecture["input_modalities"] = std::move(input_modalities);
       model["architecture"] = std::move(architecture);
@@ -1828,7 +1830,7 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
 
   json::Value modalities = json::Value::object();
   modalities["vision"] = b.supports_images();
-  modalities["video"] = false;
+  modalities["video"] = b.supports_videos();
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
 
