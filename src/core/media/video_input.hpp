@@ -27,6 +27,9 @@ struct VideoDecodeLimits {
   /// Checked between demuxed packets; decoding stops with an error after it.
   std::chrono::steady_clock::time_point deadline{
       std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+  /// Checked with the deadline; true stops decoding with an error (the
+  /// request that wanted the frames is gone).
+  std::function<bool()> cancelled;
 };
 
 /// Chooses the presentation-order frame indices to keep, strictly

@@ -541,8 +541,11 @@ public:
       std::string_view text) const = 0;
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;
+  /// `is_cancelled` lets slow preparation (media decoding) stop early for a
+  /// request whose client is gone; text-only preparation ignores it.
   [[nodiscard]] virtual std::optional<TextPreparedPrompt> PreparePrompt(
-      const ChatRequest& request) const {
+      const ChatRequest& request,
+      const std::function<bool()>& /*is_cancelled*/ = {}) const {
     for (const auto& message : request.messages) {
       if (!message.images.empty()) {
         throw std::invalid_argument("model does not support image input");

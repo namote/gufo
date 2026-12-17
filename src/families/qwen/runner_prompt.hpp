@@ -1,6 +1,8 @@
 #ifndef GUFO_FAMILIES_QWEN_RUNNER_PROMPT_HPP_
 #define GUFO_FAMILIES_QWEN_RUNNER_PROMPT_HPP_
 
+#include <functional>
+
 #include "src/core/adapt/abliteration_table.hpp"
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_registry.hpp"
@@ -97,7 +99,8 @@ TextPreparedPrompt PrepareQwenPrompt(
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
     tokenization::ChatTemplateFamily family =
-        tokenization::ChatTemplateFamily::kQwen38);
+        tokenization::ChatTemplateFamily::kQwen38,
+    const std::function<bool()>& is_cancelled = {});
 
 std::shared_ptr<const models::qwen::vision::Prompt> QwenPrompt(
     const std::shared_ptr<const TextPromptContext>& context);

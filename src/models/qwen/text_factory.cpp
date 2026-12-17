@@ -698,11 +698,14 @@ public:
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
-      const ChatRequest& request) const override {
+      const ChatRequest& request,
+      const std::function<bool()>& is_cancelled) const override {
     return SelectLora(
-        SelectAbliteration(PrepareQwenPrompt(request, tokenizer_, encoder_,
-                                             max_context_, image_cache_),
-                           request, ListProfiles(model_->Abliteration())),
+        SelectAbliteration(
+            PrepareQwenPrompt(
+                request, tokenizer_, encoder_, max_context_, image_cache_,
+                tokenization::ChatTemplateFamily::kQwen38, is_cancelled),
+            request, ListProfiles(model_->Abliteration())),
         request, model_->Loras());
   }
 

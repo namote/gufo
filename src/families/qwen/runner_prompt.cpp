@@ -185,7 +185,8 @@ TextPreparedPrompt PrepareQwenPrompt(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
     std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
-    tokenization::ChatTemplateFamily family) {
+    tokenization::ChatTemplateFamily family,
+    const std::function<bool()>& is_cancelled) {
   if (request.raw_prompt)
     return {.tokens = tokenizer.Encode(*request.raw_prompt)};
   const bool has_images = std::ranges::any_of(
@@ -198,7 +199,7 @@ TextPreparedPrompt PrepareQwenPrompt(
           max_context, request.cache_prompt ? &image_cache : nullptr,
           // A persisting request that reuses nothing still writes its
           // system-prompt checkpoint (TextRunnerPool::Acquire).
-          request.cache_prompt || request.cache_persist));
+          request.cache_prompt || request.cache_persist, is_cancelled));
   const auto method = models::qwen::vision::SystemPrefixMethodName(
       prompt->system_prefix_method);
   Logger::LogFormatted(LogLevel::kDebug, "cache",

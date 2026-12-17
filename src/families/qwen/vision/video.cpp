@@ -114,14 +114,12 @@ std::size_t PreparedVideo::PixelBytes() const {
 }
 
 PreparedVideo PrepareVideo(std::span<const std::uint8_t> bytes, double fps,
-                           std::chrono::steady_clock::time_point deadline,
+                           const core::VideoDecodeLimits& limits,
                            const VideoSampling& sampling) {
   PreparedVideo video;
   std::vector<std::uint64_t> indices;
   double source_fps = 0;
   std::uint32_t width = 0, height = 0;
-  core::VideoDecodeLimits limits;
-  limits.deadline = deadline;
   core::DecodeVideo(
       bytes, limits,
       [&](const core::VideoStreamInfo& info) {
@@ -152,14 +150,14 @@ PreparedVideo PrepareVideo(std::span<const std::uint8_t> bytes, double fps,
 
 std::shared_ptr<const PreparedVideo> VideoCache::Get(
     const std::shared_ptr<const std::vector<std::uint8_t>>& encoded, double fps,
-    std::chrono::steady_clock::time_point deadline) {
+    const core::VideoDecodeLimits& limits) {
   if (!encoded)
     throw std::invalid_argument("video input has no encoded bytes");
   const Key key{core::EncodedImageKey(encoded, 0), fps};
   if (auto video = cache_.Find(key))
     return video;
   auto video = std::make_shared<const PreparedVideo>(
-      PrepareVideo(*encoded, fps, deadline));
+      PrepareVideo(*encoded, fps, limits));
   return cache_.Insert(key, video, video->PixelBytes(), encoded->capacity());
 }
 

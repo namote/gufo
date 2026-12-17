@@ -177,7 +177,8 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
                std::span<const tokenization::ChatTool> tools,
                const tokenization::ChatTemplateOptions& options,
                std::string_view encoder_identity, std::uint32_t max_context,
-               ImageCache* image_cache, bool prepare_system_prefix) {
+               ImageCache* image_cache, bool prepare_system_prefix,
+               const std::function<bool()>& is_cancelled) {
   std::vector<std::size_t> offsets;
   std::vector<tokenization::ContentSpan> content_spans;
   std::size_t stable_prefix_bytes = 0;
@@ -237,9 +238,11 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
       throw std::length_error("video tokens exceed model context");
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
-  // One decode budget for all videos of the prompt.
-  const auto video_deadline =
-      std::chrono::steady_clock::now() + kVideoDecodeTime;
+  // One decode budget for all videos of the prompt; a cancelled request
+  // stops decoding.
+  core::VideoDecodeLimits video_limits;
+  video_limits.deadline = std::chrono::steady_clock::now() + kVideoDecodeTime;
+  video_limits.cancelled = is_cancelled;
   const auto append_grid = [&](std::shared_ptr<const core::Image> pixels,
                                std::shared_ptr<const core::Image> next,
                                std::uint32_t token) {
@@ -282,9 +285,9 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
           throw std::invalid_argument("tokenizer has no video pad token");
         const auto video =
             image_cache
-                ? image_cache->GetVideo(image.bytes, image.fps, video_deadline)
+                ? image_cache->GetVideo(image.bytes, image.fps, video_limits)
                 : std::make_shared<const PreparedVideo>(
-                      PrepareVideo(*image.bytes, image.fps, video_deadline));
+                      PrepareVideo(*image.bytes, image.fps, video_limits));
         for (std::size_t group = 0; group < video->timestamps.size(); ++group) {
           append_framing(TimestampText(video->timestamps[group]) +
                          std::string(tokenization::kVisionStart));

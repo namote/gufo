@@ -231,6 +231,12 @@ void TestDecoding() {
             gufo::core::DecodeVideo(*bytes, expired, select_all, ignore);
           }),
           "deadline");
+  gufo::core::VideoDecodeLimits cancelled;
+  cancelled.cancelled = [] { return true; };
+  Require(Throws([&] {
+            gufo::core::DecodeVideo(*bytes, cancelled, select_all, ignore);
+          }),
+          "cancelled");
   gufo::core::VideoDecodeLimits small;
   small.max_frame_pixels = 64 * 47;
   Require(Throws([&] {

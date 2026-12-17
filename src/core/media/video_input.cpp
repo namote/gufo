@@ -131,9 +131,11 @@ struct Demuxer {
     context->pb = io.get();
     context->flags |= AVFMT_FLAG_CUSTOM_IO;
     AVDictionary* options = nullptr;
-    // The decoder allow-list applies where the video decoder opens; stream
-    // probing would otherwise try (and log) the audio decoder.
     av_dict_set(&options, "format_whitelist", kFormats, 0);
+    // Stream probing opens decoders too; only the allowed video decoders may
+    // run on untrusted bytes. A build with audio decoders logs the refused
+    // audio decoder once per stream; its stream is never read.
+    av_dict_set(&options, "codec_whitelist", kDecoders, 0);
     const int opened =
         avformat_open_input(&context, nullptr, nullptr, &options);
     av_dict_free(&options);
@@ -200,9 +202,11 @@ Image Rotate(Image&& image, unsigned turns) {
   return rotated;
 }
 
-void CheckDeadline(const VideoDecodeLimits& limits) {
+void CheckLimits(const VideoDecodeLimits& limits) {
   if (std::chrono::steady_clock::now() > limits.deadline)
     Fail("decode time budget exceeded");
+  if (limits.cancelled && limits.cancelled())
+    Fail("request cancelled");
 }
 
 }  // namespace
@@ -243,7 +247,7 @@ void DecodeVideo(std::span<const std::uint8_t> bytes,
           !(packet->flags & AV_PKT_FLAG_DISCARD))
         ++info.frames;
       av_packet_unref(packet.get());
-      CheckDeadline(limits);
+      CheckLimits(limits);
     }
     if (info.frames == 0)
       Fail("video stream has no frames");
@@ -338,7 +342,7 @@ void DecodeVideo(std::span<const std::uint8_t> bytes,
   bool done = false;
   for (int read; !done && (read = av_read_frame(demuxer.format.get(),
                                                 packet.get())) >= 0;) {
-    CheckDeadline(limits);
+    CheckLimits(limits);
     if (packet->stream_index == demuxer.stream->index) {
       int sent;
       // A full decoder output queue takes the packet after a drain.

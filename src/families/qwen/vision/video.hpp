@@ -13,6 +13,7 @@
 
 #include "src/core/image.hpp"
 #include "src/core/media/image_cache.hpp"
+#include "src/core/media/video_input.hpp"
 
 namespace gufo::models::qwen::vision {
 
@@ -71,8 +72,7 @@ inline constexpr std::chrono::seconds kVideoDecodeTime{60};
 /// Decodes and samples one video. `fps` zero selects the model default.
 [[nodiscard]] PreparedVideo PrepareVideo(
     std::span<const std::uint8_t> bytes, double fps,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::now() + kVideoDecodeTime,
+    const core::VideoDecodeLimits& limits = {},
     const VideoSampling& sampling = {});
 
 /// Backend-owned reuse of sampled frames, keyed by the encoded bytes and the
@@ -84,7 +84,7 @@ public:
       : cache_(capacity_bytes) {}
   [[nodiscard]] std::shared_ptr<const PreparedVideo> Get(
       const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
-      double fps, std::chrono::steady_clock::time_point deadline);
+      double fps, const core::VideoDecodeLimits& limits);
   [[nodiscard]] core::ImageCacheStats GetStats() const {
     return cache_.Stats();
   }

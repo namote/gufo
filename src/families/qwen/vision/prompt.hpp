@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -96,7 +97,8 @@ struct Prompt {
     std::span<const tokenization::ChatTool> tools,
     const tokenization::ChatTemplateOptions& options,
     std::string_view encoder_identity, std::uint32_t max_context,
-    ImageCache* image_cache = nullptr, bool prepare_system_prefix = true);
+    ImageCache* image_cache = nullptr, bool prepare_system_prefix = true,
+    const std::function<bool()>& is_cancelled = {});
 
 }  // namespace gufo::models::qwen::vision
 #endif

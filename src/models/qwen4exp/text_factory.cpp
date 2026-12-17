@@ -361,7 +361,8 @@ public:
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
-      const ChatRequest& request) const override {
+      const ChatRequest& request,
+      const std::function<bool()>& is_cancelled) const override {
     // The request keeps this table: a profile update after this point never
     // changes what it runs.
     const auto table = model_->Abliteration();
@@ -370,7 +371,7 @@ public:
     auto prepared = SelectLora(
         SelectAbliteration(
             PrepareQwenPrompt(request, tokenizer_, encoder_, max_context_,
-                              image_cache_, chat_family_),
+                              image_cache_, chat_family_, is_cancelled),
             request, TableProfiles(table), request.lora.empty(), table),
         request, model_->Loras());
     // An unworkable combination is a 400 here, not a failure at admission.

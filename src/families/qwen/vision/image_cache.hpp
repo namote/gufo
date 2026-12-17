@@ -41,8 +41,8 @@ public:
   /// Sampled video frames, under their own byte budget.
   [[nodiscard]] std::shared_ptr<const PreparedVideo> GetVideo(
       const std::shared_ptr<const std::vector<std::uint8_t>>& encoded,
-      double fps, std::chrono::steady_clock::time_point deadline) {
-    return video_.Get(encoded, fps, deadline);
+      double fps, const core::VideoDecodeLimits& limits) {
+    return video_.Get(encoded, fps, limits);
   }
   [[nodiscard]] Stats GetVideoStats() const { return video_.GetStats(); }
 

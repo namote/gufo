@@ -882,7 +882,8 @@ InferenceBackend::Result InferenceBackend::chat(
     throw std::invalid_argument(
         "abliteration profile is not available on this backend");
   const auto& effective_request = constrained ? *constrained : request;
-  auto prompt = state->scheduler->runner().PreparePrompt(effective_request);
+  auto prompt =
+      state->scheduler->runner().PreparePrompt(effective_request, is_cancelled);
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return {};
   }
@@ -989,7 +990,8 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     throw std::invalid_argument(
         "abliteration profile is not available on this backend");
   const auto& effective_request = constrained ? *constrained : request;
-  auto prompt = state->scheduler->runner().PreparePrompt(effective_request);
+  auto prompt =
+      state->scheduler->runner().PreparePrompt(effective_request, is_cancelled);
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return TextGenerationBackend::start_chat(
         request, max_tokens, sampling_config, is_cancelled, stream_output);
