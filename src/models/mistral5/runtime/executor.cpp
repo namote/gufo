@@ -386,6 +386,12 @@ std::uint32_t ContextOf(const DeviceModel& model) {
 std::uint32_t ChunkRowsOf(const DeviceModel& model) {
   return model.options.chunk_rows;
 }
+std::uint32_t VerifyRowsOf(const DeviceModel& model) {
+  return model.mtp ? model.options.draft_tokens + 1 : 0;
+}
+quant::Mxfp4Nibbles NibblesOf(const DeviceModel& model) {
+  return model.options.nibbles;
+}
 
 // ------------------------------------------------------------- session
 
@@ -1522,6 +1528,16 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
   last_rows = rows;
   last_tokens.assign(tokens.begin(), tokens.end());
   verifying = verify ? rows : 0;
+  // A prompt pass stores the MTP cache rows of every entry whose next token
+  // it holds: the session owes only its last entry (Session's comment).
+  if (mtp && !verify && rows > 1) {
+    const auto end = TargetEnd();
+    MtpPass(mtp_entry,
+            std::span<const std::int32_t>(last_tokens)
+                .subspan(mtp_entry + 1 - last_start, end - 1 - mtp_entry),
+            HiddenRow(mtp_entry), false, {});
+    mtp_entry = draft_entry = end - 1;
+  }
 }
 
 Session::Session(std::shared_ptr<const DeviceModel> model, hipStream_t stream)
@@ -1648,6 +1664,115 @@ void Session::MtpRewind(std::uint32_t position) {
 void Session::Reset() {
   impl_->Reset();
   position_ = 0;
+}
+
+Session::StateSpan Session::RecurrentState(std::uint32_t block) const {
+  const auto& i = *impl_;
+  if (block >= i.gdp.size() || !i.gdp[block].state)
+    throw std::invalid_argument("Mistral 5: not a recurrent block");
+  const auto& g = i.c.gdp;
+  return {reinterpret_cast<std::byte*>(i.gdp[block].state),
+          std::size_t{g.heads} * g.v_head_dim * g.qk_head_dim * sizeof(float)};
+}
+
+Session::StateSpan Session::ConvolutionHistory(std::uint32_t block) const {
+  const auto& i = *impl_;
+  if (block >= i.gdp.size() || !i.gdp[block].state)
+    throw std::invalid_argument("Mistral 5: not a recurrent block");
+  const auto& g = i.c.gdp;
+  const std::size_t channels =
+      std::size_t{g.heads} * g.qk_head_dim * (1 + g.householder) +
+      std::size_t{g.heads} * g.householder * g.v_head_dim;
+  return {reinterpret_cast<std::byte*>(i.gdp[block].history),
+          std::size_t{g.conv_kernel - 1} * channels * sizeof(float)};
+}
+
+namespace {
+Session::AttentionRows RowsOf(const __half* kv, const __half* index,
+                              std::size_t kv_row, std::size_t index_row,
+                              std::size_t context) {
+  auto* key = reinterpret_cast<std::byte*>(const_cast<__half*>(kv));
+  return {key, key + context * kv_row * sizeof(__half),
+          reinterpret_cast<std::byte*>(const_cast<__half*>(index)),
+          kv_row * sizeof(__half), index_row * sizeof(__half)};
+}
+}  // namespace
+
+Session::AttentionRows Session::Cache(std::uint32_t block) const {
+  const auto& i = *impl_;
+  if (block >= i.attn.size() || !i.attn[block].kv)
+    throw std::invalid_argument("Mistral 5: not an attention block");
+  const auto& a = i.c.attention;
+  return RowsOf(i.attn[block].kv, i.attn[block].index,
+                std::size_t{a.kv_heads} * a.head_dim, a.indexer.head_dim,
+                model_->options.context);
+}
+
+Session::AttentionRows Session::MtpCache() const {
+  const auto& i = *impl_;
+  if (!i.mtp)
+    throw std::logic_error("Mistral 5: the session has no MTP module");
+  const auto& a = i.c.attention;
+  return RowsOf(i.mtp_attn.kv, i.mtp_attn.index,
+                std::size_t{a.kv_heads} * a.head_dim, i.c.mtp->indexer.head_dim,
+                model_->options.context);
+}
+
+Session::OwedEntries Session::Owed() const {
+  const auto& i = *impl_;
+  if (!i.mtp)
+    return {};
+  if (i.verifying || i.TargetEnd() != position_ || i.mtp_entry > position_ ||
+      i.mtp_entry < i.last_start)
+    throw std::logic_error("Mistral 5: no coherent MTP frontier");
+  const auto rows = position_ - i.mtp_entry;
+  if (!rows)
+    return {reinterpret_cast<const std::byte*>(i.hidden), 0, {}};
+  return {reinterpret_cast<const std::byte*>(i.HiddenRow(i.mtp_entry)), rows,
+          std::span<const std::int32_t>(i.last_tokens)
+              .subspan(i.mtp_entry + 1 - i.last_start, rows - 1)};
+}
+
+std::byte* Session::OwedHiddenRows(std::uint32_t rows) const {
+  const auto& i = *impl_;
+  if (!i.mtp || rows > i.rows_cap)
+    throw std::invalid_argument("Mistral 5: owed hidden rows past a pass");
+  return reinterpret_cast<std::byte*>(i.hidden);
+}
+
+bool Session::verifying() const noexcept {
+  return impl_->verifying != 0;
+}
+
+void Session::RestoreFrontier(std::uint32_t position, std::uint32_t mtp_entry,
+                              std::span<const std::int32_t> owed_tokens) {
+  auto& i = *impl_;
+  const auto owed = position - mtp_entry;
+  if (position > model_->options.context || mtp_entry > position ||
+      (!i.mtp && (mtp_entry || !owed_tokens.empty())) ||
+      (i.mtp &&
+       (owed > i.rows_cap || owed_tokens.size() != (owed ? owed - 1 : 0))))
+    throw std::invalid_argument("Mistral 5: invalid restored frontier");
+  for (const auto t : owed_tokens)
+    if (t < 0 || static_cast<std::uint32_t>(t) >= model_->config.vocab)
+      throw std::out_of_range("Mistral 5: token id outside the vocabulary");
+  i.verifying = 0;
+  i.mtp_start = 0;
+  if (i.mtp) {
+    // The owed hidden rows sit from row zero: entry j's at j - mtp_entry.
+    i.last_start = mtp_entry;
+    i.last_rows = owed;
+    i.last_tokens.assign(owed ? 1 : 0, 0);
+    i.last_tokens.insert(i.last_tokens.end(), owed_tokens.begin(),
+                         owed_tokens.end());
+    i.mtp_entry = i.draft_entry = mtp_entry;
+  } else {
+    i.last_start = position;
+    i.last_rows = 0;
+    i.last_tokens.clear();
+    i.mtp_entry = i.draft_entry = 0;
+  }
+  position_ = position;
 }
 
 }  // namespace gufo::models::mistral5::runtime

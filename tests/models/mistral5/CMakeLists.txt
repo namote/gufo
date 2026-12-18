@@ -22,6 +22,7 @@ add_mistral5_test(chat_template gufo_mistral5 "cpu;tokenizer")
 add_mistral5_test(checkpoint gufo_mistral5 "cpu;external-model")
 add_mistral5_test(runtime_plan gufo_mistral5 "cpu")
 add_mistral5_test(mtp_cycle gufo_mistral5 "cpu")
+add_mistral5_test(continuation gufo_mistral5 "cpu")
 # The F32 reference: operators against hand-computed cases, and a few tokens
 # of the real checkpoint.
 add_mistral5_test(reference_ops gufo_mistral5_reference "cpu")
@@ -43,4 +44,8 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(mistral5_device_probe PRIVATE gufo_mistral5)
   # Greedy MTP decoding equals autoregressive decoding on the device.
   add_mistral5_test(mtp_greedy gufo_mistral5 "hip;gpu;gfx1151;external-model")
+  # Capture, restore, fork and prefix reuse through the cache adapter equal
+  # straight runs, with and without MTP.
+  add_mistral5_test(continuation_gpu gufo_mistral5
+    "hip;gpu;gfx1151;external-model")
 endif()

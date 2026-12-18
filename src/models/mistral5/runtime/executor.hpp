@@ -10,6 +10,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -60,6 +61,9 @@ std::size_t ResidentBytes(const DeviceModel& model);
 /// The load's capacities: positions per session and rows per pass.
 std::uint32_t ContextOf(const DeviceModel& model);
 std::uint32_t ChunkRowsOf(const DeviceModel& model);
+/// Rows of one MTP verification (1 + draft tokens); zero without MTP.
+std::uint32_t VerifyRowsOf(const DeviceModel& model);
+quant::Mxfp4Nibbles NibblesOf(const DeviceModel& model);
 
 /// What one pass returns: F32 logits ([rows][vocab]) of every row or of the
 /// last row only, and optionally the readout hidden rows ([rows][hidden]).
@@ -74,9 +78,13 @@ struct PassOutput {
 /// MTP entry j (DEFINITION h, depth 1) joins the target hidden of position j
 /// with token j + 1; its attention cache rows are the module's own. The
 /// session keeps the hidden rows of its last target pass until the entries
-/// that need them are run: the next pass or draft supplies the token after
-/// them and first stores their cache rows (cache-only MTP rows, no expert or
-/// head work). Verification passes record their recurrent updates; Commit
+/// that need them are run: a prompt pass stores the cache rows of every
+/// entry whose next token it holds (cache-only MTP rows, no expert or head
+/// work), so it owes only its last; the next pass or draft supplies the
+/// token after the owed entries and first stores their cache rows. A
+/// session thus owes at most verify_rows() entries between calls, which a
+/// continuation keeps (Owed). Verification passes record their recurrent
+/// updates; Commit
 /// keeps a prefix, and later passes overwrite the attention rows past it.
 class Session {
 public:
@@ -123,6 +131,43 @@ public:
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t chunk_rows() const noexcept;
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+
+  // ------------------------------------- continuation (cache components)
+  /// One device tensor of the session's state.
+  struct StateSpan {
+    std::byte* data{};
+    std::size_t bytes{};
+  };
+  /// Recurrent block `block`'s state and convolution history.
+  [[nodiscard]] StateSpan RecurrentState(std::uint32_t block) const;
+  [[nodiscard]] StateSpan ConvolutionHistory(std::uint32_t block) const;
+  /// FP16 rows from row zero at the load's context: K, V and indexer keys of
+  /// attention block `block`, or of the MTP module (MtpCache).
+  struct AttentionRows {
+    std::byte *key{}, *value{}, *index{};
+    std::size_t kv_row{}, index_row{};  ///< bytes per row
+  };
+  [[nodiscard]] AttentionRows Cache(std::uint32_t block) const;
+  [[nodiscard]] AttentionRows MtpCache() const;
+  /// The MTP entries [mtp_position(), position()) the held hidden rows owe:
+  /// their target hidden rows (device, contiguous F32) and the tokens at
+  /// positions (mtp_position(), position()), which all but the last join.
+  struct OwedEntries {
+    const std::byte* hidden{};
+    std::uint32_t rows{};
+    std::span<const std::int32_t> tokens;
+  };
+  [[nodiscard]] OwedEntries Owed() const;
+  /// Device rows a restore loads `rows` owed hidden rows into.
+  [[nodiscard]] std::byte* OwedHiddenRows(std::uint32_t rows) const;
+  /// Whether a verification awaits its commit (no coherent frontier).
+  [[nodiscard]] bool verifying() const noexcept;
+  /// Takes the frontier of restored state: every tensor above was loaded
+  /// (the owed hidden rows at OwedHiddenRows), the session's stream is idle.
+  /// `owed_tokens` as Owed(). Throws std::invalid_argument for a frontier
+  /// outside the context or owing more rows than a pass holds.
+  void RestoreFrontier(std::uint32_t position, std::uint32_t mtp_entry,
+                       std::span<const std::int32_t> owed_tokens);
 
 private:
   void Pass(std::span<const std::int32_t> tokens, const PassOutput& out,

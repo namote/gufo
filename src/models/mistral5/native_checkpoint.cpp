@@ -33,6 +33,10 @@ NativeCheckpoint NativeCheckpoint::Open(
     shards.insert(file);
   for (const auto& file : shards)
     RequireFile(directory / file);
+  shards.insert(std::string(kParams));
+  shards.insert(std::string(kTokenizer));
+  shards.insert(std::string(kIndex));
+  checkpoint.files_.assign(shards.begin(), shards.end());
   checkpoint.params_ =
       json::parse_file(directory / kParams, SIZE_MAX, json::ParseMode::kUtf8);
   (void)checkpoint.params_.require_object();

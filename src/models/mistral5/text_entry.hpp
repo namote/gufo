@@ -7,8 +7,8 @@
 namespace gufo::server::mistral5_factory {
 bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
-/// Mistral 5 serves FP16 K/V and FP32 recurrent state, without speculative
-/// decoding (MTP is a later item) and without continuation snapshots.
+/// Mistral 5 serves FP16 K/V and FP32 recurrent state, with MTP speculative
+/// decoding and continuation checkpoints (RAM and disk).
 inline constexpr TextModelFactory entry{
     .storage = {models::mistral5::kArchitecture, "Mistral 5", "FP16", true,
                 false, false, false, false, cli::KvCacheType::kFp16, true,

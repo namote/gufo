@@ -8,7 +8,9 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
@@ -35,6 +37,12 @@ public:
     return directory_ / kTokenizer;
   }
 
+  /// The checkpoint's files (params, tokenizer, index and shards), sorted:
+  /// what its content identity hashes (core::FileSetIdentityHex).
+  [[nodiscard]] const std::vector<std::string>& Files() const noexcept {
+    return files_;
+  }
+
   /// Every indexed tensor as the shard headers declare it.
   [[nodiscard]] core::weights::IndexedTensors Tensors() const;
 
@@ -46,6 +54,7 @@ public:
 private:
   std::filesystem::path directory_;
   json::Value params_;
+  std::vector<std::string> files_;
 };
 
 }  // namespace gufo::models::mistral5

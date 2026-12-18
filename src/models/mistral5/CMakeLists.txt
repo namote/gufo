@@ -4,6 +4,7 @@ add_library(gufo_mistral5 STATIC
   artifact.cpp
   chat_template.cpp
   checkpoint_weights.cpp
+  continuation.cpp
   native_checkpoint.cpp
   config.cpp
   weight_map.cpp
@@ -24,7 +25,8 @@ set_source_files_properties(reference_ops.cpp reference.cpp
 # The device-resident model and its passes over the shared kernels, which
 # gufo_core compiles.
 if (ENGINE_ENABLE_HIP)
-  target_sources(gufo_mistral5 PRIVATE runtime/executor.cpp)
+  target_sources(gufo_mistral5 PRIVATE runtime/executor.cpp
+    continuation_adapter.cpp)
   target_link_libraries(gufo_mistral5 PUBLIC hip::host)
 endif()
 
