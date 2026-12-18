@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
         std::partial_sort(
             order.begin(), order.begin() + k, order.end(),
             [&](std::int32_t a, std::int32_t b) { return row[a] > row[b]; });
-        std::printf("pos %zu token %d (pass %zu rows %.3f s) top:", i,
+        std::printf("pos %zu token %d (pass %zu rows %.5f s) top:", i,
                     tokens[i], n, took.count());
         for (std::size_t j = 0; j < k; ++j)
           std::printf(" %d:%.4f", order[j], row[order[j]]);

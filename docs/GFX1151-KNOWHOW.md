@@ -30,6 +30,30 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 Nano single-session decode (2026-12-19)
+
+Device probe `mistral5_device_probe --rows 1 --prompt-len 1 --context 4096`
+on `nll_tokens.txt` (89 tokens), mean of positions 20..88, three
+unserialized runs each, pinned rocm 10.1 container; quality: probe NLL and
+logits against the F32 reference (`build/m5/probe/ref_logits.bin`).
+Starting point (serialized roctracer, 53 tokens): RowGemm (Q8_0 GEMV) 19.9
+ms/token at ~93 % of 240 GB/s; RoutedMxfp4TileKernel 5.6 ms (57 launches);
+Normalize 1.5 ms (131 launches); Prefetch 1.2 ms; ~950 launches/token.
+
+- **Route tiles no taller than the pass (kept).** Decode built route tiles
+  and launched the MXFP4 tile GEMV with height 8 at one row, so the kernel
+  carried 8 tokens of accumulators and input registers. `RouteTileRows(rows)`
+  = min(rows, 8) (group_types.hpp) for BuildRouteTiles and the launch.
+  Standalone `tools/bench/mxfp4_routed_bench.hip` (512 experts x 10 used,
+  random experts per launch, us per launch back to back):
+  up K=768 -> 4096: 97.0 -> 77.1 us (176 -> 221 GB/s, 92 % of 240);
+  down K=4096 -> 768: 85.0 -> 77.8 us (198 -> 216 GB/s, 90 %).
+  Rows per wave at height 1 (up / down us): 1: 92.3 / 78.1, 2: 78.7 / 77.7,
+  4: 76.9 / 86.9, 8: 80.1 / 83.6, so the launcher's existing choice (4 for
+  K <= 1024, else 2) stays. Model: 30.87 -> 29.91 ms/token (-3.1 %), NLL
+  1.044248 unchanged (bit-identical arithmetic), mean KL 0.00089, top-1
+  89/89. MXFP4 routed GEMV is only used by Mistral 5.
+
 ## Chunked GDN/GDP prefill, not yet measured (2026-12-18)
 
 `recurrent/delta_chunks.hip` (`LaunchGdnChunks`) is the reopened fused GDN

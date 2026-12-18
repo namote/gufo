@@ -833,14 +833,17 @@ struct Session::Impl {
     void latent_down() {
       e.Project(r.latent_down, e.shortcut, e.latent, e.rows);
     }
-    // decode: MXFP4 tile GEMV over route tiles
+    // decode: MXFP4 tile GEMV over route tiles no taller than the pass
+    // (one-row decode: 97 -> 77 us up, 85 -> 78 us down, KNOWHOW
+    // 2026-12-19).
+    unsigned TileRows() const { return hip::moe::RouteTileRows(e.rows); }
     void route_tiles() {
       Check(hip::moe::BuildRouteTiles(e.ids, Pairs(), e.tiles, e.tile_count,
-                                      e.c.moe.experts, 8, e.stream),
+                                      e.c.moe.experts, TileRows(), e.stream),
             "route tiles");
     }
     hip::moe::Mxfp4Tiles Tiles() const {
-      return {e.tiles, e.tile_count, Pairs(), 8};
+      return {e.tiles, e.tile_count, Pairs(), TileRows()};
     }
     bool ungated_up() {
       const auto& b = r.experts_up;

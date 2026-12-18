@@ -26,4 +26,10 @@ struct RouteTile {
   unsigned expert, count;
   unsigned slots[8];
 };
+/// Tile height for a pass of `rows` tokens: a token routes to distinct
+/// experts, so no expert has more than `rows` assignments and taller tiles
+/// only carry dead accumulators in the tile GEMVs.
+constexpr unsigned RouteTileRows(unsigned rows) {
+  return std::min<unsigned>(rows, sizeof(RouteTile::slots) / sizeof(unsigned));
+}
 }  // namespace gufo::hip::moe
