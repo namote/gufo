@@ -376,6 +376,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/recurrent/gdn.hip
     src/kernels/rocm/recurrent/delta_decode.hip
     src/kernels/rocm/recurrent/delta_rows.hip
+    src/kernels/rocm/recurrent/delta_chunks.hip
     src/kernels/rocm/recurrent/epilogue.hip
     src/kernels/rocm/residual/wide.hip
     src/kernels/rocm/kv/store.hip
@@ -686,6 +687,16 @@ if (BUILD_TESTING)
   add_test(NAME latent_moe_reference_test COMMAND latent_moe_reference_test)
   set_tests_properties(latent_moe_reference_test PROPERTIES
     LABELS "cpu;kernels;moe")
+
+  # The chunked (WY) form of the gated delta recurrence the chunked prefill
+  # kernel computes, in double and with its F16 operands, against the oracle.
+  add_executable(delta_chunk_math_test
+    tests/kernels/delta_chunk_math_test.cpp)
+  target_include_directories(delta_chunk_math_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME delta_chunk_math_test COMMAND delta_chunk_math_test)
+  set_tests_properties(delta_chunk_math_test PROPERTIES
+    LABELS "cpu;kernels;recurrent")
 
   add_executable(attention_test tests/core/attention_test.cpp)
   target_include_directories(attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -1182,6 +1193,12 @@ if (BUILD_TESTING)
     add_test(NAME latent_moe_ops_test COMMAND latent_moe_ops_test)
     set_tests_properties(latent_moe_ops_test PROPERTIES
       LABELS "gpu;hip;gfx1151;moe")
+
+    add_executable(delta_chunk_ops_test tests/kernels/delta_chunk_ops_test.cpp)
+    target_link_libraries(delta_chunk_ops_test PRIVATE gufo_core hip::host)
+    add_test(NAME delta_chunk_ops_test COMMAND delta_chunk_ops_test)
+    set_tests_properties(delta_chunk_ops_test PROPERTIES
+      LABELS "gpu;hip;gfx1151;recurrent")
 
     add_executable(ggml_indexed_test tests/kernels/ggml_indexed_test.cpp)
     target_link_libraries(ggml_indexed_test PRIVATE gufo_core hip::host)

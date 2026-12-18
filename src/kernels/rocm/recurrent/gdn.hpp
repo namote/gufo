@@ -295,9 +295,12 @@ std::size_t GdnFusedStateBytes();
 /// it; for any other pass the call returns false before launching anything.
 /// A `chain` with only `store` set keeps a speculative pass's records and
 /// also stores its end state (GdnChain::store). Every kernel takes heads of
-/// GdnHeadShape; the row-split prefill route (`row_split`) takes whole
-/// square one-step heads (ResidentDeltaShape) and any other pass the
-/// token-serial route. Other heads return false before launching anything.
+/// GdnHeadShape. A `row_split` (prefill) pass without records or chain of
+/// ChunkedDeltaRows sub-steps runs chunked (LaunchGdnChunks, also for
+/// `convolved` rows, whose tile boundaries it convolves first); a shorter
+/// one takes the row-split tile for whole square one-step heads
+/// (ResidentDeltaShape), and any other pass the token-serial route. Other
+/// heads return false before launching anything.
 bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t z_stride, const float* alpha_beta,
                    const float* conv_w, const float* a, const float* dt,

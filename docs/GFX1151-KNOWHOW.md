@@ -30,6 +30,34 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Chunked GDN/GDP prefill, not yet measured (2026-12-18)
+
+`recurrent/delta_chunks.hip` (`LaunchGdnChunks`) is the reopened fused GDN
+prefill (U4-1 above), our own design: Gated DeltaNet over a pass's
+tokens x steps sub-steps (one step: Qwen GDN; three: NemoChonk GDP) in
+chunks of 64 in the WY form (I + A) W = beta (V - exp(G) K S0^T), F16 WMMA
+operands, F32 accumulation, F32 blocked solve, every decay exp of a
+non-positive difference. Grid (value heads, values / 32), four waves,
+60 KB LDS (two workgroups per WGP). Derivation and F16-operand bound
+checked on the host (`delta_chunk_math_test`): double form equals the
+recurrence to 1.4e-14; F16-operand emulation worst 1.66e-3 against the bound
+4e-3 (states: error over row RMS; output rows: error over |S| |q| /
+sqrt(keys), because F16 keys/queries cannot resolve a cancelling S q: over
+the row's own RMS the error reached 4.5e-2 under strong decay and 1.65e-2 at
+2048 tokens). GPU operator test `delta_chunk_ops_test` is written, not yet
+run.
+`GatedDeltaNet` takes it for `row_split` passes without records or chain
+of `ChunkedDeltaRows` (>= 128 sub-steps), also for projection-tiled
+convolved rows (it convolves their tile boundaries itself);
+TEMPORARY(unmeasured). To measure in the combined pass: `delta_chunk_ops_test`;
+GDN kernel time per layer against the row-split (Qwen4 GGUF/EXL3) and
+token-serial (NemoChonk) routes at 64, 128, 256, 512, 2048 and 8192 rows;
+pp2048 prefill on Qwen4 and NemoChonk with the KL/top-1 quality pass. Then
+set the `ChunkedDeltaRows` threshold from the crossover and delete the
+losing route above it. The dense Qwen package's own prefill
+(`models/qwen/hip/ops/ssm.hpp` into `LaunchDeltaRows`) does not go through
+`GatedDeltaNet` and keeps the row-split kernel.
+
 ## Target: the gfx1151 ceiling, not base or upstream (2026-12-09)
 
 From 2026-12-09 every shared kernel is driven toward the measured hardware

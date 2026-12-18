@@ -5,6 +5,7 @@
 
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/recurrent/conv.hpp"
+#include "src/kernels/rocm/recurrent/delta_chunks.hpp"
 #include "src/kernels/rocm/recurrent/gates.hpp"
 #include "src/kernels/rocm/recurrent/gdn.hpp"
 #include "src/kernels/rocm/recurrent/head_gate.hpp"
@@ -683,6 +684,28 @@ struct GdnFusedState {
   unsigned exited;   ///< epilogue blocks finished
 };
 
+/// The rows the projection-tiled convolution leaves for its consumer: the
+/// first kSsmConvTaps - 1 rows of every tile after the first, whose windows
+/// reach into the previous tile, convolved from the projected rows `qkv`
+/// with the tile's operand order (the row-split prefill's boundary rows).
+/// grid (channel blocks, tiles after the first, kSsmConvTaps - 1).
+__global__ void ConvBoundaryKernel(const float* qkv, std::uint32_t qkv_stride,
+                                   const float* conv_w, float* conv_out,
+                                   std::uint32_t n_tokens,
+                                   std::uint32_t channels) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t pos =
+      (blockIdx.y + 1) * kSsmProjectionTileTokens + blockIdx.z;
+  if (c >= channels || pos >= n_tokens)
+    return;
+  const auto x = [&](std::uint32_t age) {
+    return qkv[std::size_t{pos - age} * qkv_stride + c];
+  };
+  const float4 taps = *reinterpret_cast<const float4*>(conv_w + c * 4);
+  conv_out[std::size_t{pos} * channels + c] =
+      Conv4Value<false>(taps, x(3), x(2), x(1), x(0));
+}
+
 /// Fused one-tile decode scheduler (upstream #1459). Two producer ranges
 /// and the epilogue: the convolution blocks also normalize their own Q/K
 /// head rows from LDS (no norm range); the recurrence blocks load their
@@ -1043,9 +1066,16 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   void* const out_q8_1_rows =
       out_q8 == nullptr && out_half == nullptr ? out_q8_1 : nullptr;
-  // The row-split prefill tile holds whole square heads of one step.
+  // A long prefill pass without records runs in chunks (LaunchGdnChunks);
+  // shorter ones keep the row-split tile (whole square heads of one step)
+  // or the token-serial kernel.
+  const bool chunked = row_split && !chained && !chain.store &&
+                       state_snapshots.At(0) == nullptr &&
+                       ChunkedDeltaShape(heads.keys, values) &&
+                       ChunkedDeltaRows(n_tokens * steps);
   const bool prefill_route =
-      row_split && ResidentDeltaShape(heads.keys, values) && steps == 1 &&
+      !chunked && row_split && ResidentDeltaShape(heads.keys, values) &&
+      steps == 1 &&
       state_snapshots.At(0) == nullptr &&
       reinterpret_cast<std::uintptr_t>(conv_scratch) % alignof(float4) == 0;
   const bool rotate = out_slabs != nullptr && out_slabs->count == 1 &&
@@ -1068,7 +1098,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                                conv_snapshots.At(0) == nullptr;
   const bool tiled_boundary = convolved && n_tokens > kSsmProjectionTileTokens;
   if (tiled_boundary &&
-      (!fused_prefill || !prefill_history || !conv_w || !qkv || !conv_state))
+      (!conv_w || !qkv || !conv_state || kernel != kSsmConvTaps ||
+       (!chunked && (!fused_prefill || !prefill_history))))
     return false;
   if (checkpoint.history != nullptr)
     HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
@@ -1239,6 +1270,13 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     if (fused_prefill)
       return true;
   } else {
+    if (tiled_boundary)
+      ConvBoundaryKernel<<<dim3(Blocks(channels),
+                                (n_tokens - 1) / kSsmProjectionTileTokens,
+                                kSsmConvTaps - 1),
+                           kThreads, 0, stream>>>(qkv, qkv_stride, conv_w,
+                                                  conv_scratch, n_tokens,
+                                                  channels);
     hipLaunchKernelGGL(GdnPrepKernel<false>,
                        dim3((n_tokens * k_heads + waves - 1) / waves),
                        dim3(kThreads), 0, stream, conv_scratch, qn, kn,
@@ -1258,7 +1296,12 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
       else
         launch.template operator()<StateT, 0>();
     };
-    if (half_state)
+    if (chunked) {
+      if (!LaunchGdnChunks(conv_scratch, qn, kn, alpha_beta, a, dt, state,
+                           state_format, raw, n_tokens, k_heads, v_heads,
+                           heads, checkpoint, stream))
+        return false;
+    } else if (half_state)
       launch_steps.template operator()<__half>();
     else
       launch_steps.template operator()<float>();
@@ -1391,7 +1434,8 @@ const void* HeadGateCodeObject() noexcept;
 hipError_t PrepareGdnModule() {
   hipFuncAttributes attrs{};
   for (const void* kernel : {reinterpret_cast<const void*>(HistoryShiftKernel),
-                             DeltaRowsCodeObject(), HeadGateCodeObject()}) {
+                             DeltaRowsCodeObject(), HeadGateCodeObject(),
+                             GdnChunksCodeObject()}) {
     if (auto status = hipFuncGetAttributes(&attrs, kernel);
         status != hipSuccess)
       return status;
