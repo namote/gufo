@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "src/core/base64.hpp"
+
 namespace gufo::server {
 
 // An empty result for nonempty input reports an invalid waveform.
@@ -48,38 +50,10 @@ inline std::string EncodeAudioBase64(std::string_view bytes) {
 // Strict canonical base64, with an allocation bound supplied by the caller.
 inline bool DecodeAudioBase64(std::string_view text, std::size_t limit,
                               std::string* bytes) {
-  constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   bytes->clear();
-  if (text.size() % 4 != 0 || text.size() / 4 > (limit + 2) / 3)
+  if (text.size() / 4 > (limit + 2) / 3)
     return false;
-  for (std::size_t i = 0; i < text.size(); i += 4) {
-    std::uint32_t word = 0;
-    std::size_t padding = 0;
-    for (std::size_t j = 0; j < 4; ++j) {
-      const char c = text[i + j];
-      if (c == '=') {
-        if (j < 2 || i + 4 != text.size())
-          return false;
-        ++padding;
-        word <<= 6;
-      } else {
-        const auto value = alphabet.find(c);
-        if (padding != 0 || value == std::string_view::npos)
-          return false;
-        word = (word << 6) | static_cast<std::uint32_t>(value);
-      }
-    }
-    if ((padding == 1 && (word & 255) != 0) ||
-        (padding == 2 && (word & 65535) != 0))
-      return false;
-    const std::size_t count = 3 - padding;
-    if (count > limit - bytes->size())
-      return false;
-    for (std::size_t j = 0; j < count; ++j)
-      bytes->push_back(static_cast<char>((word >> (16 - j * 8)) & 255));
-  }
-  return true;
+  return DecodeBase64(text, *bytes) && bytes->size() <= limit;
 }
 
 }  // namespace gufo::server

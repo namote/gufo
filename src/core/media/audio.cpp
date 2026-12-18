@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/base64.hpp"
+
 namespace gufo::media {
 namespace {
 
@@ -68,25 +70,6 @@ std::uint32_t ReadU32(std::span<const std::byte> bytes, std::size_t offset) {
   return result;
 }
 
-int Base64Value(unsigned char character) {
-  if (character >= 'A' && character <= 'Z') {
-    return character - 'A';
-  }
-  if (character >= 'a' && character <= 'z') {
-    return character - 'a' + 26;
-  }
-  if (character >= '0' && character <= '9') {
-    return character - '0' + 52;
-  }
-  if (character == '+') {
-    return 62;
-  }
-  if (character == '/') {
-    return 63;
-  }
-  return -1;
-}
-
 std::int64_t ReflectIndex(std::int64_t index, std::int64_t length) {
   if (length <= 1) {
     return 0;
@@ -97,50 +80,18 @@ std::int64_t ReflectIndex(std::int64_t index, std::int64_t length) {
   return index;
 }
 
-std::vector<std::byte> DecodeBase64(std::string_view encoded) {
+std::vector<std::byte> DecodeAudioBase64(std::string_view encoded) {
   constexpr std::string_view prefix = "data:audio/wav;base64,";
   if (encoded.starts_with(prefix)) {
     encoded.remove_prefix(prefix.size());
   }
-  if (encoded.empty() || encoded.size() > kMaximumEncodedBytes ||
-      encoded.size() % 4 != 0) {
+  std::vector<std::byte> output;
+  if (encoded.empty() || encoded.size() > kMaximumEncodedBytes) {
     throw std::invalid_argument("speech reference audio base64 is invalid");
   }
-  std::vector<std::byte> output;
   output.reserve((encoded.size() / 4) * 3);
-  for (std::size_t offset = 0; offset < encoded.size(); offset += 4) {
-    std::uint32_t block = 0;
-    unsigned padding = 0;
-    for (unsigned index = 0; index < 4; ++index) {
-      const unsigned char character =
-          static_cast<unsigned char>(encoded[offset + index]);
-      if (character == '=') {
-        if (index < 2 || offset + 4 != encoded.size()) {
-          throw std::invalid_argument(
-              "speech reference audio base64 padding is invalid");
-        }
-        ++padding;
-        block <<= 6U;
-      } else {
-        if (padding != 0) {
-          throw std::invalid_argument(
-              "speech reference audio base64 padding is invalid");
-        }
-        const int value = Base64Value(character);
-        if (value < 0) {
-          throw std::invalid_argument(
-              "speech reference audio base64 is invalid");
-        }
-        block = (block << 6U) | static_cast<std::uint32_t>(value);
-      }
-    }
-    output.push_back(static_cast<std::byte>((block >> 16U) & 0xFFU));
-    if (padding < 2) {
-      output.push_back(static_cast<std::byte>((block >> 8U) & 0xFFU));
-    }
-    if (padding == 0) {
-      output.push_back(static_cast<std::byte>(block & 0xFFU));
-    }
+  if (!DecodeBase64(encoded, output)) {
+    throw std::invalid_argument("speech reference audio base64 is invalid");
   }
   return output;
 }
@@ -256,7 +207,7 @@ bool DecodeBase64Wav(std::string_view encoded, AudioBuffer* output,
   }
   *output = {};
   try {
-    const std::vector<std::byte> bytes = DecodeBase64(encoded);
+    const std::vector<std::byte> bytes = DecodeAudioBase64(encoded);
     *output = DecodeWavBytes(bytes, kReferenceWav);
     return true;
   } catch (const std::exception& exception) {

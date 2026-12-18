@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/core/base64.hpp"
 #include "src/core/platform/socket.hpp"
 
 namespace gufo::core {
@@ -316,46 +317,15 @@ Image Orient(Image image, unsigned orientation) {
   return result;
 }
 
-constexpr std::string_view kBase64 =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-std::vector<std::uint8_t> DecodeBase64(
+std::vector<std::uint8_t> DecodeMediaBase64(
     std::string_view input, std::size_t limit = kMaxEncodedImageBytes) {
-  if (input.empty() || input.size() % 4 != 0 ||
-      input.size() > ((limit + 2) / 3) * 4) {
+  if (input.empty() || input.size() > ((limit + 2) / 3) * 4) {
     throw std::invalid_argument("invalid or oversized base64 media");
   }
   std::vector<std::uint8_t> output;
   output.reserve(input.size() / 4 * 3);
-  for (std::size_t i = 0; i < input.size(); i += 4) {
-    std::uint32_t bits = 0;
-    unsigned padding = 0;
-    for (unsigned j = 0; j < 4; ++j) {
-      const char c = input[i + j];
-      if (c == '=') {
-        if (j < 2 || i + 4 != input.size()) {
-          throw std::invalid_argument("invalid base64 image padding");
-        }
-        ++padding;
-        bits <<= 6;
-      } else {
-        const auto digit = kBase64.find(c);
-        if (digit == std::string_view::npos || padding != 0) {
-          throw std::invalid_argument("invalid base64 image character");
-        }
-        bits = (bits << 6) | static_cast<std::uint32_t>(digit);
-      }
-    }
-    if ((padding == 1 && (bits & 0xff) != 0) ||
-        (padding == 2 && (bits & 0xffff) != 0)) {
-      throw std::invalid_argument("noncanonical base64 image");
-    }
-    output.push_back(static_cast<std::uint8_t>(bits >> 16));
-    if (padding < 2)
-      output.push_back(static_cast<std::uint8_t>(bits >> 8));
-    if (padding == 0)
-      output.push_back(static_cast<std::uint8_t>(bits));
-  }
+  if (!DecodeBase64(input, output))
+    throw std::invalid_argument("invalid base64 media");
   if (output.size() > limit) {
     throw std::invalid_argument("media exceeds encoded byte limit");
   }
@@ -528,7 +498,7 @@ static std::vector<std::uint8_t> ReadMediaUrl(std::string_view url,
         encoded.size() / 4 * 3 - padding > remaining_bytes)
       throw std::invalid_argument(video ? "request video byte budget exceeded"
                                         : "request image byte budget exceeded");
-    auto bytes = DecodeBase64(
+    auto bytes = DecodeMediaBase64(
         encoded, video ? kMaxEncodedVideoBytes : kMaxEncodedImageBytes);
     remaining_bytes -= bytes.size();
     return bytes;

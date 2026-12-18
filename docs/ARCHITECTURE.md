@@ -75,7 +75,9 @@ The runtime text layer owns ranked BPE and the byte alphabet. Vocabulary
 binding supplies the initial symbols, merge rules and special-token policy.
 ByteLevel vocabularies can resolve IDs after merging when intermediate
 symbols have no published ID. SentencePiece-style BPE supplies Unicode symbols
-with byte fallback to the same merge engine.
+with byte fallback to the same merge engine. Tiktoken-form vocabularies
+(tekken.json) rank byte strings and merge by the rank of the concatenation
+on the same engine, after a file-supplied pre-tokenizer regex.
 
 The runtime chat layer owns tagged tool call scanning and shared
 tool schema serialization. Qwen template hashes select a format, with the prompt size allowances and JSON

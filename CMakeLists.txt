@@ -317,6 +317,9 @@ add_library(gufo_core STATIC
   src/core/media/audio.cpp
   src/core/text/text_model_runner.cpp
   src/core/text/byte_bpe.cpp
+  src/core/text/piece_regex.cpp
+  src/core/text/ranked_bytes.cpp
+  src/core/text/tekken.cpp
   src/core/text/tokenizer_metadata.cpp
   src/core/text/component_text_cache.cpp
   src/core/text/component_text_cache_capture.cpp
@@ -679,6 +682,14 @@ if (BUILD_TESTING)
   target_link_libraries(han_script_test PRIVATE gufo_core)
   add_test(NAME han_script_test COMMAND han_script_test)
   set_tests_properties(han_script_test PROPERTIES LABELS "cpu;sampling")
+
+  add_executable(tekken_test tests/core/tekken_test.cpp)
+  target_link_libraries(tekken_test PRIVATE gufo_core)
+  add_test(NAME tekken_test COMMAND tekken_test)
+  add_test(NAME tekken_vocab_test COMMAND tekken_test --vocab)
+  set_tests_properties(tekken_test tekken_vocab_test PROPERTIES
+    LABELS "cpu;tokenizer")
+  set_tests_properties(tekken_vocab_test PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(logit_bias_test tests/core/logit_bias_test.cpp)
   target_link_libraries(logit_bias_test PRIVATE gufo_core)
