@@ -23,6 +23,11 @@
 
 namespace gufo::models::mistral5::runtime {
 
+/// Output-head rows an MTP draft scores by default (LoadOptions::
+/// draft_vocab): served greedy decode, fixed two drafts, seven prompts
+/// (KNOWHOW "MTP draft vocabulary", 2026-12-19): 16384 / 32768 / 65536 rows
+/// sum 360.7 / 364.7 / 357.7 tok/s against 315.4 over the whole head.
+inline constexpr std::uint32_t kDraftVocabRows = 32768;
 /// The prefill pass width a load takes by default: measured best at 8k
 /// (2048 rows 1368 tok/s against 1305 at 1024 and 1328 at 4096, serving
 /// shape, KNOWHOW "Mistral 5 Nano prefill", 2026-12-19). At least
@@ -54,6 +59,10 @@ struct LoadOptions {
   /// its attention cache and verification rows of 1 + draft_tokens with
   /// recurrent rollback records. Zero loads no MTP module.
   std::uint32_t draft_tokens{};
+  /// Output-head rows an MTP draft scores (core::speculative::
+  /// HeadPriorRows, gathered at load); zero or at least the vocabulary
+  /// scores the whole head. Verification always scores the whole head.
+  std::uint32_t draft_vocab{kDraftVocabRows};
   /// Which nibble of a stored MXFP4 byte holds the even element.
   quant::Mxfp4Nibbles nibbles{quant::Mxfp4Nibbles::kLowEven};
   /// Host threads encoding weights at load; zero uses the hardware's.
@@ -124,8 +133,13 @@ public:
   /// One MTP pass: the first after a target pass runs the entries its
   /// hidden rows still owe, `token` following the last of them (the anchor);
   /// each later one runs the next entry from the previous draft's output
-  /// and `token` (the previous draft). Writes the head's logits.
+  /// and `token` (the previous draft). Writes the draft head's logits
+  /// (draft_rows() of them).
   void Draft(std::int32_t token, std::span<float> logits);
+  /// Logits of one draft, and the token id of each (empty: logit i is
+  /// token i, the whole head).
+  [[nodiscard]] std::uint32_t draft_rows() const noexcept;
+  [[nodiscard]] std::span<const std::int32_t> draft_ids() const noexcept;
   /// Verifies `tokens` (the anchor and 1..draft_tokens drafts) at the
   /// session's position in one pass, recording the recurrent updates;
   /// `rows` receives every row's logits ([tokens][vocab]). The session then

@@ -16,9 +16,10 @@
 //
 // Target:
 //   std::uint32_t vocab() const, position() const, room() const,
-//       verify_rows() const, mtp_position() const;
+//       verify_rows() const, mtp_position() const, draft_rows() const;
+//   std::span<const std::int32_t> draft_ids() const;  // empty: identity
 //   void Advance(std::int32_t token, std::span<float> logits);
-//   void Draft(std::int32_t token, std::span<float> logits);
+//   void Draft(std::int32_t token, std::span<float> logits);  // draft_rows()
 //   void Verify(std::span<const std::int32_t> tokens, std::span<float> rows);
 //   void Commit(std::uint32_t keep);
 //   void MtpRewind(std::uint32_t position);
@@ -124,8 +125,10 @@ struct MtpCycleResult {
   std::size_t drafts{}, accepted{};
 };
 
-/// The kMtpCandidates largest logits of `row`, best first (ties: lower id).
+/// The kMtpCandidates largest logits of a draft row, best first (ties:
+/// lower id); logit i is token ids[i], or token i when `ids` is empty.
 inline void TopMtpCandidates(std::span<const float> row,
+                             std::span<const std::int32_t> ids,
                              spec::MtpCandidateLogits& out) {
   const auto n = std::min(row.size(), spec::kMtpCandidates);
   std::array<std::pair<float, sampling::TokenId>, spec::kMtpCandidates> heap;
@@ -135,7 +138,7 @@ inline void TopMtpCandidates(std::span<const float> row,
   std::size_t size = 0;
   for (std::size_t i = 0; i < row.size(); ++i) {
     const std::pair<float, sampling::TokenId> item{
-        row[i], static_cast<sampling::TokenId>(i)};
+        row[i], static_cast<sampling::TokenId>(ids.empty() ? i : ids[i])};
     if (size < n) {
       heap[size++] = item;
       std::push_heap(heap.begin(), heap.begin() + size, better);
@@ -162,7 +165,8 @@ struct MtpLane {
   bool sampled{};
   std::optional<sampling::SamplerState> draft_sampler;
   std::uint64_t draft_rng{};
-  std::vector<float> head;  ///< the last MTP pass's logits
+  std::vector<float> head;                 ///< the last MTP pass's logits
+  std::span<const std::int32_t> head_ids;  ///< their token ids (Target)
   spec::MtpCandidateLogits candidates;
   std::int32_t draft{};
   std::vector<spec::MtpProposal> proposals;
@@ -242,7 +246,8 @@ public:
         sampled ? sampling::NextRandom(sampler.mutable_rng_state()) : 0;
     lane.draft_sampler = sampler.WithoutConstraint();
     lane.draft_sampler->Accept(static_cast<sampling::TokenId>(anchor));
-    lane.head.resize(vocab);
+    lane.head.resize(target.draft_rows());
+    lane.head_ids = target.draft_ids();
     target.Draft(anchor, lane.head);
     Head(lane);
     MtpConfidenceRule rule;
@@ -272,7 +277,7 @@ private:
   /// The head's candidates and, unsampled, its draft: the best candidate
   /// under the request's penalties and offsets.
   static void Head(MtpLane& lane) {
-    TopMtpCandidates(lane.head, lane.candidates);
+    TopMtpCandidates(lane.head, lane.head_ids, lane.candidates);
     if (lane.sampled)
       return;
     const auto size = lane.candidates.size;

@@ -134,6 +134,8 @@ int main(int argc, char** argv) {
       // One draft: the MTP module and its cache; a verification pass of two
       // rows must fit the chunk.
       options.draft_tokens = 1;
+      // The reference's depth-1 logits cover the whole head.
+      options.draft_vocab = 0;
       options.chunk_rows = rows ? std::max<std::uint32_t>(rows, 2) : 0;
     }
     const auto loaded = rt::LoadDeviceModel(model, options);

@@ -30,6 +30,47 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## MTP draft vocabulary; Mistral 5 Nano draft and verification profile (2026-12-19)
+
+Serving, pinned rocm 10.1 container, `-c 32768 -j 1`, greedy, the prompt
+set of "Mistral 5 Nano MTP serving" below (five short prompts of 256
+tokens, 3365 and 25036 tokens of 160), the build after c9bb4d9ab.
+
+- **Where a draft width goes (roctracer, AMD_SERIALIZE_KERNEL=3, fixed 1
+  and 2 drafts, passes split at the logits download).** Busy per pass: a
+  draft 4.7-4.9 ms, of which the 262144 x 3072 Q8_0 head GEMV is 3.7 ms,
+  the MTP block (input projection, sparse MQA, shared expert, two MXFP4
+  routed launches, norms) ~1.0 ms; the verification of 1 / 2 / 3 rows
+  29.9 / 33.2 / 37.4 ms, the extra rows almost all routed MXFP4 tiles
+  (4.6 / 7.7 / 11.0 ms: ten more experts per block per row). The commit's
+  recurrent restore is 0.16-0.28 ms a cycle, host gaps between passes
+  0.3-0.55 ms (serialized). So of the ~8.4 ms a width cost, ~3.7 ms was
+  the draft head.
+- **Draft vocabulary (kept): drafts score a load-time subset of the head.**
+  `core::speculative::HeadPriorRows` takes the rows of highest prior
+  -<w_i, mean row>, computed from the head at load, gathered into a Q8_0
+  copy (Mistral 5: `LoadOptions::draft_vocab`, `ResidentMtp::draft_head`;
+  32768 rows, 107 MB). Verification keeps the whole head, so greedy output
+  equals AR (all 7 prompts, every size below); sampled proposals are drawn
+  over the subset's candidates and corrected against the full target.
+  Choice of the table, coverage of the 2168 greedy reply tokens of the
+  prompt set (all 7, both earlier AR runs) by rows 16384 / 32768 / 65536:
+  head prior 94.8 / 97.4 / 98.8 %; first ids (tekken rank order, which
+  qwen4exp's prefix relies on for its BPE) 74.4 / 84.2 / 93.4 %; largest
+  row norms 45.8 / 62.5 / 81.0 %; +mean, the norm weight and the first
+  principal direction 0-18 %. Served decode tok/s / acceptance
+  (short 1-5, 3.4k, 25k):
+  fixed 2, whole head 52.5/77 42.5/50 40.9/45 43.5/53 54.0/77 41.2/50 40.8/52 (sum 315.4);
+  16384 62.0/77 49.2/48 46.2/40 50.8/51 61.9/72 45.9/44 44.7/45 (360.7);
+  32768 61.2/75 49.5/49 46.7/42 51.0/53 63.4/77 47.0/47 45.9/48 (364.7);
+  65536 59.3/75 48.5/50 46.4/44 49.7/53 61.7/77 46.9/50 45.2/50 (357.7).
+  Adaptive 7 (still the old cost table): whole head 54.6/73 44.8/59 40.9/58
+  42.7/58 55.6/73 41.3/55 42.7/58; 32768 64.5/69 53.1/60 43.9/50 50.7/56
+  67.4/73 46.4/51 47.6/57; 65536 63.8/71 51.5/59 43.8/52 51.4/60 65.4/73
+  46.4/54 47.2/57. 32768 is the default: +15.6 % summed at fixed 2,
+  +7 to +21 % per prompt adaptive; acceptance falls 0-4 points (the loss
+  accepted). AR in the same build 34.6 34.7 34.7 34.7 34.5 / 33.9 / 32.8.
+
 ## Mistral 5 Nano MTP serving and first-request TTFT (2026-12-19)
 
 Serving, pinned rocm 10.1 container, `-c 32768 -j 1`, greedy chat requests

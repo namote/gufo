@@ -3,10 +3,12 @@
 // autoregressive decoding selects, under penalties, every width mode and
 // draft budget; a stop ends the request at the same token; a draft failure
 // restores the request's draws, width history and MTP frontier; sampled
-// cycles commit only verified rows.
+// cycles commit only verified rows. A draft head over a subset of the
+// vocabulary proposes only its tokens and leaves greedy output unchanged.
 
 #include "src/models/mistral5/mtp_cycle.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -46,6 +48,9 @@ struct Target {
   std::vector<std::int32_t> tokens;
   std::uint32_t context{4096}, verify{4}, mtp{}, draws{}, miss{3};
   std::vector<std::int32_t> drafting, verifying;
+  /// The draft head's token ids (empty: the whole vocabulary).
+  std::vector<std::int32_t> ids;
+  std::size_t outside{};  ///< verified drafts outside `ids`
   bool fail_draft{}, fail_commit{};
   std::size_t resets{};
   std::size_t verifications{}, rewinds{};
@@ -57,6 +62,10 @@ struct Target {
   std::uint32_t room() const { return context - position(); }
   std::uint32_t verify_rows() const { return verify; }
   std::uint32_t mtp_position() const { return mtp; }
+  std::uint32_t draft_rows() const {
+    return ids.empty() ? kVocab : static_cast<std::uint32_t>(ids.size());
+  }
+  std::span<const std::int32_t> draft_ids() const { return ids; }
   void MtpRewind(std::uint32_t p) {
     ++rewinds;
     mtp = p;
@@ -74,18 +83,25 @@ struct Target {
       drafting = tokens;
     drafting.push_back(token);
     mtp = static_cast<std::uint32_t>(drafting.size());
-    Logits(drafting, logits);
+    std::vector<float> all(kVocab);
+    Logits(drafting, all);
     if (++draws % miss == 0) {
       // A wrong draft: the best token moves.
-      const auto best = std::max_element(logits.begin(), logits.end());
-      const auto other = (best - logits.begin() + 5) % kVocab;
-      std::swap(*best, logits[other]);
+      const auto best = std::max_element(all.begin(), all.end());
+      const auto other = (best - all.begin() + 5) % kVocab;
+      std::swap(*best, all[other]);
     }
+    Require(logits.size() == draft_rows(), "one draft row");
+    for (std::size_t i = 0; i < logits.size(); ++i)
+      logits[i] = all[ids.empty() ? i : static_cast<std::size_t>(ids[i])];
   }
   void Verify(std::span<const std::int32_t> chain, std::span<float> rows) {
     Require(verifying.empty(), "verification without a commit");
     Require(chain.size() >= 2 && chain.size() <= verify, "verification width");
     ++verifications;
+    for (std::size_t i = 1; i < chain.size(); ++i)
+      outside += !ids.empty() &&
+                 std::find(ids.begin(), ids.end(), chain[i]) == ids.end();
     verifying.assign(chain.begin(), chain.end());
     auto prefix = tokens;
     for (std::size_t i = 0; i < chain.size(); ++i) {
@@ -143,16 +159,27 @@ std::vector<std::int32_t> Autoregressive(const std::vector<std::int32_t>& p,
 struct Run {
   std::vector<std::int32_t> tokens;
   bool stopped{};
-  std::size_t drafts{}, accepted{}, verifications{};
+  std::size_t drafts{}, accepted{}, verifications{}, outside{};
 };
+
+/// Every token but each third: a draft head that cannot propose a third of
+/// the vocabulary.
+std::vector<std::int32_t> Subset() {
+  std::vector<std::int32_t> ids;
+  for (std::int32_t t = 0; t < static_cast<std::int32_t>(kVocab); ++t)
+    if (t % 3 != 1)
+      ids.push_back(t);
+  return ids;
+}
 
 /// The runner's loop: one cycle per step on a working sampler, the draws
 /// published and the committed tokens accepted on the request's sampler.
 Run Cycles(const std::vector<std::int32_t>& prompt,
            const sampling::SamplingConfig& c, std::size_t count,
            std::int32_t eos, std::uint32_t drafts, spec::WidthMode mode,
-           std::uint32_t miss) {
+           std::uint32_t miss, std::vector<std::int32_t> ids = {}) {
   Target target;
+  target.ids = std::move(ids);
   target.tokens = prompt;
   target.verify = drafts + 1;
   target.miss = miss;
@@ -184,6 +211,7 @@ Run Cycles(const std::vector<std::int32_t>& prompt,
     Require(!result.tokens.empty(), "a cycle without a stop commits a token");
   }
   run.verifications = target.verifications;
+  run.outside = target.outside;
   return run;
 }
 
@@ -194,20 +222,26 @@ void GreedyEqualsAutoregressive() {
     for (const auto mode :
          {spec::WidthMode::kFixed, spec::WidthMode::kAdaptive})
       for (const std::uint32_t drafts : {1U, 3U, 7U})
-        for (const std::uint32_t miss : {2U, 3U, 1000U}) {
-          bool stopped = false;
-          const auto want =
-              Autoregressive(prompt, Greedy(repeat), 64, -1, &stopped);
-          const auto got =
-              Cycles(prompt, Greedy(repeat), 64, -1, drafts, mode, miss);
-          Require(got.tokens == want,
-                  "greedy MTP output equals autoregressive decoding (drafts " +
-                      std::to_string(drafts) + ", miss " +
-                      std::to_string(miss) + ")");
-          Require(got.accepted <= got.drafts, "accepted drafts were drafted");
-          verified += got.verifications;
-          accepted += got.accepted;
-        }
+        for (const std::uint32_t miss : {2U, 3U, 1000U})
+          for (const bool subset : {false, true}) {
+            bool stopped = false;
+            const auto want =
+                Autoregressive(prompt, Greedy(repeat), 64, -1, &stopped);
+            const auto got =
+                Cycles(prompt, Greedy(repeat), 64, -1, drafts, mode, miss,
+                       subset ? Subset() : std::vector<std::int32_t>{});
+            Require(got.tokens == want,
+                    "greedy MTP output equals autoregressive decoding "
+                    "(drafts " +
+                        std::to_string(drafts) + ", miss " +
+                        std::to_string(miss) + ", subset " +
+                        std::to_string(subset) + ")");
+            Require(got.accepted <= got.drafts, "accepted drafts were drafted");
+            Require(got.outside == 0,
+                    "a subset draft head proposes only its tokens");
+            verified += got.verifications;
+            accepted += got.accepted;
+          }
   Require(verified > 0 && accepted > 0,
           "the cycles drafted and verified and kept drafts");
 }
@@ -299,6 +333,12 @@ void SampledCommitsVerifiedRows() {
   const auto again =
       Cycles(prompt, c, 48, -1, 3, spec::WidthMode::kFixed, 1000);
   Require(again.tokens == run.tokens, "seeded MTP decoding is reproducible");
+  // Proposals drawn over a subset head: only its tokens, still accepted.
+  const auto subset =
+      Cycles(prompt, c, 48, -1, 3, spec::WidthMode::kFixed, 1000, Subset());
+  Require(
+      subset.tokens.size() == 48 && subset.accepted > 0 && subset.outside == 0,
+      "sampled subset proposals are its tokens and are accepted");
 }
 
 }  // namespace

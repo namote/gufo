@@ -12,6 +12,7 @@
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/quant/host_convert.hpp"
+#include "src/core/speculative/draft_vocab.hpp"
 #include "src/core/weights/reencode.hpp"
 #include "src/families/decoder/residual.hpp"
 #include "src/kernels/rocm/activation/squared_relu.hpp"
@@ -141,6 +142,10 @@ struct ResidentBlock {
 /// attention and expert fields).
 struct ResidentMtp {
   Q8Matrix input;
+  /// The draft head (LoadOptions::draft_vocab rows of the output head) and
+  /// the token id of each of its rows; without it drafts read the head.
+  std::optional<Q8Matrix> draft_head;
+  std::vector<std::int32_t> draft_ids;
   Bytes norm_embedding, norm_hidden, attention_norm, ffn_norm, norm;
   ResidentBlock block;
 };
@@ -169,7 +174,16 @@ public:
 
   /// Q8_0 rows of one or more stacked linears sharing their input width.
   Q8Matrix Q8(std::initializer_list<const Linear*> parts) {
-    std::uint32_t rows = 0, cols = (*parts.begin())->cols;
+    std::uint32_t rows = 0;
+    auto host = Q8Host(parts, rows);
+    return UploadQ8(host, rows, (*parts.begin())->cols);
+  }
+  Q8Matrix Q8(const Linear& m) { return Q8({&m}); }
+  /// The encoded host rows, before their upload.
+  std::vector<std::uint8_t> Q8Host(std::initializer_list<const Linear*> parts,
+                                   std::uint32_t& rows) {
+    rows = 0;
+    const std::uint32_t cols = (*parts.begin())->cols;
     for (const auto* m : parts) {
       Require(m->cols == cols, "stacked Q8_0 parts differ in input width");
       rows += static_cast<std::uint32_t>(m->rows);
@@ -191,10 +205,37 @@ public:
                                               cols, dst, workers_);
       row += m->rows;
     }
+    return host;
+  }
+  Q8Matrix UploadQ8(const std::vector<std::uint8_t>& host, std::uint32_t rows,
+                    std::uint32_t cols) {
     bytes_ += host.size();
     return {Upload(host.data(), host.size()), rows, cols};
   }
-  Q8Matrix Q8(const Linear& m) { return Q8({&m}); }
+  /// The MTP draft head: the `keep` head rows of highest prior
+  /// (speculative::HeadPriorRows) gathered from the encoded head `host`,
+  /// and their ids.
+  Q8Matrix DraftHead(const std::vector<std::uint8_t>& host, std::uint32_t rows,
+                     std::uint32_t cols, std::uint32_t keep,
+                     std::vector<std::int32_t>& ids) {
+    const auto row_bytes = core::weights::Q8_0Bytes(1, cols);
+    ids = core::speculative::HeadPriorRows(
+        rows, cols, keep,
+        [&](std::uint32_t first, std::uint32_t count, float* dst) {
+          core::weights::DecodeRowsF32(GgmlType::kQ8_0,
+                                       host.data() + first * row_bytes,
+                                       row_bytes, count, cols, dst);
+        },
+        workers_);
+    std::vector<std::uint8_t> subset(row_bytes * keep);
+    for (std::uint32_t i = 0; i < keep; ++i)
+      std::memcpy(
+          subset.data() + i * row_bytes,
+          host.data() +
+              std::size_t{static_cast<std::uint32_t>(ids[i])} * row_bytes,
+          row_bytes);
+    return UploadQ8(subset, keep, cols);
+  }
 
   WideMatrix Wide(std::initializer_list<const Linear*> parts) {
     const auto type = Stored((*parts.begin())->dtype);
@@ -326,7 +367,13 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
           "the wide residual kernels do not take this stream geometry");
   Encoder enc(c, model->options, model->bytes);
   model->embedding = enc.Wide(checkpoint->embedding);
-  model->head = enc.Q8(checkpoint->output);
+  std::uint32_t head_rows = 0;
+  auto head = enc.Q8Host({&checkpoint->output}, head_rows);
+  model->head = enc.UploadQ8(head, head_rows, checkpoint->output.cols);
+  // The draft head gathers from the encoded rows after the MTP module.
+  if (!options.draft_tokens || !options.draft_vocab ||
+      options.draft_vocab >= head_rows)
+    std::vector<std::uint8_t>().swap(head);
   model->readout = enc.Reader(checkpoint->readout);
   model->final_norm = enc.Table(checkpoint->final_norm);
   model->blocks.resize(c.blocks.size());
@@ -390,6 +437,10 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
     r.norm = enc.Table(w.norm);
     enc.Attention(r.block, w.attention);
     enc.Moe(r.block, w.moe);
+    if (options.draft_vocab && options.draft_vocab < head_rows)
+      r.draft_head = enc.DraftHead(head, head_rows, checkpoint->output.cols,
+                                   options.draft_vocab, r.draft_ids);
+    std::vector<std::uint8_t>().swap(head);
   }
   if (!model->options.chunk_rows)
     model->options.chunk_rows = PassRows(*model);
@@ -581,6 +632,10 @@ struct Session::Impl {
   /// after the last pass.
   std::int32_t EntryToken(std::uint32_t j, std::int32_t next) const {
     return j + 1 < TargetEnd() ? last_tokens[j + 1 - last_start] : next;
+  }
+  /// Logits one draft writes: the draft head's rows, or the vocabulary.
+  std::uint32_t DraftRows() const {
+    return m.mtp && m.mtp->draft_head ? m.mtp->draft_head->rows : c.vocab;
   }
   const float* HiddenRow(std::uint32_t j) const {
     return hidden + std::size_t{j - last_start} * c.hidden;
@@ -1103,7 +1158,8 @@ struct Session::Impl {
       Norm(e.mtp_hidden, w.norm, e.mtp_hidden);
     }
     void head() {
-      e.Project(e.m.head, e.mtp_hidden, e.mtp_logits, 1);
+      e.Project(w.draft_head ? *w.draft_head : e.m.head, e.mtp_hidden,
+                e.mtp_logits, 1);
       Check(hipMemcpyAsync(out.data(), e.mtp_logits, out.size_bytes(),
                            hipMemcpyDeviceToHost, e.stream),
             "MTP logits download");
@@ -1118,7 +1174,7 @@ void Session::Impl::MtpPass(std::uint32_t first,
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (std::uint64_t{first} + n > m.options.context)
     throw std::length_error("Mistral 5: an MTP pass runs past the context");
-  if (full && (n != 1 || out.size() != c.vocab))
+  if (full && (n != 1 || out.size() != DraftRows()))
     throw std::logic_error("Mistral 5: a full MTP pass runs one row");
   rows = n;
   mtp_start = first;
@@ -1662,6 +1718,13 @@ std::uint32_t Session::verify_rows() const noexcept {
 std::uint32_t Session::vocab() const noexcept {
   return model_->config.vocab;
 }
+std::uint32_t Session::draft_rows() const noexcept {
+  return impl_->DraftRows();
+}
+std::span<const std::int32_t> Session::draft_ids() const noexcept {
+  return model_->mtp ? std::span<const std::int32_t>(model_->mtp->draft_ids)
+                     : std::span<const std::int32_t>();
+}
 std::uint32_t Session::room() const noexcept {
   return position_ < model_->options.context
              ? model_->options.context - position_
@@ -1681,7 +1744,7 @@ void Session::Advance(std::int32_t token, std::span<float> logits) {
 void Session::Draft(std::int32_t token, std::span<float> logits) {
   if (token < 0 || static_cast<std::uint32_t>(token) >= vocab())
     throw std::out_of_range("Mistral 5: token id outside the vocabulary");
-  if (logits.size() != vocab())
+  if (logits.size() != draft_rows())
     throw std::invalid_argument("Mistral 5: one row of MTP logits");
   impl_->Draft(token, logits);
 }
@@ -1857,7 +1920,7 @@ void WarmUp(const std::shared_ptr<const DeviceModel>& model) {
   session.Advance(tokens[0], row);
   if (session.verify_rows() < 2 || session.room() < 2)
     return;
-  session.Draft(tokens[1], row);
+  session.Draft(tokens[1], row.first(session.draft_rows()));
   session.Verify(tokens, logits);
   session.Commit(1);
 }
