@@ -18,7 +18,6 @@ constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
 // Sixteen queries keep the causal-tail accumulator in registers.
 constexpr std::uint32_t kWmmaQueryRows = 16;
 constexpr std::uint32_t kWmmaKeys = 16;
-constexpr std::uint32_t kWmmaRatio = 4;
 constexpr std::uint32_t kWmmaKSteps = kWmmaHeadDim / 16;
 // Row padding keeps a 16-byte-per-lane fragment read off a single bank group.
 constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
@@ -26,7 +25,7 @@ constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
 // 262,144 visible tokens. Rows may be strided wider.
 constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 // WmmaPrefillContextLimit: the register-held mask words.
-static_assert(kWmmaMaxMaskWords * kWmmaRatio * 32 == kWmmaMaskTokens);
+static_assert(kWmmaMaxMaskWords * kWmmaMaskRatio * 32 == kWmmaMaskTokens);
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).
@@ -48,7 +47,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     KvarnReadView kvarn = {}, std::uint32_t gate_stride = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
-  constexpr std::uint32_t ratio = kWmmaRatio;
+  constexpr std::uint32_t ratio = kWmmaMaskRatio;
   const std::size_t kv_width = std::size_t{kv_heads} * kWmmaHeadDim;
   const std::size_t query_width = std::size_t{heads} * kWmmaHeadDim;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
@@ -169,7 +168,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // every block from the earliest row's tail on; the dense window walks the
   // blocks in order. The sweep therefore costs the union of the selected
   // windows, not the context.
-  constexpr std::uint32_t kBlocksPerTile = kKeys / 4;
+  constexpr std::uint32_t kBlocksPerTile = kKeys / kWmmaMaskRatio;
   static_assert(kBlocksPerTile == 4, "a tile is four selection blocks");
   const std::uint32_t n_blocks = (max_visible + ratio - 1) / ratio;
   const std::uint32_t tail_block =
@@ -765,10 +764,10 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
              const __half* v_cache, const std::uint32_t* mask,
              std::uint32_t mask_words, float* out, std::uint32_t n_tokens,
              std::uint32_t start_pos, std::uint32_t heads,
-             std::uint32_t kv_heads, std::uint32_t, std::uint32_t,
+             std::uint32_t kv_heads, std::uint32_t, std::uint32_t ratio,
              hipStream_t stream, bool last_only, const std::uint32_t* kv_blocks,
              const KvarnReadView* kvarn, std::uint32_t gate_stride) {
-  if (!n_tokens)
+  if (!n_tokens || (Masked && ratio != kWmmaMaskRatio))
     return false;
   KvarnReadView view{};
   if constexpr (Bits) {
@@ -780,7 +779,8 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
   }
   if constexpr (Masked) {
     const auto blocks =
-        (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
+        (std::uint64_t{start_pos} + n_tokens + kWmmaMaskRatio - 1) /
+        kWmmaMaskRatio;
     const auto words = (blocks + 31) / 32;
     if (words > kWmmaMaxMaskWords || words > mask_words)
       return false;

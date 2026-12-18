@@ -91,9 +91,10 @@ void AppendNormRope(Emit&& emit, Slot q, Slot k, std::string_view qnorm,
     emit(qnorm, {q}, {q});
   if (!knorm.empty())
     emit(knorm, {k}, {k});
-  if (key_rope.empty())
-    emit(rope, {q, k}, {q, k});
-  else {
+  if (key_rope.empty()) {
+    if (!rope.empty())
+      emit(rope, {q, k}, {q, k});
+  } else {
     if (!rope.empty())
       emit(rope, {q}, {q});
     emit(key_rope, {k}, {k});

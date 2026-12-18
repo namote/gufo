@@ -15,30 +15,41 @@ namespace gufo::hip::attention {
 
 namespace {
 
+/// Floats of one query head in a projected row: [q | gate] pairs when the
+/// model gates its context, q alone otherwise.
+__host__ __device__ constexpr std::uint32_t QueryPitch(bool gated,
+                                                       std::uint32_t d) {
+  return gated ? 2 * d : d;
+}
+
 __global__ void UnpackQGateKernel(const float* qg, std::size_t qg_stride,
                                   float* q, float* gate, float* k, float* v,
                                   std::uint32_t heads, std::uint32_t d,
                                   std::uint32_t kv_width) {
   const std::uint32_t t = blockIdx.x;
   const std::size_t width = static_cast<std::size_t>(heads) * d;
+  const std::uint32_t pitch = QueryPitch(gate != nullptr, d);
   const float* row = qg + static_cast<std::size_t>(t) * qg_stride;
   for (std::size_t i = threadIdx.x; i < width; i += blockDim.x) {
     const std::uint32_t h = i / d;
     const std::uint32_t j = i % d;
-    q[t * width + i] = row[h * 2 * d + j];
-    gate[t * width + i] = row[h * 2 * d + d + j];
+    q[t * width + i] = row[h * pitch + j];
+    if (gate != nullptr)
+      gate[t * width + i] = row[h * pitch + d + j];
   }
   // A stacked [q|gate ; k ; v] projection carries k and v after the heads.
   if (k != nullptr) {
+    const float* kv = row + std::size_t{heads} * pitch;
     for (std::size_t i = threadIdx.x; i < kv_width; i += blockDim.x) {
-      k[t * kv_width + i] = row[2 * width + i];
-      v[t * kv_width + i] = row[2 * width + kv_width + i];
+      k[t * kv_width + i] = kv[i];
+      v[t * kv_width + i] = kv[kv_width + i];
     }
   }
 }
 
 // Keep each head's original eight-wave reduction. Heads in a block share
-// rotary angles; normalization statistics remain independent.
+// rotary angles; normalization statistics remain independent. A null gate
+// reads ungated query heads; a zero rotary width stores Q/K unrotated.
 template<std::uint32_t kHeadsPerBlock, bool kYarn>
 __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
@@ -59,6 +70,9 @@ __global__ void PrepareAttentionKernel(
   const std::size_t width = std::size_t(heads) * d,
                     kv_width = std::size_t(kv_heads) * d;
   const float* row = packed + std::size_t(t) * stride;
+  const std::uint32_t pitch = QueryPitch(gate != nullptr, d);
+  // Packed K and V follow the query heads.
+  const float* packed_kv = row + std::size_t(heads) * pitch;
   const std::size_t kv_row = KvWriteRow(kv_blocks, *start_pos + t);
   float values[kHeadsPerBlock];
 #pragma unroll
@@ -68,10 +82,10 @@ __global__ void PrepareAttentionKernel(
     const std::uint32_t head = query ? h : h - heads;
     // Split projections (k_src/v_src: [t][kv_heads * d] rows) carry k and
     // v outside the packed [q|gate] row.
-    const float* src = query ? row + head * 2 * d
+    const float* src = query ? row + head * pitch
                        : k_src != nullptr
                            ? k_src + std::size_t(t) * kv_width + head * d
-                           : row + 2 * width + head * d;
+                           : packed_kv + head * d;
     values[j] = j < live && tid < d ? src[tid] : 0.0f;
     float ss = values[j] * values[j];
     // Match the separate RMS kernel's rounded square before its reduction.
@@ -96,13 +110,15 @@ __global__ void PrepareAttentionKernel(
     const float* gamma = query ? q_gamma : k_gamma;
     if (tid < d) {
       norm[j][tid] = values[j] * scale * (gamma != nullptr ? gamma[tid] : 1.0f);
-      if (query)
-        gate[std::size_t(t) * width + head * d + tid] =
-            row[head * 2 * d + d + tid];
-      else
+      if (query) {
+        if (gate != nullptr)
+          gate[std::size_t(t) * width + head * d + tid] =
+              row[head * pitch + d + tid];
+      } else {
         v_cache[kv_row * kv_width + head * d + tid] = __float2half(
             v_src != nullptr ? v_src[std::size_t(t) * kv_width + head * d + tid]
-                             : row[2 * width + kv_width + head * d + tid]);
+                             : packed_kv[kv_width + head * d + tid]);
+      }
     }
   }
   __syncthreads();
@@ -164,10 +180,11 @@ void UnpackQGate(const float* qg, std::size_t qg_stride, float* q, float* gate,
 
 bool SupportsAttentionPrep(std::uint32_t stride, std::uint32_t heads,
                            std::uint32_t kv_heads, std::uint32_t d,
-                           std::uint32_t rotary_dim, bool split) {
-  return d > 0 && d <= 256 && rotary_dim > 0 && rotary_dim <= d &&
-         rotary_dim % 2 == 0 && kv_heads > 0 &&
-         stride >= std::size_t{2} * (heads + (split ? 0 : kv_heads)) * d;
+                           std::uint32_t rotary_dim, bool split, bool gated) {
+  return d > 0 && d <= 256 && rotary_dim <= d && rotary_dim % 2 == 0 &&
+         kv_heads > 0 &&
+         stride >= std::size_t{heads} * QueryPitch(gated, d) +
+                       (split ? 0 : std::size_t{2} * kv_heads * d);
 }
 
 bool PrepareAttention(const float* packed, std::uint32_t stride,
@@ -182,7 +199,8 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const float* k_src, const float* v_src) {
   const bool split = k_src != nullptr || v_src != nullptr;
   if ((split && (k_src == nullptr || v_src == nullptr)) ||
-      !SupportsAttentionPrep(stride, heads, kv_heads, d, rotary_dim, split)) {
+      !SupportsAttentionPrep(stride, heads, kv_heads, d, rotary_dim, split,
+                             gate != nullptr)) {
     return false;
   }
   if (n_tokens == 0)

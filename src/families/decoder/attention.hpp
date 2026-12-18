@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <stdexcept>
 
 #include "src/families/decoder/blocks.hpp"
 
@@ -65,11 +66,27 @@ inline std::array<core::plan::Shape, 4> AttentionTileShapes(
   return ranges;
 }
 
+/// One attention mixer's launches. The layout's model properties: `gated`
+/// (a sigmoid output gate packed as [q | gate] head pairs; without it the
+/// query projection writes q and no gate launch exists), `qk_norm` (RMS
+/// norms of Q and K) and `rotary` (rotary Q/K; without it no rope launch
+/// exists). Prepared query rows (`queries`) and the packed gate read
+/// [q | gate] pairs and need `gated`; the fused preparations normalize Q/K
+/// and need `qk_norm`.
 template<class Layout, class Widths, class Selection>
-inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
+inline std::vector<core::plan::BoundLaunch> AttentionLaunches(
     const Layout& a, const core::plan::KernelTable& kernels, const Widths& w,
     std::string_view query, Selection selection) {
   using namespace core::plan;
+  if (!a.gated && (a.queries || a.packed_gate))
+    throw std::invalid_argument(
+        "prepared query rows and the packed gate need a gated projection");
+  // The fused preparations always normalize Q/K; the fused projection also
+  // rotates them.
+  if ((a.prepared || a.qkv_fused || a.queries) && !a.qk_norm)
+    throw std::invalid_argument("fused Q/K preparation needs Q/K norms");
+  if (a.qkv_fused && !a.rotary)
+    throw std::invalid_argument("the fused QKV projection rotates Q/K");
   const Buffer x{"mixed"}, qg{"q/gate"}, q{"q"}, k{"k"}, v{"v"}, gates{"gate"},
       cache{"kv", 0, Format::kF16}, ctx{"context"},
       q8{"context q8", 0, Format::kQ8}, rot{"rotated context", 0, Format::kF16},
@@ -99,6 +116,17 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
         {name, shape, std::move(reads), std::move(writes), 0, lane, join});
     join = false;
   };
+  // The query projection's destination: packed [q | gate] rows, or q itself
+  // without a gate (nothing to unpack).
+  const Buffer projected = a.gated || a.stacked ? qg : q;
+  // A launch's query outputs: q and, with a gate, the gate rows.
+  const auto queries = [&](std::vector<Buffer> rest = {}) {
+    std::vector<Buffer> out{q};
+    if (a.gated)
+      out.push_back(gates);
+    out.insert(out.end(), rest.begin(), rest.end());
+    return out;
+  };
   if (a.staged)
     op("load_staging", {cache}, {cache});
   if (a.side) {
@@ -107,14 +135,14 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
     lane = Lane::kMain;
   }
   if (a.ready) {
-    graph.inputs.insert(graph.inputs.end(), {qg, k, v});
+    graph.inputs.insert(graph.inputs.end(), {projected, k, v});
   } else if (a.qkv_fused) {
     op("half_input", {x}, {xh});
-    op("fused_qkv", {xh, cache}, {q, gates, cache});
+    op("fused_qkv", {xh, cache}, queries({cache}));
   } else if (a.stacked)
     op("stacked_qkv", {x}, {qg});
   else if (a.grouped)
-    op("grouped_qkv", {x}, {qg, k, v});
+    op("grouped_qkv", {x}, {projected, k, v});
   else {
     if (a.q8_inputs)
       op("quantize", {x}, {xq});
@@ -125,15 +153,15 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
       else
         op(plain, {x}, {dest});
     };
-    project(1, "project_q", "project_q8_q", qg);
+    project(1, "project_q", "project_q8_q", projected);
     project(2, "project_k", "project_q8_k", k);
     project(4, "project_v", "project_q8_v", v);
     if (a.terms)
       adapt::AppendAddTerm(graph, adapt::AddTerm::kLora,
                            {"qkv_terms",
                             Shape::PassRows(w.packed),
-                            {x, qg, k, v},
-                            {qg, k, v},
+                            {x, projected, k, v},
+                            {projected, k, v},
                             0,
                             lane,
                             join});
@@ -145,20 +173,23 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
       op("prepare_queries", {qg}, {q, gates});
   } else if (a.prepared) {
     if (a.stacked)
-      op("prepare_qkv", {qg, cache}, {q, gates, cache});
+      op("prepare_qkv", {qg, cache}, queries({cache}));
     else
-      op("prepare_qkv", {qg, k, v, cache}, {q, gates, cache});
+      op("prepare_qkv", {projected, k, v, cache}, queries({cache}));
   } else if (!a.qkv_fused) {
     if (a.stacked)
-      op("unpack", {qg}, {q, gates, k, v});
-    else
+      op("unpack", {qg}, queries({k, v}));
+    else if (a.gated)
       op("unpack", {qg}, {q, gates});
   }
   if (a.output && !a.sparse)
     op("prefetch", {}, {});
   if (!a.prepared && !a.qkv_fused) {
-    AppendNormRope(op, q, k, a.queries ? "" : "norm_q", "norm_k",
-                   a.queries ? "" : "rope_q", "rope_k");
+    // Prepared query rows are already normalized and rotated.
+    const bool own_q = !a.queries;
+    AppendNormRope(op, q, k, a.qk_norm && own_q ? "norm_q" : "",
+                   a.qk_norm ? "norm_k" : "", a.rotary && own_q ? "rope_q" : "",
+                   a.rotary ? "rope_k" : "");
     op("store_k", {k, cache}, {cache});
     op("store_v", {v, cache}, {cache});
   }
@@ -184,7 +215,7 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
                       in.push_back(records);
                     if (sparse)
                       in.push_back(selection.mask);
-                    if (a.wmma && !a.kvarn)
+                    if (a.wmma && !a.kvarn && a.gated)
                       in.push_back(a.packed_gate ? qg : gates);
                     op(name, std::move(in), {ctx}, tile);
                   });
@@ -192,11 +223,16 @@ inline std::vector<core::plan::BoundLaunch> GatedAttentionProgram(
   // gates every session's context rows at once.
   if (a.gathered)
     return BuildPlan(std::move(graph), kernels);
-  if (a.kvarn && !a.queries)
+  if (a.kvarn && (!a.queries || !a.gated))
     op("rotate_context", {ctx}, {ctx});
   if (a.staged)
     op("save_kv", {cache}, {cache});
-  if (a.kvarn && a.queries)
+  if (!a.gated) {
+    if (a.q8)
+      op("pack_context", {ctx}, {q8});
+    else if (a.rotated)
+      op("rotate_output", {ctx}, {rot});
+  } else if (a.kvarn && a.queries)
     op("packed_gate", {ctx, qg}, {ctx});
   else if (!a.wmma || a.kvarn) {
     op("gate", {ctx, gates}, {ctx});

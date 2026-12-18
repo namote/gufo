@@ -30,7 +30,8 @@ __device__ __forceinline__ void CompactSelectionRow(
     const std::uint32_t* start_pos, std::uint32_t t, std::uint32_t ratio,
     std::uint32_t* lists, std::uint32_t* counts, std::uint32_t capacity) {
   // Each thread owns kWords consecutive mask words, so one pass covers
-  // 256 * kWords * 32 blocks (131,072 tokens at ratio 4) and the loads are
+  // 256 * kWords * 32 blocks (131,072 tokens at ratio 4, 32,768 at ratio 1)
+  // and the loads are
   // issued together instead of one dependent window at a time.
   constexpr std::uint32_t kWords = 4;
   constexpr std::uint32_t kChunk = 256 * kWords;  // words per pass
@@ -113,10 +114,11 @@ __global__ void CompactSelectionKernel(
 /// more than one split each block writes (max, sum, unnormalized acc) to
 /// `partials[(t * heads + h) * splits + z]` and MergeSplits
 /// combines them, otherwise the normalized row goes straight to `out`.
-/// With `lists`/`counts` (CompactSelectionKernel's output, ratio 4 only) the
-/// selected blocks are read from the ready-made list instead of being
-/// compacted from the mask. The tiles are the same 64-block tiles dealt to the
-/// splits in the same order, so the output is bitwise identical.
+/// With `lists`/`counts` (CompactSelectionKernel's output) the selected
+/// blocks are read from the ready-made list instead of being compacted from
+/// the mask: 256 / ratio blocks per tile (64 at ratio 4, 256 single tokens at
+/// ratio 1). At ratio 4 these are the mask walk's tiles dealt to the splits
+/// in the same order, so the output is bitwise identical.
 /// Each tile's key rows are resolved once when its keys are dealt (the block
 /// table, or KVarN's plane and record), so a row load is one LDS read and one
 /// vector load, as with contiguous storage.
@@ -410,10 +412,10 @@ __device__ __forceinline__ void AttendQueryRow(
     std::uint32_t carry = 0;    // compacted blocks not yet cut into a tile
     std::uint32_t tile_no = 0;  // tiles cut so far (the same in every split)
     if (lists != nullptr) {
-      // The whole row's list is ready (ratio 4: a tile is 64 blocks, exactly
-      // the carry room, so the window loop below never attends a partial tile
-      // in its window; it cuts full tiles and leaves one trailing partial
-      // tile, which is the last tile here).
+      // The whole row's list is ready. At ratio 4 a tile is 64 blocks,
+      // exactly the carry room, so the window loop below never attends a
+      // partial tile in its window; it cuts full tiles and leaves one
+      // trailing partial tile, which is the last tile here.
       const std::uint32_t n = counts[t];
       const std::uint32_t* row = lists + static_cast<std::size_t>(t) * capacity;
       const std::uint32_t entry = i / ratio;   // this thread's block in a tile
@@ -854,9 +856,9 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
   if (!ratio)
     throw std::invalid_argument("selection block width must be positive");
   const std::uint32_t z = partials != nullptr ? std::max(splits, 1u) : 1u;
-  const auto shape = PerQueryClass(
-      n_tokens <= 2, ratio == 4 && mask && lists && counts && list_capacity,
-      z > 1);
+  const auto shape =
+      PerQueryClass(n_tokens <= 2, mask && lists && counts && list_capacity,
+                    z > 1);
   ResolvePerQuery(shape, ReadBits(kvarn), heads, kv_heads, d)(
       q, k_cache, v_cache, mask, mask_words, out, partials, z, n_tokens,
       start_pos, heads, kv_heads, d, ratio, stream, lists, counts,
@@ -963,7 +965,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          const KvarnReadView* kvarn,
                          std::uint32_t gate_stride) {
   const auto run =
-      ResolveWmmaAttention(WmmaPrefillKernel(heads, kv_heads, d, ratio),
+      ResolveWmmaAttention(WmmaPrefillKernel(heads, kv_heads, d),
                            mask != nullptr, ReadBits(kvarn));
   return run && run(q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens,
                     start_pos, heads, kv_heads, d, ratio, stream, last_only,

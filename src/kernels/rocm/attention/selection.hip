@@ -2,7 +2,7 @@
 
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/kernels/rocm/attention/rotary_phase.hpp"
-#include "src/kernels/rocm/norm/rms.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
 // Sparse-attention indexer: its key-row stores, pooled key blocks and
 // per-query block selection.
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
@@ -14,14 +14,33 @@ namespace gufo::hip::attention {
 
 namespace {
 
-/// Row of pooled indexer block `b` (one row per kKvPooledRatio tokens) in one
-/// layer of the pooled-key plane, sharing the token planes' block table.
+/// Row of indexer key block `b` (one row per `ratio` tokens) in one layer of
+/// the key plane, sharing the token planes' block table.
 __device__ __forceinline__ std::size_t PooledRow(const std::uint32_t* kv_blocks,
-                                                 std::uint32_t b) {
-  constexpr std::uint32_t kRows = hip::kKvBlockTokens / kKvPooledRatio;
+                                                 std::uint32_t b,
+                                                 std::uint32_t ratio) {
   if (kv_blocks == nullptr)
     return b;
-  return static_cast<std::size_t>(kv_blocks[b / kRows]) * kRows + b % kRows;
+  const std::uint32_t rows = hip::kKvBlockTokens / ratio;
+  return static_cast<std::size_t>(kv_blocks[b / rows]) * rows + b % rows;
+}
+
+/// Raw indexer keys of a pooled block: a power-of-two ring indexed by
+/// position (mask = capacity - 1, first = 0), or the pass's own rows
+/// (mask ~0; PoolBlocksKernel sets first to *start_pos).
+struct RawKeys {
+  const float* rows;
+  std::uint32_t first, mask;
+  __device__ float At(std::uint32_t pos, std::uint32_t dim,
+                      std::uint32_t i) const {
+    return rows[static_cast<std::size_t>((pos - first) & mask) * dim + i];
+  }
+};
+
+/// A weighted score's rank key (OrderedScoreKey) in its float slot: the
+/// mark kernel ranks the row's raw bits.
+__device__ __forceinline__ float OrderedScore(float score) {
+  return __uint_as_float(OrderedScoreKey(__float_as_uint(score)));
 }
 
 __global__ void StoreRowsKernel(const float* src, float* dst,
@@ -38,29 +57,28 @@ __global__ void StoreRowsKernel(const float* src, float* dst,
 
 /// grid: the most blocks a batch can complete. Block b pools raw keys
 /// [b*ratio, (b+1)*ratio) once every one of them is stored, i.e. for
-/// b in [*first_block, (*start_pos + n_tokens) / ratio).
+/// b in [*first_block, (*start_pos + n_tokens) / ratio), then normalizes the
+/// mean with the norm family's row (RMS, or centred with `beta`).
 template<bool kYarn>
-__device__ void PoolRow(const float* raw, const float* gamma, __half* blocks,
-                        std::uint32_t b, float* v, float* shared,
-                        std::uint32_t ratio, std::uint32_t dim,
+__device__ void PoolRow(RawKeys raw, const float* gamma, const float* beta,
+                        __half* blocks, std::uint32_t b, float* v,
+                        float* shared, std::uint32_t ratio, std::uint32_t dim,
                         std::uint32_t rotary_dim, float theta, float eps,
-                        std::uint32_t capacity, const DeviceRope* rope,
-                        [[maybe_unused]] YarnRope yarn,
+                        const DeviceRope* rope, [[maybe_unused]] YarnRope yarn,
                         const std::uint32_t* kv_blocks) {
   const std::uint32_t i = threadIdx.x;
-  float mean = 0.0f;
   if (i < dim) {
-    for (std::uint32_t r = 0; r < ratio; ++r) {
-      const std::uint32_t row = (b * ratio + r) & (capacity - 1);
-      mean += raw[static_cast<std::size_t>(row) * dim + i];
-    }
-    mean /= static_cast<float>(ratio);
+    float mean = 0.0f;
+    for (std::uint32_t r = 0; r < ratio; ++r)
+      mean += raw.At(b * ratio + r, dim, i);
+    v[i] = mean / static_cast<float>(ratio);
   }
-  const float scale =
-      norm::InverseRms(i < dim ? mean * mean : 0.F, dim, eps, shared);
-  if (i < dim) {
-    v[i] = mean * scale * gamma[i];
-  }
+  // Each thread reads and rewrites only its own element.
+  norm::AffineRow(
+      dim, eps, beta != nullptr, shared, [&](std::size_t c) { return v[c]; },
+      [&](std::size_t c, float unit) {
+        v[c] = beta != nullptr ? unit * gamma[c] + beta[c] : unit * gamma[c];
+      });
   __syncthreads();
   const std::uint32_t half = rotary_dim / 2;
   float outv = i < dim ? v[i] : 0.0f;
@@ -72,23 +90,26 @@ __device__ void PoolRow(const float* raw, const float* gamma, __half* blocks,
     outv = i < half ? pair.x : pair.y;
   }
   if (i < dim) {
-    blocks[PooledRow(kv_blocks, b) * dim + i] = __float2half_rn(outv);
+    blocks[PooledRow(kv_blocks, b, ratio) * dim + i] = __float2half_rn(outv);
   }
 }
 
 template<bool kYarn>
 __global__ void PoolBlocksKernel(
-    const float* raw, const float* gamma, __half* blocks,
+    RawKeys raw, const float* gamma, const float* beta, __half* blocks,
     const std::uint32_t* first_block, const std::uint32_t* start_pos,
     std::uint32_t n_tokens, std::uint32_t ratio, std::uint32_t dim,
-    std::uint32_t rotary_dim, float theta, float eps, std::uint32_t capacity,
-    const DeviceRope* rope, [[maybe_unused]] YarnRope yarn,
-    const std::uint32_t* kv_blocks) {
+    std::uint32_t rotary_dim, float theta, float eps, const DeviceRope* rope,
+    [[maybe_unused]] YarnRope yarn, const std::uint32_t* kv_blocks) {
   __shared__ float v[kThreads], shared[kThreads / 32];
-  const auto b = *first_block + blockIdx.x;
+  // Pass rows hold exactly this pass's one-token blocks.
+  const bool pass_rows = raw.mask == ~0u;
+  if (pass_rows)
+    raw.first = *start_pos;
+  const auto b = (pass_rows ? *start_pos : *first_block) + blockIdx.x;
   if (b < (*start_pos + n_tokens) / ratio)
-    PoolRow<kYarn>(raw, gamma, blocks, b, v, shared, ratio, dim, rotary_dim,
-                   theta, eps, capacity, rope, yarn, kv_blocks);
+    PoolRow<kYarn>(raw, gamma, beta, blocks, b, v, shared, ratio, dim,
+                   rotary_dim, theta, eps, rope, yarn, kv_blocks);
 }
 
 // Keep indexer queries in F32: narrowing them before ranking can swap blocks
@@ -98,13 +119,15 @@ __global__ void PoolBlocksKernel(
 constexpr std::uint32_t kSelectHeads = 4;
 constexpr std::uint32_t kSelectDim = 128;
 
+template<bool kWeighted>
 __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   float* scores, std::uint32_t n_tokens,
                                   const std::uint32_t* start_pos,
                                   std::uint32_t first_token,
                                   std::uint32_t ratio, std::uint32_t budget,
                                   std::uint32_t max_blocks,
-                                  const std::uint32_t* kv_blocks) {
+                                  const std::uint32_t* kv_blocks,
+                                  const float* weights) {
   // Without this pin device fast math reassociates the head loop, keeps the
   // query scalars of several heads live and spills them to VGPR lanes
   // (354 v_readlane): 2.8x slower at 8K context.
@@ -119,7 +142,7 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
   // Load both stored halves together. Unpacking preserves their exact F32
   // values while avoiding a separate narrow memory load for each component.
   std::uint32_t key[kSelectDim / 2];
-  const std::size_t key_row = PooledRow(kv_blocks, b);
+  const std::size_t key_row = PooledRow(kv_blocks, b, ratio);
 #pragma unroll
   for (unsigned i = 0; i < kSelectDim / 2; ++i)
     key[i] = reinterpret_cast<const std::uint32_t*>(
@@ -159,38 +182,50 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
       for (unsigned lane = 0; lane < delta; ++lane)
         partial[lane] += partial[lane + delta];
     }
-    total += fmaxf(partial[0], 0.0F);
+    if constexpr (kWeighted)
+      total = fmaf(weights[std::size_t{t0} * kSelectHeads + h],
+                   fmaxf(partial[0], 0.0F), total);
+    else
+      total += fmaxf(partial[0], 0.0F);
   }
-  scores[std::size_t{t0} * max_blocks + b] = total;
+  scores[std::size_t{t0} * max_blocks + b] =
+      kWeighted ? OrderedScore(total) : total;
 }
 
-/// Locate a descending histogram rank cooperatively over kBins bins with a
-/// kBlock-thread block. Each thread owns consecutive bins (threads past the
-/// bins own none); state receives the bin, its remaining rank and count.
 // One wave scores one completed block for every head of a query.
+template<bool kWeighted>
 __global__ void ScoreRows(const float* q, const __half* keys, float* scores,
                           const unsigned* first, unsigned first_token,
                           unsigned ratio, unsigned budget, unsigned columns,
-                          const unsigned* pages, unsigned heads, unsigned dim) {
+                          const unsigned* pages, unsigned heads, unsigned dim,
+                          const float* weights) {
   const unsigned t = blockIdx.x,
                  b = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32;
   const unsigned complete = (*first + first_token + t + 1) / ratio;
   if (b >= columns || b >= complete || complete <= budget)
     return;
   const unsigned lane = threadIdx.x % 32;
-  const auto* key = keys + PooledRow(pages, b) * dim;
+  const auto* key = keys + PooledRow(pages, b, ratio) * dim;
   float total = 0;
   for (unsigned h = 0; h < heads; ++h) {
     const auto* query = q + (std::size_t{t} * heads + h) * dim;
     float dot = 0;
     for (unsigned d = lane; d < dim; d += 32)
       dot = fmaf(query[d], __half2float(key[d]), dot);
-    total += fmaxf(WaveSum(dot), 0.F);
+    if constexpr (kWeighted)
+      total = fmaf(weights[std::size_t{t} * heads + h], fmaxf(WaveSum(dot), 0.F),
+                   total);
+    else
+      total += fmaxf(WaveSum(dot), 0.F);
   }
   if (lane == 0)
-    scores[std::size_t{t} * columns + b] = total;
+    scores[std::size_t{t} * columns + b] =
+        kWeighted ? OrderedScore(total) : total;
 }
 
+/// Locate a descending histogram rank cooperatively over kBins bins with a
+/// kBlock-thread block. Each thread owns consecutive bins (threads past the
+/// bins own none); state receives the bin, its remaining rank and count.
 template<std::uint32_t kBins, std::uint32_t kBlock>
 __device__ void FindHistogramThreshold(const std::uint32_t* histogram,
                                        std::uint32_t wanted,
@@ -238,7 +273,7 @@ __device__ void FindHistogramThreshold(const std::uint32_t* histogram,
   __syncthreads();
 }
 
-/// Exact top-k over non-negative score bits. A sample chooses a histogram
+/// Exact top-k over score keys (uint32 order: OrderedScore). A sample chooses a histogram
 /// window; a clipped threshold falls back to the full key range. At most
 /// 4096 candidates are refined in LDS; larger bins use the original scores.
 /// Every score participates, and the final mask keeps lowest-index ties.
@@ -527,8 +562,9 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
     FusedWait(&st->stored, tokens);
     const std::uint32_t b = *first_block + block;
     if (b < (*start_pos + tokens) / ratio)
-      PoolRow<kYarn>(ring, k_gamma, blocks, b, v, shared, ratio, d, rotary_dim,
-                     theta, eps, capacity, rope, yarn, kv_blocks);
+      PoolRow<kYarn>(RawKeys{ring, 0, capacity - 1}, k_gamma, nullptr, blocks,
+                     b, v, shared, ratio, d, rotary_dim, theta, eps, rope, yarn,
+                     kv_blocks);
   }
   __syncthreads();
   if (threadIdx.x == 0 &&
@@ -579,7 +615,8 @@ std::size_t IndexerFusedStateBytes() {
 namespace {
 bool IndexerShape(const IndexerFusedArgs& a) {
   return a.state && a.heads && a.dim && a.dim <= kThreads &&
-         a.dim % (kThreads / 32) == 0 && a.ratio && a.capacity &&
+         a.dim % (kThreads / 32) == 0 && IndexerKeyRatio(a.ratio) &&
+         a.capacity &&
          a.rotary_dim <= a.dim && a.rotary_dim % 2 == 0 && a.n_tokens &&
          a.n_tokens <= kIndexerRowVariants &&
          (a.capacity & (a.capacity - 1)) == 0 && a.q_gamma && a.k_gamma;
@@ -633,23 +670,27 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
                        std::uint32_t dim, std::uint32_t rotary_dim, float theta,
                        float eps, std::uint32_t capacity, hipStream_t stream,
                        const DeviceRope* rope, const YarnRope& yarn,
-                       const std::uint32_t* kv_blocks) {
-  if (!ratio || !dim || dim > kThreads || rotary_dim > dim || rotary_dim % 2 ||
-      !capacity || (capacity & (capacity - 1)))
-    throw std::invalid_argument("invalid pooled indexer layout");
+                       const std::uint32_t* kv_blocks, const float* beta) {
+  // A zero capacity reads the pass's rows: only whole one-token blocks lie
+  // inside one pass.
+  if (!IndexerKeyRatio(ratio) || !dim || dim > kThreads || !gamma ||
+      rotary_dim > dim || rotary_dim % 2 || (capacity & (capacity - 1)) ||
+      (!capacity && ratio != 1))
+    throw std::invalid_argument("invalid indexer key layout");
   if (grid_blocks == 0) {
     return;
   }
+  const RawKeys raw{raw_keys, 0, capacity ? capacity - 1 : ~0u};
   if (yarn.enabled != 0)
     hipLaunchKernelGGL(PoolBlocksKernel<true>, dim3(grid_blocks),
-                       dim3(kThreads), 0, stream, raw_keys, gamma, blocks,
+                       dim3(kThreads), 0, stream, raw, gamma, beta, blocks,
                        first_block, start_pos, n_tokens, ratio, dim, rotary_dim,
-                       theta, eps, capacity, rope, yarn, kv_blocks);
+                       theta, eps, rope, yarn, kv_blocks);
   else
     hipLaunchKernelGGL(PoolBlocksKernel<false>, dim3(grid_blocks),
-                       dim3(kThreads), 0, stream, raw_keys, gamma, blocks,
+                       dim3(kThreads), 0, stream, raw, gamma, beta, blocks,
                        first_block, start_pos, n_tokens, ratio, dim, rotary_dim,
-                       theta, eps, capacity, rope, yarn, kv_blocks);
+                       theta, eps, rope, yarn, kv_blocks);
 }
 
 template<bool Packed, unsigned MarkThreads>
@@ -661,8 +702,8 @@ static void SelectRows(const float* q, const __half* blocks,
                        std::uint32_t budget, std::uint32_t mask_words,
                        std::uint32_t max_blocks, hipStream_t stream,
                        std::uint32_t live_blocks,
-                       const std::uint32_t* kv_blocks) {
-  if (!heads || !dim || !ratio)
+                       const std::uint32_t* kv_blocks, const float* weights) {
+  if (!heads || !dim || !IndexerKeyRatio(ratio))
     throw std::invalid_argument("empty indexer geometry");
   if (!n_tokens || !max_blocks)
     return;
@@ -673,14 +714,17 @@ static void SelectRows(const float* q, const __half* blocks,
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
   if constexpr (Packed) {
     const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
-    SelectScoreKernel<<<grid, kThreads, 0, stream>>>(
-        q, blocks, scores, n_tokens, start_pos, first_token, ratio, budget,
-        max_blocks, kv_blocks);
+    const auto score =
+        weights ? SelectScoreKernel<true> : SelectScoreKernel<false>;
+    score<<<grid, kThreads, 0, stream>>>(q, blocks, scores, n_tokens, start_pos,
+                                         first_token, ratio, budget, max_blocks,
+                                         kv_blocks, weights);
   } else {
     constexpr auto waves = kThreads / 32;
-    ScoreRows<<<dim3(n_tokens, (grid_blocks + waves - 1) / waves), kThreads, 0,
-                stream>>>(q, blocks, scores, start_pos, first_token, ratio,
-                          budget, max_blocks, kv_blocks, heads, dim);
+    const auto score = weights ? ScoreRows<true> : ScoreRows<false>;
+    score<<<dim3(n_tokens, (grid_blocks + waves - 1) / waves), kThreads, 0,
+            stream>>>(q, blocks, scores, start_pos, first_token, ratio, budget,
+                      max_blocks, kv_blocks, heads, dim, weights);
   }
   SelectMarkKernel<MarkThreads><<<n_tokens, MarkThreads, 0, stream>>>(
       mask, scores, start_pos, first_token, ratio, budget, mask_words,
@@ -698,11 +742,12 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks, const std::uint32_t* kv_blocks) {
+                  std::uint32_t live_blocks, const std::uint32_t* kv_blocks,
+                  const float* weights) {
   ResolveSelection(heads, dim)
       .For(n_tokens)(q, blocks, mask, scores, n_tokens, start_pos, first_token,
                      heads, dim, ratio, budget, mask_words, max_blocks, stream,
-                     live_blocks, kv_blocks);
+                     live_blocks, kv_blocks, weights);
 }
 
 // Loaded at executor creation (code_objects.hpp).

@@ -67,7 +67,8 @@ struct AttentionWidths {
 struct AttentionLayout {
   bool staged, kvarn, sparse, last, ready, output, side, shared, slices,
       index_project, index_fused, index_ring, qkv_fused, grouped, stacked,
-      terms, queries, prepared, packed_gate, wmma, q8, rotated, gathered;
+      terms, queries, prepared, packed_gate, wmma, q8, rotated, gathered, gated,
+      qk_norm, rotary;
   unsigned q8_inputs, query_class;
   auto operator<=>(const AttentionLayout&) const = default;
 };
@@ -110,7 +111,7 @@ inline AttentionLayout SelectAttention(const AttentionFeatures& f,
   const bool rotated = gate && output && !matrix && f.rotate;
   // Ready vector rows of a packed pass on the tiled per-query kernel with
   // split partials: the caller attends every session's rows in one launch
-  // and gates the context rows once (GatedAttentionProgram stops at the
+  // and gates the context rows once (decoder::AttentionLaunches stops at the
   // record).
   const bool gathered = (key & Gathered) && f.gathered && ready && !matrix &&
                         !staged && !output && !wmma;
@@ -138,6 +139,10 @@ inline AttentionLayout SelectAttention(const AttentionFeatures& f,
       .q8 = q8,
       .rotated = rotated,
       .gathered = gathered,
+      // Qwen4 gates its context and normalizes and rotates Q/K.
+      .gated = true,
+      .qk_norm = true,
+      .rotary = true,
       .q8_inputs = !matrix && !ready && !f.stacked && !f.exl3 ? f.q8_inputs : 0,
       .query_class =
           wmma ? 0U
@@ -225,7 +230,7 @@ public:
             [&](const AttentionLayout& layout) {
               const auto& names =
                   layout.gathered ? kGatherFamilies : kQueryFamilies;
-              return families::decoder::GatedAttentionProgram(
+              return families::decoder::AttentionLaunches(
                   layout, kernels, f.widths, names[layout.query_class],
                   IndexSelection{layout});
             }) {}

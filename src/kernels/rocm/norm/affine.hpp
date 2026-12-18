@@ -3,22 +3,33 @@
 
 namespace gufo::hip::norm {
 // The read and store functions describe tensor layout, affine parameters and
-// storage precision. A block owns the entire row, including its reduction.
+// storage precision. A block owns the entire row, including its reduction:
+// read(c) and store(c, unit) of the calling block's row, `waves` eight
+// floats of shared scratch. Centred rows subtract their mean first
+// (LayerNorm); otherwise the unit row is x / RMS(x).
+template<class Read, class Store>
+__device__ void AffineRow(size_t width, float epsilon, bool centered,
+                          float* waves, Read read, Store store,
+                          float l2_floor = -1.F) {
+  float mean = 0;
+  if (centered) {
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x)
+      mean += read(c);
+    mean = attention::BlockSum(mean, waves) / float(width);
+  }
+  NormalizeValues(
+      width, epsilon, nullptr, waves, [&](size_t c) { return read(c) - mean; },
+      [&](size_t c, float, float unit) { store(c, unit); }, l2_floor);
+}
+
 template<class Read, class Store>
 __global__ void AffineRowKernel(size_t width, float epsilon, bool centered,
                                 Read read, Store store, float l2_floor = -1.F) {
   __shared__ float waves[8];
   const size_t row = blockIdx.x;
-  float mean = 0;
-  if (centered) {
-    for (size_t c = threadIdx.x; c < width; c += blockDim.x)
-      mean += read(row, c);
-    mean = attention::BlockSum(mean, waves) / float(width);
-  }
-  NormalizeValues(
-      width, epsilon, nullptr, waves,
-      [&](size_t c) { return read(row, c) - mean; },
-      [&](size_t c, float, float unit) { store(row, c, unit); }, l2_floor);
+  AffineRow(
+      width, epsilon, centered, waves, [&](size_t c) { return read(row, c); },
+      [&](size_t c, float unit) { store(row, c, unit); }, l2_floor);
 }
 
 template<class Read, class Store>

@@ -931,8 +931,9 @@ struct Executor::MtpPass {
     if (!e.Attention(
             l, attn, s_.mixed, s_.block_out, n, &session.control_->mtp_position,
             &session.control_->mtp_blocks, pos, pool_grid, session.max_context_,
-            pos + n > c.indexer_top_k, error_msg, last_only, true, skipped == 0,
-            0, nullptr, {.q8 = (MatrixRows(n) ? nullptr : mixed.q8)})) {
+            hip::attention::SparseSelection(pos + n, c.indexer_top_k),
+            error_msg, last_only, true, skipped == 0, 0, nullptr,
+            {.q8 = (MatrixRows(n) ? nullptr : mixed.q8)})) {
       return false;
     }
     return true;

@@ -164,7 +164,9 @@ using quant::exl3::Exl3RouteTile;
 using ::gufo::hip::exl3::Exl3InputSlabs;
 using hip::residual::DeferredResidual;
 
-using hip::attention::kKvPooledRatio;
+/// Qwen4's selection block (config compress_ratio, fixed at 4): one pooled
+/// indexer key row per four tokens (selected.hpp, IndexerKeyRatio).
+inline constexpr std::uint32_t kKvPooledRatio = 4;
 
 /// The KVarN FP16 plane (kvarn_plane.hpp).
 using qwen4exp::kKvarnCellTokens;

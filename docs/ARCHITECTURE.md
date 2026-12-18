@@ -250,7 +250,11 @@ mixer and, when present, its feed-forward block in order. A wide residual's
 expert block reads the streams from before its mixer, so that mixer
 publishes the shortcut row to it. The normalized sublayer binds normalization, the block operation
 and its residual combine in sequence. A pass can bind fused kernels at
-those boundaries. The qwen4exp indexer selects attention blocks.
+those boundaries. The indexer selects attention blocks of a run-time ratio
+(Qwen4 pools four tokens; ratio 1 selects single tokens) with optional
+per-head weights; the caller's norm family normalizes keys at store time.
+The attention program takes a gate, Q/K norms and rotary as layout
+properties: a model without them has no unpack, gate, norm or rope launch.
 A single workspace cursor sizes and binds row operands, including overlaid
 stages and separately placed allocations. Snapshot slots use declaration
 order for stable component IDs and retain each encoding's row geometry.
@@ -546,6 +550,7 @@ so each stage is judged in its GPU pass by net gain over production.
 | One add-term epilogue | A LoRA variant per fused kernel | `lora-fused`: +4146/-573 lines in 43 files for one model, unmeasured |
 | Registry, entry validates its options | Keep `load()` parameters | 17 parameters, two model types in the API, a 75-line string chain, 9-10 files to add a model |
 | Capacities at load | Constants | "8 sessions" defined five times |
+| Selection as a bitmap, compacted once per row to an index list for the key sweep | The selector writes the index list itself | Per query at 1M positions (ratio 1): scores 4 MiB written and read at least twice, bitmap 128 KiB, list 8 KiB; at 128K: 512 KiB, 16 KiB, 8 KiB. The bitmap costs at most 1/32 of the score traffic it is ranked from; one selector output serves the masked WMMA union and the per-query lists without a second format |
 | No directory renames | Rename `core` to `runtime`, `cli/serve` to `serving` | Renames add churn with no measured gain; the layer rule does not need them |
 
 Rejected as over-design for now: a graph IR, a plan cost model or autotuner,

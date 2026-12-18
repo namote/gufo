@@ -140,7 +140,7 @@ struct PooledBlocks {
 [[nodiscard]] inline PooledBlocks PooledBlocksAt(
     const Config& c, std::uint32_t end, std::uint32_t blocks) noexcept {
   // Config guarantees a nonzero compress_ratio.
-  const bool sparse = end > c.indexer_top_k;
+  const bool sparse = hip::attention::SparseSelection(end, c.indexer_top_k);
   const std::uint32_t complete = end / c.compress_ratio;
   return {sparse, complete, sparse && complete > blocks ? complete - blocks : 0,
           sparse ? complete : blocks};

@@ -2,11 +2,29 @@
 
 #include <cstdint>
 
+#include "src/core/hip/kv_block_layout.hpp"
+
 namespace gufo::hip::attention {
 
 /// The selected WMMA tile has LDS space for 2048 mask words, each naming
-/// 32 four-token blocks.
+/// 32 four-token blocks (kWmmaMaskRatio).
 inline constexpr std::uint32_t kWmmaMaskTokens = 2048U * 32U * 4U;  // 262144
+
+/// Tokens per indexer key row (selected.hpp): a KV block holds a whole
+/// number of key rows.
+[[nodiscard]] constexpr bool IndexerKeyRatio(std::uint32_t ratio) noexcept {
+  return ratio && ratio <= kKvBlockTokens && kKvBlockTokens % ratio == 0;
+}
+
+/// Selection ranks scores by uint32 keys. Weighted (signed) scores take a
+/// key that preserves float order: negatives below positives, -0 equal to
+/// +0. Unweighted ReLU sums are non-negative and rank by their own bits.
+[[nodiscard]] constexpr std::uint32_t OrderedScoreKey(
+    std::uint32_t bits) noexcept {
+  if (bits == 0x80000000u)
+    bits = 0;
+  return bits & 0x80000000u ? ~bits : bits | 0x80000000u;
+}
 
 // The two-row decode group, sparse index-list compaction and split merge
 // identify the compiled per-query launch sequence.
@@ -36,11 +54,13 @@ constexpr bool GatheredAttentionShape(std::uint32_t heads,
 
 enum class WmmaPrefill : std::uint8_t { kNone, kGroup4, kGroup8, kGroup12 };
 
+/// The WMMA prefill tiles' head geometry (dense and masked): 256-wide heads
+/// whose GQA group splits into whole tiles of 4, 8 or 12 query heads. One
+/// KV head (MQA) is a group of all query heads.
 constexpr WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,
                                         std::uint32_t kv_heads,
-                                        std::uint32_t dim,
-                                        std::uint32_t ratio) {
-  if (!heads || !kv_heads || heads % kv_heads || dim != 256 || ratio != 4)
+                                        std::uint32_t dim) {
+  if (!heads || !kv_heads || heads % kv_heads || dim != 256)
     return WmmaPrefill::kNone;
   const auto group = heads / kv_heads;
   if (group % 12 == 0)
@@ -52,15 +72,30 @@ constexpr WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,
   return WmmaPrefill::kNone;
 }
 
-/// Maximum extent of the selected-block mask for this WMMA tile geometry.
-/// The plan binds per-query attention for a larger sparse extent.
+/// The masked WMMA tile reads its selection in blocks of this many tokens
+/// (one block per softmax lane). Other selection ratios attend their sparse
+/// rows with the per-query kernel.
+inline constexpr std::uint32_t kWmmaMaskRatio = 4;
+
+/// Maximum extent of the selected-block mask for this WMMA tile geometry and
+/// selection ratio; 0 when the masked tile does not apply. The plan binds
+/// per-query attention for a larger sparse extent.
 [[nodiscard]] constexpr std::uint32_t WmmaPrefillContextLimit(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::uint32_t ratio) noexcept {
-  return WmmaPrefillKernel(heads, kv_heads, head_dim, ratio) !=
-                 WmmaPrefill::kNone
+  return WmmaPrefillKernel(heads, kv_heads, head_dim) != WmmaPrefill::kNone &&
+                 ratio == kWmmaMaskRatio
              ? kWmmaMaskTokens
              : 0U;
+}
+
+/// Whether a pass ending at absolute position `end` (exclusive) needs the
+/// indexer. While every query sees at most `top_k` causal positions the
+/// selection is all of them, so attention is dense by definition and the
+/// indexer's scores are never read.
+[[nodiscard]] constexpr bool SparseSelection(std::uint64_t end,
+                                             std::uint32_t top_k) noexcept {
+  return end > top_k;
 }
 
 }  // namespace gufo::hip::attention

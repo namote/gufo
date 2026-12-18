@@ -178,7 +178,7 @@ struct Executor::AttentionCall {
           s.block_k, b.mask + static_cast<std::size_t>(t0) * exec.mask_words_,
           b.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
           c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-          exec.mask_words_, max_blocks, istream, live, s.kv_blocks);
+          exec.mask_words_, max_blocks, istream, live, s.kv_blocks, nullptr);
     }
   }
   void prepare_half_input(const BoundLaunch&) {

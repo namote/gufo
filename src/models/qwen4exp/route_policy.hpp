@@ -77,8 +77,7 @@ struct RoutePolicy {
 
 [[nodiscard]] inline RoutePolicy RoutePolicyFor(const Config& c) noexcept {
   RoutePolicy p;
-  p.wmma_prefill = WmmaPrefillKernel(c.num_heads, c.num_kv_heads, c.head_dim,
-                                     c.compress_ratio);
+  p.wmma_prefill = WmmaPrefillKernel(c.num_heads, c.num_kv_heads, c.head_dim);
   p.wmma_context_limit = WmmaPrefillContextLimit(c.num_heads, c.num_kv_heads,
                                                  c.head_dim, c.compress_ratio);
   return p;

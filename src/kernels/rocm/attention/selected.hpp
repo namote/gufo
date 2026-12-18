@@ -16,12 +16,13 @@ namespace gufo::hip::attention {
 using exl3::Exl3InputSlabs;
 using gemm::WeightType;
 
-/// Tokens per pooled indexer key row. K/V rows (one per token) and pooled rows
+/// Indexer keys are stored one row per `ratio` tokens (the selection block;
+/// ratio 1 keeps one key per token). K/V rows (one per token) and key rows
 /// share a session's block table (src/core/hip/kv_block_table.hpp): logical
-/// block b holds tokens [256 b, 256 b + 256) and pooled rows [64 b, 64 b + 64).
-/// Every `kv_blocks` argument below is that table, or null for contiguous
-/// rows indexed by position.
-inline constexpr std::uint32_t kKvPooledRatio = 4;
+/// block b holds tokens [256 b, 256 b + 256) and key rows
+/// [256 b / ratio, 256 (b + 1) / ratio). Every `kv_blocks`
+/// argument below is that table, or null for contiguous rows indexed by
+/// position. IndexerKeyRatio (selected_shape.hpp) is the ratio's rule.
 
 /// Rotates the K and V rows of positions [*start_pos, *start_pos + n_tokens)
 /// in a KVarN FP16 sink/tail ring (KvarnPlaneRow, rows of kv_heads x width
@@ -67,7 +68,8 @@ bool GateRotatedContext(float* ctx, const float* qg, std::uint32_t qg_stride,
 
 /// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
 /// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row
-/// continues with k and v (`kv_width` each), copied out contiguously.
+/// continues with k and v (`kv_width` each), copied out contiguously. A null
+/// `gate` reads ungated rows (query heads d wide, then k and v).
 void UnpackQGate(const float* qg, std::size_t qg_stride, float* q, float* gate,
                  float* k, float* v, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
@@ -76,12 +78,15 @@ void UnpackQGate(const float* qg, std::size_t qg_stride, float* q, float* gate,
 /// Unpacks a stacked Q/gate/K/V projection, normalizes and rotates Q/K,
 /// and writes the F16 caches. Returns false for heads wider than 256.
 /// With zero query heads, packed contains only K/V and q/gate may be null.
+/// A null `gate` (`gated` false) reads ungated rows: query heads d wide
+/// instead of [q | gate] pairs. A zero `rotary_dim` leaves Q/K unrotated.
 /// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
 /// Non-null `k_src` and `v_src` ([t][kv_heads * d] rows, both or neither)
 /// supply K/V from split projections; packed then holds only [q|gate].
 bool SupportsAttentionPrep(std::uint32_t stride, std::uint32_t heads,
                            std::uint32_t kv_heads, std::uint32_t d,
-                           std::uint32_t rotary_dim, bool split);
+                           std::uint32_t rotary_dim, bool split,
+                           bool gated = true);
 bool PrepareAttention(
     const float* packed, std::uint32_t stride, const float* q_gamma,
     const float* k_gamma, float* q, float* gate, __half* k_cache,
@@ -107,10 +112,16 @@ void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                std::uint32_t row_dim, const std::uint32_t* start_pos,
                std::uint32_t capacity, hipStream_t stream);
 
-/// Pools raw indexer keys ([pos % capacity][dim] f32) of the blocks the batch
-/// completes, [*first_block, (*start_pos + n_tokens) / ratio), into block
-/// keys: mean over `ratio` positions, RMSNorm with gamma, rotary at the
-/// block start position, then round once to F16 for scoring.
+/// Stores indexer key rows of the keys the batch completes,
+/// [*first_block, (*start_pos + n_tokens) / ratio): mean over `ratio` raw
+/// keys, the caller's normalization (RMSNorm with gamma; with a non-null
+/// `beta`, the centred affine LayerNorm of the norm family: gamma and bias),
+/// rotary at the block start position (none for a zero rotary_dim), then one
+/// rounding to F16 for scoring.
+/// Raw keys are a power-of-two ring ([pos % capacity][dim] f32). A zero
+/// `capacity` (ratio 1 only) reads them as produced: this pass's rows,
+/// [pos - *start_pos][dim], and the blocks stored are the pass's own
+/// positions (`first_block` is not read).
 /// `grid_blocks` bounds how many blocks one launch
 /// can pool (a device-side bound is not available at launch time).
 /// With yarn enabled, applies static YaRN (see rope_scaling.hpp).
@@ -122,7 +133,8 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
                        float eps, std::uint32_t capacity, hipStream_t stream,
                        const DeviceRope* rope = nullptr,
                        const YarnRope& yarn = {},
-                       const std::uint32_t* kv_blocks = nullptr);
+                       const std::uint32_t* kv_blocks = nullptr,
+                       const float* beta = nullptr);
 
 /// Bytes of the zeroed device state IndexerDecodeFused takes.
 std::size_t IndexerFusedStateBytes();
@@ -172,7 +184,11 @@ bool IndexerDecodeFused(const IndexerFusedArgs& args, hipStream_t stream);
 /// complete block below its own tail, keeps the `budget` highest, and
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
 /// b visible). Every block is visible when the count fits the budget.
-/// Queries retain F32 precision; pooled cache keys are F16. Scores
+/// A block's score is sum_h w_h ReLU(q_h . k_b): w_h = 1 for null
+/// `weights`, else weights[t][h] (any sign, F32). Equal scores keep the
+/// lower block. Ratio 1 selects single tokens: the query's own position is
+/// then a complete block, selected like any other.
+/// Queries retain F32 precision; cache keys are F16. Scores
 /// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats;
 /// blocks past max_blocks are neither scored nor selected, whatever the
 /// device position (`mask_words` * 32 must cover max_blocks).
@@ -186,7 +202,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
                   std::uint32_t live_blocks = 0,
-                  const std::uint32_t* kv_blocks = nullptr);
+                  const std::uint32_t* kv_blocks = nullptr,
+                  const float* weights = nullptr);
 
 using SelectionLaunch = decltype(&SelectBlocks);
 struct SelectionPlan {
@@ -198,9 +215,10 @@ SelectionPlan ResolveSelection(unsigned heads, unsigned dim);
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split
 /// across `splits` blocks per row and merged in a second launch.
 /// With `lists` (n_tokens * list_capacity entries), `counts` (n_tokens) and a
-/// mask at ratio 4, each row's selected blocks are first compacted once into
-/// `lists`; `list_capacity` is the selection budget (blocks per row). The
-/// Null lists use the mask walk.
+/// mask, each row's selected blocks are first compacted once into `lists`;
+/// `list_capacity` is the selection budget (blocks per row). The key sweep
+/// then reads the budget, not the mask row (at ratio 1 and 1M positions a
+/// mask row is 128 KiB, its list 8 KiB). Null lists use the mask walk.
 /// Complete blocks past a row's `mask_words` * 32 bits are not selected,
 /// whatever the device position; keys up to the position must exist.
 /// Nonzero dense_prefix forces queries at earlier absolute positions through

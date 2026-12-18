@@ -783,7 +783,8 @@ bool Executor::StoreMtpCacheRows(const DeviceLayer& l, Session& session,
   call.pool = pool;
   return RunLayerPlan(
       lora_pass_.plans->batch
-          ->mtp_store[project_index][pos + rows > config().indexer_top_k],
+          ->mtp_store[project_index][hip::attention::SparseSelection(
+              pos + rows, config().indexer_top_k)],
       &call, error);
 }
 

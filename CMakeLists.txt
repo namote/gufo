@@ -665,6 +665,17 @@ if (BUILD_TESTING)
   set_tests_properties(wide_residual_reference_test PROPERTIES
     LABELS "cpu;kernels;residual")
 
+  # Definition checks of the sparse attention oracle, the shared attention
+  # shape rules and the attention program's gate- and rotary-free layouts.
+  add_executable(sparse_attention_reference_test
+    tests/kernels/sparse_attention_reference_test.cpp)
+  target_include_directories(sparse_attention_reference_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME sparse_attention_reference_test
+    COMMAND sparse_attention_reference_test)
+  set_tests_properties(sparse_attention_reference_test PROPERTIES
+    LABELS "cpu;kernels;attention")
+
   add_executable(attention_test tests/core/attention_test.cpp)
   target_include_directories(attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME attention_test COMMAND attention_test)
@@ -1142,6 +1153,13 @@ if (BUILD_TESTING)
     add_test(NAME wide_residual_ops_test COMMAND wide_residual_ops_test)
     set_tests_properties(wide_residual_ops_test PROPERTIES
       LABELS "gpu;hip;gfx1151;residual")
+
+    add_executable(sparse_attention_ops_test
+      tests/kernels/sparse_attention_ops_test.cpp)
+    target_link_libraries(sparse_attention_ops_test PRIVATE gufo_core hip::host)
+    add_test(NAME sparse_attention_ops_test COMMAND sparse_attention_ops_test)
+    set_tests_properties(sparse_attention_ops_test PROPERTIES
+      LABELS "gpu;hip;gfx1151;attention" SKIP_RETURN_CODE 77)
 
     add_executable(ggml_indexed_test tests/kernels/ggml_indexed_test.cpp)
     target_link_libraries(ggml_indexed_test PRIVATE gufo_core hip::host)
