@@ -1,10 +1,12 @@
 // The Mistral 5 text runner: Tekken tokenization, the tekken v15 chat
 // framing and one device session per cache slot. Sessions run one request
 // each, prefill in chunks of the load's chunk rows and decode one token per
-// pass. The cache keeps no continuation (no components, no snapshots), and
-// the runner states so in its descriptor.
+// pass, or with --speculative mtp one MTP cycle per step (mtp_cycle.hpp).
+// The cache keeps no continuation (no components, no snapshots), and the
+// runner states so in its descriptor.
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 #include "src/cache/slot_adapter.hpp"
@@ -12,6 +14,7 @@
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/models/mistral5/chat_template.hpp"
+#include "src/models/mistral5/mtp_cycle.hpp"
 #include "src/models/mistral5/native_checkpoint.hpp"
 #include "src/models/mistral5/runtime/executor.hpp"
 #include "src/models/mistral5/text_entry.hpp"
@@ -22,7 +25,9 @@ namespace {
 namespace m5 = models::mistral5;
 namespace rt = models::mistral5::runtime;
 
+/// Sessions with the MTP module also hold its attention cache.
 constexpr std::string_view kStateAbi = "mistral5-rocm-session-v1";
+constexpr std::string_view kMtpStateAbi = "mistral5-rocm-session-mtp-v1";
 
 /// One session's device state, owned by its cache slot.
 class SessionSlot final : public cache::RestoreSlot {
@@ -133,11 +138,15 @@ public:
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     logits.clear();
+    chain.reset();
     position_ = 0;
   }
   rt::Session& session;
   /// The F32 logits of the last row run; empty before the prompt's end.
   std::vector<float> logits;
+  /// The request's MTP width history and cycle costs (MTP loads only),
+  /// started by its prompt's first chunk.
+  std::optional<m5::MtpChainState> chain;
 
 private:
   cache::Adapter* adapter_;
@@ -148,19 +157,26 @@ class Runner final : public HipTextModelRunner {
 public:
   Runner(std::shared_ptr<const rt::DeviceModel> model,
          std::unique_ptr<tokenization::TekkenTokenizer> tokenizer,
-         std::uint32_t max_context, std::string model_id)
+         std::uint32_t max_context, std::string model_id,
+         std::uint32_t draft_tokens, core::speculative::WidthMode width_mode)
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
         template_(*tokenizer_),
         max_context_(max_context),
-        model_id_(std::move(model_id)) {
+        model_id_(std::move(model_id)),
+        draft_tokens_(draft_tokens),
+        width_mode_(width_mode) {
     tool_format_ = m5::kToolFormat;
     vocab_size_ = rt::ConfigOf(*model_).vocab;
+    // One session verifies at a time; a one-token budget has no drafts to
+    // verify and decodes autoregressively.
+    verification_width_ = draft_tokens_ ? 1 : 0;
+    single_token_ar_ = true;
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {.model_id = model_id_,
-            .state_abi = std::string(kStateAbi),
+            .state_abi = std::string(StateAbi()),
             .max_context = max_context_,
             .kv_cache_type = "f16",
             .kv_layout_version = 1,
@@ -179,7 +195,7 @@ public:
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
     return CreateHipComponentCacheResources(std::make_unique<SessionAdapter>(
-        model_, cache::Identity(kStateAbi.begin(), kStateAbi.end()),
+        model_, cache::Identity(StateAbi().begin(), StateAbi().end()),
         model_chunk()));
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
@@ -251,6 +267,8 @@ public:
     // frontier must be where the session stands.
     if (offset == 0 && state.session.position() != 0)
       state.session.Reset();
+    if (offset == 0 && draft_tokens_)
+      state.chain.emplace(draft_tokens_, width_mode_);
     if (offset != state.CheckpointPosition() ||
         offset != state.session.position() || offset >= prompt.size() ||
         prompt.size() > max_context_)
@@ -274,9 +292,11 @@ public:
     if (state.logits.empty())
       throw std::logic_error("Mistral 5: no frontier logits to select from");
     const auto token = sampler.Sample(state.logits);
-    return {.stop = token == template_.eos(),
+    return {.stop = state.stop_at_eos() && token == template_.eos(),
             .token = token,
-            .piece = Decode(std::span(&token, 1))};
+            .piece = Decode(std::span(&token, 1)),
+            .logprobs = sampling::CollectLogprobs(
+                state.logits, token, sampler.config().logprobs, vocab_size_)};
   }
   void Advance(TextRunnerState& base, TextRunnerToken token) const override {
     auto& state = base.As<State>();
@@ -293,7 +313,59 @@ public:
     state.set_position(state.CheckpointPosition() + 1);
   }
 
+  /// One MTP cycle per lane on its working sampler, its draws published to
+  /// the request's sampler.
+  void Verify(std::span<const TextRunnerDecode> decodes,
+              std::span<sampling::SamplerState> working,
+              std::span<TextDecodeStep> steps) const override {
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      try {
+        steps[i] = Cycle(decodes[i], working[i]);
+        decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+      } catch (...) {
+        steps[i] = {};
+        steps[i].failure = std::current_exception();
+      }
+    }
+  }
+
 private:
+  [[nodiscard]] std::string_view StateAbi() const {
+    return draft_tokens_ ? kMtpStateAbi : kStateAbi;
+  }
+  TextDecodeStep Cycle(const TextRunnerDecode& decode,
+                       sampling::SamplerState& sampler) const {
+    auto& state = decode.state.get().As<State>();
+    if (!state.chain)
+      throw std::logic_error("Mistral 5: MTP decode without a prompt");
+    if (state.session.position() != state.CheckpointPosition())
+      throw std::logic_error(
+          "Mistral 5: the session is not at the request's frontier");
+    if (decode.max_tokens == 0)
+      throw std::invalid_argument(
+          "text runner decode step budget must be at least one token");
+    // A cycle that fails in or after its target pass resets the session:
+    // the next step finds it off the request's frontier.
+    auto result =
+        m5::RunMtpCycle(state.session, *state.chain, state.logits, sampler,
+                        {.max_tokens = decode.max_tokens,
+                         .eos = static_cast<std::int32_t>(template_.eos()),
+                         .stop_at_eos = state.stop_at_eos()});
+    state.set_position(state.session.position());
+    TextDecodeStep step;
+    for (std::size_t i = 0; i < result.tokens.size(); ++i) {
+      const auto token = static_cast<TextRunnerToken>(result.tokens[i]);
+      step.selections.push_back({.token = token,
+                                 .piece = Decode(std::span(&token, 1)),
+                                 .logprobs = std::move(result.logprobs[i])});
+    }
+    step.draft_rounds = result.drafts ? 1 : 0;
+    step.draft_tokens = result.drafts;
+    step.draft_accepted_tokens = result.accepted;
+    step.stop = result.stop;
+    step.terminal_logprobs = std::move(result.terminal_logprobs);
+    return step;
+  }
   [[nodiscard]] cache::Rows model_chunk() const {
     return rt::ChunkRowsOf(*model_);
   }
@@ -313,6 +385,8 @@ private:
   m5::ChatTemplate template_;
   std::uint32_t max_context_;
   std::string model_id_;
+  std::uint32_t draft_tokens_;
+  core::speculative::WidthMode width_mode_;
 };
 
 }  // namespace
@@ -323,10 +397,18 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     SetError(error, "Mistral 5: " + std::move(message));
     return false;
   };
-  if (spec.speculative_config.backend != TextSpeculativeBackend::kDisabled)
+  const auto& speculative = spec.speculative_config;
+  const bool mtp = speculative.backend == TextSpeculativeBackend::kMtp;
+  if (speculative.backend != TextSpeculativeBackend::kDisabled && !mtp)
+    return refuse("only MTP speculative decoding is supported");
+  if (mtp && !speculative.draft_model_path.empty())
     return refuse(
-        "speculative decoding (MTP) is not available yet; serve without "
-        "--speculative");
+        "the MTP module is part of the checkpoint; no draft model is taken");
+  if (mtp &&
+      (speculative.max_draft_tokens == 0 || speculative.min_draft_tokens != 1))
+    return refuse(
+        "MTP drafts a chain of 1..--draft-tokens; custom draft floors are "
+        "unsupported");
   if (!spec.lora.empty() || !spec.default_lora.empty())
     return refuse("LoRA adapters are not supported");
   if (!spec.abliteration_profiles.empty())
@@ -349,10 +431,12 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
         tokenization::TekkenTokenizer::FromFile(directory / m5::kTokenizer));
     rt::LoadOptions options;
     options.context = spec.max_context;
+    options.draft_tokens = mtp ? speculative.max_draft_tokens : 0;
     auto model = rt::LoadDeviceModel(directory, options);
     const auto context = rt::ContextOf(*model);
     loaded.runner = std::make_shared<Runner>(
-        std::move(model), std::move(tokenizer), context, "mistral5");
+        std::move(model), std::move(tokenizer), context, "mistral5",
+        options.draft_tokens, speculative.width_mode);
     return true;
   } catch (const std::exception& e) {
     return refuse(e.what());

@@ -1,6 +1,7 @@
 // The Mistral 5 pass programs build (every slot written before it is read,
 // formats agree) for every pass class, take the routes the shape rules
-// select, and name only kernels of their declared sets.
+// select, and name only kernels of their declared sets. The MTP passes and
+// the verification pass class follow DEFINITION h and the rollback rule.
 
 #include <algorithm>
 #include <array>
@@ -156,6 +157,42 @@ void Dense() {
   }
 }
 
+void Mtp(const m5::Config& c) {
+  Require(c.mtp.has_value(), "the fixture has an MTP module");
+  const auto full = Names(
+      gufo::core::plan::BuildPlan(rt::MtpList(true), Table(rt::MtpKernels())));
+  const std::vector<std::string> want{
+      "embed",     "joined",   "project",  "attention_norm",
+      "attention", "residual", "ffn_norm", "shortcut_norm",
+      "ffn",       "combine",  "head"};
+  Require(full == want,
+          "MTP pass: [e; hh] projection, attention residual, routed experts "
+          "on the shortcut of x, shared expert on res, norm, head");
+  const auto cache = Names(
+      gufo::core::plan::BuildPlan(rt::MtpList(false), Table(rt::MtpKernels())));
+  const std::vector<std::string> want_cache{"embed", "joined", "project",
+                                            "attention_norm", "cache"};
+  Require(cache == want_cache,
+          "MTP cache rows: no attention output, experts or head");
+  const auto rows =
+      Names(rt::AttentionCacheProgram(Table(rt::AttentionKernels())));
+  const std::vector<std::string> want_rows{"project_k", "project_v",
+                                           "store_k",   "store_v",
+                                           "index_key", "store_index"};
+  Require(rows == want_rows,
+          "attention cache rows: K/V and the indexer keys only");
+  // Verification rows take the row routes (recorded recurrent updates);
+  // prompt chunks the matrix routes; sparse past the indexer's keep.
+  const auto top_k = c.attention.indexer.top_k;
+  Require(!rt::PassClassOf(8, 100, top_k, true).prefill &&
+              rt::PassClassOf(8, 100, top_k, false).prefill &&
+              !rt::PassClassOf(1, 100, top_k, false).prefill,
+          "verification and decode rows take the row routes");
+  Require(!rt::PassClassOf(1, top_k, top_k, false).sparse &&
+              rt::PassClassOf(1, top_k + 1, top_k, false).sparse,
+          "sparse once the last query sees more than top-k positions");
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +203,7 @@ int main() {
     Gdp(c);
     Moe();
     Dense();
+    Mtp(c);
     std::cout << "mistral5 runtime plan: ok\n";
   } catch (const std::exception& e) {
     std::cerr << "mistral5 runtime plan: " << e.what() << '\n';

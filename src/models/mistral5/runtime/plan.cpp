@@ -96,6 +96,54 @@ Program AttentionProgram(const Config& c, PassClass pass,
                                     TokenIndexSelection{pass.sparse});
 }
 
+Program AttentionCacheProgram(const KernelTable& kernels) {
+  const Buffer x{"mixed"}, k{"k"}, v{"v"}, cache{"kv", 0, Format::kF16};
+  const TokenIndexSelection selection{false};
+  LaunchList list{{x, cache}, {cache, selection.blocks}, {}};
+  selection.Inputs(list);
+  const auto op = [&](std::string_view name, std::vector<Buffer> reads,
+                      std::vector<Buffer> writes) {
+    list.Add(name, std::move(reads), std::move(writes));
+  };
+  op("project_k", {x}, {k});
+  op("project_v", {x}, {v});
+  op("store_k", {k, cache}, {cache});
+  op("store_v", {v, cache}, {cache});
+  selection.EmitIndex(op, x);
+  return core::plan::BuildPlan(std::move(list), kernels);
+}
+
+LaunchList MtpList(bool full) {
+  const Buffer tokens{"tokens", 0, Format::kI32}, previous{"previous hidden"},
+      embedding{"embedding"}, joined{"joined"}, x{"x"}, mixed{"mixed"},
+      cache{"kv", 0, Format::kF16}, index{"index blocks", 0, Format::kF16},
+      block{"block"}, res{"residual"}, mix{"mix"}, sc{"shortcut"},
+      ffn{"ffn result"}, out{"mtp hidden"}, logits{"logits"};
+  LaunchList list{{tokens, previous, cache, index}, {cache, index}, {}};
+  list.Add("embed", {tokens}, {embedding});
+  list.Add("joined", {embedding, previous}, {joined});
+  list.Add("project", {joined}, {x});
+  list.Add("attention_norm", {x}, {mixed});
+  if (!full) {
+    list.Add("cache", {mixed, cache, index}, {cache, index});
+    return list;
+  }
+  list.Add("attention", {mixed, cache, index}, {block, cache, index});
+  list.Add("residual", {x, block}, {res});
+  list.Add("ffn_norm", {res}, {mix});
+  list.Add("shortcut_norm", {x}, {sc});
+  list.Add("ffn", {mix, sc}, {ffn});
+  list.Add("combine", {res, ffn}, {out});
+  list.Add("head", {out}, {logits});
+  list.outputs.insert(list.outputs.end(), {out, logits});
+  return list;
+}
+
+PassClass PassClassOf(std::uint32_t rows, std::uint32_t end,
+                      std::uint32_t top_k, bool verify) {
+  return {!verify && rows > 1, hip::attention::SparseSelection(end, top_k)};
+}
+
 decoder::GdnGeometry GdpGeometry(const Config& c) {
   const auto& g = c.gdp;
   decoder::GdnGeometry geometry;
@@ -171,6 +219,10 @@ constexpr std::string_view kMoe[]{
 constexpr std::string_view kDense[]{"up", "down"};
 constexpr std::string_view kProjection[]{"pack_rows", "vec", "tile",
                                          "tiled_gemm"};
+constexpr std::string_view kMtp[]{
+    "embed",         "joined",    "project",  "attention_norm",
+    "cache",         "attention", "residual", "ffn_norm",
+    "shortcut_norm", "ffn",       "combine",  "head"};
 }  // namespace
 
 std::span<const std::string_view> ForwardKernels() {
@@ -193,6 +245,9 @@ std::span<const std::string_view> DenseFfnKernels() {
 }
 std::span<const std::string_view> ProjectionKernels() {
   return kProjection;
+}
+std::span<const std::string_view> MtpKernels() {
+  return kMtp;
 }
 
 }  // namespace gufo::models::mistral5::runtime

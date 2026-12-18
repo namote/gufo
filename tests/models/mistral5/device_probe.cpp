@@ -6,11 +6,17 @@
 //   mistral5_device_probe --model DIR (--tokens 1,2,3 | --tokens-file F)
 //       [--rows N] [--decode-from P] [--prompt-len P] [--top N]
 //       [--dump-logits F] [--dump-hidden F] [--context C]
-//       [--nibbles low|high]
+//       [--nibbles low|high] [--mtp] [--dump-mtp-logits F]
 //
 // --rows N runs the tokens in passes of N rows (1, 5, 16, ...: one decode
 // row or a prompt chunk); --decode-from P runs tokens [P..] one row per pass
 // after the chunked prefix, so decode follows prefill as in serving.
+// --mtp also runs the MTP module at depth 1 after each pass: token i+1 with
+// the hidden of the pass's last row i (the earlier rows store only their MTP
+// cache rows), and prints the reference probe's " | mtp" field and summary
+// for those positions; with --rows 1 that is every position, as the
+// reference probe prints. --dump-mtp-logits writes those positions' depth-1
+// logits (vocab floats each) back to back.
 
 #include <algorithm>
 #include <chrono>
@@ -35,7 +41,7 @@ namespace {
             << "\nusage: mistral5_device_probe --model DIR (--tokens 1,2,3 | "
                "--tokens-file F) [--rows N] [--decode-from P] [--prompt-len "
                "P] [--top N] [--dump-logits F] [--dump-hidden F] [--context "
-               "C] [--nibbles low|high]\n";
+               "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F]\n";
   std::exit(2);
 }
 
@@ -55,7 +61,8 @@ std::uint32_t Count(const std::string& text) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model, logits_path, hidden_path;
+  std::string model, logits_path, hidden_path, mtp_path;
+  bool mtp = false;
   std::vector<std::int32_t> tokens;
   std::size_t prompt_len = 1, top = 5;
   std::uint32_t rows = 1, decode_from = 0;
@@ -92,6 +99,10 @@ int main(int argc, char** argv) {
       hidden_path = value();
     } else if (arg == "--context") {
       options.context = Count(value());
+    } else if (arg == "--mtp") {
+      mtp = true;
+    } else if (arg == "--dump-mtp-logits") {
+      mtp_path = value();
     } else if (arg == "--nibbles") {
       const auto v = value();
       if (v != "low" && v != "high")
@@ -115,21 +126,29 @@ int main(int argc, char** argv) {
       options.context = static_cast<std::uint32_t>(tokens.size());
     options.chunk_rows = rows;
     options.all_row_logits = true;
+    if (mtp) {
+      // One draft: the MTP module and its cache; a verification pass of two
+      // rows must fit the chunk.
+      options.draft_tokens = 1;
+      options.chunk_rows = std::max<std::uint32_t>(rows, 2);
+    }
     const auto loaded = rt::LoadDeviceModel(model, options);
     const auto& config = rt::ConfigOf(*loaded);
     hipStream_t stream{};
     if (hipStreamCreate(&stream) != hipSuccess)
       throw std::runtime_error("cannot create a stream");
     rt::Session session(loaded, stream);
-    std::ofstream logits_out, hidden_out;
+    std::ofstream logits_out, hidden_out, mtp_out;
+    if (!mtp_path.empty())
+      mtp_out.open(mtp_path, std::ios::binary);
     if (!logits_path.empty())
       logits_out.open(logits_path, std::ios::binary);
     if (!hidden_path.empty())
       hidden_out.open(hidden_path, std::ios::binary);
 
-    std::vector<float> logits, hidden;
-    double nll = 0.0;
-    std::size_t scored = 0;
+    std::vector<float> logits, hidden, mtp_logits(mtp ? config.vocab : 0);
+    double nll = 0.0, mtp_nll = 0.0;
+    std::size_t scored = 0, mtp_scored = 0, mtp_hits = 0;
     for (std::size_t first = 0; first < tokens.size();) {
       const std::size_t n =
           first < decode_from ? std::min<std::size_t>(rows, decode_from - first)
@@ -142,6 +161,13 @@ int main(int argc, char** argv) {
           {.all_rows = true, .logits = logits.data(), .hidden = hidden.data()});
       const std::chrono::duration<double> took =
           std::chrono::steady_clock::now() - start;
+      // Depth 1 of the pass's last row, as the reference's MtpStep.
+      const std::size_t last = first + n - 1;
+      const bool drafted = mtp && last + 2 < tokens.size();
+      if (drafted) {
+        session.Draft(tokens[last + 1], mtp_logits);
+        Dump(mtp_out, mtp_logits);
+      }
       for (std::size_t r = 0; r < n; ++r) {
         const std::size_t i = first + r;
         const std::vector<float> row(logits.begin() + r * config.vocab,
@@ -167,6 +193,13 @@ int main(int argc, char** argv) {
             ++scored;
           }
         }
+        if (drafted && i == last) {
+          const double loss = Nll(mtp_logits, tokens[i + 2]);
+          std::printf(" | mtp %d nll %.4f", Argmax(mtp_logits), loss);
+          mtp_nll += loss;
+          ++mtp_scored;
+          mtp_hits += Argmax(mtp_logits) == tokens[i + 2] ? 1 : 0;
+        }
         std::printf("\n");
       }
       std::fflush(stdout);
@@ -176,6 +209,10 @@ int main(int argc, char** argv) {
       std::printf("continuation: %zu tokens, mean nll %.6f, ppl %.4f\n", scored,
                   nll / static_cast<double>(scored),
                   std::exp(nll / static_cast<double>(scored)));
+    if (mtp_scored)
+      std::printf("mtp depth 1: %zu tokens, mean nll %.6f, top-1 %zu/%zu\n",
+                  mtp_scored, mtp_nll / static_cast<double>(mtp_scored),
+                  mtp_hits, mtp_scored);
   } catch (const std::exception& e) {
     std::cerr << "mistral5_device_probe: " << e.what() << "\n";
     return 1;

@@ -57,6 +57,14 @@ LaunchList MixerVisitList(bool shortcut);
 /// A feed-forward visit: read and norm, the block, the write.
 LaunchList FeedVisitList(bool shortcut);
 
+/// A pass's class: prompt chunks of more than one row take the matrix
+/// routes; decode rows and verification rows (anchor and drafts, whose
+/// recurrent updates are recorded for rollback) take the row routes. The
+/// pass is sparse when its last query (position end - 1) sees more causal
+/// positions than the indexer keeps.
+PassClass PassClassOf(std::uint32_t rows, std::uint32_t end,
+                      std::uint32_t top_k, bool verify);
+
 // ------------------------------------------------------------ attention
 
 /// The fields families::decoder::AttentionLaunches reads. Mistral 5's MQA
@@ -108,6 +116,24 @@ struct TokenIndexSelection {
 };
 Program AttentionProgram(const Config& config, PassClass pass,
                          const KernelTable& kernels);
+/// The attention cache rows only: K/V and the indexer's normalized keys of
+/// every row, no query, selection or output. The MTP module's rows whose
+/// output no later step reads (DEFINITION h: a later query attends to their
+/// keys, nothing reads their MoE or head) take it.
+Program AttentionCacheProgram(const KernelTable& kernels);
+
+// ------------------------------------------------------------------ MTP
+
+/// The MTP module over rows of (token, previous hidden): the target's final
+/// post-norm hidden at depth 1, the previous depth's output after it
+/// (DEFINITION h). e = RMSNorm_e(Emb(token)), hh = RMSNorm_h(h_prev),
+/// x = mtp_linear([e; hh]), res = x + Attn(RMSNorm_attention(x)),
+/// h_out = RMSNorm_mtp(res + Routed(RMSNorm_shortcut(x)) +
+/// Shared(RMSNorm_ffn(res))), logits = head(h_out). Single residual stream,
+/// the module's own MQA and indexer cache. `full` runs every step; otherwise
+/// the pass stores only its rows' attention cache (AttentionCacheProgram):
+/// the rows a later query attends to whose outputs nothing reads.
+LaunchList MtpList(bool full);
 
 // ------------------------------------------------------------------ GDP
 
@@ -145,6 +171,7 @@ std::span<const std::string_view> GdpKernels();
 std::span<const std::string_view> MoeKernels();
 std::span<const std::string_view> DenseFfnKernels();
 std::span<const std::string_view> ProjectionKernels();
+std::span<const std::string_view> MtpKernels();
 
 }  // namespace gufo::models::mistral5::runtime
 

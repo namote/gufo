@@ -21,6 +21,7 @@ add_mistral5_test(artifact gufo_mistral5 "cpu")
 add_mistral5_test(chat_template gufo_mistral5 "cpu;tokenizer")
 add_mistral5_test(checkpoint gufo_mistral5 "cpu;external-model")
 add_mistral5_test(runtime_plan gufo_mistral5 "cpu")
+add_mistral5_test(mtp_cycle gufo_mistral5 "cpu")
 # The F32 reference: operators against hand-computed cases, and a few tokens
 # of the real checkpoint.
 add_mistral5_test(reference_ops gufo_mistral5_reference "cpu")
@@ -40,4 +41,6 @@ target_link_libraries(mistral5_reference_probe PRIVATE
 if (ENGINE_ENABLE_HIP)
   add_executable(mistral5_device_probe EXCLUDE_FROM_ALL device_probe.cpp)
   target_link_libraries(mistral5_device_probe PRIVATE gufo_mistral5)
+  # Greedy MTP decoding equals autoregressive decoding on the device.
+  add_mistral5_test(mtp_greedy gufo_mistral5 "hip;gpu;gfx1151;external-model")
 endif()
