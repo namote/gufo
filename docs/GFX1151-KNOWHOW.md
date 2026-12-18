@@ -70,6 +70,29 @@ tokens, 3365 and 25036 tokens of 160), the build after c9bb4d9ab.
   46.4/54 47.2/57. 32768 is the default: +15.6 % summed at fixed 2,
   +7 to +21 % per prompt adaptive; acceptance falls 0-4 points (the loss
   accepted). AR in the same build 34.6 34.7 34.7 34.7 34.5 / 33.9 / 32.8.
+- **Cycle costs with the draft vocabulary (mtp_cycle.hpp table, replaces
+  the whole-head table of the entry below).** Median whole cycle (ms) by
+  width, fixed --draft-tokens 1..7, three short prompts of 256 and 3.4k /
+  25k prompts of 160 (`build/m5/mtpcost/c/cost.py`), width 1 the AR step:
+  | context | w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | < 2k | 27.9 | 33.0 | 37.9 | 42.1 | 46.6 | 50.8 | 55.1 | 59.0 |
+  | ~3.4k | 28.7 | 33.8 | 39.1 | 43.4 | 46.7 | 50.9 | 55.2 | 59.2 |
+  | ~25k | 29.6 | 35.1 | 40.4 | 44.7 | 47.3 | 51.2 | 55.7 | 59.8 |
+  A draft now costs ~4.5-5 ms (was ~8.4). Decode tok/s of that client
+  (short 1-3, 3.4k, 25k): AR 35.8 35.8 35.8 / 34.9 / 33.8; fixed 1 55.3
+  52.1 47.4 / 48.8 / 47.0; fixed 2 65.2 51.9 48.9 / 49.4 / 48.4; fixed 3
+  68.7 51.9 45.9 / 46.8 / 47.3; fixed 4 69.1 48.9 43.9 / 44.3 / 46.1;
+  fixed 5..7 fall to 59.1 39.3 35.2 / 36.0 / 37.8 at 7.
+  Served with this table, the prompt set above (tok/s / acceptance, short
+  1-5, 3.4k, 25k; greedy == AR on all): adaptive 7 66.7/68 53.1/59 43.9/51
+  51.8/55 67.9/75 48.0/53 49.5/57 (old table, same draft head: 64.5 53.1
+  43.9 50.7 67.4 46.4 47.6; whole head and old table: 54.6 44.8 40.9 42.7
+  55.6 41.3 42.7); adaptive 3 63.3 52.6 43.2 50.1 68.2 48.0 48.7; adaptive
+  4 66.1 53.1 43.7 50.6 68.3 48.0 49.0. Open: on prompt 3 (acceptance
+  ~45 %) fixed 2 (46.7) beats every adaptive width (43.2-43.9); the
+  confidence thresholds are still Flash-Next's (TEMPORARY(unmeasured) in
+  mtp_cycle.hpp).
 
 ## Mistral 5 Nano MTP serving and first-request TTFT (2026-12-19)
 

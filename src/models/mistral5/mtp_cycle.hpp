@@ -49,39 +49,40 @@ namespace spec = core::speculative;
 // Cycle costs (ms) by width (the anchor and width - 1 drafts) at context
 // 0, 4096 and 32768: median whole cycles (drafts, verification pass, host
 // selection) of greedy serving with --draft-policy fixed --draft-tokens
-// 1..7 on gfx1151, width 1 the AR decode step (KNOWHOW 2026-12-19). Each
-// draft adds ~8 ms: one MTP pass with the Q8_0 head and one verification
-// row. Rows at 4096 were measured near 3.4k positions, at 32768
+// 1..7 on gfx1151, width 1 the AR decode step (KNOWHOW "MTP draft
+// vocabulary", 2026-12-19). Each draft adds ~4.5-5 ms: one MTP pass with
+// the 32768-row draft head and one verification row (mostly its routed
+// experts). Rows at 4096 were measured near 3.4k positions, at 32768
 // extrapolated from 3.4k and 25k. The sessions run their cycles one at a
 // time, so every cohort prices as C1.
 inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     {
-        {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
-        {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
-        {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
-        {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
-        {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
+        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
     },
     {
-        {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
-        {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
-        {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
-        {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
-        {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
+        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
     },
     {
-        {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
-        {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
-        {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
-        {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
-        {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
+        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
+        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
+        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
+        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
+        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
     },
 };
-/// Every draft reads the whole head (no subset head): the same costs.
+/// Greedy and sampled drafts read the same draft head: the same costs.
 inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
-    {27.9F, 36.5F, 44.8F, 52.3F, 60.2F, 67.8F, 75.6F, 83.4F},
-    {28.7F, 37.4F, 46.2F, 53.8F, 60.6F, 68.3F, 76.4F, 84.3F},
-    {30.2F, 39.2F, 48.0F, 56.2F, 62.9F, 70.6F, 78.7F, 86.5F},
+    {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+    {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+    {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
 };
 inline constexpr spec::MtpCostTable kMtpCosts{
     kMtpCycleMilliseconds, kMtpSampledSubsetMilliseconds, 1U << 20};
