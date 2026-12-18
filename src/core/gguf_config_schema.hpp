@@ -114,7 +114,7 @@ public:
     if (!Has(field))
       return;
     const auto flags = Array(field);
-    if (!layout.interval || flags.size() != total)
+    if (flags.size() != total)
       throw std::runtime_error(Key(field) + " has invalid length");
     for (std::size_t i = 0; i < flags.size(); ++i)
       if (flags[i] != layout.Recurrent(i))

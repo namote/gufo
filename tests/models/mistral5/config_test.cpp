@@ -1,11 +1,14 @@
 #include "src/models/mistral5/config.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <vector>
 
+#include "src/families/decoder/trunk_plan.hpp"
 #include "tests/models/mistral5/fixture.hpp"
 
 namespace m5 = gufo::models::mistral5;
+namespace decoder = gufo::families::decoder;
 using gufo::json::Value;
 
 namespace {
@@ -58,20 +61,24 @@ void ReleasedConfig() {
   // DEFINITION.md section a.
   Check(c.blocks.size() == 40, "40 blocks");
   using V = std::vector<std::uint32_t>;
+  Check(BlocksWhere(c, [](const auto& b) { return !b.kind.mixer.recurrent; }) ==
+            V{3, 7, 12, 17, 22, 27, 32, 36},
+        "attention blocks");
   Check(BlocksWhere(c,
                     [](const auto& b) {
-                      return b.mixer == m5::Mixer::kAttention;
-                    }) == V{3, 7, 12, 17, 22, 27, 32, 36},
-        "attention blocks");
-  Check(BlocksWhere(c, [](const auto& b) { return b.ffn == m5::Ffn::kNone; }) ==
-            V{2, 6, 11, 16, 21, 26, 31, 35},
+                      return b.kind.feed == decoder::FeedForward::None;
+                    }) == V{2, 6, 11, 16, 21, 26, 31, 35},
         "blocks without FFN");
-  Check(
-      BlocksWhere(c, [](const auto& b) { return b.ffn == m5::Ffn::kDense; }) ==
-          V{0, 1, 38, 39},
-      "dense FFN blocks");
-  Check(BlocksWhere(c, [](const auto& b) { return b.ffn == m5::Ffn::kMoe; })
-                .size() == 28,
+  Check(BlocksWhere(c,
+                    [](const auto& b) {
+                      return b.kind.feed == decoder::FeedForward::Dense;
+                    }) == V{0, 1, 38, 39},
+        "dense FFN blocks");
+  Check(BlocksWhere(
+            c,
+            [](const auto& b) {
+              return b.kind.feed == decoder::FeedForward::Experts;
+            }).size() == 28,
         "28 MoE blocks");
   // Sublayers: dense FFNs at 1, 3, 69, 71; MoE at the mixer's index.
   Check(c.blocks[0].mixer_layer == 0 && c.blocks[0].ffn_layer == 1 &&
@@ -79,9 +86,68 @@ void ReleasedConfig() {
             c.blocks[39].mixer_layer == 70 && c.blocks[39].ffn_layer == 71,
         "dense FFN sublayers");
   Check(c.blocks[2].mixer_layer == 4 && c.blocks[3].mixer_layer == 5 &&
-            c.blocks[3].ffn == m5::Ffn::kMoe && c.blocks[3].ffn_layer == 5 &&
-            c.blocks[4].mixer_layer == 7 && c.blocks[4].ffn_layer == 7,
+            c.blocks[3].kind.feed == decoder::FeedForward::Experts &&
+            c.blocks[3].ffn_layer == 5 && c.blocks[4].mixer_layer == 7 &&
+            c.blocks[4].ffn_layer == 7,
         "MoE tensors at the mixer sublayer");
+}
+
+// The shared decoder definition carries the irregular block list: 32 GDP and
+// 8 attention mixers, 28 expert, 4 dense and 8 absent feed-forward blocks,
+// all over the wide residual. The trunk lowers exactly the 72 sublayers.
+void DecoderPlan() {
+  const auto c = m5::Config::Parse(Fixture());
+  const auto d = c.Decoder();
+  Check(d.residual == decoder::Residual::Wide && d.Count() == 40 &&
+            d.AttentionBefore(40) == 8 && d.RecurrentBefore(40) == 32 &&
+            d.AttentionBefore(12) == 2 && d.RecurrentBefore(12) == 10 &&
+            d.StateLayers(false) ==
+                std::vector<unsigned>{3, 7, 12, 17, 22, 27, 32, 36},
+        "decoder layer kinds");
+  const auto plan = decoder::TrunkPlan(d);
+  const auto& launches = plan.graph.launches;
+  Check(plan.boundaries.size() == 40 && launches.size() == c.sublayers,
+        "one launch per sublayer");
+  const decoder::Buffer shortcut{"shortcut input"};
+  const auto has = [](const auto& slots, const decoder::Buffer& slot) {
+    return std::ranges::find(slots, slot) != slots.end();
+  };
+  for (unsigned b = 0; b < 40; ++b) {
+    const auto& block = c.blocks[b];
+    const auto layer = d.At(b);
+    const auto first = plan.boundaries[b];
+    const auto end = b + 1 < 40 ? plan.boundaries[b + 1] : launches.size();
+    const bool feed = block.kind.feed != decoder::FeedForward::None;
+    const bool experts = block.kind.feed == decoder::FeedForward::Experts;
+    const auto& mixer = launches[first];
+    Check(layer.ordinal == b &&
+              layer.mixer.recurrent == block.kind.mixer.recurrent &&
+              layer.feed.operation == block.kind.feed &&
+              layer.feed.residual == decoder::Residual::Wide &&
+              end - first == 1 + feed && mixer.layer == b &&
+              mixer.kernel ==
+                  (block.kind.mixer.recurrent ? "recurrent" : "attention") &&
+              has(mixer.writes, shortcut) == experts,
+          "block " + std::to_string(b) + " mixer");
+    if (feed)
+      Check(launches[first + 1].kernel == "feed forward" &&
+                launches[first + 1].layer == b &&
+                has(launches[first + 1].reads, shortcut) == experts,
+            "block " + std::to_string(b) + " feed-forward");
+  }
+  // Every slot is written before it is read, in the format its reader takes.
+  const gufo::core::plan::Kernel run =
+      [](void*, const gufo::core::plan::BoundLaunch&) { return true; };
+  Check(gufo::core::plan::BuildPlan(
+            plan.graph,
+            {{"recurrent", run}, {"attention", run}, {"feed forward", run}})
+                .size() == launches.size(),
+        "wide trunk binds");
+  try {
+    (void)decoder::TrunkPlan<decoder::FeedOutput::Deferred>(d);
+    Check(false, "deferred expert output needs hyper-connection lanes");
+  } catch (const std::invalid_argument&) {
+  }
 }
 
 template<class Edit>
@@ -170,6 +236,7 @@ void Rejections() {
 int main() {
   try {
     ReleasedConfig();
+    DecoderPlan();
     Rejections();
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << "\n";

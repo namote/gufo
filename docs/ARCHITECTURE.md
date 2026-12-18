@@ -237,9 +237,18 @@ The host fragments in `src/families/decoder/` assemble projections and
 their add-terms, Q/K normalization and RoPE, KV attention tiles, recurrent
 state updates, dense and expert MLPs, and residual or HC combines. Execution
 binds rows using separate query, KV, gate and expert-assignment strides.
-The decoder definition derives the layer order and the attention and
-recurrent plane indices from the loaded config. Each visit lowers its mixer and feed-forward block
-in order. The normalized sublayer binds normalization, the block operation
+The decoder definition is a per-layer kind list built from the loaded
+config: each layer names its mixer (recurrent or attention) and its
+feed-forward block (none, dense or experts), and the definition names one
+residual kind (add, hyper-connection or wide streams) as run-time data. The
+attention and recurrent plane indices are counts over that list. Qwen
+configs build it with the interval rule (layer i is attention iff
+i % interval == interval - 1); an irregular pattern such as Mistral 5's 32:8
+GDP:MQA blocks, eight of them without a feed-forward block, is not an
+interval, so the list and not a rule is the definition. Each visit lowers its
+mixer and, when present, its feed-forward block in order. A wide residual's
+expert block reads the streams from before its mixer, so that mixer
+publishes the shortcut row to it. The normalized sublayer binds normalization, the block operation
 and its residual combine in sequence. A pass can bind fused kernels at
 those boundaries. The qwen4exp indexer selects attention blocks.
 A single workspace cursor sizes and binds row operands, including overlaid

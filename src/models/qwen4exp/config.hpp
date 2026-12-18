@@ -86,10 +86,11 @@ struct Config {
   // Speculative MTP block (`nextn`), present in the draft sidecar only.
   std::uint32_t nextn_layers{0};
 
-  [[nodiscard]] constexpr auto Decoder() const noexcept {
+  [[nodiscard]] constexpr auto Decoder() const {
     using namespace families::decoder;
-    return Definition<Residual::HyperConnection, Block::Experts>{
-        {num_layers, full_attention_interval}};
+    return Definition{Residual::HyperConnection,
+                      IntervalLayers(num_layers, full_attention_interval,
+                                     FeedForward::Experts)};
   }
 
   [[nodiscard]] std::uint32_t GenerationVocabSize() const noexcept {
@@ -123,7 +124,7 @@ struct Config {
   }
 
   /// Linear (GatedDeltaNet) layers: all but every full_attention_interval-th.
-  [[nodiscard]] std::uint32_t LinearLayerCount() const noexcept {
+  [[nodiscard]] std::uint32_t LinearLayerCount() const {
     return Decoder().RecurrentBefore(num_layers);
   }
   [[nodiscard]] std::size_t StateElements() const noexcept {
@@ -136,7 +137,7 @@ struct Config {
   [[nodiscard]] std::size_t ConvHistoryElements() const noexcept {
     return std::size_t{ssm_conv_kernel - 1} * SsmConvChannels();
   }
-  [[nodiscard]] bool IsLinearLayer(std::uint32_t layer) const noexcept {
+  [[nodiscard]] bool IsLinearLayer(std::uint32_t layer) const {
     return Decoder().Recurrent(layer);
   }
   [[nodiscard]] bool IsPleLayer(std::uint32_t layer) const noexcept {

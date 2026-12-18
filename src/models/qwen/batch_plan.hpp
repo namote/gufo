@@ -202,7 +202,7 @@ inline auto LayerPlan(unsigned index, const QwenLayerWeights& l,
                          direction("AttentionDirection", Writer));
         });
   };
-  const auto feed = [&](DenseResidual) {
+  const auto feed = [&](Feed) {
     Normalized(
         [&] {
           add(l.rotation.ffn_in ? "FfnNormRotated" : "FfnNorm", {Hidden},

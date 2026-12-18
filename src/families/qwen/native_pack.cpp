@@ -217,10 +217,11 @@ std::vector<std::uint64_t> NativePackMetadata::Decoder(std::string prefix,
   const auto layers = text.UInt(num_hidden_layers);
   if (types.size() != layers)
     throw std::runtime_error("invalid native layer types");
-  const families::decoder::HybridLayers layout{
-      layers, text.UInt(full_attention_interval)};
-  if (!layout.interval)
+  const auto interval = text.UInt(full_attention_interval);
+  if (!interval)
     throw std::runtime_error("invalid native full_attention_interval");
+  const auto layout = families::decoder::IntervalLayers(
+      layers, interval, families::decoder::FeedForward::Dense);
   std::vector<std::uint64_t> full;
   for (const auto& type : types) {
     const bool attention = type.require_string() == "full_attention";

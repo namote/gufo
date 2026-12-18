@@ -7,20 +7,21 @@
 #include <vector>
 
 #include "src/core/json.hpp"
+#include "src/families/decoder/definition.hpp"
 
 namespace gufo::models::mistral5 {
 
-enum class Mixer : std::uint8_t { kGdp, kAttention };
-enum class Ffn : std::uint8_t { kNone, kDense, kMoe };
+using families::decoder::FeedForward;
 
-/// One mixer and the FFN that follows it. `layers.N` in the checkpoint is a
-/// sublayer index: the mixer's tensors sit at `mixer_layer`; a dense FFN at
-/// its own sublayer; a MoE FFN at the mixer's sublayer (its own is empty).
+/// One mixer and the FFN that follows it: a recurrent mixer is GDP, the other
+/// sparse MQA; experts are the latent shortcut MoE. `layers.N` in the
+/// checkpoint is a sublayer index: the mixer's tensors sit at `mixer_layer`;
+/// a dense FFN at its own sublayer; a MoE FFN at the mixer's sublayer (its own
+/// is empty).
 struct Block {
-  Mixer mixer{Mixer::kGdp};
-  Ffn ffn{Ffn::kNone};
+  families::decoder::LayerKind kind{{true}, FeedForward::None};
   std::uint32_t mixer_layer{};
-  std::uint32_t ffn_layer{};  ///< Meaningless for Ffn::kNone.
+  std::uint32_t ffn_layer{};  ///< Meaningless without a feed-forward block.
 };
 
 /// Sparse MQA token selection (`dsa`). Each attention sublayer computes its
@@ -125,6 +126,9 @@ struct Config {
   std::optional<Vision> vision;
 
   static Config Parse(const json::Value& params);
+
+  /// The blocks in order over the wide residual streams.
+  [[nodiscard]] families::decoder::Definition Decoder() const;
 };
 
 /// The blocks of a hybrid_layer_pattern: M (GDP) or * (attention) mixers,

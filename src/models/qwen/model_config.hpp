@@ -43,10 +43,11 @@ struct ModelConfig {
   float rope_scale{1.0F};
   bool is_text_only{true};
 
-  [[nodiscard]] constexpr auto Decoder() const noexcept {
+  [[nodiscard]] constexpr auto Decoder() const {
     using namespace families::decoder;
-    return Definition<Residual::Add, Block::Dense>{
-        {num_layers, full_attention_interval}};
+    return Definition{Residual::Add,
+                      IntervalLayers(num_layers, full_attention_interval,
+                                     FeedForward::Dense)};
   }
 
   [[nodiscard]] constexpr std::uint32_t GenerationVocabSize() const noexcept {
@@ -57,18 +58,17 @@ struct ModelConfig {
     return num_attention_heads * head_dim;
   }
 
-  [[nodiscard]] constexpr std::uint32_t FullAttentionLayerCount()
-      const noexcept {
+  [[nodiscard]] constexpr std::uint32_t FullAttentionLayerCount() const {
     return Decoder().AttentionBefore(num_layers);
   }
 
-  [[nodiscard]] constexpr std::uint32_t SsmLayerCount() const noexcept {
+  [[nodiscard]] constexpr std::uint32_t SsmLayerCount() const {
     return num_layers - FullAttentionLayerCount();
   }
 
   /// Dense state index for a recurrent transformer layer.
   [[nodiscard]] constexpr std::uint32_t SsmLayerIndex(
-      std::uint32_t layer) const noexcept {
+      std::uint32_t layer) const {
     return Decoder().RecurrentBefore(layer);
   }
 

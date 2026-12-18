@@ -27,16 +27,16 @@ public:
       At(Scope::kBlock, b, "layers." + std::to_string(block.mixer_layer) + ".");
       Vector(Tensor::kMixerNorm, "attention_norm", dim);
       Connection(false, "attention_connection");
-      if (block.mixer == Mixer::kGdp)
+      if (block.kind.mixer.recurrent)
         Gdp();
       else
         Attention(c.attention);
-      if (block.ffn == Ffn::kNone)
+      if (block.kind.feed == FeedForward::None)
         continue;
       At(Scope::kBlock, b, "layers." + std::to_string(block.ffn_layer) + ".");
       Vector(Tensor::kFfnNorm, "ffn_norm", dim);
       Connection(true, "ffn_connection");
-      if (block.ffn == Ffn::kDense) {
+      if (block.kind.feed == FeedForward::Dense) {
         Matrix(Tensor::kDenseUp, "ffn.ffn.w1", c.dense_hidden, dim, Ffn8());
         Matrix(Tensor::kDenseDown, "ffn.ffn.w2", dim, c.dense_hidden, Ffn8());
       } else {

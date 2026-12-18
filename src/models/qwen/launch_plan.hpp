@@ -17,8 +17,8 @@ inline constexpr auto text_matrices =
                    &QwenLayerWeights::ssm_out, &QwenLayerWeights::ffn_gate,
                    &QwenLayerWeights::ffn_up, &QwenLayerWeights::ffn_down});
 
-inline core::plan::LaunchList ReplayList(families::decoder::HybridLayers layers,
-                                         bool staged) {
+inline core::plan::LaunchList ReplayList(
+    const families::decoder::LayerKinds& layers, bool staged) {
   using namespace core::plan;
   LaunchList list;
   for (const unsigned i : layers.StateLayers(true)) {

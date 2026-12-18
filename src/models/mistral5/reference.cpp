@@ -226,16 +226,16 @@ std::unique_ptr<ReferenceWeights> ReferenceWeights::Open(
     const auto& block = c.blocks[b];
     BlockWeights bw;
     bw.mixer = bind.Connect(b, false);
-    if (block.mixer == Mixer::kGdp)
+    if (block.kind.mixer.recurrent)
       bw.gdp = bind.Gdp(b);
     else
       bw.attention = bind.Attention(Scope::kBlock, b);
-    if (block.ffn != Ffn::kNone)
+    if (block.kind.feed != FeedForward::None)
       bw.ffn = bind.Connect(b, true);
-    if (block.ffn == Ffn::kDense) {
+    if (block.kind.feed == FeedForward::Dense) {
       bw.dense_up = bind.Matrix(Scope::kBlock, b, Tensor::kDenseUp);
       bw.dense_down = bind.Matrix(Scope::kBlock, b, Tensor::kDenseDown);
-    } else if (block.ffn == Ffn::kMoe) {
+    } else if (block.kind.feed == FeedForward::Experts) {
       bw.shortcut_read = bind.Floats(Scope::kBlock, b, Tensor::kShortcutRead);
       bw.moe = bind.Moe(Scope::kBlock, b, c.moe.experts);
     }
@@ -274,7 +274,7 @@ void Reference::Reset() {
   gdp_.assign(c_.blocks.size(), {});
   attention_.assign(c_.blocks.size(), {});
   for (std::size_t b = 0; b < c_.blocks.size(); ++b) {
-    if (c_.blocks[b].mixer != Mixer::kGdp)
+    if (!c_.blocks[b].kind.mixer.recurrent)
       continue;
     gdp_[b].history.assign((g.conv_kernel - 1) * channels, 0.0F);
     gdp_[b].state.assign(std::size_t{g.heads} * g.v_head_dim * g.qk_head_dim,
@@ -509,17 +509,17 @@ void Reference::Step(std::int32_t token, std::span<float> logits) {
     const auto& block = c_.blocks[b];
     const auto& bw = w_.blocks[b];
     Read(bw.mixer.read, bw.mixer.norm, x);
-    if (block.ffn == Ffn::kMoe)
+    if (block.kind.feed == FeedForward::Experts)
       Read(bw.shortcut_read, bw.moe.shortcut_norm, xs);
-    if (block.mixer == Mixer::kGdp)
+    if (block.kind.mixer.recurrent)
       Gdp(bw.gdp, gdp_[b], x, u);
     else
       Attention(bw.attention, c_.attention.indexer, attention_[b], x, u);
     Write(bw.mixer, u);
-    if (block.ffn == Ffn::kNone)
+    if (block.kind.feed == FeedForward::None)
       continue;
     Read(bw.ffn.read, bw.ffn.norm, xf);
-    if (block.ffn == Ffn::kDense) {
+    if (block.kind.feed == FeedForward::Dense) {
       Mlp(bw.dense_up, bw.dense_down, xf, u2);
     } else {
       Routed(bw.moe, xs, u2);

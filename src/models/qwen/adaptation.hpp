@@ -23,8 +23,8 @@ namespace gufo::models::qwen {
 
 /// Whether layer `layer` of `config` is a full-attention layer (else Gated
 /// DeltaNet), as the weight loader decides.
-[[nodiscard]] constexpr bool IsFullAttentionLayer(
-    const ModelConfig& config, std::uint32_t layer) noexcept {
+[[nodiscard]] constexpr bool IsFullAttentionLayer(const ModelConfig& config,
+                                                  std::uint32_t layer) {
   return config.Decoder().FullAttention(layer);
 }
 

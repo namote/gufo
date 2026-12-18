@@ -352,14 +352,30 @@ void CheckRaggedPrefixes() {
 
 void CheckTrunkProgram() {
   using namespace gufo::families::decoder;
-  Definition<Residual::Add, Block::Dense> decoder{{6, 2}};
+  // The interval rule: layer i is attention iff i % interval == interval - 1.
+  for (unsigned interval : {0U, 1U, 4U}) {
+    const auto kinds = IntervalLayers(9, interval, FeedForward::Experts);
+    for (unsigned i = 0; i < 10; ++i) {
+      const bool attention = i < 9 && interval && i % interval == interval - 1;
+      const unsigned before = interval ? std::min(i, 9U) / interval : 0;
+      if (kinds.FullAttention(i) != attention ||
+          kinds.Recurrent(i) != (i < 9 && !attention) ||
+          kinds.AttentionBefore(i) != before ||
+          kinds.RecurrentBefore(i) != std::min(i, 9U) - before ||
+          (i < 9 && kinds.kinds[i].feed != FeedForward::Experts))
+        throw std::runtime_error("interval layer kinds changed");
+    }
+  }
+  const Definition decoder{Residual::Add,
+                           IntervalLayers(6, 2, FeedForward::Dense)};
   auto graph = TrunkPlan(decoder);
   graph.input_visit = 3;
   const Buffer residual{"residual"};
   if (graph.graph.launches.front().writes.front() != residual ||
       graph.graph.launches[1].reads.back() != residual)
     throw std::runtime_error("dense residual dependency lost");
-  Definition<Residual::HyperConnection, Block::Experts> hc{{2, 2}};
+  const Definition hc{Residual::HyperConnection,
+                      IntervalLayers(2, 2, FeedForward::Experts)};
   const auto score = TrunkPlan<FeedOutput::Deferred>(hc);
   const Buffer pending{"expert output"};
   if (score.graph.launches[1].writes != std::vector{pending} ||
@@ -408,7 +424,8 @@ void CheckTrunkProgram() {
 // recurrent regions first, and a prefix commit submits each family once.
 void CheckPrefixState() {
   using namespace gufo::families::decoder;
-  Definition<Residual::Add, Block::Dense> decoder{{4, 2}};
+  const Definition decoder{Residual::Add,
+                           IntervalLayers(4, 2, FeedForward::Dense)};
   struct Frame {
     std::vector<unsigned> visited;
     unsigned boundary{};

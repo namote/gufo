@@ -54,7 +54,7 @@ void ReadSharing(const json::Value& value, const std::vector<Block>& blocks,
          " sublayers, the pattern has " + std::to_string(sublayers));
   std::vector<bool> attention(sublayers);
   for (const auto& block : blocks)
-    attention[block.mixer_layer] = block.mixer == Mixer::kAttention;
+    attention[block.mixer_layer] = !block.kind.mixer.recurrent;
   for (std::uint32_t i = 0; i < sublayers; ++i) {
     const auto mode = modes[i];
     const auto where = " at sublayer " + std::to_string(i);
@@ -198,24 +198,30 @@ std::vector<Block> ParsePattern(std::string_view pattern) {
   for (std::uint32_t i = 0; i < pattern.size(); ++i) {
     const char c = pattern[i];
     if (c == 'M' || c == '*') {
-      blocks.push_back(
-          {c == 'M' ? Mixer::kGdp : Mixer::kAttention, Ffn::kNone, i, i});
+      blocks.push_back({{{c == 'M'}, FeedForward::None}, i, i});
       continue;
     }
     if (c != 'E' && c != '-')
       Fail(std::string("hybrid_layer_pattern has unknown sublayer '") + c +
            "'");
-    if (blocks.empty() || blocks.back().ffn != Ffn::kNone ||
+    if (blocks.empty() || blocks.back().kind.feed != FeedForward::None ||
         blocks.back().mixer_layer + 1 != i)
       Fail("hybrid_layer_pattern has an FFN without a preceding mixer at " +
            std::to_string(i));
     auto& block = blocks.back();
-    block.ffn = c == 'E' ? Ffn::kMoe : Ffn::kDense;
+    block.kind.feed = c == 'E' ? FeedForward::Experts : FeedForward::Dense;
     block.ffn_layer = c == 'E' ? block.mixer_layer : i;
   }
   if (blocks.empty())
     Fail("hybrid_layer_pattern is empty");
   return blocks;
+}
+
+families::decoder::Definition Config::Decoder() const {
+  families::decoder::LayerKinds kinds;
+  for (const auto& block : blocks)
+    kinds.kinds.push_back(block.kind);
+  return {families::decoder::Residual::Wide, std::move(kinds)};
 }
 
 Config Config::Parse(const json::Value& params) {

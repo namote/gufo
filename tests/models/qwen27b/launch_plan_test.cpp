@@ -429,7 +429,8 @@ int main() {
   CheckSizeFromMetadata();
   constexpr auto replay_names = std::to_array<std::string_view>(
       {"StageRows", "StagedRecurrence", "Recurrence"});
-  constexpr families::decoder::HybridLayers layers{3, 2};
+  const auto layers = families::decoder::IntervalLayers(
+      3, 2, families::decoder::FeedForward::Dense);
   for (bool staged : {false, true}) {
     const auto program = BuildPlan(ReplayList(layers, staged),
                                    test::KernelTableFor(replay_names));

@@ -267,8 +267,9 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
 /// loops): every linear layer's convolution and recurrent state, then the
 /// PLE history. Their size does not depend on the position.
 std::uint64_t SnapshotStateEnd(const SnapshotHeader& h) {
-  const families::decoder::HybridLayers layers{h.num_layers,
-                                               h.full_attention_interval};
+  const auto layers = families::decoder::IntervalLayers(
+      h.num_layers, h.full_attention_interval,
+      families::decoder::FeedForward::Experts);
   const auto linear = layers.RecurrentBefore(h.num_layers);
   return sizeof(SnapshotHeader) +
          linear *
