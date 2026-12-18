@@ -1,1 +1,2 @@
-# The package registers no text entry: it has no executor to load.
+gufo_model(text gufo_mistral5 text_entry.hpp
+  gufo::server::mistral5_factory::entry)
