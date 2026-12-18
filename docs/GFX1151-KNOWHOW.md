@@ -30,6 +30,63 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## GDN prefill routes by measurement; Qwen check of the Mistral 5 shared changes (2026-12-19)
+
+Combined pass on `feat/mistral5`. Production baseline: the branch base
+818b3b52a; HEAD c9bb4d9ab (all shared changes: chunked WY GDN prefill and
+its LDS rewrite, n-step GdnHeads, selected WMMA kRatio, MTP chain in
+core/speculative, prefetch/embedding resolvers in core, per-call
+`Config::Decoder()`, RouterRule); candidate = HEAD + this change. Pinned
+rocm 10.1 container, host preflight OK before each window, personal server
+stopped. Models: q4 Qwen4-35B-A3B UD-Q4_K_XL, fng Flash-Next UD-Q4_K_XL,
+c03 Flash-Next EXL3 (q8-calibrated HC), all k8v8. Bench: `gufo bench -p
+2048,8192 -n 128`, base/arm/arm/base. Served (`--sessions 4 --context
+65536`, greedy): pf = prompt tok/s of one ~2.5k-token prompt alone (pf1),
+four at once (pf4, aggregate) and one ~11k prompt (pf8k); dc = decode tok/s
+of 256-token replies, one client (dc1) or the sum of four (dc4), AR and
+MTP (7 drafts). Quality: top-20 logprobs of the first 8 greedy tokens after
+seven long prompts (2.2k-8.4k tokens), approximate KL against base;
+MTP == AR over ten greedy chat prompts (tool-call ids excluded). Scripts
+and raw results: `build/m5/qwen/` (`scripts/`, `out/p1`, `out/p2`,
+`out/w3q`).
+
+- **HEAD regressed Qwen prefill by 11-15 % (fixed).** HEAD against base:
+  q4 pp2048 3499 -> 3001, pp8192 3437 -> 2944; fng 1819 -> 1591, 1871 ->
+  1635; c03 1491 -> 1322, 1559 -> 1375 tok/s; served pf1/pf4/pf8k q4 2875 /
+  2585 / 3116 -> 2529 / 2309 / 2702, fng 1613 / 1353 / 1727 -> 1403 / 1218 /
+  1513, c03 1286 / 1171 / 1412 -> 1157 / 1084 / 1260. Approximate KL after
+  the long prompts: q4 mean 0.0125 (max 0.065), fng 0.0029, c03 0.0012, from
+  the F16 chunk operands. Cause: the chunks preempted the F32 row-split
+  tile for Qwen's square one-step heads.
+- **Chunks against the row-split tile, Qwen shapes (measured).** Experiment
+  binary forcing each route, `gufo bench -p 64..8192 -n 0 -r 3`, mean of two
+  runs each, row-split / chunks tok/s: q4 pp64 749 / 723, pp128 1315 / 1250,
+  pp256 1959 / 1833, pp512 2677 / 2417, pp1024 3215 / 2792, pp2048 3474 /
+  2985, pp8192 3419 / 2923 (-3.4 .. -14.5 %); fng -2.1 .. -12.5 %; c03 -3.1
+  .. -11.8 %. The chunks never win there: `RowSplitDeltaShape` heads always
+  take the row-split tile (`ChunkedDeltaRoute` excludes them).
+- **Chunks against the token-serial kernel, NemoChonk shapes (measured).**
+  `mistral5_device_probe --tokens-file long2048.txt --rows R --last-logits`,
+  ms per pass (first pass dropped), serial / chunks, two runs each: 22 rows
+  75.4 / 76.5, 32 82.3 / 83.1, 43 89.7 / 90.9, 64 100.9 / 102.2, 128 146.5 /
+  145.9 (tie), 192 190.5 / 186.5, 256 223.8 / 217.0, 512 396.6 / 372.9. The
+  earlier entry's per-kernel crossover (chunks winning from 64 rows) does not
+  hold for the whole pass. `ChunkedDeltaRoute` now starts at six chunks of
+  sub-steps (384, 128 rows of three steps) instead of the TEMPORARY two;
+  2048-row passes are unchanged.
+- **Candidate against base:** q4 pp2048 3478 / 3483, pp8192 3411 / 3419,
+  tg128 58.68 / 58.80; fng 1816 / 1812, 1878 / 1879, 31.22 / 31.18; c03 1490
+  / 1489, 1559 / 1558, 33.40 / 33.68 tok/s; served pf/dc within 1 % except
+  c03 AR dc1 34.0 -> 33.7. Long-prompt logprobs equal to base (KL 0.0000
+  on all three). MTP == AR 10/10 on every model and build.
+- **Decode (HEAD = candidate here):** q4 and fng AR and MTP equal within
+  noise. MTP dc4 (four clients) varies with the accepted drafts, which
+  differ run to run in batched greedy MTP (q4 base 391 / 369 accepted ->
+  167.9 / 162.5 tok/s, candidate 358 / 350 -> 161.6 / 162.6), so its
+  -1.5 % is not a cost signal. c03 AR decode is 0.3-1.1 % slower on HEAD
+  (bench 33.68 -> 33.40, served 34.0 -> 33.7): accepted as a small loss
+  beside the Mistral 5 bring-up it belongs to; see the trace below.
+
 ## MTP draft vocabulary; Mistral 5 Nano draft and verification profile (2026-12-19)
 
 Serving, pinned rocm 10.1 container, `-c 32768 -j 1`, greedy, the prompt
@@ -304,6 +361,8 @@ Normalize 1.5 ms (131 launches); Prefetch 1.2 ms; ~950 launches/token.
   29.91, bits equal. Not kept.
 
 ## Chunked GDN/GDP prefill, not yet measured (2026-12-18)
+
+Measured and routed on 2026-12-19: see "GDN prefill routes by measurement".
 
 `recurrent/delta_chunks.hip` (`LaunchGdnChunks`) is the reopened fused GDN
 prefill (U4-1 above), our own design: Gated DeltaNet over a pass's

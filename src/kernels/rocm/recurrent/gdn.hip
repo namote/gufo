@@ -1066,16 +1066,15 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   void* const out_q8_1_rows =
       out_q8 == nullptr && out_half == nullptr ? out_q8_1 : nullptr;
-  // A long prefill pass without records runs in chunks (LaunchGdnChunks);
-  // shorter ones keep the row-split tile (whole square heads of one step)
-  // or the token-serial kernel.
-  const bool chunked = row_split && !chained && !chain.store &&
-                       state_snapshots.At(0) == nullptr &&
-                       ChunkedDeltaShape(heads.keys, values) &&
-                       ChunkedDeltaRows(n_tokens * steps);
+  // A prefill pass without records takes the row-split tile for whole
+  // square one-step heads, the chunks (LaunchGdnChunks) for other heads
+  // once long enough (ChunkedDeltaRoute), otherwise the token-serial kernel.
+  const bool chunked =
+      row_split && !chained && !chain.store &&
+      state_snapshots.At(0) == nullptr &&
+      ChunkedDeltaRoute(heads.keys, values, steps, n_tokens * steps);
   const bool prefill_route =
-      !chunked && row_split && ResidentDeltaShape(heads.keys, values) &&
-      steps == 1 &&
+      row_split && RowSplitDeltaShape(heads.keys, values, steps) &&
       state_snapshots.At(0) == nullptr &&
       reinterpret_cast<std::uintptr_t>(conv_scratch) % alignof(float4) == 0;
   const bool rotate = out_slabs != nullptr && out_slabs->count == 1 &&

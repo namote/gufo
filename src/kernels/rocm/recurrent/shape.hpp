@@ -26,15 +26,25 @@ inline constexpr unsigned kDeltaChunkValues = 32;
 constexpr bool ChunkedDeltaShape(unsigned keys, unsigned values) {
   return keys == kDeltaHeadTile && values && values % kDeltaChunkValues == 0;
 }
-// A prefill pass of at least this many delta sub-steps takes the chunked
-// route; shorter ones keep the token-serial and row-split routes.
-// Against the token-serial kernel (NemoChonk, 24 heads, three steps) the
-// chunks win from 64 rows (95 against 115 us a layer) and lose about 18 us
-// (serial time scaled linearly) at 43 rows, the smallest pass taking them
-// (GFX1151-KNOWHOW, Mistral 5 Nano prefill). TEMPORARY(unmeasured): the
-// crossover against the row-split kernel (Qwen GDN).
-constexpr bool ChunkedDeltaRows(unsigned sub_steps) {
-  return sub_steps >= 2 * kDeltaChunk;
+// The row-split prefill tile (delta_rows.hip, GatedDeltaNet's prefill
+// route) holds whole square one-step heads in registers.
+constexpr bool RowSplitDeltaShape(unsigned keys, unsigned values,
+                                  unsigned steps) {
+  return ResidentDeltaShape(keys, values) && steps == 1;
+}
+// A prefill pass takes the chunks for heads the row-split tile cannot hold
+// once it has six chunks of delta sub-steps (tokens x steps); shorter passes
+// keep the token-serial kernel. NemoChonk (three steps), whole model, passes
+// of R rows, token-serial against chunks: 64 rows 101.0 / 102.2 ms, 128
+// rows 146.5 / 145.9 (tie), 192 rows 190.5 / 186.5, 512 rows 397 / 373.
+// The row-split tile beats the chunks at every pass length (Qwen GDN, 64 to
+// 8192 rows, 2-15 %), so they never replace it (GFX1151-KNOWHOW, "GDN
+// prefill routes by measurement", 2026-12-19).
+constexpr bool ChunkedDeltaRoute(unsigned keys, unsigned values, unsigned steps,
+                                 unsigned sub_steps) {
+  return ChunkedDeltaShape(keys, values) &&
+         !RowSplitDeltaShape(keys, values, steps) &&
+         sub_steps >= 6 * kDeltaChunk;
 }
 inline constexpr unsigned kSsmConvTaps = 4;
 // The projection convolve epilogue publishes rows in these LDS groups.

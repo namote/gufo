@@ -7,10 +7,12 @@
 //   4099 tokens from a non-zero state, weak, mixed and strong decay,
 //   checkpoints inside a chunk, at chunk ends and at the pass end, F32 and
 //   FP16 state storage; raw rows S q / sqrt(keys) and states;
-// - GatedDeltaNet's prefill route (row_split, ChunkedDeltaRows) end to end:
-//   convolution, normalization, the chunks and the gated epilogue, with a
-//   checkpoint (state and convolution history), and projection-tiled
-//   convolved rows whose tile boundaries the route convolves itself.
+// - GatedDeltaNet's prefill route (row_split) end to end: convolution,
+//   normalization, the recurrence (the chunks for NemoChonk's head,
+//   ChunkedDeltaRoute; the row-split tile for Qwen's) and the gated
+//   epilogue, with a checkpoint (state and convolution history), and
+//   projection-tiled convolved rows whose tile boundaries the route
+//   convolves itself.
 // The bound is the chunked form's with F16 operands, established on the
 // host by delta_chunk_math_test (kChunkBound there): states, worst absolute
 // error over the row RMS; raw rows S q / sqrt(keys), worst absolute error
@@ -422,8 +424,9 @@ void CheckRoute(const char* name, const Heads& h, const Gate& gate,
       gate.silu ? r::GateActivation::kSilu : r::GateActivation::kSigmoid,
       gate.gate_first ? r::GateOrder::kGateFirst : r::GateOrder::kNormFirst,
       gate.head_weights, static_cast<float>(gate.norm_eps));
-  if (!r::ChunkedDeltaRows(tokens * h.steps))
-    throw std::runtime_error(what + ": shorter than the chunked route");
+  if (r::ChunkedDeltaRoute(h.keys, h.values, h.steps, tokens * h.steps) ==
+      r::RowSplitDeltaShape(h.keys, h.values, h.steps))
+    throw std::runtime_error(what + ": not the expected prefill route");
   if (!r::GatedDeltaNet(
           d_qkv.get(), channels, d_z.get(), out_floats, d_ab.get(),
           d_conv_w.get(), d_a.get(), d_dt.get(), d_norm.get(), d_history.get(),
