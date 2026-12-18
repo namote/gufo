@@ -316,8 +316,8 @@ constexpr std::string_view kMoe[]{
     "epilogue_vec", "compact",       "half_input",  "wmma_gate",
     "wmma_down",    "epilogue_half", "latent_norm", "latent_up"};
 constexpr std::string_view kDense[]{"up", "down"};
-constexpr std::string_view kProjection[]{"pack_rows", "vec", "tile",
-                                         "tiled_gemm"};
+constexpr std::string_view kProjection[]{"pack_rows",  "vec",  "tile",
+                                         "tiled_gemm", "half", "half_gemm"};
 constexpr std::string_view kMtp[]{
     "embed",         "joined",    "project",  "attention_norm",
     "cache",         "attention", "residual", "ffn_norm",

@@ -32,6 +32,7 @@
 #include "src/kernels/rocm/recurrent/gdn.hpp"
 #include "src/kernels/rocm/residual/wide.hpp"
 #include "src/kernels/rocm/w8a8/projection_ops.hpp"
+#include "src/kernels/rocm/w8a8/shape.hpp"
 #include "src/models/mistral5/checkpoint_weights.hpp"
 #include "src/models/mistral5/runtime/plan.hpp"
 
@@ -544,8 +545,9 @@ struct Session::Impl {
   // pass scratch
   float *streams{}, *mixed{}, *shortcut{}, *mix{}, *block_out{}, *ffn_out{},
       *hidden{}, *logits{};
-  /// q8_side: the side lane's packed projection rows.
-  void *q8_rows{}, *q8_tiled{}, *q8_side{};
+  /// q8_side: the side lane's packed projection rows. staged: a prompt
+  /// projection's input in its GEMM's form, tiled Q8 (W8A8) or F16 rows.
+  void *q8_rows{}, *staged{}, *q8_side{};
   float *qkv{}, *z{}, *ab{}, *conv_scratch{}, *qn{}, *kn{}, *raw{}, *gdn_out{};
   float *q{}, *k{}, *v{}, *ctx{}, *ik{}, *xn{}, *iq{}, *iw{}, *scores{};
   std::uint32_t* mask{};
@@ -569,7 +571,8 @@ struct Session::Impl {
   Program gdp_program[2], attn_program[2][2], moe_program[2], dense_ffn;
   RoutedMoe moe_split;
   Program mixer_rest, feed_shared, feed_finish;
-  Program projection[2];
+  /// projection_half: prompt projections where hip::w8a8::Q8HalfTiles holds.
+  Program projection[2], projection_half;
   Program mtp_program[2], attn_cache;
 
   // pass state
@@ -669,21 +672,35 @@ struct Session::Impl {
       return true;
     }
     bool tile() {
-      hip::w8a8::QuantizeQ8Tiled(x, e.q8_tiled, rows, w.cols, q.stream);
+      hip::w8a8::QuantizeQ8Tiled(x, e.staged, rows, w.cols, q.stream);
       return true;
     }
     bool tiled_gemm() {
-      Require(hip::w8a8::W8A8Gemm(w.w.data(), e.q8_tiled, out, rows, w.rows,
+      Require(hip::w8a8::W8A8Gemm(w.w.data(), e.staged, out, rows, w.rows,
                                   w.cols, q.stream),
               "W8A8 projection");
+      return true;
+    }
+    bool half() {
+      hip::w8a8::NarrowHalf(x, static_cast<__half*>(e.staged),
+                            std::size_t{rows} * w.cols, q.stream);
+      return true;
+    }
+    bool half_gemm() {
+      Require(hip::w8a8::Q8HalfGemm(w.w.data(),
+                                    static_cast<const __half*>(e.staged), out,
+                                    rows, w.rows, w.cols, w.cols, q.stream),
+              "Q8_0 x F16 projection");
       return true;
     }
   };
   void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n,
                Queue q) {
     Projection p{*this, w, x, out, n, q};
-    Require(core::plan::ExecutePlan(projection[pass.prefill], &p),
-            "projection program");
+    const auto& program = pass.prefill && hip::w8a8::Q8HalfTiles(n, w.rows)
+                              ? projection_half
+                              : projection[pass.prefill];
+    Require(core::plan::ExecutePlan(program, &p), "projection program");
   }
   void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n) {
     Project(w, x, out, n, Main());
@@ -1343,7 +1360,9 @@ void Session::Impl::Build() {
       {"pack_rows", FamilyKernel<&P::pack_rows>},
       {"vec", FamilyKernel<&P::vec>},
       {"tile", FamilyKernel<&P::tile>},
-      {"tiled_gemm", FamilyKernel<&P::tiled_gemm>}};
+      {"tiled_gemm", FamilyKernel<&P::tiled_gemm>},
+      {"half", FamilyKernel<&P::half>},
+      {"half_gemm", FamilyKernel<&P::half_gemm>}};
   for (bool expert : {false, true}) {
     mixer_visit[expert] = core::plan::BuildPlan(MixerVisitList(expert), visit);
     feed_visit[expert] = core::plan::BuildPlan(FeedVisitList(expert), visit);
@@ -1363,6 +1382,9 @@ void Session::Impl::Build() {
       attn_program[prefill][sparse] = AttentionProgram(
           c, {prefill, sparse}, m.options.context, attention_kernels);
   }
+  projection_half = decoder::BuildDensePlan(
+      decoder::SelectDense(kQ8HalfProjection, DenseKey({true, false})),
+      projection_kernels);
   dense_ffn = DenseFfnProgram(dense_kernels);
   if (!mtp)
     return;
@@ -1462,7 +1484,8 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   add(q8_rows, hip::ggml::PackedRowsBytes(R, max_k));
   // The side lane runs decode and verification rows only.
   add(q8_side, hip::ggml::PackedRowsBytes(std::max(1U, verify_cap), max_k));
-  add(q8_tiled, hip::w8a8::Q8TiledBytes(R, max_k));
+  add(staged, std::max(hip::w8a8::Q8TiledBytes(R, max_k),
+                       std::size_t{R} * max_k * sizeof(__half)));
   f(qkv, R * channels);
   f(z, R * value);
   f(ab, R * g.heads * (1 + g.householder));

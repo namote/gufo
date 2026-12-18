@@ -30,6 +30,75 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## W8A8 prefill GEMM against the Q8_0 x F16 tiles (2026-12-19)
+
+Base 8ee17cc86, candidate = 290f65035 (GDN spill fix below, kernel -1.5 %
+at 2048 tokens) + this change, so the model numbers include both; pinned
+rocm 10.1 container, host preflight OK, personal server stopped,
+base/cand/cand/base. Scripts and raw results: `build/m5/kr/` (`window.sh`,
+`out/c1`, traces in `tr/`, `w8sum.py`).
+
+- **W8A8 prefill GEMM share of ceiling (measured).** Serialized trace,
+  Mistral 5 8k at 2048 rows: W8A8 kernels 1756 of 5407 ms (32.5 %); the
+  wave64 square tile on GDP q|k|v (16896x3072) alone 855 ms. q4 pp2048:
+  121 of 1334 ms (9.1 %); fng: 194 of 2501 ms (7.7 %). Standalone
+  `tools/bench/w8a8_prefill_bench.hip` (production `w8a8::Gemm`, us at 2048
+  tokens, % of 57.02 TOPS): 16896x3072 6582 (56.6 %), 12288x3072 4967
+  (54.6), 3072x12288 4934 (55.0), 4096x3072 1741 (51.9), 3072x4096 1774
+  (51.0), 3072x1536 624 (54.3), 1536x3072 650 (52), 768x3072 364 (46.6),
+  3072x768 384 (44.1), 512x3072 240 (47.0), 256x3072 132 (42.7); Qwen
+  2048x4096 1086 (55.5), 2560x6144 1955 (57.8), 2560x2560 819 (57.5),
+  640x2560 222 (53.0), 512x2048 177 (42.5). Every fixed blocked tile
+  (128x128, 128x64, 64x128, 32x128) was slower than the production choice
+  on these shapes (2-30 %). Why ~55 %: per K32 stage a 128x128 tile's wave
+  issues 32 iu8 WMMAs and ~320 VALU instructions (per output element a
+  convert, a multiply by the row x token scale and an add, for each K32
+  block), and VALU and WMMA do not overlap on one SIMD; gfx1151 runs int8
+  and F16 WMMA at the same rate, so the int8 route has no throughput to win
+  back that rescaling. Tile shape, BK, unroll or loads cannot remove it.
+- **Q8_0 x F16 tiles for wide prompt projections (kept).** The existing
+  shared tile GEMM (`gemm::LaunchQ8HalfPrefill`: F16 rows, weights decoded
+  to F16 as staged, F32 accumulation over all K) on the same shapes, us,
+  W8A8 -> F16 (F16 % of 55.34 TFLOPS): 2048 tokens 16896x3072 6583 -> 5516
+  (69.6 %), 12288x3072 4967 -> 4292, 3072x12288 4988 -> 4462, 4096x3072
+  1749 -> 1518, 3072x4096 1774 -> 1492, 3072x1536 624 -> 562, 1536x3072
+  644-656 -> 580-651, 2048x3072 861 -> 765, 3072x768 384 -> 284, 768x3072
+  363 -> 371, 512x3072 243 -> 474; Qwen 2048x4096 1086 -> 1055, 2560x6144
+  1955 -> 2066, 2560x2560 819 -> 698, 16384x2560 5678 -> 4558, 640x2560
+  222 -> 311, 512x2048 177 -> 292. 8192 tokens: 2560x6144 8254 -> 6989,
+  16384x2560 25556 -> 17800, 1536x3072 2694 -> 2236, 640x2560 873 -> 899.
+  Fewer rows: 1024 tokens all >= 1536-output shapes win or tie (3072x12288
+  2592 / 2600); 512 tokens 1536x3072 186 -> 193, 3072x4096 487 -> 496
+  (the worst losses), others win; 256 tokens win or tie; 128 tokens mixed
+  (1536x3072 89 -> 104, 2560x6144 167 -> 203); 64 tokens the 128x64 F16
+  tile loses badly (16896x3072 336 -> 1045). Shared rule
+  `w8a8::Q8HalfTiles(tokens, rows)` = at least 256 rows and 1536 outputs;
+  shared entries `w8a8::NarrowHalf` and `w8a8::Q8HalfGemm` (Qwen's
+  `DenseF16Gemm` now calls the latter: same kernel). Mistral 5 prompt
+  passes pick the `half`/`half_gemm` program where the rule holds
+  (`projection_half`, DenseGeometry half_gemm), W8A8 elsewhere; the staging
+  scratch holds either form (+0.94 x R x max_k bytes). Model, probe
+  `--last-logits`, rows 2048, tok/s base / cand: 2k 1620, 1597 / 1690,
+  1625 (+3.1 %); 8k 1516, 1516 / 1564, 1565 (+3.2 %); 16k 1468, 1501 /
+  1585, 1537 (+5.1 %). Quality: NLL long8192 0.362695 -> 0.362667;
+  last-row logits per pass base vs cand KL 0.0000, top-1 4/4 and 8/8;
+  16-row logits bit-equal (W8A8 below 256 rows; vs reference mean KL
+  0.00116, top-1 88/89). The F16 route also skips the 8-bit activation
+  quantization.
+- **Qwen (q4, fng, c03), unchanged routes:** `gufo bench -p 2048,8192 -n 1`,
+  base / cand: q4 3437, 3491 / 3430, 3487 and 3346, 3429 / 3335, 3427;
+  fng 1820, 1817 / 1822, 1821 and 1885, 1879 / 1883, 1883; c03 1494, 1493 /
+  1495, 1491 and 1564, 1562 / 1563, 1563 tok/s (equal within noise).
+  Long-prompt logprobs (seven prompts, served, greedy) base vs cand: KL
+  0.0000 on all three.
+- **Open:** Qwen keeps its own load-time rule (`route::DenseF16Shape`,
+  >= 2048 rows and <= 2560 K, TEMPORARY); by the numbers above q4
+  attention output 2048x4096 (tie) and fng 2560x6144 (-5 % at 2048, +15 % at
+  8192 tokens) would move. Folding it onto `Q8HalfTiles` needs its own
+  Qwen measurement. The narrow shapes left on W8A8 (512-768 outputs, HC
+  down 256/320 x 8192/10240 at 43-53 %) are tail-bound (64-192 workgroups
+  on 60 slots); split-K for them is untried.
+
 ## GDN chunk kernel spills removed (2026-12-19)
 
 Pinned rocm 10.1 container; scripts and raw results in `build/m5/kr/`.

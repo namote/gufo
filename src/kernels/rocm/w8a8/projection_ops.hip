@@ -1,5 +1,7 @@
 #include <stdexcept>
 
+#include "src/kernels/rocm/elementwise/rows.hpp"
+#include "src/kernels/rocm/gemm/q8_half.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/kernels/rocm/w8a8/gemm.hpp"
 #include "src/kernels/rocm/w8a8/projection_ops.hpp"
@@ -61,6 +63,21 @@ void QuantizeHalfQ8_0(const void* half, void* quantized, std::size_t count,
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
               std::size_t m, std::size_t k, hipStream_t stream) {
   return Gemm(w, x_tiled, out, batch, m, k, stream);
+}
+
+void NarrowHalf(const float* x, __half* out, std::size_t count,
+                hipStream_t stream) {
+  elementwise::Convert(x, out, count, stream);
+}
+
+bool Q8HalfGemm(const void* w, const __half* x, float* out, std::size_t batch,
+                std::size_t m, std::size_t k, std::size_t ldx,
+                hipStream_t stream) {
+  if (!m || !k || !batch || k % 32)
+    return false;
+  gemm::LaunchQ8HalfPrefill(w, x, batch, m, k, ldx,
+                            gemm::LinearOutput<float>{out, m}, stream);
+  return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace gufo::hip::w8a8

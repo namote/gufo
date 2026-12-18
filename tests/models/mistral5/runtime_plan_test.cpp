@@ -193,6 +193,12 @@ void Dense() {
     Require(Has(n, prefill ? "tiled_gemm" : "vec"),
             "Q8_0 projections: tiled GEMM for chunks, packed GEMV for rows");
   }
+  const auto half = Names(gufo::families::decoder::BuildDensePlan(
+      gufo::families::decoder::SelectDense(rt::kQ8HalfProjection,
+                                           rt::DenseKey({true, false})),
+      Table(rt::ProjectionKernels())));
+  Require(half == std::vector<std::string>{"half", "half_gemm"},
+          "wide Q8_0 prompt projections: F16 rows, Q8_0 x F16 tiles");
 }
 
 void Mtp(const m5::Config& c) {

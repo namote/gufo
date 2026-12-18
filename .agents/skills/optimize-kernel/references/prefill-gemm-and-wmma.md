@@ -16,6 +16,12 @@ and its date.
   topping out at 37-39 TF ("Flash-Next B7 prefill GEMM ceiling screen",
   2026-11-08). Warp-specialized producer/consumer GEMMs lose 12-47 % (same
   entry).
+- **Block-scaled int8 GEMMs lose to dequant-to-F16 on gfx1151**: int8 and
+  F16 WMMA run at the same rate, and a Q8_0 x Q8_1 GEMM rescales every
+  output per K32 block in VALU (about 3 VALU per element per block), which
+  the F16 tile (F32 accumulation over all K) does not pay. W8A8 stayed at
+  43-58 % of peak; the Q8_0 x F16 tiles reached 60-70 % on >= 1536-output
+  shapes ("W8A8 prefill GEMM against the Q8_0 x F16 tiles", 2026-12-19).
 - **Separate GEMM and bandwidth streams overlapped only 12-20 %** ("Hardware
   facts"). Carving WGPs off with CU masks lost 5.7 / 8.6 / 17.3 % at PP8192
   (6 / 4 / 2 WGPs) ("Flash-Next B6", 2026-11-08). Measure complete span, not

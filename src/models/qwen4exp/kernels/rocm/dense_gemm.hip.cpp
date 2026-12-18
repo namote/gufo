@@ -1,6 +1,7 @@
 #include "src/models/qwen4exp/kernels/rocm/dense_gemm.hpp"
 
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
+#include "src/kernels/rocm/w8a8/projection_ops.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels_internal.hpp"
@@ -114,9 +115,7 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
   if (input_stride != k && (batch < 1024 || !route::SsmOutF16Supported(m, k) ||
                             input_stride < k || input_stride % 8))
     return false;
-  gemm::LaunchQ8HalfPrefill(w, x, batch, m, k, input_stride,
-                            gemm::LinearOutput{out, m}, stream);
-  return hipGetLastError() == hipSuccess;
+  return hip::w8a8::Q8HalfGemm(w, x, out, batch, m, k, input_stride, stream);
 }
 
 bool HcUpF16Gemm(const void* w, const __half* x, __half* gate,

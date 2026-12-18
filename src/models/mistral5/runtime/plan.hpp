@@ -192,6 +192,10 @@ Program DenseFfnProgram(const KernelTable& kernels);
 unsigned DenseKey(PassClass pass);
 inline constexpr families::decoder::DenseGeometry kQ8Projection{
     families::decoder::DenseWeight::kQ8};
+/// Prompt-pass Q8_0 projections whose shape takes the F16 tiles (the shared
+/// rule hip::w8a8::Q8HalfTiles): F16 rows and the Q8_0 x F16 GEMM.
+inline constexpr families::decoder::DenseGeometry kQ8HalfProjection{
+    families::decoder::DenseWeight::kQ8, false, true};
 
 /// Every kernel name the programs above may bind, per program; the executor
 /// binds each and the plan tests check the programs against these sets.

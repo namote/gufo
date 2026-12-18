@@ -87,6 +87,11 @@ for t in "${targets[@]}"; do
     wave32_sources+=(src/models/qwen/hip/kernels/swiglu.hip)
     wave32_sources+=(src/models/qwen/hip/kernels/prefill_swiglu.hip src/kernels/rocm/activation/swiglu.hip)
   fi
+  if [[ "$src" -ef tools/bench/w8a8_prefill_bench.hip ]]; then
+    compile+=(-DENGINE_ENABLE_HIP=1)
+    native_sources+=(src/kernels/rocm/w8a8/wave64.hip)
+    wave32_sources+=(src/kernels/rocm/w8a8/gemm.hip)
+  fi
   if [[ "$src" -ef tools/qwen27b/prefill_deltanet_bench.hip ]]; then
     wave32_sources+=(src/kernels/rocm/recurrent/delta_rows.hip src/kernels/rocm/recurrent/epilogue.hip)
   fi
