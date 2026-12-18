@@ -549,19 +549,18 @@ struct Session::Impl {
     return hipEventRecord(side_done, side_stream) == hipSuccess &&
            hipStreamWaitEvent(stream, side_done, 0) == hipSuccess;
   }
-  /// Launches of its scope go to the side lane with the side's projection
-  /// scratch.
-  struct SideScope {
-    Impl& e;
-    explicit SideScope(Impl& impl) : e(impl) { Swap(); }
-    ~SideScope() { Swap(); }
-    SideScope(const SideScope&) = delete;
-    SideScope& operator=(const SideScope&) = delete;
-    void Swap() {
-      std::swap(e.stream, e.side_stream);
-      std::swap(e.q8_rows, e.q8_side);
-    }
+  /// Where a launch of a plan lane goes: its stream and its packed
+  /// projection rows (the side lane has its own, as it runs beside the
+  /// main one).
+  struct Queue {
+    hipStream_t stream;
+    void* q8_rows;
   };
+  Queue Main() const { return {stream, q8_rows}; }
+  Queue Of(core::plan::Lane lane) const {
+    return lane == core::plan::Lane::kSide ? Queue{side_stream, q8_side}
+                                           : Main();
+  }
 
   /// `measure` only sizes the arena (DeviceBytes): no programs, no device
   /// memory.
@@ -603,39 +602,43 @@ struct Session::Impl {
     const float* x;
     float* out;
     std::uint32_t rows;
+    Queue q;
     bool pack_rows() {
-      Check(hip::ggml::PackRows(x, e.q8_rows, rows, w.cols, e.stream),
+      Check(hip::ggml::PackRows(x, q.q8_rows, rows, w.cols, q.stream),
             "Q8_1 row packing");
       return true;
     }
     bool vec() {
       const auto run = hip::ggml::ResolvePackedProjection(
           hip::ggml::PackedOp::kProjection, GgmlType::kQ8_0, w.cols);
-      Require(run && run(w.w.data(), nullptr, e.q8_rows, out, w.rows, rows,
-                         w.cols, e.stream),
+      Require(run && run(w.w.data(), nullptr, q.q8_rows, out, w.rows, rows,
+                         w.cols, q.stream),
               "packed Q8_0 projection");
       return true;
     }
     bool tile() {
-      hip::w8a8::QuantizeQ8Tiled(x, e.q8_tiled, rows, w.cols, e.stream);
+      hip::w8a8::QuantizeQ8Tiled(x, e.q8_tiled, rows, w.cols, q.stream);
       return true;
     }
     bool tiled_gemm() {
       Require(hip::w8a8::W8A8Gemm(w.w.data(), e.q8_tiled, out, rows, w.rows,
-                                  w.cols, e.stream),
+                                  w.cols, q.stream),
               "W8A8 projection");
       return true;
     }
   };
-  void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n) {
-    Projection p{*this, w, x, out, n};
+  void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n,
+               Queue q) {
+    Projection p{*this, w, x, out, n, q};
     Require(core::plan::ExecutePlan(projection[pass.prefill], &p),
             "projection program");
   }
+  void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n) {
+    Project(w, x, out, n, Main());
+  }
   void ProjectWide(const WideMatrix& w, const float* x, float* out,
-                   std::uint32_t n) {
-    hip::gemm::ProjectFp32(w.type, w.w.data(), x, out, n, w.rows, w.cols,
-                           stream);
+                   std::uint32_t n, hipStream_t on) {
+    hip::gemm::ProjectFp32(w.type, w.w.data(), x, out, n, w.rows, w.cols, on);
   }
   /// Warms the last-level cache with the matrix a decode row reads next,
   /// on a side stream that waits for the pass so far and is never joined
@@ -691,8 +694,7 @@ struct Session::Impl {
       e.Read(r.shortcut_read, r.shortcut_norm, e.shortcut);
     }
     bool routed(const BoundLaunch& op) {
-      const SideScope side(e);
-      MoeFrame f{e, e.m.blocks[op.layer]};
+      MoeFrame f{e, e.m.blocks[op.layer], e.Of(op.lane)};
       return core::plan::ExecutePlan(e.moe_split.routed, &f);
     }
     bool mixer(const BoundLaunch& op) { return e.Visit(op.layer, true); }
@@ -828,7 +830,9 @@ struct Session::Impl {
     void store_v() {
       hip::kv::StoreKv(e.v, V(), e.rows, KvRow(), d_start, e.stream);
     }
-    void index_key() { e.ProjectWide(r.index_k, e.mixed, e.ik, e.rows); }
+    void index_key() {
+      e.ProjectWide(r.index_k, e.mixed, e.ik, e.rows, e.stream);
+    }
     void store_index() {
       hip::attention::PoolIndexerBlocks(
           e.ik, r.index_k_norm.As<float>(), s.index, nullptr, d_start, e.rows,
@@ -841,7 +845,9 @@ struct Session::Impl {
                                e.c.hidden, ix.norm_eps, e.stream);
     }
     void index_query() { e.Project(r.index_q, e.xn, e.iq, e.rows); }
-    void index_weights() { e.ProjectWide(r.index_w, e.mixed, e.iw, e.rows); }
+    void index_weights() {
+      e.ProjectWide(r.index_w, e.mixed, e.iw, e.rows, e.stream);
+    }
     void select() {
       // The selection scores rows * context floats: rows go in groups of
       // the load's selection rows.
@@ -920,26 +926,30 @@ struct Session::Impl {
   struct MoeFrame {
     Impl& e;
     const ResidentBlock& r;
+    /// The plan lane's stream and projection rows.
+    Queue q;
     std::uint32_t Pairs() const { return e.rows * e.c.moe.experts_per_token; }
-    void router() { e.ProjectWide(r.router, e.shortcut, e.router, e.rows); }
+    void router() {
+      e.ProjectWide(r.router, e.shortcut, e.router, e.rows, q.stream);
+    }
     void topk() {
       const auto& mo = e.c.moe;
       hip::moe::RouterTopK(e.router, mo.experts, e.ids, e.weights, e.rows,
-                           mo.experts, mo.experts_per_token, e.stream,
+                           mo.experts, mo.experts_per_token, q.stream,
                            {hip::moe::RouterScore::kSigmoid,
                             r.router_bias.As<float>(), true, mo.routed_scale});
     }
     void shared_up() {
-      e.Project(r.shared_up, e.mix, e.shared_act, e.rows);
+      e.Project(r.shared_up, e.mix, e.shared_act, e.rows, q);
       hip::activation::ClampedSquaredReluRows(
           e.shared_act, e.shared_act, nullptr, e.rows, r.shared_up.rows,
-          r.shared_up.rows, e.c.activation_clamp, e.stream);
+          r.shared_up.rows, e.c.activation_clamp, q.stream);
     }
     void shared_down() {
-      e.Project(r.shared_down, e.shared_act, e.shared, e.rows);
+      e.Project(r.shared_down, e.shared_act, e.shared, e.rows, q);
     }
     void latent_down() {
-      e.Project(r.latent_down, e.shortcut, e.latent, e.rows);
+      e.Project(r.latent_down, e.shortcut, e.latent, e.rows, q);
     }
     // decode: MXFP4 tile GEMV over route tiles no taller than the pass
     // (one-row decode: 97 -> 77 us up, 85 -> 78 us down, KNOWHOW
@@ -947,7 +957,7 @@ struct Session::Impl {
     unsigned TileRows() const { return hip::moe::RouteTileRows(e.rows); }
     void route_tiles() {
       Check(hip::moe::BuildRouteTiles(e.ids, Pairs(), e.tiles, e.tile_count,
-                                      e.c.moe.experts, TileRows(), e.stream),
+                                      e.c.moe.experts, TileRows(), q.stream),
             "route tiles");
     }
     hip::moe::Mxfp4Tiles Tiles() const {
@@ -958,18 +968,18 @@ struct Session::Impl {
       return hip::moe::RoutedMxfp4Tiles(
           b.w.data(), e.latent, b.cols, e.c.moe.experts_per_token, Tiles(),
           e.act, b.rows, b.rows, b.cols, b.experts, e.c.activation_clamp,
-          e.stream);
+          q.stream);
     }
     bool ungated_down() {
       const auto& b = r.experts_down;
       return hip::moe::RoutedMxfp4Tiles(b.w.data(), e.act, b.cols, 1, Tiles(),
                                         e.expert_out, b.rows, b.rows, b.cols,
-                                        b.experts, 0.F, e.stream);
+                                        b.experts, 0.F, q.stream);
     }
     void epilogue_vec() {
       hip::moe::MoeEpilogue(e.expert_out, e.weights, nullptr, nullptr, 0,
                             e.latent_sum, e.rows, e.c.moe.experts_per_token,
-                            e.c.moe.latent_dim, e.stream);
+                            e.c.moe.latent_dim, q.stream);
     }
     // prompt chunks: F16 WMMA expert tiles over buckets
     unsigned Height() const {
@@ -986,14 +996,14 @@ struct Session::Impl {
                                    {.tiles = e.buckets,
                                     .size = e.bucket_count,
                                     .capacity = capacity},
-                                   e.stream, nullptr, nullptr, 0, false,
+                                   q.stream, nullptr, nullptr, 0, false,
                                    e.c.moe.experts_per_token, e.rows_token),
             "expert buckets");
     }
     void half_input() {
       hip::LaunchFloatToFp16(e.latent, e.half_in,
                              std::size_t{e.rows} * e.c.moe.latent_dim,
-                             e.stream);
+                             q.stream);
     }
     hip::moe::HalfTiles Map(const int* gather) const {
       const auto height = Height();
@@ -1007,32 +1017,32 @@ struct Session::Impl {
       return hip::moe::ProjectHalfTiles(
           GgmlType::kMXFP4, b.w.data(), nullptr, e.half_in, Map(e.rows_token),
           hip::moe::HalfActivation::SquaredRelu(e.c.activation_clamp), nullptr,
-          e.act_half, b.rows, b.cols, e.stream);
+          e.act_half, b.rows, b.cols, q.stream);
     }
     bool wmma_down() {
       const auto& b = r.experts_down;
       return hip::moe::ProjectHalfTiles(
           GgmlType::kMXFP4, b.w.data(), nullptr, e.act_half, Map(e.rows_slot),
-          {}, nullptr, e.down_half, b.rows, b.cols, e.stream);
+          {}, nullptr, e.down_half, b.rows, b.cols, q.stream);
     }
     void epilogue_half() {
       hip::moe::MoeEpilogueVec4F16(
           e.down_half, e.weights, nullptr, nullptr, 0, e.latent_sum, e.rows,
-          e.c.moe.experts_per_token, e.c.moe.latent_dim, e.stream);
+          e.c.moe.experts_per_token, e.c.moe.latent_dim, q.stream);
     }
     void latent_norm() {
       hip::LaunchBatchedRMSNorm(e.latent_sum, r.latent_norm.As<float>(),
                                 e.latent_sum, nullptr, e.rows,
-                                e.c.moe.latent_dim, e.c.norm_eps, e.stream);
+                                e.c.moe.latent_dim, e.c.norm_eps, q.stream);
     }
     void latent_up() {
-      e.Project(r.latent_up, e.latent_sum, e.ffn_out, e.rows);
+      e.Project(r.latent_up, e.latent_sum, e.ffn_out, e.rows, q);
       hip::LaunchBatchedResidualAdd(e.ffn_out, e.shared, e.ffn_out, e.rows,
-                                    e.c.hidden, e.stream);
+                                    e.c.hidden, q.stream);
     }
   };
   bool Moe(const ResidentBlock& r, const Program& program) {
-    MoeFrame f{*this, r};
+    MoeFrame f{*this, r, Main()};
     return core::plan::ExecutePlan(program, &f);
   }
 
