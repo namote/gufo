@@ -1085,8 +1085,8 @@ std::string EmbedTokensCase(q::WeightType type, std::uint32_t n_tokens,
   ToDevice(&d_table, table);
   ToDevice(&d_tokens, tokens);
   ToDevice(&d_res, std::vector<float>(expected.size(), Sentinel()));
-  const auto embed =
-      q::ResolveEmbedTokens(static_cast<gufo::core::GgmlType>(type), hidden);
+  const auto embed = gufo::hip::embedding::ResolveEmbeddingBroadcast(
+      static_cast<gufo::core::GgmlType>(type), hidden);
   if (!embed)
     throw std::runtime_error("unregistered embedding format");
   embed(d_table.get(), d_tokens.get(), d_res.get(), n_tokens, hidden, streams,

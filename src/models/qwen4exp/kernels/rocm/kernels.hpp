@@ -12,6 +12,7 @@
 #include "src/core/quant/exl3/prefill_gemm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/vision/rope.hpp"
+#include "src/kernels/rocm/elementwise/prefetch_ranges.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/ggml/draft_encoding.hpp"
 #include "src/kernels/rocm/ggml/packed_projection.hpp"
@@ -217,22 +218,8 @@ using hip::recurrent::RestoreGdnLayers;
 using hip::recurrent::RestoreGdnState;
 using hip::recurrent::RollbackRows;
 
-/// Byte ranges a decode pass reads soon (weights): PrefetchRangesKernelLaunch
-/// reads them so that their later reads hit the last-level cache (MALL).
-struct PrefetchRanges {
-  static constexpr int kMax = 4;
-  const void* p[kMax]{};
-  std::size_t bytes[kMax]{};  ///< multiples of 16
-  int n{0};
-};
-/// Reads every range of `ranges` with `blocks` blocks of 256 threads; the
-/// values are discarded. Only the cache state changes (upstream #1433).
-void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
-                                std::uint32_t blocks, hipStream_t stream);
-
-/// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
-hip::embedding::BroadcastLookup ResolveEmbedTokens(core::GgmlType type,
-                                                   unsigned width);
+using hip::elementwise::LaunchPrefetchRanges;
+using hip::elementwise::PrefetchRanges;
 
 /// out[t][d] = rmsnorm(x[t][d]) * gamma[d]; `groups` independent norms of
 /// `dim/groups` elements each share the gamma row. gamma may be null.

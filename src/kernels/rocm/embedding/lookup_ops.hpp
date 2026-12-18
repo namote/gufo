@@ -15,6 +15,10 @@ using BroadcastLookup = void (*)(const void* table, const std::int32_t* ids,
                                  float* out, std::uint32_t rows,
                                  std::uint32_t width, std::uint32_t streams,
                                  hipStream_t stream);
+/// The broadcast lookup of a `type` table of rows `width` wide
+/// (ResolveBroadcastLookup), callable from host-only translation units;
+/// null for a type or width it has no kernel for.
+BroadcastLookup ResolveEmbeddingBroadcast(core::GgmlType type, unsigned width);
 }  // namespace embedding
 
 /// Asynchronously copies embedding row for token_id into out_hidden

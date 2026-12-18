@@ -1,6 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/kernels/rocm/elementwise/rows.hpp"
 #include "src/kernels/rocm/norm/projection_ops.hpp"
+#include "src/kernels/rocm/norm/affine.hpp"
 #include "src/kernels/rocm/norm/rows.hpp"
 
 namespace gufo::hip {
@@ -32,6 +33,12 @@ void LaunchBatchedPerHeadRMSNorm(const float* x, const float* weight,
                                  hipStream_t stream) {
   norm::RmsRows(x, head_dim, weight, out, head_dim, head_dim,
                 batch_size * num_heads, eps, stream);
+}
+
+void LaunchLayerNormRows(const float* x, const float* weight,
+                         const float* bias, float* out, std::size_t rows,
+                         std::size_t width, float eps, hipStream_t stream) {
+  norm::AffineLayerNorm(x, weight, bias, out, rows, width, width, eps, stream);
 }
 
 void LaunchResidualAdd(const float* a, const float* b, float* out,

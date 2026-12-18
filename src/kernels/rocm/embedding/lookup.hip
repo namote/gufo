@@ -3,6 +3,11 @@
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 
 namespace gufo::hip {
+
+embedding::BroadcastLookup embedding::ResolveEmbeddingBroadcast(
+    core::GgmlType type, unsigned width) {
+  return ResolveBroadcastLookup(type, width);
+}
 void LaunchEmbeddingLookup(const void* table, core::GgmlType type,
                            std::uint32_t token_id, float* out_hidden,
                            std::size_t hidden_size, hipStream_t stream) {

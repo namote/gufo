@@ -871,8 +871,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->routes_ = route::RoutePolicyFor(model.config());
   e->format_ = families::decoder::ResolveExecutionPolicy(
       model.output().row_format(), model.output().rows);
-  e->embed_tokens_ =
-      ResolveEmbedTokens(model.token_embd().type, model.token_embd().cols);
+  e->embed_tokens_ = hip::embedding::ResolveEmbeddingBroadcast(
+      model.token_embd().type, model.token_embd().cols);
   if (!e->embed_tokens_) {
     AssignError(error_msg, "unregistered resident embedding format");
     return nullptr;
@@ -910,6 +910,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // request pays a load on its first launch of a kernel prefill did not use.
   if (!Check(hip::moe::PrepareRouterModule(), "MoE router module", error_msg) ||
       !Check(LoadCodeObjects(), "kernel code object load", error_msg) ||
+      !Check(hip::elementwise::PreparePrefetchRanges(),
+             "weight prefetch module", error_msg) ||
       !Check(hip::ggml::PrepareDraftEncoding(), "draft encoders load",
              error_msg) ||
       !Check(hip::recurrent::PrepareGdnModule(), "recurrent kernel module",
@@ -2076,8 +2078,7 @@ void Executor::PrefetchWeights(std::uint32_t n_tokens, const DeviceTensor* a,
     return;
   if (runtime_.prefetch.Fork(stream_) != hipSuccess)
     return;
-  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks,
-                             runtime_.prefetch.stream());
+  LaunchPrefetchRanges(ranges, kPrefetchBlocks, runtime_.prefetch.stream());
   weight_prefetch_pending_ = true;
   assert(hipPeekAtLastError() == hipSuccess && "weight prefetch launch");
 }

@@ -365,6 +365,7 @@ if (ENGINE_ENABLE_HIP)
   target_sources(gufo_core PRIVATE
     src/kernels/rocm/gemm/prefill_gemm.hip
     src/kernels/rocm/gemm/prefill_quant_gemm.hip
+    src/kernels/rocm/elementwise/prefetch_ranges.hip
     src/kernels/rocm/embedding/lookup.hip
     src/kernels/rocm/rotation/ops.hip
     src/kernels/rocm/norm/projection_ops.hip

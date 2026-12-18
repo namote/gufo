@@ -31,6 +31,12 @@ void LaunchBatchedRMSNorm(const float* x, const float* weight, float* out,
                           hipStream_t stream = nullptr,
                           const std::uint32_t* signs = nullptr);
 
+/// LayerNorm of `rows` rows of `width`: (x - mean) / sqrt(var + eps) *
+/// weight + bias, rows `width` apart in and out.
+void LaunchLayerNormRows(const float* x, const float* weight, const float* bias,
+                         float* out, std::size_t rows, std::size_t width,
+                         float eps, hipStream_t stream);
+
 /// Batched Per-Head RMSNorm across B tokens
 void LaunchBatchedPerHeadRMSNorm(const float* x, const float* weight,
                                  float* out, std::size_t batch_size,
