@@ -8,11 +8,13 @@
 // their passes one after another (no batched decode across sessions).
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 
 #include "src/core/gguf_identity.hpp"
 #include "src/core/json_constraint.hpp"
+#include "src/core/logging.hpp"
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/models/mistral5/chat_template.hpp"
@@ -105,12 +107,17 @@ public:
             .kv_cache_type = "f16",
             .kv_layout_version = 1,
             .capabilities =
-                TextRunnerCapabilities{.incremental_prefill = true,
-                                       .snapshot = true,
-                                       .fork = true,
-                                       .final_token_advance_required = false,
-                                       .prefix_reuse = true,
-                                       .partial_prefill_retention = true},
+                TextRunnerCapabilities{
+                    .incremental_prefill = true,
+                    .snapshot = true,
+                    .fork = true,
+                    .final_token_advance_required = false,
+                    // MTP loads decode by cycles (Verify);
+                    // sessions run them one at a time.
+                    .multi_token_decode = draft_tokens_ != 0,
+                    .batched_multi_token_decode = draft_tokens_ != 0,
+                    .prefix_reuse = true,
+                    .partial_prefill_retention = true},
             .persistence = persistence_};
   }
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
@@ -380,6 +387,22 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     options.context = spec.max_context;
     options.draft_tokens = mtp ? speculative.max_draft_tokens : 0;
     auto model = rt::LoadDeviceModel(directory, options);
+    // Best effort: a failed warm-up leaves the code objects to the first
+    // request, which reports any real device failure itself.
+    const auto warm_start = std::chrono::steady_clock::now();
+    const auto warm_ms = [&] {
+      return std::to_string(std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - warm_start)
+                                .count());
+    };
+    try {
+      rt::WarmUp(model);
+      Logger::Info("loader", "event=warmup ms=" + warm_ms() + " " +
+                                 Logger::MemoryStatus());
+    } catch (const std::exception& e) {
+      Logger::Warn("loader", "event=warmup status=failed ms=" + warm_ms() +
+                                 " reason=" + e.what());
+    }
     const auto context = rt::ContextOf(*model);
     loaded.runner = std::make_shared<Runner>(
         std::move(model), std::move(tokenizer), context, "mistral5",

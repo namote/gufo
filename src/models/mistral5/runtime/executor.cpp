@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/quant/host_convert.hpp"
 #include "src/core/weights/reencode.hpp"
@@ -1773,6 +1774,34 @@ void Session::RestoreFrontier(std::uint32_t position, std::uint32_t mtp_entry,
     i.mtp_entry = i.draft_entry = 0;
   }
   position_ = position;
+}
+
+void WarmUp(const std::shared_ptr<const DeviceModel>& model) {
+  hipStream_t stream{};
+  Check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking),
+        "warm-up stream");
+  struct Destroy {
+    hipStream_t stream;
+    ~Destroy() {
+      (void)hipStreamSynchronize(stream);
+      hip::LogCleanupError(hipStreamDestroy(stream));
+    }
+  } destroy{stream};
+  Session session(model, stream);
+  // Positions 0..1 (prompt), 2 (decode), then 3..4 (verification).
+  if (session.room() < 3 || session.chunk_rows() < 2)
+    return;
+  // Any ids in the vocabulary: only the launches matter.
+  const std::int32_t tokens[]{1, 2};
+  std::vector<float> logits(session.vocab() * std::size_t{2});
+  const std::span<float> row(logits.data(), session.vocab());
+  session.Forward(tokens, {.logits = logits.data()});
+  session.Advance(tokens[0], row);
+  if (session.verify_rows() < 2 || session.room() < 2)
+    return;
+  session.Draft(tokens[1], row);
+  session.Verify(tokens, logits);
+  session.Commit(1);
 }
 
 }  // namespace gufo::models::mistral5::runtime

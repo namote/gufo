@@ -30,6 +30,45 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 Nano MTP serving and first-request TTFT (2026-12-19)
+
+Serving, pinned rocm 10.1 container, `-c 32768 -j 1`, greedy chat requests
+(five short prompts of 256 tokens, then 3365- and 25036-token prompts of 160),
+the build after e4b3c308c (MXFP4 prefill row units).
+
+- **MTP never drafted in serving (defect, fixed).** The runner did not set
+  `multi_token_decode` / `batched_multi_token_decode`, so the scheduler
+  decoded with Advance and never reached Verify: 0 drafts, AR speed. With
+  them set, greedy output equals AR token for token on all 7 prompts for
+  fixed 1/2/3 and adaptive 3/7. Decode tok/s (short prompts 1-5, 3.4k, 25k):
+  AR 34.5 34.7 34.7 34.7 34.5 / 33.8 / 32.1;
+  fixed 1 48.3 45.4 41.7 44.0 49.8 / 42.0 / 41.0;
+  fixed 2 52.8 42.5 40.9 43.6 54.1 / 42.4 / 40.2;
+  fixed 3 56.3 40.8 37.1 40.8 59.8 / 38.1 / 36.6;
+  adaptive 7 54.9 44.9 41.0 42.8 55.8 / 40.3 / 43.0;
+  adaptive 3 52.1 44.5 39.4 43.3 56.8 / 40.2 / 43.0.
+  Fixed 4..7 fall to 35 / 32 / 29 / 26 on the low-acceptance prompts.
+- **MTP cycle costs (mtp_cycle.hpp table, replaces the bytes-read
+  estimate 22.5 + 7.8 (w - 1)).** Median whole cycle (drafts, verification,
+  host selection) by width w = 1 + drafts, fixed --draft-tokens 1..7, width
+  1 the AR step; ~300 cycles per short cell, ~75 per long cell:
+  | context | w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | < 2k | 27.9 | 36.5 | 44.8 | 52.3 | 60.2 | 67.8 | 75.6 | 83.4 |
+  | ~3.4k | 28.7 | 37.4 | 46.2 | 53.8 | 60.6 | 68.3 | 76.4 | 84.3 |
+  | ~25k | 29.8 | 38.7 | 47.5 | 55.6 | 62.3 | 70.0 | 78.1 | 85.9 |
+  Each draft costs ~8.4 ms. The 32768 row is extrapolated from 3.4k and 25k.
+- **Short-prompt TTFT is the prompt pass.** Scheduler to pass start is
+  0.5-1 ms, the capture after the first token 0.8-3 ms (33 MB, async). The
+  pass itself takes 26 rows 94 ms, 16 rows 75 ms (~207 of 512 experts x 28
+  blocks read, ~19 GB, near the 240 GB/s floor). The older 225-260 ms came
+  from the prefill tiles before e4b3c308c.
+- **Load warm-up (kept).** The first request paid HIP code-object loads:
+  first TTFT 133 ms AR (34 rows; later 26 rows 94) and 231 ms with MTP.
+  `runtime::WarmUp` runs a 2-row prompt pass, a decode row, a draft and a
+  2-row verification on a temporary session at load (154 ms AR, ~290 ms
+  MTP). First TTFT is now 115 ms AR and 110-114 ms MTP.
+
 ## Mistral 5 Nano prefill (2026-12-19)
 
 Device probe `mistral5_device_probe --tokens-file long8192.txt --rows R

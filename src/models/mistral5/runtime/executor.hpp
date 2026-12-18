@@ -180,6 +180,13 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// Runs every pass kind once on a temporary session (a two-row prompt
+/// chunk, a decode row and, with the MTP module, a draft and a two-row
+/// verification): HIP loads each kernel unit's code object on its first
+/// launch, which otherwise falls into the first request's time to first
+/// token. Serving sessions are untouched; the temporary one is freed.
+void WarmUp(const std::shared_ptr<const DeviceModel>& model);
+
 }  // namespace gufo::models::mistral5::runtime
 
 #endif  // GUFO_MODELS_MISTRAL5_RUNTIME_EXECUTOR_HPP_
