@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "src/core/json.hpp"
+#include "src/core/quant/mxfp4.hpp"
 #include "src/families/decoder/definition.hpp"
 
 namespace gufo::models::mistral5 {
@@ -99,9 +100,6 @@ struct Vision {
   std::uint32_t image_break_token{};
   std::uint32_t image_end_token{};
 };
-
-/// MXFP4 storage: e2m1 pairs per byte, one E8M0 scale per 32 inputs.
-inline constexpr std::uint32_t kMxfp4Block = 32;
 
 /// Architecture of a Mistral 5 params.json. Every key is either bound or
 /// listed as accepted and ignored; unknown keys and features this package

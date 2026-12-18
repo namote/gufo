@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "src/core/config_schema.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 
 namespace gufo::models::mistral5 {
 namespace {
@@ -86,9 +87,9 @@ Moe ReadMoe(Object& m) {
   moe.routed_scale =
       static_cast<float>(m.Number(Field::Real("routed_scale", 0)));
   Check(moe.routed_scale > 0, "moe.routed_scale must be positive");
-  Check(
-      moe.latent_dim % kMxfp4Block == 0 && moe.expert_hidden % kMxfp4Block == 0,
-      "MXFP4 expert inputs must be whole 32-value blocks");
+  Check(hip::moe::Mxfp4RowShape(moe.latent_dim) &&
+            hip::moe::Mxfp4RowShape(moe.expert_hidden),
+        "MXFP4 expert inputs must be whole 256-value runs");
   // Parallel layout of training and serving; no effect on the math.
   m.Optional(Field::Uint("expert_parallel", 1));
   m.Optional(Field::Uint("expert_model_parallel", 1));

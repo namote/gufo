@@ -40,8 +40,8 @@ constexpr unsigned RoutedRowBand(unsigned block_rows) {
 }
 
 // Inputs per routed MXFP4 row (core/quant/mxfp4.hpp) the MXFP4 kernels
-// accept: whole 256-value runs, so every row starts 8-byte aligned (17K/32
-// bytes) and a wave's 32 lanes take 8 values apiece.
+// accept: whole 256-value runs, so every row starts 8-byte aligned
+// (17K/32 + 8 bytes) and a wave's 32 lanes take 8 values apiece.
 inline constexpr unsigned kMxfp4RowUnit = 256;
 constexpr bool Mxfp4RowShape(unsigned k) {
   return k && k % kMxfp4RowUnit == 0;

@@ -167,14 +167,14 @@ private:
     Vector(Tensor::kLatentNorm, "routed_expert_norm", lat);
     Matrix(Tensor::kLatentUp, "routed_expert_up_proj", dim, lat, false);
     // Packed MXFP4: two e2m1 values per byte along the input, one E8M0 scale
-    // byte per kMxfp4Block inputs.
+    // byte per quant::kMxfp4Block inputs.
     const auto packed = [&](Tensor field, const std::string& name,
                             std::uint64_t rows, std::uint64_t cols,
                             std::uint32_t e) {
       Add(field, Part::kWeight, name + ".weight", DType::kU8, {rows, cols / 2},
           e);
       Add(field, Part::kBlockScale, name + ".weight_scale", DType::kU8,
-          {rows, cols / kMxfp4Block}, e);
+          {rows, cols / quant::kMxfp4Block}, e);
     };
     for (std::uint32_t e = 0; e < m.experts; ++e) {
       const auto p = "experts." + std::to_string(e) + ".";

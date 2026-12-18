@@ -308,7 +308,7 @@ Bank MakeBank(unsigned experts, unsigned rows, unsigned cols, bool low_even,
   for (auto& c : b.codes)
     c = std::uint8_t(rng());
   for (auto& sc : b.scales)
-    sc = std::uint8_t(118 + rng() % 6);  // 2^-9 .. 2^-4
+    sc = std::uint8_t(64 + rng() % 63);  // 2^-63 .. 2^-1, as checkpoints
   b.resident.resize(std::size_t(experts) * rows * quant::Mxfp4RowBytes(cols));
   Require(quant::LayMxfp4Rows(b.codes.data(), b.scales.data(),
                               std::size_t(experts) * rows, cols,

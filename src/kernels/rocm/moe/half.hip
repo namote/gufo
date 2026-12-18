@@ -93,6 +93,7 @@ struct Weights {
              (bank - static_cast<const std::uint8_t*>(first));
     return bank + col * QuantRowBytes(Type, k);
   }
+  __device__ float RowScale(const std::uint8_t*) const { return 1.F; }
   __device__ auto Fetch(const void* row, unsigned b, unsigned h) const {
     if constexpr (Type == core::GgmlType::kQ8_0) {
       return Q8HalfStrip<16>::Fetch(static_cast<const Q8_0Block*>(row)[b],
@@ -152,6 +153,14 @@ struct Weights<core::GgmlType::kMXFP4> {
                                      unsigned) const {
     return static_cast<const std::uint8_t*>(base) +
            col * quant::Mxfp4RowBytes(k);
+  }
+  // R = 2^e_max of the row; the tiles decode only the relative scales.
+  __device__ float RowScale(const std::uint8_t* row) const {
+    float scale;
+    __builtin_memcpy(
+        &scale, __builtin_assume_aligned(row + k / 2 + k / quant::kMxfp4Block, 4),
+        sizeof(scale));
+    return scale;
   }
   __device__ Mxfp4Half Fetch(const void* row, unsigned b, unsigned h) const {
     const auto* bytes = static_cast<const std::uint8_t*>(row);

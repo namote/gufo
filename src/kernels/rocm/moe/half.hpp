@@ -77,8 +77,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// `swiglu_gate`). Every tile height gives each row the same bits.
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
 /// and tile widths return false. MXFP4 rows (core/quant/mxfp4.hpp) take
-/// ProjectHalfTiles with k % 256 == 0 (8-byte aligned code runs) and scales
-/// inside quant::Mxfp4HalfRange (values decode in F16).
+/// ProjectHalfTiles with k % 256 == 0 (8-byte aligned code runs); the
+/// row-relative scales decode in F16 and the row scale multiplies the F32
+/// sums (core/quant/mxfp4.hpp).
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,

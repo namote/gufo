@@ -46,6 +46,15 @@ __global__ __launch_bounds__(kWaves * 32) void RoutedMxfp4TileKernel(
   for (unsigned t = 0; t < Tokens; ++t)
     input[t] = x + std::size_t(tile.slots[t < count ? t : 0] / input_divisor) *
                        ldx;
+  // Row-relative scales: R multiplies the F32 sum, before the activation.
+  float row_scale[Rows];
+#pragma unroll
+  for (unsigned r = 0; r < Rows; ++r)
+    __builtin_memcpy(&row_scale[r],
+                     __builtin_assume_aligned(
+                         rows + min(r, live - 1) * row_bytes + k / 2 + k / 32,
+                         4),
+                     sizeof(float));
   float acc[Rows][Tokens]{};
   for (unsigned unit = lane; unit < k / 8; unit += 32) {
     std::uint32_t codes[Rows], scales[Rows];
@@ -95,7 +104,7 @@ __global__ __launch_bounds__(kWaves * 32) void RoutedMxfp4TileKernel(
     for (unsigned t = 0; t < Tokens; ++t) {
       if (t >= count)
         continue;
-      const float sum = WaveSum(acc[r][t]);
+      const float sum = WaveSum(acc[r][t]) * row_scale[r];
       if (lane == 0 && r < live)
         out[std::size_t(tile.slots[t]) * ldy + r0 + r] =
             clamp > 0.F ? activation::ClampedSquaredRelu(sum, clamp) : sum;

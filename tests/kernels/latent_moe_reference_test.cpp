@@ -5,6 +5,7 @@
 // latent ungated layers.
 #include "tests/kernels/latent_moe_reference.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/host_convert.hpp"
 #include "src/core/quant/mxfp4.hpp"
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/reencode.hpp"
@@ -81,13 +83,13 @@ void CheckMxfp4() {
   Require(quant::E8m0Value(127) == 1.F && quant::E8m0Value(120) == 0x1p-7F &&
               quant::E8m0Value(130) == 8.F && std::isnan(quant::E8m0Value(255)),
           "E8M0 scale");
-  Require(quant::Mxfp4RowBytes(768) == 408 &&
-              quant::Mxfp4RowBytes(4096) == 2176 &&
+  Require(quant::Mxfp4RowBytes(768) == 416 &&
+              quant::Mxfp4RowBytes(4096) == 2184 &&
               quant::Mxfp4RowBytes(48) == 0,
           "MXFP4 row bytes");
   using gufo::core::GgmlType;
   namespace w = gufo::core::weights;
-  Require(w::UploadedRowBytes(GgmlType::kMXFP4, 768) == 408,
+  Require(w::UploadedRowBytes(GgmlType::kMXFP4, 768) == 416,
           "uploaded MXFP4 rows are resident rows");
   Require(quant::EncodedSizeBytes(GgmlType::kMXFP4, 32) == 0,
           "a GGUF MXFP4 block stays unsized");
@@ -97,7 +99,8 @@ void CheckMxfp4() {
           !w::UploadAccepts(w::UploadRole::kDenseMatrix, GgmlType::kMXFP4),
       "MXFP4 is a routed-expert format only");
 
-  // Resident layout of random stored rows equals the oracle in both orders.
+  // Resident layout of random stored rows equals the oracle in both orders,
+  // except flushed blocks, which stay within the flush bound.
   std::mt19937 rng(7);
   const std::size_t rows = 5, cols = 256;
   std::vector<std::uint8_t> codes(rows * cols / 2), scales(rows * cols / 32);
@@ -114,32 +117,104 @@ void CheckMxfp4() {
     Require(quant::LayMxfp4Rows(codes.data(), scales.data(), rows, cols, order,
                                 resident.data()),
             "lay MXFP4 rows");
-    for (std::size_t r = 0; r < rows; ++r)
+    for (std::size_t r = 0; r < rows; ++r) {
+      const auto* row = resident.data() + r * quant::Mxfp4RowBytes(cols);
+      const auto* row_scales = scales.data() + r * cols / 32;
+      const int top = *std::max_element(row_scales, row_scales + cols / 32);
+      const double bound = quant::kMxfp4FlushBound * std::ldexp(1.0, top - 127);
       for (std::size_t i = 0; i < cols; ++i) {
-        const auto* row = resident.data() + r * quant::Mxfp4RowBytes(cols);
         const double got = quant::Mxfp4ResidentValue(row, cols, i);
-        const double stored =
-            quant::Mxfp4StoredValue(codes.data() + r * cols / 2,
-                                    scales.data() + r * cols / 32, i, order);
-        Require(
-            got == expected[r * cols + i] && stored == expected[r * cols + i],
-            "MXFP4 element " + std::to_string(i) +
-                (low_even ? " low-even" : " high-even"));
+        const double stored = quant::Mxfp4StoredValue(
+            codes.data() + r * cols / 2, row_scales, i, order);
+        const double want = expected[r * cols + i];
+        const bool kept = row_scales[i / 32] + quant::kMxfp4FlushShift >= top;
+        Require(stored == want &&
+                    (kept ? got == want : got == 0 && std::abs(want) <= bound),
+                "MXFP4 element " + std::to_string(i) +
+                    (low_even ? " low-even" : " high-even"));
       }
+    }
     // Element 0 of byte 0x21 is 0.5 (code 1) low-even, 1 (code 2) high-even.
     const std::uint8_t one = 0x21, unit = 127;
     Require(quant::Mxfp4StoredValue(&one, &unit, 0, order) ==
                 (low_even ? 0.5F : 1.F),
             "MXFP4 nibble order");
   }
-  const std::uint8_t in_range[]{103, 127, 140}, high = 141, low = 102;
-  Require(quant::Mxfp4HalfRange(in_range, 3) &&
-              !quant::Mxfp4HalfRange(&high, 1) &&
-              !quant::Mxfp4HalfRange(&low, 1),
-          "MXFP4 F16 tile range");
   Require(!quant::LayMxfp4Rows(codes.data(), scales.data(), 1, 48,
                                quant::Mxfp4Nibbles::kLowEven, codes.data()),
           "MXFP4 rows need whole blocks");
+}
+
+// Checkpoint-like rows (exponents -63 .. -1, far below the F16 range):
+// row-relative scales, the row scale, the flush boundary, NaN blocks, and
+// the F16 tiles' decode (value * 2^(s - e_max) rounded to F16, times R)
+// within kMxfp4FlushBound * R of every stored value.
+void CheckMxfp4RowRelative() {
+  std::mt19937 rng(11);
+  const std::size_t rows = 64, cols = 768, blocks = cols / 32;
+  const std::size_t row_bytes = quant::Mxfp4RowBytes(cols);
+  std::vector<std::uint8_t> codes(rows * cols / 2), scales(rows * blocks);
+  for (auto& b : codes)
+    b = std::uint8_t(rng());
+  for (auto& s : scales)
+    s = std::uint8_t(64 + rng() % 63);  // 2^-63 .. 2^-1
+  // Row 0: the flush boundary (24 orders kept, 25 flushed); row 1: NaN.
+  std::fill_n(scales.begin(), blocks, std::uint8_t(90));
+  scales[0] = 126;
+  scales[1] = 126 - 24;
+  scales[2] = 126 - 25;
+  scales[blocks + 5] = 255;
+  std::vector<std::uint8_t> resident(rows * row_bytes);
+  Require(quant::LayMxfp4Rows(codes.data(), scales.data(), rows, cols,
+                              quant::Mxfp4Nibbles::kLowEven, resident.data()),
+          "lay checkpoint-like MXFP4 rows");
+  const auto expected = DecodeMxfp4(codes, scales, rows, cols, true);
+  std::size_t flushed = 0;
+  for (std::size_t r = 0; r < rows; ++r) {
+    const auto* row = resident.data() + r * row_bytes;
+    const auto* in = scales.data() + r * blocks;
+    int top = -1;
+    for (std::size_t b = 0; b < blocks; ++b)
+      if (in[b] != 255)
+        top = std::max(top, int(in[b]));
+    const float scale = quant::Mxfp4RowScale(row, cols);
+    Require(scale == std::ldexp(1.F, top - 127), "MXFP4 row scale is 2^e_max");
+    Require(row[row_bytes - 4] == 0 && row[row_bytes - 3] == 0 &&
+                row[row_bytes - 2] == 0 && row[row_bytes - 1] == 0,
+            "MXFP4 row tail padding");
+    for (std::size_t b = 0; b < blocks; ++b) {
+      const unsigned rel = row[cols / 2 + b];
+      if (in[b] == 255) {
+        Require(rel == 255, "MXFP4 NaN block stays NaN");
+      } else if (in[b] + quant::kMxfp4FlushShift < top) {
+        Require(rel == 0, "MXFP4 flushed block");
+        ++flushed;
+      } else {
+        Require(rel == unsigned(in[b] - top + 127) && rel <= 127,
+                "MXFP4 relative scale");
+      }
+    }
+    const double bound = quant::kMxfp4FlushBound * double(scale);
+    for (std::size_t i = 0; i < cols; ++i) {
+      const double want = expected[r * cols + i];
+      const double got = quant::Mxfp4ResidentValue(row, cols, i);
+      if (std::isnan(want)) {
+        Require(std::isnan(got), "MXFP4 NaN element");
+        continue;
+      }
+      const unsigned code = (row[i / 2] >> (i % 2 * 4)) & 15;
+      const auto f16 = quant::FloatToHalfRne(
+          quant::E2m1Value(code) * quant::E8m0Value(row[cols / 2 + i / 32]));
+      const double tile = double(quant::Fp16ToFloat(f16)) * double(scale);
+      Require(std::abs(got - want) <= bound && std::abs(tile - want) <= bound,
+              "MXFP4 row " + std::to_string(r) + " element " +
+                  std::to_string(i) + " within the flush bound");
+    }
+  }
+  // Row 0's boundary blocks: 2^-24 relative kept, 2^-25 flushed.
+  Require(resident[cols / 2 + 1] == 127 - 24 && resident[cols / 2 + 2] == 0,
+          "MXFP4 flush boundary");
+  Require(flushed > rows, "checkpoint-like rows flush far blocks");
 }
 
 void CheckLatentOracle() {
@@ -257,6 +332,7 @@ int main() {
     CheckRouter();
     CheckActivation();
     CheckMxfp4();
+    CheckMxfp4RowRelative();
     CheckLatentOracle();
     CheckLatentPlan();
   } catch (const std::exception& e) {

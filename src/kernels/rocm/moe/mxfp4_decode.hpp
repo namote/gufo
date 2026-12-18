@@ -26,8 +26,9 @@ __device__ inline void E2m1Halves(std::uint32_t codes, std::uint32_t* out) {
 }
 
 /// F16 bits of 2^(s - 127): normal or subnormal, zero below 2^-24 and
-/// infinity above 2^15 (the F16 range of every dequantized tile), NaN for
-/// 255.
+/// infinity above 2^15, NaN for 255. Resident scales are row-relative
+/// (<= 2^0, flushed blocks 0; core/quant/mxfp4.hpp), so tiles never
+/// overflow.
 __device__ inline std::uint32_t E8m0Half(std::uint32_t s) {
   const int e = int(s) - 127;
   return s == 255   ? 0x7e00u

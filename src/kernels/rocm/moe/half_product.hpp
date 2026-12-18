@@ -50,6 +50,9 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
                           item.expert * items.expert_stride;
     const auto* weight_row =
         load.Row(weights, min(col, channels - 1), k, product);
+    // The weight row's scale (1 unless the format keeps row-relative
+    // scales) multiplies the F32 sums before the gate or activation.
+    const float row_scale = load.RowScale(weight_row);
     for (unsigned row0 = 0; row0 < item.rows; row0 += Rows) {
       const unsigned count = min(Rows, item.rows - row0);
       const unsigned live_panels = (count + 15) / 16;
@@ -140,7 +143,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
 #pragma unroll
           for (unsigned r = 0; r < slab_rows; r += 2) {
             const unsigned tile_row = base + r;
-            float value = sums[tile_row / 16][tile_row % 16 / 2];
+            float value = sums[tile_row / 16][tile_row % 16 / 2] * row_scale;
             if constexpr (products == 2)
               value = activation::GatedValue<true>(value, value) *
                       XorLane(value, wave_cols);

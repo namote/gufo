@@ -209,7 +209,9 @@ void Rejections() {
   RejectsEdit([](Value& p) { p["quantization"]["block_size_in"] = 7; },
               "whole quantization blocks", "MXFP8 block divisibility");
   RejectsEdit([](Value& p) { p["moe"]["expert_latent_dim"] = 100; },
-              "whole 32-value blocks", "MXFP4 block divisibility");
+              "whole 256-value runs", "MXFP4 block divisibility");
+  RejectsEdit([](Value& p) { p["moe"]["expert_latent_dim"] = 96; },
+              "whole 256-value runs", "MXFP4 run divisibility");
   RejectsEdit([](Value& p) { p["moe"]["num_experts_per_tok"] = 513; },
               "invalid configuration field num_experts_per_tok",
               "top-k above expert count");

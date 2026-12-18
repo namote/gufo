@@ -39,7 +39,7 @@ void DecodeRow(const Linear& m, std::uint64_t r, cpu::NibbleOrder nibbles,
       cpu::DecodeMxfp4Row(
           reinterpret_cast<const std::uint8_t*>(m.data) + r * (cols / 2),
           reinterpret_cast<const std::uint8_t*>(m.block_scale) +
-              r * (cols / kMxfp4Block),
+              r * (cols / quant::kMxfp4Block),
           cols, nibbles, out);
       return;
     default:
