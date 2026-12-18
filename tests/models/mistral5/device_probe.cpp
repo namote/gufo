@@ -39,7 +39,8 @@ namespace {
 [[noreturn]] void Usage(const std::string& problem) {
   std::cerr << "mistral5_device_probe: " << problem
             << "\nusage: mistral5_device_probe --model DIR (--tokens 1,2,3 | "
-               "--tokens-file F) [--rows N (0: the load's default)] [--decode-from P] [--prompt-len "
+               "--tokens-file F) [--rows N (0: the load's default)] "
+               "[--decode-from P] [--prompt-len "
                "P] [--top N] [--dump-logits F] [--dump-hidden F] [--context "
                "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F] "
                "[--last-logits]\n"

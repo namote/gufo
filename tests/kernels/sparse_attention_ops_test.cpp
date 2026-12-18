@@ -9,7 +9,7 @@
 //   and general head geometry;
 // - selected per-query attention over explicit selections, through index
 //   lists, the mask walk and dense rows, with and without split partials;
-// - dense causal WMMA prefill and the masked tile's refusal of ratio 1;
+// - dense causal WMMA prefill and the masked tile over token selection;
 // - the ungated, rotary-free (RMS-normed) attention preparation.
 // Contexts 1, 7, 2048, 2049 and 5000 positions with ragged query rows 1, 8,
 // 9 and 33.
@@ -410,12 +410,49 @@ void CheckWmmaPrefill() {
     Require(worst <= 1e-2, "dense WMMA prefill, context " +
                                std::to_string(context) + ", worst " +
                                std::to_string(worst));
-    std::vector<std::uint32_t> ones(std::size_t{rows} * 256, ~0U);
-    Buffer<std::uint32_t> d_mask(ones);
-    Require(!a::WmmaCausalAttention(d_q.get(), nullptr, d_k.get(), d_v.get(),
-                                    d_mask.get(), 256, d_out.get(), rows, start,
-                                    heads, 1, d, 1, nullptr),
-            "the masked WMMA tile refuses token selection");
+    // Token selection (ratio 1): a random `budget` of each row's causal
+    // keys (all of them when they fit), with the query's own key left out
+    // of some rows, against the oracle over the row's selected keys.
+    for (const std::uint32_t budget : {64U, 2048U}) {
+      const std::uint32_t words = (context + 31) / 32 + 1;  // strided wider
+      std::vector<std::uint32_t> mask(std::size_t{rows} * words);
+      std::vector<std::vector<std::uint32_t>> visible(rows);
+      std::mt19937 rng(context + budget);
+      for (std::uint32_t t = 0; t < rows; ++t) {
+        const std::uint32_t keys = start + t + 1;
+        std::vector<std::uint32_t> chosen(keys);
+        for (std::uint32_t p = 0; p < keys; ++p)
+          chosen[p] = p;
+        if (keys > budget) {
+          std::shuffle(chosen.begin(), chosen.end(), rng);
+          chosen.resize(budget);
+          std::sort(chosen.begin(), chosen.end());
+        }
+        for (std::uint32_t p : chosen)
+          mask[std::size_t{t} * words + p / 32] |= 1U << (p % 32);
+        visible[t] = chosen;
+      }
+      Buffer<std::uint32_t> d_mask(mask);
+      Require(a::WmmaCausalAttention(d_q.get(), nullptr, d_k.get(), d_v.get(),
+                                     d_mask.get(), words, d_out.get(), rows,
+                                     start, heads, 1, d, 1, nullptr),
+              "the masked WMMA tile accepts token selection");
+      CheckHip(hipGetLastError(), "masked WmmaCausalAttention");
+      const auto sparse = d_out.Get(std::size_t{rows} * heads * d);
+      double sparse_worst = 0;
+      for (std::uint32_t t = 0; t < rows; t += t + 37 < rows ? 37 : 1) {
+        Attend(g, q.data() + std::size_t{t} * heads * d, kh.data(), vh.data(),
+               visible[t], want.data());
+        for (std::size_t i = 0; i < want.size(); ++i)
+          sparse_worst =
+              std::max(sparse_worst,
+                       std::abs(double(sparse[t * want.size() + i]) - want[i]));
+      }
+      Require(sparse_worst <= 1e-2, "token-selected WMMA prefill, context " +
+                                        std::to_string(context) + ", budget " +
+                                        std::to_string(budget) + ", worst " +
+                                        std::to_string(sparse_worst));
+    }
   }
 }
 

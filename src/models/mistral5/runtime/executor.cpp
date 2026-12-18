@@ -856,7 +856,13 @@ struct Session::Impl {
                       nullptr, e.iw + std::size_t{first} * ix.heads);
       }
     }
-    bool wmma_dense(const BoundLaunch&) {
+    // The family's tiled layout emits WMMA ops over four row ranges
+    // (sparse 0, 2; dense 1, 3). A pass is wholly dense or wholly sparse
+    // here, so range 1 attends a dense pass and range 0 a sparse one; the
+    // other ranges are empty.
+    bool wmma_dense(const BoundLaunch& op) {
+      if (op.shape.range != 1 || e.pass.sparse)
+        return true;
       const auto& a = e.c.attention;
       const auto run = hip::attention::ResolveWmmaAttention(
           hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
@@ -864,6 +870,19 @@ struct Session::Impl {
       return run && run(e.q, nullptr, K(), V(), nullptr, 0, e.ctx, e.rows,
                         start, a.heads, a.kv_heads, a.head_dim, 1, e.stream,
                         false, nullptr, nullptr, 0);
+    }
+    // Sparse prompt chunks: the masked WMMA tile over the token selection.
+    bool wmma_sparse(const BoundLaunch& op) {
+      if (op.shape.range != 0)
+        return true;
+      const auto& a = e.c.attention;
+      const auto run = hip::attention::ResolveWmmaAttention(
+          hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
+          true, 0);
+      return run && run(e.q, nullptr, K(), V(), e.mask, e.mask_words, e.ctx,
+                        e.rows, start, a.heads, a.kv_heads, a.head_dim,
+                        hip::attention::kWmmaTokenRatio, e.stream, false,
+                        nullptr, nullptr, 0);
     }
     void per_query() {
       const auto& a = e.c.attention;
@@ -1260,6 +1279,7 @@ void Session::Impl::Build() {
       {"index_weights", FamilyKernel<&A::index_weights>},
       {"select", FamilyKernel<&A::select>},
       {"wmma_dense", FamilyKernel<&A::wmma_dense>},
+      {"wmma_sparse", FamilyKernel<&A::wmma_sparse>},
       {kPerQuery, FamilyKernel<&A::per_query>},
       {"output", FamilyKernel<&A::output>}};
   using M = MoeFrame;
@@ -1305,8 +1325,8 @@ void Session::Impl::Build() {
     projection[prefill] = decoder::BuildDensePlan(
         decoder::SelectDense(kQ8Projection, DenseKey(p)), projection_kernels);
     for (bool sparse : {false, true})
-      attn_program[prefill][sparse] =
-          AttentionProgram(c, {prefill, sparse}, attention_kernels);
+      attn_program[prefill][sparse] = AttentionProgram(
+          c, {prefill, sparse}, m.options.context, attention_kernels);
   }
   dense_ffn = DenseFfnProgram(dense_kernels);
   if (!mtp)

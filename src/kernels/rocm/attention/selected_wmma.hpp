@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "src/kernels/rocm/attention/device.hpp"
 #include "src/kernels/rocm/attention/wmma_ops.hpp"
 #include "src/kernels/rocm/kv/kv_read.hpp"
@@ -21,8 +23,9 @@ constexpr std::uint32_t kWmmaKeys = 16;
 constexpr std::uint32_t kWmmaKSteps = kWmmaHeadDim / 16;
 // Row padding keeps a 16-byte-per-lane fragment read off a single bank group.
 constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
-// Union-mask capacity of the live visible extent: one bit per 4-token block,
-// 262,144 visible tokens. Rows may be strided wider.
+// Union-mask capacity of the live visible extent: one bit per selection
+// block (4 tokens: 262,144 visible tokens; 1 token: 65,536). Rows may be
+// strided wider.
 constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 // WmmaPrefillContextLimit: the register-held mask words.
 static_assert(kWmmaMaxMaskWords * kWmmaMaskRatio * 32 == kWmmaMaskTokens);
@@ -35,8 +38,11 @@ static_assert(kWmmaMaxMaskWords * kWmmaMaskRatio * 32 == kWmmaMaskTokens);
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 /// A packed tile holds one aligned subgroup of one KV head.
+/// `kRatio` is the selection block width of the sparse window: four-token
+/// blocks (one block per softmax lane) or single tokens (kWmmaTokenRatio,
+/// sixteen one-key blocks per tile, each key's bit read on its own).
 template<std::uint32_t Pack, std::uint32_t kQueryRows, std::uint32_t kKeys,
-         bool kPackHeads, int kKvarn = 0>
+         bool kPackHeads, int kKvarn = 0, std::uint32_t kRatio = kWmmaMaskRatio>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -45,9 +51,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     std::uint32_t first_query_group, std::uint32_t heads,
     std::uint32_t kv_heads, const std::uint32_t* kv_blocks,
     KvarnReadView kvarn = {}, std::uint32_t gate_stride = 0) {
-  // The launcher accepts only four-token selection blocks. Keep that
-  // geometry constant throughout the key sweep.
-  constexpr std::uint32_t ratio = kWmmaMaskRatio;
+  // The selection geometry is constant throughout the key sweep; the dense
+  // window walks four-token blocks.
+  static_assert(kRatio == kWmmaMaskRatio ||
+                    (kPackHeads && kRatio == kWmmaTokenRatio && !kKvarn),
+                "four-token blocks, or plain-cache token selection");
+  constexpr std::uint32_t ratio = kRatio;
   const std::size_t kv_width = std::size_t{kv_heads} * kWmmaHeadDim;
   const std::size_t query_width = std::size_t{heads} * kWmmaHeadDim;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
@@ -168,13 +177,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // every block from the earliest row's tail on; the dense window walks the
   // blocks in order. The sweep therefore costs the union of the selected
   // windows, not the context.
-  constexpr std::uint32_t kBlocksPerTile = kKeys / kWmmaMaskRatio;
-  static_assert(kBlocksPerTile == 4, "a tile is four selection blocks");
+  constexpr std::uint32_t kBlocksPerTile = kKeys / ratio;
+  static_assert(kBlocksPerTile * ratio == kKeys, "whole blocks per tile");
   const std::uint32_t n_blocks = (max_visible + ratio - 1) / ratio;
   const std::uint32_t tail_block =
       ((start_pos + query_start + 1) / ratio);  // first always-visible block
   constexpr bool sparse = kPackHeads;
-  // Four 512-block selections plus their incomplete tail. The same LDS
+  // Four 512-block selections plus their incomplete tail (at ratio 4;
+  // wider token selections fall back to the bitmask). The same LDS
   // stores a mask for arbitrary wider selections used by operator callers.
   constexpr unsigned kListCapacity = 4 * 512 + 4;
   // A compact entry also carries which of the packed queries selected the
@@ -182,6 +192,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr unsigned kMaskRows = kPackHeads ? kQueryRows : 1;
   constexpr unsigned kMemberShift = 28;
   static_assert(kMaskRows <= 32 - kMemberShift, "membership bits fit");
+  using Members = std::conditional_t<kBlocksPerTile * kMaskRows <= 32,
+                                     std::uint32_t, std::uint64_t>;
   __shared__ unsigned union_words[kListCapacity];
   __shared__ unsigned wave_counts[8];
   bool compact = false;
@@ -278,14 +290,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   struct Tile {
     std::uint32_t block[kBlocksPerTile];
     // Row (KvRow) or KVarN source (KvarnSource) of each block's first key:
-    // a block's four keys have consecutive rows and sources (a KV block is
+    // a block's keys have consecutive rows and sources (a KV block is
     // 256 keys, a record group 128, and the launcher keeps staging_first
     // and quant_end on 16-key tiles). Every query of the block lies in one
     // KVarN cell (the caller splits a launch at a cell start), so the
     // first query's record range holds for all of them.
     std::uint32_t row[kBlocksPerTile];
     std::uint32_t count;
-    std::uint32_t members;  // kMaskRows bits per block, compact lists only
+    Members members;  // kMaskRows bits per block, compact lists only
   };
   // The tile is the same for every thread: its blocks move to scalar
   // registers and each block's row is one scalar block-table read per tile,
@@ -334,7 +346,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         const unsigned entry = b + i < selected ? union_words[b + i] : 0u;
         tile.block[i] =
             b + i < selected ? entry & ((1u << kMemberShift) - 1u) : n_blocks;
-        tile.members |= (entry >> kMemberShift) << (i * kMaskRows);
+        tile.members |= Members{entry >> kMemberShift} << (i * kMaskRows);
       }
       resolve_rows(tile);
       return b + tile.count;
@@ -512,11 +524,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       float s0v[kPerLane];
       float s1v[kPerLane];
       // A lane's four keys form one selection block, so the sparse window
-      // decides its mask bit once per lane instead of once per key.
-      static_assert(kPerLane == ratio, "one selection block per lane");
+      // decides its mask bit once per lane instead of once per key. Token
+      // selection (ratio 1) decides it per key below.
+      constexpr bool kLaneBlock = kPerLane == ratio;
+      static_assert(kLaneBlock || ratio == 1, "a lane holds one block or keys");
+      // Token selection: every key of the lane is decided on its own.
       bool block_selected = true;
       std::uint32_t blk = 0;
-      if constexpr (sparse) {
+      if constexpr (sparse && kLaneBlock) {
         blk = n_blocks;
 #pragma unroll
         for (std::uint32_t j = 0; j < kBlocksPerTile; ++j) {
@@ -559,8 +574,26 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       for (std::uint32_t m = 0; m < kPerLane; ++m) {
         const std::uint32_t col = (seg * kPerLane) + m;
         const std::uint32_t key_position = tile_key(tile, col);
+        bool key_selected = block_selected;
+        if constexpr (sparse && !kLaneBlock) {
+          // One-token blocks: block col of the tile is key col.
+          std::uint32_t key_block = n_blocks;
+#pragma unroll
+          for (std::uint32_t j = 0; j < kBlocksPerTile; ++j)
+            if (col == j)
+              key_block = tile.block[j];
+          if (words != nullptr && key_block < n_blocks &&
+              key_block < tail_start) {
+            const std::uint32_t member =
+                (col * kMaskRows) + (local_query - query_start);
+            key_selected =
+                compact
+                    ? ((tile.members >> member) & 1u) != 0u
+                    : ((words[key_block / 32] >> (key_block % 32)) & 1u) != 0u;
+          }
+        }
         const bool valid = live_row && key_position <= absolute_query &&
-                           key_position < context_end && block_selected;
+                           key_position < context_end && key_selected;
         vals[m] = valid ? (s0v[m] + s1v[m]) : -INFINITY;
         part_max = fmaxf(part_max, vals[m]);
       }
@@ -767,7 +800,9 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
              std::uint32_t kv_heads, std::uint32_t, std::uint32_t ratio,
              hipStream_t stream, bool last_only, const std::uint32_t* kv_blocks,
              const KvarnReadView* kvarn, std::uint32_t gate_stride) {
-  if (!n_tokens || (Masked && ratio != kWmmaMaskRatio))
+  // Token selection (ratio 1) reads plain F16 cache rows.
+  if (!n_tokens || (Masked && ratio != kWmmaMaskRatio &&
+                    (ratio != kWmmaTokenRatio || Bits != 0)))
     return false;
   KvarnReadView view{};
   if constexpr (Bits) {
@@ -779,8 +814,7 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
   }
   if constexpr (Masked) {
     const auto blocks =
-        (std::uint64_t{start_pos} + n_tokens + kWmmaMaskRatio - 1) /
-        kWmmaMaskRatio;
+        (std::uint64_t{start_pos} + n_tokens + ratio - 1) / ratio;
     const auto words = (blocks + 31) / 32;
     if (words > kWmmaMaxMaskWords || words > mask_words)
       return false;
@@ -789,6 +823,16 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
   const unsigned heads_per_grid = heads / (Masked ? Pack : kWmmaHeads);
   const auto first = last_only ? (n_tokens - 1) / rows : 0;
   const dim3 grid((n_tokens + rows - 1) / rows - first, heads_per_grid);
+  if constexpr (Masked && Bits == 0) {
+    if (ratio == kWmmaTokenRatio) {
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<Pack, rows, kWmmaKeys, true,
+                                                    0, kWmmaTokenRatio>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first, heads, kv_heads, kv_blocks, view, gate_stride);
+      return true;
+    }
+  }
   hipLaunchKernelGGL(
       (WmmaCausalAttentionKernel<Pack, rows, kWmmaKeys, Masked, Bits>), grid,
       dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,

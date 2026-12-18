@@ -124,19 +124,25 @@ void Attention(const m5::Config& c) {
   for (bool prefill : {false, true})
     for (bool sparse : {false, true}) {
       const rt::PassClass pass{prefill, sparse};
-      const auto names =
-          Names(rt::AttentionProgram(c, pass, Table(rt::AttentionKernels())));
+      // A context within the masked WMMA tile's extent, and one past it.
+      const auto names = Names(
+          rt::AttentionProgram(c, pass, 16384, Table(rt::AttentionKernels())));
+      const auto wide = Names(rt::AttentionProgram(
+          c, pass, 1U << 20, Table(rt::AttentionKernels())));
       const auto tag = std::string(prefill ? "prefill" : "decode") +
                        (sparse ? " sparse" : " dense");
       Require(Has(names, "index_key") && Has(names, "store_index"),
               tag + ": every pass stores the indexer keys");
       Require(Has(names, "select") == sparse,
               tag + ": only a sparse pass selects");
-      const bool wmma = prefill && !sparse;
-      Require(Has(names, "wmma_dense") == wmma,
-              tag + ": the WMMA tile serves dense prompt chunks only");
-      Require(Has(names, rt::kPerQuery) == !wmma,
-              tag + ": the per-query kernel serves the rest");
+      Require(Has(names, "wmma_dense") == prefill &&
+                  Has(names, "wmma_sparse") == (prefill && sparse),
+              tag + ": the WMMA tile serves prompt chunks");
+      Require(Has(names, rt::kPerQuery) == !prefill,
+              tag + ": the per-query kernel serves decode rows");
+      Require(Has(wide, "wmma_sparse") == false &&
+                  Has(wide, rt::kPerQuery) == (!prefill || sparse),
+              tag + ": past the mask extent sparse chunks attend per query");
       Require(
           !Has(names, "rope_q") && !Has(names, "norm_q") && !Has(names, "gate"),
           tag + ": NoPE, no Q/K norm, no gate");

@@ -127,6 +127,23 @@ GB/s).
   a verification pass. Production default 512 -> 2048: 1190 -> 1378
   tok/s at 8k (+16 %). Explicit `chunk_rows` (tests, probe) unchanged.
 
+- **Sparse prefill chunks on the masked WMMA tile at token selection
+  (kept).** The masked causal WMMA tile read four-token selection blocks
+  only, so Mistral's DSA chunks past 2048 tokens (top-2048 single tokens)
+  took the per-query kernel (18-20 ms per 2048-row call). The tile now takes
+  `kRatio` = kWmmaTokenRatio (1) for plain F16 caches: one key per block, a
+  64-bit member word per tile, the softmax decides each key's mask bit;
+  ratio 4 (Qwen) compiles to the same arithmetic. Shape rule
+  WmmaPrefillContextLimit(ratio 1) = 65,536 tokens; past it the plan keeps
+  per-query attention. Serving shape, 2048-row passes: 8k 1378 -> 1437
+  (1436.8 / 1437.4), 16k 1341 -> 1424 tok/s. Quality: NLL long8192 0.362716
+  -> 0.362700; 16-row logits vs reference mean KL 0.00116, top-1 88/89.
+  Also fixed: Mistral's `wmma_dense` ran the whole pass for both dense row
+  ranges the family emits (1 and 3), so dense passes attended twice; it now
+  runs range 1 only. Not tried yet: union-list capacity scaled for ratio 1
+  (four top-2048 selections overflow the 2052-entry list past ~2.1k tokens
+  and take the bitmask fallback).
+
 ## Mistral 5 Nano single-session decode (2026-12-19)
 
 Device probe `mistral5_device_probe --rows 1 --prompt-len 1 --context 4096`

@@ -133,8 +133,11 @@ void CheckShapes() {
   // NemoChonk sparse MQA: 16 query heads of 256, one KV head.
   Require(a::WmmaPrefillKernel(16, 1, 256) == a::WmmaPrefill::kGroup8,
           "MQA group 16 fills the 8-head WMMA tile");
-  Require(a::WmmaPrefillContextLimit(16, 1, 256, 1) == 0,
-          "the masked WMMA tile reads four-token blocks only");
+  Require(a::WmmaPrefillContextLimit(16, 1, 256, 1) ==
+              a::kWmmaMaskTokens / a::kWmmaMaskRatio,
+          "the masked WMMA tile reads token selection over 65,536 tokens");
+  Require(a::WmmaPrefillContextLimit(16, 1, 256, 2) == 0,
+          "the masked WMMA tile reads four-token blocks or single tokens");
   Require(a::TiledPerQueryShape(16, 1, 256),
           "MQA 16 x 256 takes the tiled per-query kernel");
   Require(a::GatheredAttentionShape(16, 1, 256, 1, 2),

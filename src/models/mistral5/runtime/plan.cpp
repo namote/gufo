@@ -139,19 +139,23 @@ unsigned TokenIndexSelection::Width(Buffer b, const AttentionWidths& w) const {
   return b == mask ? 0U : w.hidden;
 }
 
-AttentionLayout SelectAttention(const Config& c, PassClass pass) {
+AttentionLayout SelectAttention(const Config& c, PassClass pass,
+                                std::uint32_t context) {
   AttentionLayout a;
   a.sparse = pass.sparse;
-  a.wmma = pass.prefill && !pass.sparse &&
-           hip::attention::WmmaPrefillKernel(
-               c.attention.heads, c.attention.kv_heads, c.attention.head_dim) !=
-               hip::attention::WmmaPrefill::kNone;
+  const auto& h = c.attention;
+  a.wmma = pass.prefill &&
+           hip::attention::WmmaPrefillKernel(h.heads, h.kv_heads, h.head_dim) !=
+               hip::attention::WmmaPrefill::kNone &&
+           (!pass.sparse || context <= hip::attention::WmmaPrefillContextLimit(
+                                           h.heads, h.kv_heads, h.head_dim,
+                                           hip::attention::kWmmaTokenRatio));
   return a;
 }
 
-Program AttentionProgram(const Config& c, PassClass pass,
+Program AttentionProgram(const Config& c, PassClass pass, std::uint32_t context,
                          const KernelTable& kernels) {
-  return decoder::AttentionLaunches(SelectAttention(c, pass), kernels,
+  return decoder::AttentionLaunches(SelectAttention(c, pass, context), kernels,
                                     AttentionWidthsOf(c), kPerQuery,
                                     TokenIndexSelection{pass.sparse});
 }
@@ -299,9 +303,10 @@ constexpr std::string_view kForward[]{
 constexpr std::string_view kVisit[]{"read",       "shortcut",   "mixer", "ffn",
                                     "ffn_shared", "ffn_finish", "write"};
 constexpr std::string_view kAttention[]{
-    "project_q",     "project_k", "project_v",   "prefetch",   "store_k",
-    "store_v",       "index_key", "store_index", "index_norm", "index_query",
-    "index_weights", "select",    "wmma_dense",  kPerQuery,    "output"};
+    "project_q",  "project_k",   "project_v",     "prefetch",
+    "store_k",    "store_v",     "index_key",     "store_index",
+    "index_norm", "index_query", "index_weights", "select",
+    "wmma_dense", "wmma_sparse", kPerQuery,       "output"};
 constexpr std::string_view kGdp[]{"qkv",   "gate",       "prefetch",
                                   "alpha", "recurrence", "out"};
 constexpr std::string_view kMoe[]{

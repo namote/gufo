@@ -96,12 +96,14 @@ struct AttentionWidths {
       index_heads{};
 };
 AttentionWidths AttentionWidthsOf(const Config& config);
-/// Dense prompt chunks take the causal WMMA tile when its head geometry
-/// (attention::WmmaPrefillKernel) accepts the MQA. Sparse chunks and decode
-/// rows take the per-query kernel: the masked WMMA tile reads four-token
-/// selection blocks (kWmmaMaskRatio) and this indexer selects single
-/// tokens.
-AttentionLayout SelectAttention(const Config& config, PassClass pass);
+/// Prompt chunks take the causal WMMA tile when its head geometry
+/// (attention::WmmaPrefillKernel) accepts the MQA; sparse ones its masked
+/// form over the indexer's single-token selection while the session's
+/// `context` lies within its mask extent (WmmaPrefillContextLimit at
+/// kWmmaTokenRatio). Decode rows and longer sparse contexts take the
+/// per-query kernel.
+AttentionLayout SelectAttention(const Config& config, PassClass pass,
+                                std::uint32_t context);
 /// Names the per-query launch in the attention program.
 inline constexpr std::string_view kPerQuery = "per_query";
 
@@ -129,7 +131,7 @@ struct TokenIndexSelection {
   }
 };
 Program AttentionProgram(const Config& config, PassClass pass,
-                         const KernelTable& kernels);
+                         std::uint32_t context, const KernelTable& kernels);
 /// The attention cache rows only: K/V and the indexer's normalized keys of
 /// every row, no query, selection or output. The MTP module's rows whose
 /// output no later step reads (DEFINITION h: a later query attends to their
