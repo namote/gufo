@@ -30,6 +30,26 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## GDN chunk kernel spills removed (2026-12-19)
+
+Pinned rocm 10.1 container; scripts and raw results in `build/m5/kr/`.
+
+- **GdnChunkKernel spills removed (kept; kernel_resources_test passes
+  again).** Since c9bb4d9ab the F32-state instance used 256 VGPRs, 26
+  spilled (108 B scratch), the F16 one 4 (20 B). The spills were not in
+  the chunk math: the compiler held 32 64-bit state addresses (computed for
+  the first load) live across the whole chunk loop for the final store, and
+  the cooperative LDS loops (keys, K^T transpose, W^T, checkpoint weights)
+  indexed `e = tid + 128 n` with div/mod, so every unrolled LDS address
+  took its own register. Now the loops index row `wave + 4 n`, column
+  `lane` (same thread-to-element assignment, constant LDS offsets) and the
+  state pointer goes through one empty `asm volatile` (recomputed at each
+  use). F32 255 VGPRs / 0 B, F16 231 / 0 B; LDS 43 KB, three workgroups per
+  WGP unchanged; arithmetic unchanged (16-row probe logits bit-equal).
+  Kernel (`gdn_chunk_bench`, three alternated runs, us): Mistral 2048
+  tokens x 3 steps 2961 -> 2917, 64 tokens 93.0 -> 90.9; Qwen shape 2048
+  tokens 3937 -> 3883, 128 tokens 209.7 -> 197.5.
+
 ## GDN prefill routes by measurement; Qwen check of the Mistral 5 shared changes (2026-12-19)
 
 Combined pass on `feat/mistral5`. Production baseline: the branch base

@@ -162,17 +162,29 @@ __launch_bounds__(kChunkThreads) __global__
   // The state tiles in registers: element i of tile u is value row
   // 16 jt + 2 i + half, key 16 (it0 + u) + sub.
   const unsigned jt = wave & 1, it0 = 4 * (wave >> 1);
-  const std::size_t head_offset = (std::size_t{h} * values + j0) * kD;
-  const auto element = [&](unsigned u, unsigned i) {
-    return std::size_t{16 * jt + 2 * i + half} * kD + 16 * (it0 + u) + sub;
+  // The lane's first state element in `base`; element i of tile u is
+  // 2 kD i + 16 u past it. The empty asm makes every use compute its own
+  // pointer, so the compiler does not hold 32 load addresses in registers
+  // across the chunk loop for the stores after it (it spilled them).
+  const std::size_t lane_offset =
+      (std::size_t{h} * values + j0 + 16 * jt + half) * kD + 16 * it0 + sub;
+  const auto lane_state = [&](void* base) {
+    StateT* p = static_cast<StateT*>(base) + lane_offset;
+    asm volatile("" : "+v"(p));
+    return p;
   };
-  StateT* const state = static_cast<StateT*>(args.state) + head_offset;
+  const auto element = [](unsigned u, unsigned i) {
+    return 2 * kD * i + 16 * u;
+  };
   Fragment S[4];
+  {
+    const StateT* const state = lane_state(args.state);
 #pragma unroll
-  for (unsigned u = 0; u < 4; ++u)
+    for (unsigned u = 0; u < 4; ++u)
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i)
-      S[u][i] = LoadState(state + element(u, i));
+      for (unsigned i = 0; i < 8; ++i)
+        S[u][i] = LoadState(state + element(u, i));
+  }
   const auto publish_s0 = [&] {
 #pragma unroll
     for (unsigned u = 0; u < 4; ++u)
@@ -203,8 +215,10 @@ __launch_bounds__(kChunkThreads) __global__
   for (std::size_t base = 0; base < total; base += kC) {
     // The chunk's keys (F16) and gates; past the pass every operand is
     // zero, which leaves the state and earlier rows unchanged.
-    for (unsigned e = tid; e < kC * kD / 4; e += kChunkThreads) {
-      const unsigned r = e / (kD / 4), c = 4 * (e % (kD / 4));
+    // Rows by wave, four keys a lane: the LDS offsets are constants.
+    static_assert(kD == 4 * 32);
+    for (unsigned r = wave; r < kC; r += kWaves) {
+      const unsigned c = 4 * lane;
       const std::size_t p = base + r;
       float4 kv{};
       if (p < total) {
@@ -315,12 +329,15 @@ __launch_bounds__(kChunkThreads) __global__
     // (the barrier between the reads and the writes also orders every read
     // of K and S0 above before K^T and W overwrite them).
     {
-      constexpr unsigned kPer = kC * kD / (2 * kChunkThreads);
+      // Key i = wave + kWaves n, sub-steps 2 lane and 2 lane + 1, so every
+      // LDS offset past the lane's base is a constant.
+      static_assert(kC == 2 * 32);
+      constexpr unsigned kPer = kD / kWaves;
+      const unsigned m = 2 * lane;
       std::uint32_t moved[kPer];
 #pragma unroll
       for (unsigned n = 0; n < kPer; ++n) {
-        const unsigned e = tid + n * kChunkThreads;
-        const unsigned i = e / (kC / 2), m = 2 * (e % (kC / 2));
+        const unsigned i = wave + kWaves * n;
         moved[n] = __builtin_bit_cast(std::uint16_t, lds.keys.k[m][i]) |
                    std::uint32_t{
                        __builtin_bit_cast(std::uint16_t, lds.keys.k[m + 1][i])}
@@ -329,8 +346,7 @@ __launch_bounds__(kChunkThreads) __global__
       __syncthreads();
 #pragma unroll
       for (unsigned n = 0; n < kPer; ++n) {
-        const unsigned e = tid + n * kChunkThreads;
-        const unsigned i = e / (kC / 2), m = 2 * (e % (kC / 2));
+        const unsigned i = wave + kWaves * n;
         *reinterpret_cast<std::uint32_t*>(&lds.keys.kt[i][m]) = moved[n];
       }
     }
@@ -398,8 +414,8 @@ __launch_bounds__(kChunkThreads) __global__
     }
     // W^T and the end state's decayed W^T as F16 operands.
     const float g_last = lds.gamma[kC - 1];
-    for (unsigned e = tid; e < kC * kV; e += kChunkThreads) {
-      const unsigned m = e / kV, j = e % kV;
+    for (unsigned m = wave; m < kC; m += kWaves) {
+      const unsigned j = lane;
       const float x = w[m][j];
       lds.tri.solved.wt[j][m] = Operand(x);
       lds.tri.solved.wd[j][m] = Operand(__expf(g_last - lds.gamma[m]) * x);
@@ -426,8 +442,8 @@ __launch_bounds__(kChunkThreads) __global__
       const unsigned last = static_cast<unsigned>(checkpoint_end - base);
       const float g_point = lds.gamma[last];
       __syncthreads();  // every wave has read P
-      for (unsigned e = tid; e < kC * kV; e += kChunkThreads) {
-        const unsigned m = e / kV, j = e % kV;
+      for (unsigned m = wave; m < kC; m += kWaves) {
+        const unsigned j = lane;
         lds.r4.wc[j][m] =
             m <= last ? Operand(__expf(g_point - lds.gamma[m]) * w[m][j])
                       : static_cast<_Float16>(0.0F);
@@ -435,7 +451,7 @@ __launch_bounds__(kChunkThreads) __global__
       __syncthreads();
       Fragment point[4];
       advance(point, lds.r4.wc, __expf(g_point));
-      StateT* const out = static_cast<StateT*>(args.checkpoint) + head_offset;
+      StateT* const out = lane_state(args.checkpoint);
 #pragma unroll
       for (unsigned u = 0; u < 4; ++u)
 #pragma unroll
@@ -446,11 +462,12 @@ __launch_bounds__(kChunkThreads) __global__
     __syncthreads();  // K^T and W are read; the next chunk reloads them
     publish_s0();
   }
+  StateT* const out = lane_state(args.state);
 #pragma unroll
   for (unsigned u = 0; u < 4; ++u)
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i)
-      StoreState(state + element(u, i), S[u][i]);
+      StoreState(out + element(u, i), S[u][i]);
 }
 
 }  // namespace
