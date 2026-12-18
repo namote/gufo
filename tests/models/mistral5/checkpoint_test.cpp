@@ -5,8 +5,8 @@
 
 #include <cstdlib>
 
-#include "src/families/mistral/native_checkpoint.hpp"
 #include "src/models/mistral5/artifact.hpp"
+#include "src/models/mistral5/native_checkpoint.hpp"
 #include "src/models/mistral5/weight_map.hpp"
 #include "tests/models/mistral5/fixture.hpp"
 
@@ -19,8 +19,7 @@ int main() {
     return 77;
   }
   try {
-    const auto checkpoint =
-        gufo::families::mistral::NativeCheckpoint::Open(root);
+    const auto checkpoint = m5::NativeCheckpoint::Open(root);
     const auto config = m5::Config::Parse(checkpoint.params());
     Check(config.blocks.size() == 40, "40 blocks");
     const auto tensors = checkpoint.Tensors();

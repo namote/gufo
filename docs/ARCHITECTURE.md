@@ -99,9 +99,7 @@ A model package contains its definition and the code that binds it:
 2. **Weight map**: logical fields, tensor names, dimensions and kernel roles.
    The GGUF and safetensors readers own the storage. Shared binders validate
    names, axes and encoded extents, and check that a weight map claims
-   every tensor of an indexed checkpoint. A lineage's checkpoint layout
-   (the Mistral-native params.json, consolidated shards and tekken.json)
-   is read by its family. `core/weights` selects the resident
+   every tensor of an indexed checkpoint. `core/weights` selects the resident
    format by role. `core/hip` places rows, packed EXL3 descriptors and mapped
    regions and accounts for their allocation in bytes. Target and draft
    models supply their maps and any checkpoint-specific transformations.

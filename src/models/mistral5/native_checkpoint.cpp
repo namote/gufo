@@ -1,4 +1,4 @@
-#include "src/families/mistral/native_checkpoint.hpp"
+#include "src/models/mistral5/native_checkpoint.hpp"
 
 #include <set>
 #include <stdexcept>
@@ -9,7 +9,7 @@
 
 #include "src/core/json_file.hpp"
 
-namespace gufo::families::mistral {
+namespace gufo::models::mistral5 {
 namespace {
 
 void RequireFile(const std::filesystem::path& path) {
@@ -59,4 +59,4 @@ std::unique_ptr<core::GgufReader> NativeCheckpoint::Metadata(
   return core::GgufReader::FromMetadata(std::move(metadata));
 }
 
-}  // namespace gufo::families::mistral
+}  // namespace gufo::models::mistral5

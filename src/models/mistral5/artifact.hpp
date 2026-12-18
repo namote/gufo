@@ -8,7 +8,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/text/native_artifact.hpp"
-#include "src/families/mistral/native_checkpoint.hpp"
+#include "src/models/mistral5/native_checkpoint.hpp"
 
 namespace gufo::models::mistral5 {
 
@@ -23,8 +23,8 @@ inline constexpr std::string_view kArchitecture = "mistral5";
 [[nodiscard]] std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     const std::filesystem::path& directory, std::string* error);
 
-inline constexpr cli::NativeArtifact kNativeArtifact{
-    families::mistral::kParams, Recognizes, OpenArtifactMetadata};
+inline constexpr cli::NativeArtifact kNativeArtifact{kParams, Recognizes,
+                                                     OpenArtifactMetadata};
 
 }  // namespace gufo::models::mistral5
 

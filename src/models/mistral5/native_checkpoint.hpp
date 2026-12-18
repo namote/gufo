@@ -1,10 +1,10 @@
-#ifndef GUFO_FAMILIES_MISTRAL_NATIVE_CHECKPOINT_HPP_
-#define GUFO_FAMILIES_MISTRAL_NATIVE_CHECKPOINT_HPP_
+#ifndef GUFO_MODELS_MISTRAL5_NATIVE_CHECKPOINT_HPP_
+#define GUFO_MODELS_MISTRAL5_NATIVE_CHECKPOINT_HPP_
 
 // A Mistral-native checkpoint directory: params.json (architecture),
 // tekken.json (tokenizer) and consolidated.safetensors.index.json with the
-// shards it names. Models of the lineage read their config from params() and
-// match their weight map against Tensors().
+// shards it names. The package reads its config from params() and matches
+// its weight map against Tensors().
 
 #include <filesystem>
 #include <memory>
@@ -14,7 +14,7 @@
 #include "src/core/json.hpp"
 #include "src/core/weights/safetensors_index.hpp"
 
-namespace gufo::families::mistral {
+namespace gufo::models::mistral5 {
 
 inline constexpr std::string_view kParams = "params.json";
 inline constexpr std::string_view kTokenizer = "tekken.json";
@@ -48,6 +48,6 @@ private:
   json::Value params_;
 };
 
-}  // namespace gufo::families::mistral
+}  // namespace gufo::models::mistral5
 
-#endif  // GUFO_FAMILIES_MISTRAL_NATIVE_CHECKPOINT_HPP_
+#endif  // GUFO_MODELS_MISTRAL5_NATIVE_CHECKPOINT_HPP_

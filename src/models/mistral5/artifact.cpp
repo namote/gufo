@@ -16,8 +16,7 @@ bool Recognizes(const json::Value& params) {
 std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
     const std::filesystem::path& directory, std::string* error) {
   try {
-    const auto checkpoint =
-        families::mistral::NativeCheckpoint::Open(directory);
+    const auto checkpoint = NativeCheckpoint::Open(directory);
     const auto config = Config::Parse(checkpoint.params());
     const auto problems = CheckWeights(config, checkpoint.Tensors());
     if (!problems.empty()) {
