@@ -575,7 +575,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
         if (!q::GatedDeltaNetBatch(batch_items.get(), items.size(), kTokens, 2U,
                                    kChannels, kZ, d_conv_w.get(), d_a.get(),
                                    d_dt.get(), d_norm_w.get(), kKHeads, kVHeads,
-                                   kEps, nullptr, false, format))
+                                   kDim, kEps, nullptr, false, format))
           throw std::runtime_error("GDN batch launch failed");
       };
       auto forward = [&](std::uint32_t n, float* ss, float* cs,
@@ -680,7 +680,7 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                              hipMemcpyHostToDevice),
                    "FP16 restore upload");
           q::RestoreGdnState(d_half.get(), q::GdnStateFormat::kFp16, rows, keep,
-                             kTokens, kKHeads, kVHeads, nullptr);
+                             kTokens, kKHeads, kVHeads, kDim, nullptr);
           CheckHip(hipMemcpy(half.data(), d_half.get(), d_half.bytes(),
                              hipMemcpyDeviceToHost),
                    "FP16 restore download");
@@ -691,7 +691,8 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
           replay.rows[i] = state_snaps.get() + state_offsets[i];
         Upload(&current_state, state);
         q::RestoreGdnState(current_state.get(), q::GdnStateFormat::kFp32,
-                           replay, keep, kTokens, kKHeads, kVHeads, nullptr);
+                           replay, keep, kTokens, kKHeads, kVHeads, kDim,
+                           nullptr);
         const auto restored_state = Download(&current_state, kStateCount);
         CheckValues(prefix.state, restored_state, "restored prefix");
         if ((keep < kTokens &&
@@ -768,10 +769,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
                    std::vector<float>(kConvState, kSentinel));
           }
           q::RestoreGdnLayers(batch.Upload(), q::GdnStateFormat::kFp32, keep,
-                              kTokens, kKHeads, kVHeads,
+                              kTokens, kKHeads, kVHeads, kDim,
                               static_cast<std::uint32_t>(kConvState), nullptr);
           q::RestoreGdnLayers(half_batch.Upload(), q::GdnStateFormat::kFp16,
-                              keep, kTokens, kKHeads, kVHeads,
+                              keep, kTokens, kKHeads, kVHeads, kDim,
                               static_cast<std::uint32_t>(kConvState), nullptr);
           // Layer 0 has the shared fixture's state and records.
           CheckValues(prefix.state, want32[0], "replayed first layer");
@@ -854,10 +855,10 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               reset(l);
               q::RestoreGdnState(dst32[l]->get(), q::GdnStateFormat::kFp32,
                                  layer_rows[l], rows, kTokens, kKHeads, kVHeads,
-                                 nullptr, src32[l]->get());
+                                 kDim, nullptr, src32[l]->get());
               q::RestoreGdnState(dst16[l]->get(), q::GdnStateFormat::kFp16,
                                  layer_rows[l], rows, kTokens, kKHeads, kVHeads,
-                                 nullptr, src16[l]->get());
+                                 kDim, nullptr, src16[l]->get());
               CheckHip(hipDeviceSynchronize(), "GDN source commit");
               check(l, rows, "single");
             }
@@ -872,11 +873,11 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
               from16[l].rows = layer_rows[l];
             }
             q::RestoreGdnLayers(from32.Upload(), q::GdnStateFormat::kFp32, rows,
-                                kTokens, kKHeads, kVHeads,
+                                kTokens, kKHeads, kVHeads, kDim,
                                 static_cast<std::uint32_t>(kConvState),
                                 nullptr);
             q::RestoreGdnLayers(from16.Upload(), q::GdnStateFormat::kFp16, rows,
-                                kTokens, kKHeads, kVHeads,
+                                kTokens, kKHeads, kVHeads, kDim,
                                 static_cast<std::uint32_t>(kConvState),
                                 nullptr);
             CheckHip(hipDeviceSynchronize(), "GDN source layer commit");
@@ -917,13 +918,13 @@ int RunCase(std::uint32_t kTokens, bool extreme_gates = false) {
             throw std::runtime_error("packed FP16 modified deferred state");
           const auto keep = kTokens / 2;
           q::RestoreGdnState(live.get(), q::GdnStateFormat::kFp16, rows, keep,
-                             kTokens, kKHeads, kVHeads, nullptr);
+                             kTokens, kKHeads, kVHeads, kDim, nullptr);
           CheckValues(scalar(keep, seed).state, read(), "packed FP16 prefix");
           CheckHip(hipMemcpy(live.get(), half.data(), live.bytes(),
                              hipMemcpyHostToDevice),
                    "packed FP16 reset");
           q::RestoreGdnState(live.get(), q::GdnStateFormat::kFp16, rows,
-                             kTokens, kTokens, kKHeads, kVHeads, nullptr);
+                             kTokens, kTokens, kKHeads, kVHeads, kDim, nullptr);
         }
         CheckValues(expected.state, read(), "packed FP16 state");
       }
@@ -1570,7 +1571,7 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
             "stable batch descriptor");
         if (!q::GatedDeltaNetBatch(items.get(), 1, count, 1U, kChannels, kZ,
                                    d_conv_w.get(), d_a.get(), d_dt.get(),
-                                   d_norm_w.get(), kKHeads, kVHeads, kEps,
+                                   d_norm_w.get(), kKHeads, kVHeads, kDim, kEps,
                                    nullptr, true))
           throw std::runtime_error("stable GDN batch launch failed");
         CheckHip(hipDeviceSynchronize(), "stable GDN batch");
@@ -1633,7 +1634,7 @@ int RunStableDecodeCase(std::uint32_t kTokens) {
       if (!bytes_equal(Download(&d_state, kStateCount), state))
         throw std::runtime_error("stable decode verify wrote its state early");
       q::RestoreGdnState(d_state.get(), q::GdnStateFormat::kFp32, states,
-                         kTokens, kTokens, kKHeads, kVHeads, nullptr);
+                         kTokens, kTokens, kKHeads, kVHeads, kDim, nullptr);
     }
     CheckHip(hipDeviceSynchronize(), "stable decode GDN commit");
     const StableResult verified{Download(&d_out, kOut),
@@ -1801,7 +1802,7 @@ void CheckFusedDecode(std::uint32_t n, q::GdnStateFormat format,
           throw std::runtime_error("decode rollback history");
       }
       q::RestoreGdnState(d_state.get(), format, records, n, n, kKHeads, kVHeads,
-                         nullptr);
+                         kDim, nullptr);
     }
     CheckValues(ref.state,
                 DecodeState(DownloadBytes(d_state.get(), state_bytes), half),
@@ -1894,7 +1895,7 @@ void CheckApplyGdnChains(q::GdnStateFormat format) {
       }
 
       if (!q::ApplyGdnChains(layers.Upload(), format, start, rows, round,
-                             kKHeads, kVHeads, nullptr))
+                             kKHeads, kVHeads, kDim, nullptr))
         throw std::runtime_error("ApplyGdnChains refused five layers");
       CheckHip(hipGetLastError(), "ApplyGdnChains");
       for (int l = 0; l < kLayers; ++l) {
@@ -2097,7 +2098,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
                          hipMemcpyHostToDevice),
                "full end start");
       q::RestoreGdnState(full_end.get(), format, plain.records, n, n, kKHeads,
-                         kVHeads, nullptr);
+                         kVHeads, kDim, nullptr);
       CheckHip(hipDeviceSynchronize(), "full end");
       CheckValues(full.state,
                   DecodeState(DownloadBytes(full_end.get(), state_bytes), half),
@@ -2123,7 +2124,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
                            hipMemcpyHostToDevice),
                  "restore seed");
         q::RestoreGdnState(full_end.get(), format, stored.records, n, n,
-                           kKHeads, kVHeads, nullptr);
+                           kKHeads, kVHeads, kDim, nullptr);
         CheckValues(
             full.state,
             DecodeState(DownloadBytes(full_end.get(), state_bytes), half),
@@ -2144,7 +2145,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
     }
     if (speculative)
       q::RestoreGdnState(plain.state.get(), format, plain.records, keep, n,
-                         kKHeads, kVHeads, nullptr);
+                         kKHeads, kVHeads, kDim, nullptr);
     if (keep < n)
       CheckHip(hipMemcpy(plain.conv.get(), plain.history.rows[keep - 1],
                          conv_floats * 4, hipMemcpyDeviceToDevice),
@@ -2204,7 +2205,7 @@ void CheckChainedPasses(q::GdnStateFormat format, ChainRoute route,
     layers[0].ring = d_ring.get();
 
     if (!q::ApplyGdnChains(layers.Upload(), format, start, rows, round, kKHeads,
-                           kVHeads, nullptr))
+                           kVHeads, kDim, nullptr))
       throw std::runtime_error("ApplyGdnChains refused one layer");
     CheckHip(hipDeviceSynchronize(), "materialize");
     auto accepted = keep == n ? full : scalar(keep);

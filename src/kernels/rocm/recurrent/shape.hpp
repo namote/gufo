@@ -4,8 +4,17 @@
 namespace gufo::hip::recurrent {
 // Four FP32 values per wave lane form a 128-key register stripe.
 inline constexpr unsigned kDeltaHeadTile = 32 * 4;
+// The resident decode tile and the row-split prefill tile hold whole square
+// heads in registers.
 constexpr bool ResidentDeltaShape(unsigned keys, unsigned values) {
   return keys == kDeltaHeadTile && values == kDeltaHeadTile;
+}
+// Gated delta heads (gdn.hip): keys fill one stripe (four lanes per state
+// row), value rows split into 32-row blocks, and one wave gates a head row
+// with at most four values per lane.
+constexpr bool GdnHeadShape(unsigned keys, unsigned values) {
+  return keys == kDeltaHeadTile && values && values % 32 == 0 &&
+         values <= kDeltaHeadTile;
 }
 inline constexpr unsigned kSsmConvTaps = 4;
 // The projection convolve epilogue publishes rows in these LDS groups.

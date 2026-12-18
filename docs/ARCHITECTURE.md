@@ -281,7 +281,7 @@ is created when its first kernel moves in:
 | `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
 | `residual/` | Gated residual streams, HC projection, combine, normalization and injection |
 | `moe/` | Softmax and biased sigmoid top-k, expert buckets, row-mapped projections and weighted combine. EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
-| `recurrent/` | Gated DeltaNet state update and replay, causal depthwise convolution, prefix history and gated head output |
+| `recurrent/` | Gated DeltaNet / DeltaProduct state update (n delta steps per token, run-time value width) and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
 | `epilogue/` | The add-term (section 5) |
 | `sampling/` | Argmax, penalties, candidate ranking, categorical and speculative sampling |

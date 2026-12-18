@@ -22,10 +22,17 @@ namespace recurrent {
 // (gemm/half_fragments.hpp) over the output row width.
 enum class HeadOutput { kFloat, kHalf, kTiledQ8, kHalfFragments };
 enum class GateActivation { kSigmoid, kSilu };
+// kNormFirst: RMSNorm(o) * w * gate(z). kGateFirst: RMSNorm(o * gate(z)) * w.
+enum class GateOrder { kNormFirst, kGateFirst };
+/// Zero strides: gate rows `row_stride` apart, output rows likewise, one
+/// norm weight row shared by every head. A `weight_stride` gives each head
+/// its own weights, head h's at weight + h * weight_stride.
 struct HeadGate {
   GateActivation activation{GateActivation::kSilu};
   float epsilon{1e-6F};
   std::size_t gate_stride{}, output_stride{};
+  GateOrder order{GateOrder::kNormFirst};
+  std::size_t weight_stride{};
 };
 void StoreGatedHeads(const float* raw, const float* weight, const float* gate,
                      void* output, std::size_t rows, std::size_t row_stride,

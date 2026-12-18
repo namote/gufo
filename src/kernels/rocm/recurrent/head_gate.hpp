@@ -4,17 +4,31 @@
 #include "src/kernels/rocm/w8a8/tiled_q8.hpp"
 
 namespace gufo::hip::recurrent {
-// One wave owns one value head; lane i holds channels i, i+32, ... .
+// One wave owns one value head; lane i holds channels i, i+32, ... . The
+// gate multiplies the normalized row (kNormFirst) or the raw row before its
+// RMS (kGateFirst).
 template<bool Preloaded = false, unsigned Values>
 __device__ __forceinline__ void GatedHeadValues(
     float (&values)[Values], const float* raw, const float* weight,
     const float* gate, unsigned width, unsigned lane, float eps,
-    GateActivation activation, bool use_gate = true) {
+    GateActivation activation, bool use_gate = true,
+    GateOrder order = GateOrder::kNormFirst) {
+  const bool gated = gate && use_gate;
+  const auto gain = [&](unsigned j, unsigned c) {
+#pragma clang fp contract(off) reassociate(off)
+    const float g = gate[Preloaded ? j : c], sigmoid = activation::SigmoidF(g);
+    return activation == GateActivation::kSilu ? g * sigmoid : sigmoid;
+  };
+  const bool gate_first = gated && order == GateOrder::kGateFirst;
   float squared = 0.0F;
 #pragma unroll
   for (unsigned j = 0; j < Values; ++j) {
     const auto c = 32 * j + lane;
     values[j] = c < width ? raw[c] : 0.0F;
+    if (gate_first && c < width) {
+#pragma clang fp contract(off) reassociate(off)
+      values[j] *= gain(j, c);
+    }
     squared = fmaf(values[j], values[j], squared);
   }
   // epilogue.hip compiles strict and gdn.hip / delta_rows.hip fast: an
@@ -34,10 +48,8 @@ __device__ __forceinline__ void GatedHeadValues(
 #pragma clang fp contract(off) reassociate(off)
       const auto i = Preloaded ? j : c;
       float v = values[j] * inv * (weight ? weight[i] : 1.0F);
-      if (gate && use_gate) {
-        const float g = gate[i], sigmoid = activation::SigmoidF(g);
-        v *= activation == GateActivation::kSilu ? g * sigmoid : sigmoid;
-      }
+      if (gated && !gate_first)
+        v *= gain(j, c);
       values[j] = v;
     }
   }

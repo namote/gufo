@@ -295,7 +295,9 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
   };
   HeadStrip weight, current_gate;
   if constexpr (FuseHead) {
-    weight = load_strip(output.weight, 1.F);
+    weight = load_strip(
+        output.weight ? output.weight + h * output.math.weight_stride : nullptr,
+        1.F);
     const auto first = fetch(0, true);
     current_gate = first.gate;
     stage(0, 0, first);
@@ -412,7 +414,8 @@ __launch_bounds__(256) __global__ void BatchedDeltaNetRowSplitKernel(
         float values[kRowSplitDim / 32];
         recurrent::GatedHeadValues<true>(
             values, raw, weight.data(), current_gate.data(), kRowSplitDim, lane,
-            output.math.epsilon, output.math.activation, gate != nullptr);
+            output.math.epsilon, output.math.activation, gate != nullptr,
+            output.math.order);
 #pragma unroll
         for (unsigned j = 0; j < kRowSplitDim / 32; ++j) {
           const auto c = j * 32 + lane;

@@ -642,6 +642,17 @@ if (BUILD_TESTING)
   add_test(NAME launch_plan_test COMMAND launch_plan_test)
   set_tests_properties(launch_plan_test PROPERTIES LABELS "cpu;core")
 
+  # Definition checks of the gated delta (GDN / GDP) oracle the recurrent
+  # kernel tests compare against.
+  add_executable(delta_product_reference_test
+    tests/kernels/delta_product_reference_test.cpp)
+  target_include_directories(delta_product_reference_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME delta_product_reference_test
+    COMMAND delta_product_reference_test)
+  set_tests_properties(delta_product_reference_test PROPERTIES
+    LABELS "cpu;kernels;recurrent")
+
   add_executable(attention_test tests/core/attention_test.cpp)
   target_include_directories(attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME attention_test COMMAND attention_test)
@@ -1105,6 +1116,13 @@ if (BUILD_TESTING)
     target_link_libraries(hip_weight_upload_test PRIVATE gufo_core)
     add_test(NAME hip_weight_upload_test COMMAND hip_weight_upload_test)
     set_tests_properties(hip_weight_upload_test PROPERTIES LABELS "hip;gpu;gfx1151")
+
+    add_executable(delta_product_ops_test
+      tests/kernels/delta_product_ops_test.cpp)
+    target_link_libraries(delta_product_ops_test PRIVATE gufo_core hip::host)
+    add_test(NAME delta_product_ops_test COMMAND delta_product_ops_test)
+    set_tests_properties(delta_product_ops_test PROPERTIES
+      LABELS "gpu;hip;gfx1151;recurrent")
 
     add_executable(ggml_indexed_test tests/kernels/ggml_indexed_test.cpp)
     target_link_libraries(ggml_indexed_test PRIVATE gufo_core hip::host)

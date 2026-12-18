@@ -28,9 +28,10 @@ __global__ void GatedHeads(const float* raw, const float* weight,
   const unsigned lane = threadIdx.x % kWave, h = head % heads;
   const auto t = head / heads, base = t * row_stride + h * width;
   float values[kValues];
-  GatedHeadValues(values, raw + base, weight,
+  GatedHeadValues(values, raw + base,
+                  weight ? weight + h * math.weight_stride : nullptr,
                   gate ? gate + t * math.gate_stride + h * width : nullptr,
-                  width, lane, math.epsilon, math.activation);
+                  width, lane, math.epsilon, math.activation, true, math.order);
   const auto dest = t * math.output_stride + h * width;
   if (signs)
     hadamard::RotateSegmentStrided<kValues>(
@@ -67,7 +68,7 @@ void StoreGatedHeads(const float* raw, const float* weight, const float* gate,
       (format == HeadOutput::kTiledQ8 &&
        !IsFusedSSMEpilogueQuantizeQ8_1Supported(width, row_stride)))
     throw std::invalid_argument("unsupported recurrent gate output geometry");
-  if (math.activation == GateActivation::kSilu)
+  if (!math.gate_stride)
     math.gate_stride = row_stride;
   if (!math.output_stride)
     math.output_stride = row_stride;

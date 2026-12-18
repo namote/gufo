@@ -527,8 +527,8 @@ struct Executor::BatchCall {
                active, layout.inputs_layout.columns.first_stride,
                layout.inputs_layout.columns.second_stride, l.ssm_conv1d.f32(),
                l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
-               c.ssm_num_k_heads, c.ssm_num_v_heads, c.rms_eps, e.stream_,
-               e.format_.stable_conv, e.options_.recurrent_state) ||
+               c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim, c.rms_eps,
+               e.stream_, e.format_.stable_conv, e.options_.recurrent_state) ||
            Fail(error, "batched GatedDeltaNet launch failed");
   }
   template<auto W, auto X>

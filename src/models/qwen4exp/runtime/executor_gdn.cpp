@@ -367,7 +367,8 @@ bool Session::RecurrentChain::Prepare(const Session& session,
   }
   const auto& c = session.owner_->config();
   if (!ApplyGdnChains(session.chain_layers_, session.state_format_, start, rows,
-                      round, c.ssm_num_k_heads, c.ssm_num_v_heads, stream) ||
+                      round, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                      c.ssm_head_dim, stream) ||
       !Check(hipGetLastError(), "recurrent chain", error) ||
       (wait &&
        !Check(hipStreamSynchronize(stream), "recurrent chain", error))) {
@@ -412,7 +413,8 @@ bool Executor::CommitGdnStates(Session& session, std::uint32_t keep,
   if (!batch)
     return false;
   RestoreGdnLayers(*batch, options_.recurrent_state, keep, n, c.ssm_num_k_heads,
-                   c.ssm_num_v_heads, c.ConvHistoryElements(), stream_);
+                   c.ssm_num_v_heads, c.ssm_head_dim, c.ConvHistoryElements(),
+                   stream_);
   return Check(hipGetLastError(), "state commit", error_msg);
 }
 
@@ -453,7 +455,7 @@ bool Executor::SegmentedRecurrent::Retain(std::uint32_t keep) {
       return false;
     RestoreGdnLayers(*batch, e.options_.recurrent_state, rows,
                      this->rows.rows(s), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                     conv_elems, e.stream_);
+                     c.ssm_head_dim, conv_elems, e.stream_);
     if (!Check(hipGetLastError(), "wide state commit", error))
       return false;
   }
@@ -502,7 +504,8 @@ bool Executor::WideSlotFrame::TransferRecurrent(bool restore) {
   if (!layers)
     return false;
   RestoreGdnLayers(*layers, e.options_.recurrent_state, 0, 1, c.ssm_num_k_heads,
-                   c.ssm_num_v_heads, c.ConvHistoryElements(), e.stream_);
+                   c.ssm_num_v_heads, c.ssm_head_dim, c.ConvHistoryElements(),
+                   e.stream_);
   return Check(hipGetLastError(), "wide recurrent base", error);
 }
 
