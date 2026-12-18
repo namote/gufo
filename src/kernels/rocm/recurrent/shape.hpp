@@ -18,8 +18,9 @@ constexpr bool GdnHeadShape(unsigned keys, unsigned values) {
 }
 // The chunked prefill (delta_chunks.hip) walks a pass in chunks of
 // kDeltaChunk delta sub-steps (tokens x steps) per workgroup of
-// kDeltaChunkValues value rows: its LDS (60 KB of 64) holds the chunk's F16
-// keys and queries, their transposes, the decayed products and the solve.
+// kDeltaChunkValues value rows: its LDS (42 KB, three workgroups per WGP)
+// holds the chunk's F16 keys and their transpose, S0, the decayed products
+// and the solve.
 inline constexpr unsigned kDeltaChunk = 64;
 inline constexpr unsigned kDeltaChunkValues = 32;
 constexpr bool ChunkedDeltaShape(unsigned keys, unsigned values) {
@@ -27,8 +28,11 @@ constexpr bool ChunkedDeltaShape(unsigned keys, unsigned values) {
 }
 // A prefill pass of at least this many delta sub-steps takes the chunked
 // route; shorter ones keep the token-serial and row-split routes.
-// TEMPORARY(unmeasured): two chunks, not yet timed against the row-split
-// and token-serial kernels (GFX1151-KNOWHOW, chunked GDN prefill entry).
+// Against the token-serial kernel (NemoChonk, 24 heads, three steps) the
+// chunks win from 64 rows (95 against 115 us a layer) and lose about 18 us
+// (serial time scaled linearly) at 43 rows, the smallest pass taking them
+// (GFX1151-KNOWHOW, Mistral 5 Nano prefill). TEMPORARY(unmeasured): the
+// crossover against the row-split kernel (Qwen GDN).
 constexpr bool ChunkedDeltaRows(unsigned sub_steps) {
   return sub_steps >= 2 * kDeltaChunk;
 }

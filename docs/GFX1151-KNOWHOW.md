@@ -144,6 +144,38 @@ GB/s).
   (four top-2048 selections overflow the 2052-entry list past ~2.1k tokens
   and take the bitmask fallback).
 
+- **Chunked GDN in one round: LDS 60.4 -> 43.0 KB (kept; shared kernel,
+  Qwen GDN too).** `GdnChunkKernel` with 60 KB LDS fit two workgroups per
+  WGP, 40 slots: Mistral's 24 heads x 2 value tiles = 48 workgroups ran two
+  rounds (bench `build/m5/pf/src/gdn_chunk_bench.hip`, 2048 tokens, 3
+  steps: 40 workgroups 2890 us, 48 5656 us, 96 8612 us). Now 3 per WGP:
+  LDS regions alias by lifetime (K | K^T transposed in place through
+  registers; S0 | the solve's W; A | W^T and its decayed form; P |
+  checkpoint weights) and each wave streams its own 16 query rows from
+  global per K16 step (P blocks of its row and Q S0^T there; A's ten
+  blocks spread 4 - w per wave), two barriers per chunk fewer. Kernel:
+  Mistral shape 5656 -> 3190 us, Qwen shape (32 heads x 128 values, 1
+  step, 2048 tokens) 4412 -> 3817 us; 64 rows Mistral 163 -> 95 us, 128
+  tokens Qwen 240 -> 208 us. VGPRs stay 256 (spills F32 state 26, F16 4;
+  before 12 / 0). Model, serving shape, 2048 rows: 8k 1437 -> 1520 /
+  1506, 16k 1424 -> 1493 tok/s. Quality: NLL 0.362700 -> 0.362695;
+  16-row logits mean KL 0.00116, top-1 88/89 (unchanged).
+  `delta_chunk_ops_test` passes (first GPU run of it).
+- **GDN route crossover (measured, NemoChonk).** Token-serial `GdnKernel`
+  against the chunks before the LDS cut (traces, per layer call): 64 rows
+  115 vs 174 us, 512 rows 1.40 vs 1.49 ms, 2048 rows 5.95 vs 5.80 ms; after
+  it the chunks take 95 us at 64 rows, so they win from 64 rows; at 43 rows
+  (129 sub-steps, the smallest chunked pass) serial is about 77 us (scaled
+  linearly from 64 rows, not measured) against
+  95. `ChunkedDeltaRows` stays at two chunks (the loss is under 1 ms per
+  pass there); the row-split crossover for Qwen GDN is still unmeasured.
+- **Pass width re-measured after the attention and GDN changes:** 16k,
+  1024 rows 1292, 2048 1382-1424, 4096 1380 tok/s; 2048 stays.
+- **MXFP4 routed fetch of whole 16-byte blocks per lane (rejected).** Each
+  lane fetched both K16 halves and decoded its own instead of the
+  ds_swizzle exchange: 2048 rows up 5873 -> 6415 us, down 6477 -> 6620; 512
+  rows 4419 -> 4725 / 4481 -> 4537. Slower; the swizzle stays.
+
 ## Mistral 5 Nano single-session decode (2026-12-19)
 
 Device probe `mistral5_device_probe --rows 1 --prompt-len 1 --context 4096`

@@ -61,28 +61,35 @@ __host__ __device__ constexpr unsigned Tri(unsigned b, unsigned c) {
   return b * (b + 1) / 2 + c;
 }
 
+// Each region holds one array per phase of a chunk: the keys (K, then K^T
+// in place), S0 (then the solve's W), A (then W^T and its decayed form), P
+// (then a checkpoint's weights). Queries stay in their wave's registers.
 struct ChunkLds {
   union {
     alignas(16) _Float16 k[kC][kKeyPitch];
+    alignas(16) _Float16 kt[kD][kStepPitch];  // K^T
+  } keys;
+  union {
+    alignas(16) _Float16 s0[kV][kKeyPitch];
+    alignas(16) float w[kC][kV];
+  } state;
+  union {
+    alignas(16) float a[kTriBlocks][16][16];
     struct {
-      alignas(16) float w[kC][kV];
       alignas(16) _Float16 wt[kV][kStepPitch];  // W^T
       alignas(16) _Float16 wd[kV][kStepPitch];  // (exp(G_last - G) W)^T
-    } solve;
-  } r1;
-  union {
-    alignas(16) _Float16 q[kC][kKeyPitch];
-    alignas(16) _Float16 kt[kD][kStepPitch];  // K^T
-  } r2;
-  alignas(16) float a[kTriBlocks][16][16];
+    } solved;
+  } tri;
   union {
     alignas(16) _Float16 p[kTriBlocks][16][16];
     alignas(16) _Float16 wc[kV][kStepPitch];  // a checkpoint's weights
   } r4;
-  alignas(16) _Float16 s0[kV][kKeyPitch];
   float beta[kC], gamma[kC];
 };
-static_assert(sizeof(ChunkLds) <= 64 * 1024);
+// Three workgroups share a WGP's 128 KB: a head with two value tiles (48
+// workgroups at 24 heads) then runs in one round of the 60 slots, not two
+// of 40 (KNOWHOW, chunked GDN 2026-12-19).
+static_assert(3 * sizeof(ChunkLds) <= 128 * 1024);
 
 __device__ __forceinline__ HalfFragment Frag(const _Float16* p) {
   union {
@@ -140,8 +147,8 @@ __launch_bounds__(kChunkThreads) __global__
   const unsigned v_heads = args.v_heads, values = args.values;
   const unsigned kh = h % k_heads;
   const std::size_t total = std::size_t{args.n_tokens} * steps;
-  const std::size_t channels =
-      std::size_t{1 + steps} * k_heads * kD + std::size_t{steps} * v_heads * values;
+  const std::size_t channels = std::size_t{1 + steps} * k_heads * kD +
+                               std::size_t{steps} * v_heads * values;
   const std::size_t v_base = std::size_t{1 + steps} * k_heads * kD +
                              std::size_t{h} * steps * values + j0;
   const float a_h = args.a[h], dt_h = args.dt[h];
@@ -171,13 +178,13 @@ __launch_bounds__(kChunkThreads) __global__
     for (unsigned u = 0; u < 4; ++u)
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
-        lds.s0[16 * jt + 2 * i + half][16 * (it0 + u) + sub] =
+        lds.state.s0[16 * jt + 2 * i + half][16 * (it0 + u) + sub] =
             Operand(S[u][i]);
   };
   // The state after chunk sub-step `last` with the weights in `weights`
   // (exp(G_last - G_m) w_m for m <= last, zero after) into `out`.
-  const auto advance = [&](Fragment(&out)[4], const _Float16 (*weights)[kStepPitch],
-                           float decay) {
+  const auto advance = [&](Fragment(&out)[4],
+                           const _Float16 (*weights)[kStepPitch], float decay) {
 #pragma unroll
     for (unsigned u = 0; u < 4; ++u) {
       Fragment acc;
@@ -187,34 +194,28 @@ __launch_bounds__(kChunkThreads) __global__
 #pragma unroll
       for (unsigned kc = 0; kc < kC / 16; ++kc)
         acc = Mma(Frag(weights[16 * jt + sub] + 16 * kc),
-                  Frag(lds.r2.kt[16 * (it0 + u) + sub] + 16 * kc), acc);
+                  Frag(lds.keys.kt[16 * (it0 + u) + sub] + 16 * kc), acc);
       out[u] = acc;
     }
   };
   publish_s0();
 
   for (std::size_t base = 0; base < total; base += kC) {
-    // The chunk's keys and queries (F16) and gates; past the pass every
-    // operand is zero, which leaves the state and earlier rows unchanged.
+    // The chunk's keys (F16) and gates; past the pass every operand is
+    // zero, which leaves the state and earlier rows unchanged.
     for (unsigned e = tid; e < kC * kD / 4; e += kChunkThreads) {
       const unsigned r = e / (kD / 4), c = 4 * (e % (kD / 4));
       const std::size_t p = base + r;
-      float4 kv{}, qv{};
+      float4 kv{};
       if (p < total) {
         const std::size_t t = p / steps, s = p % steps;
         kv = *reinterpret_cast<const float4*>(
             args.kn + ((t * k_heads + kh) * steps + s) * kD + c);
-        qv = *reinterpret_cast<const float4*>(args.qn +
-                                              (t * k_heads + kh) * kD + c);
       }
-      lds.r1.k[r][c] = static_cast<_Float16>(kv.x);
-      lds.r1.k[r][c + 1] = static_cast<_Float16>(kv.y);
-      lds.r1.k[r][c + 2] = static_cast<_Float16>(kv.z);
-      lds.r1.k[r][c + 3] = static_cast<_Float16>(kv.w);
-      lds.r2.q[r][c] = static_cast<_Float16>(qv.x);
-      lds.r2.q[r][c + 1] = static_cast<_Float16>(qv.y);
-      lds.r2.q[r][c + 2] = static_cast<_Float16>(qv.z);
-      lds.r2.q[r][c + 3] = static_cast<_Float16>(qv.w);
+      lds.keys.k[r][c] = static_cast<_Float16>(kv.x);
+      lds.keys.k[r][c + 1] = static_cast<_Float16>(kv.y);
+      lds.keys.k[r][c + 2] = static_cast<_Float16>(kv.z);
+      lds.keys.k[r][c + 3] = static_cast<_Float16>(kv.w);
     }
     if (tid < kC) {
       const std::size_t p = base + tid;
@@ -246,51 +247,92 @@ __launch_bounds__(kChunkThreads) __global__
     }
     __syncthreads();
 
-    // A (F32, strictly lower) and P = exp(G_r - G_m) q_r.k_m (F16, m <= r)
-    // on the lower 16x16 blocks, five blocks per wave.
-    for (unsigned job = wave; job < 2 * kTriBlocks; job += kWaves) {
-      const bool qk = job >= kTriBlocks;
-      const unsigned tri = qk ? job - kTriBlocks : job;
+    // P = exp(G_r - G_m) q_r.k_m (F16, m <= r) on the blocks of the wave's
+    // query rows, with K S0^T and Q S0^T for its sub-step block; the query
+    // row is read from global one K16 step at a time.
+    const std::size_t qp = base + 16 * wave + sub;
+    const float* const qrow =
+        qp < total ? args.qn + ((qp / steps) * k_heads + kh) * kD : nullptr;
+    Fragment pacc[kBlocks]{}, ks[2]{}, qs[2]{};
+#pragma unroll
+    for (unsigned kk = 0; kk < kD / 16; ++kk) {
+      HalfFragment qf;
+#pragma unroll
+      for (unsigned i = 0; i < 16; i += 4) {
+        float4 v{};
+        if (qrow)
+          v = *reinterpret_cast<const float4*>(qrow + 16 * kk + i);
+        qf[i] = static_cast<_Float16>(v.x);
+        qf[i + 1] = static_cast<_Float16>(v.y);
+        qf[i + 2] = static_cast<_Float16>(v.z);
+        qf[i + 3] = static_cast<_Float16>(v.w);
+      }
+      const HalfFragment kf = Frag(lds.keys.k[16 * wave + sub] + 16 * kk);
+#pragma unroll
+      for (unsigned n0 = 0; n0 < 2; ++n0) {
+        const HalfFragment sf = Frag(lds.state.s0[16 * n0 + sub] + 16 * kk);
+        ks[n0] = Mma(kf, sf, ks[n0]);
+        qs[n0] = Mma(qf, sf, qs[n0]);
+      }
+#pragma unroll
+      for (unsigned c = 0; c < kBlocks; ++c)
+        if (c <= wave)
+          pacc[c] = Mma(qf, Frag(lds.keys.k[16 * c + sub] + 16 * kk), pacc[c]);
+    }
+#pragma unroll
+    for (unsigned c = 0; c < kBlocks; ++c) {
+      if (c > wave)
+        continue;
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned r = 16 * wave + 2 * i + half, m = 16 * c + sub;
+        const float ratio = m <= r ? __expf(lds.gamma[r] - lds.gamma[m]) : 0.0F;
+        lds.r4.p[Tri(wave, c)][2 * i + half][sub] = Operand(ratio * pacc[c][i]);
+      }
+    }
+    // A (F32, strictly lower) on the lower 16x16 blocks: wave w takes
+    // 4 - w of them beside its w + 1 blocks of P, five per wave.
+    const unsigned a_first = kBlocks * wave - wave * (wave - 1) / 2;
+    for (unsigned tri = a_first; tri < a_first + kBlocks - wave; ++tri) {
       unsigned b = 0;
       while (Tri(b + 1, 0) <= tri)
         ++b;
       const unsigned c = tri - Tri(b, 0);
-      const _Float16* left = qk ? lds.r2.q[16 * b + sub] : lds.r1.k[16 * b + sub];
-      const _Float16* right = lds.r1.k[16 * c + sub];
       Fragment acc{};
 #pragma unroll
       for (unsigned kk = 0; kk < kD / 16; ++kk)
-        acc = Mma(Frag(left + 16 * kk), Frag(right + 16 * kk), acc);
+        acc = Mma(Frag(lds.keys.k[16 * b + sub] + 16 * kk),
+                  Frag(lds.keys.k[16 * c + sub] + 16 * kk), acc);
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {
         const unsigned r = 16 * b + 2 * i + half, m = 16 * c + sub;
-        const float ratio =
-            m <= r ? __expf(lds.gamma[r] - lds.gamma[m]) : 0.0F;
-        if (qk)
-          lds.r4.p[tri][2 * i + half][sub] = Operand(ratio * acc[i]);
-        else
-          lds.a[tri][2 * i + half][sub] =
-              m < r ? lds.beta[r] * ratio * acc[i] : 0.0F;
+        lds.tri.a[tri][2 * i + half][sub] =
+            m < r ? lds.beta[r] * __expf(lds.gamma[r] - lds.gamma[m]) * acc[i]
+                  : 0.0F;
       }
     }
-    // K S0^T and Q S0^T for the wave's sub-step block.
-    Fragment ks[2]{}, qs[2]{};
+    // K^T in place, through registers, two sub-steps of a key per word
+    // (the barrier between the reads and the writes also orders every read
+    // of K and S0 above before K^T and W overwrite them).
+    {
+      constexpr unsigned kPer = kC * kD / (2 * kChunkThreads);
+      std::uint32_t moved[kPer];
 #pragma unroll
-    for (unsigned kk = 0; kk < kD / 16; ++kk) {
-      const HalfFragment kf = Frag(lds.r1.k[16 * wave + sub] + 16 * kk);
-      const HalfFragment qf = Frag(lds.r2.q[16 * wave + sub] + 16 * kk);
-#pragma unroll
-      for (unsigned n0 = 0; n0 < 2; ++n0) {
-        const HalfFragment sf = Frag(lds.s0[16 * n0 + sub] + 16 * kk);
-        ks[n0] = Mma(kf, sf, ks[n0]);
-        qs[n0] = Mma(qf, sf, qs[n0]);
+      for (unsigned n = 0; n < kPer; ++n) {
+        const unsigned e = tid + n * kChunkThreads;
+        const unsigned i = e / (kC / 2), m = 2 * (e % (kC / 2));
+        moved[n] = __builtin_bit_cast(std::uint16_t, lds.keys.k[m][i]) |
+                   std::uint32_t{
+                       __builtin_bit_cast(std::uint16_t, lds.keys.k[m + 1][i])}
+                       << 16;
       }
-    }
-    __syncthreads();
-    // K^T over the dead queries.
-    for (unsigned e = tid; e < kC * kD; e += kChunkThreads) {
-      const unsigned i = e / kC, m = e % kC;
-      lds.r2.kt[i][m] = lds.r1.k[m][i];
+      __syncthreads();
+#pragma unroll
+      for (unsigned n = 0; n < kPer; ++n) {
+        const unsigned e = tid + n * kChunkThreads;
+        const unsigned i = e / (kC / 2), m = 2 * (e % (kC / 2));
+        *reinterpret_cast<std::uint32_t*>(&lds.keys.kt[i][m]) = moved[n];
+      }
     }
     // The right-hand side beta (v - exp(G) K S0^T) and the outputs' state
     // term exp(G) Q S0^T, in the wave's registers.
@@ -311,20 +353,19 @@ __launch_bounds__(kChunkThreads) __global__
         qs[n0][i] *= decay;
       }
     }
-    __syncthreads();
 #pragma unroll
     for (unsigned n0 = 0; n0 < 2; ++n0)
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i)
-        lds.r1.solve.w[16 * wave + 2 * i + half][16 * n0 + sub] = ks[n0][i];
+        lds.state.w[16 * wave + 2 * i + half][16 * n0 + sub] = ks[n0][i];
     __syncthreads();
     // (I + A) W = rhs by 16-row blocks, one value row per lane: wave c
     // solves its diagonal block, then every later wave subtracts it from
     // its own rows. A wave's own rows are only touched by that wave.
-    auto& w = lds.r1.solve.w;
+    auto& w = lds.state.w;
     for (unsigned c = 0; c < kBlocks; ++c) {
       if (wave == c) {
-        const auto& diag = lds.a[Tri(c, c)];
+        const auto& diag = lds.tri.a[Tri(c, c)];
         float x[16];
 #pragma unroll
         for (unsigned ii = 0; ii < 16; ++ii)
@@ -340,7 +381,7 @@ __launch_bounds__(kChunkThreads) __global__
       }
       __syncthreads();
       if (wave > c) {
-        const auto& block = lds.a[Tri(wave, c)];
+        const auto& block = lds.tri.a[Tri(wave, c)];
         float solved[16];
 #pragma unroll
         for (unsigned mm = 0; mm < 16; ++mm)
@@ -360,8 +401,8 @@ __launch_bounds__(kChunkThreads) __global__
     for (unsigned e = tid; e < kC * kV; e += kChunkThreads) {
       const unsigned m = e / kV, j = e % kV;
       const float x = w[m][j];
-      lds.r1.solve.wt[j][m] = Operand(x);
-      lds.r1.solve.wd[j][m] = Operand(__expf(g_last - lds.gamma[m]) * x);
+      lds.tri.solved.wt[j][m] = Operand(x);
+      lds.tri.solved.wd[j][m] = Operand(__expf(g_last - lds.gamma[m]) * x);
     }
     __syncthreads();
     // Outputs o = exp(G) Q S0^T + P W at the token ends.
@@ -370,7 +411,7 @@ __launch_bounds__(kChunkThreads) __global__
       Fragment o = qs[n0];
       for (unsigned c = 0; c <= wave; ++c)
         o = Mma(Frag(lds.r4.p[Tri(wave, c)][sub]),
-                Frag(lds.r1.solve.wt[16 * n0 + sub] + 16 * c), o);
+                Frag(lds.tri.solved.wt[16 * n0 + sub] + 16 * c), o);
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {
         const std::size_t p = base + 16 * wave + 2 * i + half;
@@ -380,7 +421,8 @@ __launch_bounds__(kChunkThreads) __global__
       }
     }
     // A checkpoint inside this chunk: the state at its last sub-step.
-    if (has_checkpoint && checkpoint_end >= base && checkpoint_end < base + kC) {
+    if (has_checkpoint && checkpoint_end >= base &&
+        checkpoint_end < base + kC) {
       const unsigned last = static_cast<unsigned>(checkpoint_end - base);
       const float g_point = lds.gamma[last];
       __syncthreads();  // every wave has read P
@@ -400,8 +442,8 @@ __launch_bounds__(kChunkThreads) __global__
         for (unsigned i = 0; i < 8; ++i)
           StoreState(out + element(u, i), point[u][i]);
     }
-    advance(S, lds.r1.solve.wd, __expf(g_last));
-    __syncthreads();  // K^T, W and S0 are read; the next chunk reloads them
+    advance(S, lds.tri.solved.wd, __expf(g_last));
+    __syncthreads();  // K^T and W are read; the next chunk reloads them
     publish_s0();
   }
 #pragma unroll
@@ -424,14 +466,10 @@ bool LaunchGdnChunks(const float* conv_out, const float* qn, const float* kn,
     return false;
   if (n_tokens == 0)
     return true;
-  const ChunkArgs args{conv_out,         qn,
-                       kn,               alpha_beta,
-                       a,                dt,
-                       state,            raw,
-                       checkpoint.state, n_tokens,
-                       k_heads,          v_heads,
-                       heads.values,     heads.steps,
-                       checkpoint.tokens};
+  const ChunkArgs args{
+      conv_out, qn,      kn,           alpha_beta,       a,
+      dt,       state,   raw,          checkpoint.state, n_tokens,
+      k_heads,  v_heads, heads.values, heads.steps,      checkpoint.tokens};
   const dim3 grid(v_heads, heads.values / kV);
   if (format == GdnStateFormat::kFp16)
     GdnChunkKernel<__half><<<grid, kChunkThreads, 0, stream>>>(args);
