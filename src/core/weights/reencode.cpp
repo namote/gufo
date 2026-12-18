@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -137,6 +138,34 @@ void EncodeRowsQ8_0Parallel(core::GgmlType type, const std::uint8_t* src,
   ForRowRanges(rows, workers, [&](std::size_t first, std::size_t count) {
     EncodeRows(type, src + first * src_row_bytes, src_row_bytes, 0, count, cols,
                dst + first * Q8_0Bytes(1, cols));
+  });
+}
+
+void EncodeScaledE4m3RowsQ8_0(const std::uint8_t* src,
+                              std::size_t src_row_bytes, const float* scales,
+                              std::size_t block, std::size_t rows,
+                              std::size_t cols, std::uint8_t* dst,
+                              std::size_t workers) {
+  if (!block || cols % block != 0 || cols % kQ8_0BlockElements != 0)
+    throw std::invalid_argument("scaled E4M3 rows need whole Q8_0 blocks");
+  const std::size_t groups = cols / block;
+  ForRowRanges(rows, workers, [&](std::size_t first, std::size_t count) {
+    std::vector<float> row(cols);
+    for (std::size_t r = first; r < first + count; ++r) {
+      const std::uint8_t* in = src + r * src_row_bytes;
+      const float* scale = scales + r * groups;
+      for (std::size_t c = 0; c < cols; ++c) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, in + c * 2, 2);
+        const float s = scale[c / block];
+        const float w = quant::Bf16ToFloat(bits);
+        row[c] = quant::E4m3ToFloat(quant::FloatToE4m3SatRne(w / s)) * s;
+      }
+      std::uint8_t* out = dst + r * Q8_0Bytes(1, cols);
+      for (std::size_t b = 0; b < cols / kQ8_0BlockElements; ++b)
+        quant::EncodeQ8_0BlockRef(row.data() + b * kQ8_0BlockElements,
+                                  out + b * kQ8_0BlockBytes);
+    }
   });
 }
 

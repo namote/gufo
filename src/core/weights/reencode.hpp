@@ -51,6 +51,19 @@ void EncodeRowsQ8_0Parallel(core::GgmlType type, const std::uint8_t* src,
                             std::size_t cols, std::uint8_t* dst,
                             std::size_t workers);
 
+/// Microscaled E4M3 weights stored wide ("MXFP8": BF16 values `src`, rows
+/// `src_row_bytes` apart, with an F32 power-of-two scale per `block` inputs
+/// of a row, `scales` [rows][cols / block]), as Q8_0. Each value is first
+/// given its definition's rounding, w_q = e4m3(clamp(w / s, +-448)) * s
+/// (round to nearest even, subnormals included), then each 32-value block
+/// is Q8_0-encoded (quant::EncodeQ8_0BlockRef). Throws std::invalid_argument
+/// unless cols % 32 == 0, block > 0 and cols % block == 0.
+void EncodeScaledE4m3RowsQ8_0(const std::uint8_t* src,
+                              std::size_t src_row_bytes, const float* scales,
+                              std::size_t block, std::size_t rows,
+                              std::size_t cols, std::uint8_t* dst,
+                              std::size_t workers);
+
 /// Expand rows to F16, BF16 or F32. Trailing bytes in padded rows are zero.
 void DecodeFloatRows(GgmlType stored, GgmlType resident,
                      const std::uint8_t* source, std::size_t source_stride,

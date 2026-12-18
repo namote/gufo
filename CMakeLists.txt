@@ -978,6 +978,13 @@ if (BUILD_TESTING)
   add_test(NAME weight_tensors_test COMMAND weight_tensors_test)
   set_tests_properties(weight_tensors_test PROPERTIES LABELS "cpu;core;safetensors")
 
+  add_executable(scaled_e4m3_reencode_test
+    tests/core/scaled_e4m3_reencode_test.cpp)
+  target_link_libraries(scaled_e4m3_reencode_test PRIVATE gufo_core)
+  add_test(NAME scaled_e4m3_reencode_test COMMAND scaled_e4m3_reencode_test)
+  set_tests_properties(scaled_e4m3_reencode_test PROPERTIES
+    LABELS "cpu;core;quant")
+
   # mkdtemp fixtures
   if (NOT WIN32)
   add_executable(lora_adapter_test tests/core/adapt/lora_adapter_test.cpp)
