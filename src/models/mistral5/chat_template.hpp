@@ -1,0 +1,92 @@
+#pragma once
+
+// Mistral 5 chat framing (tekken v15 instruct format), its reasoning effort
+// and the text its generated tokens decode to for the serving scanners.
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/core/chat/request.hpp"
+#include "src/core/chat/tool_dialect.hpp"
+#include "src/core/reasoning.hpp"
+#include "src/core/text/tekken.hpp"
+
+namespace gufo::models::mistral5 {
+
+/// The efforts the model's settings accept (tekken.json
+/// model_settings_builder.reasoning_effort: low, high, max).
+enum class ReasoningEffort : std::uint8_t { kLow, kHigh, kMax };
+
+[[nodiscard]] std::string_view EffortName(ReasoningEffort effort) noexcept;
+
+/// Maps the provider-neutral options onto the model's efforts; an unset
+/// effort is the builder's default, high. The model always reasons, so
+/// disabled reasoning is std::invalid_argument.
+[[nodiscard]] ReasoningEffort ResolveReasoningEffort(
+    const ReasoningOptions& reasoning);
+
+/// The tool-call form the model writes: [TOOL_CALLS]name[ARGS]{json}.
+inline constexpr tokenization::ToolFormat kToolFormat =
+    tokenization::ToolFormat::kNamedJson;
+
+class ChatTemplate {
+public:
+  /// Resolves the framing tokens by their spellings. Throws
+  /// std::invalid_argument when the vocabulary lacks one. The tokenizer must
+  /// outlive the template.
+  explicit ChatTemplate(const tokenization::TekkenTokenizer& tokenizer);
+
+  /// The prompt token IDs for `request`: BOS, then each message in order.
+  /// Control tokens are inserted by ID; all message text is ordinary text.
+  /// Throws std::invalid_argument for a request the format cannot express.
+  [[nodiscard]] std::vector<std::uint32_t> Render(
+      const server::ChatRequest& request) const;
+
+  /// Appends the text the serving scanners read for generated `ids`: the
+  /// reasoning delimiters as this server's <think> and </think>, the
+  /// tool-call markers by their spellings (NamedJsonToolSyntax), every other
+  /// control token omitted and ordinary tokens as their bytes.
+  void DecodeGenerated(std::span<const std::uint32_t> ids,
+                       std::string* text) const;
+
+  /// Generated reasoning tokens: from an opening [THINK] at the start of
+  /// `ids` up to, not including, its [/THINK] (all of them while it is
+  /// open); zero when the output does not open with [THINK].
+  [[nodiscard]] std::size_t CountReasoningTokens(
+      std::span<const std::uint32_t> ids) const;
+
+  [[nodiscard]] std::uint32_t eos() const noexcept { return ids_.eos; }
+
+private:
+  struct Ids {
+    std::uint32_t bos;
+    std::uint32_t eos;
+    std::uint32_t inst;
+    std::uint32_t inst_end;
+    std::uint32_t tools;
+    std::uint32_t tools_end;
+    std::uint32_t results;
+    std::uint32_t results_end;
+    std::uint32_t tool_calls;
+    std::uint32_t args;
+    std::uint32_t system;
+    std::uint32_t system_end;
+    std::uint32_t think;
+    std::uint32_t think_end;
+    std::uint32_t settings;
+    std::uint32_t settings_end;
+  };
+
+  void Text(std::string_view text, std::vector<std::uint32_t>* ids) const;
+  void Assistant(const tokenization::ChatMessage& message, bool prefix,
+                 bool prefix_reasoning, std::vector<std::uint32_t>* ids) const;
+
+  const tokenization::TekkenTokenizer& tokenizer_;
+  Ids ids_;
+};
+
+}  // namespace gufo::models::mistral5
