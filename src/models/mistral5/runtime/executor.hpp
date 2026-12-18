@@ -23,14 +23,26 @@
 
 namespace gufo::models::mistral5::runtime {
 
+/// The prefill pass width a load takes by default: measured best at 8k
+/// (2048 rows 1368 tok/s against 1305 at 1024 and 1328 at 4096, serving
+/// shape, KNOWHOW "Mistral 5 Nano prefill", 2026-12-19). At least
+/// 16 * experts / experts_per_token rows (820 here) also keeps the routed
+/// experts on the 48-row bucket tiles (moe::HalfTileRows).
+inline constexpr std::uint32_t kPrefillPassRows = 2048;
+/// A default pass width leaves room for this many sessions of its size in
+/// the memory free beside the weights.
+inline constexpr std::uint32_t kSessionsBeside = 4;
+
 /// Capacities set at load.
 struct LoadOptions {
   /// Positions a session holds (MQA K/V, indexer keys, selection masks);
   /// zero takes the model's max_position_embeddings.
   std::uint32_t context{};
-  /// Rows of one prefill pass. TEMPORARY(unmeasured): the default 512 is
-  /// not tuned on gfx1151; the combined pass measures it.
-  std::uint32_t chunk_rows{512};
+  /// Rows of one prefill pass. Zero takes kPrefillPassRows, halved at load
+  /// while a session's width-dependent memory would take more than
+  /// 1 / kSessionsBeside of the device memory left free beside the weights
+  /// (PassRows in executor.cpp).
+  std::uint32_t chunk_rows{};
   /// Query rows one indexer selection launch scores at once: its score
   /// scratch is rows * context floats. Zero takes the rows whose scores
   /// fit in 64 MiB (TEMPORARY(unmeasured)), at least one.

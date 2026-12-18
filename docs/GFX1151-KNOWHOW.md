@@ -115,6 +115,18 @@ GB/s).
   WMMA per K32 step per wave) and bandwidth-bound near 3.6 ms, so ~4.5 ms
   each is the realistic floor against 5.9 / 6.5 ms now.
 
+- **Default pass width set at load: 2048 rows, memory-aware (kept).**
+  `LoadOptions::chunk_rows` was a fixed 512 (TEMPORARY). Serving shape
+  (`--last-logits`), 8k: 1024 rows 1305, 2048 1368 (and 1378 through the
+  new default), 4096 1328 tok/s; 512 rows 1190. Session device bytes (16k
+  context): 1.06 GB at 1024, 1.85 GB at 2048, 3.43 GB at 4096 rows. Load
+  now takes `kPrefillPassRows` = 2048 (also above the MoE bucket rule
+  16 * experts / top_k = 820 rows, where the routed tiles switch to 48
+  rows), halved while the width-dependent session bytes exceed 1/4 of the
+  device memory free beside the weights and kDispatchReserve; never below
+  a verification pass. Production default 512 -> 2048: 1190 -> 1378
+  tok/s at 8k (+16 %). Explicit `chunk_rows` (tests, probe) unchanged.
+
 ## Mistral 5 Nano single-session decode (2026-12-19)
 
 Device probe `mistral5_device_probe --rows 1 --prompt-len 1 --context 4096`

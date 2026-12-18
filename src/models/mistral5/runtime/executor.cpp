@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "src/core/hip/device_buffer.hpp"
+#include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/quant/host_convert.hpp"
@@ -284,6 +285,31 @@ private:
 
 }  // namespace
 
+namespace {
+/// kPrefillPassRows (at least a verification pass), halved while the
+/// session memory that grows with the pass width would take more than
+/// 1 / kSessionsBeside of the device memory free beside the resident
+/// weights and hip::kDispatchReserve. The context-sized part (KV, indexer
+/// keys) does not shrink with the width and is not counted.
+std::uint32_t PassRows(DeviceModel& model) {
+  std::size_t free = 0, total = 0;
+  Check(hipMemGetInfo(&free, &total), "device memory");
+  const std::size_t room =
+      free > hip::kDispatchReserve ? free - hip::kDispatchReserve : 0;
+  Require(model.options.draft_tokens < kPrefillPassRows,
+          "a verification pass (1 + draft tokens rows) exceeds the default "
+          "prefill pass");
+  const std::uint32_t least = model.options.draft_tokens + 1;
+  auto& rows = model.options.chunk_rows;
+  rows = 1;
+  const std::size_t fixed = Session::DeviceBytes(model);
+  for (rows = kPrefillPassRows; rows / 2 >= least; rows /= 2)
+    if (Session::DeviceBytes(model) - fixed <= room / kSessionsBeside)
+      break;
+  return rows;
+}
+}  // namespace
+
 std::shared_ptr<const DeviceModel> LoadDeviceModel(
     const std::filesystem::path& directory, const LoadOptions& options) {
   const auto checkpoint = CheckpointWeights::Open(directory);
@@ -295,7 +321,6 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
     model->options.context = c.max_positions;
   Require(model->options.context <= c.max_positions,
           "the context capacity exceeds max_position_embeddings");
-  Require(options.chunk_rows > 0, "prefill chunk rows must be positive");
   Require(hip::residual::WideReadShape(c.residual.streams, c.hidden) &&
               hip::residual::WideWriteShape(c.residual.streams, c.hidden),
           "the wide residual kernels do not take this stream geometry");
@@ -348,7 +373,8 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
                 c.mtp->indexer.head_dim == c.attention.indexer.head_dim,
             "the MTP indexer must have the trunk indexer's heads and head "
             "size");
-    Require(std::uint64_t{options.draft_tokens} + 1 <= options.chunk_rows,
+    Require(options.chunk_rows == 0 ||
+                std::uint64_t{options.draft_tokens} + 1 <= options.chunk_rows,
             "a verification pass (1 + draft tokens rows) exceeds the chunk "
             "rows");
     const auto& w = *checkpoint->mtp;
@@ -365,6 +391,8 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
     enc.Attention(r.block, w.attention);
     enc.Moe(r.block, w.moe);
   }
+  if (!model->options.chunk_rows)
+    model->options.chunk_rows = PassRows(*model);
   Check(hip::moe::PrepareRouterModule(), "router module");
   Check(hip::moe::PrepareHalfTiles(), "half-input tile module");
   Check(hip::recurrent::PrepareGdnModule(), "recurrent module");

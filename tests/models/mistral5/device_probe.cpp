@@ -39,7 +39,7 @@ namespace {
 [[noreturn]] void Usage(const std::string& problem) {
   std::cerr << "mistral5_device_probe: " << problem
             << "\nusage: mistral5_device_probe --model DIR (--tokens 1,2,3 | "
-               "--tokens-file F) [--rows N] [--decode-from P] [--prompt-len "
+               "--tokens-file F) [--rows N (0: the load's default)] [--decode-from P] [--prompt-len "
                "P] [--top N] [--dump-logits F] [--dump-hidden F] [--context "
                "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F] "
                "[--last-logits]\n"
@@ -122,22 +122,22 @@ int main(int argc, char** argv) {
     Usage("--model and a token sequence are required");
   if (prompt_len < 1 || prompt_len > tokens.size())
     Usage("--prompt-len must lie in [1, token count]");
-  if (rows < 1)
-    Usage("--rows must be positive");
   if (!decode_from || decode_from > tokens.size())
     decode_from = static_cast<std::uint32_t>(tokens.size());
   try {
     if (!options.context)
       options.context = static_cast<std::uint32_t>(tokens.size());
-    options.chunk_rows = rows;
+    options.chunk_rows = rows;  // zero: the load's default pass width
     options.all_row_logits = !last_logits;
     if (mtp) {
       // One draft: the MTP module and its cache; a verification pass of two
       // rows must fit the chunk.
       options.draft_tokens = 1;
-      options.chunk_rows = std::max<std::uint32_t>(rows, 2);
+      options.chunk_rows = rows ? std::max<std::uint32_t>(rows, 2) : 0;
     }
     const auto loaded = rt::LoadDeviceModel(model, options);
+    if (!rows)
+      rows = rt::ChunkRowsOf(*loaded);
     const auto& config = rt::ConfigOf(*loaded);
     hipStream_t stream{};
     if (hipStreamCreate(&stream) != hipSuccess)
