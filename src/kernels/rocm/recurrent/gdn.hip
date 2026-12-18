@@ -1,5 +1,6 @@
 #include <cassert>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
@@ -772,7 +773,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     // the convolution.
     constexpr unsigned kGateTokens =
         ab_tokens ? ab_tokens : kRecurrentTileRows;
-    __shared__ float fixed_gates[(1 + (kSteps ? kSteps : 0)) * kGateTokens];
+    __shared__ float fixed_gates[kSteps ? (1 + kSteps) * kGateTokens : 1];
     extern __shared__ float step_gates[];
     float* const gates = kSteps ? fixed_gates : step_gates;
     const std::uint32_t per_token = 1 + steps;
@@ -887,6 +888,18 @@ __global__ void CopyGdnHistoriesKernel(const GdnRestoreLayer* layers,
 
 }  // namespace
 
+namespace {
+/// The heads every recurrent kernel here takes (GdnHeadShape, one step or
+/// more); the void launchers refuse others by throwing.
+bool GdnHeadsSupported(const GdnHeads& heads) {
+  return GdnHeadShape(heads.keys, heads.values) && heads.steps != 0;
+}
+void RequireGdnHeads(const GdnHeads& heads) {
+  if (!GdnHeadsSupported(heads))
+    throw std::invalid_argument("unsupported gated delta heads");
+}
+}  // namespace
+
 void PleConv(const float* in, const float* w, float* history, float* out,
              RollbackRows snapshots, std::uint32_t n_tokens,
              std::uint32_t channels, std::uint32_t kernel,
@@ -904,6 +917,7 @@ void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
                      std::uint32_t keep, std::uint32_t n, std::uint32_t k_heads,
                      std::uint32_t v_heads, const GdnHeads& heads,
                      hipStream_t stream, const void* src) {
+  RequireGdnHeads(heads);
   const GdnRestoreLayer layer{state, src, snapshots};
   const GdnRecordLayout layout(k_heads, v_heads, heads);
   const auto blocks = Blocks(GdnStateQuads(layout));
@@ -922,6 +936,7 @@ void RestoreGdnLayers(std::span<const GdnRestoreLayer> layers,
                       std::size_t conv_elems, hipStream_t stream) {
   if (layers.empty())
     return;
+  RequireGdnHeads(heads);
   const GdnRecordLayout layout(k_heads, v_heads, heads);
   const auto items = GdnStateQuads(layout) + conv_elems;
   const dim3 grid(static_cast<unsigned>((items + 255) / 256),
@@ -950,7 +965,7 @@ bool ApplyGdnChains(std::span<const GdnChainLayer> layers,
                     const GdnHeads& heads, hipStream_t stream) {
   if (layers.empty() || rows == 0)
     return true;
-  if (rows > kGdnChainSlots)
+  if (rows > kGdnChainSlots || !GdnHeadsSupported(heads))
     return false;
   const GdnRecordLayout layout(k_heads, v_heads, heads);
   const auto items = GdnStateQuads(layout);
@@ -995,8 +1010,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   if (fused_route != nullptr)
     *fused_route = false;
   // Every kernel below takes one key stripe per head (GdnHeadShape).
-  if (!GdnHeadShape(heads.keys, heads.values) || heads.steps == 0 ||
-      k_heads == 0 || v_heads == 0)
+  if (!GdnHeadsSupported(heads) || k_heads == 0 || v_heads == 0)
     return false;
   const std::uint32_t values = heads.values, steps = heads.steps;
   const GdnRecordLayout layout(k_heads, v_heads, heads);
@@ -1320,8 +1334,7 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         GdnStateFormat state_format) {
   if (!items || !count ||
       count > std::numeric_limits<decltype(active)>::digits || !max_tokens ||
-      !k_heads || !v_heads || !GdnHeadShape(heads.keys, heads.values) ||
-      !heads.steps ||
+      !k_heads || !v_heads || !GdnHeadsSupported(heads) ||
       max_tokens >
           std::numeric_limits<unsigned>::max() / std::max(k_heads, v_heads))
     return false;

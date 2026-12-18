@@ -129,7 +129,9 @@ static_assert(GdnRollbackRecordFloats(16, 48, 128) == 16 * 128 + 48 * 130);
 /// bit its final state for keep == n). A non-null `src` (same format and
 /// size, not overlapping `state` unless equal) is the starting state
 /// instead: the result is that of copying src to state first; keep == 0
-/// then copies its bits.
+/// then copies its bits. Heads outside GdnHeadShape (or of zero steps)
+/// throw std::invalid_argument here and in RestoreGdnLayers; ApplyGdnChains
+/// returns false for them.
 void RestoreGdnState(void* state, GdnStateFormat format, RollbackRows snapshots,
                      std::uint32_t keep, std::uint32_t n, std::uint32_t k_heads,
                      std::uint32_t v_heads, const GdnHeads& heads,

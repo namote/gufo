@@ -1,7 +1,9 @@
 // GatedDeltaNet's kernels (src/kernels/rocm/recurrent/gdn.hip) against the
 // scalar definition oracle (delta_product_reference.hpp) for one and three
 // delta steps per token, 128 keys with 64 or 128 values, both gate orders:
-// token-serial, row-split prefill, fused and separate decode passes,
+// token-serial, row-split prefill (square one-step heads; the others check
+// its token-serial fallback), fused and separate decode passes, the fused
+// alpha/beta projection,
 // speculative records with RestoreGdnState / RestoreGdnLayers, chained
 // passes with ApplyGdnChains, and the packed batch.
 #include <hip/hip_runtime.h>
@@ -199,18 +201,18 @@ struct Fixture {
   bool Pass(std::uint32_t first, std::uint32_t n, bool row_split,
             void* fused_state, r::RollbackRows records = {},
             r::RollbackRows history = {}, r::GdnChain chain = {},
-            float* state = nullptr) {
+            r::GdnAlphaBeta projection = {}) {
     bool fused = false;
     if (!r::GatedDeltaNet(
             d_qkv.get() + first * channels, channels,
             d_z.get() + first * out_floats, out_floats,
             d_ab.get() + first * gate_rows, d_conv_w.get(), d_a.get(),
             d_dt.get(), d_norm.get(), d_conv.get(), d_scratch.get(), d_qn.get(),
-            d_kn.get(), d_raw.get(), state ? state : d_state.get(), d_out.get(),
-            nullptr, records, history, n, form.h.k_heads, form.h.v_heads, heads,
-            4, row_split, false, static_cast<float>(form.gate.eps), nullptr,
+            d_kn.get(), d_raw.get(), d_state.get(), d_out.get(), nullptr,
+            records, history, n, form.h.k_heads, form.h.v_heads, heads, 4,
+            row_split, false, static_cast<float>(form.gate.eps), nullptr,
             nullptr, {}, 0, nullptr, false, nullptr, r::GdnStateFormat::kFp32,
-            fused_state, {}, &fused, chain))
+            fused_state, projection, &fused, chain))
       throw std::runtime_error(std::string(form.name) + ": launch refused");
     CheckHip(hipDeviceSynchronize(), "GatedDeltaNet");
     return fused;
@@ -235,8 +237,10 @@ struct Fixture {
       d_scratch, d_qn, d_kn, d_raw, d_state, d_out;
 };
 
-/// Whole sequences on the token-serial and row-split routes, then the same
-/// tokens as decode passes of 1..8 rows, fused and separate.
+/// Whole sequences on the token-serial and row-split routes (only square
+/// one-step heads take the row-split tile; the others fall back to the
+/// token-serial route), then the same tokens as decode passes of 1..8 rows,
+/// fused and separate, and a fused pass projecting its own alpha/beta rows.
 void CheckSequences(Fixture& f, void* fused_state) {
   const std::string name = f.form.name;
   for (const bool row_split : {false, true}) {
@@ -244,7 +248,8 @@ void CheckSequences(Fixture& f, void* fused_state) {
     const auto rows = f.Reference(0, 19, want);
     f.Load(f.start);
     f.Pass(0, 19, row_split, nullptr);
-    f.Expect(rows, want, 19, name + (row_split ? " row-split" : " serial"));
+    f.Expect(rows, want, 19,
+             name + (row_split ? " row-split request" : " serial"));
   }
   for (const bool fused : {false, true}) {
     State want = f.start;
@@ -262,6 +267,37 @@ void CheckSequences(Fixture& f, void* fused_state) {
       first += n;
     }
   }
+  // The fused launch projects (1 + steps) * v_heads alpha/beta rows per
+  // token itself; the oracle takes the rows it wrote.
+  constexpr std::uint32_t kInputs = 512, n = 4;
+  const auto weights = Values(f.gate_rows * kInputs, 0xABCDU, 0.05F);
+  const auto x = Values(n * kInputs, 0xBCDEU, 1.0F);
+  Buffer<float> d_w(weights.size()), d_x(x.size());
+  d_w.Put(weights);
+  d_x.Put(x);
+  CheckHip(hipMemset(f.d_ab.get(), 0x7F, n * f.gate_rows * sizeof(float)),
+           "alpha/beta fill");
+  f.Load(f.start);
+  if (!f.Pass(
+          0, n, false, fused_state, {}, {}, {},
+          {d_w.get(), r::WeightType::kF32, d_x.get(), kInputs, f.d_ab.get()}))
+    throw std::runtime_error(name + ": projected fused route not taken");
+  const auto projected = f.d_ab.Get(n * f.gate_rows);
+  for (std::uint32_t t = 0; t < n; ++t)
+    for (std::size_t row = 0; row < f.gate_rows; ++row) {
+      double acc = 0;
+      for (std::uint32_t i = 0; i < kInputs; ++i)
+        acc += double(weights[row * kInputs + i]) * x[t * kInputs + i];
+      if (std::abs(acc - projected[t * f.gate_rows + row]) > 1e-4)
+        throw std::runtime_error(name + ": projected alpha/beta row");
+    }
+  const auto saved = f.ab;
+  std::copy(projected.begin(), projected.end(), f.ab.begin());
+  State want = f.start;
+  const auto rows = f.Reference(0, n, want);
+  f.Expect(rows, want, n, name + " projected fused pass");
+  f.ab = saved;
+  f.d_ab.Put(f.ab);
 }
 
 /// A speculative pass keeps the state and writes per-token records; every
@@ -281,8 +317,9 @@ void CheckRollback(Fixture& f, void* fused_state) {
     f.Load(base);
     State want = base;
     const auto rows = f.Reference(2, n, want);
-    f.Pass(2, n, false, fused ? fused_state : nullptr, records.table,
-           history.table);
+    if (f.Pass(2, n, false, fused ? fused_state : nullptr, records.table,
+               history.table) != fused)
+      throw std::runtime_error(name + ": speculative fused route mismatch");
     const std::string what = name + (fused ? " fused" : " separate");
     CheckClose(rows, f.d_out.Get(n * f.out_floats), f.form.h.values,
                what + " speculative rows");
@@ -342,8 +379,9 @@ void CheckChain(Fixture& f, void* fused_state) {
       const r::GdnChainWords w{0, rows, 0, 0};
       words.Put(std::span(&w, 1));
       const auto out = f.Reference(first, n, want);
-      f.Pass(first, n, false, fused ? fused_state : nullptr, {}, {},
-             r::GdnChain{words.get(), ring.get()});
+      if (f.Pass(first, n, false, fused ? fused_state : nullptr, {}, {},
+                 r::GdnChain{words.get(), ring.get()}) != fused)
+        throw std::runtime_error(name + ": chained fused route mismatch");
       CheckClose(out, f.d_out.Get(n * f.out_floats), f.form.h.values,
                  what + " chained rows " + std::to_string(first));
       if (f.d_state.Get(f.start.s.size()) != f.start.s)
