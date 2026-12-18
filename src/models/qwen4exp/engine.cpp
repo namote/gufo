@@ -30,7 +30,6 @@
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/mtp_plan.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/native_metadata.hpp"
 #include "src/models/qwen4exp/native_weights.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
@@ -2002,6 +2001,23 @@ struct Session::ProposalWork {
   std::optional<std::uint32_t> batch_drafts{};
   std::span<const DecodeRequest> batch{};
 
+  using Boundary = MtpDraftBoundary;
+  static Boundary SaveBoundary(const DecodeRequest& r) {
+    auto& s = *r.session;
+    return {r.sampler->SaveDrawState(),
+            s.draft_length_,
+            s.model_->executor_->MtpPosition(*s.session_),
+            {s.lookup_.Save(), s.draft_token_}};
+  }
+  static void RestoreBoundary(const DecodeRequest& r, const Boundary& b) {
+    auto& s = *r.session;
+    r.sampler->RestoreDrawState(b.draws);
+    s.lookup_.Restore(b.extra.lookup);
+    s.draft_length_ = b.history;
+    s.model_->executor_->MtpRewind(*s.session_, b.position);
+    s.draft_token_ = b.extra.token;
+    s.valid_ = true;
+  }
   PendingDecode* Propose(const DecodeRequest& request) {
     return ProposeOne(request, &pending.front(), error_msg, false, std::nullopt,
                       occupancy, residents)

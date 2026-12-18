@@ -846,6 +846,23 @@ struct MtpRequest : NativeLane {
 struct CpuMtp {
   explicit CpuMtp(unsigned wrong)
       : pass(m::qwen4exp::MtpProposalPlan(2), "head", 1, wrong) {}
+  using Boundary = m::qwen4exp::MtpDraftBoundary;
+  static Boundary SaveBoundary(const MtpRequest& r) {
+    auto& s = *r.session;
+    return {r.sampler->SaveDrawState(),
+            s.draft_length_,
+            s.model_->executor_->MtpPosition(*s.session_),
+            {s.lookup_.Save(), s.draft_token_}};
+  }
+  static void RestoreBoundary(const MtpRequest& r, const Boundary& b) {
+    auto& s = *r.session;
+    r.sampler->RestoreDrawState(b.draws);
+    s.lookup_.Restore(b.extra.lookup);
+    s.draft_length_ = b.history;
+    s.model_->executor_->MtpRewind(*s.session_, b.position);
+    s.draft_token_ = b.extra.token;
+    s.valid_ = true;
+  }
   NativeLane* Propose(const MtpRequest& r) {
     lane = r;
     (void)r.session->lookup_.Step(lane.chain.size());
@@ -856,7 +873,7 @@ struct CpuMtp {
       return true;
     };
     head();
-    return m::qwen4exp::ProposeMtpChain(
+    return spec::ProposeMtpChain(
                lane, [] { return std::pair{true, true}; },
                [&] { lane.chain.push_back(r.session->draft_token_); },
                [] { return false; }, [] { return false; }, head)
@@ -927,7 +944,7 @@ void TestDeviceDraftChainReplay() {
       for (std::size_t j = 0; j < n; ++j) {
         auto& lane = replay[j];
         std::size_t d = 0;
-        Expect(gufo::models::qwen4exp::ProposeMtpChain(
+        Expect(spec::ProposeMtpChain(
                    lane, [] { return std::pair{true, true}; },
                    [&] { lane.chain.push_back(grid[d * n + j]); },
                    [&] { return lane.chain.back() == kStop; },
@@ -1063,8 +1080,7 @@ void TestPlannedGreedyProviders() {
     mtp.session = &session;
     mtp.sampler = &sampler;
     mtp.chain = {3};
-    m::qwen4exp::MtpDraftProvider<MtpRequest, NativeLane, CpuMtp> mtp_provider(
-        wrong);
+    spec::MtpDraftProvider<MtpRequest, NativeLane, CpuMtp> mtp_provider(wrong);
     const auto rng = sampler.rng_state();
     Expect(!Loop::RunPrepared(
                mtp_provider, mtp,

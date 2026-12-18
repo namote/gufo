@@ -15,6 +15,8 @@
 #include <tuple>
 #include <utility>
 
+#include "src/core/speculative/sampling.hpp"
+
 namespace gufo::core::speculative {
 
 inline constexpr std::uint32_t kDefaultDraftTokens = 7;
@@ -810,6 +812,135 @@ struct WidthPolicy {
     }
   }
 };
+
+/// A provider's static MTP cycle costs, the prior of
+/// WidthPolicy::CycleCosts: milliseconds per cohort cycle (catch-up,
+/// recursive proposals and target verification) measured at contexts
+/// 0/4096/32768, occupancies C1/C2/C4/C6/C8 and draft widths 1..8 (width 1
+/// is headless catch-up plus ordinary decode), and the C1 sampled-subset
+/// head per context and width. A model supplies the measured cells.
+/// Intermediate occupancies use the next measured cohort. Context costs
+/// interpolate, then extrapolate the measured slope up to
+/// `extrapolation_limit` and price longer contexts as that one.
+struct MtpCostTable {
+  static constexpr unsigned kMeasuredCohort = 8;
+  std::array<float, 8> operator()(unsigned context, unsigned concurrency,
+                                  bool sampled_subset = false) const noexcept {
+    const auto cohort = concurrency <= 1   ? 0
+                        : concurrency <= 2 ? 1
+                        : concurrency <= 4 ? 2
+                        : concurrency <= 6 ? 3
+                                           : 4;
+    const auto interval = context <= 4096 ? 0 : 1;
+    const float fraction =
+        interval == 0 ? static_cast<float>(context) / 4096.0F
+                      : static_cast<float>(
+                            std::min(context, extrapolation_limit) - 4096) /
+                            28672.0F;
+    const auto* low_row = sampled_subset && cohort == 0
+                              ? sampled_subset_ms[interval]
+                              : cycle_ms[interval][cohort];
+    const auto* high_row = sampled_subset && cohort == 0
+                               ? sampled_subset_ms[interval + 1]
+                               : cycle_ms[interval + 1][cohort];
+    std::array<float, 8> costs{};
+    for (std::size_t i = 0; i < costs.size(); ++i) {
+      const auto low = low_row[i];
+      const auto high = high_row[i];
+      costs[i] = low + fraction * std::max(high - low, 0.0F);
+      if (fraction > 1.0F && i != 0) {
+        // Independently extrapolated noisy slopes can cross at long
+        // contexts. Preserve at least the last measured marginal cost of
+        // another draft.
+        const auto marginal = high - high_row[i - 1];
+        costs[i] = std::max(costs[i], costs[i - 1] + marginal);
+      }
+    }
+    return costs;
+  }
+
+  /// Milliseconds per cohort cycle: [context 0/4096/32768][occupancy
+  /// C1/C2/C4/C6/C8][draft width 1..8].
+  const float (&cycle_ms)[3][5][8];
+  /// The C1 sampled-prefix head: [context][draft width 1..8].
+  const float (&sampled_subset_ms)[3][8];
+  std::uint32_t extrapolation_limit;
+};
+
+/// How an unplanned MTP draft cycle prices its widths. An unseeded request
+/// prices with this server's measured cycle costs. A seed asks for a
+/// reproducible run, draft statistics and restored snapshots included, so a
+/// seeded request prices from the static table alone: its widths depend
+/// only on committed acceptance history. Greedy output does not depend on
+/// the width, so greedy cycles price at the requests decoding now; a seeded
+/// sampled request also keeps the configured session count, so it replays
+/// the same widths (and draws) in any batch. A planned batch keeps its
+/// plan's row.
+template<class Costs, unsigned Depths>
+[[nodiscard]] WidthPolicy::ChainPricing<Costs, Depths> MtpCyclePricing(
+    bool sampled, bool seeded, bool planned_batch, std::uint32_t occupancy,
+    const WidthPolicy::CycleCosts<Costs, Depths>& measured) noexcept {
+  return {.concurrency = (sampled && seeded) || planned_batch ? 0 : occupancy,
+          .kind = sampled ? WidthPolicy::CycleKind::kSampled
+                          : WidthPolicy::CycleKind::kGreedy,
+          .measured = seeded ? nullptr : &measured};
+}
+
+/// One request's part of a finished MTP decode cycle, as the cycle cost
+/// model sees it.
+struct MtpCycleLane {
+  bool completed{false};    ///< verified and published its rows
+  bool mtp{false};          ///< drafted by MTP (enabled, not DFlash)
+  std::uint32_t lookup{0};  ///< copied proposals
+  std::uint32_t drafts{0};  ///< verified MTP drafts (0 for plain decoding)
+  WidthPolicy::CycleKind kind{WidthPolicy::CycleKind::kGreedy};
+};
+struct MtpCycleSample {
+  std::uint32_t drafts;
+  WidthPolicy::CycleKind kind;
+};
+/// The cost-table cell a finished cycle measures, or nothing; the caller
+/// then skips the cycle (CycleCosts::SkipCycle), so the next one is a
+/// transition. A cycle measures a cell only when every lane completed with
+/// MTP and no copies, and all ran the same width: the planned one when
+/// planned (a chain stopped early at a stop token verifies fewer rows), or,
+/// unplanned, with one verification kind. `others_resident`: other sessions
+/// step between this one's cycles (a lone step beside residents, a retried
+/// or split batch group), so its catch-up may belong to another chain.
+[[nodiscard]] inline std::optional<MtpCycleSample> MtpCycleMeasures(
+    std::span<const MtpCycleLane> lanes, std::optional<std::uint32_t> planned,
+    bool others_resident) noexcept {
+  if (lanes.empty() || others_resident)
+    return std::nullopt;
+  for (const auto& lane : lanes)
+    if (!lane.completed || !lane.mtp || lane.lookup != 0 ||
+        lane.drafts != (planned ? *planned : lanes.front().drafts) ||
+        (!planned && lane.kind != lanes.front().kind))
+      return std::nullopt;
+  if (planned)
+    return MtpCycleSample{*planned, WidthPolicy::CycleKind::kGreedy};
+  return MtpCycleSample{lanes.front().drafts, lanes.front().kind};
+}
+
+/// Softmax probability of a drafted `token` over the head's reported top
+/// candidates, or -1 when the token is not among them (the draft is their
+/// argmax, so this is not expected). The input of WidthPolicy::Confidence.
+[[nodiscard]] inline double DraftConfidence(const MtpCandidateLogits& c,
+                                            std::int32_t token) noexcept {
+  std::size_t self = c.size;
+  float peak = -INFINITY;
+  for (std::size_t i = 0; i < c.size; ++i) {
+    peak = std::max(peak, c.logits[i]);
+    if (static_cast<std::int32_t>(c.ids[i]) == token && self == c.size)
+      self = i;
+  }
+  if (self == c.size)
+    return -1.0;
+  double sum = 0.0;
+  for (std::size_t i = 0; i < c.size; ++i)
+    sum += std::exp(static_cast<double>(c.logits[i]) - peak);
+  return std::exp(static_cast<double>(c.logits[self]) - peak) / sum;
+}
 
 }  // namespace gufo::core::speculative
 

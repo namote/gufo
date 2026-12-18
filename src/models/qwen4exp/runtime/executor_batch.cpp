@@ -8,7 +8,7 @@
 #include "src/kernels/rocm/moe/formats.hpp"
 #include "src/kernels/rocm/recurrent/shape.hpp"
 #include "src/models/qwen4exp/kernels/rocm/attention_launch.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
+#include "src/models/qwen4exp/mtp_policy.hpp"
 #include "src/models/qwen4exp/runtime/batch_plan.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
 

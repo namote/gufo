@@ -1,20 +1,36 @@
 #ifndef GUFO_MODELS_QWEN4EXP_MTP_POLICY_HPP_
 #define GUFO_MODELS_QWEN4EXP_MTP_POLICY_HPP_
 
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <span>
 #include <type_traits>
 
 #include "src/core/speculative/draft_policy.hpp"
+#include "src/core/speculative/draft_provider.hpp"
+#include "src/core/speculative/prompt_lookup.hpp"
+#include "src/core/speculative/sampling.hpp"
 #include "src/models/qwen4exp/mtp_costs.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
 
 namespace gufo::models::qwen4exp {
+
+// The MTP chain, its sampled proposals and its cycle pricing are the shared
+// ones (src/core/speculative); this model supplies its measured costs and
+// calibration.
+using core::speculative::DraftConfidence;
+using core::speculative::kMtpCandidates;
+using core::speculative::kMtpCandidateStride;
+using core::speculative::MtpCandidateLogits;
+using core::speculative::MtpCycleLane;
+using core::speculative::MtpCycleMeasures;
+using core::speculative::MtpCyclePricing;
+using core::speculative::MtpCycleSample;
+using core::speculative::MtpDraftProvider;
+using core::speculative::MtpProposal;
+using core::speculative::ProposeMtpChain;
+using core::speculative::SampleMtpProposal;
+using core::speculative::VerifyMtpProposal;
+using sampling::kTypicalDelta;
+using sampling::kTypicalEpsilon;
+using sampling::TypicalProposal;
 
 inline constexpr unsigned kMeasuredMtpDrafts =
     std::extent_v<decltype(kMtpSampledSubsetMilliseconds), 1> - 1;
@@ -32,80 +48,15 @@ using MtpBatchController =
                                                   kMeasuredMtpDrafts>;
 using MtpPricing = MtpLengthController::Pricing;
 using MtpCycleKind = core::speculative::WidthPolicy::CycleKind;
-
-/// How an unplanned draft cycle prices its widths. An unseeded request
-/// prices with this server's measured cycle costs. A seed asks for a
-/// reproducible run, draft statistics and restored snapshots included, so a
-/// seeded request prices from the static table alone: its widths depend
-/// only on committed acceptance history. Greedy output does not depend on
-/// the width, so greedy cycles price at the requests decoding now; a seeded
-/// sampled request also keeps the configured session count, so it replays
-/// the same widths (and draws) in any batch. A planned batch keeps its
-/// plan's row.
-[[nodiscard]] inline MtpPricing MtpCyclePricing(
-    bool sampled, bool seeded, bool planned_batch, std::uint32_t occupancy,
-    const MtpCycleCosts& measured) noexcept {
-  return {.concurrency = (sampled && seeded) || planned_batch ? 0 : occupancy,
-          .kind = sampled ? MtpCycleKind::kSampled : MtpCycleKind::kGreedy,
-          .measured = seeded ? nullptr : &measured};
-}
-
-/// One request's part of a finished decode cycle, as the cycle cost model
-/// sees it.
-struct MtpCycleLane {
-  bool completed{false};    ///< verified and published its rows
-  bool mtp{false};          ///< drafted by MTP (enabled, not DFlash)
-  std::uint32_t lookup{0};  ///< copied proposals
-  std::uint32_t drafts{0};  ///< verified MTP drafts (0 for plain decoding)
-  MtpCycleKind kind{MtpCycleKind::kGreedy};
+/// The provider state an MTP proposal restores besides the shared
+/// boundary: the prompt-lookup index and the head's draft carried between
+/// cycles.
+struct MtpDraftState {
+  speculative::PromptLookup<>::State lookup;
+  std::int32_t token;
 };
-struct MtpCycleSample {
-  std::uint32_t drafts;
-  MtpCycleKind kind;
-};
-/// The cost-table cell a finished cycle measures, or nothing; the caller
-/// then skips the cycle (MtpCycleCosts::SkipCycle), so the next one is a
-/// transition. A cycle measures a cell only when every lane completed with
-/// MTP and no copies, and all ran the same width: the planned one when
-/// planned (a chain stopped early at a stop token verifies fewer rows), or,
-/// unplanned, with one verification kind. `others_resident`: other sessions
-/// step between this one's cycles (a lone step beside residents, a retried
-/// or split batch group), so its catch-up may belong to another chain.
-[[nodiscard]] inline std::optional<MtpCycleSample> MtpCycleMeasures(
-    std::span<const MtpCycleLane> lanes, std::optional<std::uint32_t> planned,
-    bool others_resident) noexcept {
-  if (lanes.empty() || others_resident)
-    return std::nullopt;
-  for (const auto& lane : lanes)
-    if (!lane.completed || !lane.mtp || lane.lookup != 0 ||
-        lane.drafts != (planned ? *planned : lanes.front().drafts) ||
-        (!planned && lane.kind != lanes.front().kind))
-      return std::nullopt;
-  if (planned)
-    return MtpCycleSample{*planned, MtpCycleKind::kGreedy};
-  return MtpCycleSample{lanes.front().drafts, lanes.front().kind};
-}
-
-/// Softmax probability of a drafted `token` over the head's reported top
-/// candidates, or -1 when the token is not among them (the draft is their
-/// argmax, so this is not expected). qwen4exp_gpu_probe --mtp-trace
-/// reports the same value; tools/qwen4exp/spec/spec_sim.py replays it.
-[[nodiscard]] inline double DraftConfidence(const MtpCandidateLogits& c,
-                                            std::int32_t token) noexcept {
-  std::size_t self = c.size;
-  float peak = -INFINITY;
-  for (std::size_t i = 0; i < c.size; ++i) {
-    peak = std::max(peak, c.logits[i]);
-    if (static_cast<std::int32_t>(c.ids[i]) == token && self == c.size)
-      self = i;
-  }
-  if (self == c.size)
-    return -1.0;
-  double sum = 0.0;
-  for (std::size_t i = 0; i < c.size; ++i)
-    sum += std::exp(static_cast<double>(c.logits[i]) - peak);
-  return std::exp(static_cast<double>(c.logits[self]) - peak) / sum;
-}
+using MtpDraftBoundary =
+    core::speculative::MtpDraftBoundary<MtpLengthController, MtpDraftState>;
 
 /// Single-session greedy chain length by draft confidence (TierRule of
 /// Yamz-Labs/kyojin tools/qwen/spec_policy.py at 2132bd24, MIT): the reach is

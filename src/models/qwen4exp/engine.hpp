@@ -30,7 +30,6 @@
 #include "src/models/qwen4exp/hc_mode.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/mtp_policy.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/recurrent_state.hpp"
 
@@ -139,8 +138,6 @@ class SessionSnapshot;
 
 /// Gufo-owned API over the ROCm runtime: one resident model, any number of
 /// sessions with shared projection batches and independent context state.
-template<class Request, class Lane, class Work>
-class MtpDraftProvider;
 class Model final : public std::enable_shared_from_this<Model> {
 public:
   ~Model();
@@ -391,8 +388,6 @@ private:
   bool LoadDFlash(const std::string& path, std::string* error_msg);
 
   friend class Session;
-  template<class, class, class>
-  friend class MtpDraftProvider;
   friend class ContinuationAdapter;
   friend struct rocm::ExecutorTestAccess;
 };
@@ -671,8 +666,6 @@ public:
 
 private:
   friend class Model;
-  template<class, class, class>
-  friend class MtpDraftProvider;
   friend class ContinuationAdapter;
   friend struct rocm::ExecutorTestAccess;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);

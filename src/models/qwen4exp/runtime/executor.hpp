@@ -48,7 +48,7 @@
 #include "src/models/qwen4exp/continuation_hooks.hpp"
 #include "src/models/qwen4exp/dynamic_abliteration.hpp"
 #include "src/models/qwen4exp/kernels/rocm/dense_launch.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
+#include "src/models/qwen4exp/mtp_policy.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/route_policy.hpp"
 #include "src/models/qwen4exp/runtime/device_model.hpp"

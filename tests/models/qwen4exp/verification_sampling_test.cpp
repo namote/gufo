@@ -16,7 +16,7 @@
 
 #include "src/core/sampling.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
+#include "src/models/qwen4exp/mtp_policy.hpp"
 
 namespace q = gufo::models::qwen4exp;
 namespace sampling = gufo::sampling;

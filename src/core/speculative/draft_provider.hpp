@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "src/core/sampling.hpp"
@@ -223,6 +224,71 @@ public:
   /// policies must reset so cache reuse does not change seeded generation.
   virtual void BeginRequest() noexcept {}
 };
+
+/// What an MTP chain restores when its proposal is abandoned before the
+/// target commits: the request's draws, the chain's width history and the
+/// draft module's cache frontier, plus any provider state (`Extra`, such as
+/// a prompt-lookup index or a draft carried between cycles).
+template<class History, class Extra = std::monostate>
+struct MtpDraftBoundary {
+  sampling::SamplerState::DrawState draws;
+  History history;
+  unsigned position;
+  Extra extra{};
+};
+
+/// An MTP chain provider: `Work` proposes a lane for a request
+/// (Propose) and saves and restores the request's boundary
+/// (SaveBoundary/RestoreBoundary of `typename Work::Boundary`). The model
+/// owns the work; this binds it to the DraftProvider contract used by
+/// VerificationLoop::RunPrepared.
+template<class Request, class Lane, class Work>
+class MtpDraftProvider final
+    : public Work,
+      public DraftProvider<const Request, Lane*, typename Work::Boundary> {
+public:
+  using Boundary = typename Work::Boundary;
+  using Work::Work;
+  Lane* ProposeForRequest(const Request& r) override {
+    return this->Propose(r);
+  }
+  Boundary Snapshot(const Request& r) const override {
+    return Work::SaveBoundary(r);
+  }
+  void RestoreSnapshot(const Request& r, const Boundary& b) override {
+    Work::RestoreBoundary(r, b);
+  }
+};
+
+/// Advances an MTP chain of `lane.chain` up to `lane.width` entries. The
+/// first head is ready on entry. `judge` decides whether to keep the ready
+/// draft and whether to draft another; `append` adds it; `stop` ends the
+/// chain at a stop token; `lookup` may supply an entire suffix; `forward`
+/// runs the next head. A chain that stops early narrows `lane.width` to its
+/// length. False when a head pass fails.
+template<class Lane, class Judge, class Append, class Stop, class Lookup,
+         class Forward>
+bool ProposeMtpChain(Lane& lane, Judge judge, Append append, Stop stop,
+                     Lookup lookup, Forward forward) {
+  while (lane.chain.size() < lane.width) {
+    const auto [keep, more] = judge();
+    if (keep) {
+      append();
+      if (!stop()) {
+        if (lookup())
+          break;
+        if (more) {
+          if (lane.chain.size() < lane.width && !forward())
+            return false;
+          continue;
+        }
+      }
+    }
+    lane.width = lane.chain.size();
+    break;
+  }
+  return true;
+}
 
 }  // namespace gufo::core::speculative
 

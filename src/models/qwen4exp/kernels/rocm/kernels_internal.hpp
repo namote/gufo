@@ -22,7 +22,7 @@
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/kv/kv_read.hpp"
 #include "src/models/qwen4exp/kernels/rocm/kernels.hpp"
-#include "src/models/qwen4exp/mtp_sampling.hpp"
+#include "src/models/qwen4exp/mtp_policy.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 

@@ -1,11 +1,10 @@
 #ifndef GUFO_MODELS_QWEN4EXP_MTP_COSTS_HPP_
 #define GUFO_MODELS_QWEN4EXP_MTP_COSTS_HPP_
 
-#include <algorithm>
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <span>
+
+#include "src/core/speculative/draft_policy.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -61,22 +60,8 @@ inline constexpr float kMtpSampledSubsetMilliseconds[3][8] = {
     {36.2F, 43.6F, 50.2F, 57.1F, 62.7F, 71.0F, 78.9F, 85.1F},
 };
 
-/// Measured MTP draft cycle costs used to bootstrap the width policy.
-struct MtpCostTable {
-  static constexpr unsigned kMeasuredCohort = 8;
-  std::array<float, 8> operator()(unsigned context, unsigned concurrency,
-                                  bool sampled_subset = false) const noexcept;
-
-  /// Milliseconds per cohort cycle: [context 0/4096/32768][occupancy
-  /// C1/C2/C4/C6/C8][draft width 1..8].
-  const float (&cycle_ms)[3][5][8];
-  /// The C1 sampled-prefix head: [context][draft width 1..8].
-  const float (&sampled_subset_ms)[3][8];
-  /// Contexts beyond 32768 extrapolate the measured slope up to this length
-  /// (the native context of the measured artifact) and
-  /// price longer contexts as this one.
-  std::uint32_t extrapolation_limit;
-};
+/// The static cycle-cost table format is the shared one.
+using core::speculative::MtpCostTable;
 
 /// Default for this decoder family. Measured on Flash-Next at 262144 context.
 inline constexpr MtpCostTable kDefaultMtpCosts{
@@ -107,48 +92,6 @@ inline constexpr MeasuredMtpCosts kMeasuredMtpCosts[] = {
     if (entry.shape == shape)
       return *entry.costs;
   return kDefaultMtpCosts;
-}
-
-// Seeded sampled policy uses fixed configured capacity for reproducibility;
-// greedy batch policy uses these curves to bootstrap each physical occupancy,
-// and a greedy or unseeded sampled request uses the row for the requests
-// decoding with it (MtpCyclePricing).
-// Intermediate capacities use the next measured cohort. Context costs
-// interpolate, then extrapolate the measured QSA slope to the native limit.
-
-inline std::array<float, 8> MtpCostTable::operator()(
-    unsigned context, unsigned concurrency,
-    bool sampled_subset) const noexcept {
-  const auto cohort = concurrency <= 1   ? 0
-                      : concurrency <= 2 ? 1
-                      : concurrency <= 4 ? 2
-                      : concurrency <= 6 ? 3
-                                         : 4;
-  const auto interval = context <= 4096 ? 0 : 1;
-  const float fraction =
-      interval == 0
-          ? static_cast<float>(context) / 4096.0F
-          : static_cast<float>(std::min(context, extrapolation_limit) - 4096) /
-                28672.0F;
-  const auto* low_row = sampled_subset && cohort == 0
-                            ? sampled_subset_ms[interval]
-                            : cycle_ms[interval][cohort];
-  const auto* high_row = sampled_subset && cohort == 0
-                             ? sampled_subset_ms[interval + 1]
-                             : cycle_ms[interval + 1][cohort];
-  std::array<float, 8> costs{};
-  for (std::size_t i = 0; i < costs.size(); ++i) {
-    const auto low = low_row[i];
-    const auto high = high_row[i];
-    costs[i] = low + fraction * std::max(high - low, 0.0F);
-    if (fraction > 1.0F && i != 0) {
-      // Independently extrapolated noisy slopes can cross at long contexts.
-      // Preserve at least the last measured marginal cost of another draft.
-      const auto marginal = high - high_row[i - 1];
-      costs[i] = std::max(costs[i], costs[i - 1] + marginal);
-    }
-  }
-  return costs;
 }
 
 }  // namespace gufo::models::qwen4exp
