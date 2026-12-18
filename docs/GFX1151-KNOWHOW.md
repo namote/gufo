@@ -74,6 +74,11 @@ Normalize 1.5 ms (131 launches); Prefetch 1.2 ms; ~950 launches/token.
   once): 29.85 -> 30.17 ms/token (three runs each, 30.13 / 30.19 / 30.19),
   so the side-stream prefetch of the GDP/attention output matrices saves
   ~0.3 ms although its serialized trace shows 1.2 ms of its own.
+  Re-measured with the routed experts beside the mixer (alternated, 5 runs
+  each): prefetch off 27.71-27.80, on 27.79-27.87 ms/token, so it now
+  costs ~0.08 ms (0.3 %). Kept for now: dropping it needs a plan property
+  in the shared GDN/attention families (their "prefetch" op), not a no-op
+  in the model; open for the combined pass.
 - **Wide residual read: gather the stream mix before the norm (rejected).**
   The read (`LaunchWideRead`, norm::Normalize over WideMix, 3 streams x
   3072, one row) issued each stream load inside a run-time loop per element.
