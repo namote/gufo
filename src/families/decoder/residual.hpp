@@ -1,8 +1,65 @@
 #pragma once
 
+#include <cmath>
+#include <cstddef>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
 #include "src/families/decoder/blocks.hpp"
 
 namespace gufo::families::decoder {
+
+// Coefficients of one wide residual connection (Residual::Wide), computed at
+// load from the checkpoint's per-stream logits:
+//   read[s]  = sigmoid(read_logit[s])
+//   decay[s] = 1 - max_forget * sigmoid(-retention_logit[s])
+//   gain[s]  = 2 * sigmoid(write_logit[s])
+// One device table per connection, [read | decay | gain]; a reader-only
+// connection (the expert shortcut, the final readout) holds read only. The
+// kernels take the table as data, so a stream count needs no argument slot.
+struct WideCoefficients {
+  std::size_t streams{};
+  std::vector<float> table;
+
+  static WideCoefficients Reader(std::span<const float> read_logit) {
+    return {read_logit.size(), Sigmoids(read_logit)};
+  }
+  static WideCoefficients Connection(std::span<const float> read_logit,
+                                     std::span<const float> write_logit,
+                                     std::span<const float> retention_logit,
+                                     float max_forget) {
+    const auto n = read_logit.size();
+    if (!n || write_logit.size() != n || retention_logit.size() != n)
+      throw std::invalid_argument("wide residual logits differ in length");
+    auto table = Sigmoids(read_logit);
+    for (float r : retention_logit)
+      table.push_back(
+          static_cast<float>(1.0 - double{max_forget} * Sigmoid(-double{r})));
+    for (float w : write_logit)
+      table.push_back(static_cast<float>(2.0 * Sigmoid(w)));
+    return {n, std::move(table)};
+  }
+  std::span<const float> Read() const { return Part(0); }
+  std::span<const float> Decay() const { return Part(1); }
+  std::span<const float> Gain() const { return Part(2); }
+
+private:
+  static double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+  static std::vector<float> Sigmoids(std::span<const float> logits) {
+    if (logits.empty())
+      throw std::invalid_argument("wide residual reader has no streams");
+    std::vector<float> out;
+    for (float x : logits)
+      out.push_back(static_cast<float>(Sigmoid(x)));
+    return out;
+  }
+  std::span<const float> Part(std::size_t i) const {
+    if ((i + 1) * streams > table.size())
+      throw std::out_of_range("wide residual reader has no writer");
+    return std::span(table).subspan(i * streams, streams);
+  }
+};
 
 // The low bits describe the MoE output operand presented to HC.
 enum class MoeRows : unsigned { kBlock, kVector, kHalf, kExl3 };

@@ -2,6 +2,9 @@
 
 #include <hip/hip_bfloat16.h>
 
+#include <stdexcept>
+#include <type_traits>
+
 #include "src/core/hip/detail/hadamard.hpp"
 #include "src/kernels/rocm/gemm/half_fragments.hpp"
 #include "src/kernels/rocm/norm/rms.hpp"
@@ -77,9 +80,18 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
   }
 }
 
+// The row values come from Rows::input (plus the optional residual) unless a
+// source functor computes element c of row r as source(r, c), e.g. a mix of
+// residual streams. A sourced row takes no residual, sum or rotation, and the
+// streaming form stages it in LDS so each element is computed once.
+struct InputRows {};
+template<class Source>
+inline constexpr bool kInputRows = std::is_same_v<Source, InputRows>;
+
 template<unsigned Cached, bool Q8 = false, bool StoreSum = false,
-         bool Plain = false>
-__global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
+         bool Plain = false, class Source = InputRows>
+__global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed,
+                          Source source) {
   const auto row = blockIdx.x;
   const auto base = row * rows.input_stride;
   const auto width = rows.width;
@@ -89,10 +101,14 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
   extern __shared__ float scratch[];
   __shared__ float waves[8];
   const auto read = [&](std::size_t c) {
-    const float input = rows.input[base + c];
-    if (!Plain && rows.residual)
-      return __fadd_rn(input, rows.residual[base + c]);
-    return input;
+    if constexpr (!kInputRows<Source>) {
+      return source(row, c);
+    } else {
+      const float input = rows.input[base + c];
+      if (!Plain && rows.residual)
+        return __fadd_rn(input, rows.residual[base + c]);
+      return input;
+    }
   };
   const auto store = [&](std::size_t c, float v) {
     if (Plain || rows.output)
@@ -104,7 +120,9 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
     if (!Plain && rows.bf16)
       rows.bf16[row * width + c] = hip_bfloat16(v);
   };
-  float* staged = (!Plain && (Q8 || signs)) ? scratch : nullptr;
+  float* staged = (!Plain && (Q8 || signs || (!kInputRows<Source> && !Cached)))
+                      ? scratch
+                      : nullptr;
   // A cached row also loads its weights before the reduction, so their
   // latency overlaps the inputs' instead of following the block sum.
   float cached_weight[Cached ? Cached : 1];
@@ -156,7 +174,7 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed) {
   }
 }
 
-template<bool StoreSum = false>
+template<bool StoreSum = false, class Source = InputRows>
 inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
                     float* out, std::size_t ldo, std::size_t dim,
                     std::size_t rows, float eps, hipStream_t stream,
@@ -165,7 +183,13 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
                     const std::uint32_t* signs = nullptr,
                     const float* residual = nullptr, float* sum = nullptr,
                     void* packed = nullptr,
-                    HalfLayout half_layout = HalfLayout::kRowMajor) {
+                    HalfLayout half_layout = HalfLayout::kRowMajor,
+                    Source source = {}) {
+  if constexpr (!kInputRows<Source>)
+    if (signs || residual || sum)
+      throw std::invalid_argument(
+          "a sourced norm row takes no rotation, "
+          "residual or sum");
   if (!rows || !dim)
     return;
   Rows args{x,
@@ -181,21 +205,26 @@ inline void RmsRows(const float* x, std::size_t ldx, const float* weight,
             groups,
             eps,
             half_layout == HalfLayout::kFragments};
-  const auto lds = signs || packed ? dim * sizeof(float) : 0;
+  const auto lds =
+      signs || packed || !kInputRows<Source> ? dim * sizeof(float) : 0;
   if (packed) {
-    Normalize<0, true, StoreSum>
-        <<<rows, 256, lds, stream>>>(args, signs, packed);
+    Normalize<0, true, StoreSum, false, Source>
+        <<<rows, 256, lds, stream>>>(args, signs, packed, source);
     LaunchZeroQ8ActTail<StoreSum>(packed, rows / groups, dim * groups, stream);
     return;
   }
   // Small batches can keep each thread's complete slice across the reduction.
   // Larger batches and widths use the streaming loop.
   const auto launch = [&]<unsigned Cached>() {
-    if (out && !half && !bf16 && !signs && !residual && !sum && groups == 1)
+    if (out && !half && !bf16 && !signs && !residual && !sum && groups == 1 &&
+        kInputRows<Source>)
       Normalize<Cached, false, false, true>
-          <<<rows, 256, 0, stream>>>(args, nullptr, nullptr);
+          <<<rows, 256, 0, stream>>>(args, nullptr, nullptr, InputRows{});
     else
-      Normalize<Cached><<<rows, 256, lds, stream>>>(args, signs, nullptr);
+      // A register-held sourced row needs no staging.
+      Normalize<Cached, false, false, false, Source>
+          <<<rows, 256, kInputRows<Source> || !Cached ? lds : 0, stream>>>(
+              args, signs, nullptr, source);
   };
   const auto items = (dim + 255) / 256;
   if (items == 1)

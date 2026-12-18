@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+
+#include "src/kernels/rocm/gemm/half_fragments.hpp"
 namespace gufo::hip::residual {
 constexpr unsigned kBlockThreads = 256;
 constexpr unsigned kRegisterChunks = 10;
@@ -29,4 +31,18 @@ constexpr bool HcHalfExpertCombine(unsigned streams, unsigned hidden) {
          hidden <= kHalfExpertChunks * kBlockThreads;
 }
 
+// Wide residual streams (wide.hpp). The fused read holds a short row in
+// registers and stages a longer one in LDS, at most 32 KiB (8192 values)
+// beside the reduction; Q8 rows take whole 32-value blocks and FP16
+// fragments whole K16 operands (HalfFragmentWidth).
+inline constexpr unsigned kWideReadStagedWidth = 32 * 1024 / sizeof(float);
+constexpr bool WideReadShape(unsigned streams, unsigned width) {
+  return streams > 0 && width > 0 && width <= kWideReadStagedWidth;
+}
+constexpr bool WideReadQ8(unsigned width) {
+  return width % 32 == 0;
+}
+constexpr bool WideWriteShape(unsigned streams, unsigned width) {
+  return streams > 0 && width > 0;
+}
 }  // namespace gufo::hip::residual

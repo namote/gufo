@@ -282,13 +282,13 @@ is created when its first kernel moves in:
 | `w8a8/` | Q8_0 and Q8_K projections, tiled/packed activation quantization, wave32/64 WMMA, split-K and direct block dots. The plan selects by input format and tile geometry. |
 | `gemv/` | Decode GEMV per weight format, output head |
 | `attention/` | Masked, windowed and bidirectional attention for text and vision. Per-query, tiled WMMA and paged split-K implementations share GQA and KV reads. Sparse indexing and gated output are plan operations. |
-| `norm/` | Row RMSNorm, centered affine normalization, group statistics and pooled L2, with residual, conversion, signed rotation and tiled Q8 epilogues |
+| `norm/` | Row RMSNorm, centered affine normalization, group statistics and pooled L2, with residual, conversion, signed rotation and tiled Q8 epilogues; a row source functor computes the normalized row's input (e.g. a stream mix) |
 | `convolution/` | Time-domain direct/transposed and depthwise convolution, spatial windows, resampling and packed projections |
 | `vision/` | Patch layout transforms |
 | `attention/` (rotary preparation) | Shared half-split pair transform, mRoPE axis selection and YaRN phase in standalone and fused Q/K preparation |
 | `embedding/` | Strided lookup from floating-point or GGML tables, with optional stream broadcast |
 | `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
-| `residual/` | Gated residual streams, HC projection, combine, normalization and injection |
+| `residual/` | Gated residual streams, HC projection, combine, normalization and injection; wide streams read through the shared row norm and written with run-time decay and gain tables |
 | `moe/` | Softmax and biased sigmoid top-k, expert buckets, row-mapped projections and weighted combine. EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
 | `recurrent/` | Gated DeltaNet / DeltaProduct state update (n delta steps per token, run-time value width) and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
