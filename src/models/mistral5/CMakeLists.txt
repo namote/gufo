@@ -20,3 +20,14 @@ target_link_libraries(gufo_mistral5_reference PUBLIC
   gufo_mistral5 Threads::Threads)
 set_source_files_properties(reference_ops.cpp reference.cpp
   PROPERTIES COMPILE_OPTIONS "-O2")
+
+# The device-resident model and its passes over the shared kernels, which
+# gufo_core compiles.
+if (ENGINE_ENABLE_HIP)
+  target_sources(gufo_mistral5 PRIVATE runtime/executor.cpp)
+  target_link_libraries(gufo_mistral5 PUBLIC hip::host)
+endif()
+
+if (ENGINE_ENABLE_HIP)
+  target_sources(gufo_text_models PRIVATE text_factory.cpp)
+endif()
