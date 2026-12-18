@@ -20,6 +20,7 @@ add_mistral5_test(weight_map gufo_mistral5 "cpu")
 add_mistral5_test(artifact gufo_mistral5 "cpu")
 add_mistral5_test(chat_template gufo_mistral5 "cpu;tokenizer")
 add_mistral5_test(checkpoint gufo_mistral5 "cpu;external-model")
+add_mistral5_test(runtime_plan gufo_mistral5 "cpu")
 # The F32 reference: operators against hand-computed cases, and a few tokens
 # of the real checkpoint.
 add_mistral5_test(reference_ops gufo_mistral5_reference "cpu")

@@ -6,7 +6,8 @@ add_library(gufo_mistral5 STATIC
   checkpoint_weights.cpp
   native_checkpoint.cpp
   config.cpp
-  weight_map.cpp)
+  weight_map.cpp
+  runtime/plan.cpp)
 target_include_directories(gufo_mistral5 PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_mistral5 PUBLIC gufo_core)
 

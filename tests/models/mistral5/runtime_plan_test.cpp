@@ -1,0 +1,175 @@
+// The Mistral 5 pass programs build (every slot written before it is read,
+// formats agree) for every pass class, take the routes the shape rules
+// select, and name only kernels of their declared sets.
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "src/models/mistral5/runtime/plan.hpp"
+#include "tests/models/mistral5/fixture.hpp"
+
+namespace m5 = gufo::models::mistral5;
+namespace rt = gufo::models::mistral5::runtime;
+using gufo::core::plan::BoundLaunch;
+using gufo::core::plan::KernelTable;
+
+namespace {
+
+void Require(bool ok, const std::string& what) {
+  if (!ok)
+    throw std::runtime_error(what);
+}
+
+// Bound programs keep kernel pointers, not names: each name binds its own
+// pointer so the checks can read the route back.
+template<std::size_t I>
+bool Marker(void*, const BoundLaunch&) {
+  return true;
+}
+template<std::size_t... I>
+constexpr std::array<gufo::core::plan::Kernel, sizeof...(I)> Markers(
+    std::index_sequence<I...>) {
+  return {&Marker<I>...};
+}
+constexpr auto kMarkers = Markers(std::make_index_sequence<64>());
+std::map<gufo::core::plan::Kernel, std::string> marked;
+
+KernelTable Table(std::span<const std::string_view> names) {
+  Require(names.size() <= kMarkers.size(), "more kernel names than markers");
+  KernelTable table;
+  marked.clear();
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    table.emplace(names[i], kMarkers[i]);
+    marked[kMarkers[i]] = std::string(names[i]);
+  }
+  return table;
+}
+
+std::vector<std::string> Names(const rt::Program& program) {
+  std::vector<std::string> out;
+  for (const auto& op : program)
+    out.push_back(marked.at(op.kernel));
+  return out;
+}
+
+bool Has(const std::vector<std::string>& names, std::string_view n) {
+  return std::ranges::find(names, n) != names.end();
+}
+
+void Trunk(const m5::Config& c) {
+  auto forward = rt::ForwardList(c);
+  const auto program = gufo::core::plan::BuildPlan(std::move(forward),
+                                                   Table(rt::ForwardKernels()));
+  const auto names = Names(program);
+  Require(names.front() == "embed" && names.back() == "head",
+          "the pass embeds first and ends in the head");
+  std::size_t feeds = 0, mixers = 0;
+  for (const auto& n : names) {
+    feeds += n == "feed forward";
+    mixers += n == "recurrent" || n == "attention";
+  }
+  const auto with_feed = std::ranges::count_if(c.blocks, [](const auto& b) {
+    return b.kind.feed != gufo::families::decoder::FeedForward::None;
+  });
+  Require(
+      mixers == c.blocks.size() && feeds == static_cast<std::size_t>(with_feed),
+      "one mixer visit per block, a feed-forward visit per FFN block");
+  for (bool shortcut : {false, true}) {
+    gufo::core::plan::BuildPlan(rt::MixerVisitList(shortcut),
+                                Table(rt::VisitKernels()));
+    gufo::core::plan::BuildPlan(rt::FeedVisitList(shortcut),
+                                Table(rt::VisitKernels()));
+  }
+}
+
+void Attention(const m5::Config& c) {
+  for (bool prefill : {false, true})
+    for (bool sparse : {false, true}) {
+      const rt::PassClass pass{prefill, sparse};
+      const auto names =
+          Names(rt::AttentionProgram(c, pass, Table(rt::AttentionKernels())));
+      const auto tag = std::string(prefill ? "prefill" : "decode") +
+                       (sparse ? " sparse" : " dense");
+      Require(Has(names, "index_key") && Has(names, "store_index"),
+              tag + ": every pass stores the indexer keys");
+      Require(Has(names, "select") == sparse,
+              tag + ": only a sparse pass selects");
+      const bool wmma = prefill && !sparse;
+      Require(Has(names, "wmma_dense") == wmma,
+              tag + ": the WMMA tile serves dense prompt chunks only");
+      Require(Has(names, rt::kPerQuery) == !wmma,
+              tag + ": the per-query kernel serves the rest");
+      Require(
+          !Has(names, "rope_q") && !Has(names, "norm_q") && !Has(names, "gate"),
+          tag + ": NoPE, no Q/K norm, no gate");
+      Require(names.back() == "output", tag + ": ends in the output");
+    }
+}
+
+void Gdp(const m5::Config& c) {
+  const auto g = rt::GdpGeometry(c);
+  const auto& d = c.gdp;
+  Require(g.channels == 16896 && g.alpha_rows == 96 &&
+              g.value == d.heads * d.v_head_dim,
+          "GDP geometry: q|k|v channels, gate rows, decay|beta rows");
+  for (bool prefill : {false, true}) {
+    const auto names =
+        Names(rt::GdpProgram(c, {prefill, false}, Table(rt::GdpKernels())));
+    const std::vector<std::string> want{"qkv",   "gate",       "prefetch",
+                                        "alpha", "recurrence", "out"};
+    Require(names == want, "GDP program: separate projections, F32 output");
+  }
+}
+
+void Moe() {
+  for (bool prefill : {false, true}) {
+    const auto names =
+        Names(rt::MoeProgram({prefill, false}, Table(rt::MoeKernels())));
+    Require(Has(names, "latent_down") && Has(names, "latent_up") &&
+                Has(names, "latent_norm"),
+            "latent MoE runs the latent projections");
+    Require(Has(names, "wmma_gate") == prefill &&
+                Has(names, "ungated_up") == !prefill,
+            "prompt chunks take the F16 expert tiles, decode the GEMV");
+    Require(!Has(names, "gated_vec"), "experts are ungated");
+  }
+}
+
+void Dense() {
+  const auto names = Names(rt::DenseFfnProgram(Table(rt::DenseFfnKernels())));
+  Require(names == std::vector<std::string>{"up", "down"}, "dense FFN");
+  for (bool prefill : {false, true}) {
+    const auto key = rt::DenseKey({prefill, false});
+    const auto recipe =
+        gufo::families::decoder::SelectDense(rt::kQ8Projection, key);
+    const auto program = gufo::families::decoder::BuildDensePlan(
+        recipe, Table(rt::ProjectionKernels()));
+    const auto n = Names(program);
+    Require(Has(n, prefill ? "tiled_gemm" : "vec"),
+            "Q8_0 projections: tiled GEMM for chunks, packed GEMV for rows");
+  }
+}
+
+}  // namespace
+
+int main() {
+  try {
+    const auto c = m5::Config::Parse(Fixture());
+    Trunk(c);
+    Attention(c);
+    Gdp(c);
+    Moe();
+    Dense();
+    std::cout << "mistral5 runtime plan: ok\n";
+  } catch (const std::exception& e) {
+    std::cerr << "mistral5 runtime plan: " << e.what() << '\n';
+    return 1;
+  }
+  return 0;
+}

@@ -1,0 +1,151 @@
+#ifndef GUFO_MODELS_MISTRAL5_RUNTIME_PLAN_HPP_
+#define GUFO_MODELS_MISTRAL5_RUNTIME_PLAN_HPP_
+
+// The launch lists of one Mistral 5 pass, host only and CPU-testable. The
+// trunk is the shared decoder plan (families/decoder TrunkPlan over
+// Config::Decoder(), wide residual). Each trunk visit lowers to its visit
+// list (residual read, mixer or feed-forward block, residual write), and each
+// block to its shared family program:
+//
+//   GDP mixer        families/decoder BuildGdnPlan (separate projections)
+//   sparse MQA       families/decoder AttentionLaunches (no gate, no Q/K
+//                    norm, no rotary) with this model's token indexer
+//   latent MoE       families/decoder BuildMoePlan (latent, ungated)
+//   dense FFN        up (clamped ReLU^2), down
+//   Q8_0 projection  families/decoder DensePlans
+//
+// The executor binds every name below to a launch of a shared kernel.
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "src/core/text/launch_plan.hpp"
+#include "src/families/decoder/attention.hpp"
+#include "src/families/decoder/moe.hpp"
+#include "src/families/decoder/projection.hpp"
+#include "src/families/decoder/recurrent.hpp"
+#include "src/models/mistral5/config.hpp"
+
+namespace gufo::models::mistral5::runtime {
+
+using core::plan::BoundLaunch;
+using core::plan::Buffer;
+using core::plan::KernelTable;
+using core::plan::LaunchList;
+using Program = std::vector<BoundLaunch>;
+
+/// The structural inputs of a pass: a prompt chunk (matrix rows) or one
+/// decode row, and whether any query of the pass sees more causal positions
+/// than the indexer keeps (attention::SparseSelection). Row counts and
+/// positions are operands, not plan inputs.
+struct PassClass {
+  bool prefill{};
+  bool sparse{};
+  auto operator<=>(const PassClass&) const = default;
+};
+
+// ---------------------------------------------------------------- trunk
+
+/// The pass: embed the tokens into the wide streams, every trunk visit,
+/// then the readout (final norm) and the F32 output head.
+LaunchList ForwardList(const Config& config);
+/// A mixer visit: its connection's read and norm, for an expert block also
+/// the shortcut read of the streams before the mixer, the mixer, the write.
+LaunchList MixerVisitList(bool shortcut);
+/// A feed-forward visit: read and norm, the block, the write.
+LaunchList FeedVisitList(bool shortcut);
+
+// ------------------------------------------------------------ attention
+
+/// The fields families::decoder::AttentionLaunches reads. Mistral 5's MQA
+/// has no output gate, no Q/K norm and no rotary.
+struct AttentionLayout {
+  bool gated{}, queries{}, packed_gate{}, prepared{}, qkv_fused{}, qk_norm{},
+      rotary{}, kvarn{}, output{true}, sparse{}, staged{}, side{}, ready{},
+      stacked{}, grouped{}, terms{}, wmma{}, last{}, gathered{}, q8{},
+      rotated{};
+  unsigned q8_inputs{};
+  auto operator<=>(const AttentionLayout&) const = default;
+};
+struct AttentionWidths {
+  std::uint32_t hidden{}, query{}, kv{}, packed{}, index{}, index_queries{},
+      index_heads{};
+};
+AttentionWidths AttentionWidthsOf(const Config& config);
+/// Dense prompt chunks take the causal WMMA tile when its head geometry
+/// (attention::WmmaPrefillKernel) accepts the MQA. Sparse chunks and decode
+/// rows take the per-query kernel: the masked WMMA tile reads four-token
+/// selection blocks (kWmmaMaskRatio) and this indexer selects single
+/// tokens.
+AttentionLayout SelectAttention(const Config& config, PassClass pass);
+/// Names the per-query launch in the attention program.
+inline constexpr std::string_view kPerQuery = "per_query";
+
+/// Token-level indexer (ratio 1): raw keys from the mixer input, LayerNorm
+/// at store time into the F16 key rows; when the pass is sparse, queries from
+/// the LayerNorm of the input, signed head weights, and the selection mask.
+struct TokenIndexSelection {
+  bool sparse;
+  const Buffer x{"mixed"}, xn{"index input"}, ik{"index keys"},
+      iq{"index queries"}, iw{"index weights"},
+      blocks{"index blocks", 0, core::plan::Format::kF16},
+      mask{"selection mask", 0, core::plan::Format::kI32};
+  void Inputs(LaunchList& graph) const { graph.inputs.push_back(blocks); }
+  unsigned Width(Buffer b, const AttentionWidths& w) const;
+  template<class Emit>
+  void EmitIndex(Emit op, Buffer input) const {
+    op("index_key", {input}, {ik});
+    op("store_index", {ik, blocks}, {blocks});
+    if (!sparse)
+      return;
+    op("index_norm", {input}, {xn});
+    op("index_query", {xn}, {iq});
+    op("index_weights", {input}, {iw});
+    op("select", {iq, blocks, iw}, {mask});
+  }
+};
+Program AttentionProgram(const Config& config, PassClass pass,
+                         const KernelTable& kernels);
+
+// ------------------------------------------------------------------ GDP
+
+families::decoder::GdnGeometry GdpGeometry(const Config& config);
+unsigned GdpKey(PassClass pass);
+Program GdpProgram(const Config& config, PassClass pass,
+                   const KernelTable& kernels);
+
+// ------------------------------------------------------------------ MoE
+
+/// Latent ungated experts. Prompt chunks take the F16 WMMA expert tiles
+/// (MXFP4 rows, hip::moe::ProjectHalfTiles), decode rows the MXFP4 tile
+/// GEMV.
+families::decoder::MoeFeatures MoeFeaturesOf();
+unsigned MoeKey(PassClass pass);
+Program MoeProgram(PassClass pass, const KernelTable& kernels);
+
+// ------------------------------------------------------------ dense FFN
+
+Program DenseFfnProgram(const KernelTable& kernels);
+
+// ----------------------------------------------------- dense projections
+
+/// Q8_0 projection rows of a pass (families::decoder::DensePlans keys).
+unsigned DenseKey(PassClass pass);
+inline constexpr families::decoder::DenseGeometry kQ8Projection{
+    families::decoder::DenseWeight::kQ8};
+
+/// Every kernel name the programs above may bind, per program; the executor
+/// binds each and the plan tests check the programs against these sets.
+std::span<const std::string_view> ForwardKernels();
+std::span<const std::string_view> VisitKernels();
+std::span<const std::string_view> AttentionKernels();
+std::span<const std::string_view> GdpKernels();
+std::span<const std::string_view> MoeKernels();
+std::span<const std::string_view> DenseFfnKernels();
+std::span<const std::string_view> ProjectionKernels();
+
+}  // namespace gufo::models::mistral5::runtime
+
+#endif  // GUFO_MODELS_MISTRAL5_RUNTIME_PLAN_HPP_
