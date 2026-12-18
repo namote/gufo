@@ -26,8 +26,10 @@
 #include <vector>
 
 #include "src/models/mistral5/reference.hpp"
+#include "tests/models/mistral5/probe_common.hpp"
 
 namespace m5 = gufo::models::mistral5;
+using namespace gufo::tests::mistral5;
 
 namespace {
 
@@ -39,46 +41,6 @@ namespace {
                "low|high] [--bf16-weights] [--mxfp8-activations] "
                "[--f32-read-mix] [--bf16-streams] [--fp8-kv] [--threads N]\n";
   std::exit(2);
-}
-
-std::vector<std::int32_t> ParseTokens(std::string text) {
-  std::replace(text.begin(), text.end(), ',', ' ');
-  std::istringstream in(text);
-  std::vector<std::int32_t> out;
-  std::string word;
-  while (in >> word) {
-    std::size_t used = 0;
-    long value = 0;
-    try {
-      value = std::stol(word, &used);
-    } catch (const std::exception&) {
-      used = 0;
-    }
-    if (used != word.size() || value < 0 || value > INT32_MAX)
-      Usage("bad token id \"" + word + "\"");
-    out.push_back(static_cast<std::int32_t>(value));
-  }
-  return out;
-}
-
-// -log softmax(logits)[target], in double.
-double Nll(const std::vector<float>& logits, std::int32_t target) {
-  const float top = *std::max_element(logits.begin(), logits.end());
-  double sum = 0.0;
-  for (const float l : logits)
-    sum += std::exp(static_cast<double>(l) - top);
-  return std::log(sum) - (static_cast<double>(logits[target]) - top);
-}
-
-std::int32_t Argmax(const std::vector<float>& logits) {
-  return static_cast<std::int32_t>(
-      std::max_element(logits.begin(), logits.end()) - logits.begin());
-}
-
-void Dump(std::ofstream& out, std::span<const float> values) {
-  if (out.is_open())
-    out.write(reinterpret_cast<const char*>(values.data()),
-              static_cast<std::streamsize>(values.size_bytes()));
 }
 
 }  // namespace
@@ -99,14 +61,14 @@ int main(int argc, char** argv) {
     if (arg == "--model") {
       model = value();
     } else if (arg == "--tokens") {
-      tokens = ParseTokens(value());
+      tokens = ParseTokens(value(), Usage);
     } else if (arg == "--tokens-file") {
       std::ifstream in(value());
       if (!in)
         Usage("cannot read the tokens file");
       std::stringstream text;
       text << in.rdbuf();
-      tokens = ParseTokens(text.str());
+      tokens = ParseTokens(text.str(), Usage);
     } else if (arg == "--prompt-len") {
       prompt_len = std::stoul(value());
     } else if (arg == "--top") {

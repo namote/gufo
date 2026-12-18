@@ -34,3 +34,10 @@ set_source_files_properties(reference_model_test.cpp PROPERTIES
 add_executable(mistral5_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(mistral5_reference_probe PRIVATE
   gufo_mistral5_reference)
+
+# Token-id probe of the device executor: the reference probe's dumps, from
+# passes of --rows rows (decode rows or prompt chunks). Runs on the GPU.
+if (ENGINE_ENABLE_HIP)
+  add_executable(mistral5_device_probe EXCLUDE_FROM_ALL device_probe.cpp)
+  target_link_libraries(mistral5_device_probe PRIVATE gufo_mistral5)
+endif()
