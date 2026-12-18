@@ -28,7 +28,7 @@ int main(int, char** argv) {
     std::shared_ptr<const JsonConstraint> p;
     try {
       p = JsonConstraint::ToolParameters(gufo::json::parse(cols[1]), false,
-                                         JsonConstraint::ToolFormat::kTaggedParameters);
+                                         gufo::tokenization::ToolFormat::kTaggedParameters);
     } catch (const std::exception& e) {
       std::cout << cols[0] << "\tERROR " << e.what() << "\n";
       continue;
@@ -39,7 +39,7 @@ int main(int, char** argv) {
     }
     auto g = JsonConstraint::WithTools(
         nullptr, {{"record", p}}, std::string(argv[2]) == "required", false,
-        JsonConstraint::ToolFormat::kTaggedParameters);
+        gufo::tokenization::ToolFormat::kTaggedParameters);
     for (size_t i = 2; i < cols.size(); ++i)
       std::cout << cols[0] << "\tcand" << i - 1 << "\t"
                 << (Accepts(*g, gufo::json::parse(cols[i]).str()) ? "yes"

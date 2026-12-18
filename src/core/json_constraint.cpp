@@ -21,6 +21,9 @@
 #include "src/core/json_number_limits.hpp"
 
 namespace gufo::sampling {
+
+using tokenization::ToolFormat;
+
 namespace {
 constexpr std::uint32_t kTerminal = 1U << 31;
 constexpr std::uint32_t kLexeme = 1U << 30;
@@ -1887,6 +1890,19 @@ ToolSchemaValidation ValidateToolSchema(const json::Value& schema, bool strict,
   return result;
 }
 
+// Whether a form writes its arguments as tagged parameters rather than one
+// JSON object.
+bool TaggedArguments(ToolFormat format) {
+  switch (format) {
+    case ToolFormat::kTaggedParameters:
+      return true;
+    case ToolFormat::kJson:
+    case ToolFormat::kNamedJson:
+      return false;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
@@ -1914,7 +1930,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
       !(format == ToolFormat::kTaggedParameters && HasPropertySchemas(schema));
   if (open_untyped) {
     grammar = OpenToolParameters(format);
-  } else if (grammar && format != ToolFormat::kJson) {
+  } else if (grammar && TaggedArguments(format)) {
     try {
       grammar = JsonConstraintCompiler(normalized, strict, true)
                     .ToolParameters(best_effort);
@@ -1925,14 +1941,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
       best_effort = true;
     }
   }
-  if (!grammar && format == ToolFormat::kJson && !strict)
+  if (!grammar && !TaggedArguments(format) && !strict)
     grammar = Object();
   if (!grammar && best_effort && open_untyped)
     grammar = OpenToolParameters(format);
   // Never switch a native model to a JSON envelope: one tool's schema would
   // change every call's syntax and contradict the chat template and history
   // (#383). Keep native tags and enforce what they can carry, as llama.cpp.
-  if (!grammar && format != ToolFormat::kJson) {
+  if (!grammar && TaggedArguments(format)) {
     try {
       grammar = JsonConstraintCompiler(normalized, strict, true)
                     .LooseToolParameters();
@@ -1948,7 +1964,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
-  if (format == ToolFormat::kJson)
+  if (!TaggedArguments(format))
     return Object();
   static const auto tagged_parameters = [] {
     const auto schema = json::Value::object();
@@ -2089,10 +2105,39 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({std::move(bytes)});
     return id;
   };
-  constexpr std::string_view marker = "<tool_call>";
-  const auto end =
-      literal(format == ToolFormat::kJson ? "}</tool_call>"
-                                          : "</function>\n</tool_call>");
+  const auto& dialect = tokenization::ToolDialect::Of(format);
+  const std::string_view marker = dialect.call_open();
+  // A JSON envelope may be followed by prose; tagged and named-JSON calls end
+  // the output, and only another call may follow them.
+  bool tagged = false;
+  bool envelope = false;
+  std::string_view call_end;
+  switch (format) {
+    case ToolFormat::kJson:
+      envelope = true;
+      call_end = "}</tool_call>";
+      break;
+    case ToolFormat::kTaggedParameters:
+      tagged = true;
+      call_end = "</function>\n</tool_call>";
+      break;
+    case ToolFormat::kNamedJson:
+      // The call ends where its argument object closes.
+      break;
+  }
+  const auto end = literal(call_end);
+  const auto call_header = [&](const std::string& name) {
+    switch (format) {
+      case ToolFormat::kJson:
+        return "{\"name\":" + json::Value(name).dump() + ",\"arguments\":";
+      case ToolFormat::kTaggedParameters:
+        return "\n<function=" + name + ">\n";
+      case ToolFormat::kNamedJson:
+        break;
+    }
+    return name +
+           std::string(tokenization::NamedJsonToolSyntax::kArgumentsOpen);
+  };
   // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed by up to
   // 20 spaces/tabs (common/json-schema-to-grammar.cpp).
   auto space_rule = [&] {
@@ -2155,10 +2200,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     return base;
   };
   const auto prose = plain_answer ? text(calls) : UINT32_MAX;
-  // Tagged calls may follow each other, but only whitespace may follow the
-  // final call. Otherwise echoed framing leaks into content (#383, #438).
-  const bool tagged = format == ToolFormat::kTaggedParameters;
-  const bool ends_output = tagged || !plain_answer;
+  // Calls that end the output may follow each other, but only whitespace
+  // may follow the final call. Otherwise
+  // echoed framing leaks into content (#383, #438).
+  const bool ends_output = !envelope || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
@@ -2177,21 +2222,18 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   std::map<const JsonConstraint*, std::uint32_t> imported;
   if (answer)
     imported.emplace(answer.get(), answer->root_);
-  if (format != ToolFormat::kJson) {
-    grammar->reasoning_tool_prefix_ = "<tool_call>\n<function=";
+  if (tagged) {
+    grammar->reasoning_tool_prefix_ = dialect.reasoning_call_open();
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
   for (const auto& [name, arguments] : tools) {
-    const auto begin = literal(format == ToolFormat::kJson
-                                   ? "{\"name\":" + json::Value(name).dump() +
-                                         ",\"arguments\":"
-                                   : "\n<function=" + name + ">\n");
+    const auto begin = literal(call_header(name));
     const auto header_tail = name + ">\n";
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
       grammar->rules_[calls].push_back({begin, found->second, end, after});
-      if (format != ToolFormat::kJson) {
+      if (tagged) {
         const auto named = literal(header_tail);
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
             {named, found->second, end, after});
@@ -2231,7 +2273,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto root = static_cast<std::uint32_t>(arguments->root_ + rules);
     imported.emplace(arguments.get(), root);
     grammar->rules_[calls].push_back({begin, root, end, after});
-    if (format != ToolFormat::kJson) {
+    if (tagged) {
       const auto named = literal(header_tail);
       grammar->rules_[grammar->reasoning_tool_root_].push_back(
           {named, root, end, after});
@@ -2239,7 +2281,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   }
   if (plain_answer && !required)
     alternatives.push_back({prose});
-  else if (format == ToolFormat::kJson)
+  else if (!tagged)
     alternatives.push_back({literal(marker), calls});
   else {
     std::bitset<256> whitespace;

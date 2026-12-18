@@ -717,6 +717,11 @@ if (BUILD_TESTING)
   add_test(NAME han_script_test COMMAND han_script_test)
   set_tests_properties(han_script_test PROPERTIES LABELS "cpu;sampling")
 
+  add_executable(tool_dialect_test tests/core/tool_dialect_test.cpp)
+  target_link_libraries(tool_dialect_test PRIVATE gufo_core)
+  add_test(NAME tool_dialect_test COMMAND tool_dialect_test)
+  set_tests_properties(tool_dialect_test PROPERTIES LABELS "cpu;json")
+
   add_executable(tekken_test tests/core/tekken_test.cpp)
   target_link_libraries(tekken_test PRIVATE gufo_core)
   add_test(NAME tekken_test COMMAND tekken_test)

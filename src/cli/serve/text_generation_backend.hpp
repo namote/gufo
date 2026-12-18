@@ -18,6 +18,7 @@
 #include "src/cli/serve/logprobs.hpp"
 #include "src/core/adapt/session_adaptation.hpp"
 #include "src/core/chat/request.hpp"
+#include "src/core/chat/tool_dialect.hpp"
 #include "src/core/logit_bias.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
@@ -311,8 +312,8 @@ public:
     /// Effective constrained tool format, including any schema fallback.
     /// Available before Wait and stable for this admitted request. Backends
     /// without this metadata retain the adapter's legacy format detection.
-    [[nodiscard]] virtual std::optional<sampling::JsonConstraint::ToolFormat>
-    ToolFormat() const {
+    [[nodiscard]] virtual std::optional<tokenization::ToolFormat> ToolFormat()
+        const {
       return std::nullopt;
     }
   };
@@ -438,6 +439,12 @@ public:
   [[nodiscard]] virtual bool supports_scoring() const { return false; }
   [[nodiscard]] virtual bool supports_continue_final_message() const {
     return false;
+  }
+  /// The loaded model's tool-call form, as its requests report it; empty for
+  /// a backend without that metadata.
+  [[nodiscard]] virtual std::optional<tokenization::ToolFormat>
+  model_tool_format() const {
+    return std::nullopt;
   }
   /// Loaded HyperConnection compute mode, if supported.
   [[nodiscard]] virtual std::string hc_mode() const { return {}; }

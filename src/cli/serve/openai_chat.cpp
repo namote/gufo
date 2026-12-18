@@ -181,75 +181,35 @@ void RebaseTextSpans(ParsedGeneration& parsed, std::size_t offset) {
     span.begin += offset;
 }
 
-constexpr std::array<std::string_view, 1> kToolMarkers{
-    tokenization::TaggedToolSyntax::kCallOpen,
-};
-using ToolMarkerSet = std::span<const std::string_view>;
-
-ToolMarkerSet ToolMarkers(
-    std::optional<sampling::JsonConstraint::ToolFormat> format) {
-  using Format = sampling::JsonConstraint::ToolFormat;
-  static constexpr std::array<std::string_view, 1> tagged{
-      tokenization::TaggedToolSyntax::kCallOpen};
-  if (!format || *format == Format::kJson)
-    return kToolMarkers;
-  // Match the canonical opener selected by JsonConstraint::WithTools. Other
-  // dialects are ordinary prose under that grammar, not additional calls.
-  return tagged;
+// The tool-call rules of the request's model. A backend without that
+// metadata is read with this server's JSON-envelope rules.
+const tokenization::ToolDialect& ToolDialectOf(
+    std::optional<tokenization::ToolFormat> format) {
+  return tokenization::ToolDialect::Of(
+      format.value_or(tokenization::ToolFormat::kJson));
 }
 
-// The markers ToolMarkers selects for the JSON fallback (no native format).
-// Compared by identity: tagged calls share the same opener,
-// but recovery, reasoning and separator rules differ.
-bool IsFallbackMarkers(ToolMarkerSet markers) {
-  return markers.data() == kToolMarkers.data();
-}
-
-bool IsTaggedMarkers(ToolMarkerSet markers) {
-  return !IsFallbackMarkers(markers) && markers.size() == 1 &&
-         markers.front() == tokenization::TaggedToolSyntax::kCallOpen;
-}
-
-// A native function header, rather than a bare marker mentioned in prose,
-// permits the implicit reasoning boundary used by llama.cpp's native parsers.
-ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
-  static constexpr std::array<std::string_view, 1> tagged{
-      tokenization::TaggedToolSyntax::kNativeCallOpen};
-  if (IsTaggedMarkers(markers))
-    return tagged;
-  return {};
-}
-
-// Closers eligible for removal immediately after an accepted call. Standalone
-// closers and XML remain literal; the declared-tool envelope rule is separate.
-constexpr std::array<std::string_view, 4> kTaggedClosers{
-    tokenization::TaggedToolSyntax::kParameterClose,
-    tokenization::TaggedToolSyntax::kFunctionClose,
-    tokenization::TaggedToolSyntax::kCallClose,
-    // The client's envelope, whose block rules already strip it whole.
-    "</invoke>",
-};
-constexpr std::array<std::string_view, 6> kToolClosers{
-    tokenization::TaggedToolSyntax::kParameterClose,
-    tokenization::TaggedToolSyntax::kFunctionClose,
-    tokenization::TaggedToolSyntax::kCallClose,
-    // Client envelopes can be echoed verbatim.
-    "</invoke>",
-    "</function_results>",
-    "</tool_calls>",
-};
 using ToolCloserSet = std::span<const std::string_view>;
 
-ToolCloserSet ToolClosers(
-    std::optional<sampling::JsonConstraint::ToolFormat> format) {
-  using Format = sampling::JsonConstraint::ToolFormat;
+ToolCloserSet ToolClosers(std::optional<tokenization::ToolFormat> format) {
+  // A backend without metadata may run any form: strip every form's closers
+  // and the client envelopes that can be echoed verbatim.
+  static const std::vector<std::string_view> any_form = [] {
+    std::vector<std::string_view> closers;
+    for (const auto form : {tokenization::ToolFormat::kTaggedParameters,
+                            tokenization::ToolFormat::kNamedJson})
+      for (const auto closer : tokenization::ToolDialect::Of(form).closers())
+        if (std::ranges::find(closers, closer) == closers.end())
+          closers.push_back(closer);
+    closers.push_back("</function_results>");
+    closers.push_back("</tool_calls>");
+    return closers;
+  }();
   if (!format)
-    return kToolClosers;
-  // Mirror ToolMarkers: stripping follows the dialect the request admitted,
-  // and another dialect's closing tags are ordinary prose like its openers —
-  // the client's envelope excepted, which no dialect admits and every one of
-  // them parses.
-  return kTaggedClosers;
+    return any_form;
+  // Stripping follows the dialect the request admitted: another dialect's
+  // closing tags are ordinary prose like its openers.
+  return tokenization::ToolDialect::Of(*format).closers();
 }
 
 long long Now() {
@@ -1276,14 +1236,11 @@ std::string_view Trim(std::string_view value) {
   return TrimTrailing(value);
 }
 
-std::string_view AfterReasoningSeparator(std::string_view value,
-                                         ToolMarkerSet markers) {
-  // The tagged-parameter PEG uses `reasoning << content`: `<<` consumes
-  // space(). Keep other dialects' existing line-break rule. Only the boundary
-  // after an explicit </think> is framing; answer and argument interiors are
-  // untouched.
-  const bool tagged = IsTaggedMarkers(markers);
-  const auto first = value.find_first_not_of(tagged ? " \t\r\n\f\v" : "\r\n");
+std::string_view AfterReasoningSeparator(
+    std::string_view value, const tokenization::ToolDialect& dialect) {
+  // Only the boundary after an explicit </think> is framing; answer and
+  // argument interiors are untouched.
+  const auto first = value.find_first_not_of(dialect.reasoning_separator());
   return first == std::string_view::npos ? std::string_view{}
                                          : value.substr(first);
 }
@@ -1339,62 +1296,46 @@ std::optional<json::Value> TryParseJson(std::string_view value) noexcept {
 // *explaining* the format; an answer that names its tags must not be parsed
 // or cut at them (#383). `full` is the whole response so the surrounding
 // lines are visible.
-std::size_t EarliestMarker(std::string_view full, ToolMarkerSet markers,
+// An empty `marker` (a dialect without one) never matches.
+std::size_t EarliestMarker(std::string_view full, std::string_view marker,
                            QuoteTracker& quotes, std::size_t from = 0) {
-  for (std::size_t position = from; position < full.size();) {
-    const std::size_t next = full.find('<', position);
-    if (next == std::string_view::npos) {
-      break;
-    }
-    // The cheap question first: only a position that carries a marker is worth
-    // asking about quoting, which is what keeps a line full of '<' linear.
-    for (const auto marker : markers) {
-      const auto tag_offset = marker.find('<');
-      if (tag_offset != std::string_view::npos && next - from >= tag_offset &&
-          full.substr(next - tag_offset).starts_with(marker) &&
-          !quotes.QuotedAt(next)) {
-        return next - tag_offset;
-      }
-    }
-    position = next + 1;
+  if (marker.empty())
+    return std::string_view::npos;
+  // The cheap question first: only a position that carries the marker is
+  // worth asking about quoting, which keeps a line full of markup linear.
+  for (auto next = full.find(marker, from); next != std::string_view::npos;
+       next = full.find(marker, next + 1)) {
+    if (!quotes.QuotedAt(next))
+      return next;
   }
   return std::string_view::npos;
 }
 
-std::size_t ReasoningToolMarker(std::string_view full, ToolMarkerSet markers,
+std::size_t ReasoningToolMarker(std::string_view full, std::string_view marker,
                                 QuoteTracker& quotes, std::size_t from = 0) {
-  auto found = EarliestMarker(full, markers, quotes, from);
+  auto found = EarliestMarker(full, marker, quotes, from);
   while (found != std::string_view::npos && quotes.UnclosedAt(found))
-    found = EarliestMarker(full, markers, quotes, found + 1);
+    found = EarliestMarker(full, marker, quotes, found + 1);
   return found;
 }
 
 // Bytes at the end of [0, end) that could still open a call marker. A marker
 // that would open inside quoted prose is prose, so it is not held back.
 std::size_t HeldMarkerPrefix(std::string_view full, std::size_t end,
-                             ToolMarkerSet markers, QuoteTracker& quotes) {
-  std::size_t maximum_marker = 0;
-  for (const auto marker : markers) {
-    maximum_marker = std::max(maximum_marker, marker.size());
-  }
+                             std::string_view marker, QuoteTracker& quotes) {
   const std::size_t maximum =
-      std::min(end, maximum_marker > 0 ? maximum_marker - 1 : 0);
+      std::min(end, marker.empty() ? 0 : marker.size() - 1);
   for (std::size_t length = maximum; length > 0; --length) {
     const std::string_view suffix = full.substr(end - length, length);
-    if (std::ranges::any_of(markers,
-                            [&](std::string_view marker) {
-                              return marker.starts_with(suffix);
-                            }) &&
-        !quotes.QuotedAt(end - length)) {
+    if (marker.starts_with(suffix) && !quotes.QuotedAt(end - length)) {
       return length;
     }
   }
   return 0;
 }
 
-bool ToolMarkerPrefix(std::string_view text, ToolMarkerSet markers) {
-  return std::ranges::any_of(
-      markers, [&](auto marker) { return marker.starts_with(text); });
+bool ToolMarkerPrefix(std::string_view text, std::string_view marker) {
+  return !marker.empty() && marker.starts_with(text);
 }
 
 // Client envelope syntax is removed only when it names a declared tool, or
@@ -1801,8 +1742,9 @@ struct GenerationQuotes {
   std::deque<QuoteTracker> call_tails;
 };
 
-void ParseTaggedCalls(
-    std::string_view text, std::span<const tokenization::ChatTool> tools,
+void ParseCalls(
+    std::string_view text, const tokenization::ToolDialect& dialect,
+    std::span<const tokenization::ChatTool> tools,
     std::vector<ParsedToolCall>* calls, GenerationQuotes& quotes,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
     bool require_schema = false, bool partial = false) {
@@ -1810,20 +1752,19 @@ void ParseTaggedCalls(
   call_quotes->Reset(text);
   std::size_t complete_calls = 0;
   std::size_t cursor = 0;
-  while ((cursor = text.find(tokenization::TaggedToolSyntax::kCallOpen,
-                             cursor)) != std::string_view::npos) {
+  const auto opener = dialect.call_open();
+  while ((cursor = text.find(opener, cursor)) != std::string_view::npos) {
     if (call_quotes->QuotedAt(cursor) ||
         (partial && call_quotes->UnclosedAt(cursor))) {
-      cursor += tokenization::TaggedToolSyntax::kCallOpen.size();
+      cursor += opener.size();
       continue;
     }
     const auto marker_begin = cursor;
-    const auto scan =
-        tokenization::ScanTaggedToolCall(text.substr(marker_begin));
+    const auto scan = dialect.Scan(text.substr(marker_begin));
     if (!scan.matched || !scan.call) {
       cursor = marker_begin + scan.progress;
       if (cursor == marker_begin)
-        cursor += tokenization::TaggedToolSyntax::kCallOpen.size();
+        cursor += opener.size();
       continue;
     }
     cursor = marker_begin + scan.progress;
@@ -1846,46 +1787,56 @@ void ParseTaggedCalls(
     const bool tentative = partial && syntax.canonical_header && schema &&
                            !require_schema &&
                            !call_quotes->UnclosedAt(marker_begin);
-    if (syntax.native) {
-      for (const auto& parameter : syntax.parameters) {
-        // Recovery resumes after the rejected parameter, not after the call.
-        tokenization::ChatMessage::ToolArgument argument;
-        if (!InterpretTaggedParameter(schema, properties, parameter,
-                                      &argument)) {
-          cursor = marker_begin + parameter.progress;
-          valid = false;
-          break;
+    using Arguments = tokenization::ToolCallSyntax::Arguments;
+    switch (syntax.arguments) {
+      case Arguments::kTaggedParameters:
+        for (const auto& parameter : syntax.parameters) {
+          // Recovery resumes after the rejected parameter, not after the call.
+          tokenization::ChatMessage::ToolArgument argument;
+          if (!InterpretTaggedParameter(schema, properties, parameter,
+                                        &argument)) {
+            cursor = marker_begin + parameter.progress;
+            valid = false;
+            break;
+          }
+          // Models sometimes repeat a parameter. An identical copy is harmless;
+          // conflicting copies leave no safe choice.
+          const auto previous =
+              std::ranges::find(call.arguments, argument.name,
+                                [](const auto& arg) { return arg.name; });
+          if (previous == call.arguments.end()) {
+            call.arguments.push_back(std::move(argument));
+          } else if (previous->value != argument.value ||
+                     previous->is_string != argument.is_string) {
+            cursor = marker_begin + parameter.progress;
+            valid = false;
+            break;
+          }
         }
-        // Models sometimes repeat a parameter. An identical copy is harmless;
-        // conflicting copies leave no safe choice.
-        const auto previous =
-            std::ranges::find(call.arguments, argument.name,
-                              [](const auto& arg) { return arg.name; });
-        if (previous == call.arguments.end()) {
-          call.arguments.push_back(std::move(argument));
-        } else if (previous->value != argument.value ||
-                   previous->is_string != argument.is_string) {
-          cursor = marker_begin + parameter.progress;
-          valid = false;
-          break;
+        if (valid && syntax.complete)
+          complete = true;
+        // Arguments after a rejected parameter are never streamed.
+        if (!complete && tentative && valid && syntax.unfinished) {
+          const std::string name =
+              TaggedParameterName(properties, syntax.unfinished->name);
+          const auto* property = properties ? properties->find(name) : nullptr;
+          if (syntax.unfinished->framed && !name.empty() &&
+              (!property || StringOnly(*schema, *property)))
+            PartialStringArgument(call, name, syntax.unfinished->value);
         }
-      }
-      if (valid && syntax.complete)
-        complete = true;
-      // Arguments after a rejected parameter are never streamed.
-      if (!complete && tentative && valid && syntax.unfinished) {
-        const std::string name =
-            TaggedParameterName(properties, syntax.unfinished->name);
-        const auto* property = properties ? properties->find(name) : nullptr;
-        if (syntax.unfinished->framed && !name.empty() &&
-            (!property || StringOnly(*schema, *property)))
-          PartialStringArgument(call, name, syntax.unfinished->value);
-      }
-    } else if (syntax.complete) {
-      const auto parsed = TryParseJson(syntax.json_payload);
-      if (parsed && parsed->is_object()) {
-        call.name = parsed->member_str("name");
-        const auto* arguments = parsed->find("arguments");
+        break;
+      case Arguments::kJsonEnvelope:
+      case Arguments::kJsonObject: {
+        if (!syntax.complete)
+          break;
+        const auto parsed = TryParseJson(syntax.json_payload);
+        if (!parsed || !parsed->is_object())
+          break;
+        const json::Value* arguments = &*parsed;
+        if (syntax.arguments == Arguments::kJsonEnvelope) {
+          call.name = parsed->member_str("name");
+          arguments = parsed->find("arguments");
+        }
         if (!call.name.empty() && arguments && arguments->is_object()) {
           for (const auto& [name, value] : arguments->members())
             call.arguments.push_back(
@@ -1896,6 +1847,7 @@ void ParseTaggedCalls(
                  .is_string = value.is_string()});
           complete = true;
         }
+        break;
       }
     }
     if (complete && !tools.empty() &&
@@ -1955,8 +1907,8 @@ ParsedGeneration ParseGeneration(
     TextGenerationBackend::InitialOutputState initial_output_state,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required,
-    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
-    bool partial = false, bool track_text = false) {
+    const tokenization::ToolDialect& dialect, ToolCloserSet closers,
+    GenerationQuotes& quotes, bool partial = false, bool track_text = false) {
   ParsedGeneration parsed;
   const auto think_start_tag = kThinkStart;
   const auto think_end_tag = kThinkEnd;
@@ -1965,11 +1917,12 @@ ParsedGeneration ParseGeneration(
   bool unfinished_reasoning_quote = false;
   const bool recognize_tools =
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
-  const auto tool_marker = [recognize_tools, markers,
+  const auto tool_marker = [recognize_tools, &dialect,
                             &quotes](std::string_view text) {
     quotes.reasoning.Reset(text);
-    return recognize_tools ? EarliestMarker(text, markers, quotes.reasoning)
-                           : std::string_view::npos;
+    return recognize_tools
+               ? EarliestMarker(text, dialect.call_open(), quotes.reasoning)
+               : std::string_view::npos;
   };
 
   if (initial_output_state ==
@@ -1998,7 +1951,7 @@ ParsedGeneration ParseGeneration(
       parsed.reasoning_content =
           std::string(Trim(content.substr(0, think_end)));
       content.remove_prefix(think_end + think_end_tag.size());
-      SetParsedText(parsed, AfterReasoningSeparator(content, markers), raw,
+      SetParsedText(parsed, AfterReasoningSeparator(content, dialect), raw,
                     track_text);
     }
   } else if (initial_output_state ==
@@ -2024,7 +1977,7 @@ ParsedGeneration ParseGeneration(
             think_content_start, think_end - think_content_start)));
         std::string_view remaining =
             content.substr(think_end + think_end_tag.size());
-        remaining = AfterReasoningSeparator(remaining, markers);
+        remaining = AfterReasoningSeparator(remaining, dialect);
         if (think_start > 0) {
           SetParsedText(parsed, content.substr(0, think_start), raw,
                         track_text);
@@ -2063,14 +2016,14 @@ ParsedGeneration ParseGeneration(
 
   quotes.content.Reset(parsed.text);
   const std::size_t marker =
-      EarliestMarker(parsed.text, markers, quotes.content);
+      EarliestMarker(parsed.text, dialect.call_open(), quotes.content);
   if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
       marker != std::string_view::npos) {
     if (partial &&
         (unfinished_reasoning_quote || quotes.content.UnclosedAt(marker)))
       return parsed;
-    ParseTaggedCalls(parsed.text, tools, &parsed.tool_calls, quotes, nullptr,
-                     unfinished_reasoning_quote, partial);
+    ParseCalls(parsed.text, dialect, tools, &parsed.tool_calls, quotes, nullptr,
+               unfinished_reasoning_quote, partial);
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2084,7 +2037,7 @@ ParsedGeneration ParseGeneration(
         parsed = ParseGeneration(
             reasoning_call_context.substr(end + think_end_tag.size()),
             TextGenerationBackend::InitialOutputState::kContent, tools, choice,
-            enforce_required, markers, closers, quotes, partial, track_text);
+            enforce_required, dialect, closers, quotes, partial, track_text);
         RebaseTextSpans(parsed,
                         static_cast<std::size_t>(reasoning_call_context.data() -
                                                  raw.data()) +
@@ -2144,8 +2097,8 @@ ParsedGeneration ParseStructuredGeneration(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
-    ToolMarkerSet markers, ToolCloserSet closers, GenerationQuotes& quotes,
-    bool partial = false, bool track_text = false) {
+    const tokenization::ToolDialect& dialect, ToolCloserSet closers,
+    GenerationQuotes& quotes, bool partial = false, bool track_text = false) {
   ParsedGeneration parsed;
   const auto source = raw;
   const auto think_start_tag = kThinkStart;
@@ -2165,7 +2118,7 @@ ParsedGeneration ParseStructuredGeneration(
     quotes.reasoning.Reset(raw);
     const auto call =
         !tools.empty() && choice != ChatRequest::ToolChoice::kNone
-            ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers),
+            ? ReasoningToolMarker(raw, dialect.reasoning_call_open(),
                                   quotes.reasoning)
             : std::string_view::npos;
     if (call < end) {
@@ -2182,35 +2135,21 @@ ParsedGeneration ParseStructuredGeneration(
         return parsed;
       }
       raw.remove_prefix(end + think_end_tag.size());
-      raw = AfterReasoningSeparator(raw, markers);
+      raw = AfterReasoningSeparator(raw, dialect);
     }
   }
   const auto trimmed = Trim(raw);
   const bool held_opener = choice == ChatRequest::ToolChoice::kRequired &&
                            trimmed.empty() && !raw.empty() &&
-                           ToolMarkerPrefix(raw, markers);
+                           ToolMarkerPrefix(raw, dialect.call_open());
   const auto content = tool_only || held_opener ? raw : trimmed;
   quotes.content.Reset(content);
-  if (const auto marker = EarliestMarker(content, markers, quotes.content);
-      !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
-      (tool_only || marker == 0) && marker != std::string_view::npos &&
-      !content.substr(marker).starts_with(
-          tokenization::TaggedToolSyntax::kCallOpen)) {
-    auto native = ParseGeneration(
-        content, TextGenerationBackend::InitialOutputState::kContent, tools,
-        choice, enforce_required, markers, closers, quotes, partial,
-        track_text);
-    RebaseTextSpans(native, content.data() - source.data());
-    native.reasoning_content = std::move(parsed.reasoning_content);
-    return native;
-  }
-  constexpr std::string_view tool_start =
-      tokenization::TaggedToolSyntax::kCallOpen;
+  const auto tool_start = dialect.call_open();
   auto marker =
-      tool_only ? EarliestMarker(content, markers, quotes.content) : 0;
+      tool_only ? EarliestMarker(content, tool_start, quotes.content) : 0;
   if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
       marker == std::string_view::npos) {
-    if (const auto held = HeldMarkerPrefix(content, content.size(), markers,
+    if (const auto held = HeldMarkerPrefix(content, content.size(), tool_start,
                                            quotes.content)) {
       marker = content.size() - held;
     }
@@ -2218,11 +2157,11 @@ ParsedGeneration ParseStructuredGeneration(
   if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
       !content.empty() && marker != std::string_view::npos &&
       (tool_only || content.starts_with(tool_start) ||
-       ToolMarkerPrefix(content, markers))) {
+       ToolMarkerPrefix(content, tool_start))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
-    ParseTaggedCalls(content, tools, &call.tool_calls, quotes,
-                     tool_only ? &spans : nullptr, false, partial);
+    ParseCalls(content, dialect, tools, &call.tool_calls, quotes,
+               tool_only ? &spans : nullptr, false, partial);
     if (tool_only) {
       const auto append = [&](std::string_view part) {
         call.text += part;
@@ -2239,13 +2178,13 @@ ParsedGeneration ParseStructuredGeneration(
       }
       const auto tail = content.substr(cursor);
       auto unfinished =
-          EarliestMarker(content, markers, quotes.content, cursor);
+          EarliestMarker(content, tool_start, quotes.content, cursor);
       if (unfinished != std::string_view::npos) {
         unfinished -= cursor;
       } else if (!enforce_required &&
                  choice == ChatRequest::ToolChoice::kRequired) {
-        if (const auto held = HeldMarkerPrefix(content, content.size(), markers,
-                                               quotes.content)) {
+        if (const auto held = HeldMarkerPrefix(content, content.size(),
+                                               tool_start, quotes.content)) {
           unfinished = tail.size() - held;
         }
       }
@@ -2442,13 +2381,13 @@ public:
   StreamingTextFilter(
       TextGenerationBackend::InitialOutputState initial_output_state,
       EmitCallback emit_piece, bool structured, bool tool_only,
-      bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
-      std::span<const tokenization::ChatTool> tools)
+      bool recognize_tools, const tokenization::ToolDialect& dialect,
+      ToolCloserSet closers, std::span<const tokenization::ChatTool> tools)
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
         recognize_tools_(recognize_tools),
-        markers_(markers),
+        dialect_(dialect),
         closers_(closers),
         tools_(tools) {
     if (initial_output_state ==
@@ -2530,7 +2469,7 @@ private:
                                       ? std::string::npos
                                       : think_found - offset;
       const auto thinking_markers =
-          raw_content_ ? ReasoningToolMarkers(markers_) : markers_;
+          raw_content_ ? dialect_.reasoning_call_open() : dialect_.call_open();
       const auto found =
           !recognize_tools_ ? std::string::npos
           : raw_content_
@@ -2580,7 +2519,7 @@ private:
 
     if (state_ == State::kContent) {
       if (trim_reasoning_separator_) {
-        const auto content = AfterReasoningSeparator(pending_, markers_);
+        const auto content = AfterReasoningSeparator(pending_, dialect_);
         if (content.empty()) {
           pending_.clear();
           return Step::kDone;
@@ -2592,9 +2531,10 @@ private:
         return StructuredContent();
       }
       const auto offset = pending_offset();
-      const auto found = recognize_tools_
-                             ? EarliestMarker(raw_, markers_, quotes_, offset)
-                             : std::string_view::npos;
+      const auto found =
+          recognize_tools_
+              ? EarliestMarker(raw_, dialect_.call_open(), quotes_, offset)
+              : std::string_view::npos;
       const std::size_t marker =
           found == std::string::npos ? std::string::npos : found - offset;
       if (marker != std::string::npos) {
@@ -2613,7 +2553,8 @@ private:
 
       const std::size_t held = std::min(
           std::max({recognize_tools_
-                        ? HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_)
+                        ? HeldMarkerPrefix(raw_, raw_.size(),
+                                           dialect_.call_open(), quotes_)
                         : std::size_t{0},
                     recognize_tools_ ? FramingHold(raw_, raw_.size(), offset,
                                                    closers_, quotes_, tools_)
@@ -2727,7 +2668,8 @@ private:
   Step StructuredContent() {
     if (tool_only_) {
       const auto offset = pending_offset();
-      const auto found = EarliestMarker(raw_, markers_, quotes_, offset);
+      const auto found =
+          EarliestMarker(raw_, dialect_.call_open(), quotes_, offset);
       const auto start =
           found == std::string::npos ? std::string::npos : found - offset;
       if (start != std::string::npos) {
@@ -2742,11 +2684,12 @@ private:
         tool_mode_ = true;
         return Step::kDone;
       }
-      const auto held = std::min(
-          std::max({HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_),
-                    FramingHold(raw_, raw_.size(), offset, closers_, quotes_,
-                                tools_)}),
-          pending_.size());
+      const auto held =
+          std::min(std::max({HeldMarkerPrefix(raw_, raw_.size(),
+                                              dialect_.call_open(), quotes_),
+                             FramingHold(raw_, raw_.size(), offset, closers_,
+                                         quotes_, tools_)}),
+                   pending_.size());
       const auto ready = pending_.size() - held;
       if (ready) {
         const auto text = ContentBefore(raw_, offset, offset + ready, closers_,
@@ -2761,11 +2704,12 @@ private:
     }
     if (!structured_started_) {
       const auto content = Trim(pending_);
-      if (content.empty() || (ToolMarkerPrefix(content, markers_) &&
-                              EarliestMarker(content, markers_, quotes_) != 0))
+      if (content.empty() ||
+          (ToolMarkerPrefix(content, dialect_.call_open()) &&
+           EarliestMarker(content, dialect_.call_open(), quotes_) != 0))
         return Step::kDone;
       structured_started_ = true;
-      if (EarliestMarker(content, markers_, quotes_) == 0) {
+      if (EarliestMarker(content, dialect_.call_open(), quotes_) == 0) {
         tool_mode_ = true;
         hidden_ = std::exchange(pending_, {});
         return Step::kDone;
@@ -2794,7 +2738,7 @@ private:
   bool raw_content_{false};
   bool tool_only_{false};
   bool recognize_tools_{false};
-  ToolMarkerSet markers_;
+  tokenization::ToolDialect dialect_;
   QuoteTracker quotes_;
   ToolCloserSet closers_;
   std::span<const tokenization::ChatTool> tools_;
@@ -2878,20 +2822,21 @@ private:
 
 ParsedGeneration StreamingGeneration(
     const StreamingTextFilter& filter, const ChatRequest& chat,
-    TextGenerationBackend::InitialOutputState initial, ToolMarkerSet markers,
-    ToolCloserSet closers, GenerationQuotes& quotes, bool enforce_required,
-    bool partial = false, bool track_text = false) {
+    TextGenerationBackend::InitialOutputState initial,
+    const tokenization::ToolDialect& dialect, ToolCloserSet closers,
+    GenerationQuotes& quotes, bool enforce_required, bool partial = false,
+    bool track_text = false) {
   // Native grammars establish argument framing before the value completes.
   // Recovery from unconstrained/JSON fallback text still requires a full call.
-  partial = partial && !IsFallbackMarkers(markers);
+  partial = partial && dialect.incremental();
   return chat.response_format || chat.constrained_tools
              ? ParseStructuredGeneration(
                    filter.raw(), initial, chat.tools, chat.tool_choice,
                    enforce_required,
-                   chat.constrained_tools && !chat.response_format, markers,
+                   chat.constrained_tools && !chat.response_format, dialect,
                    closers, quotes, partial, track_text)
              : ParseGeneration(filter.raw(), initial, chat.tools,
-                               chat.tool_choice, enforce_required, markers,
+                               chat.tool_choice, enforce_required, dialect,
                                closers, quotes, partial, track_text);
 }
 
@@ -3187,7 +3132,7 @@ HttpResponse NonStreamingResponse(
     throw CancelledReply();
   }
   const auto format = generation->ToolFormat();
-  const auto markers = ToolMarkers(format);
+  const auto dialect = ToolDialectOf(format);
   const auto closers = ToolClosers(format);
   core::Utf8Decoder decoder;
   const auto prefix = ContinuationPrefix(request.chat);
@@ -3203,13 +3148,13 @@ HttpResponse NonStreamingResponse(
                 result.finish_reason ==
                     TextGenerationBackend::FinishReason::kStop,
                 request.chat.constrained_tools && !request.chat.response_format,
-                markers, closers, quotes, false,
+                dialect, closers, quotes, false,
                 request.chat.continue_final_message)
           : ParseGeneration(decoded, initial_output_state, request.chat.tools,
                             request.chat.tool_choice,
                             result.finish_reason ==
                                 TextGenerationBackend::FinishReason::kStop,
-                            markers, closers, quotes, false,
+                            dialect, closers, quotes, false,
                             request.chat.continue_final_message);
   if (!prefix.empty()) {
     std::string fresh;
@@ -3312,7 +3257,7 @@ HttpResponse StreamingResponse(
   const auto shared_request =
       std::make_shared<const ParsedChatRequest>(std::move(parsed));
   const auto format = generation->ToolFormat();
-  const auto markers = ToolMarkers(format);
+  const auto dialect = ToolDialectOf(format);
   const auto closers = ToolClosers(format);
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   return {
@@ -3328,7 +3273,7 @@ HttpResponse StreamingResponse(
       .streaming_body =
           [shared_request, counters = backend.generation_counters(),
            generation = std::move(generation), id, created, model,
-           initial_output_state, markers, closers,
+           initial_output_state, dialect, closers,
            stream_log](const HttpResponse::BodyWriter& writer) {
             const ParsedChatRequest& request = *shared_request;
             bool connected = true;
@@ -3376,7 +3321,7 @@ HttpResponse StreamingResponse(
                 request.chat.constrained_tools && !request.chat.response_format,
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-                markers, closers, request.chat.tools);
+                dialect, closers, request.chat.tools);
             filter.Seed(ContinuationPrefix(request.chat));
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
@@ -3418,10 +3363,10 @@ HttpResponse StreamingResponse(
                                        *request.sampling.logprobs);
                     if (!begin() || !filter.Push(piece.text))
                       return false;
-                    if (filter.in_tools() && !IsFallbackMarkers(markers) &&
+                    if (filter.in_tools() && dialect.incremental() &&
                         !tools.Update(StreamingGeneration(filter, request.chat,
                                                           initial_output_state,
-                                                          markers, closers,
+                                                          dialect, closers,
                                                           quotes, false, true)
                                           .tool_calls))
                       return false;
@@ -3444,7 +3389,7 @@ HttpResponse StreamingResponse(
                   result.finish_reason !=
                   TextGenerationBackend::FinishReason::kStop;
               const auto generated = StreamingGeneration(
-                  filter, request.chat, initial_output_state, markers, closers,
+                  filter, request.chat, initial_output_state, dialect, closers,
                   quotes, !interrupted, false,
                   request.chat.continue_final_message);
               if (!tools.Finish(generated.tool_calls, interrupted))
@@ -4415,14 +4360,14 @@ HttpResponse CreateCompatibilityResponse(
   auto generation = backend.start_chat(chat, max_tokens, sampling,
                                        request.is_cancelled, stream || observe);
   const auto format = generation->ToolFormat();
-  const auto markers = ToolMarkers(format);
+  const auto dialect = ToolDialectOf(format);
   const auto closers = ToolClosers(format);
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
   // One copy of the request, shared by the stream body's copies of `run`.
   const auto shared_chat = std::make_shared<const ChatRequest>(chat);
   const auto run = [generation, counters = backend.generation_counters(),
-                    initial, shared_chat, markers, closers,
+                    initial, shared_chat, dialect, closers,
                     model = requested_model.empty()
                                 ? backend.model_id()
                                 : std::string(requested_model),
@@ -4470,7 +4415,7 @@ HttpResponse CreateCompatibilityResponse(
         chat.constrained_tools && !chat.response_format,
         !chat.tools.empty() &&
             chat.tool_choice != ChatRequest::ToolChoice::kNone,
-        markers, closers, chat.tools);
+        dialect, closers, chat.tools);
     filter.Seed(ContinuationPrefix(chat));
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
@@ -4494,9 +4439,9 @@ HttpResponse CreateCompatibilityResponse(
                         probabilities->Push(piece);
                       if (!begin() || !filter.Push(piece.text))
                         return false;
-                      return !filter.in_tools() || IsFallbackMarkers(markers) ||
+                      return !filter.in_tools() || !dialect.incremental() ||
                              tools.Update(StreamingGeneration(
-                                              filter, chat, initial, markers,
+                                              filter, chat, initial, dialect,
                                               closers, quotes, false, true)
                                               .tool_calls);
                     },
@@ -4530,7 +4475,7 @@ HttpResponse CreateCompatibilityResponse(
       const bool interrupted =
           result.finish_reason != TextGenerationBackend::FinishReason::kStop;
       const auto generated = StreamingGeneration(
-          filter, chat, initial, markers, closers, quotes, !interrupted, false,
+          filter, chat, initial, dialect, closers, quotes, !interrupted, false,
           observe || chat.continue_final_message);
       if (!tools.Finish(generated.tool_calls, interrupted)) {
         generation->Cancel();
@@ -4696,13 +4641,13 @@ std::optional<HttpResponse> ValidateContinuation(
                  "invalid_continue_final_message");
   if (chat.constrained_tools) {
     GenerationQuotes quotes;
-    const auto format = sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+    const auto format = backend.model_tool_format();
     const auto prior = ParseStructuredGeneration(
         ContinuationPrefix(chat),
         chat.continue_final_reasoning
             ? TextGenerationBackend::InitialOutputState::kReasoning
             : TextGenerationBackend::InitialOutputState::kContent,
-        chat.tools, chat.tool_choice, false, true, ToolMarkers(format),
+        chat.tools, chat.tool_choice, false, true, ToolDialectOf(format),
         ToolClosers(format), quotes);
     if (!prior.tool_calls.empty())
       return Error(400, "Bad Request",

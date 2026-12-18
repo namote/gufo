@@ -1,7 +1,9 @@
 #include "src/core/chat/tool_dialect.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <stdexcept>
 
 namespace gufo::tokenization {
 
@@ -57,10 +59,10 @@ bool ConsumeQuoted(std::string_view& text) {
   return false;
 }
 
-}  // namespace
-
-TaggedToolCallScan ScanTaggedToolCall(std::string_view text) {
-  TaggedToolCallScan result;
+// The tagged form and the JSON envelope share the "<tool_call>" opener: both
+// readings are scanned so a JSON-envelope call parses under either format.
+ToolCallScan ScanTaggedToolCall(std::string_view text) {
+  ToolCallScan result;
   if (!text.starts_with(TaggedToolSyntax::kCallOpen))
     return result;
   result.matched = true;
@@ -68,7 +70,7 @@ TaggedToolCallScan ScanTaggedToolCall(std::string_view text) {
   result.progress = begin;
   result.end = begin;
 
-  TaggedToolCallSyntax call;
+  ToolCallSyntax call;
   call.canonical_header = text.starts_with(TaggedToolSyntax::kNativeCallOpen);
   std::string_view body = text.substr(begin);
   const auto consume = [&](std::string_view tag) {
@@ -200,13 +202,145 @@ TaggedToolCallScan ScanTaggedToolCall(std::string_view text) {
     if (body.substr(close).starts_with(TaggedToolSyntax::kCallClose)) {
       result.progress += TaggedToolSyntax::kCallClose.size();
       result.end = result.progress;
-      call.native = false;
+      call.arguments = ToolCallSyntax::Arguments::kJsonEnvelope;
       call.json_payload = std::string(TrimAscii(body.substr(0, close)));
       call.complete = true;
     }
   }
   result.call = std::move(call);
   return result;
+}
+
+// "[TOOL_CALLS]NAME[ARGS]{...}": the call ends where its JSON object closes.
+// Whether the object is valid JSON is the caller's reading; the scan only
+// finds its extent, so a brace inside a string never ends it.
+ToolCallScan ScanNamedJsonToolCall(std::string_view text) {
+  ToolCallScan result;
+  if (!text.starts_with(NamedJsonToolSyntax::kCallOpen))
+    return result;
+  result.matched = true;
+  const std::size_t begin = NamedJsonToolSyntax::kCallOpen.size();
+  result.progress = begin;
+  result.end = begin;
+  const auto rest = text.substr(begin);
+  const auto arguments_open = rest.find(NamedJsonToolSyntax::kArgumentsOpen);
+  // A name never spans another opener: that is a malformed call, and the
+  // scan resumes at the next one.
+  if (rest.substr(0, arguments_open).find(NamedJsonToolSyntax::kCallOpen) !=
+      std::string_view::npos)
+    return result;
+  ToolCallSyntax call;
+  call.arguments = ToolCallSyntax::Arguments::kJsonObject;
+  if (arguments_open == std::string_view::npos) {
+    // The name may still be arriving: nothing after the opener is prose.
+    result.progress = text.size();
+    return result;
+  }
+  call.name = std::string(TrimAscii(rest.substr(0, arguments_open)));
+  const std::size_t body_begin =
+      begin + arguments_open + NamedJsonToolSyntax::kArgumentsOpen.size();
+  if (call.name.empty()) {
+    result.progress = body_begin;
+    return result;
+  }
+  auto body = text.substr(body_begin);
+  const auto object = body.find_first_not_of(" \t\r\n");
+  if (object == std::string_view::npos) {
+    result.progress = text.size();
+    result.call = std::move(call);
+    return result;
+  }
+  if (body[object] != '{') {
+    result.progress = body_begin;
+    return result;
+  }
+  std::size_t depth = 0;
+  auto cursor = body.substr(object);
+  while (!cursor.empty()) {
+    const char byte = cursor.front();
+    if (byte == '"') {
+      if (!ConsumeQuoted(cursor))
+        break;
+      continue;
+    }
+    cursor.remove_prefix(1);
+    if (byte == '{' || byte == '[') {
+      ++depth;
+    } else if ((byte == '}' || byte == ']') && --depth == 0) {
+      const auto close = text.size() - cursor.size();
+      call.json_payload = std::string(
+          text.substr(body_begin + object, close - body_begin - object));
+      call.complete = true;
+      result.progress = close;
+      result.end = close;
+      result.call = std::move(call);
+      return result;
+    }
+  }
+  // An unfinished object owns the remaining bytes, including openers.
+  result.progress = text.size();
+  result.call = std::move(call);
+  return result;
+}
+
+// Framing echoed after a call: the tagged closers, then the client's
+// envelope, whose block rules already strip it whole.
+constexpr std::array<std::string_view, 4> kTaggedClosers{
+    TaggedToolSyntax::kParameterClose,
+    TaggedToolSyntax::kFunctionClose,
+    TaggedToolSyntax::kCallClose,
+    "</invoke>",
+};
+constexpr std::array<std::string_view, 1> kEnvelopeClosers{"</invoke>"};
+
+}  // namespace
+
+const ToolDialect& ToolDialect::Of(ToolFormat format) {
+  // The tagged-parameter PEG uses `reasoning << content`: `<<` consumes
+  // space(). The other forms keep the line-break rule.
+  static const ToolDialect json{Rules{
+      .format = ToolFormat::kJson,
+      .call_open = TaggedToolSyntax::kCallOpen,
+      .reasoning_call_open = {},
+      .closers = kTaggedClosers,
+      .reasoning_separator = "\r\n",
+      .incremental = false,
+      .instruction =
+          "If a tool is needed, respond using the JSON tool-call form "
+          "<tool_call>{\"name\":\"function_name\",\"arguments\":{...}}"
+          "</tool_call>. Tool arguments must follow the chosen function's "
+          "schema.",
+      .scan = ScanTaggedToolCall,
+  }};
+  static const ToolDialect tagged{Rules{
+      .format = ToolFormat::kTaggedParameters,
+      .call_open = TaggedToolSyntax::kCallOpen,
+      .reasoning_call_open = TaggedToolSyntax::kNativeCallOpen,
+      .closers = kTaggedClosers,
+      .reasoning_separator = " \t\r\n\f\v",
+      .incremental = true,
+      .instruction = {},
+      .scan = ScanTaggedToolCall,
+  }};
+  static const ToolDialect named_json{Rules{
+      .format = ToolFormat::kNamedJson,
+      .call_open = NamedJsonToolSyntax::kCallOpen,
+      .reasoning_call_open = {},
+      .closers = kEnvelopeClosers,
+      .reasoning_separator = "\r\n",
+      .incremental = true,
+      .instruction = {},
+      .scan = ScanNamedJsonToolCall,
+  }};
+  switch (format) {
+    case ToolFormat::kJson:
+      return json;
+    case ToolFormat::kTaggedParameters:
+      return tagged;
+    case ToolFormat::kNamedJson:
+      return named_json;
+  }
+  throw std::invalid_argument("unknown tool format");
 }
 
 }  // namespace gufo::tokenization

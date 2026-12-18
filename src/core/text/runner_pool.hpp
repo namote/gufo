@@ -276,7 +276,7 @@ private:
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
-    std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr);
+    std::optional<tokenization::ToolFormat>* tool_format = nullptr);
 
 }  // namespace gufo::server
 

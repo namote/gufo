@@ -79,8 +79,11 @@ with byte fallback to the same merge engine. Tiktoken-form vocabularies
 (tekken.json) rank byte strings and merge by the rank of the concatenation
 on the same engine, after a file-supplied pre-tokenizer regex.
 
-The runtime chat layer owns tagged tool call scanning and shared
-tool schema serialization. Qwen template hashes select a format, with the prompt size allowances and JSON
+The runtime chat layer owns the tool dialects (`ToolDialect::Of`: the call
+opener, scan, echoed closers and reasoning boundary of each `ToolFormat` —
+the JSON envelope, tagged parameters, named JSON) and shared tool schema
+serialization. A runner supplies its `ToolFormat`; serving and the
+constraint grammar read every spelling from its dialect. Qwen template hashes select a format, with the prompt size allowances and JSON
 formatting differences expressed as data.
 
 Upstream gufo reorganized along a similar layer direction after the fork

@@ -76,6 +76,8 @@ public:
       std::string_view name) override;
   [[nodiscard]] bool supports_scoring() const override;
   [[nodiscard]] bool supports_continue_final_message() const override;
+  [[nodiscard]] std::optional<tokenization::ToolFormat> model_tool_format()
+      const override;
   [[nodiscard]] std::string hc_mode() const override;
   [[nodiscard]] std::string model_path() const override;
   [[nodiscard]] std::string build_info() const override;

@@ -34,7 +34,7 @@ bool Accepts(const JsonConstraint& grammar, std::string_view text) {
 }
 
 void TestWideNativeArgumentOrder() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto parameter = [&](unsigned i, std::string_view value = "1") {
     return "<parameter=p" + std::to_string(i) + ">\n" + std::string(value) +
            "\n</parameter>\n";
@@ -225,7 +225,7 @@ void TestSchemaLanguage() {
 
 // Grist's strict query_document schema (#1051), also used inside native tags.
 void TestTypeUnions() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto schema = parse(R"({"type":"object","properties":{
     "query":{"type":"string"},
     "args":{"type":["array","null"],"items":{
@@ -992,11 +992,11 @@ void TestNativeRequestMaskReuse() {
       parse(R"({
     "type":"object","properties":{"value":{"type":"string"}},
     "required":["value"],"additionalProperties":false})"),
-      false, JsonConstraint::ToolFormat::kTaggedParameters);
+      false, gufo::tokenization::ToolFormat::kTaggedParameters);
   TokenConstraint binding;
-  binding.grammar =
-      JsonConstraint::WithTools(nullptr, {{"record", arguments}}, false, true,
-                                JsonConstraint::ToolFormat::kTaggedParameters);
+  binding.grammar = JsonConstraint::WithTools(
+      nullptr, {{"record", arguments}}, false, true,
+      gufo::tokenization::ToolFormat::kTaggedParameters);
   binding.vocabulary =
       std::make_shared<ConstraintVocabulary>(129, [](std::uint32_t id) {
         return ConstraintVocabulary::Piece{
@@ -1100,7 +1100,7 @@ void TestReasoningConstraint() {
       parse(R"({
     "type":"object","properties":{"value":{"type":"string","const":"42"}},
     "required":["value"],"additionalProperties":false})"),
-      true, JsonConstraint::ToolFormat::kTaggedParameters);
+      true, gufo::tokenization::ToolFormat::kTaggedParameters);
   const std::string native =
       "<tool_call>\n<function=record>\n<parameter=value>\n42\n"
       "</parameter>\n</function>\n</tool_call>";
@@ -1108,7 +1108,7 @@ void TestReasoningConstraint() {
     const auto native_grammar =
         JsonConstraint::WithReasoning(JsonConstraint::WithTools(
             nullptr, {{"record", arguments}}, required, false,
-            JsonConstraint::ToolFormat::kTaggedParameters));
+            gufo::tokenization::ToolFormat::kTaggedParameters));
     assert(Accepts(*native_grammar, "Read the file.\n\n" + native));
     assert(Accepts(*native_grammar,
                    "A literal <tool_call> is data.</think>" + native));
@@ -1211,7 +1211,7 @@ void TestReasoningConstraint() {
 }
 
 void TestAutomaticTools() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto schema = parse(R"({"type":"object","properties":{
     "text":{"type":"string"},"optional":{"type":"integer"}},
     "required":["text"],"additionalProperties":false})");
@@ -1314,7 +1314,7 @@ void TestAutomaticTools() {
 }
 
 void TestNativeTools() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto schema = parse(R"({
     "type":"object","properties":{
       "text":{"type":"string","minLength":1,"maxLength":256},
@@ -1447,7 +1447,7 @@ void TestNativeTools() {
 }
 
 void TestOpenNativeTools() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto parameters =
       JsonConstraint::OpenToolParameters(Format::kTaggedParameters);
   assert(parameters ==
@@ -1496,7 +1496,7 @@ void TestNonStrictAgentTools() {
       "oldText":{"type":"string"},"newText":{"type":"string"}},
       "required":["oldText","newText"]}}},
     "required":["path","edits"],"additionalProperties":false})");
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   {
     const auto parameters = JsonConstraint::ToolParameters(
         schema, false, Format::kTaggedParameters);
@@ -1667,7 +1667,7 @@ void TestNonStrictAgentTools() {
 }
 
 void TestUntypedNonStrictTools() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   {
     const std::string begin = "<tool_call>\n<function=record>\n";
     const std::string end = "</function>\n</tool_call>";
@@ -1763,7 +1763,7 @@ void TestUntypedNonStrictTools() {
 }
 
 void TestMixedBestEffortToolRoutes() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto call = [](std::string_view name, std::string_view value) {
     return "<tool_call>\n<function=record>\n<parameter=" + std::string(name) +
            ">\n" + std::string(value) +
@@ -1930,7 +1930,7 @@ void TestMixedBestEffortToolRoutes() {
 }
 
 void TestToolSchemaSafety() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto ordinary = parse(R"({"type":"object","properties":{
     "value":{"type":"string","const":"alpha"}},"required":["value"],
     "additionalProperties":false})");
@@ -2067,7 +2067,7 @@ void TestToolSchemaSafety() {
 // schema as far as it is supported. No schema, tool choice or strict flag may
 // move a native model to a JSON envelope (#383, #438).
 void TestNativeToolSchemaMatrix() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   struct Property {
     const char* schema;
     const char* value;
@@ -2181,7 +2181,7 @@ void TestNativeToolSchemaMatrix() {
 // tool_choice required) for 99 schemas x 4 outputs. Every difference is
 // recorded with its reason. tools/llama_parity regenerates the fixture.
 void TestLlamaCppToolGrammarGoldens() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   std::ifstream in(GUFO_LLAMA_TOOL_GRAMMAR_GOLDENS);
   assert(in && "llama.cpp tool grammar goldens are present");
   const auto fixture =
@@ -2251,7 +2251,7 @@ void TestNumberDigitLimits() {
   // Untyped tool values use the same number rule.
   const auto untyped = JsonConstraint::ToolParameters(
       parse(R"({"type":"object","properties":{"x":{}},"required":["x"]})"),
-      false, JsonConstraint::ToolFormat::kJson);
+      false, gufo::tokenization::ToolFormat::kJson);
   assert(accepts(*untyped, digits(16)));
   assert(!accepts(*untyped, digits(17)));
   assert(accepts(*untyped, fraction(16)));
@@ -2279,7 +2279,7 @@ void TestNumberDigitLimits() {
       "start_line":{"type":"integer"}},"required":["path"]}},
     "revision":{"type":"string"}},"required":["revision","files"]})");
   const auto tool = JsonConstraint::ToolParameters(
-      parameters, false, JsonConstraint::ToolFormat::kTaggedParameters);
+      parameters, false, gufo::tokenization::ToolFormat::kTaggedParameters);
   const std::string prefix =
       "<parameter=revision>\n866b7e81f59cc7f2597d29295bc9c487f3e3a9b9\n"
       "</parameter>\n<parameter=files>\n"
@@ -2297,7 +2297,7 @@ void TestNumberDigitLimits() {
 // starts a value, and the single-call grammar ends at the value's real closer,
 // so the parser must read the same bytes as one call.
 void TestQwenFrameNewlineIsNotACloser() {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   for (const auto* name : {"v", " value "}) {
     auto schema = parse(R"({"type":"object","properties":{},
       "additionalProperties":false})");
@@ -2335,7 +2335,7 @@ void TestNestedToolObjectDefaults() {
       "end_line":{"type":"integer"},"path":{"type":"string"},
       "start_line":{"type":"integer"}},"required":["path"]}}},
     "required":["revision","files"]})");
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   for (const auto format : {Format::kJson, Format::kTaggedParameters}) {
     for (const bool extras : {false, true}) {
       auto parameters = schema;
@@ -2399,7 +2399,7 @@ void TestObjectMemberOrders() {
         return false;
     return true;
   };
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   constexpr int n = 4;
   for (unsigned pattern = 0; pattern < (1u << n); ++pattern) {
     std::vector<bool> required(n);
@@ -2452,7 +2452,7 @@ void TestObjectMemberOrders() {
 }
 
 std::vector<std::string> GrammarDigests(const gufo::json::Value& schema) {
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto digest = [](const std::string& text) {
     std::uint64_t hash = 14695981039346656037ull;
     for (unsigned char byte : text)
@@ -2555,6 +2555,43 @@ void TestGrammarDigests(bool write) {
   assert(grammars >= 750 * 19);
 }
 
+// The named-JSON form, "[TOOL_CALLS]NAME[ARGS]{...}" per call: a call ends
+// where its argument object closes, and no prose may follow it.
+void TestNamedJsonTools() {
+  using Format = gufo::tokenization::ToolFormat;
+  const auto schema = parse(R"({"type":"object","properties":{
+    "city":{"type":"string"}},"required":["city"],
+    "additionalProperties":false})");
+  const auto arguments =
+      JsonConstraint::ToolParameters(schema, true, Format::kNamedJson);
+  assert(Accepts(*arguments, R"({"city":"Paris"})"));
+  assert(!Accepts(*arguments, "<parameter=city>\nParis\n</parameter>\n"));
+  const std::vector<JsonConstraint::Tool> tools{
+      {"get_weather", arguments},
+      {"noop", JsonConstraint::OpenToolParameters(Format::kNamedJson)}};
+  const std::string weather =
+      R"([TOOL_CALLS]get_weather[ARGS]{"city":"Paris"})";
+  const std::string noop = "[TOOL_CALLS]noop[ARGS]{}";
+  for (const bool parallel : {false, true}) {
+    const auto required = JsonConstraint::WithTools(
+        nullptr, tools, true, parallel, Format::kNamedJson);
+    assert(Accepts(*required, weather));
+    assert(Accepts(*required, noop));
+    assert(Accepts(*required, weather + noop) == parallel);
+    assert(!Accepts(*required, weather + " done"));
+    assert(!Accepts(*required, R"([TOOL_CALLS]get_weather[ARGS]{})"));
+    assert(!Accepts(*required, R"([TOOL_CALLS]other[ARGS]{})"));
+    assert(!Accepts(*required, " " + noop));
+    assert(!Accepts(*required, "Sure."));
+    const auto automatic = JsonConstraint::WithTools(
+        nullptr, tools, false, parallel, Format::kNamedJson);
+    assert(Accepts(*automatic, "Sure."));
+    assert(Accepts(*automatic, "Let me look. " + weather));
+    assert(!Accepts(*automatic, "Let me look. " + weather + " Done."));
+    assert(!Accepts(*automatic, R"([TOOL_CALLS]get_weather[ARGS]{"city":1})"));
+  }
+}
+
 int main(int argc, char** argv) {
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
@@ -2622,6 +2659,7 @@ int main(int argc, char** argv) {
   TestNativeToolSchemaMatrix();
   TestLlamaCppToolGrammarGoldens();
   TestQwenFrameNewlineIsNotACloser();
+  TestNamedJsonTools();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";
 }

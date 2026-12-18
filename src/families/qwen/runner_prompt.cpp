@@ -31,7 +31,7 @@ QwenChatRunner::QwenChatRunner(
       encoder_(std::move(encoder)),
       max_context_(max_context),
       chat_family_(family) {
-  tool_format_ = sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+  tool_format_ = tokenization::ToolFormat::kTaggedParameters;
   continue_final_message_ = true;
   reasoning_tags_ = {
       tokenization::kThinkStart,

@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/chat/tool_dialect.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_schema_lexeme.hpp"
 
@@ -24,7 +25,6 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  enum class ToolFormat { kJson, kTaggedParameters };
   struct Stack {
     std::vector<std::uint32_t> symbols;
     std::string lexeme;
@@ -53,11 +53,11 @@ public:
   // schemas use best-effort arguments without relaxing response-format schemas.
   // Tool choice changes the call envelope, not this cached argument grammar.
   static std::shared_ptr<const JsonConstraint> ToolParameters(
-      const json::Value& schema, bool strict, ToolFormat format);
+      const json::Value& schema, bool strict, tokenization::ToolFormat format);
   // Best-effort native framing for non-strict tools with no declared argument
   // types. It preserves the model's native string typed-value semantics.
   static std::shared_ptr<const JsonConstraint> OpenToolParameters(
-      ToolFormat format);
+      tokenization::ToolFormat format);
   // Prefixes `answer` with a reasoning phase that ends at `close` (or, for a
   // grammar with native calls, at a complete call header). With an empty
   // `open` the phase is already open, as when the prompt opened it. A
@@ -72,7 +72,7 @@ public:
   static std::shared_ptr<const JsonConstraint> WithTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
       bool required, bool parallel = false,
-      ToolFormat format = ToolFormat::kJson);
+      tokenization::ToolFormat format = tokenization::ToolFormat::kJson);
 
   [[nodiscard]] State Start() const;
   [[nodiscard]] State Advance(const State& state, unsigned char byte) const;

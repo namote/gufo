@@ -12,7 +12,8 @@ set(gufo_pr_targets
   cache_disk_publication_test
   cache_streaming_test
   cache_tiered_test
-  arg_parser_test json_test json_constraint_test gguf_identity_test
+  arg_parser_test json_test json_constraint_test tool_dialect_test
+  gguf_identity_test
   lora_adapter_test session_adaptation_test
   kv_block_layout_test launch_plan_test
   scratch_arena_test

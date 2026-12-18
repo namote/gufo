@@ -1029,7 +1029,7 @@ void TestServerInstructionsAreFraming() {
   using namespace gufo::tokenization;
   class ConstraintRunner final : public FakeRunner {
   public:
-    explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format)
+    explicit ConstraintRunner(gufo::tokenization::ToolFormat format)
         : FakeRunner(std::make_shared<FakeStats>()) {
       tool_format_ = format;
     }
@@ -1044,13 +1044,11 @@ void TestServerInstructionsAreFraming() {
   };
   // Only runners without a native call syntax use the JSON envelope and its
   // instruction; a native runner never switches syntax for a schema (#383).
-  const ConstraintRunner runner(
-      gufo::sampling::JsonConstraint::ToolFormat::kJson);
+  const ConstraintRunner runner(gufo::tokenization::ToolFormat::kJson);
   const ConstraintRunner native_runner(
-      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters);
+      gufo::tokenization::ToolFormat::kTaggedParameters);
   {
-    constexpr auto format =
-        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+    constexpr auto format = gufo::tokenization::ToolFormat::kTaggedParameters;
     for (const bool json : {false, true}) {
       ChatRequest request;
       if (json)
@@ -1059,7 +1057,7 @@ void TestServerInstructionsAreFraming() {
                 R"({"type":"object","properties":{},"additionalProperties":false})"),
             false);
       gufo::sampling::SamplingConfig sampling;
-      std::optional<gufo::sampling::JsonConstraint::ToolFormat> observed;
+      std::optional<gufo::tokenization::ToolFormat> observed;
       const auto constrained = gufo::server::ConstrainChatRequest(
           request, native_runner, &sampling, &observed);
       Expect(observed == format && constrained.has_value() == json,
@@ -1101,14 +1099,12 @@ void TestServerInstructionsAreFraming() {
         request.messages.emplace_back(
             ChatRole::kUser, role == ChatRole::kUser ? client : "Call record.");
         gufo::sampling::SamplingConfig sampling;
-        std::optional<gufo::sampling::JsonConstraint::ToolFormat> format;
+        std::optional<gufo::tokenization::ToolFormat> format;
         const auto constrained = gufo::server::ConstrainChatRequest(
             request, runner, &sampling, &format);
-        Expect(
-            constrained &&
-                format == gufo::sampling::JsonConstraint::ToolFormat::kJson &&
-                sampling.constraint,
-            "the actual request path selects and binds the JSON fallback");
+        Expect(constrained && format == gufo::tokenization::ToolFormat::kJson &&
+                   sampling.constraint,
+               "the actual request path selects and binds the JSON fallback");
         Expect(constrained->messages.front().content ==
                    (role == ChatRole::kUser ? "" : client),
                "server instructions do not mutate client system/developer "
@@ -1252,7 +1248,7 @@ void TestServerInstructionsAreFraming() {
              .parameters_json = schema,
              .definition_json = definition}};
         gufo::sampling::SamplingConfig sampled;
-        std::optional<gufo::sampling::JsonConstraint::ToolFormat> format;
+        std::optional<gufo::tokenization::ToolFormat> format;
         std::optional<ChatRequest> result;
         try {
           result = gufo::server::ConstrainChatRequest(request, native_runner,
@@ -1262,11 +1258,11 @@ void TestServerInstructionsAreFraming() {
           Expect(strict, "only strict schemas may be rejected");
           continue;
         }
-        Expect(result &&
-                   format == gufo::sampling::JsonConstraint::ToolFormat::
-                                 kTaggedParameters &&
-                   sampled.constraint,
-               "a native runner keeps native calls for every schema");
+        Expect(
+            result &&
+                format == gufo::tokenization::ToolFormat::kTaggedParameters &&
+                sampled.constraint,
+            "a native runner keeps native calls for every schema");
         Expect(result->messages.front().framing_suffix.empty() &&
                    result->messages.front().content == "Be concise.",
                "a native runner adds no tool instruction to the prompt");

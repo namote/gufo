@@ -108,7 +108,7 @@ struct InferenceBackend::Impl {
         std::shared_ptr<const State> model_state,
         TextGenerationScheduler::Request scheduled_request,
         InitialOutputState initial = InitialOutputState::kContent,
-        std::optional<sampling::JsonConstraint::ToolFormat> tool_format = {})
+        std::optional<tokenization::ToolFormat> tool_format = {})
         : state_(std::move(model_state)),
           request_(std::move(scheduled_request)),
           tool_format_(tool_format) {
@@ -138,8 +138,7 @@ struct InferenceBackend::Impl {
 
     void Cancel() noexcept override { request_.Cancel(); }
 
-    std::optional<sampling::JsonConstraint::ToolFormat> ToolFormat()
-        const override {
+    std::optional<tokenization::ToolFormat> ToolFormat() const override {
       return tool_format_;
     }
 
@@ -147,7 +146,7 @@ struct InferenceBackend::Impl {
     std::shared_ptr<const State> state_;
     TextGenerationScheduler::Request request_;
     std::vector<TextRunnerToken> reasoning_end_;
-    const std::optional<sampling::JsonConstraint::ToolFormat> tool_format_;
+    const std::optional<tokenization::ToolFormat> tool_format_;
   };
 
   [[nodiscard]] std::shared_ptr<const State> Snapshot() const {
@@ -677,6 +676,14 @@ bool InferenceBackend::supports_continue_final_message() const {
   return false;
 #endif
 }
+std::optional<tokenization::ToolFormat> InferenceBackend::model_tool_format()
+    const {
+#if defined(ENGINE_ENABLE_HIP)
+  if (const auto state = impl_->Snapshot())
+    return state->scheduler->runner().ToolFormat();
+#endif
+  return std::nullopt;
+}
 
 bool InferenceBackend::supports_scoring() const {
 #if defined(ENGINE_ENABLE_HIP)
@@ -983,7 +990,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
                                stream_output);
 
   auto effective_sampling = sampling_config;
-  std::optional<sampling::JsonConstraint::ToolFormat> tool_format;
+  std::optional<tokenization::ToolFormat> tool_format;
   auto constrained = ConstrainChatRequest(request, state->scheduler->runner(),
                                           &effective_sampling, &tool_format);
   if (request.abliteration && state->abliteration.empty())

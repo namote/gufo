@@ -62,10 +62,10 @@ class ProgressRequest final
 public:
   using Backend = gufo::server::TextGenerationBackend;
 
-  ProgressRequest(std::shared_ptr<GenerationRequest> inner,
-                  std::vector<Backend::PromptProgress> progress,
-                  std::optional<gufo::sampling::JsonConstraint::ToolFormat>
-                      tool_format = {})
+  ProgressRequest(
+      std::shared_ptr<GenerationRequest> inner,
+      std::vector<Backend::PromptProgress> progress,
+      std::optional<gufo::tokenization::ToolFormat> tool_format = {})
       : inner_(std::move(inner)),
         progress_(std::move(progress)),
         tool_format_(tool_format) {}
@@ -82,15 +82,14 @@ public:
     return inner_->Wait(on_token, on_progress, on_start);
   }
   void Cancel() noexcept override { inner_->Cancel(); }
-  std::optional<gufo::sampling::JsonConstraint::ToolFormat> ToolFormat()
-      const override {
+  std::optional<gufo::tokenization::ToolFormat> ToolFormat() const override {
     return tool_format_;
   }
 
 private:
   std::shared_ptr<GenerationRequest> inner_;
   std::vector<Backend::PromptProgress> progress_;
-  const std::optional<gufo::sampling::JsonConstraint::ToolFormat> tool_format_;
+  const std::optional<gufo::tokenization::ToolFormat> tool_format_;
 };
 
 class FakeBackend final : public gufo::server::TextGenerationBackend {
@@ -247,6 +246,10 @@ public:
   bool supports_continue_final_message() const override {
     return continuation_support;
   }
+  std::optional<gufo::tokenization::ToolFormat> model_tool_format()
+      const override {
+    return tool_format;
+  }
 
   bool WaitForFirstPiece() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -264,7 +267,7 @@ public:
   std::vector<std::string> names{"test-model"};
   std::vector<std::string> pieces;
   std::vector<PromptProgress> progress;
-  std::optional<gufo::sampling::JsonConstraint::ToolFormat> tool_format;
+  std::optional<gufo::tokenization::ToolFormat> tool_format;
   std::string cache_miss_reason;
   FinishReason finish_reason{FinishReason::kStop};
   std::string stop_sequence;
@@ -1302,8 +1305,7 @@ void TestSchemaCheckedSmallExponentKept() {
       "small exponent fixture has valid controls");
   chat.constrained_tools = false;
   FakeBackend backend;
-  backend.tool_format =
-      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+  backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
   backend.pieces = {std::string("Check `foo then\n") +
                     "<tool_call><function=f><parameter=ratio>1e-7"
                     "</parameter></function></tool_call>"};
@@ -1338,8 +1340,7 @@ void TestSchemaCheckedNumbersKeepSpelling() {
           "schema-checked number fixture has valid controls");
       chat.constrained_tools = false;
       FakeBackend backend;
-      backend.tool_format =
-          gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+      backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
       backend.pieces = {std::string(prefix) + (*prefix ? "" : "</think>") +
                         call};
       const auto response = gufo::server::CreateOpenAiResponse(
@@ -1711,7 +1712,7 @@ void TestToolChoiceEnforcement() {
 }
 
 void TestStructuredRequiredKeepsBlankContent() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   struct Case {
     Format format;
     std::vector<std::string> pieces;
@@ -2558,7 +2559,7 @@ void TestReasoningAnswerSeparator() {
               if (truncated)
                 backend.finish_reason = FakeBackend::FinishReason::kLength;
               backend.tool_format =
-                  gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+                  gufo::tokenization::ToolFormat::kTaggedParameters;
               if (split) {
                 for (const char byte : raw)
                   backend.pieces.emplace_back(1, byte);
@@ -3579,8 +3580,7 @@ void TestLoopStopAcrossAdapters() {
         FakeBackend backend;
         backend.finish_reason = Finish::kLoopDetected;
         // A known format streams calls as they are generated.
-        backend.tool_format =
-            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+        backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
         std::string raw =
             "safe<tool_call>\n<function=f>\n<parameter=text>\ndone\n"
             "</parameter>\n</function>\n</tool_call>";
@@ -3680,7 +3680,7 @@ void TestLoopStopAcrossAdapters() {
 }
 
 void TestNativeToolImplicitReasoningEnd() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
   const auto format = Format::kTaggedParameters;
   const std::string call =
@@ -4096,8 +4096,8 @@ void TestNativeToolTransports() {
               body["chat_template_kwargs"]["enable_thinking"] = thinking;
               FakeBackend backend;
               if (constrained)
-                backend.tool_format = gufo::sampling::JsonConstraint::
-                    ToolFormat::kTaggedParameters;
+                backend.tool_format =
+                    gufo::tokenization::ToolFormat::kTaggedParameters;
               const auto raw =
                   (thinking ? "Reasoning.</think>" : "") + call + " \n";
               for (char byte : raw)
@@ -4210,10 +4210,10 @@ void TestJsonToolStringOwnership() {
   })");
   // Native runners keep raw text for a pattern, as llama.cpp; the JSON
   // envelope below is the syntax of runners without a native format.
-  Expect(
-      Constraint::ToolParameters(
-          schema, false, Constraint::ToolFormat::kTaggedParameters) != nullptr,
-      "string patterns keep native tool framing");
+  Expect(Constraint::ToolParameters(
+             schema, false,
+             gufo::tokenization::ToolFormat::kTaggedParameters) != nullptr,
+         "string patterns keep native tool framing");
   const auto grammar = Constraint::WithTools(
       nullptr, {{"write", Constraint::Compile(schema, false)}}, false, true);
   auto request = gufo::json::parse(R"({
@@ -4329,7 +4329,7 @@ void TestJsonToolStringOwnership() {
 void TestNativeToolDialectSelection() {
   using gufo::json::Value;
   using gufo::sampling::JsonConstraint;
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto qwen_call = [](std::string_view path) {
     return "<tool_call>\n<function=read>\n<parameter=path>\n" +
            std::string(path) + "\n</parameter>\n</function>\n</tool_call>";
@@ -4448,7 +4448,7 @@ void TestNativeToolDialectSelection() {
 void TestNativeToolTextOutsideEnvelopes() {
   using gufo::json::Value;
   using gufo::sampling::JsonConstraint;
-  using Format = JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
   const auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"path":{"type":"string"}},
@@ -4773,8 +4773,7 @@ void TestNativeArgumentTypingMatrix() {
         body["tools"].push_back(std::move(tool));
         body["stream"] = stream;
         FakeBackend backend;
-        backend.tool_format =
-            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+        backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
         const auto raw = std::string(
                              "<tool_call>\n<function=record>\n"
                              "<parameter=v>\n") +
@@ -4846,8 +4845,7 @@ void TestNativeArgumentTypingMatrix() {
     body["tools"] = gufo::json::Value::array();
     body["tools"].push_back(std::move(tool));
     FakeBackend backend;
-    backend.tool_format =
-        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+    backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
     backend.pieces = {"<tool_call>\n<function=record>\n<parameter=v>\n" + raw +
                       "\n</parameter>\n</function>\n</tool_call>"};
     const auto response =
@@ -4869,8 +4867,7 @@ void TestNativeArgumentTypingMatrix() {
       "tool_choice":"required"})");
     body["stream"] = stream;
     FakeBackend backend;
-    backend.tool_format =
-        gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+    backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
     backend.pieces = {
         "<tool_call>\n<function=record>\n<parameter= value >\nx\n</parameter>\n"
         "</function>\n</tool_call>"};
@@ -4955,7 +4952,7 @@ void TestNativeUnionToolTypes() {
 void TestWildcardToolTypes() {
   using gufo::json::Value;
   using Constraint = gufo::sampling::JsonConstraint;
-  using Format = Constraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"value":{"type":"string"}},"required":["value"],
     "patternProperties":{"^x_":{"type":"integer"}}})");
@@ -5241,7 +5238,7 @@ void TestResponsesLogprobs() {
           Expect(!gufo::server::ParseOpenAiResponseControls(body, &chat),
                  "Responses logprobs tool fixture parses");
           backend.tool_format =
-              gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+              gufo::tokenization::ToolFormat::kTaggedParameters;
         }
         if (fixture.structured) {
           Expect(!gufo::server::ParseOpenAiResponseControls(
@@ -5604,7 +5601,7 @@ void TestToolClosingFraming() {
        "function></tool_call>",
        1, R"({"text":"</invoke>"})", ""},
   };
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto format = Format::kTaggedParameters;
   for (const auto& item : qwen_cases) {
     for (bool stream : {false, true}) {
@@ -5723,7 +5720,7 @@ void TestUnconstrainedQuoteFallbackChecksSchema() {
           chat.constrained_tools = constrained;
           FakeBackend backend;
           backend.tool_format =
-              gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+              gufo::tokenization::ToolFormat::kTaggedParameters;
           if (bytewise)
             for (const char byte : item.text)
               backend.pieces.emplace_back(1, byte);
@@ -5815,8 +5812,7 @@ void TestUnfinishedInlineReasoningFallback() {
         // reasoning deliberately requires the explicit phase delimiter.
         chat.constrained_tools = false;
         FakeBackend backend;
-        backend.tool_format =
-            gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+        backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
         const auto& raw = item.text;
         if (bytewise)
           for (const char byte : raw)
@@ -6062,7 +6058,7 @@ struct DialectRequest {
 // ownership too: a delta cannot precede its header or follow its block's close.
 ToolBoundaryOutput ToolBoundaryRequest(
     const std::vector<std::string>& pieces,
-    gufo::sampling::JsonConstraint::ToolFormat format, int api, bool stream,
+    gufo::tokenization::ToolFormat format, int api, bool stream,
     FakeBackend::InitialOutputState initial =
         FakeBackend::InitialOutputState::kContent,
     FakeBackend::FinishReason finish = FakeBackend::FinishReason::kStop,
@@ -6244,8 +6240,114 @@ ToolBoundaryOutput ToolBoundaryRequest(
   return out;
 }
 
+// The named-JSON form: "[TOOL_CALLS]NAME[ARGS]{...}" per call, the call
+// ending where its JSON object closes. Every split of the stream, and every
+// API, reports what the buffered response reports.
+void TestNamedJsonToolCalls() {
+  using Format = gufo::tokenization::ToolFormat;
+  using Initial = FakeBackend::InitialOutputState;
+  const auto format = Format::kNamedJson;
+  const auto bytewise = [](const std::string& raw) {
+    std::vector<std::string> pieces;
+    for (const char byte : raw)
+      pieces.emplace_back(1, byte);
+    return pieces;
+  };
+  const auto splits = [&](const std::string& raw, int api, Initial initial,
+                          const ToolBoundaryOutput& buffered,
+                          const std::string& what) {
+    for (std::size_t cut = 0; cut <= raw.size() + 1; ++cut) {
+      const auto streamed = ToolBoundaryRequest(
+          cut > raw.size()
+              ? bytewise(raw)
+              : std::vector<std::string>{raw.substr(0, cut), raw.substr(cut)},
+          format, api, true, initial);
+      const bool same =
+          !streamed.failed && streamed.arguments == buffered.arguments &&
+          streamed.names == buffered.names &&
+          Trimmed(streamed.content) == Trimmed(buffered.content) &&
+          streamed.reasoning == buffered.reasoning;
+      if (!same)
+        std::cerr << what << " api=" << api << " cut=" << cut
+                  << " content=" << streamed.content
+                  << " reasoning=" << streamed.reasoning << " streamed="
+                  << (streamed.arguments.empty() ? "" : streamed.arguments[0])
+                  << " buffered="
+                  << (buffered.arguments.empty() ? "" : buffered.arguments[0])
+                  << " names=" << streamed.names.size() << '\n';
+      Expect(same, what + ": every split reports the buffered result");
+    }
+  };
+  // Two calls in one turn after text; a brace and an opener inside a string
+  // are argument data.
+  {
+    const std::string raw =
+        R"(Checking.[TOOL_CALLS]record[ARGS]{"text": "a}[TOOL_CALLS]b", )"
+        R"("data": {"k": [1, 2.5]}}[TOOL_CALLS]noop[ARGS]{})";
+    const auto record =
+        gufo::json::parse(R"({"text":"a}[TOOL_CALLS]b","data":{"k":[1,2.5]}})")
+            .dump();
+    for (const int api : {0, 1, 2}) {
+      const auto buffered = ToolBoundaryRequest({raw}, format, api, false);
+      const bool parsed =
+          !buffered.failed &&
+          buffered.names == std::vector<std::string>{"record", "noop"} &&
+          buffered.arguments.size() == 2 &&
+          gufo::json::parse(buffered.arguments[0]).dump() == record &&
+          gufo::json::parse(buffered.arguments[1]).dump() == "{}" &&
+          Trimmed(buffered.content) == "Checking.";
+      if (!parsed)
+        std::cerr << "named calls api=" << api
+                  << " content=" << buffered.content << '\n';
+      Expect(parsed, "named calls parse after text, two in one turn");
+      splits(raw, api, Initial::kContent, buffered, "two named calls");
+    }
+  }
+  // After reasoning: the call follows the explicit end of thinking.
+  {
+    const std::string raw = "<think>Plan.</think>Sure.[TOOL_CALLS]noop[ARGS]{}";
+    for (const int api : {0, 1, 2}) {
+      const auto buffered =
+          ToolBoundaryRequest({raw}, format, api, false, Initial::kAuto);
+      Expect(!buffered.failed &&
+                 buffered.names == std::vector<std::string>{"noop"} &&
+                 Trimmed(buffered.reasoning) == "Plan." &&
+                 Trimmed(buffered.content) == "Sure.",
+             "named call after reasoning and text");
+      splits(raw, api, Initial::kAuto, buffered, "named call after reasoning");
+    }
+  }
+  // Malformed calls are never reported, and their markup is not content.
+  for (const std::string raw :
+       {R"([TOOL_CALLS]record[ARGS]{"text": })",
+        R"([TOOL_CALLS]record[ARGS]text)", R"([TOOL_CALLS][ARGS]{"text": "x"})",
+        R"([TOOL_CALLS]unknown[ARGS]{"text": "x"})",
+        R"([TOOL_CALLS]record[ARGS]{"text": "unfinished)"}) {
+    for (const int api : {0, 1, 2}) {
+      const auto buffered = ToolBoundaryRequest({raw}, format, api, false);
+      if (!buffered.names.empty() ||
+          buffered.content.find("[TOOL_CALLS]") != std::string::npos)
+        std::cerr << "malformed api=" << api << " raw=" << raw
+                  << " content=" << buffered.content << '\n';
+      Expect(!buffered.failed && buffered.names.empty() &&
+                 buffered.arguments.empty() &&
+                 buffered.content.find("[TOOL_CALLS]") == std::string::npos,
+             "malformed named call is not reported: " + raw);
+    }
+  }
+  // Another form's markup is prose under this one.
+  {
+    const std::string raw =
+        "<tool_call>\n<function=noop>\n</function>\n</tool_call>";
+    const auto buffered = ToolBoundaryRequest({raw}, format, 0, false);
+    Expect(!buffered.failed && buffered.names.empty() &&
+               Trimmed(buffered.content) == raw,
+           "tagged markup is prose under the named form");
+  }
+}
+
 void TestToolTagBoundaries() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   using Initial = FakeBackend::InitialOutputState;
   using Finish = FakeBackend::FinishReason;
   const auto bytewise = [](const std::string& raw) {
@@ -6417,7 +6519,7 @@ void TestToolTagBoundaries() {
 }
 
 void TestStreamingQuotedAndMalformedTools() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto format = Format::kTaggedParameters;
   const std::string opening = "<tool_call>\n<function=record>\n";
   const auto parameter = [](const std::string& value) {
@@ -6523,7 +6625,7 @@ void TestStreamingQuotedAndMalformedTools() {
 // A parameter the schema rejects ends a streamed call's arguments; neither the
 // rejected parameter nor a later unfinished value is published.
 void TestStreamingStopsAtRejectedParameter() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const auto format = Format::kTaggedParameters;
   const std::string raw =
       "<tool_call>\n<function=record>\n<parameter=data>\nnot json\n"
@@ -6548,7 +6650,7 @@ void TestStreamingStopsAtRejectedParameter() {
 
 void TestIncrementalToolArguments() {
   using gufo::json::Value;
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   const std::string value =
       "first line\nliteral </parameter> is data\n"
       "<tool_call> and <|im_end|> stay literal; \"quoted\" \\ café";
@@ -6734,7 +6836,7 @@ void TestParallelCallSeparatorIsNotContent() {
           FakeBackend backend;
           if (constrained)
             backend.tool_format =
-                gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+                gufo::tokenization::ToolFormat::kTaggedParameters;
           const std::string raw = (thinking ? "Plan.</think>\n\n" : "") +
                                   alpha + separator + beta + "\n";
           for (char byte : raw)
@@ -6782,8 +6884,8 @@ void TestParallelCallSeparatorIsNotContent() {
   for (const int api : {1, 2})
     for (const bool stream : {false, true}) {
       const auto out = ToolBoundaryRequest(
-          pieces, gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters,
-          api, stream);
+          pieces, gufo::tokenization::ToolFormat::kTaggedParameters, api,
+          stream);
       Expect(!out.failed && out.names.size() == 2 && out.content.empty(),
              "Responses and Messages omit whitespace between parallel calls");
     }
@@ -7736,8 +7838,7 @@ void TestContinueFinalMessage() {
 void TestContinueToolPrefix() {
   using gufo::server::HandleOpenAiChat;
   FakeBackend backend;
-  backend.tool_format =
-      gufo::sampling::JsonConstraint::ToolFormat::kTaggedParameters;
+  backend.tool_format = gufo::tokenization::ToolFormat::kTaggedParameters;
   const std::string full =
       "<tool_call>\n<function=f>\n<parameter=x>\nhello\n"
       "</parameter>\n</function>\n</tool_call>";
@@ -7859,7 +7960,7 @@ void TestMessagesPrefill() {
 }
 
 void TestSingleReasoningSpan() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = gufo::tokenization::ToolFormat;
   using Initial = gufo::server::TextGenerationBackend::InitialOutputState;
   for (const bool stream : {false, true}) {
     FakeBackend backend;
@@ -7975,6 +8076,7 @@ int main() {
   TestLogprobs();
   TestToolCallRenderParseRoundTrip();
   TestToolTagBoundaries();
+  TestNamedJsonToolCalls();
   TestStreamingQuotedAndMalformedTools();
   TestIncrementalToolArguments();
   TestHistoricalTypedArgumentsUseTojson();

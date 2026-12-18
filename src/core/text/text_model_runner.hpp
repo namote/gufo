@@ -24,6 +24,7 @@
 #include "src/cache/continuation_types.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/core/chat/request.hpp"
+#include "src/core/chat/tool_dialect.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text/request_memory_budget.hpp"
 
@@ -487,7 +488,7 @@ public:
   BuildConstraintVocabulary() const {
     return nullptr;
   }
-  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat() const {
+  [[nodiscard]] tokenization::ToolFormat ToolFormat() const {
     return tool_format_;
   }
   /// Reuse a compiled grammar bound to this runner's vocabulary.
@@ -956,8 +957,7 @@ protected:
   // Set once during model construction. Tests may declare sparse widths.
   void SetBatchWidth(std::size_t width);
   std::vector<TextExecutionPlan> plans_{{}};
-  sampling::JsonConstraint::ToolFormat tool_format_{
-      sampling::JsonConstraint::ToolFormat::kJson};
+  tokenization::ToolFormat tool_format_{tokenization::ToolFormat::kJson};
   ReasoningTags reasoning_tags_{"<think>", "</think>", {"</think>"}};
   std::optional<ReasoningGrammarMarkup> reasoning_markup_;
   std::uint32_t vocab_size_{};

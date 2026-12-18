@@ -20,7 +20,7 @@ namespace gufo::server {
 std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
-    std::optional<sampling::JsonConstraint::ToolFormat>* tool_format) {
+    std::optional<tokenization::ToolFormat>* tool_format) {
   // Output parsing needs the runner's dialect even without tool constraints.
   if (tool_format)
     *tool_format = runner.ToolFormat();
@@ -53,12 +53,13 @@ std::optional<ChatRequest> ConstrainChatRequest(
     grammar = sampling::JsonConstraint::WithTools(
         grammar, std::move(tools), required,
         !request.response_format && request.parallel_tool_calls, format);
-    if (format == sampling::JsonConstraint::ToolFormat::kJson)
-      instruction +=
-          "\nIf a tool is needed, respond using the JSON tool-call form "
-          "<tool_call>{\"name\":\"function_name\",\"arguments\":{...}}</"
-          "tool_call>. "
-          "Tool arguments must follow the chosen function's schema.";
+    // A native form follows the model's own template; a form the model does
+    // not know is taught by its instruction.
+    if (const auto teach = tokenization::ToolDialect::Of(format).instruction();
+        !teach.empty()) {
+      instruction += '\n';
+      instruction += teach;
+    }
     if (request.response_format)
       instruction += " The JSON response schema applies to the final answer.";
   }
