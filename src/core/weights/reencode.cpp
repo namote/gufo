@@ -11,6 +11,7 @@
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/ggml_gemm.hpp"
 #include "src/core/quant/host_convert.hpp"
+#include "src/core/quant/mxfp4.hpp"
 #include "src/core/weights/kernel_registry.hpp"
 
 namespace gufo::core::weights {
@@ -118,6 +119,8 @@ void EncodeRows(core::GgmlType type, const std::uint8_t* src,
 }  // namespace
 
 std::size_t UploadedRowBytes(core::GgmlType type, std::size_t cols) noexcept {
+  if (type == core::GgmlType::kMXFP4)
+    return quant::Mxfp4RowBytes(cols);
   return type == core::GgmlType::kI32 ? 0 : quant::EncodedSizeBytes(type, cols);
 }
 

@@ -294,9 +294,9 @@ is created when its first kernel moves in:
 | `vision/` | Patch layout transforms |
 | `attention/` (rotary preparation) | Shared half-split pair transform, mRoPE axis selection and YaRN phase in standalone and fused Q/K preparation |
 | `embedding/` | Strided lookup from floating-point or GGML tables, with optional stream broadcast |
-| `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, row addition, conversion, gather and transpose |
+| `activation/`, `elementwise/` | SiLU and sigmoid gates, SwiGLU, clamped squared ReLU (ungated MLPs), row addition, conversion, gather and transpose |
 | `residual/` | Gated residual streams, HC projection, combine, normalization and injection; wide streams read through the shared row norm and written with run-time decay and gain tables |
-| `moe/` | Softmax and biased sigmoid top-k, expert buckets, row-mapped projections and weighted combine. EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
+| `moe/` | Softmax or sigmoid top-k with an optional score-space selection bias, renormalization and routed scale (`RouterRule`, data of the config), expert buckets, row-mapped projections and weighted combine at any row width. Gated (SwiGLU) and ungated (clamped squared ReLU) experts; MXFP4 experts run the expert-tile GEMV and the F16 WMMA tiles. The latent shortcut MoE is plan ops around the routed block (latent down, norm after the weighted sum, up plus shared). EXL3 restores its tiles through the same combine as GGML, Q8 and floating-point experts. |
 | `recurrent/` | Gated DeltaNet / DeltaProduct state update (n delta steps per token, run-time value width) and replay, causal depthwise convolution, prefix history and gated head output |
 | `kv/` | Paged and ring FP16 stores, checkpoint transfers and KVarN record layout, rotation, quantization and reads. A wave owns a head tile. Attention uses the same record definition. |
 | `epilogue/` | The add-term (section 5) |

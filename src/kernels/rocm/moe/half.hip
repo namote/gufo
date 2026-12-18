@@ -2,7 +2,10 @@
 #include <string>
 #include <type_traits>
 
+#include "src/kernels/rocm/moe/mxfp4.hpp"
+#include "src/kernels/rocm/moe/mxfp4_decode.hpp"
 #include "src/kernels/rocm/activation/sigmoid.hpp"
+#include "src/kernels/rocm/activation/squared_relu.hpp"
 #include "src/kernels/rocm/ggml/decode.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
@@ -119,7 +122,62 @@ struct Weights {
   }
 };
 
-template<int Products>
+// MXFP4 rows: 16 values of a K32 block half are 8 code bytes (element 2j
+// in the low nibble of byte j) and the block's E8M0 scale byte.
+struct Mxfp4Half {
+  std::uint32_t codes[2];
+  std::uint32_t scale;
+};
+
+template<core::GgmlType T>
+constexpr std::size_t TileBlock() {
+  return T == core::GgmlType::kMXFP4 ? quant::kMxfp4Block
+                                     : QuantBlockQK(T);
+}
+template<core::GgmlType T>
+__host__ __device__ constexpr std::size_t TileRowBytes(std::size_t k) {
+  if constexpr (T == core::GgmlType::kMXFP4)
+    return quant::Mxfp4RowBytes(k);
+  else
+    return QuantRowBytes(T, k);
+}
+
+template<>
+struct Weights<core::GgmlType::kMXFP4> {
+  static constexpr unsigned kBlocks = 1;
+  const void* first;
+  const void* second;  // One product: MXFP4 experts have no paired gate.
+  unsigned k;
+  __device__ const std::uint8_t* Row(const void* base, unsigned col, unsigned,
+                                     unsigned) const {
+    return static_cast<const std::uint8_t*>(base) +
+           col * quant::Mxfp4RowBytes(k);
+  }
+  __device__ Mxfp4Half Fetch(const void* row, unsigned b, unsigned h) const {
+    const auto* bytes = static_cast<const std::uint8_t*>(row);
+    Mxfp4Half raw;
+    __builtin_memcpy(raw.codes, __builtin_assume_aligned(bytes + b * 16 + h * 8, 8),
+                     sizeof(raw.codes));
+    raw.scale = bytes[k / 2 + b];
+    return raw;
+  }
+  __device__ HalfFragment Decode(const Mxfp4Half& raw, unsigned,
+                                 unsigned) const {
+    using Words = std::uint32_t __attribute__((ext_vector_type(8)));
+    Words words;
+    std::uint32_t pairs[8];
+    E2m1Halves(raw.codes[0], pairs);
+    E2m1Halves(raw.codes[1], pairs + 4);
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+      words[i] = pairs[i];
+    const auto scale =
+        __builtin_bit_cast(_Float16, std::uint16_t(E8m0Half(raw.scale)));
+    return __builtin_bit_cast(HalfFragment, words) * scale;
+  }
+};
+
+template<int Products, bool SquaredRelu = false>
 struct Output {
   static constexpr int kProducts = Products;
   const int* dest;
@@ -127,6 +185,9 @@ struct Output {
   const float* gate;
   float* out;
   __half* half;
+  float clamp{};
+  // A one-product F32 result passes through an F16 activation epilogue.
+  __device__ bool Activates() const { return SquaredRelu || gate; }
   template<class Value, class Staged>
   __device__ void StoreChunk(int row, unsigned col, const unsigned char* src,
                              unsigned valid) const {
@@ -136,6 +197,12 @@ struct Output {
     src = static_cast<const unsigned char*>(__builtin_assume_aligned(src, 16));
     if constexpr (std::is_same_v<Value, Staged>) {
       __builtin_memcpy(values, src, sizeof(values));
+    } else if constexpr (SquaredRelu) {
+      Staged sums[width];
+      __builtin_memcpy(sums, src, sizeof(sums));
+#pragma unroll
+      for (unsigned j = 0; j < width; ++j)
+        values[j] = Value(activation::ClampedSquaredRelu(sums[j], clamp));
     } else {
       Staged sums[width], gates[width]{};
       __builtin_memcpy(sums, src, sizeof(sums));
@@ -175,25 +242,46 @@ struct Output {
   }
 };
 template<core::GgmlType T>
+auto TileWeights(const void* weights, const void* up, unsigned k) {
+  if constexpr (T == core::GgmlType::kMXFP4)
+    return Weights<T>{weights, up, k};
+  else
+    return Weights<T>{weights, up};
+}
+
+template<core::GgmlType T>
 bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
-                      HalfTiles tiles, const float* gate, float* out,
+                      HalfTiles tiles, HalfActivation activation, float* out,
                       __half* half, unsigned channels, unsigned k,
                       hipStream_t stream) {
-  const auto qk = QuantBlockQK(T);
+  constexpr bool mxfp4 = T == core::GgmlType::kMXFP4;
+  const auto qk = TileBlock<T>();
+  const auto* gate = activation.swiglu_gate;
+  const float clamp = activation.squared_relu_clamp;
   if (!weights || !input || !tiles.count || !tiles.height ||
       (!tiles.tiles && !(tiles.buckets && tiles.bucket_count)) ||
       !tiles.bounds || !tiles.gather || !tiles.scatter || !channels || !k ||
-      !qk || k % qk || (out == nullptr) == (half == nullptr) ||
-      ((up || gate) && !half) || (up && gate))
+      !qk || k % qk || (mxfp4 && (up || !Mxfp4RowShape(k))) ||
+      (out == nullptr) == (half == nullptr) ||
+      ((up || activation.Active()) && !half) || (up && activation.Active()) ||
+      (gate && clamp != 0.F) || !(clamp >= 0.F))
     return false;
   const Items items{weights, reinterpret_cast<const _Float16*>(input),
-                    tiles.gather, channels * QuantRowBytes(T, k), tiles};
+                    tiles.gather, channels * TileRowBytes<T>(k), tiles};
   const auto launch = [&]<int Products, unsigned Rows>() {
     constexpr unsigned columns = 128 / Products;
     const dim3 grid((channels + columns - 1) / columns, tiles.count);
+    if (clamp != 0.F) {
+      if constexpr (Products == 1)
+        RoutedF16Product<Rows><<<grid, 256, 0, stream>>>(
+            items,
+            Output<1, true>{tiles.scatter, channels, nullptr, out, half, clamp},
+            channels, k, TileWeights<T>(weights, up, k));
+      return;
+    }
     RoutedF16Product<Rows><<<grid, 256, 0, stream>>>(
         items, Output<Products>{tiles.scatter, channels, gate, out, half},
-        channels, k, Weights<T>{weights, up});
+        channels, k, TileWeights<T>(weights, up, k));
   };
   const auto launch_height = [&]<int Products>() {
     if (tiles.height <= 16)
@@ -212,9 +300,11 @@ bool ProjectHalfTiles(const void* weights, const void* up, const __half* input,
 
 template<core::GgmlType T>
 bool HalfTileAligned(HalfTileShape shape) {
-  static_assert(QuantBlockQK(T) != 0);
-  return shape.channels && shape.columns &&
-         shape.columns % QuantBlockQK(T) == 0;
+  static_assert(TileBlock<T>() != 0);
+  // MXFP4 half-block code runs are dwordx2 loads: rows 8-byte aligned.
+  constexpr unsigned columns =
+      T == core::GgmlType::kMXFP4 ? kMxfp4RowUnit : TileBlock<T>();
+  return shape.channels && shape.columns && shape.columns % columns == 0;
 }
 
 using enum core::GgmlType;
@@ -236,6 +326,12 @@ constexpr HalfTileRegistry::Entry kHalfTiles[] = {
     {{kHalfTileDown, kQ8_0, "whole_block"},
      HalfTileAligned<kQ8_0>,
      ProjectHalfTiles<kQ8_0>},
+    {{kHalfTileGateUp, kMXFP4, "k256"},
+     HalfTileAligned<kMXFP4>,
+     ProjectHalfTiles<kMXFP4>},
+    {{kHalfTileDown, kMXFP4, "k256"},
+     HalfTileAligned<kMXFP4>,
+     ProjectHalfTiles<kMXFP4>},
 };
 
 constexpr HalfTileRegistry kRegistry{kHalfTiles};
@@ -249,11 +345,11 @@ HalfTileKernel ResolveHalfTiles(core::GgmlType type, HalfTileShape shape) {
 }  // namespace
 
 bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
-                      const __half* input, HalfTiles tiles, const float* gate,
-                      float* out, __half* half, unsigned channels, unsigned k,
-                      hipStream_t stream) {
+                      const __half* input, HalfTiles tiles,
+                      HalfActivation activation, float* out, __half* half,
+                      unsigned channels, unsigned k, hipStream_t stream) {
   const auto project = ResolveHalfTiles(type, {channels, k});
-  return project && project(weights, up, input, tiles, gate, out, half,
+  return project && project(weights, up, input, tiles, activation, out, half,
                             channels, k, stream);
 }
 

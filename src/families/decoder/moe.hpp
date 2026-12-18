@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <compare>
+#include <stdexcept>
 
 #include "src/families/decoder/blocks.hpp"
 #include "src/kernels/rocm/moe/dispatch.hpp"
@@ -26,12 +27,19 @@ constexpr core::plan::Kernel ExpertKernel = [](void* context,
 };
 
 // Resident weights, available family kernels and workspace geometry.
+// `latent`: the latent shortcut MoE. The router and a latent down
+// projection read the "shortcut" input; experts run on the latent rows;
+// the combine writes their weighted latent sum (no shared term), which is
+// normalized and projected up before the shared expert (on the "mix" input)
+// is added. `ungated`: experts and the shared expert are up -> activation
+// -> down (no gate projection, no add-terms); decode experts run over
+// expert tiles (topk_tiles, or route_tiles from given IDs).
 struct MoeFeatures {
   bool exl3{}, tile_router{}, fused_router{}, half_router{}, shared_exl3{},
       shared_fast{}, shared_prefill{}, group_gate{}, can_fork{}, shared_q8{},
       down_half{}, down_tiled{}, stage_down{}, trim_final{}, pair{}, pair_q4{},
       gated_vector{}, wmma{}, wmma_adapted{}, defer_vec{}, shared_gate_terms{},
-      shared_down_terms{}, gate_terms{}, down_terms{};
+      shared_down_terms{}, gate_terms{}, down_terms{}, latent{}, ungated{};
   auto operator<=>(const MoeFeatures&) const = default;
 };
 enum MoeBit : unsigned {
@@ -65,7 +73,8 @@ enum class RoutedMlp {
   kAdaptedWmma,
   kExl3,
   kPrefillExl3,
-  kAdaptedExl3
+  kAdaptedExl3,
+  kUngated
 };
 enum class MoeFinish {
   kVec,
@@ -93,9 +102,12 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
              last = key & FinalRow, fits = key & FitsMoe,
              terms = f.gate_terms || f.down_terms,
              shared_terms = f.shared_gate_terms || f.shared_down_terms;
-  const bool trim = !only && last && f.trim_final;
+  // A latent result still runs its norm and up projection: no trimmed rows,
+  // no result deferred to a fused consumer, no published half rows.
+  const bool trim = !only && last && f.trim_final && !f.latent;
   const bool expert_matrix = trim || prefill || (wide && (key & MatrixExperts));
-  const bool wide_map = !trim && wide && prefill && !terms;
+  // The wide map pairs gate and up in one launch.
+  const bool wide_map = !trim && wide && prefill && !terms && !f.ungated;
   const bool tiles = !only && !prefill && f.tile_router && (key & TilesReady);
   const auto router = only    ? MoeRouter::kReady
                       : tiles ? MoeRouter::kTiles
@@ -128,6 +140,7 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
           ? (terms      ? RoutedMlp::kAdaptedWmma
              : wide_map ? RoutedMlp::kWideWmma
                         : RoutedMlp::kWmma)
+      : f.ungated ? RoutedMlp::kUngated
       : !trim && !matrix && !terms && f.gated_vector
           ? (key & InputQ8 ? RoutedMlp::kGatedPreq : RoutedMlp::kGatedVec)
       : !expert_matrix && f.pair ? RoutedMlp::kPairVec
@@ -136,20 +149,22 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
   const bool wmma = routed == RoutedMlp::kWmma ||
                     routed == RoutedMlp::kWideWmma ||
                     routed == RoutedMlp::kAdaptedWmma;
-  const bool deferred = key & DeferredResult;
+  const bool deferred = (key & DeferredResult) && !f.latent;
   const auto finish =
       f.exl3
           ? (prefill && !terms
                  ? (deferred ? MoeFinish::kReturnExl3 : MoeFinish::kPrefillExl3)
                  : MoeFinish::kExl3)
-      : wmma ? (key & HalfResult ? MoeFinish::kReturnHalf : MoeFinish::kHalf)
-      : matrix || trim          ? MoeFinish::kVec4
+      : wmma           ? (key & HalfResult && !f.latent ? MoeFinish::kReturnHalf
+                                                        : MoeFinish::kHalf)
+      : matrix || trim ? MoeFinish::kVec4
       : deferred && f.defer_vec ? MoeFinish::kReturnVec
                                 : MoeFinish::kVec;
   const bool dense = shared == SharedMlp::kDense;
   // Publish one half conversion for the router and both expert lanes.
-  const bool produce_half = !only && f.half_router && f.shared_q8 && matrix &&
-                            fits && !(key & InputHalf);
+  // The latent router reads the shortcut rows, the experts latent rows.
+  const bool produce_half = !only && !f.latent && f.half_router &&
+                            f.shared_q8 && matrix && fits && !(key & InputHalf);
   return {
       router,
       shared,
@@ -163,23 +178,23 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
       dense && staged,
       routed == RoutedMlp::kSeparate && expert_matrix,
       !f.exl3 && !wmma && (trim || prefill || (wide && (key & MatrixSlots))),
-      wmma && !trim && (only || (f.shared_q8 && fits)) &&
+      wmma && !trim && !f.latent && (only || (f.shared_q8 && fits)) &&
           (produce_half || (key & InputHalf)),
       produce_half,
       tiles};
 }
 
 inline unsigned MoeShapeMask(const MoeFeatures& f) {
-  unsigned mask =
-      PrefillMoe | WideRows | RoutedOnly | FinalRow | DeferredResult;
+  unsigned mask = PrefillMoe | WideRows | RoutedOnly |
+                  (f.latent ? 0U : FinalRow | DeferredResult);
   if (!f.exl3 || f.shared_q8)
     mask |= MatrixExperts;
   if (!f.exl3)
     mask |= MatrixSlots;
-  if (f.wmma)
+  if (f.wmma && !f.latent)
     mask |= HalfResult | InputHalf;
   if (f.half_router && f.shared_q8)
-    mask |= InputHalf | FitsMoe;
+    mask |= (f.latent ? 0U : InputHalf) | FitsMoe;
   if (f.gated_vector)
     mask |= InputQ8;
   if (f.fused_router)
@@ -199,6 +214,18 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     const MoeFeatures& f, const MoeLayout& m,
     const core::plan::KernelTable& table) {
   using namespace core::plan;
+  if (f.ungated && (f.gate_terms || f.down_terms || f.shared_gate_terms ||
+                    f.shared_down_terms))
+    throw std::invalid_argument("ungated MoE experts take no add-terms");
+  // Only the ungated and WMMA expert routes read latent rows; EXL3 and the
+  // gated vector routes are SwiGLU over the mix rows.
+  if ((f.latent && !f.ungated) || (f.ungated && f.exl3))
+    throw std::invalid_argument(
+        "latent MoE layers need ungated experts, and ungated experts have "
+        "no EXL3 route");
+  // `sc` (the latent router and down projection's input) and `z` (latent
+  // expert rows) exist only for a latent layer; `ex` is the expert input.
+  const Buffer sc{"shortcut"}, z{"latent"}, latent_sum{"latent_sum"};
   const Buffer x{"mix"}, ids{"ids", 0, Format::kI32}, logits{"router"},
       weights{"weights"}, map{"tiles", 0, Format::kI32},
       bucket{"bucket", 0, Format::kI32}, shared{"shared"}, up{"up"},
@@ -206,6 +233,9 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       q8{"mix_q8", 0, Format::kQ8}, dh{"down", 0, Format::kF16}, df{"down"},
       raw{"raw", 0, Format::kBytes}, result{"moe_result", 0, Format::kBytes};
   LaunchList graph{{x}, {result}, {}};
+  if (f.latent)
+    graph.inputs.push_back(sc);
+  const Buffer ex = f.latent ? z : x;
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
   if (m.produce_half)
     graph.Add("half_input", {x}, {half});
@@ -215,7 +245,9 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     graph.inputs.insert(graph.inputs.end(), {ids, logits, weights, shared});
   } else {
     graph.Add("router",
-              {f.half_router && (m.produce_half || m.half_input) ? half : x},
+              {f.latent                                            ? sc
+               : f.half_router && (m.produce_half || m.half_input) ? half
+                                                                   : x},
               {logits});
     if (m.router == MoeRouter::kTiles)
       graph.Add("topk_tiles", {logits}, {ids, weights, map});
@@ -234,7 +266,7 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       const auto name = down_names[static_cast<unsigned>(m.shared_down)];
       AppendDenseMlp(
           graph,
-          {.gate = {"shared_gate",
+          {.gate = {f.ungated ? "shared_up" : "shared_gate",
                     Shape::PassRows(),
                     m.produce_half || m.half_input
                         ? std::vector<Buffer>{x, half}
@@ -257,6 +289,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   if (m.trim)
     graph.Add("final_row", {x, ids, weights, shared},
               {x, ids, weights, shared});
+  if (f.latent)
+    graph.Add("latent_down", {sc}, {z});
   Mlp experts{};
   Buffer dots = df;
   const RowLaunch op{};
@@ -298,7 +332,7 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
       if (m.half_input && !m.produce_half)
         graph.inputs.push_back(half);
       else if (!m.half_input)
-        graph.Add("half_input", {x}, {half});
+        graph.Add("half_input", {ex}, {half});
       const Buffer ah{"activation", 0, Format::kF16};
       if (m.routed == RoutedMlp::kAdaptedWmma) {
         experts.gate = op("adapted_wmma_gate", {half, map, bucket}, {gate, up});
@@ -329,8 +363,14 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
                         {raw});
       dots = raw;
       break;
+    case RoutedMlp::kUngated:
+      if (!m.tiles)
+        graph.Add("route_tiles", {ids}, {map});
+      experts.gate = op("ungated_up", {ex, ids, map}, {act});
+      experts.down = op("ungated_down", {act, ids, map}, {df});
+      break;
   }
-  if (dots == df) {
+  if (dots == df && m.routed != RoutedMlp::kUngated) {
     experts.down = op(m.tiled_down ? "down_raw" : "down_vec", {act, ids}, {df});
     if (f.down_terms)
       experts.down_term = op("routed_down_terms", {act, ids, df}, {df});
@@ -338,10 +378,19 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   constexpr std::array finishes{
       "epilogue_vec",         "epilogue_vec4", "epilogue_half", "exl3_combine",
       "exl3_prefill_combine", "return_vec",    "return_half",   "return_exl3"};
-  auto finish = op(finishes[static_cast<unsigned>(m.finish)],
-                   {dots, shared, weights, logits}, {result});
-  finish.join_before = m.side;
+  auto finish =
+      op(finishes[static_cast<unsigned>(m.finish)],
+         f.latent ? std::vector<Buffer>{dots, weights}
+                  : std::vector<Buffer>{dots, shared, weights, logits},
+         {f.latent ? latent_sum : result});
+  finish.join_before = m.side && !f.latent;
   AppendMoe(graph, {}, std::move(experts), std::move(finish));
+  if (f.latent) {
+    // RMSNorm after the weighted sum, then the up projection adds the
+    // shared expert's rows.
+    graph.Add("latent_norm", {latent_sum}, {latent_sum});
+    graph.Add("latent_up", {latent_sum, shared}, {result}).join_before = m.side;
+  }
   constexpr std::string_view pattern[]{"router", "topk"};
   const Rewrite router{
       pattern, [](std::span<const Launch> ops) -> std::optional<Launch> {

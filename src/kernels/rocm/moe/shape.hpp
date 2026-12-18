@@ -39,6 +39,14 @@ constexpr unsigned RoutedRowBand(unsigned block_rows) {
   return block_rows * 8 <= kRoutedBandRows ? kRoutedBandRows / block_rows : 1;
 }
 
+// Inputs per routed MXFP4 row (core/quant/mxfp4.hpp) the MXFP4 kernels
+// accept: whole 256-value runs, so every row starts 8-byte aligned (17K/32
+// bytes) and a wave's 32 lanes take 8 values apiece.
+inline constexpr unsigned kMxfp4RowUnit = 256;
+constexpr bool Mxfp4RowShape(unsigned k) {
+  return k && k % kMxfp4RowUnit == 0;
+}
+
 // A staged routed projection (ggml StagedRows) keeps one block's K32 int8
 // input codes in LDS: K a multiple of 32, at most kStagedUnits units
 // (2.5 KB).

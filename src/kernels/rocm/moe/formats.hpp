@@ -5,6 +5,7 @@
 #include "src/core/weights/encoding.hpp"
 #include "src/core/weights/kernel_registry.hpp"
 #include "src/core/weights/matrix.hpp"
+#include "src/kernels/rocm/moe/shape.hpp"
 
 namespace gufo::hip::moe {
 
@@ -28,7 +29,8 @@ enum class FormatRole {
   kTiledPair,
   kGatedPair,
   kDescriptor,
-  kInject
+  kInject,
+  kUngatedTiles  ///< Ungated up/down over expert tiles (RoutedMxfp4Tiles).
 };
 
 struct FormatShape {
@@ -48,7 +50,8 @@ inline constexpr FormatRole kHalfRouter = FormatRole::kHalfRouter,
                             kTiledPair = FormatRole::kTiledPair,
                             kGatedPair = FormatRole::kGatedPair,
                             kDescriptor = FormatRole::kDescriptor,
-                            kInject = FormatRole::kInject;
+                            kInject = FormatRole::kInject,
+                            kUngatedTiles = FormatRole::kUngatedTiles;
 
 template<FormatRole Role>
 constexpr bool AcceptFormat(FormatShape shape) {
@@ -58,6 +61,8 @@ constexpr bool AcceptFormat(FormatShape shape) {
     return shape.bank.cols % 32 == 0;
   if constexpr (Role == FormatRole::kGatedPair)
     return shape.used <= 32;
+  if constexpr (Role == FormatRole::kUngatedTiles)
+    return Mxfp4RowShape(shape.bank.cols);
   return true;
 }
 
@@ -79,7 +84,10 @@ inline constexpr FormatRegistry::Entry kMoeFormatEntries[]{
     {{"moe", Ggml::kQ5_K, "gated_pair"}, AcceptFormat<kGatedPair>, &kGatedPair},
     {{"moe", Ggml::kQ8_0, "gated_pair"}, AcceptFormat<kGatedPair>, &kGatedPair},
     {{"moe", {}, "descriptor"}, AcceptFormat<kDescriptor>, &kDescriptor},
-    {{"moe", Ggml::kF32, "combine_inject"}, AcceptFormat<kInject>, &kInject}};
+    {{"moe", Ggml::kF32, "combine_inject"}, AcceptFormat<kInject>, &kInject},
+    {{"moe", Ggml::kMXFP4, "ungated_tiles"},
+     AcceptFormat<kUngatedTiles>,
+     &kUngatedTiles}};
 inline constexpr FormatRegistry kMoeFormats(kMoeFormatEntries);
 
 constexpr bool Supports(FormatRole role, BankLayout bank, unsigned used = 0,

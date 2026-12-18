@@ -14,10 +14,25 @@ namespace gufo::hip::moe {
 using gemm::WeightType;
 hipError_t PrepareRouterModule();
 
+/// How a router scores its logits.
+enum class RouterScore : std::uint8_t { kSoftmax, kSigmoid };
+/// The router's scoring rule, data of the model's config. Probabilities p
+/// are softmax over all experts or a per-expert sigmoid (F32). Selection
+/// ranks p + bias[e] (a score-space selection bias, optional); the weight of
+/// a chosen expert is p / (sum of the chosen p) when `renormalize`, else p,
+/// times `scale`. The default is the softmax router, renormalized.
+struct RouterRule {
+  RouterScore score = RouterScore::kSoftmax;
+  const float* bias{};  ///< [experts] F32 device vector or null.
+  bool renormalize = true;
+  float scale = 1.F;
+};
+
 using RouterFusedLaunch = void (*)(const void*, const float*, float*,
                                    std::uint32_t, std::uint32_t, std::uint32_t,
                                    std::int32_t*, float*, std::uint32_t,
-                                   std::uint32_t, void*, hipStream_t);
+                                   std::uint32_t, void*, RouterRule,
+                                   hipStream_t);
 RouterFusedLaunch ResolveFusedRouter(core::GgmlType type);
 /// Experts one fused router launch selects among (its Select capacity).
 inline constexpr unsigned kRouterFusedExperts = 512;
@@ -50,15 +65,16 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
                   std::uint32_t n_tokens, std::uint32_t n_experts,
                   std::uint32_t k, hipStream_t stream);
 
-/// Softmax over `n_experts` logits per token (rows `stride` apart), top-k
-/// selection, renormalized weights. ids [t][k] int32, weights [t][k] f32.
-/// A row whose softmax is NaN (any NaN or +Inf logit, or all -Inf) takes
-/// the lowest unused experts at weight 0, so every ID is below n_experts
-/// when k <= n_experts. Throws std::invalid_argument unless
+/// `rule` over `n_experts` logits per token (rows `stride` apart), top-k
+/// selection by rank (ties to the lower ID) and weights. ids [t][k] int32,
+/// weights [t][k] f32. A slot whose rank is undefined (NaN probability or
+/// bias, e.g. a softmax row with a NaN or +Inf logit, or all -Inf) takes the
+/// lowest unused expert at weight 0, so every ID is below n_experts when
+/// k <= n_experts. Throws std::invalid_argument unless
 /// 1 <= k <= min(n_experts, 32) and n_experts <= 1024 (also RouterTopKTiles).
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
-                std::uint32_t k, hipStream_t stream);
+                std::uint32_t k, hipStream_t stream, RouterRule rule = {});
 /// RouterTopK, then the routed decode's expert tiles for all n_tokens * k
 /// IDs (Exl3RoutedMlp's BuildTiles grouping: assignment order per expert,
 /// tile_rows per tile) by the last block to finish, with the tile count
@@ -68,7 +84,8 @@ void RouterTopKTiles(const float* logits, std::uint32_t stride,
                      std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                      std::uint32_t n_experts, std::uint32_t k, RouteTile* tiles,
                      std::uint32_t* tile_count, std::uint32_t* arrivals,
-                     std::uint32_t tile_rows, hipStream_t stream);
+                     std::uint32_t tile_rows, hipStream_t stream,
+                     RouterRule rule = {});
 /// Bytes of the zeroed device state RouterFused takes.
 std::size_t RouterFusedStateBytes();
 /// SmallGemm of the router rows (logits [t][m], rows `m` apart) and RouterTopK
@@ -77,10 +94,13 @@ std::size_t RouterFusedStateBytes();
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream);
+                 std::uint32_t top_k, void* state, hipStream_t stream,
+                 RouterRule rule = {});
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].
+/// `dim` is the routed row width (the hidden size, or a latent width); a
+/// null `shared` drops the shared term and `gate` is then not read.
 void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,

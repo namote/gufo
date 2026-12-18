@@ -178,7 +178,7 @@ __global__ __launch_bounds__(256) void RoutedF16Product(Items items, Output out,
         store.template operator()<_Float16, _Float16>();
       else if (out.out)
         store.template operator()<float, float>();
-      else if (out.gate)
+      else if (out.Activates())
         store.template operator()<_Float16, float>();
       else
         store.template operator()<_Float16, _Float16>();

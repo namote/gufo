@@ -1,6 +1,7 @@
 #include <stdexcept>
 
 #include "src/core/weights/kernel_registry.hpp"
+#include "src/kernels/rocm/activation/sigmoid.hpp"
 #include "src/kernels/rocm/attention/device.hpp"
 #include "src/kernels/rocm/moe/combine.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
@@ -12,30 +13,39 @@ namespace gufo::hip::moe {
 namespace {
 using namespace gufo::hip::attention;
 
-// Normalize probabilities across all experts before breaking rounded ties.
+// Score all experts (softmax: normalized before breaking rounded ties),
+// rank p + bias, and weight the chosen p (RouterRule).
 template<unsigned Capacity>
 __device__ __forceinline__ void Select(const float* logits, unsigned stride,
                                        int* ids, float* weights,
                                        unsigned experts, unsigned used,
-                                       unsigned token) {
+                                       unsigned token, RouterRule rule) {
   // RouterFused's staging budget (kRouterSelectBytes) counts these.
   static_assert(Capacity != kRouterFusedExperts ||
                 (Capacity + 32) * sizeof(float) == kRouterSelectBytes);
   __shared__ float scratch[32];
   __shared__ float scores[Capacity];
   const float* row = logits + std::size_t(token) * stride;
-  float mx = -INFINITY;
-  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
-    mx = fmaxf(mx, row[e]);
-  mx = BlockMax(mx, scratch);
-  float exp_sum = 0;
-  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
-    scores[e] = __expf(row[e] - mx);
-    exp_sum += scores[e];
+  const bool softmax = rule.score == RouterScore::kSoftmax;
+  if (softmax) {
+    float mx = -INFINITY;
+    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
+      mx = fmaxf(mx, row[e]);
+    mx = BlockMax(mx, scratch);
+    float exp_sum = 0;
+    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
+      scores[e] = __expf(row[e] - mx);
+      exp_sum += scores[e];
+    }
+    const float total = BlockSum(exp_sum, scratch);
+    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
+      scores[e] /= total;
+  } else {
+    // The gate's full exponential and division (GatedValue), not the fast
+    // reciprocal: near-tied sigmoid keys decide experts.
+    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
+      scores[e] = activation::GatedValue<false>(1.F, row[e]);
   }
-  const float total = BlockSum(exp_sum, scratch);
-  for (unsigned e = threadIdx.x; e < experts; e += blockDim.x)
-    scores[e] /= total;
   __syncthreads();
   if (threadIdx.x >= 32)
     return;
@@ -44,7 +54,9 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
 #pragma unroll
   for (unsigned j = 0; j < Capacity / 32; ++j) {
     const unsigned e = lane + 32 * j;
-    rank[j] = e < experts ? scores[e] : -INFINITY;
+    rank[j] = e >= experts ? -INFINITY
+              : rule.bias  ? scores[e] + rule.bias[e]
+                           : scores[e];
   }
   const auto base = std::size_t(token) * used;
   float sum = 0.f, choice = 0.f;
@@ -70,9 +82,10 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
         id = i;
       }
     }
-    if (id == ~0u) {
-      // An undefined score cannot select an out-of-range ID. Marked slots
-      // are excluded even when all probabilities are nonfinite.
+    const bool undefined = id == ~0u;
+    if (undefined) {
+      // An undefined rank cannot select an out-of-range ID. Marked slots
+      // are excluded even when all ranks are nonfinite.
 #pragma unroll
       for (unsigned j = 0; j < Capacity / 32; ++j) {
         unsigned e = lane + 32 * j;
@@ -82,24 +95,33 @@ __device__ __forceinline__ void Select(const float* logits, unsigned stride,
 #pragma unroll
       for (int d = 16; d; d >>= 1)
         id = min(id, XorLane(id, d));
-      best = 0.f;
     }
+    const float p = undefined ? 0.f : scores[id];
     if (!lane)
       ids[base + s] = int(id);
     if (lane == s)
-      choice = best;
+      choice = p;
     if (lane == id % 32)
       selected |= 1u << (id / 32);
-    sum += best;
+    sum += p;
   }
-  if (lane < used)
-    weights[base + lane] = choice / fmaxf(sum, 6.103515625e-5f);
+  if (lane < used) {
+#pragma clang fp reassociate(off) contract(off)
+    // The softmax floor is the F16 normal minimum; a sigmoid sum is only
+    // kept from dividing by zero.
+    const float floor = softmax ? 6.103515625e-5f : 1.17549435e-38f;
+    float w = rule.renormalize ? choice / fmaxf(sum, floor) : choice;
+    if (rule.scale != 1.F)
+      w *= rule.scale;
+    weights[base + lane] = w;
+  }
 }
 template<unsigned Capacity>
 __global__ void RouterTopKKernel(const float* logits, unsigned stride, int* ids,
                                  float* weights, unsigned experts,
-                                 unsigned used) {
-  Select<Capacity>(logits, stride, ids, weights, experts, used, blockIdx.x);
+                                 unsigned used, RouterRule rule) {
+  Select<Capacity>(logits, stride, ids, weights, experts, used, blockIdx.x,
+                   rule);
 }
 
 /// Counters of RouterFusedKernel, zero between launches.
@@ -116,7 +138,8 @@ template<WeightType type, unsigned tokens, bool Staged>
 __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
                            unsigned m, unsigned k, int* ids, float* weights,
-                           unsigned experts, unsigned used, void* state) {
+                           unsigned experts, unsigned used, void* state,
+                           RouterRule rule) {
   constexpr unsigned rows_per_block = kThreads / 32;
   const unsigned blocks = (m + rows_per_block - 1) / rows_per_block;
   const unsigned row = blockIdx.x * rows_per_block + threadIdx.x / 32;
@@ -142,7 +165,7 @@ __launch_bounds__(kThreads) __global__
   }
   FusedWait(&st->done, blocks);
   Select<kRouterFusedExperts>(logits, m, ids, weights, experts, used,
-                              blockIdx.x - blocks);
+                              blockIdx.x - blocks, rule);
   __syncthreads();
   if (!threadIdx.x &&
       __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
@@ -156,7 +179,7 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
                         std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                         std::int32_t* ids, float* weights,
                         std::uint32_t n_experts, std::uint32_t top_k,
-                        void* state, hipStream_t stream) {
+                        void* state, RouterRule rule, hipStream_t stream) {
   constexpr unsigned rows = kThreads / 32;
   const dim3 grid((m + rows - 1) / rows + tokens);
   const bool staged = RouterStagedRows(tokens, k) &&
@@ -167,13 +190,13 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
         hipLaunchKernelGGL((RouterFusedKernel<type, N, true>), grid,
                            dim3(kThreads), std::size_t{N} * k * sizeof(float),
                            stream, w, x, logits, m, k, ids, weights, n_experts,
-                           top_k, state);
+                           top_k, state, rule);
         return;
       }
     }
     hipLaunchKernelGGL((RouterFusedKernel<type, N, false>), grid,
                        dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
-                       weights, n_experts, top_k, state);
+                       weights, n_experts, top_k, state, rule);
   };
   switch (tokens) {
 #define GUFO_ROUTER_FUSED(n) \
@@ -205,8 +228,10 @@ __global__ void RouterTopKTilesKernel(const float* logits, std::uint32_t stride,
                                       RouteTile* tiles,
                                       std::uint32_t* tile_count,
                                       std::uint32_t* arrivals,
-                                      std::uint32_t tile_rows) {
-  Select<MaxExperts>(logits, stride, ids, weights, n_experts, k, blockIdx.x);
+                                      std::uint32_t tile_rows,
+                                      RouterRule rule) {
+  Select<MaxExperts>(logits, stride, ids, weights, n_experts, k, blockIdx.x,
+                     rule);
   if (threadIdx.x >= 32)
     return;
   // Publish the IDs before arrival. The last block resets the counter.
@@ -254,14 +279,16 @@ void CheckRouterTopK(std::uint32_t n_experts, std::uint32_t k) {
 
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
-                std::uint32_t k, hipStream_t stream) {
+                std::uint32_t k, hipStream_t stream, RouterRule rule) {
   CheckRouterTopK(n_experts, k);
   if (n_experts <= 512) {
     hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
-                       0, stream, logits, stride, ids, weights, n_experts, k);
+                       0, stream, logits, stride, ids, weights, n_experts, k,
+                       rule);
   } else {
     hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
-                       0, stream, logits, stride, ids, weights, n_experts, k);
+                       0, stream, logits, stride, ids, weights, n_experts, k,
+                       rule);
   }
 }
 
@@ -269,7 +296,8 @@ void RouterTopKTiles(const float* logits, std::uint32_t stride,
                      std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                      std::uint32_t n_experts, std::uint32_t k, RouteTile* tiles,
                      std::uint32_t* tile_count, std::uint32_t* arrivals,
-                     std::uint32_t tile_rows, hipStream_t stream) {
+                     std::uint32_t tile_rows, hipStream_t stream,
+                     RouterRule rule) {
   if (n_tokens == 0 || std::uint64_t{n_tokens} * k > kWaveTileAssignments ||
       tile_rows == 0 || tile_rows > 8 || arrivals == nullptr)
     throw std::invalid_argument("fused router tiles: unsupported call");
@@ -278,7 +306,7 @@ void RouterTopKTiles(const float* logits, std::uint32_t stride,
                                        : RouterTopKTilesKernel<1024>;
   hipLaunchKernelGGL(kernel, dim3(n_tokens), dim3(kThreads), 0, stream, logits,
                      stride, ids, weights, n_experts, k, tiles, tile_count,
-                     arrivals, tile_rows);
+                     arrivals, tile_rows, rule);
 }
 
 std::size_t RouterFusedStateBytes() {
@@ -306,7 +334,8 @@ RouterFusedLaunch ResolveFusedRouter(core::GgmlType type) {
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream) {
+                 std::uint32_t top_k, void* state, hipStream_t stream,
+                 RouterRule rule) {
   if (!RouterFusedShape(w, x, n_tokens, m, k, n_experts, top_k, state))
     return false;
   const auto stored = static_cast<core::GgmlType>(type);
@@ -316,7 +345,7 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
   if (!launch)
     return false;
   launch(w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, state,
-         stream);
+         rule, stream);
   return true;
 }
 

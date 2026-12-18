@@ -388,6 +388,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/moe/group.hip
     src/kernels/rocm/moe/route.hip
     src/kernels/rocm/moe/half.hip
+    src/kernels/rocm/moe/mxfp4.hip
     src/core/quant/exl3/group_args.hip
     src/core/quant/exl3/prefill.hip
     src/core/quant/exl3/gemv.hip
@@ -396,6 +397,7 @@ if (ENGINE_ENABLE_HIP)
     src/kernels/rocm/w8a8/gemm.hip
     src/kernels/rocm/w8a8/wave64.hip
     src/kernels/rocm/activation/swiglu.hip
+    src/kernels/rocm/activation/squared_relu.hip
     src/kernels/rocm/gemm/prefill_fp16.hip
     src/kernels/rocm/gemm/fp32_projection.hip
     src/kernels/rocm/gemm/staged_wave64.hip
@@ -675,6 +677,15 @@ if (BUILD_TESTING)
     COMMAND sparse_attention_reference_test)
   set_tests_properties(sparse_attention_reference_test PROPERTIES
     LABELS "cpu;kernels;attention")
+
+  # Latent shortcut MoE: definition oracles, the MXFP4 format and the
+  # shared latent MoE plan.
+  add_executable(latent_moe_reference_test
+    tests/kernels/latent_moe_reference_test.cpp)
+  target_link_libraries(latent_moe_reference_test PRIVATE gufo_core)
+  add_test(NAME latent_moe_reference_test COMMAND latent_moe_reference_test)
+  set_tests_properties(latent_moe_reference_test PROPERTIES
+    LABELS "cpu;kernels;moe")
 
   add_executable(attention_test tests/core/attention_test.cpp)
   target_include_directories(attention_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -1165,6 +1176,12 @@ if (BUILD_TESTING)
     add_test(NAME sparse_attention_ops_test COMMAND sparse_attention_ops_test)
     set_tests_properties(sparse_attention_ops_test PROPERTIES
       LABELS "gpu;hip;gfx1151;attention" SKIP_RETURN_CODE 77)
+
+    add_executable(latent_moe_ops_test tests/kernels/latent_moe_ops_test.cpp)
+    target_link_libraries(latent_moe_ops_test PRIVATE gufo_core hip::host)
+    add_test(NAME latent_moe_ops_test COMMAND latent_moe_ops_test)
+    set_tests_properties(latent_moe_ops_test PROPERTIES
+      LABELS "gpu;hip;gfx1151;moe")
 
     add_executable(ggml_indexed_test tests/kernels/ggml_indexed_test.cpp)
     target_link_libraries(ggml_indexed_test PRIVATE gufo_core hip::host)

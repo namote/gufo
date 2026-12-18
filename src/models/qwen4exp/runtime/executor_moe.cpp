@@ -78,7 +78,7 @@ struct Executor::MoeRun {
   void fused_router() {
     layer.router(l.router.data, x, s.router, rows, l.router.rows, l.router.cols,
                  s.ids, s.weights, c.num_experts, used, e.router_fused_state_,
-                 e.stream_);
+                 {}, e.stream_);
   }
   void topk() {
     RouterTopK(s.router, c.num_experts + 1, s.ids, s.weights, rows,

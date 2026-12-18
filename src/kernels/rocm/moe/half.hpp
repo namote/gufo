@@ -16,9 +16,26 @@ struct HalfTiles {
   const unsigned* bucket_count{};
 };
 hipError_t PrepareHalfTiles();
+/// Epilogue of a one-product tile with F16 output: silu(gate) * result over
+/// the gate projection's F32 rows (`swiglu_gate`, SwiGLU), or
+/// ClampedSquaredRelu(result, squared_relu_clamp) when the clamp is
+/// positive (ungated MLP); neither for a plain projection.
+struct HalfActivation {
+  const float* swiglu_gate{};
+  float squared_relu_clamp{};
+  constexpr HalfActivation(const float* gate = nullptr) : swiglu_gate(gate) {}
+  static constexpr HalfActivation SquaredRelu(float clamp) {
+    HalfActivation a;
+    a.squared_relu_clamp = clamp;
+    return a;
+  }
+  constexpr bool Active() const {
+    return swiglu_gate || squared_relu_clamp != 0.F;
+  }
+};
 using HalfTileKernel = bool (*)(const void* weights, const void* up,
                                 const __half* input, HalfTiles tiles,
-                                const float* gate, float* output,
+                                HalfActivation activation, float* output,
                                 __half* output_half, unsigned channels,
                                 unsigned columns, hipStream_t stream);
 
@@ -31,9 +48,9 @@ using HalfTileRegistry =
     core::weights::KernelRegistry<HalfTileShape, HalfTileKernel>;
 const HalfTileRegistry& SharedHalfTileRegistry();
 bool ProjectHalfTiles(core::GgmlType type, const void* weights, const void* up,
-                      const __half* input, HalfTiles tiles, const float* gate,
-                      float* out, __half* half, unsigned channels, unsigned k,
-                      hipStream_t stream);
+                      const __half* input, HalfTiles tiles,
+                      HalfActivation activation, float* out, __half* half,
+                      unsigned channels, unsigned k, hipStream_t stream);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
@@ -59,7 +76,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// or 128 for the prefill down projection (Q5_1/Q8_0, F16 output and no
 /// `swiglu_gate`). Every tile height gives each row the same bits.
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
-/// and tile widths return false.
+/// and tile widths return false. MXFP4 rows (core/quant/mxfp4.hpp) take
+/// ProjectHalfTiles with k % 256 == 0 (8-byte aligned code runs) and scales
+/// inside quant::Mxfp4HalfRange (values decode in F16).
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,

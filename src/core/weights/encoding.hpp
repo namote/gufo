@@ -48,8 +48,11 @@ enum class UploadEncoding : std::uint8_t {
     case UploadRole::kOutputHead:
       return IsFloatWeight(type) || type == GgmlType::kQ8_0;
     case UploadRole::kRoutedExperts:
+      // MXFP4 tensors are resident rows (core/quant/mxfp4.hpp) laid out
+      // from the stored codes and scales at bind; uploads copy them.
       return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
-             type == GgmlType::kQ5_1 || type == GgmlType::kQ8_0;
+             type == GgmlType::kQ5_1 || type == GgmlType::kQ8_0 ||
+             type == GgmlType::kMXFP4;
     case UploadRole::kDenseMatrix:
       return IsFloatWeight(type) || type == GgmlType::kQ8_0;
     case UploadRole::kBlockDot:
