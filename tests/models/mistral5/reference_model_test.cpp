@@ -36,7 +36,7 @@ int main() {
       std::cerr << "SKIP: checkpoint incomplete: " << why << "\n";
       return 77;
     }
-    const auto weights = m5::ReferenceWeights::Open(root);
+    const auto weights = m5::CheckpointWeights::Open(root);
     const auto& config = weights->config;
     m5::Reference reference(*weights, {});
     // <s> [INST] and two ordinary ids.

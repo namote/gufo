@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     Usage("--prompt-len must lie in [1, token count]");
 
   try {
-    const auto weights = m5::ReferenceWeights::Open(model);
+    const auto weights = m5::CheckpointWeights::Open(model);
     const auto& config = weights->config;
     for (const auto t : tokens)
       if (static_cast<std::uint32_t>(t) >= config.vocab)

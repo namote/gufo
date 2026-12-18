@@ -3,6 +3,7 @@
 add_library(gufo_mistral5 STATIC
   artifact.cpp
   chat_template.cpp
+  checkpoint_weights.cpp
   native_checkpoint.cpp
   config.cpp
   weight_map.cpp)
