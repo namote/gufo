@@ -338,6 +338,18 @@ public:
     known_.emplace(name);
     return config::Boolean(object_, name);
   }
+  const std::string& String(std::string_view name) {
+    return Member(name).require_string();
+  }
+  // Accepts only `expected`; another value of that type is a configuration
+  // the reader does not implement.
+  void Require(std::string_view name, json::Value expected) {
+    const std::string key(name);
+    const auto& value = Member(name);
+    if (value.type() != expected.type() ||
+        !Entry(Field::Real(key.c_str()), std::move(expected)).Decode(value))
+      throw std::runtime_error("unsupported configuration value " + key);
+  }
   void CheckKeys(Names extra = {}, bool hf = false) const {
     CheckMembers(
         object_, [&](const auto& key) { return known_.contains(key); }, extra,

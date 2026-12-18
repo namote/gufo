@@ -10,6 +10,7 @@
 #include "src/core/config_schema.hpp"
 #include "src/core/mapped_safetensors.hpp"
 #include "src/core/safetensors_reader.hpp"
+#include "src/core/weights/safetensors_index.hpp"
 
 namespace gufo::quant::exl3 {
 
@@ -224,18 +225,9 @@ Checkpoint Checkpoint::Open(
   const auto index_path = directory / "model.safetensors.index.json";
   std::error_code ec;
   if (std::filesystem::is_regular_file(index_path, ec)) {
-    const auto index = ReadJson(index_path);
-    const json::Value* map = index.find("weight_map");
-    if (map == nullptr || !map->is_object()) {
-      Fail(index_path.string() + " has no weight_map");
-    }
-    for (const auto& [name, file] : map->members()) {
-      if (!file.is_string() || file.str().find('/') != std::string::npos ||
-          file.str().find("..") != std::string::npos) {
-        Fail("invalid shard name for " + name);
-      }
-      shard_names.insert(directory / file.str());
-      indexed.emplace(name, file.str());
+    for (auto& [name, file] : core::weights::ReadSafetensorsIndex(index_path)) {
+      shard_names.insert(directory / file);
+      indexed.emplace(name, std::move(file));
     }
   } else {
     shard_names.insert(directory / "model.safetensors");

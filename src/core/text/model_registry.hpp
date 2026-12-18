@@ -11,6 +11,7 @@
 #include "src/core/speculative/draft_policy.hpp"
 #include "src/core/text/benchmark.hpp"
 #include "src/core/text/model_option.hpp"
+#include "src/core/text/native_artifact.hpp"
 #include "src/core/text/profile.hpp"
 #include "src/core/text/storage.hpp"
 #include "src/core/text/text_model_runner.hpp"
@@ -91,9 +92,8 @@ using TextModelBuilder =
 
 struct TextModelFactory {
   cli::TextModelKv storage;
-  std::string_view native_type;
-  std::unique_ptr<core::GgufReader> (*open_native)(const std::filesystem::path&,
-                                                   std::string*){};
+  /// Checkpoint directories the entry reads besides GGUF files.
+  cli::NativeArtifact native{};
   std::span<const TextModelOption> options;
   bool (*load_cpu)(TextModelReader, const TextModelSpec&, LoadedTextModel&,
                    std::string*){};

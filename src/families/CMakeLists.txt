@@ -11,7 +11,8 @@ target_sources(gufo_core PRIVATE
   qwen/chat_template.cpp
   qwen/chat_template_artifact.cpp
   qwen/chat_template_qwen4.cpp
-  qwen/native_pack.cpp)
+  qwen/native_pack.cpp
+  mistral/native_checkpoint.cpp)
 
 if (ENGINE_ENABLE_HIP)
   target_sources(gufo_core PRIVATE

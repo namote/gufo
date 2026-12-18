@@ -323,6 +323,7 @@ add_library(gufo_core STATIC
   src/core/text/component_text_cache_frontier.cpp
   src/core/text/component_text_cache_lease.cpp
   src/core/text/runner_pool.cpp
+  src/core/text/native_artifact.cpp
   src/testing/compare/logit_comparator.cpp
   src/eval/dataset.cpp
   src/eval/extract.cpp
@@ -330,6 +331,7 @@ add_library(gufo_core STATIC
   src/core/hip/hipblaslt_plan_database.cpp
   src/core/weights/reencode.cpp
   src/core/weights/row_shards.cpp
+  src/core/weights/safetensors_index.cpp
   src/core/quant/ggml_dequant.cpp
   src/core/quant/ggml_gemm.cpp
   src/core/quant/rotation.cpp

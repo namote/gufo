@@ -10,9 +10,9 @@
 namespace gufo::cli {
 
 /// Metadata of a text model artifact: a GGUF file (or its first shard), or a
-/// native EXL3 pack directory, dispatched on config.json
-/// text_config.model_type. EXL3 GGUF metadata sidecars are rejected. Returns
-/// nullptr with `error` set.
+/// checkpoint directory opened by the one registered entry whose
+/// NativeArtifact recognises it. EXL3 GGUF metadata sidecars are rejected.
+/// Returns nullptr with `error` set.
 [[nodiscard]] std::unique_ptr<core::GgufReader> OpenModelArtifact(
     const std::filesystem::path& path, std::string* error = nullptr);
 

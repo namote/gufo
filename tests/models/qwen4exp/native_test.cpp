@@ -423,7 +423,7 @@ void MetadataRejections() {
   }
   std::ofstream(dir / "model.safetensors.index.json")
       << R"({"weight_map":{"x":"../escape"}})";
-  reject(tokenizer, "invalid native shard name");
+  reject(tokenizer, "invalid shard name");
 }
 void Pack(const std::filesystem::path& path) {
   std::string error;

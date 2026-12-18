@@ -7,10 +7,7 @@
 #include <string>
 #include <system_error>
 
-#include "src/core/json_file.hpp"
-#include "src/core/platform/fs.hpp"
-#include "src/core/platform/mapped_file.hpp"
-#include "src/core/safetensors_reader.hpp"
+#include "src/core/weights/safetensors_index.hpp"
 
 namespace gufo::core::weights {
 namespace {
@@ -28,30 +25,6 @@ std::uint64_t Integer(const json::Value& v) {
 }
 
 constexpr std::string_view kIndex = "model.safetensors.index.json";
-
-/// The header of one safetensors file, read without mapping its payload.
-SafetensorsReader ReadHeader(const std::filesystem::path& path) {
-  std::string error;
-  const auto file = platform::OpenReadFile(path, &error);
-  if (!platform::FileValid(file))
-    Fail("cannot open " + path.string() + ": " + error);
-  try {
-    const auto size = platform::FileSizeBytes(file);
-    if (!size)
-      Fail("cannot size " + path.string());
-    auto reader = SafetensorsReader::ReadHeader(
-        *size, 256U << 20,
-        [file](std::uint64_t offset, void* out, std::size_t bytes) {
-          std::error_code ec;
-          return platform::ReadFullyAt(file, offset, out, bytes, bytes, ec);
-        });
-    platform::CloseFile(file);
-    return reader;
-  } catch (...) {
-    platform::CloseFile(file);
-    throw;
-  }
-}
 
 }  // namespace
 
@@ -81,19 +54,14 @@ RowShards FindRowShards(const std::filesystem::path& source,
       [&](const std::filesystem::path& path) -> const SafetensorsReader& {
     auto it = headers.find(path);
     if (it == headers.end())
-      it = headers.emplace(path, ReadHeader(path)).first;
+      it = headers.emplace(path, ReadSafetensorsHeader(path)).first;
     return it->second;
   };
   const std::string prefix(name);
   if (!index.empty()) {
-    const auto json =
-        json::parse_file(index, 64U << 20, json::ParseMode::kUtf8);
-    const auto* map = json.find("weight_map");
-    if (!map || !map->is_object())
-      Fail(index.string() + " has no weight_map");
-    for (const auto& [tensor, file] : map->members())
-      if (tensor.starts_with(prefix) && file.is_string())
-        where.emplace(tensor, index.parent_path() / file.str());
+    for (const auto& [tensor, file] : ReadSafetensorsIndex(index))
+      if (tensor.starts_with(prefix))
+        where.emplace(tensor, index.parent_path() / file);
   } else {
     for (const auto& [tensor, entry] : header(single).header.members())
       if (tensor.starts_with(prefix))

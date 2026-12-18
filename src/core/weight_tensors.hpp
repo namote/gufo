@@ -66,6 +66,11 @@ struct ShardPolicy {
   std::uint64_t header_limit{UINT64_MAX};
 };
 
+/// The dtype a safetensors header names; kUnknown for any other name.
+DType ParseDType(std::string_view name, ShardPolicy policy = {});
+/// The safetensors name of `dtype`.
+std::string_view DTypeName(DType dtype) noexcept;
+
 struct MappedWeights {
   std::unique_ptr<TensorStore> store = std::make_unique<TensorStore>();
   std::vector<std::shared_ptr<platform::ReadOnlyMappedFile>> mappings;

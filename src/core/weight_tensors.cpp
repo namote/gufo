@@ -21,6 +21,8 @@ constexpr std::array<DTypeInfo, 6> kDTypes{{{"F32", "f32", 4},
                                             {"I32", "i32", 4},
                                             {"U8", "u8", 1}}};
 
+}  // namespace
+
 DType ParseDType(std::string_view name, ShardPolicy policy) {
   for (std::size_t i = 0; i < kDTypes.size(); ++i) {
     auto dtype = static_cast<DType>(i);
@@ -33,7 +35,10 @@ DType ParseDType(std::string_view name, ShardPolicy policy) {
   return DType::kUnknown;
 }
 
-}  // namespace
+std::string_view DTypeName(DType dtype) noexcept {
+  const auto i = static_cast<std::size_t>(dtype);
+  return i < kDTypes.size() ? kDTypes[i].name : "unknown";
+}
 
 std::size_t DTypeSize(DType dtype) noexcept {
   const auto i = static_cast<std::size_t>(dtype);

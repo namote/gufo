@@ -12,8 +12,11 @@ bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
 inline constexpr TextModelFactory entry{
     .storage = {"qwen35", "Qwen3.8-27B", "FP16", true, true, true, false, false,
                 cli::KvCacheType::kKvarnK4V2, true, true, true},
-    .native_type = "qwen3_5_text",
-    .open_native = models::qwen::OpenNativeMetadata,
+    .native = {"config.json",
+               [](const json::Value& config) {
+                 return cli::HfTextModelType(config) == "qwen3_5_text";
+               },
+               models::qwen::OpenNativeMetadata},
     .options = {},
     .load_cpu = OpenCpu,
 #if defined(ENGINE_ENABLE_HIP)

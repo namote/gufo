@@ -15,6 +15,7 @@
 #include "src/core/platform/mapped_file.hpp"
 #include "src/core/quant/exl3/checkpoint.hpp"
 #include "src/core/quant/exl3/layout.hpp"
+#include "src/core/weights/safetensors_index.hpp"
 #include "src/families/decoder/definition.hpp"
 #include "src/families/qwen/vision/config.hpp"
 
@@ -129,18 +130,9 @@ NativePackMetadata::NativePackMetadata(
     names.emplace(name);
   const auto index_path = directory / "model.safetensors.index.json";
   const auto index_stamp = Stamp(index_path);
-  const auto index = json::parse(Read(index_path));
-  const auto& weight_map = config::Member(index, "weight_map");
-  if (!weight_map.is_object() || weight_map.size() == 0)
-    throw std::runtime_error("empty native weight index");
-  for (const auto& [key, value] : weight_map.members()) {
-    const auto& name = value.str();
-    if (name.empty() || name.find('/') != std::string::npos ||
-        name.find("..") != std::string::npos ||
-        std::filesystem::path(name).is_absolute())
-      throw std::runtime_error("invalid native shard name");
-    names.insert(name);
-  }
+  for (const auto& [tensor, file] :
+       core::weights::ReadSafetensorsIndex(index_path))
+    names.insert(file);
   for (const auto name : optional_files)
     if (std::filesystem::is_regular_file(directory / name))
       names.emplace(name);

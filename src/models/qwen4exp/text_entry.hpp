@@ -19,8 +19,11 @@ inline constexpr TextModelOption kOptions[]{
 inline constexpr TextModelFactory entry{
     .storage = {"qwen4exp", "Qwen3.8-Flash-Next", "FP16", true, false, true,
                 true, true, cli::KvCacheType::kFp16, true, true, false},
-    .native_type = "qwen4_exp_text",
-    .open_native = models::qwen4exp::OpenArtifactMetadata,
+    .native = {"config.json",
+               [](const json::Value& config) {
+                 return cli::HfTextModelType(config) == "qwen4_exp_text";
+               },
+               models::qwen4exp::OpenArtifactMetadata},
     .options = kOptions,
 #if defined(ENGINE_ENABLE_HIP)
     .load = Open,

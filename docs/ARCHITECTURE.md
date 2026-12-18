@@ -98,7 +98,10 @@ A model package contains its definition and the code that binds it:
    The model declares its extensions and layer topology constraints.
 2. **Weight map**: logical fields, tensor names, dimensions and kernel roles.
    The GGUF and safetensors readers own the storage. Shared binders validate
-   names, axes and encoded extents. `core/weights` selects the resident
+   names, axes and encoded extents, and check that a weight map claims
+   every tensor of an indexed checkpoint. A lineage's checkpoint layout
+   (the Mistral-native params.json, consolidated shards and tekken.json)
+   is read by its family. `core/weights` selects the resident
    format by role. `core/hip` places rows, packed EXL3 descriptors and mapped
    regions and accounts for their allocation in bytes. Target and draft
    models supply their maps and any checkpoint-specific transformations.
@@ -422,6 +425,10 @@ this lands.
   with direct references to the factories to retain them when linking static
   archives. Shared callers use the registry, including for a model-supplied
   tool dialect or video manifest.
+- A checkpoint directory is opened by the one entry whose `NativeArtifact`
+  recognises it: the entry names a manifest file (config.json, params.json)
+  and a shape rule over its content. The runtime parses each manifest once
+  and never compares architecture strings itself.
 - Serving loads through `Load(ModelSpec)`: a path, the common options and a
   map of model options, which the CLI forwards without interpreting. The
   registry finds the entry; the entry validates its own options.
