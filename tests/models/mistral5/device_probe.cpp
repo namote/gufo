@@ -41,7 +41,10 @@ namespace {
             << "\nusage: mistral5_device_probe --model DIR (--tokens 1,2,3 | "
                "--tokens-file F) [--rows N] [--decode-from P] [--prompt-len "
                "P] [--top N] [--dump-logits F] [--dump-hidden F] [--context "
-               "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F]\n";
+               "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F] "
+               "[--last-logits]\n"
+               "--last-logits: a pass returns only its last row's logits (the "
+               "serving shape); NLL then covers pass-final rows only\n";
   std::exit(2);
 }
 
@@ -62,7 +65,7 @@ std::uint32_t Count(const std::string& text) {
 
 int main(int argc, char** argv) {
   std::string model, logits_path, hidden_path, mtp_path;
-  bool mtp = false;
+  bool mtp = false, last_logits = false;
   std::vector<std::int32_t> tokens;
   std::size_t prompt_len = 1, top = 5;
   std::uint32_t rows = 1, decode_from = 0;
@@ -99,6 +102,8 @@ int main(int argc, char** argv) {
       hidden_path = value();
     } else if (arg == "--context") {
       options.context = Count(value());
+    } else if (arg == "--last-logits") {
+      last_logits = true;
     } else if (arg == "--mtp") {
       mtp = true;
     } else if (arg == "--dump-mtp-logits") {
@@ -125,7 +130,7 @@ int main(int argc, char** argv) {
     if (!options.context)
       options.context = static_cast<std::uint32_t>(tokens.size());
     options.chunk_rows = rows;
-    options.all_row_logits = true;
+    options.all_row_logits = !last_logits;
     if (mtp) {
       // One draft: the MTP module and its cache; a verification pass of two
       // rows must fit the chunk.
@@ -138,6 +143,8 @@ int main(int argc, char** argv) {
     if (hipStreamCreate(&stream) != hipSuccess)
       throw std::runtime_error("cannot create a stream");
     rt::Session session(loaded, stream);
+    std::printf("chunk rows %u, session device bytes %zu\n",
+                rt::ChunkRowsOf(*loaded), rt::Session::DeviceBytes(*loaded));
     std::ofstream logits_out, hidden_out, mtp_out;
     if (!mtp_path.empty())
       mtp_out.open(mtp_path, std::ios::binary);
@@ -153,12 +160,14 @@ int main(int argc, char** argv) {
       const std::size_t n =
           first < decode_from ? std::min<std::size_t>(rows, decode_from - first)
                               : 1;
-      logits.resize(n * config.vocab);
+      const std::size_t out_rows = last_logits ? 1 : n;
+      logits.resize(out_rows * config.vocab);
       hidden.resize(n * config.hidden);
       const auto start = std::chrono::steady_clock::now();
-      session.Forward(
-          std::span(tokens).subspan(first, n),
-          {.all_rows = true, .logits = logits.data(), .hidden = hidden.data()});
+      session.Forward(std::span(tokens).subspan(first, n),
+                      {.all_rows = !last_logits,
+                       .logits = logits.data(),
+                       .hidden = last_logits ? nullptr : hidden.data()});
       const std::chrono::duration<double> took =
           std::chrono::steady_clock::now() - start;
       // Depth 1 of the pass's last row, as the reference's MtpStep.
@@ -168,13 +177,15 @@ int main(int argc, char** argv) {
         session.Draft(tokens[last + 1], mtp_logits);
         Dump(mtp_out, mtp_logits);
       }
-      for (std::size_t r = 0; r < n; ++r) {
+      for (std::size_t r = n - out_rows; r < n; ++r) {
         const std::size_t i = first + r;
-        const std::vector<float> row(logits.begin() + r * config.vocab,
-                                     logits.begin() + (r + 1) * config.vocab);
+        const std::size_t o = r - (n - out_rows);
+        const std::vector<float> row(logits.begin() + o * config.vocab,
+                                     logits.begin() + (o + 1) * config.vocab);
         Dump(logits_out, row);
-        Dump(hidden_out,
-             std::span(hidden).subspan(r * config.hidden, config.hidden));
+        if (!last_logits)
+          Dump(hidden_out,
+               std::span(hidden).subspan(r * config.hidden, config.hidden));
         std::vector<std::int32_t> order(row.size());
         std::iota(order.begin(), order.end(), 0);
         const auto k = std::min(top, order.size());

@@ -30,6 +30,52 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 Nano prefill (2026-12-19)
+
+Device probe `mistral5_device_probe --tokens-file long8192.txt --rows R
+--prompt-len 1 --top 1 --context 16384` (pinned rocm 10.1 container), tok/s
+= tokens over the sum of pass times; quality: probe NLL on long8192
+(0.362716 at HEAD 6b920aaa0) and logits against `ref_logits.bin`.
+Baseline HEAD 6b920aaa0: 714 / 654 / 640 tok/s at 2k / 8k / 16k with
+512-row passes, 1065 / 1002 / 972 with 2048-row passes. Serialized trace,
+8k at 2048 rows, 4 passes: RoutedF16Product 3016 ms (224 calls, ~13.5 ms
+each; the 512 experts x 28 layers read per pass are ~48 GB, ~0.2 s at 240
+GB/s).
+
+- **MXFP4 prefill tiles fetch a whole 256-value row unit (kept).**
+  `Weights<kMXFP4>` in `moe/half.hip` fetched one K32 block per step: 8
+  code bytes and one scale byte a lane, so a wave touched 16 rows x 16
+  bytes per step and each 128-byte line came back over eight steps.
+  It now fetches the eight blocks of a row unit (Mxfp4RowShape: 8 x 8
+  code bytes and one 8-byte scale run a lane; the column's two lanes
+  cover 128 contiguous bytes). Arithmetic and order unchanged (bits equal).
+  Standalone `tools/bench/mxfp4_prefill_bench.hip` (512 experts, top-10,
+  uniform routing, production BuildBuckets, up 768 -> 4096 with clamped
+  squared ReLU, down 4096 -> 768, us per launch / GB/s over the bucket
+  weight bytes):
+  | blocks per fetch | 2048 rows up | 2048 rows down | 512 rows up | 512 rows down |
+  | --- | --- | --- | --- | --- |
+  | 1 (before) | 11074 / 85 | 20076 / 46 | 10319 / 87 | 18310 / 48 |
+  | 4 | 6057 / 156 | 7727 / 121 | 4741 / 190 | 5175 / 171 |
+  | 8 (kept) | 5909 / 160 | 6476 / 144 | 4430 / 203 | 4489 / 197 |
+  Sixteen blocks (K % 512) ran down 6093 us but cannot take K = 768.
+  Loading the scale run before the codes: same times (5920 / 6486). Tile
+  height 64 instead of HalfTileRows' 48 (shared with Qwen GGUF): 512
+  instead of 555 buckets, up 5797, down 6466 us (uniform); skewed routing
+  (Zipf 0.5 / 1.0) 6126 / 6742 and 6754 / 7404 against 6306 / 6886 and
+  6907 / 7280: within ~2 %, not changed. Model, 8k: 1002 -> 1239 tok/s at
+  2048 rows (1239.4 / 1239.3), four blocks 1208 / 1213; 512 rows (four
+  blocks) 654 -> 1037. NLL 0.362716 unchanged. The probe's new
+  `--last-logits` (a pass returns only its last row's logits, the serving
+  shape; the all-row head and its 2 GB host copy per pass drop out): 1368
+  tok/s at 8k / 2048 rows. `latent_moe_ops_test` (MXFP4 half tiles at
+  768 -> 4096 -> 768 and ragged) passes; it crashed on HEAD too, in its
+  own ragged fixture (10 experts per token drawn from 5 live ones read
+  past the pick list), fixed to 12 experts, 10 live. Remaining ceiling: the
+  2048-row up/down are WMMA-bound near 3.5 ms each (3 live panels x 2
+  WMMA per K32 step per wave) and bandwidth-bound near 3.6 ms, so ~4.5 ms
+  each is the realistic floor against 5.9 / 6.5 ms now.
+
 ## Mistral 5 Nano single-session decode (2026-12-19)
 
 Device probe `mistral5_device_probe --rows 1 --prompt-len 1 --context 4096`

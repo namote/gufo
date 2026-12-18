@@ -323,6 +323,8 @@ Bank MakeBank(unsigned experts, unsigned rows, unsigned cols, bool low_even,
 // stay empty.
 std::vector<int> MakeIds(unsigned tokens, unsigned used, unsigned live,
                          std::mt19937& rng) {
+  // A token routes to `used` distinct experts among the `live` ones.
+  Require(used <= live, "MakeIds needs at least `used` live experts");
   std::vector<int> ids(std::size_t(tokens) * used);
   for (unsigned t = 0; t < tokens; ++t) {
     std::vector<int> pick(live);
@@ -535,7 +537,7 @@ void CheckMxfp4Shapes() {
   // NemoChonk's experts (768 -> 4096 -> 768), and ragged up rows (100
   // channels, a partial row group) whose down K is not a 256 run.
   const Shape shapes[]{{"nemochonk", 768, 4096, 32, 20},
-                       {"ragged", 256, 100, 5, 5}};
+                       {"ragged", 256, 100, 12, 10}};
   for (const auto& s : shapes)
     for (const bool low_even : {true, false}) {
       CheckTiles(s, low_even, rng);

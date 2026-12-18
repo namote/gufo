@@ -124,10 +124,17 @@ struct Weights {
 };
 
 // MXFP4 rows: 16 values of a K32 block half are 8 code bytes (element 2j
-// in the low nibble of byte j) and the block's E8M0 scale byte.
+// in the low nibble of byte j) and the block's E8M0 scale byte. A fetch
+// takes the eight blocks of one 256-value row unit (Mxfp4RowShape), so the
+// two lanes of a column read 128 contiguous code bytes and a wave's loads
+// fill whole cache lines. One block per fetch (8 bytes a lane) ran the
+// 2048-row up/down at 85/46 GB/s, four at 156/121, eight at 160/144
+// (tools/bench/mxfp4_prefill_bench.hip, KNOWHOW 2026-12-19).
+inline constexpr unsigned kMxfp4GroupBlocks =
+    kMxfp4RowUnit / quant::kMxfp4Block;
 struct Mxfp4Half {
-  std::uint32_t codes[2];
-  std::uint32_t scale;
+  std::uint32_t codes[kMxfp4GroupBlocks][2];
+  std::uint32_t scales[kMxfp4GroupBlocks / 4];
 };
 
 template<core::GgmlType T>
@@ -145,7 +152,7 @@ __host__ __device__ constexpr std::size_t TileRowBytes(std::size_t k) {
 
 template<>
 struct Weights<core::GgmlType::kMXFP4> {
-  static constexpr unsigned kBlocks = 1;
+  static constexpr unsigned kBlocks = kMxfp4GroupBlocks;
   const void* first;
   const void* second;  // One product: MXFP4 experts have no paired gate.
   unsigned k;
@@ -162,26 +169,35 @@ struct Weights<core::GgmlType::kMXFP4> {
         sizeof(scale));
     return scale;
   }
-  __device__ Mxfp4Half Fetch(const void* row, unsigned b, unsigned h) const {
+  __device__ Mxfp4Half Fetch(const void* row, unsigned group,
+                             unsigned h) const {
+    constexpr unsigned n = kMxfp4GroupBlocks;
     const auto* bytes = static_cast<const std::uint8_t*>(row);
+    const unsigned b = group * n;
     Mxfp4Half raw;
-    __builtin_memcpy(raw.codes, __builtin_assume_aligned(bytes + b * 16 + h * 8, 8),
-                     sizeof(raw.codes));
-    raw.scale = bytes[k / 2 + b];
+    // Rows of whole units keep a group's scale run 8-byte aligned.
+    __builtin_memcpy(raw.scales, __builtin_assume_aligned(bytes + k / 2 + b, 8),
+                     sizeof(raw.scales));
+#pragma unroll
+    for (unsigned j = 0; j < n; ++j)
+      __builtin_memcpy(raw.codes[j],
+                       __builtin_assume_aligned(bytes + (b + j) * 16 + h * 8, 8),
+                       sizeof(raw.codes[j]));
     return raw;
   }
-  __device__ HalfFragment Decode(const Mxfp4Half& raw, unsigned,
+  __device__ HalfFragment Decode(const Mxfp4Half& raw, unsigned block,
                                  unsigned) const {
     using Words = std::uint32_t __attribute__((ext_vector_type(8)));
     Words words;
     std::uint32_t pairs[8];
-    E2m1Halves(raw.codes[0], pairs);
-    E2m1Halves(raw.codes[1], pairs + 4);
+    E2m1Halves(raw.codes[block][0], pairs);
+    E2m1Halves(raw.codes[block][1], pairs + 4);
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i)
       words[i] = pairs[i];
-    const auto scale =
-        __builtin_bit_cast(_Float16, std::uint16_t(E8m0Half(raw.scale)));
+    const auto scale = __builtin_bit_cast(
+        _Float16, std::uint16_t(E8m0Half(
+                      raw.scales[block / 4] >> (block % 4 * 8) & 255)));
     return __builtin_bit_cast(HalfFragment, words) * scale;
   }
 };
