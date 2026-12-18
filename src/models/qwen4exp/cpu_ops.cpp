@@ -69,40 +69,6 @@ void MatVec(const TensorRef& t, std::uint64_t e, std::span<const float> x,
   }
 }
 
-void RmsNorm(std::span<float> x, const float* w, float eps) {
-  double ss = 0.0;
-  for (float v : x) {
-    ss += static_cast<double>(v) * v;
-  }
-  const float scale =
-      1.0F /
-      std::sqrt(static_cast<float>(ss / static_cast<double>(x.size())) + eps);
-  for (std::size_t i = 0; i < x.size(); ++i) {
-    x[i] = x[i] * scale * (w != nullptr ? w[i] : 1.0F);
-  }
-}
-
-void L2Norm(std::span<float> x, float eps) {
-  double ss = 0.0;
-  for (float v : x) {
-    ss += static_cast<double>(v) * v;
-  }
-  const float scale = 1.0F / std::sqrt(static_cast<float>(ss) + eps);
-  for (float& v : x) {
-    v *= scale;
-  }
-}
-
-float Sigmoid(float x) noexcept {
-  return 1.0F / (1.0F + std::exp(-x));
-}
-float Silu(float x) noexcept {
-  return x * Sigmoid(x);
-}
-float Softplus(float x) noexcept {
-  return x > 20.0F ? x : std::log1p(std::exp(x));
-}
-
 void Rope(float* x, std::uint32_t heads, std::uint32_t head_dim,
           std::uint32_t rotary_dim, std::uint32_t pos, float theta,
           const YarnRope& yarn) {

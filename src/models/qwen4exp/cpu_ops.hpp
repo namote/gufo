@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 
+#include "src/core/cpu_ops.hpp"
 #include "src/models/qwen4exp/rope_scaling.hpp"
 #include "src/models/qwen4exp/weights.hpp"
 
@@ -24,14 +25,11 @@ void MatVec(const TensorRef& t, std::uint64_t e, std::span<const float> x,
 float DotRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
              std::span<const float> x);
 
-/// RMSNorm over `x` in place with gamma `w` (nullptr keeps the raw scale).
-void RmsNorm(std::span<float> x, const float* w, float eps);
-/// x / sqrt(sum x^2 + eps), the DeltaNet query/key normalization.
-void L2Norm(std::span<float> x, float eps);
-
-[[nodiscard]] float Sigmoid(float x) noexcept;
-[[nodiscard]] float Silu(float x) noexcept;
-[[nodiscard]] float Softplus(float x) noexcept;
+using core::cpu::L2Norm;
+using core::cpu::RmsNorm;
+using core::cpu::Sigmoid;
+using core::cpu::Silu;
+using core::cpu::Softplus;
 
 /// NEOX-style partial rotary embedding on the first `rotary_dim` elements of
 /// each `head_dim` head: pair (i, i + rotary_dim/2) rotates by pos * theta_i.

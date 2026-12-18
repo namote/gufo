@@ -7,3 +7,13 @@ add_library(gufo_mistral5 STATIC
   weight_map.cpp)
 target_include_directories(gufo_mistral5 PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_mistral5 PUBLIC gufo_core)
+
+# The F32 CPU reference (accuracy oracle) is built only by the validation
+# targets that link it. It decodes every weight row on the fly, so it keeps
+# -O2 in every configuration.
+add_library(gufo_mistral5_reference STATIC EXCLUDE_FROM_ALL
+  reference_ops.cpp reference.cpp)
+target_link_libraries(gufo_mistral5_reference PUBLIC
+  gufo_mistral5 Threads::Threads)
+set_source_files_properties(reference_ops.cpp reference.cpp
+  PROPERTIES COMPILE_OPTIONS "-O2")

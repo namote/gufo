@@ -22,7 +22,7 @@ void Check(bool ok, const std::string& what) {
   }
 }
 
-gufo::json::Value Fixture() {
+[[maybe_unused]] gufo::json::Value Fixture() {
   return gufo::json::parse_file(MISTRAL5_PARAMS_FIXTURE, 1U << 20,
                                 gufo::json::ParseMode::kUtf8);
 }
