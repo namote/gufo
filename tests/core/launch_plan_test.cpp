@@ -581,7 +581,41 @@ void CheckTermOperands() {
 }
 }  // namespace
 
+// The latent MoE shape: experts read only the shortcut, the shared expert
+// the mix, and the up projection both.
+void CheckSplitReady() {
+  const Buffer sc{"shortcut"}, mix{"mix"}, logits{"router"}, latent{"latent"},
+      sum{"latent_sum"}, shared{"shared"}, out{"out"}, tmp{"scratch"};
+  const std::vector<Launch> plan{
+      {"router", {}, {sc}, {logits}},
+      {"shared", {}, {mix}, {shared}},
+      {"down", {}, {sc, logits}, {latent}},
+      {"norm", {}, {latent}, {sum}},
+      {"up", {}, {sum, shared}, {out}},
+      // Reads a ready buffer, but a launch left behind wrote it.
+      {"late", {}, {out}, {tmp}},
+      // Would overwrite what a launch left behind reads.
+      {"clobber", {}, {sc}, {mix}},
+      {"tail", {}, {sc}, {tmp}}};
+  const auto [early, rest] = SplitReady<Launch>(plan, std::vector<Buffer>{sc});
+  const auto names = [](const std::vector<Launch>& ops) {
+    std::string s;
+    for (const auto& op : ops)
+      s += std::string(op.kernel) + ' ';
+    return s;
+  };
+  if (names(early) != "router down norm " ||
+      names(rest) != "shared up late clobber tail ")
+    throw std::runtime_error("SplitReady: " + names(early) + "| " +
+                             names(rest));
+  auto side = plan;
+  side[0].lane = Lane::kSide;
+  if (!SplitReady<Launch>(side, std::vector<Buffer>{sc}).first.empty())
+    throw std::runtime_error("SplitReady takes no side launch or its users");
+}
+
 int main() {
+  CheckSplitReady();
   CheckRoundedDenseBlock();
   CheckVisionBlock();
   CheckBatchRows();

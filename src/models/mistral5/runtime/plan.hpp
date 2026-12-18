@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/core/text/launch_plan.hpp"
@@ -50,12 +51,25 @@ struct PassClass {
 
 /// The pass: embed the tokens into the wide streams, every trunk visit,
 /// then the readout (final norm) and the F32 output head.
-LaunchList ForwardList(const Config& config);
+/// `routed_beside_mixer`: an expert block reads its shortcut row in the
+/// trunk ("shortcut") and runs its MoE program's routed part (SplitRouted)
+/// on the side lane ("routed") beside the mixer, forked after the mixer's
+/// read ("mixer read"); its mixer visit is then MixerRestList, and its
+/// feed-forward visit splits into "feed forward" (FeedSharedList) and,
+/// joined, "feed finish" (FeedFinishList).
+LaunchList ForwardList(const Config& config, bool routed_beside_mixer);
 /// A mixer visit: its connection's read and norm, for an expert block also
 /// the shortcut read of the streams before the mixer, the mixer, the write.
 LaunchList MixerVisitList(bool shortcut);
+/// A mixer visit after its read: the mixer and the write.
+LaunchList MixerRestList();
 /// A feed-forward visit: read and norm, the block, the write.
 LaunchList FeedVisitList(bool shortcut);
+/// An expert block's feed-forward visit beside its routed part: read and
+/// norm, the MoE program's shared part; then, after the join, its finish
+/// and the write.
+LaunchList FeedSharedList();
+LaunchList FeedFinishList();
 
 /// A pass's class: prompt chunks of more than one row take the matrix
 /// routes; decode rows and verification rows (anchor and drafts, whose
@@ -150,6 +164,15 @@ Program GdpProgram(const Config& config, PassClass pass,
 families::decoder::MoeFeatures MoeFeaturesOf();
 unsigned MoeKey(PassClass pass);
 Program MoeProgram(PassClass pass, const KernelTable& kernels);
+/// A MoE program in three parts: `routed`, the launches that read only the
+/// shortcut rows (router, selection, latent down projection, routed
+/// experts, their weighted sum and norm: core::plan::SplitReady); `shared`,
+/// the rest up to the first launch reading a routed write (shared expert);
+/// `finish`, the remainder (latent up projection).
+struct RoutedMoe {
+  Program routed, shared, finish;
+};
+RoutedMoe SplitRouted(const Program& moe);
 
 // ------------------------------------------------------------ dense FFN
 

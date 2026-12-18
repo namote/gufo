@@ -63,11 +63,48 @@ bool Has(const std::vector<std::string>& names, std::string_view n) {
   return std::ranges::find(names, n) != names.end();
 }
 
+void TrunkOrder(const m5::Config& c, bool beside);
+
 void Trunk(const m5::Config& c) {
-  auto forward = rt::ForwardList(c);
+  for (bool beside : {false, true})
+    TrunkOrder(c, beside);
+  for (bool shortcut : {false, true}) {
+    gufo::core::plan::BuildPlan(rt::MixerVisitList(shortcut),
+                                Table(rt::VisitKernels()));
+    gufo::core::plan::BuildPlan(rt::FeedVisitList(shortcut),
+                                Table(rt::VisitKernels()));
+  }
+  // The routed part reads only the shortcut; the shared expert and the
+  // latent up projection stay with the feed-forward visit.
+  const auto moe = rt::MoeProgram({false, false}, Table(rt::MoeKernels()));
+  const auto split = rt::SplitRouted(moe);
+  const auto early = Names(split.routed), shared = Names(split.shared),
+             finish = Names(split.finish);
+  Require(Has(early, "router") && Has(early, "ungated_down") &&
+              Has(early, "latent_norm") && !Has(early, "shared_up") &&
+              Has(shared, "shared_up") && Has(shared, "shared_down") &&
+              finish == std::vector<std::string>{"latent_up"} &&
+              early.size() + shared.size() + finish.size() == moe.size(),
+          "the routed MoE part runs from the shortcut alone, the shared "
+          "expert before the join, the latent up projection after it");
+  gufo::core::plan::BuildPlan(rt::MixerRestList(), Table(rt::VisitKernels()));
+  gufo::core::plan::BuildPlan(rt::FeedSharedList(), Table(rt::VisitKernels()));
+  gufo::core::plan::BuildPlan(rt::FeedFinishList(), Table(rt::VisitKernels()));
+}
+
+void TrunkOrder(const m5::Config& c, bool beside) {
+  auto forward = rt::ForwardList(c, beside);
+  // BuildPlan validates the side lane: forked after the shortcut read,
+  // joined before the feed-forward visit, no conflicting slots.
   const auto program = gufo::core::plan::BuildPlan(std::move(forward),
                                                    Table(rt::ForwardKernels()));
   const auto names = Names(program);
+  const auto experts = std::ranges::count_if(c.blocks, [](const auto& b) {
+    return b.kind.feed == gufo::families::decoder::FeedForward::Experts;
+  });
+  Require(std::ranges::count(names, "routed") == (beside ? experts : 0) &&
+              std::ranges::count(names, "shortcut") == (beside ? experts : 0),
+          "expert blocks run their routed part beside the mixer");
   Require(names.front() == "embed" && names.back() == "head",
           "the pass embeds first and ends in the head");
   std::size_t feeds = 0, mixers = 0;
@@ -81,12 +118,6 @@ void Trunk(const m5::Config& c) {
   Require(
       mixers == c.blocks.size() && feeds == static_cast<std::size_t>(with_feed),
       "one mixer visit per block, a feed-forward visit per FFN block");
-  for (bool shortcut : {false, true}) {
-    gufo::core::plan::BuildPlan(rt::MixerVisitList(shortcut),
-                                Table(rt::VisitKernels()));
-    gufo::core::plan::BuildPlan(rt::FeedVisitList(shortcut),
-                                Table(rt::VisitKernels()));
-  }
 }
 
 void Attention(const m5::Config& c) {

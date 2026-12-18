@@ -53,6 +53,40 @@ Normalize 1.5 ms (131 launches); Prefetch 1.2 ms; ~950 launches/token.
   K <= 1024, else 2) stays. Model: 30.87 -> 29.91 ms/token (-3.1 %), NLL
   1.044248 unchanged (bit-identical arithmetic), mean KL 0.00089, top-1
   89/89. MXFP4 routed GEMV is only used by Mistral 5.
+- **Routed experts beside the mixer (kept).** The latent MoE's routed part
+  (router, top-k, latent down, route tiles, MXFP4 up/down, weighted sum,
+  latent norm) reads only the shortcut row of the streams, taken before the
+  mixer writes them. Decode and verification passes now run it on a side
+  stream beside the mixer: trunk rewrite in `ForwardList` ("mixer read",
+  "shortcut", "routed" on Lane::kSide, the mixer, "feed forward" = read +
+  shared expert, "feed finish" = join + latent up + write), the MoE program
+  split by the shared `core::plan::SplitReady` (`SplitRouted`, checked with
+  ValidateLanes), its own packed-row scratch. Prompt chunks keep the
+  single-stream order. Bits unchanged (logits equal at one row; 16-row
+  passes equal; MTP greedy == AR test ok).
+  29.91 -> 27.83 ms/token (-7.0 %; three runs 27.83 / 27.82 / 27.84).
+  Variants: join before the whole feed-forward visit 28.28; fork before
+  the mixer's own read (norm) 28.16-28.21; fork after it 27.80-27.83 (the
+  kept form). Where the time goes: the mixers' latency-bound kernels
+  (GDP conv/prep/gates, norms, launch gaps; ~5 ms of a 28 ms token outside
+  the two big GEMVs) now share the GPU with the routed GEMVs.
+- **Decode weight prefetch (kept).** Prefetch off (Prefetch() returning at
+  once): 29.85 -> 30.17 ms/token (three runs each, 30.13 / 30.19 / 30.19),
+  so the side-stream prefetch of the GDP/attention output matrices saves
+  ~0.3 ms although its serialized trace shows 1.2 ms of its own.
+- **Wide residual read: gather the stream mix before the norm (rejected).**
+  The read (`LaunchWideRead`, norm::Normalize over WideMix, 3 streams x
+  3072, one row) issued each stream load inside a run-time loop per element.
+  A `Gather` that loads all elements of up to four streams before the FMAs
+  (same FMA order, bits equal) took the standalone read from 7.8 to 4.9 us
+  (back to back; one plain 3072 norm 3.3 us) and the serialized model trace
+  from ~13.6 to ~11.8 us per read, but the unserialized probe did not move:
+  29.91 / 29.85 (one stream per step) / 29.92 (four) ms/token against 29.91.
+  Not kept: no net gain.
+- **Router top-k and route tiles in one launch (rejected).** The plan's
+  `topk_tiles` (RouterTopKTiles, TilesReady when rows * 10 <= 256) replaced
+  RouterTopK + BuildTiles (10.0 + 5.8 us serialized): 29.94 ms/token against
+  29.91, bits equal. Not kept.
 
 ## Chunked GDN/GDP prefill, not yet measured (2026-12-18)
 

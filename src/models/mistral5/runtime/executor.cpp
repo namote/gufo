@@ -459,7 +459,8 @@ struct Session::Impl {
   // pass scratch
   float *streams{}, *mixed{}, *shortcut{}, *mix{}, *block_out{}, *ffn_out{},
       *hidden{}, *logits{};
-  void *q8_rows{}, *q8_tiled{};
+  /// q8_side: the side lane's packed projection rows.
+  void *q8_rows{}, *q8_tiled{}, *q8_side{};
   float *qkv{}, *z{}, *ab{}, *conv_scratch{}, *qn{}, *kn{}, *raw{}, *gdn_out{};
   float *q{}, *k{}, *v{}, *ctx{}, *ik{}, *xn{}, *iq{}, *iw{}, *scores{};
   std::uint32_t* mask{};
@@ -475,9 +476,14 @@ struct Session::Impl {
   unsigned bucket_capacity{};
 
   // programs
-  Program forward;
+  /// forward[prefill]: decode and verification passes run each expert
+  /// block's routed part (moe_split) beside its mixer, prompt chunks do
+  /// not; mixer_visit[shortcut], feed_visit[shortcut].
+  Program forward[2];
   Program mixer_visit[2], feed_visit[2];
   Program gdp_program[2], attn_program[2][2], moe_program[2], dense_ffn;
+  RoutedMoe moe_split;
+  Program mixer_rest, feed_shared, feed_finish;
   Program projection[2];
   Program mtp_program[2], attn_cache;
 
@@ -496,6 +502,31 @@ struct Session::Impl {
 
   hipStream_t prefetch_stream{};
   hipEvent_t prefetch_ready{};
+  /// The plan's side lane: forks after the main work so far, joins before
+  /// the next main launch that reads its writes.
+  hipStream_t side_stream{};
+  hipEvent_t side_fork{}, side_done{};
+  bool ForkSide() {
+    return hipEventRecord(side_fork, stream) == hipSuccess &&
+           hipStreamWaitEvent(side_stream, side_fork, 0) == hipSuccess;
+  }
+  bool JoinSide() {
+    return hipEventRecord(side_done, side_stream) == hipSuccess &&
+           hipStreamWaitEvent(stream, side_done, 0) == hipSuccess;
+  }
+  /// Launches of its scope go to the side lane with the side's projection
+  /// scratch.
+  struct SideScope {
+    Impl& e;
+    explicit SideScope(Impl& impl) : e(impl) { Swap(); }
+    ~SideScope() { Swap(); }
+    SideScope(const SideScope&) = delete;
+    SideScope& operator=(const SideScope&) = delete;
+    void Swap() {
+      std::swap(e.stream, e.side_stream);
+      std::swap(e.q8_rows, e.q8_side);
+    }
+  };
 
   /// `measure` only sizes the arena (DeviceBytes): no programs, no device
   /// memory.
@@ -616,8 +647,25 @@ struct Session::Impl {
       lookup(e.m.embedding.w.data(), e.d_tokens, e.streams, e.rows, e.c.hidden,
              e.c.residual.streams, e.stream);
     }
+    void mixer_read(const BoundLaunch& op) {
+      const auto& r = e.m.blocks[op.layer];
+      e.Read(r.mixer.table, r.mixer.norm, e.mixed);
+    }
+    void shortcut(const BoundLaunch& op) {
+      const auto& r = e.m.blocks[op.layer];
+      e.Read(r.shortcut_read, r.shortcut_norm, e.shortcut);
+    }
+    bool routed(const BoundLaunch& op) {
+      const SideScope side(e);
+      MoeFrame f{e, e.m.blocks[op.layer]};
+      return core::plan::ExecutePlan(e.moe_split.routed, &f);
+    }
     bool mixer(const BoundLaunch& op) { return e.Visit(op.layer, true); }
     bool feed(const BoundLaunch& op) { return e.Visit(op.layer, false); }
+    bool finish(const BoundLaunch& op) {
+      VisitFrame v{e, e.m.blocks[op.layer], op.layer, false};
+      return core::plan::ExecutePlan(e.feed_finish, &v);
+    }
     void readout() { e.Read(e.m.readout, e.m.final_norm, e.hidden); }
     void head() {
       // Prompt chunks before the last request no logits: no head GEMM.
@@ -646,9 +694,12 @@ struct Session::Impl {
                                                     : e.Attend(r, block);
     }
     bool ffn() {
-      return e.c.blocks[block].kind.feed == FeedForward::Dense ? e.Dense(r)
-                                                               : e.Moe(r);
+      return e.c.blocks[block].kind.feed == FeedForward::Dense
+                 ? e.Dense(r)
+                 : e.Moe(r, e.moe_program[e.pass.prefill]);
     }
+    bool ffn_shared() { return e.Moe(r, e.moe_split.shared); }
+    bool ffn_finish() { return e.Moe(r, e.moe_split.finish); }
     void write() {
       if (is_mixer)
         e.Write(r.mixer, e.block_out);
@@ -661,7 +712,10 @@ struct Session::Impl {
     const bool experts = kind.feed == FeedForward::Experts;
     VisitFrame v{*this, m.blocks[block], block, is_mixer};
     return core::plan::ExecutePlan(
-        is_mixer ? mixer_visit[experts] : feed_visit[experts], &v);
+        is_mixer ? experts && !pass.prefill ? mixer_rest : mixer_visit[experts]
+        : !experts || pass.prefill ? feed_visit[experts]
+                                   : feed_shared,
+        &v);
   }
 
   // ------------------------------------------------------------- GDP
@@ -923,9 +977,9 @@ struct Session::Impl {
                                     e.c.hidden, e.stream);
     }
   };
-  bool Moe(const ResidentBlock& r) {
+  bool Moe(const ResidentBlock& r, const Program& program) {
     MoeFrame f{*this, r};
-    return core::plan::ExecutePlan(moe_program[pass.prefill], &f);
+    return core::plan::ExecutePlan(program, &f);
   }
 
   // -------------------------------------------------------------- MTP
@@ -978,7 +1032,7 @@ struct Session::Impl {
     }
     void ffn_norm() { Norm(e.mtp_res, w.ffn_norm, e.mix); }
     void shortcut_norm() { Norm(e.mtp_x, w.block.shortcut_norm, e.shortcut); }
-    bool ffn() { return e.Moe(w.block); }
+    bool ffn() { return e.Moe(w.block, e.moe_program[e.pass.prefill]); }
     void combine() {
       hip::LaunchBatchedResidualAdd(e.mtp_res, e.ffn_out, e.mtp_hidden, e.rows,
                                     e.c.hidden, e.stream);
@@ -1105,6 +1159,10 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
         "prefetch stream");
   Check(hipEventCreateWithFlags(&prefetch_ready, hipEventDisableTiming),
         "prefetch event");
+  Check(hipStreamCreateWithFlags(&side_stream, hipStreamNonBlocking),
+        "side stream");
+  for (auto* event : {&side_fork, &side_done})
+    Check(hipEventCreateWithFlags(event, hipEventDisableTiming), "side event");
   Build();
   Allocate();
   Reset();
@@ -1115,22 +1173,35 @@ Session::Impl::~Impl() {
     (void)hipEventDestroy(prefetch_ready);
   if (prefetch_stream)
     (void)hipStreamDestroy(prefetch_stream);
+  for (auto event : {side_fork, side_done})
+    if (event)
+      (void)hipEventDestroy(event);
+  if (side_stream)
+    (void)hipStreamDestroy(side_stream);
 }
 
 void Session::Impl::Build() {
   using I = Impl;
-  forward = core::plan::BuildPlan(ForwardList(c),
-                                  {{"embed", FamilyKernel<&Trunk::embed>},
-                                   {"recurrent", FamilyKernel<&Trunk::mixer>},
-                                   {"attention", FamilyKernel<&Trunk::mixer>},
-                                   {"feed forward", FamilyKernel<&Trunk::feed>},
-                                   {"readout", FamilyKernel<&Trunk::readout>},
-                                   {"head", FamilyKernel<&Trunk::head>}});
+  const core::plan::KernelTable trunk{
+      {"embed", FamilyKernel<&Trunk::embed>},
+      {"mixer read", FamilyKernel<&Trunk::mixer_read>},
+      {"shortcut", FamilyKernel<&Trunk::shortcut>},
+      {"routed", FamilyKernel<&Trunk::routed>},
+      {"recurrent", FamilyKernel<&Trunk::mixer>},
+      {"attention", FamilyKernel<&Trunk::mixer>},
+      {"feed forward", FamilyKernel<&Trunk::feed>},
+      {"feed finish", FamilyKernel<&Trunk::finish>},
+      {"readout", FamilyKernel<&Trunk::readout>},
+      {"head", FamilyKernel<&Trunk::head>}};
+  for (bool prefill : {false, true})
+    forward[prefill] = core::plan::BuildPlan(ForwardList(c, !prefill), trunk);
   const core::plan::KernelTable visit{
       {"read", FamilyKernel<&I::VisitFrame::read>},
       {"shortcut", FamilyKernel<&I::VisitFrame::shortcut>},
       {"mixer", FamilyKernel<&I::VisitFrame::mixer>},
       {"ffn", FamilyKernel<&I::VisitFrame::ffn>},
+      {"ffn_shared", FamilyKernel<&I::VisitFrame::ffn_shared>},
+      {"ffn_finish", FamilyKernel<&I::VisitFrame::ffn_finish>},
       {"write", FamilyKernel<&I::VisitFrame::write>}};
   const core::plan::KernelTable gdp_kernels{
       {"qkv", FamilyKernel<&GdpFrame::qkv>},
@@ -1187,10 +1258,15 @@ void Session::Impl::Build() {
     mixer_visit[expert] = core::plan::BuildPlan(MixerVisitList(expert), visit);
     feed_visit[expert] = core::plan::BuildPlan(FeedVisitList(expert), visit);
   }
+  mixer_rest = core::plan::BuildPlan(MixerRestList(), visit);
+  feed_shared = core::plan::BuildPlan(FeedSharedList(), visit);
+  feed_finish = core::plan::BuildPlan(FeedFinishList(), visit);
   for (bool prefill : {false, true}) {
     const PassClass p{prefill, false};
     gdp_program[prefill] = GdpProgram(c, p, gdp_kernels);
     moe_program[prefill] = MoeProgram(p, moe_kernels);
+    if (!prefill)
+      moe_split = SplitRouted(moe_program[prefill]);
     projection[prefill] = decoder::BuildDensePlan(
         decoder::SelectDense(kQ8Projection, DenseKey(p)), projection_kernels);
     for (bool sparse : {false, true})
@@ -1294,6 +1370,8 @@ std::size_t Session::Impl::Allocate(bool allocate) {
     std::max<std::size_t>(m.options.all_row_logits ? R : 1, verify_cap) *
         c.vocab);
   add(q8_rows, hip::ggml::PackedRowsBytes(R, max_k));
+  // The side lane runs decode and verification rows only.
+  add(q8_side, hip::ggml::PackedRowsBytes(std::max(1U, verify_cap), max_k));
   add(q8_tiled, hip::w8a8::Q8TiledBytes(R, max_k));
   f(qkv, R * channels);
   f(z, R * value);
@@ -1424,7 +1502,10 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
                        stream),
         "position upload");
   Trunk t{*this, &out, tokens};
-  Require(core::plan::ExecutePlan(forward, &t), "forward pass");
+  Require(core::plan::ExecutePlan(
+              forward[pass.prefill], &t, [this] { return ForkSide(); },
+              [this] { return JoinSide(); }),
+          "forward pass");
   Check(hipGetLastError(), "forward launch");
   const auto n = out.all_rows ? rows : 1U;
   if (out.logits)

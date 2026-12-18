@@ -1,5 +1,6 @@
 #include "src/models/mistral5/runtime/plan.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "src/families/decoder/blocks.hpp"
@@ -11,18 +12,52 @@ namespace gufo::models::mistral5::runtime {
 namespace decoder = families::decoder;
 using core::plan::Format;
 
-LaunchList ForwardList(const Config& config) {
+LaunchList ForwardList(const Config& config, bool routed_beside_mixer) {
   auto trunk = decoder::TrunkPlan(config.Decoder()).graph;
   const Buffer tokens{"tokens", 0, Format::kI32}, residual{"residual"},
-      hidden{"hidden"}, logits{"logits"};
+      hidden{"hidden"}, logits{"logits"}, shortcut{"shortcut input"};
   LaunchList list;
   list.inputs.push_back(tokens);
   for (const auto& b : trunk.inputs)
     if (b != residual)
       list.inputs.push_back(b);
   list.Add("embed", {tokens}, {residual});
-  for (auto& op : trunk.launches)
+  for (auto& op : trunk.launches) {
+    // The mixer of an expert block publishes the streams' shortcut row;
+    // the experts' routed part reads only that row, so it can run on the
+    // side lane beside the mixer, joined before the feed-forward visit.
+    // It forks after the mixer's own read (a fork before it measured
+    // 28.16 against 27.80 ms per token).
+    const auto published = std::ranges::find(op.writes, shortcut);
+    if (routed_beside_mixer && published != op.writes.end()) {
+      op.writes.erase(published);
+      const Buffer mixed{"mixed"};
+      list.Add("mixer read", {residual}, {mixed}, op.layer);
+      op.reads.push_back(mixed);
+      list.Add("shortcut", {residual}, {shortcut}, op.layer);
+      const Buffer weights{"weights", op.layer, Format::kBytes};
+      list.Add("routed", {weights, shortcut}, {{"routed"}}, op.layer,
+               core::plan::Shape::PassRows(), core::plan::Lane::kSide);
+    }
+    if (routed_beside_mixer &&
+        std::ranges::find(op.reads, shortcut) != op.reads.end()) {
+      // The visit's read and shared expert run before the join; the
+      // latent up projection and the write after it.
+      // One physical buffer serves every block: unindexed slots let the
+      // lane validation see the reuse.
+      const Buffer shared{"shared"};
+      std::erase(op.reads, shortcut);
+      auto finish = op;
+      op.writes = {shared};
+      list.launches.push_back(std::move(op));
+      finish.kernel = "feed finish";
+      finish.reads.insert(finish.reads.end(), {shared, Buffer{"routed"}});
+      finish.join_before = true;
+      list.launches.push_back(std::move(finish));
+      continue;
+    }
     list.launches.push_back(std::move(op));
+  }
   list.Add("readout", {residual}, {hidden});
   list.Add("head", {hidden}, {logits});
   list.outputs = {logits, hidden};
@@ -47,6 +82,14 @@ LaunchList MixerVisitList(bool shortcut) {
   return list;
 }
 
+LaunchList MixerRestList() {
+  const Buffer residual{"residual"}, mixed{"mixed"}, block{"block"};
+  LaunchList list{{residual, mixed}, {residual}, {}};
+  list.Add("mixer", {mixed}, {block});
+  list.Add("write", {residual, block}, {residual});
+  return list;
+}
+
 LaunchList FeedVisitList(bool shortcut) {
   const Buffer residual{"residual"}, mix{"mix"}, sc{"shortcut"},
       result{"ffn result"};
@@ -56,6 +99,23 @@ LaunchList FeedVisitList(bool shortcut) {
   list.Add("read", {residual}, {mix});
   list.Add("ffn", shortcut ? std::vector<Buffer>{mix, sc} : std::vector{mix},
            {result});
+  list.Add("write", {residual, result}, {residual});
+  return list;
+}
+
+LaunchList FeedSharedList() {
+  const Buffer residual{"residual"}, mix{"mix"}, shared{"shared"};
+  LaunchList list{{residual}, {shared}, {}};
+  list.Add("read", {residual}, {mix});
+  list.Add("ffn_shared", {mix}, {shared});
+  return list;
+}
+
+LaunchList FeedFinishList() {
+  const Buffer residual{"residual"}, shared{"shared"}, routed{"routed"},
+      result{"ffn result"};
+  LaunchList list{{residual, shared, routed}, {residual}, {}};
+  list.Add("ffn_finish", {shared, routed}, {result});
   list.Add("write", {residual, result}, {residual});
   return list;
 }
@@ -186,6 +246,38 @@ Program MoeProgram(PassClass pass, const KernelTable& kernels) {
   return decoder::BuildMoePlan(f, decoder::SelectMoe(f, MoeKey(pass)), kernels);
 }
 
+RoutedMoe SplitRouted(const Program& moe) {
+  const Buffer shortcut{"shortcut"};
+  auto [routed, rest] =
+      core::plan::SplitReady<BoundLaunch>(moe, std::span(&shortcut, 1));
+  // The shared part ends at the first launch that reads a routed write.
+  const auto reads_routed = [&](const BoundLaunch& op) {
+    return std::ranges::any_of(op.reads, [&](Buffer b) {
+      return std::ranges::any_of(routed, [&](const BoundLaunch& r) {
+        return std::ranges::find(r.writes, b) != r.writes.end();
+      });
+    });
+  };
+  const auto cut = std::ranges::find_if(rest, reads_routed);
+  RoutedMoe split{std::move(routed), Program(rest.begin(), cut),
+                  Program(cut, rest.end())};
+  // The routed part runs on the side lane until the finish joins it: the
+  // shared part may not touch what the routed part reads or writes.
+  std::vector<core::plan::Launch> lanes;
+  for (const auto* part : {&split.routed, &split.shared, &split.finish})
+    for (const auto& op : *part) {
+      core::plan::Launch l{"", op.shape, op.reads, op.writes, op.layer};
+      l.lane = part == &split.routed ? core::plan::Lane::kSide
+                                     : core::plan::Lane::kMain;
+      l.join_before = part == &split.finish && &op == &part->front();
+      lanes.push_back(std::move(l));
+    }
+  if (split.finish.empty())
+    throw std::logic_error("routed MoE part has no consumer to join");
+  core::plan::ValidateLanes(lanes);
+  return split;
+}
+
 Program DenseFfnProgram(const KernelTable& kernels) {
   const Buffer x{"mix"}, act{"activation"}, out{"ffn result"};
   LaunchList list{{x}, {out}, {}};
@@ -201,10 +293,11 @@ unsigned DenseKey(PassClass pass) {
 }
 
 namespace {
-constexpr std::string_view kForward[]{"embed",        "recurrent", "attention",
-                                      "feed forward", "readout",   "head"};
-constexpr std::string_view kVisit[]{"read", "shortcut", "mixer", "ffn",
-                                    "write"};
+constexpr std::string_view kForward[]{
+    "embed",     "mixer read",   "shortcut",    "routed",  "recurrent",
+    "attention", "feed forward", "feed finish", "readout", "head"};
+constexpr std::string_view kVisit[]{"read",       "shortcut",   "mixer", "ffn",
+                                    "ffn_shared", "ffn_finish", "write"};
 constexpr std::string_view kAttention[]{
     "project_q",     "project_k", "project_v",   "prefetch",   "store_k",
     "store_v",       "index_key", "store_index", "index_norm", "index_query",

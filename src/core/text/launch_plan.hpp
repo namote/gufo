@@ -338,6 +338,49 @@ private:
   std::vector<const Program*> index_;
 };
 
+// Splits a program into the launches computable from `ready` buffers alone
+// (reading only those and the writes of launches already taken) and the
+// rest, both in program order. A launch is taken only if running it ahead
+// of every launch left behind before it changes no access order: it writes
+// nothing they read or write and reads nothing they write. Side-lane, fork
+// and join launches stay behind. The taken launches may run as soon as the
+// ready buffers exist, e.g. on a side lane beside the producer of the other
+// inputs. The split orders the taken launches only against those left
+// behind before them: a lane split must join before any rest launch that
+// reads the taken writes or writes what they read (check with
+// ValidateLanes).
+template<class Op>
+std::pair<std::vector<Op>, std::vector<Op>> SplitReady(
+    std::span<const Op> plan, std::span<const Buffer> ready) {
+  std::map<Slot, bool> available, behind;  // behind: true if written
+  for (Buffer b : ready)
+    available[SlotOf(b)] = true;
+  std::pair<std::vector<Op>, std::vector<Op>> split;
+  for (const Op& op : plan) {
+    bool take = op.lane == Lane::kMain && !op.join_before && !op.fork_before;
+    for (Buffer b : op.reads) {
+      const auto slot = SlotOf(b);
+      const auto it = behind.find(slot);
+      take = take && available.contains(slot) &&
+             (it == behind.end() || !it->second);
+    }
+    for (Buffer b : op.writes)
+      take = take && !behind.contains(SlotOf(b));
+    if (take) {
+      for (Buffer b : op.writes)
+        available[SlotOf(b)] = true;
+      split.first.push_back(op);
+      continue;
+    }
+    for (Buffer b : op.reads)
+      behind.emplace(SlotOf(b), false);
+    for (Buffer b : op.writes)
+      behind[SlotOf(b)] = true;
+    split.second.push_back(op);
+  }
+  return split;
+}
+
 // Fork orders side after main. Join owns backend recovery if ordering fails.
 // A failed launch drains any open side lane before releasing the call frame.
 template<class Fork, class Join>
