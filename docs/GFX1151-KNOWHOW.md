@@ -87,6 +87,19 @@ and raw results: `build/m5/qwen/` (`scripts/`, `out/p1`, `out/p2`,
   (bench 33.68 -> 33.40, served 34.0 -> 33.7): accepted as a small loss
   beside the Mistral 5 bring-up it belongs to; see the trace below.
 
+- **Decode prefetch of the output projection, Qwen (measured).**
+  Experiment binary forcing the prefetch off/on, `gufo bench -p 16 -n 128`,
+  three runs each, tg128 tok/s off / on: q4 AR 58.40 / 58.77, MTP 88.81 /
+  88.97; fng AR 31.04 / 31.21, MTP 41.03 / 40.95; c03 AR 33.51 / 33.03, MTP
+  50.77 / 50.29. The load-time choice (`decode_overlap_`: on for the GGUF
+  packs, off for EXL3) already picks the faster side; kept. Mistral 5 runs
+  the routed experts beside the mixer, where the prefetch cost 0.08 ms a
+  token: it became a plan property (`GdnGeometry::prefetch` and the
+  attention layouts' `prefetch`, read by `AttentionLaunches`, default on), Mistral 5's plan sets it
+  off and its executor's prefetch stream, event and kernel entries are
+  deleted. Mistral 5 decode (probe, 64 tokens, median ms a token) 27.88 ->
+  27.76, output bits equal.
+
 ## MTP draft vocabulary; Mistral 5 Nano draft and verification profile (2026-12-19)
 
 Serving, pinned rocm 10.1 container, `-c 32768 -j 1`, greedy, the prompt

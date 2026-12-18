@@ -26,6 +26,10 @@ struct GdnGeometry {
   bool half_padded{};
   bool plain_alpha{}, fused_alpha{}, tiled{}, q8{}, decode_rotate{};
   bool side{}, prefill_side{};
+  /// Decode passes warm the cache with the output projection ("prefetch")
+  /// while the recurrence runs; a model whose passes keep DRAM busy beside
+  /// the mixer measures it and turns it off.
+  bool prefetch{true};
   unsigned q8_inputs{};  // bit 0: qkv, bit 1: gate
   auto operator<=>(const GdnGeometry&) const = default;
 };
@@ -155,7 +159,7 @@ inline std::vector<core::plan::BoundLaunch> BuildGdnPlan(
           {recipe.q8_inputs & 2 ? quant : mixed}, {z}, g.value, g.hidden);
       break;
   }
-  if (output != GdnOutput::kNone)
+  if (output != GdnOutput::kNone && g.prefetch)
     add("prefetch", {}, {}, g.hidden);
   if (recipe.alpha == GdnAlpha::kMain)
     add("alpha", {mixed}, {ab}, g.alpha_rows, g.hidden);

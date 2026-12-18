@@ -69,6 +69,7 @@ struct AttentionLayout {
       index_project, index_fused, index_ring, qkv_fused, grouped, stacked,
       terms, queries, prepared, packed_gate, wmma, q8, rotated, gathered, gated,
       qk_norm, rotary;
+  bool prefetch{true};
   unsigned q8_inputs, query_class;
   auto operator<=>(const AttentionLayout&) const = default;
 };

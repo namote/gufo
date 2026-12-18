@@ -18,7 +18,6 @@
 #include "src/kernels/rocm/activation/squared_relu.hpp"
 #include "src/kernels/rocm/attention/selected.hpp"
 #include "src/kernels/rocm/descriptor_table.hpp"
-#include "src/kernels/rocm/elementwise/prefetch_ranges.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
@@ -586,8 +585,6 @@ struct Session::Impl {
   std::vector<std::int32_t> last_tokens, mtp_tokens;
   std::uint32_t verifying{};
 
-  hipStream_t prefetch_stream{};
-  hipEvent_t prefetch_ready{};
   /// The plan's side lane: forks after the main work so far, joins before
   /// the next main launch that reads its writes.
   hipStream_t side_stream{};
@@ -695,22 +692,6 @@ struct Session::Impl {
                    std::uint32_t n, hipStream_t on) {
     hip::gemm::ProjectFp32(w.type, w.w.data(), x, out, n, w.rows, w.cols, on);
   }
-  /// Warms the last-level cache with the matrix a decode row reads next,
-  /// on a side stream that waits for the pass so far and is never joined
-  /// (it only reads). Prompt chunks read each weight once per chunk at
-  /// matrix rates and take no prefetch.
-  void Prefetch(const Q8Matrix& next) {
-    if (pass.prefill)
-      return;
-    hip::elementwise::PrefetchRanges r;
-    r.p[0] = next.w.data();
-    r.bytes[0] = next.w.bytes() / 16 * 16;
-    r.n = r.bytes[0] ? 1 : 0;
-    Check(hipEventRecord(prefetch_ready, stream), "prefetch fork");
-    Check(hipStreamWaitEvent(prefetch_stream, prefetch_ready, 0),
-          "prefetch fork");
-    hip::elementwise::LaunchPrefetchRanges(r, 64, prefetch_stream);
-  }
 
   hip::residual::WideStreams Streams() {
     return hip::residual::WideStreams::Packed(
@@ -817,7 +798,6 @@ struct Session::Impl {
     GdpState& s;
     void qkv() { e.Project(r.qkv, e.mixed, e.qkv, e.rows); }
     void gate() { e.Project(r.gate, e.mixed, e.z, e.rows); }
-    void prefetch() { e.Prefetch(r.gdp_out); }
     bool alpha() {
       return hip::recurrent::GdnAlphaBetaRows(
           {r.alpha.w.data(), AlphaType(r.alpha.type), e.mixed, r.alpha.cols,
@@ -878,7 +858,6 @@ struct Session::Impl {
     void project_q() { e.Project(r.wq, e.mixed, e.q, e.rows); }
     void project_k() { e.Project(r.wk, e.mixed, e.k, e.rows); }
     void project_v() { e.Project(r.wv, e.mixed, e.v, e.rows); }
-    void prefetch() { e.Prefetch(r.wo); }
     void store_k() {
       hip::kv::StoreKv(e.k, K(), e.rows, KvRow(), d_start, e.stream);
     }
@@ -1275,10 +1254,6 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
   mask_words = MaskWords(m.options.context);
   if (measure)
     return;
-  Check(hipStreamCreateWithFlags(&prefetch_stream, hipStreamNonBlocking),
-        "prefetch stream");
-  Check(hipEventCreateWithFlags(&prefetch_ready, hipEventDisableTiming),
-        "prefetch event");
   Check(hipStreamCreateWithFlags(&side_stream, hipStreamNonBlocking),
         "side stream");
   for (auto* event : {&side_fork, &side_done})
@@ -1289,10 +1264,6 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
 }
 
 Session::Impl::~Impl() {
-  if (prefetch_ready)
-    (void)hipEventDestroy(prefetch_ready);
-  if (prefetch_stream)
-    (void)hipStreamDestroy(prefetch_stream);
   for (auto event : {side_fork, side_done})
     if (event)
       (void)hipEventDestroy(event);
@@ -1326,7 +1297,6 @@ void Session::Impl::Build() {
   const core::plan::KernelTable gdp_kernels{
       {"qkv", FamilyKernel<&GdpFrame::qkv>},
       {"gate", FamilyKernel<&GdpFrame::gate>},
-      {"prefetch", FamilyKernel<&GdpFrame::prefetch>},
       {"alpha", FamilyKernel<&GdpFrame::alpha>},
       {"recurrence", FamilyKernel<&GdpFrame::recurrence>},
       {"out", FamilyKernel<&GdpFrame::out>}};
@@ -1335,7 +1305,6 @@ void Session::Impl::Build() {
       {"project_q", FamilyKernel<&A::project_q>},
       {"project_k", FamilyKernel<&A::project_k>},
       {"project_v", FamilyKernel<&A::project_v>},
-      {"prefetch", FamilyKernel<&A::prefetch>},
       {"store_k", FamilyKernel<&A::store_k>},
       {"store_v", FamilyKernel<&A::store_v>},
       {"index_key", FamilyKernel<&A::index_key>},

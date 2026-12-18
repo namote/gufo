@@ -143,6 +143,7 @@ AttentionLayout SelectAttention(const Config& c, PassClass pass,
                                 std::uint32_t context) {
   AttentionLayout a;
   a.sparse = pass.sparse;
+  a.prefetch = false;
   const auto& h = c.attention;
   a.wmma = pass.prefill &&
            hip::attention::WmmaPrefillKernel(h.heads, h.kv_heads, h.head_dim) !=
@@ -219,6 +220,8 @@ decoder::GdnGeometry GdpGeometry(const Config& c) {
   geometry.out_rows = c.hidden;
   geometry.input = decoder::GdnInput::kSeparate;
   geometry.conv = true;
+  // No output prefetch (rule in plan.hpp, SelectAttention).
+  geometry.prefetch = false;
   return geometry;
 }
 
@@ -303,12 +306,10 @@ constexpr std::string_view kForward[]{
 constexpr std::string_view kVisit[]{"read",       "shortcut",   "mixer", "ffn",
                                     "ffn_shared", "ffn_finish", "write"};
 constexpr std::string_view kAttention[]{
-    "project_q",  "project_k",   "project_v",     "prefetch",
-    "store_k",    "store_v",     "index_key",     "store_index",
-    "index_norm", "index_query", "index_weights", "select",
-    "wmma_dense", "wmma_sparse", kPerQuery,       "output"};
-constexpr std::string_view kGdp[]{"qkv",   "gate",       "prefetch",
-                                  "alpha", "recurrence", "out"};
+    "project_q", "project_k",   "project_v",   "store_k",     "store_v",
+    "index_key", "store_index", "index_norm",  "index_query", "index_weights",
+    "select",    "wmma_dense",  "wmma_sparse", kPerQuery,     "output"};
+constexpr std::string_view kGdp[]{"qkv", "gate", "alpha", "recurrence", "out"};
 constexpr std::string_view kMoe[]{
     "router",       "topk",          "shared_up",   "shared_down",
     "latent_down",  "route_tiles",   "ungated_up",  "ungated_down",

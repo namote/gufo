@@ -87,7 +87,7 @@ struct AttentionLayout {
   bool gated{}, queries{}, packed_gate{}, prepared{}, qkv_fused{}, qk_norm{},
       rotary{}, kvarn{}, output{true}, sparse{}, staged{}, side{}, ready{},
       stacked{}, grouped{}, terms{}, wmma{}, last{}, gathered{}, q8{},
-      rotated{};
+      rotated{}, prefetch{true};
   unsigned q8_inputs{};
   auto operator<=>(const AttentionLayout&) const = default;
 };
@@ -96,6 +96,12 @@ struct AttentionWidths {
       index_heads{};
 };
 AttentionWidths AttentionWidthsOf(const Config& config);
+/// No pass prefetches the output projection (`prefetch`, also the GDP
+/// geometry's): prompt chunks read each weight at matrix rates, and decode
+/// and verification passes run the routed experts beside the mixer
+/// (ForwardList), which keep DRAM busy through the mixer's latency-bound
+/// kernels; there the prefetch cost 0.08 ms a token (GFX1151-KNOWHOW,
+/// Mistral 5 Nano single-session decode).
 /// Prompt chunks take the causal WMMA tile when its head geometry
 /// (attention::WmmaPrefillKernel) accepts the MQA; sparse ones its masked
 /// form over the indexer's single-token selection while the session's

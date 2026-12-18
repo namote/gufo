@@ -72,7 +72,10 @@ inline std::array<core::plan::Shape, 4> AttentionTileShapes(
 /// norms of Q and K) and `rotary` (rotary Q/K; without it no rope launch
 /// exists). Prepared query rows (`queries`) and the packed gate read
 /// [q | gate] pairs and need `gated`; the fused preparations normalize Q/K
-/// and need `qk_norm`.
+/// and need `qk_norm`. `prefetch`: a dense pass with an output projection
+/// warms the cache with it ("prefetch") while the attention runs; a model
+/// whose passes keep DRAM busy beside the mixer measures it and turns it
+/// off.
 template<class Layout, class Widths, class Selection>
 inline std::vector<core::plan::BoundLaunch> AttentionLaunches(
     const Layout& a, const core::plan::KernelTable& kernels, const Widths& w,
@@ -182,7 +185,7 @@ inline std::vector<core::plan::BoundLaunch> AttentionLaunches(
     else if (a.gated)
       op("unpack", {qg}, {q, gates});
   }
-  if (a.output && !a.sparse)
+  if (a.output && !a.sparse && a.prefetch)
     op("prefetch", {}, {});
   if (!a.prepared && !a.qkv_fused) {
     // Prepared query rows are already normalized and rotated.

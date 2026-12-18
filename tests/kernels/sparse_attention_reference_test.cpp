@@ -193,7 +193,7 @@ struct Layout {
   bool staged{}, kvarn{}, sparse{}, last{}, ready{}, output{true}, side{},
       qkv_fused{}, grouped{}, stacked{}, terms{}, queries{}, prepared{},
       packed_gate{}, wmma{}, q8{}, rotated{}, gathered{}, gated{}, qk_norm{},
-      rotary{};
+      rotary{}, prefetch{true};
   unsigned q8_inputs{};
 };
 struct Widths {
