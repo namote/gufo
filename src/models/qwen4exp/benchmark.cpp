@@ -1,19 +1,13 @@
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <iomanip>
 #include <iostream>
-#include <numeric>
-#include <sstream>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/text/model_load.hpp"
 #include "src/models/qwen4exp/engine.hpp"
-#include "src/testing/compare/logit_comparator.hpp"
 namespace gufo::server::qwen4exp_factory {
 using bench::ComputeStats;
 using bench::MakeTestName;
-using BenchStats = bench::Stats;
 namespace qfn = models::qwen4exp;
 int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
               const TextModelSpec& spec,
@@ -53,9 +47,7 @@ int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
   // distinct PLE rows than varied requests.
   std::vector<std::int32_t> tokens;
   {
-    const auto pattern = model->Tokenize(
-        "The quick brown fox jumps over the lazy dog. "
-        "Strix Halo executes this deterministic benchmark sequence. ");
+    const auto pattern = model->Tokenize(bench::kPattern);
     if (pattern.empty()) {
       std::cerr << "Error: benchmark token pattern is empty\n";
       return 1;
@@ -94,51 +86,13 @@ int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
     }
     const auto reference = sequential->Logits();
     const auto candidate = batched->Logits();
-    const auto comparison = testing::CompareLogits(reference, candidate);
-    const std::size_t rank =
-        1 + std::count_if(candidate.begin(), candidate.end(), [&](float value) {
-          return value > candidate[comparison.reference_argmax];
-        });
-    std::cout << "[Prefill Validation] tokens=" << prefix.size()
-              << " finite=" << comparison.finite
-              << " scalar_winner_rank=" << rank
-              << " rmse=" << comparison.root_mean_square_error
-              << " cosine=" << comparison.cosine_similarity
-              << " max_error=" << comparison.max_abs_diff << '\n';
-    if (!comparison.finite || rank > 3 ||
-        comparison.root_mean_square_error > 1.12F ||
-        comparison.cosine_similarity < 0.979F ||
-        comparison.max_abs_diff > 5.0F) {
+    if (!bench::ValidatePrefill(reference, candidate, prefix.size()))
       return 1;
-    }
   }
 
   const double size_gib = bench::ArtifactSizeGiB(*reader);
   const auto model_name = model->ModelName();
-  std::cout << "| " << std::left << std::setw(32) << "model"
-            << " | " << std::right << std::setw(10) << "size"
-            << " | " << std::left << std::setw(10) << "backend"
-            << " | " << std::right << std::setw(18) << "test"
-            << " | " << std::right << std::setw(21) << "t/s"
-            << " |\n"
-            << "| " << std::string(32, '-') << " | " << std::string(10, '-')
-            << " | " << std::string(10, '-') << " | " << std::string(18, '-')
-            << " | " << std::string(21, '-') << " |\n";
-  std::ostringstream size_text;
-  size_text << std::fixed << std::setprecision(2) << size_gib << " GiB";
-  const auto print_result = [&](std::string_view test_name,
-                                const BenchStats& stats) {
-    std::ostringstream throughput;
-    throughput << std::fixed << std::setprecision(2) << stats.mean << " ± "
-               << stats.stddev;
-    std::cout << "| " << std::left << std::setw(32) << model_name << " | "
-              << std::right << std::setw(10) << size_text.str() << " | "
-              << std::left << std::setw(10) << "ROCm (HIP)"
-              << " | " << std::right << std::setw(18) << test_name << " | "
-              << std::right << std::setw(21) << throughput.str() << " |\n"
-              << std::flush;
-  };
-
+  const bench::Table results(model_name, size_gib, "ROCm (HIP)");
   for (const std::size_t depth : options.n_depths) {
     for (const std::size_t prompt_length : options.n_prompts) {
       if (depth + prompt_length >= required_context) {
@@ -180,8 +134,8 @@ int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
           runs.push_back(static_cast<double>(prompt_length) / seconds);
         }
       }
-      print_result(MakeTestName("pp", prompt_length, depth),
-                   ComputeStats(runs));
+      results.Print(MakeTestName("pp", prompt_length, depth),
+                    ComputeStats(runs));
     }
 
     for (const std::size_t generation_length : options.n_gens) {
@@ -241,8 +195,8 @@ int Benchmark(std::shared_ptr<qfn::Model> model, TextModelReader reader,
                     << '\n';
         }
       }
-      print_result(MakeTestName("tg", generation_length, depth),
-                   ComputeStats(runs));
+      results.Print(MakeTestName("tg", generation_length, depth),
+                    ComputeStats(runs));
     }
   }
   std::cout << '\n';

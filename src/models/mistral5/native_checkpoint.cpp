@@ -48,7 +48,7 @@ core::weights::IndexedTensors NativeCheckpoint::Tensors() const {
 }
 
 std::unique_ptr<core::GgufReader> NativeCheckpoint::Metadata(
-    std::string_view architecture) const {
+    std::string_view architecture, std::uint32_t context) const {
   const auto normal = directory_.lexically_normal();
   const auto name = (normal.has_filename() ? normal.filename()
                                            : normal.parent_path().filename())
@@ -60,6 +60,8 @@ std::unique_ptr<core::GgufReader> NativeCheckpoint::Metadata(
   metadata.emplace_back(
       "general.name",
       V{T::kString, std::string_view(name.empty() ? architecture : name)});
+  metadata.emplace_back(std::string(architecture) + ".context_length",
+                        V{T::kUint32, std::uint64_t{context}});
   return core::GgufReader::FromMetadata(std::move(metadata));
 }
 

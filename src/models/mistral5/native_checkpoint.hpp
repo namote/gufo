@@ -6,6 +6,7 @@
 // shards it names. The package reads its config from params() and matches
 // its weight map against Tensors().
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -47,9 +48,9 @@ public:
   [[nodiscard]] core::weights::IndexedTensors Tensors() const;
 
   /// Metadata naming the registry entry (general.architecture) and the
-  /// checkpoint (general.name, the directory name). No tensors.
+  /// checkpoint (general.name, the directory name) and its native context.
   [[nodiscard]] std::unique_ptr<core::GgufReader> Metadata(
-      std::string_view architecture) const;
+      std::string_view architecture, std::uint32_t context) const;
 
 private:
   std::filesystem::path directory_;

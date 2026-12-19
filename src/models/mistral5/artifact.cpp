@@ -26,7 +26,7 @@ std::unique_ptr<core::GgufReader> OpenArtifactMetadata(
         text += "; " + problems[i];
       throw std::runtime_error(text);
     }
-    return checkpoint.Metadata(kArchitecture);
+    return checkpoint.Metadata(kArchitecture, config.max_positions);
   } catch (const std::exception& e) {
     if (error)
       *error = e.what();

@@ -33,6 +33,10 @@ int main() {
     Check(metadata && metadata->GetMetadataString("general.architecture") ==
                           m5::kArchitecture,
           "artifact opens: " + error);
+    Check(metadata && metadata->GetMetadataUint64(
+                          std::string(m5::kArchitecture) + ".context_length") ==
+                          config.max_positions,
+          "native context reaches the registry");
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << "\n";
     return 1;

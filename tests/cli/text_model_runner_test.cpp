@@ -20,6 +20,7 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/env.hpp"
 #include "src/core/platform/os_info.hpp"
+#include "src/core/text/benchmark.hpp"
 #include "src/core/text/runner_pool.hpp"
 #include "src/families/qwen/control_tokens.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
@@ -89,6 +90,7 @@ public:
   }
 
   bool cancellation_armed{false};
+  std::vector<std::size_t> finished;
 
   [[nodiscard]] std::size_t CheckpointPosition() const override {
     return position;
@@ -1340,9 +1342,44 @@ void TestHostSelectionPreservesNestedRowsAndErrors() {
          "host selection can retry after failure");
 }
 
+void TestLocalBenchmark() {
+  auto stats = std::make_shared<FakeStats>();
+  FakeRunner runner(stats);
+  const gufo::bench::Workload workload{.n_prompts = {5},
+                                       .n_gens = {2},
+                                       .n_depths = {3},
+                                       .repetitions = 2,
+                                       .validate_prefill_tokens = 4,
+                                       .verbose = true};
+  const auto finish = [](TextRunnerState& state) -> std::span<const float> {
+    auto& done = state.As<FakeState>().finished;
+    constexpr std::size_t positions[]{4, 4, 3, 8, 3, 8, 3, 8, 3, 5, 3, 5};
+    Expect(done.size() < std::size(positions) &&
+               state.CheckpointPosition() == positions[done.size()],
+           "benchmark waits at both ends of each timed pass");
+    done.push_back(state.CheckpointPosition());
+    static constexpr float row[]{1, -1, 2};
+    return row;
+  };
+  Expect(gufo::bench::RunText(runner, workload, finish, 1., "test") == 0,
+         "runner benchmark succeeds");
+  Expect(stats->prefill_spans ==
+             std::vector<std::size_t>{1, 1, 1, 1, 4, 3, 5, 3, 5, 3, 5, 3, 3},
+         "validation, warmup, measured prompt tails and generation seeds");
+  Expect(
+      stats->advanced_tokens == std::vector<TextRunnerToken>{90, 91, 90, 91} &&
+          stats->snapshot_captures == 0 && stats->snapshot_restores == 0,
+      "each decode starts at a fresh prefix without cache traffic");
+  const float bad[]{1, -1, std::numeric_limits<float>::infinity()};
+  const float good[]{1, -1, 2};
+  Expect(!gufo::bench::ValidatePrefill(good, bad, 4),
+         "non-finite logits refused");
+}
+
 }  // namespace
 
 int main() {
+  TestLocalBenchmark();
   TestHostSelectionPreservesNestedRowsAndErrors();
   TestReasoningBudgetIncludesAssistantPrefix();
   TestPromptCountingValidatesCapabilitiesBeforeInference();

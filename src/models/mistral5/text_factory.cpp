@@ -630,7 +630,8 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     auto tokenizer = std::make_unique<tokenization::TekkenTokenizer>(
         tokenization::TekkenTokenizer::FromFile(directory / m5::kTokenizer));
     rt::LoadOptions options;
-    options.context = spec.max_context;
+    options.context =
+        spec.benchmark ? spec.benchmark->Context(true) : spec.max_context;
     options.kvarn_bits = cli::SymmetricKvBits(spec.kv_cache_type);
     options.draft_tokens = mtp ? speculative.max_draft_tokens : 0;
     options.batch_sessions = static_cast<std::uint32_t>(
@@ -658,6 +659,27 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     loaded.runner = std::make_shared<Runner>(
         std::move(model), std::move(tokenizer), context, "mistral5",
         options.draft_tokens, speculative.width_mode, fingerprint);
+    if (spec.benchmark) {
+      const auto checkpoint = m5::NativeCheckpoint::Open(directory);
+      std::uintmax_t bytes = 0;
+      for (const auto& file : checkpoint.Files())
+        bytes += std::filesystem::file_size(directory / file);
+      loaded.benchmark = [runner = loaded.runner, workload = *spec.benchmark,
+                          bytes] {
+        return bench::RunText(
+            *runner, workload,
+            [](TextRunnerState& base) -> std::span<const float> {
+              auto& state = base.As<State>();
+              // The last verification can leave its recurrent commit queued.
+              const auto status =
+                  hipStreamSynchronize(state.session().stream());
+              if (status != hipSuccess)
+                throw std::runtime_error(hipGetErrorString(status));
+              return state.logits();
+            },
+            bytes / 1073741824.0, "ROCm (HIP)");
+      };
+    }
     return true;
   } catch (const std::exception& e) {
     return refuse(e.what());

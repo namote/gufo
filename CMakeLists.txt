@@ -895,7 +895,7 @@ if (BUILD_TESTING)
 
   add_executable(text_model_runner_test
     tests/cli/text_model_runner_test.cpp)
-  target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_core gufo_cache_fake)
+  target_link_libraries(text_model_runner_test PRIVATE gufo_logging gufo_text_models gufo_cache_fake)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
   set_tests_properties(text_model_runner_test PROPERTIES
     LABELS "cpu;server;runner;cache;state;lifecycle")

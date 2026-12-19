@@ -138,6 +138,15 @@ void TestInvalidDepth() {
                                                 "--draft-policy", "fixed"};
   Expect(gufo::cli::ParseBenchOptions(fixed_mtp, &error).has_value(),
          "MTP accepts fixed draft width");
+  const auto embedded = gufo::cli::ParseBenchOptions(
+      std::array{"--speculative", "mtp", "--kv-cache-type", "kvarn-k4v4", "-n",
+                 "4096", "native-checkpoint"},
+      &error);
+  Expect(embedded && embedded->speculative_backend == "mtp" &&
+             embedded->mtp_model_path.empty() &&
+             embedded->kv_cache_type == gufo::cli::KvCacheType::kKvarnK4V4 &&
+             embedded->Context(true) > 4096 + 16,
+         "native MTP keeps the seed prefix within the benchmark capacity");
   const std::array<const char*, 2> policy_without_backend = {"--draft-policy",
                                                              "adaptive"};
   Expect(!gufo::cli::ParseBenchOptions(policy_without_backend, &error),

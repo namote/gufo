@@ -155,6 +155,14 @@ The default KV format is `fp16`. The symmetric `kvarn-k4v4`, `kvarn-k6v6`
 and `kvarn-k8v8` options compress the main attention keys and values.
 The indexer and MTP keep FP16 caches. Use `--speculative off` for
 autoregressive decoding. The model reasons at `low`, `high` or `max` effort.
+To compare KV modes on the same prompt and output lengths, repeat the
+following command with each cache type. Verbose output includes the
+allocated session bytes and generated token digest.
+
+```sh
+./build/release/gufo bench --model /path/to/nemochonk-nano \
+  --kv-cache-type kvarn-k4v4 -p 2048 -n 128 -d 0,8192 -r 3 --verbose
+```
 
 ## Philosophy
 
