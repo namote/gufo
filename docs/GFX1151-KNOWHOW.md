@@ -238,6 +238,126 @@ Two further checks exposed different problems.
   closes the cache after each turn and restores 200 of 216 instead of
   100. An unaligned nearer end and 64 vs 65 tokens of growth are covered.
 
+**Retention check, release `0e4199da5`.** All 14 edit requests passed.
+Both shortening and changing the tool value reused 2,363 / 3,218 with
+exact four-token outputs against the respective cold controls. Last-user
+edit and rewind restored 2,312 / 2,982. The 15 deep-history requests passed
+with one and four slots, including all cold controls. Three rewritten
+answers restored 18,440 / 18,440 / 18,440 in a single slot, or 18,440 /
+18,446 / 18,446 across four. After an unrelated side prompt, both
+configurations resumed at 18,440 / 18,451. Repeating the request
+restored all 18,451. TTFT in ms for resume / retry / cold was
+119.9 / 95.8 / 13026.8 with one slot and 122.4 / 111.4 / 13054.5 with four.
+All 17 restart and cancellation checks passed, including the 17-image
+case (33.82 ms waiting, 11.0 ms restoring 262, same 260-token answer).
+
+**Matched FP16 edit cost.** Three pairs of eight greedy HTTP requests,
+adaptive MTP, four slots and a fresh 8 GiB disk cache per server. Use the
+original free-thought requests for timing. Each run includes initial,
+retry, edit and cold control for a last-user edit, then for a shortened
+tool result. Exact request hashes match. Order was base / candidate,
+candidate / base, base / candidate. Base `b3260044f`, candidate
+`3580f87af` first pair and `0e4199da5` last two (same histories,
+no short off-step fork involved). Eight-request server times in seconds
+were 16.241 / 16.439 / 16.437 and 14.139 / 14.190 / 14.155 respectively.
+Median 16.437 to 14.155 (−13.9%) with 234 vs 254 generated tokens.
+The tool history opened a longer thought (30 to 40 tokens) on initial
+and retry. Answers agreed and each retry reproduced its original output.
+
+| Median TTFT, ms | Initial | Retry | Edited | Cold control | Edit reuse |
+|---|---:|---:|---:|---:|---:|
+| User, base | 1904.0 | 5.1 | 1956.7 | 1905.0 | 0 / 2982 |
+| User, candidate | 1997.1 | 5.4 | 580.4 | 1998.2 | 2312 / 2982 |
+| Tool, base | 2189.1 | 6.3 | 2137.2 | 2066.6 | 0 / 3218 |
+| Tool, candidate | 2263.9 | 60.6 | 696.4 | 2152.9 | 2363 / 3218 |
+
+Accept up to 93.2 ms extra cold TTFT in this sequence and 54.3 ms
+on the tool retry. The learned system and tool boundary takes another
+pass and the retry now waits for inherited chunks and restores from disk
+(median 22.4 vs 4.0 ms for the in-memory copy). This saves 1,376.3 and
+1,440.8 ms on the edits and cuts median total TTFT from 12.186 to 9.753 s.
+
+**HTTP decode.** Production `b3260044f` and release `0e4199da5` at
+context 32,768 with the same tokenizer, temperature zero, seed 42, no cache
+reuse. Each single-slot run warms once then generates exactly 128 tokens
+twice on four short questions (26–34 tokens) and two source listings
+(3,365 and 7,871). Means in tok/s, sample deviation on the eight short
+runs includes variation across prompts. Total wall time sums the six
+per-request means. Adaptive MTP is limited to seven drafts. All 72
+responses had the requested counts, mode and actual draft activity. Each
+greedy MTP message, including its thought, matched AR in its format.
+All FP16 results matched production.
+
+| Single slot | TG short | TG 3365 | TG 7871 | Accepted / proposed | Sum wall (s) |
+|---|---:|---:|---:|---:|---:|
+| Production AR | 38.22 ± 0.01 | 36.67 | 36.32 | — | 28.174 |
+| FP16 AR | 38.22 ± 0.01 | 36.68 | 36.34 | — | 28.174 |
+| K4V4 AR | 37.97 ± 0.12 | 34.60 | 33.94 | — | 28.936 |
+| Production MTP | 68.38 ± 13.48 | 50.86 | 52.78 | 840 / 1361 | 20.145 |
+| FP16 MTP | 68.21 ± 13.44 | 50.74 | 52.57 | 840 / 1361 | 20.515 |
+| K4V4 MTP | 66.86 ± 16.10 | 50.25 | 52.64 | 820 / 1294 | 21.018 |
+
+FP16 MTP spent 4.48 / 4.88% longer in prefill for the two code inputs,
+0.27% longer in total TG and 1.84% longer end to end. No FP16 phase
+exceeded both 5% and 10 ms. K4V4 AR TG latency increased 5.97 / 6.99%
+on code. MTP PP increased 6.34 / 8.17%. The hash-map question was a TG
+outlier at +20.72% with MTP. Its thought changed, drafts accepted fell
+from 141/203 to 108/193 and AR latency rose only 0.56%. Three short
+questions and both code inputs changed with the choice of precision.
+
+**Concurrent verification.** Four slots. Compare each 128-token answer
+with its isolated run, including thoughts and finish reason. Submit two
+and four different short requests, a mixed group (three short, one
+3,365-token prompt) and the four again in a different order. Aggregate
+rates in tok/s include prefill and HTTP. The four-way rate averages
+both orders.
+
+| Run | Two | Four | Mixed | Different / 14 |
+|---|---:|---:|---:|---:|
+| FP16 AR | 61.50 | 92.58 | 51.34 | 0 |
+| K4V4 AR | 61.19 | 92.54 | 49.70 | 0 |
+| Production FP16 MTP | 81.75 | 98.24 | 58.47 | 11 |
+| FP16 MTP before fix | 81.63 | 98.30 | 57.63 | 10 |
+| K4V4 MTP before fix | 73.07 | 101.23 | 56.24 | 11 |
+
+All three MTP runs also disagreed with AR on one of four 16-token
+warmup prompts even with 12/12 drafts accepted. No rejection occurred
+on that lane. Reject these results for concurrent generation.
+
+**Before packing.** Use the 89-token scalar reference history above at
+context 32,768 and width 2,048. Process 31 tokens together, then one
+at a time. No packed group is readable yet. The KVarN path rotates K
+and V in the FP16 window, Q and context. All three settings measured
+mean KL 0.001041 versus FP16, max 0.01283, top-1 87/89 and top-5 overlap
+97.53%. Against the F32 reference, FP16 / KVarN mean KL was
+0.001367 / 0.001048, max 0.04504 / 0.01757, centered logit error
+3.14 / 3.53%, top-1 88/89 for both. NLL on 88 targets was 1.03853 /
+1.04642. Different greedy words can occur even on a short prompt.
+
+**Cause and correction.** With the same four rows in one session,
+changing the other from four to five rows switched the packed Q8
+projections to split-K. The first block's convolution history changed
+by up to 1.91e-6. The first logit row changed by up to 0.2878, RMS
+0.0551. This occurred on the first pass before any suffix was rejected.
+Across 16 two- and four-session shape probes (2–32 total rows), every
+shape through eight rows agreed with the isolated run. Every larger
+shape changed the first row. The original 20-token fixture still had
+the same greedy choice at 95/95 positions for eight verification rows
+beside one through eight peer rows.
+
+Force 96 isolated greedy tokens for each of the four short HTTP questions.
+At 4+1 and 4+4 rows all 380 next-token choices matched. At each of 4+5,
+8+1, 8+4 and 8+5, four choices changed. First mismatch, one-based, was
+token 8 for primes, 70 for the hash map, 70 for Fibonacci and 41 for
+compilers. Add primes to the greedy test, alternating which session
+leads, and accept only one peer token on 4+5.
+
+Register decode reduction order for packed Q8_0 and bind it to the
+model's row projections. It reuses the existing row kernel for all
+tiles in one launch. Splitting the pass into eight-row calls would
+take two launches per projection at nine rows and four at 32.
+The shared automatic selection for other callers stays in place.
+
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.

@@ -19,9 +19,12 @@ void GemmWave64(Tile tile, const void* w, const void* x, float* y,
 void SwiGluTiledGemm(const void* up, const void* x, const float* gate,
                      void* output, std::size_t tokens, std::size_t m,
                      std::size_t k, hipStream_t stream);
+// A verification can combine rows from several sessions. Preserve the
+// single-row reduction across all tiles when the caller needs decode order.
+enum class PackedOrder { kAutomatic, kDecode };
 bool PackedGemm(const void* weights, const void* gate, const void* input,
                 float* output, unsigned tokens, unsigned rows, unsigned k,
-                std::size_t input_blocks, hipStream_t stream,
+                std::size_t input_blocks, hipStream_t stream, PackedOrder order,
                 void* packed_output = nullptr, unsigned padded = 0,
                 float scale = 1.0F);
 hipError_t PreparePacked();

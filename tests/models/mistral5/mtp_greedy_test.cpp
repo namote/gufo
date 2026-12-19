@@ -115,6 +115,58 @@ bool Cycles(const std::shared_ptr<const rt::DeviceModel>& model,
   return true;
 }
 
+/// Nine rows cross the packed projection's split-K threshold. Pair a
+/// full verification with a decode row, then verify both lanes and reject
+/// a suffix on the peer. Check each prediction against the isolated AR
+/// sequence, including rows after each commit and change of leader.
+bool BatchedVerification(const std::shared_ptr<const rt::DeviceModel>& model,
+                         hipStream_t stream) {
+  // "List the first forty prime numbers and explain how you found them."
+  // At nine combined rows the old projection changed token eight.
+  const std::vector<std::int32_t> prompt{
+      1,     36,    3745, 69242, 1322, 7435, 1719, 1449,   1557, 1418,
+      34037, 23665, 37,   3,     2550, 1327, 3682, 105280, 7891, 10329,
+      1413,  26787, 4087, 2072,  5183, 4360, 1046, 4};
+  const auto want = Autoregressive(model, stream, prompt);
+  static_assert(kTokens % 8 == 0);
+  for (const auto width : {8U, 4U}) {
+    rt::Session target(model, stream), peer(model, stream);
+    target.Forward(prompt, {});
+    peer.Forward(std::span(kPrompt).first(9), {});
+    const auto peer_rows = 9U - width;
+    const auto vocab = target.vocab();
+    std::vector<float> rows(std::size_t{width} * vocab),
+        other(std::size_t{peer_rows} * vocab);
+    for (std::size_t first = 0; first < want.size(); first += width) {
+      const auto tokens = std::span(want).subspan(first, width);
+      const auto step = first / width;
+      rt::Session::BatchRows lanes[]{
+          {&target, tokens, rows, true},
+          {&peer,
+           std::span(kPrompt).subspan(step % (kPrompt.size() - peer_rows + 1),
+                                      peer_rows),
+           other, peer_rows > 1}};
+      if (step % 2)
+        std::swap(lanes[0], lanes[1]);
+      rt::Session::ForwardBatch(lanes);
+      target.Commit(width);
+      if (peer_rows > 1)
+        peer.Commit(1);
+      for (std::size_t i = 0; i < width && first + i + 1 < want.size(); ++i) {
+        const auto row = std::span(rows).subspan(i * vocab, vocab);
+        const auto got = std::max_element(row.begin(), row.end()) - row.begin();
+        if (got != want[first + i + 1]) {
+          std::cerr << "mistral5 batched verification: token " << first + i + 1
+                    << " differs (batched " << got << ", autoregressive "
+                    << want[first + i + 1] << ")\n";
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -128,6 +180,7 @@ int main() {
     rt::LoadOptions options;
     options.chunk_rows = 512;
     options.draft_tokens = 7;
+    options.batch_sessions = 2;
     // Room for a prompt past the indexer's keep and its decode.
     options.context = 8192;
     bool ok = true;
@@ -149,6 +202,7 @@ int main() {
                                                             : "adaptive") +
                           ", " + std::to_string(drafts) + " drafts") &&
                ok;
+      ok = BatchedVerification(model, stream) && ok;
       // The boundary: verification passes whose earlier rows still see at
       // most top-k positions while their last row sees more.
       auto boundary = LongPrompt(top_k);

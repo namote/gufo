@@ -28,12 +28,12 @@ hipError_t PackTiles(const float* input, void* output, unsigned rows,
 }
 namespace {
 using core::GgmlType;
-template<GgmlType Type>
+template<GgmlType Type, w8a8::PackedOrder Order = w8a8::PackedOrder::kAutomatic>
 bool Packed(const void* weights, const void* gate, const void* x, float* out,
             unsigned m, unsigned tokens, unsigned k, hipStream_t stream) {
   if constexpr (Type == GgmlType::kQ8_0)
-    return w8a8::PackedGemm(weights, gate, x, out, tokens, m, k, k / 32,
-                            stream);
+    return w8a8::PackedGemm(weights, gate, x, out, tokens, m, k, k / 32, stream,
+                            Order);
   return ProjectIndexed(Type, gate ? gate : weights, gate ? weights : nullptr,
                         x, out, nullptr, m, k, {.pairs = tokens},
                         Input::kPackedQ8, stream);
@@ -63,14 +63,17 @@ constexpr PackedRegistry::Entry kPackedProjections[]{
     {{"tiled_head", GgmlType::kQ6_K, "blocks"},
      WholeBlocks<GgmlType::kQ6_K>,
      TiledHead<GgmlType::kQ6_K>},
+    {{"decode_order", GgmlType::kQ8_0, "blocks"},
+     WholeBlocks<GgmlType::kQ8_0>,
+     Packed<GgmlType::kQ8_0, w8a8::PackedOrder::kDecode>},
 };
 constexpr PackedRegistry kPackedRegistry(kPackedProjections);
 }  // namespace
 
 PackedProjection ResolvePackedProjection(PackedOp op, core::GgmlType type,
                                          unsigned k) {
-  constexpr std::array<std::string_view, 3> ops{"projection", "gated",
-                                                "tiled_head"};
+  constexpr std::array<std::string_view, 4> ops{"projection", "gated",
+                                                "tiled_head", "decode_order"};
   return kPackedRegistry.Resolve(ops[static_cast<unsigned>(op)], type, k);
 }
 bool ProjectPacked(core::GgmlType type, const void* weights, const void* gate,

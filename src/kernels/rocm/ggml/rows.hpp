@@ -30,7 +30,7 @@ using PackedProjection = bool (*)(const void* weights, const void* gate,
                                   const void* x, float* out, unsigned m,
                                   unsigned tokens, unsigned k,
                                   hipStream_t stream);
-enum class PackedOp { kProjection, kGated, kTiledHead };
+enum class PackedOp { kProjection, kGated, kTiledHead, kDecodeOrder };
 PackedProjection ResolvePackedProjection(PackedOp op, core::GgmlType type,
                                          unsigned k);
 hipError_t PrepareRows();

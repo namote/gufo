@@ -83,15 +83,16 @@ void SwiGluTiledGemm(const void* up, const void* x, const float* gate,
 }
 bool PackedGemm(const void* weights, const void* gate, const void* x,
                 float* out, unsigned tokens, unsigned rows, unsigned k,
-                std::size_t stride, hipStream_t stream, void* packed_output,
-                unsigned padded, float scale) {
+                std::size_t stride, hipStream_t stream, PackedOrder order,
+                void* packed_output, unsigned padded, float scale) {
   if (!weights || !x || !out || !rows || !tokens || !k || k % 32 ||
       stride < k / 32 ||
       (packed_output &&
        (!SiluQ8Shape(rows, k) || padded < rows || padded % 32)))
     return false;
   const PackedInput input{static_cast<const Q8_1Block*>(x), stride};
-  if (!gate && !packed_output && tokens >= 9 && rows >= 16) {
+  if (order == PackedOrder::kAutomatic && !gate && !packed_output &&
+      tokens >= 9 && rows >= 16) {
     const Projection<float> matrix{weights, out, rows, rows, k / 32};
     // Small row counts need 8 waves/block to saturate CUs, and short K (<=
     // 3072) benefits from 8-way K-splitting. Medium/large M with long K (>

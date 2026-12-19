@@ -17,7 +17,7 @@ bool HcDownSiluQ8_1(const void* w, const void* x, float* lo, float scale,
                     std::uint32_t channels) {
   const auto stride = ggml::PackedRowsBytes(1, k) / sizeof(Q8_1Block);
   return PackedGemm(w, nullptr, x, lo, tokens, channels, k, stride, stream,
-                    quantized, padded, scale);
+                    PackedOrder::kDecode, quantized, padded, scale);
 }
 
 hipError_t PrepareHcDecodeKernels() {

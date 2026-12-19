@@ -54,22 +54,66 @@ std::vector<std::uint8_t> Weights(Type type, unsigned cols = k,
   return w;
 }
 
-void CheckDot(Type type, float got, const float* w, const float* x,
-              float scale) {
+void CheckDot(Type type, float got, const float* w, const float* x, float scale,
+              unsigned cols = k) {
   float dot = 0;
   double mag = 0;
-  for (unsigned i = 0; i < k; ++i) {
+  for (unsigned i = 0; i < cols; ++i) {
     dot = std::fma(w[i], x[i], dot);
     mag += std::abs(double(w[i]) * x[i]);
   }
   const float ref = dot * scale;
-  const double bound = (1 + (k + 15) / 16) *
+  const double bound = (1 + (cols + 15) / 16) *
                        std::numeric_limits<float>::epsilon() * mag *
                        std::abs(scale);
   if (!std::isfinite(got) || std::abs(double(got) - ref) > bound)
     throw std::runtime_error(std::string(gufo::core::ToString(type)) + " GPU " +
                              std::to_string(got) + " CPU " +
                              std::to_string(ref));
+}
+
+// Verification can put a partial second tile after a full one. Offset
+// the packed input by one row and check each tile against the F32 dot.
+void CheckDecodeOrder() {
+  constexpr auto op = ggml::PackedOp::kDecodeOrder;
+  constexpr auto type = Type::kQ8_0;
+  if (ggml::ResolvePackedProjection(op, type, 63))
+    throw std::runtime_error("decode order accepted a partial Q8 block");
+  struct Shape {
+    unsigned cols, outputs, count;
+  };
+  for (const auto [cols, outputs, count] :
+       {Shape{96, 19, 1025}, Shape{3072, 256, 33}, Shape{12288, 19, 17}}) {
+    const auto project = ggml::ResolvePackedProjection(op, type, cols);
+    const auto weights = Weights(type, cols, outputs);
+    const auto bytes = quant::QuantizedRowBytes(type, cols);
+    std::vector<float> decoded(outputs * cols), x((count + 1) * cols);
+    for (unsigned r = 0; r < outputs; ++r)
+      quant::Dequantize(type, weights.data() + r * bytes,
+                        decoded.data() + r * cols, cols);
+    for (unsigned i = 0; i < x.size(); ++i) {
+      const int code = i % 32 == 0 ? 127 : int(i * 53 % 253) - 126;
+      x[i] = std::ldexp(float(code), -int(3 + i / 32 % 11));
+    }
+    DeviceBuffer<float> dx(x);
+    const auto stride = ggml::PackedRowsBytes(1, cols);
+    DeviceBuffer<std::uint8_t> dw(weights), packed((count + 1) * stride);
+    HIP_CHECK(
+        ggml::PackRows(dx.data(), packed.data(), count + 1, cols, nullptr));
+    for (unsigned n : {1U, 8U, 9U, 16U, 17U, 33U, 1023U, 1024U, 1025U}) {
+      if (n > count)
+        break;
+      DeviceBuffer<float> out(std::vector<float>(n * outputs, poison));
+      if (!project || !project(dw.data(), nullptr, packed.data() + stride,
+                               out.data(), outputs, n, cols, nullptr))
+        throw std::runtime_error("decode-order packed projection rejected");
+      const auto y = out.CopyToHost();
+      for (unsigned t = 0; t < n; ++t)
+        for (unsigned r = 0; r < outputs; ++r)
+          CheckDot(type, y[t * outputs + r], decoded.data() + r * cols,
+                   x.data() + (t + 1) * cols, 1.F, cols);
+    }
+  }
 }
 
 void Check(Type type) {
@@ -391,6 +435,7 @@ void CheckStaged(Type type) {
 }  // namespace
 int main() {
   try {
+    CheckDecodeOrder();
     for (auto type : {Type::kQ8_0, Type::kQ4_K, Type::kQ5_K})
       CheckRowStripe(type);
     CheckStaged(Type::kQ5_1);

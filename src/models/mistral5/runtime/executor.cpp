@@ -771,8 +771,10 @@ struct Session::Impl {
   /// `w` over rows already packed (hip::ggml::PackRows) at `q8`.
   static void ProjectPacked(const Q8Matrix& w, const void* q8, float* out,
                             std::uint32_t n, hipStream_t on) {
+    // Sessions share this launch. A wider peer must not change the
+    // reduction tree used by an autoregressive row or a verified draft.
     const auto run = hip::ggml::ResolvePackedProjection(
-        hip::ggml::PackedOp::kProjection, GgmlType::kQ8_0, w.cols);
+        hip::ggml::PackedOp::kDecodeOrder, GgmlType::kQ8_0, w.cols);
     Require(run && run(w.w.data(), nullptr, q8, out, w.rows, n, w.cols, on),
             "packed Q8_0 projection");
   }
