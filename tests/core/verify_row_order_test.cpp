@@ -146,17 +146,32 @@ bool WideOrder() {
   using gufo::hip::gemm::WideRowShape;
   static_assert(WideRowShape(2048) && WideRowShape(8192));
   static_assert(!WideRowShape(1024) && !WideRowShape(3072) && !WideRowShape(0));
-  for (unsigned k : {2048U, 4096U}) {
+  using gufo::hip::gemm::WideRowStrips;
+  static_assert(WideRowStrips(2048) == 8 && WideRowStrips(3072) == 4 &&
+                WideRowStrips(1024) == 4 && WideRowStrips(1536) == 1 &&
+                WideRowStrips(0) == 1);
+  const auto same = [](unsigned k, auto wide) {
     for (unsigned count = 1; count <= 4; ++count) {
-      const auto wide = Linear<8, 4, 8, false>(3, count, k);
+      const auto rows = wide(count, k);
       for (unsigned t = 0; t < count; ++t) {
         const auto narrow = Linear<8, 1, 1, false>(t + 3, 1, k);
         for (unsigned lane = 0; lane < 32; ++lane)
-          if (!Same(wide[t][lane], narrow[0][lane]))
+          if (!Same(rows[t][lane], narrow[0][lane]))
             return false;
       }
     }
-  }
+    return true;
+  };
+  for (unsigned k : {2048U, 4096U})
+    if (!same(k, [](unsigned count, unsigned k) {
+          return Linear<8, 4, 8, false>(3, count, k);
+        }))
+      return false;
+  for (unsigned k : {1024U, 3072U})
+    if (!same(k, [](unsigned count, unsigned k) {
+          return Linear<8, 4, 4, false>(3, count, k);
+        }))
+      return false;
   return true;
 }
 

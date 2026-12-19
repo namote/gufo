@@ -153,10 +153,10 @@ struct Identity {
   __device__ float operator()(float v) const { return v; }
 };
 
-// Wide rows (WideRowShape) read kWideRowStrips strips per lane step, in the
+// Wide rows (WideRowStrips > 1) read that many strips per lane step, in the
 // one-strip column order; a separate instance keeps the narrow registers.
 template<class W, class X, class Output = Identity, class Y = float,
-         bool Wide = false, bool Full = false>
+         unsigned Strips = 1, bool Full = false>
 struct LinearRows {
   static constexpr unsigned kChannels = 4;
   const W* w;
@@ -177,9 +177,8 @@ struct LinearRows {
     if constexpr (SplitK) {
       if (r < rows)
         RowDots<Tokens, 4, 4>(row, input, depth, ldx, n, sums);
-    } else if constexpr (Wide) {
-      RowDots<Tokens, kWideRowStrips, 8, false, true>(row, input, k, ldx, n,
-                                                      sums);
+    } else if constexpr (Strips > 1) {
+      RowDots<Tokens, Strips, 8, false, true>(row, input, k, ldx, n, sums);
     } else {
       if constexpr (Full)
         n = Tokens;
@@ -248,8 +247,7 @@ void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
       LaunchRowMap<4, true>(map, tokens, rows, k, stream);
       return;
     }
-    const LinearRows<W, X, Output, Y, false, true> full{w,   x,   y,
-                                                        ldx, ldy, output};
+    const LinearRows<W, X, Output, Y, 1, true> full{w, x, y, ldx, ldy, output};
     switch (FullF16RowTile(tokens, k)) {
       case 8:
         return LaunchRowMap<8>(full, tokens, rows, k, stream);
@@ -259,10 +257,19 @@ void LaunchRows(const W* w, const X* x, Y* y, unsigned tokens, unsigned rows,
         return LaunchRowMap<2>(full, tokens, rows, k, stream);
     }
   }
-  if (WideRowShape(k))
-    LaunchRowMap(LinearRows<W, X, Output, Y, true>{w, x, y, ldx, ldy, output},
-                 tokens, rows, k, stream);
-  else
-    LaunchRowMap(map, tokens, rows, k, stream);
+  switch (WideRowStrips(k)) {
+    case kWideRowStrips:
+      return LaunchRowMap(
+          LinearRows<W, X, Output, Y, kWideRowStrips>{w, x, y, ldx, ldy,
+                                                      output},
+          tokens, rows, k, stream);
+    case kWideRowStrips / 2:
+      return LaunchRowMap(
+          LinearRows<W, X, Output, Y, kWideRowStrips / 2>{w, x, y, ldx, ldy,
+                                                          output},
+          tokens, rows, k, stream);
+    default:
+      return LaunchRowMap(map, tokens, rows, k, stream);
+  }
 }
 }  // namespace gufo::hip::gemm

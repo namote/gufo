@@ -8,11 +8,18 @@ constexpr bool SplitF16RowShape(unsigned rows, unsigned k) {
 }
 
 // Unsplit F16/BF16/F32 rows of whole 2048-column steps load eight 8-wide
-// strips per lane at once (one strip leaves the row K-latency bound); a
+// strips per lane at once (one strip leaves the row K-latency bound); rows
+// of whole 1024-column steps only (a 3072-column router) load four; a
 // shorter K keeps one strip, which the wider registers would slow.
 inline constexpr unsigned kWideRowStrips = 8;
+constexpr unsigned WideRowStrips(unsigned k) {
+  for (unsigned strips = kWideRowStrips; strips >= 4; strips /= 2)
+    if (k && k % (strips * 32 * 8) == 0)
+      return strips;
+  return 1;
+}
 constexpr bool WideRowShape(unsigned k) {
-  return k && k % (kWideRowStrips * 32 * 8) == 0;
+  return WideRowStrips(k) == kWideRowStrips;
 }
 
 // HIP grid.y is 16-bit.

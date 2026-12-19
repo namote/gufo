@@ -30,6 +30,77 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 reasoning budget, unpersisted prompt end, batched GDP key, four-strip rows (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: 3faa8a5e0 (`build/m5/dec/bins/h0`);
+candidate `bins/c2`. Scripts `build/m5/dec/final2.sh` / `final3.sh`,
+`c/defects.py`; raw results `build/m5/dec/out/f6`, `f7` (candidate) and
+`f7h` (base).
+
+- **Reasoning budget on Mistral 5 (defect, fixed).** The budget tags were
+  tokenized as text (`<think>` is several Tekken tokens), and the model opens
+  its thought itself (kAuto: the rendered prompt ends with `[/INST]`, as the
+  definition renders it), while a budget was only built for a prompt that
+  opened reasoning. Now `TextModelRunner::TokenizeMarkup` reads the server's
+  markup with a runner's markers as their tokens (Mistral 5:
+  `ChatTemplate::EncodeGenerated`, the inverse of `DecodeGenerated` over one
+  marker table: `<think>` = 34 `[THINK]`, `</think>` = 35), and
+  `BuildReasoningBudget` takes the initial phase: kAuto sets
+  `ReasoningBudget::opener`, so the sampler (phase kOpening) counts from the
+  reply's own opening token and a reply that does not open with it has no
+  thought. Mistral 5's ends also hold the call opener `[TOOL_CALLS]` (a
+  spent budget never forces `[/THINK]` into a call). Qwen returns only
+  kReasoning/kContent: unchanged. Served (`defects.py`, MTP, `-j 4`):
+  budget none / 16 / 64 / 0 -> 242 / 17 / 65 / 1 reasoning tokens (opener
+  counted), base 242 for all four.
+- **Unpersisted prompt end held in memory (defect, fixed; shared cache).**
+  With a disk cache, a `cache_persist=false` request captured nothing: the
+  disk refused it and the held prompt end was allowed only without a disk,
+  so a follow-up whose replayed reply differs re-prefilled a recurrent
+  model's whole prompt. `HeldEligible` now holds wherever the request does
+  not write to disk (`WritesToDisk`); with a disk the point charges the
+  rewind arenas with the held per-point quarter, is never queued
+  (`point->persist`), and a slot reset does not capture an unpersisted
+  frontier (`cause=unpersisted`). Base: first prompt 2434, follow-up cached
+  0 of 2445; candidate cached 2434. A longer follow-up reuses it only at a
+  `prefill_alignment` boundary (1 on Mistral 5). Qwen q4 and Mistral 5 MTP
+  `cache` + `long-context` suites pass.
+- **Batched GDP route by plan key (structure).** Batched multi-session
+  passes undid the fused decay/beta and packed output inside the frame.
+  `decoder::kGdnSessions` (`PassClass::sessions`, set by `ForwardBatch`)
+  now selects separate alpha + float output when the plan is built; same 4
+  launches (alpha, batched recurrence, pack, GEMV). Serving `-j 4`
+  (conc5.py): AR c2 62.7, c4 99.7 / 98.3 tok/s; MTP adaptive c2 70.7, c4
+  106.0 / 99.7; ALL_EQUAL (before: AR 61.6 / 98.3, MTP 69.8 / 98.1-99.0).
+- **Four-strip wide rows for 1024-step K (kept, shared).** The 512 x 3072
+  BF16 router (25 us, 67-123 GB/s) and the 3072-wide index projections ran
+  one strip per lane step (K not a multiple of 2048). `WideRowStrips(k)`: 8
+  strips for 2048-step K, 4 for 1024-step K, else 1; same summation order
+  (`verify_row_order_test`). Decode (probe, median ms/token, h0 c2 c2 h0 c2
+  h0): 26.92 / 26.73 / 26.75 / 26.85 / 26.70 / 26.90 -> -0.6 %. Logits
+  byte-identical to base at rows 1, 16 and MTP (NLL 1.044248 / 1.048226,
+  MTP 2.654043 36/87). `mistral5_mtp_greedy_test` (32/436) and
+  `mistral5_continuation_gpu_test` pass. Single session, 7 prompts, AR sum
+  249.9 -> 251.3 tok/s, outputs equal base = candidate, AR = MTP; MTP
+  adaptive 400.7 -> 388.8 (noisy: the adaptive chain proposed different
+  draft counts, 1152 vs 1253, with accepted counts within 10; no code on
+  that path changed for these requests, loop guard off). Qwen tg128
+  (`gufo bench -p 16 -n 128`, h0 c2 c2 h0): q4 AR 58.51/58.81 ->
+  58.77/58.71, MTP 88.72/88.91 -> 88.93/88.92; fng AR 31.26 -> 31.23/31.18
+  (first h0 run cold, 26.30), MTP 40.94 -> 40.99/41.17; c03 AR 33.56/33.55
+  -> 33.57/33.59, MTP 50.86/50.91 -> 50.81/50.91: equal. Other `LaunchRows`
+  users with K = 1024 + 2048 n (Qwen3-ASR, MiniMax H3, EXL3 reference) take
+  the same route and order; not timed here.
+
+Not done (decode gap, ~26.7 ms against ~22.5): a shared Q8 pack for the
+attention q/k/v inputs (`AttentionLaunches`, shared with Qwen) saves 16
+launches, about 20 us a token, not worth the shared-family change alone; the
+shared-expert add folded into the wide write and the routed MXFP4 GEMV (85 %
+of ceiling) need kernel work. Open from review: the loop monitor treats a
+self-opened (kAuto) thought as answer (`starts_in_reasoning`), so a loop
+guard ends such a reply instead of closing the thought.
+
 ## Mistral 5 AR decode: fused GDP decode, gathered wide reads (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.
