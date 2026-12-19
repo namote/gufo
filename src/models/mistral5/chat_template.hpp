@@ -34,6 +34,9 @@ enum class ReasoningEffort : std::uint8_t { kLow, kHigh, kMax };
 inline constexpr tokenization::ToolFormat kToolFormat =
     tokenization::ToolFormat::kNamedJson;
 
+struct ImageRenderer;
+struct Vision;
+
 class ChatTemplate {
 public:
   /// Resolves the framing tokens by their spellings. Throws
@@ -41,13 +44,20 @@ public:
   /// outlive the template.
   explicit ChatTemplate(const tokenization::TekkenTokenizer& tokenizer);
 
+  void CheckImageTokens(const Vision&) const;
+
+  struct Offsets {
+    std::size_t continuation{};  ///< First generated assistant token.
+    std::size_t system{};  ///< Shared instructions and tools before settings.
+  };
+
   /// The prompt token IDs for `request`: BOS, then each message in order.
   /// Control tokens are inserted by ID; all message text is ordinary text.
   /// For a continued answer, return its start in the prompt for penalties.
   /// Throws std::invalid_argument for a request the format cannot express.
   [[nodiscard]] std::vector<std::uint32_t> Render(
-      const server::ChatRequest& request,
-      std::size_t* continuation_start = nullptr) const;
+      const server::ChatRequest& request, Offsets* offsets = nullptr,
+      const ImageRenderer* images = nullptr) const;
 
   /// Appends the text the serving scanners read for generated `ids`: the
   /// reasoning delimiters as this server's <think> and </think>, the
@@ -97,6 +107,9 @@ private:
   [[nodiscard]] std::array<Marker, 4> Markers() const;
 
   void Text(std::string_view text, std::vector<std::uint32_t>* ids) const;
+  void Content(const tokenization::ChatMessage& message,
+               const ImageRenderer* images, std::size_t* picture,
+               std::vector<std::uint32_t>* ids) const;
   void Assistant(const tokenization::ChatMessage& message, bool prefix,
                  bool prefix_reasoning, std::vector<std::uint32_t>* ids) const;
 

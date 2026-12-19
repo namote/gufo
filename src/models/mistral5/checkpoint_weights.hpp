@@ -68,6 +68,17 @@ struct MtpWeights {
   MoeWeights moe;
 };
 
+struct VisionBlockWeights {
+  std::vector<float> attention_norm, ffn_norm;
+  Linear q, k, v, out, gate, up, down;
+};
+
+struct VisionWeights {
+  Linear patch, merge, adapter_in, adapter_out;
+  std::vector<float> pre_norm, merge_norm;
+  std::vector<VisionBlockWeights> layers;
+};
+
 /// Whether every shard named by the index holds the payload its header
 /// declares (a checkpoint still downloading does not). `why` names the
 /// first short shard.
@@ -87,6 +98,7 @@ public:
   std::vector<float> final_norm, readout;
   std::vector<BlockWeights> blocks;
   std::unique_ptr<MtpWeights> mtp;
+  std::unique_ptr<VisionWeights> vision;
 
 private:
   std::vector<core::MappedSafetensors> shards_;

@@ -2,8 +2,8 @@
 #include <limits>
 #include <stdexcept>
 
-#include "src/kernels/rocm/elementwise/transform.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
+#include "src/kernels/rocm/vision/patch.hpp"
 
 namespace gufo::models::qwen::vision {
 namespace {
@@ -12,14 +12,6 @@ void Check(hipError_t error) {
     throw std::runtime_error(hipGetErrorString(error));
 }
 
-void InjectRows(hipStream_t stream, float* hidden, const float* embedding,
-                std::uint32_t rows, std::uint32_t width, std::uint32_t hc) {
-  ::gufo::hip::elementwise::Transform(
-      size_t(rows) * width * hc, stream, [=] __device__(size_t i) {
-        const auto row = i / (width * hc);
-        hidden[i] = embedding[row * width + i % width];
-      });
-}
 }  // namespace
 
 DeviceInput::~DeviceInput() {
@@ -109,15 +101,15 @@ void DeviceInput::Inject(float* hidden, std::uint32_t position,
     if (begin >= end)
       continue;
     if (!embeddings_[index])
-      embeddings_[index] = encoder_->Encode(*image.pixels, {}, is_cancelled_,
-                                            image.next.get());
+      embeddings_[index] =
+          encoder_->Encode(*image.pixels, {}, is_cancelled_, image.next.get());
     const auto& embedding = *embeddings_[index];
     if (embedding.width() != width ||
         embedding.rows() != image.grid.height * image.grid.width) {
       throw std::logic_error("vision embedding does not match language input");
     }
     const auto rows = end - begin;
-    InjectRows(
+    ::gufo::hip::vision::InjectRows(
         stream, hidden + std::size_t{begin - position} * width * hc,
         embedding.data() + std::size_t{begin - image.grid.offset} * width, rows,
         width, hc);

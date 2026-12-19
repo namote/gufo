@@ -4,7 +4,9 @@
 #include <stdexcept>
 #include <vector>
 
+#include "src/core/media/image_resize.hpp"
 #include "src/families/decoder/trunk_plan.hpp"
+#include "src/models/mistral5/image.hpp"
 #include "tests/models/mistral5/fixture.hpp"
 
 namespace m5 = gufo::models::mistral5;
@@ -19,6 +21,28 @@ std::vector<std::uint32_t> BlocksWhere(const m5::Config& c, auto predicate) {
     if (predicate(c.blocks[b]))
       out.push_back(b);
   return out;
+}
+
+void ImageGeometry() {
+  const auto v = *m5::Config::Parse(Fixture()).vision;
+  using Detail = gufo::tokenization::ChatMessage::ImageDetail;
+  Check(m5::GridFor(v, 1, 1, Detail::kAuto) == m5::ImageGrid{1, 1},
+        "minimum image");
+  Check(m5::GridFor(v, 2800, 1400, Detail::kAuto) == m5::ImageGrid{55, 28},
+        "fit then ceil to merged patches");
+  Check(m5::GridFor(v, 1540, 1540, Detail::kLow) == m5::ImageGrid{18, 18},
+        "low detail within 512 pixels");
+  Check(m5::GridFor(v, 3080, 57, Detail::kAuto) == m5::ImageGrid{55, 1},
+        "half-pixel tie rounds to even before patch rounding");
+  const std::uint8_t edge[]{0, 0, 0, 255, 255, 255};
+  const auto resized = gufo::core::ResizeRgbCubicF32(edge, 2, 1, 4, 1);
+  Check(std::abs(resized[0] + 255.F * 27 / 256) < 1e-5F &&
+            std::abs(resized.back() - 255.F * 283 / 256) < 1e-5F,
+        "cubic edges preserve overshoot in float");
+  const std::uint8_t tall[]{0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3};
+  const auto reduced = gufo::core::ResizeRgbCubicF32(tall, 1, 4, 5, 1);
+  Check(std::abs(reduced.at(7) - 1.5F) < 1e-5F,
+        "vertical first keeps fractional samples");
 }
 
 void ReleasedConfig() {
@@ -224,6 +248,13 @@ void Rejections() {
               "invalid configuration field image_token_id",
               "image token outside the vocabulary");
 
+  RejectsEdit([](Value& p) { p["vision_encoder"]["num_channels"] = 4; }, "RGB",
+              "non-RGB input");
+  RejectsEdit([](Value& p) { p["vision_encoder"]["spatial_merge_size"] = 3; },
+              "patch grid", "incomplete merge group");
+  RejectsEdit([](Value& p) { p["vision_encoder"]["image_end_token_id"] = 10; },
+              "distinct", "ambiguous image delimiters");
+
   // Optional towers.
   auto params = Fixture();
   params["vision_encoder"] = nullptr;
@@ -237,6 +268,7 @@ void Rejections() {
 
 int main() {
   try {
+    ImageGeometry();
     ReleasedConfig();
     DecoderPlan();
     Rejections();

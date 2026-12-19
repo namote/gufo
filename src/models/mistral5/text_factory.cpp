@@ -21,6 +21,7 @@
 #include "src/kernels/rocm/kv/cell.hpp"
 #include "src/models/mistral5/chat_template.hpp"
 #include "src/models/mistral5/continuation_adapter.hpp"
+#include "src/models/mistral5/image.hpp"
 #include "src/models/mistral5/mtp_cycle.hpp"
 #include "src/models/mistral5/native_checkpoint.hpp"
 #include "src/models/mistral5/runtime/executor.hpp"
@@ -43,9 +44,14 @@ class State final : public PositionedTextRunnerState {
 public:
   State(m5::ContinuationSlot& slot, cache::Adapter& adapter)
       : slot_(&slot), adapter_(&adapter) {}
+  void SetCancellationCheck(const CancellationCheck& check) override {
+    cancelled_ = check;
+  }
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     chain.reset();
+    prompt.reset();
+    features.clear();
     position_ = 0;
   }
   void ReconcileCheckpoint(std::size_t restored) override {
@@ -64,8 +70,34 @@ public:
   /// The request's MTP width history (MTP loads only), started by its
   /// prompt's first chunk or its reused prefix.
   std::optional<m5::MtpChainState> chain;
+  std::shared_ptr<const m5::ImagePrompt> prompt;
+  std::vector<rt::EncodedImage> features;
+  // Keep only images touched by this pass. A prefix hit beyond an image
+  // never runs its encoder. The same image can straddle several passes.
+  void PrepareImages(const rt::DeviceModel& model, std::size_t begin,
+                     std::size_t end) {
+    if (!prompt)
+      return;
+    std::erase_if(features, [&](const auto& img) {
+      return img.first + std::size_t{img.rows} * (img.cols + 1) <= begin;
+    });
+    for (const auto& image : prompt->images) {
+      if (image.first >= end)
+        break;
+      if (image.first + image.grid.Tokens() <= begin ||
+          (!features.empty() && image.first <= features.back().first))
+        continue;
+      if (cancelled_ && cancelled_())
+        throw rt::VisionCancelled();
+      const auto pixels = image.Pixels(*rt::ConfigOf(model).vision);
+      features.push_back(rt::VisionOf(model)->Encode(
+          image.first, image.grid.cols, image.grid.rows, pixels->rgb,
+          session().stream(), cancelled_));
+    }
+  }
 
 private:
+  CancellationCheck cancelled_;
   m5::ContinuationSlot* slot_;
   cache::Adapter* adapter_;
 };
@@ -84,6 +116,12 @@ public:
         model_id_(std::move(model_id)),
         draft_tokens_(draft_tokens),
         width_mode_(width_mode) {
+    if (const auto& v = rt::ConfigOf(*model_).vision) {
+      template_.CheckImageTokens(*v);
+      const auto pixels = std::size_t{v->max_image_size} * v->max_image_size;
+      image_cache_ = std::make_unique<m5::ImageCache>(
+          pixels * 3 * sizeof(float) * rt::kSessionsBeside);
+    }
     tool_format_ = m5::kToolFormat;
     continue_final_message_ = true;
     // The model always reasons (ResolveReasoningEffort).
@@ -143,7 +181,8 @@ public:
                     .batched_multi_token_decode = draft_tokens_ != 0,
                     .batched_multi_token_decode_max_width = verification_width_,
                     .prefix_reuse = true,
-                    .partial_prefill_retention = true},
+                    .partial_prefill_retention = true,
+                    .prefill_rollback = true},
             .persistence = persistence_};
   }
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
@@ -154,7 +193,12 @@ public:
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&) const override {
     return CreateHipComponentCacheResources(
-        std::make_unique<m5::ContinuationAdapter>(model_, identity_));
+        std::make_unique<m5::ContinuationAdapter>(model_, identity_),
+        [budget = image_memory_, model = model_] {
+          const auto held = budget->ReservedBytes();
+          auto* tower = rt::VisionOf(*model);
+          return held + (held && tower ? tower->PendingBytes() : 0);
+        });
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
@@ -203,29 +247,60 @@ public:
   }
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    if (request.raw_prompt)
-      return Tokenize(*request.raw_prompt);
-    const auto ids = template_.Render(request);
-    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+    return Render(request, false, {}).tokens;
   }
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request,
-      const std::function<bool()>& = {}) const override {
-    if (!request.continue_final_message || request.raw_prompt)
-      return TextModelRunner::PreparePrompt(request);
-    std::size_t start = 0;
-    auto ids = template_.Render(request, &start);
-    auto prefix = std::make_shared<const std::vector<sampling::TokenId>>(
-        ids.begin() + start, ids.end());
-    return TextPreparedPrompt{.tokens = std::move(ids),
-                              .generated_prefix = std::move(prefix)};
+      const std::function<bool()>& cancelled = {}) const override {
+    return Render(request, true, cancelled);
+  }
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    return Render(request, false, {}).tokens.size();
+  }
+  void SetPromptContext(
+      TextRunnerState& base,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& state = base.As<State>();
+    state.features.clear();
+    state.prompt = std::dynamic_pointer_cast<const m5::ImagePrompt>(context);
+    if (context && (!state.prompt || !rt::VisionOf(*model_)))
+      throw std::invalid_argument("Mistral 5: unexpected prompt context");
+  }
+  RequestMemoryClaim RequestMemoryClaimFor(
+      const TextPromptContext* context) const override {
+    const auto* prompt = dynamic_cast<const m5::ImagePrompt*>(context);
+    if (!prompt || prompt->images.empty())
+      return {};
+    auto* encoder = rt::VisionOf(*model_);
+    if (!encoder)
+      throw std::invalid_argument("Mistral 5: no vision encoder");
+    const auto& c = rt::ConfigOf(*model_);
+    RequestMemoryClaim claim;
+    std::size_t cells = 0, largest = 0;
+    for (const auto& span : prompt->images) {
+      const auto grid = span.grid;
+      cells += grid.Features();
+      largest = std::max(largest, grid.Features());
+      claim.scratch_bytes = std::max(
+          claim.scratch_bytes, encoder->ScratchBytes(grid.cols, grid.rows));
+    }
+    // Only a pass's images are live. At most two can straddle its edges.
+    const auto peak = std::min(cells, rt::ChunkRowsOf(*model_) + 2 * largest);
+    claim.persistent_bytes = peak * c.hidden * sizeof(float);
+    return claim;
+  }
+  // Admission retries re-read this even if the request's claim was cached.
+  std::size_t DeferredRequestBytes() const override {
+    auto* tower = rt::VisionOf(*model_);
+    return tower ? tower->PendingBytes() : 0;
   }
   [[nodiscard]] std::optional<std::string> RenderPrompt(
       const ChatRequest& request) const override {
     if (request.raw_prompt)
       return *request.raw_prompt;
     std::string text;
-    tokenizer_->Decode(template_.Render(request), &text,
+    tokenizer_->Decode(Render(request, false, {}).tokens, &text,
                        tokenization::TekkenTokenizer::SpecialRender::kSpelling);
     return text;
   }
@@ -283,8 +358,19 @@ public:
     const auto ids = Ids(prompt.subspan(offset, count));
     const bool end = offset + count == prompt.size();
     std::vector<float> logits(end ? vocab_size_ : 0);
+    // Vision can yield while the entry frontier is still intact. Once a
+    // language pass starts, finish it before honouring cancellation.
+    try {
+      state.PrepareImages(*model_, offset, offset + count);
+    } catch (const rt::VisionCancelled&) {
+      state.features.clear();
+      return {.interrupted = true};
+    }
     state.logits().clear();
-    session.Forward(ids, {.logits = end ? logits.data() : nullptr});
+    session.Forward(ids, {.logits = end ? logits.data() : nullptr},
+                    state.features);
+    if (end && state.prefill_lookahead().empty())
+      state.features.clear();
     state.logits() = std::move(logits);
     state.set_position(offset + count);
     return {.consumed_tokens = count, .decode_ready = end};
@@ -389,6 +475,42 @@ public:
   }
 
 private:
+  TextPreparedPrompt Render(const ChatRequest& request, bool prepare,
+                            const std::function<bool()>& cancelled) const {
+    const bool images = std::ranges::any_of(
+        request.messages,
+        [](const auto& message) { return !message.images.empty(); });
+    if (images && (request.raw_prompt || !image_cache_))
+      throw std::invalid_argument(
+          "Mistral 5: image input requires a vision encoder and chat framing");
+    if (request.raw_prompt)
+      return {.tokens = Tokenize(*request.raw_prompt)};
+    std::shared_ptr<m5::ImagePrompt> context;
+    std::optional<m5::ImageRenderer> renderer;
+    if (images) {
+      if (prepare)
+        context = std::make_shared<m5::ImagePrompt>();
+      renderer.emplace(m5::ImageRenderer{
+          *rt::ConfigOf(*model_).vision,
+          prepare ? max_context_ : std::numeric_limits<std::size_t>::max(),
+          context.get(), request.cache_prompt ? image_cache_.get() : nullptr,
+          cancelled});
+    }
+    m5::ChatTemplate::Offsets offsets;
+    auto ids =
+        template_.Render(request, &offsets, renderer ? &*renderer : nullptr);
+    if (images && prepare && ids.size() > max_context_)
+      throw std::length_error("Mistral 5: visual prompt exceeds the context");
+    std::shared_ptr<const std::vector<sampling::TokenId>> prefix;
+    if (prepare && request.continue_final_message)
+      prefix = std::make_shared<const std::vector<sampling::TokenId>>(
+          ids.begin() + offsets.continuation, ids.end());
+    return {.tokens = std::move(ids),
+            .context = std::move(context),
+            .system_prefix_tokens = offsets.system,
+            .generated_prefix = std::move(prefix)};
+  }
+
   [[nodiscard]] std::string_view StateAbi() const {
     return draft_tokens_ ? kMtpStateAbi : kStateAbi;
   }
@@ -450,6 +572,7 @@ private:
   std::shared_ptr<const rt::DeviceModel> model_;
   std::unique_ptr<tokenization::TekkenTokenizer> tokenizer_;
   m5::ChatTemplate template_;
+  std::unique_ptr<m5::ImageCache> image_cache_;
   std::uint32_t max_context_;
   std::string model_id_;
   std::uint32_t draft_tokens_;
@@ -486,7 +609,9 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
   if (!spec.abliteration_profiles.empty())
     return refuse("abliteration profiles are not supported");
   if (!spec.vision_model_path.empty())
-    return refuse("image input is not supported");
+    return refuse(
+        "the vision encoder is part of the checkpoint; no projector file is "
+        "taken");
   if (spec.kv_pool_bytes)
     return refuse("a shared K/V block pool is not supported");
   if (!spec.model_options.empty())
@@ -528,6 +653,8 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
                                  " reason=" + e.what());
     }
     const auto context = rt::ContextOf(*model);
+    loaded.supports_images = rt::VisionOf(*model) != nullptr;
+    loaded.supports_videos = false;
     loaded.runner = std::make_shared<Runner>(
         std::move(model), std::move(tokenizer), context, "mistral5",
         options.draft_tokens, speculative.width_mode, fingerprint);

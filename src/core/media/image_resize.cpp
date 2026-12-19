@@ -21,11 +21,11 @@ struct FilterAxis {
   unsigned precision{};
 };
 
-double Cubic(double x) {
+double Cubic(double x, double a = -0.5) {
   if (x < 1)
-    return ((1.5 * x - 2.5) * x) * x + 1;
+    return (((a + 2) * x - (a + 3)) * x) * x + 1;
   if (x < 2)
-    return ((-0.5 * x + 2.5) * x - 4) * x + 2;
+    return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a;
   return 0;
 }
 
@@ -83,6 +83,28 @@ auto MakeAxis(unsigned input, unsigned output) {
   return axis;
 }
 
+// Four neighboring samples regardless of scale. At the edges combine
+// weights that refer to the same replicated pixel.
+FilterAxis<float> SampleAxis(unsigned input, unsigned output) {
+  FilterAxis<float> axis;
+  for (unsigned i = 0; i < output; ++i) {
+    const auto center = (i + 0.5) * input / output - 0.5;
+    const auto left = static_cast<std::int64_t>(std::floor(center)) - 1;
+    const auto sample = [&](auto at) {
+      return static_cast<unsigned>(std::clamp<std::int64_t>(at, 0, input - 1));
+    };
+    const auto first = sample(left);
+    const auto begin = axis.weights.size();
+    axis.rows.push_back({first, begin});
+    axis.weights.resize(begin + sample(left + 3) - first + 1);
+    for (auto j = left; j <= left + 3; ++j)
+      axis.weights[begin + (sample(j) - first)] +=
+          static_cast<float>(Cubic(std::abs(center - j), -0.75));
+  }
+  axis.rows.push_back({0, axis.weights.size()});
+  return axis;
+}
+
 template<bool Horizontal, class Weight, class In, class Out>
 void ApplyAxis(const FilterAxis<Weight>& axis, const In* input, unsigned pitch,
                unsigned width, unsigned height, Out* output) {
@@ -105,7 +127,7 @@ void ApplyAxis(const FilterAxis<Weight>& axis, const In* input, unsigned pitch,
           value += Sum(axis.weights[j]) * input[i];
         if constexpr (fixed)
           value = std::clamp<Sum>(value >> axis.precision, 0, 255);
-        else if constexpr (!Horizontal)
+        else if constexpr (std::is_integral_v<Out>)
           value = std::clamp(std::round(value), 0.0F, 255.0F);
         output[(std::size_t(y) * width + x) * 3 + c] = static_cast<Out>(value);
       }
@@ -146,4 +168,27 @@ std::vector<std::uint8_t> ResizeRgb(std::span<const std::uint8_t> rgb,
   return output;
 }
 
+std::vector<float> ResizeRgbCubicF32(std::span<const std::uint8_t> rgb,
+                                     unsigned width, unsigned height,
+                                     unsigned out_width, unsigned out_height) {
+  if (rgb.size() != RgbSize(width, height))
+    throw std::invalid_argument("incorrect source RGB size");
+  if (width == out_width && height == out_height)
+    return {rgb.begin(), rgb.end()};
+  std::vector<float> out(RgbSize(out_width, out_height));
+  const auto x = SampleAxis(width, out_width);
+  const auto y = SampleAxis(height, out_height);
+  // Bound the intermediate on extreme aspect ratios.
+  if (std::size_t(out_width) * height <= std::size_t(out_height) * width) {
+    std::vector<float> tmp(RgbSize(out_width, height));
+    ApplyAxis<true>(x, rgb.data(), width, out_width, height, tmp.data());
+    ApplyAxis<false>(y, tmp.data(), out_width, out_width, out_height,
+                     out.data());
+  } else {
+    std::vector<float> tmp(RgbSize(width, out_height));
+    ApplyAxis<false>(y, rgb.data(), width, width, out_height, tmp.data());
+    ApplyAxis<true>(x, tmp.data(), width, out_width, out_height, out.data());
+  }
+  return out;
+}
 }  // namespace gufo::core

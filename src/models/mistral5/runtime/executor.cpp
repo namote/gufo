@@ -166,6 +166,7 @@ public:
   Bytes readout, final_norm;
   std::vector<ResidentBlock> blocks;
   std::optional<ResidentMtp> mtp;
+  std::unique_ptr<VisionEncoder> vision;
   std::size_t bytes{};
 };
 
@@ -361,7 +362,7 @@ std::uint32_t PassRows(DeviceModel& model) {
 
 std::shared_ptr<const DeviceModel> LoadDeviceModel(
     const std::filesystem::path& directory, const LoadOptions& options) {
-  const auto checkpoint = CheckpointWeights::Open(directory);
+  auto checkpoint = CheckpointWeights::Open(directory);
   auto model = std::make_shared<DeviceModel>();
   model->config = checkpoint->config;
   model->options = options;
@@ -483,6 +484,9 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
   Check(hip::attention::PrepareSelection(), "indexer selection module");
   Check(hip::ggml::PrepareProjection(), "packed projection module");
   Check(hip::ggml::PrepareRows(), "row packing module");
+  if (c.vision)
+    model->vision = std::make_unique<VisionEncoder>(std::move(checkpoint),
+                                                    model->options.chunk_rows);
   return model;
 }
 
@@ -492,8 +496,11 @@ const Config& ConfigOf(const DeviceModel& model) {
 int KvarnBitsOf(const DeviceModel& model) {
   return model.options.kvarn_bits;
 }
+VisionEncoder* VisionOf(const DeviceModel& model) {
+  return model.vision.get();
+}
 std::size_t ResidentBytes(const DeviceModel& model) {
-  return model.bytes;
+  return model.bytes + (model.vision ? model.vision->ResidentBytes() : 0);
 }
 std::uint32_t ContextOf(const DeviceModel& model) {
   return model.options.context;
@@ -693,7 +700,7 @@ struct Session::Impl {
   void Reset();
   /// A target pass; `verify` records its recurrent updates (Verify).
   void Run(std::span<const std::int32_t> tokens, std::uint32_t position,
-           const PassOutput& out, bool verify = false);
+           const PassOutput& out, bool verify, ImageRows images);
   // MTP (Session's comment)
   /// The end of the last target pass: the entries its hidden rows owe end
   /// here.
@@ -713,10 +720,11 @@ struct Session::Impl {
   /// Runs MTP entries [first, first + n) from `previous` rows; `full` runs
   /// one entry to the head and copies its logits to `out`.
   void MtpPass(std::uint32_t first, std::span<const std::int32_t> tokens,
-               const float* previous, bool full, std::span<float> out);
+               const float* previous, bool full, std::span<float> out,
+               ImageRows images = {});
   /// Stores the cache rows of every entry the last pass's hidden rows owe,
   /// `next` following them.
-  void CatchUp(std::int32_t next);
+  void CatchUp(std::int32_t next, ImageRows images = {});
   void Draft(std::int32_t token, std::span<float> logits);
   void Commit(std::uint32_t keep);
 
@@ -811,6 +819,12 @@ struct Session::Impl {
     Impl& e;
     const PassOutput* out;
     std::span<const std::int32_t> tokens;
+    ImageRows images{};
+    void insert_images() {
+      if (!images.empty())
+        InsertImages(images, e.start, e.rows, e.streams, e.c.hidden,
+                     e.c.residual.streams, e.stream);
+    }
     void embed() {
       const auto lookup = hip::embedding::ResolveEmbeddingBroadcast(
           e.m.embedding.type, e.c.hidden);
@@ -1360,6 +1374,14 @@ struct Session::Impl {
     const ResidentMtp& w;
     const float* previous;
     std::span<float> out;
+    ImageRows images;
+    void insert_images() {
+      // MTP entry j uses the input embedding from position j+1,
+      // including the first token after a restored or chunked prefix.
+      if (!images.empty())
+        InsertImages(images, e.mtp_start + 1, e.rows, e.mtp_embedding,
+                     e.c.hidden, 1, e.stream);
+    }
     void Norm(const float* x, const Bytes& weight, float* y) {
       hip::LaunchBatchedRMSNorm(x, weight.As<float>(), y, nullptr, e.rows,
                                 e.c.hidden, e.c.norm_eps, e.stream);
@@ -1425,7 +1447,7 @@ struct Session::Impl {
 void Session::Impl::MtpPass(std::uint32_t first,
                             std::span<const std::int32_t> tokens,
                             const float* previous, bool full,
-                            std::span<float> out) {
+                            std::span<float> out, ImageRows images) {
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (std::uint64_t{first} + n > m.options.context)
     throw std::length_error("Mistral 5: an MTP pass runs past the context");
@@ -1441,21 +1463,21 @@ void Session::Impl::MtpPass(std::uint32_t first,
   Check(hipMemcpyAsync(d_mtp_start, &mtp_start, sizeof(mtp_start),
                        hipMemcpyHostToDevice, stream),
         "MTP position upload");
-  MtpFrame f{*this, *m.mtp, previous, out};
+  MtpFrame f{*this, *m.mtp, previous, out, images};
   Require(core::plan::ExecutePlan(mtp_program[full], &f), "MTP pass");
   Check(hipGetLastError(), "MTP launch");
   // The uploads read host members this call may change next.
   Check(hipStreamSynchronize(stream), "MTP pass");
 }
 
-void Session::Impl::CatchUp(std::int32_t next) {
+void Session::Impl::CatchUp(std::int32_t next, ImageRows images) {
   const auto end = TargetEnd();
   if (!mtp || mtp_entry >= end)
     return;
   std::vector<std::int32_t> tokens;
   for (auto j = mtp_entry; j < end; ++j)
     tokens.push_back(EntryToken(j, next));
-  MtpPass(mtp_entry, tokens, HiddenRow(mtp_entry), false, {});
+  MtpPass(mtp_entry, tokens, HiddenRow(mtp_entry), false, {}, images);
   mtp_entry = end;
   draft_entry = end;
 }
@@ -1549,6 +1571,7 @@ void Session::Impl::Build() {
   using I = Impl;
   const core::plan::KernelTable trunk{
       {"embed", FamilyKernel<&Trunk::embed>},
+      {"insert images", FamilyKernel<&Trunk::insert_images>},
       {"mixer read", FamilyKernel<&Trunk::mixer_read>},
       {"shortcut", FamilyKernel<&Trunk::shortcut>},
       {"routed", FamilyKernel<&Trunk::routed>},
@@ -1683,6 +1706,7 @@ void Session::Impl::Build() {
         c, {false, sparse}, m.options.context, attention_kernels);
   const core::plan::KernelTable mtp_kernels{
       {"embed", FamilyKernel<&MtpFrame::embed>},
+      {"insert images", FamilyKernel<&MtpFrame::insert_images>},
       {"joined", FamilyKernel<&MtpFrame::joined>},
       {"project", FamilyKernel<&MtpFrame::project>},
       {"attention_norm", FamilyKernel<&MtpFrame::attention_norm>},
@@ -1695,7 +1719,8 @@ void Session::Impl::Build() {
       {"combine", FamilyKernel<&MtpFrame::combine>},
       {"head", FamilyKernel<&MtpFrame::head>}};
   for (bool full : {false, true})
-    mtp_program[full] = core::plan::BuildPlan(MtpList(full), mtp_kernels);
+    mtp_program[full] =
+        core::plan::BuildPlan(MtpList(full, c.vision.has_value()), mtp_kernels);
 }
 
 std::size_t Session::Impl::Allocate(bool allocate) {
@@ -1935,10 +1960,10 @@ void Session::Impl::Reset() {
 
 void Session::Impl::Run(std::span<const std::int32_t> tokens,
                         std::uint32_t position, const PassOutput& out,
-                        bool verify) {
+                        bool verify, ImageRows images) {
   // The entries the last pass's hidden rows owe end with this pass's first
   // token; the pass then overwrites those rows.
-  CatchUp(tokens.front());
+  CatchUp(tokens.front(), images);
   rows = static_cast<std::uint32_t>(tokens.size());
   start = position;
   pass = PassClassOf(rows, position + rows, c.attention.indexer.top_k, verify);
@@ -1949,7 +1974,7 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
   Check(hipMemcpyAsync(d_start, &start, sizeof(start), hipMemcpyHostToDevice,
                        stream),
         "position upload");
-  Trunk t{*this, &out, tokens};
+  Trunk t{*this, &out, tokens, images};
   Require(core::plan::ExecutePlan(
               forward[pass.prefill], &t, [this] { return ForkSide(); },
               [this] { return JoinSide(); }),
@@ -1977,7 +2002,7 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
     MtpPass(mtp_entry,
             std::span<const std::int32_t>(last_tokens)
                 .subspan(mtp_entry + 1 - last_start, end - 1 - mtp_entry),
-            HiddenRow(mtp_entry), false, {});
+            HiddenRow(mtp_entry), false, {}, images);
     mtp_entry = draft_entry = end - 1;
   }
 }
@@ -1997,18 +2022,18 @@ std::uint32_t Session::chunk_rows() const noexcept {
 }
 
 void Session::Forward(std::span<const std::int32_t> tokens,
-                      const PassOutput& out) {
+                      const PassOutput& out, ImageRows images) {
   if (tokens.empty() || tokens.size() > impl_->rows_cap)
     throw std::invalid_argument(
         "Mistral 5: a pass takes one to chunk-rows tokens");
   if (out.all_rows && !model_->options.all_row_logits)
     throw std::invalid_argument(
         "Mistral 5: every row's logits need the all_row_logits load option");
-  Pass(tokens, out, false);
+  Pass(tokens, out, false, images);
 }
 
 void Session::Pass(std::span<const std::int32_t> tokens, const PassOutput& out,
-                   bool verify) {
+                   bool verify, ImageRows images) {
   if (impl_->verifying)
     throw std::logic_error("Mistral 5: a verification awaits its commit");
   if (std::size_t{position_} + tokens.size() > model_->options.context)
@@ -2016,8 +2041,36 @@ void Session::Pass(std::span<const std::int32_t> tokens, const PassOutput& out,
   for (const auto t : tokens)
     if (t < 0 || static_cast<std::uint32_t>(t) >= model_->config.vocab)
       throw std::out_of_range("Mistral 5: token id outside the vocabulary");
+  std::size_t image_end = 0;
+  for (const auto& image : images) {
+    const auto& c = model_->config;
+    if (!c.vision || !image.cols || !image.rows || image.first < image_end ||
+        image.first > model_->options.context ||
+        (std::size_t{image.cols} + 1) * image.rows >
+            model_->options.context - image.first ||
+        image.features.size() !=
+            std::size_t{image.cols} * image.rows * c.hidden)
+      throw std::invalid_argument("Mistral 5: invalid image embedding layout");
+    image_end = image.first + (std::size_t{image.cols} + 1) * image.rows;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      const auto at = position_ + i;
+      if (at < image.first)
+        continue;
+      const auto rel = at - image.first;
+      const auto row = rel / (image.cols + 1);
+      if (row >= image.rows)
+        break;
+      const auto id = rel % (image.cols + 1) < image.cols
+                          ? c.vision->image_token
+                      : row + 1 < image.rows ? c.vision->image_break_token
+                                             : c.vision->image_end_token;
+      if (static_cast<std::uint32_t>(tokens[i]) != id)
+        throw std::invalid_argument(
+            "Mistral 5: image embedding and prompt disagree");
+    }
+  }
   try {
-    impl_->Run(tokens, position_, out, verify);
+    impl_->Run(tokens, position_, out, verify, images);
   } catch (...) {
     Fail();
     throw;

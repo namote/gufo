@@ -2,6 +2,31 @@
 
 namespace gufo::server {
 
+namespace {
+MemoryHeadroom ImageHeadroomFor(std::size_t deferred) {
+  std::size_t free = 0, total = 0;
+  if (hipMemGetInfo(&free, &total) != hipSuccess)
+    throw std::runtime_error("cannot query image memory headroom");
+  // Host: RAM left to the OS. Device: hip::kDispatchReserve, the device
+  // heap kept free for driver command submission (heap_placement.hpp).
+  return ComputeMemoryHeadroom(HostAvailableBytes(), kHostSnapshotHeadroomBytes,
+                               free, gufo::hip::kDispatchReserve, deferred);
+}
+}  // namespace
+
+MemoryCheck HipTextModelRunner::CheckRequestMemory(
+    RequestMemoryClaim claim, bool releasable_elsewhere) const {
+  return image_memory_->Check(
+      claim, [this] { return ImageHeadroomFor(DeferredRequestBytes()); },
+      releasable_elsewhere);
+}
+std::shared_ptr<void> HipTextModelRunner::ReserveRequestMemory(
+    const TextPromptContext* context) const {
+  return image_memory_->Acquire(RequestMemoryClaimFor(context), [this] {
+    return ImageHeadroomFor(DeferredRequestBytes());
+  });
+}
+
 TextRunnerResourceClaim HipSessionClaim(TextRunnerResourceClaim claim,
                                         bool device_snapshots) {
   std::size_t available = 0, total = 0;

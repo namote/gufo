@@ -280,7 +280,8 @@ public:
     return out.str();
   }
 
-  RequestMemoryClaim ImageClaim(const TextPromptContext* context) const {
+  RequestMemoryClaim RequestMemoryClaimFor(
+      const TextPromptContext* context) const override {
     const auto* image = dynamic_cast<const QwenImageContext*>(context);
     if (!image || !image->prompt || image->prompt->images.empty())
       return {};
@@ -301,32 +302,8 @@ public:
     }
     return claim;
   }
-  static MemoryHeadroom ImageHeadroomFor(std::size_t deferred) {
-    std::size_t free = 0, total = 0;
-    if (hipMemGetInfo(&free, &total) != hipSuccess)
-      throw std::runtime_error("cannot query image memory headroom");
-    // Host: RAM left to the OS. Device: hip::kDispatchReserve, the device
-    // heap kept free for driver command submission (heap_placement.hpp).
-    return ComputeMemoryHeadroom(HostAvailableBytes(),
-                                 kHostSnapshotHeadroomBytes, free,
-                                 gufo::hip::kDispatchReserve, deferred);
-  }
-  RequestMemoryClaim RequestMemoryClaimFor(
-      const TextPromptContext* context) const override {
-    return ImageClaim(context);
-  }
-  MemoryCheck CheckRequestMemory(RequestMemoryClaim claim,
-                                 bool releasable_elsewhere) const override {
-    return image_memory_->Check(
-        claim,
-        [this] { return ImageHeadroomFor(model_->DeferredScratchBytes()); },
-        releasable_elsewhere);
-  }
-  std::shared_ptr<void> ReserveRequestMemory(
-      const TextPromptContext* context) const override {
-    return image_memory_->Acquire(ImageClaim(context), [this] {
-      return ImageHeadroomFor(model_->DeferredScratchBytes());
-    });
+  std::size_t DeferredRequestBytes() const override {
+    return model_->DeferredScratchBytes();
   }
 
   std::size_t ReleaseOptionalDeviceMemory() override {
@@ -874,8 +851,6 @@ private:
   mutable std::uint64_t logged_wide_maps_{0};
   mutable std::uint64_t logged_wide_refusals_{0};
   mutable std::string logged_wide_refused_;
-  std::shared_ptr<RequestMemoryBudget> image_memory_ =
-      std::make_shared<RequestMemoryBudget>();
   std::shared_ptr<QwenFlashNextModel> model_;
   std::shared_ptr<hip::KvBlockPool> kv_pool_;
   bool use_mtp_;

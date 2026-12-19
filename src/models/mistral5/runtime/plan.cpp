@@ -12,6 +12,17 @@ namespace gufo::models::mistral5::runtime {
 namespace decoder = families::decoder;
 using core::plan::Format;
 
+namespace {
+void Embed(LaunchList& plan, Buffer tokens, Buffer output, bool vision) {
+  plan.Add("embed", {tokens}, {output});
+  if (vision) {
+    const Buffer images{"image features"};
+    plan.inputs.push_back(images);
+    plan.Add("insert images", {images, output}, {output});
+  }
+}
+}  // namespace
+
 LaunchList ForwardList(const Config& config, bool routed_beside_mixer) {
   auto trunk = decoder::TrunkPlan(config.Decoder()).graph;
   const Buffer tokens{"tokens", 0, Format::kI32}, residual{"residual"},
@@ -21,7 +32,7 @@ LaunchList ForwardList(const Config& config, bool routed_beside_mixer) {
   for (const auto& b : trunk.inputs)
     if (b != residual)
       list.inputs.push_back(b);
-  list.Add("embed", {tokens}, {residual});
+  Embed(list, tokens, residual, config.vision.has_value());
   for (auto& op : trunk.launches) {
     // The mixer of an expert block publishes the streams' shortcut row;
     // the experts' routed part reads only that row, so it can run on the
@@ -207,14 +218,14 @@ Program AttentionCacheProgram(const KernelTable& kernels) {
   return core::plan::BuildPlan(std::move(list), kernels);
 }
 
-LaunchList MtpList(bool full) {
+LaunchList MtpList(bool full, bool vision) {
   const Buffer tokens{"tokens", 0, Format::kI32}, previous{"previous hidden"},
       embedding{"embedding"}, joined{"joined"}, x{"x"}, mixed{"mixed"},
       cache{"kv", 0, Format::kF16}, index{"index blocks", 0, Format::kF16},
       block{"block"}, res{"residual"}, mix{"mix"}, sc{"shortcut"},
       ffn{"ffn result"}, out{"mtp hidden"}, logits{"logits"};
   LaunchList list{{tokens, previous, cache, index}, {cache, index}, {}};
-  list.Add("embed", {tokens}, {embedding});
+  Embed(list, tokens, embedding, vision && !full);
   list.Add("joined", {embedding, previous}, {joined});
   list.Add("project", {joined}, {x});
   list.Add("attention_norm", {x}, {mixed});
@@ -351,8 +362,9 @@ unsigned DenseKey(PassClass pass) {
 
 namespace {
 constexpr std::string_view kForward[]{
-    "embed",     "mixer read",   "shortcut",    "routed",  "recurrent",
-    "attention", "feed forward", "feed finish", "readout", "head"};
+    "embed",       "insert images", "mixer read", "shortcut",
+    "routed",      "recurrent",     "attention",  "feed forward",
+    "feed finish", "readout",       "head"};
 constexpr std::string_view kVisit[]{"read",  "shortcut",   "mixer",
                                     "ffn",   "ffn_shared", "add",
                                     "write", "write_sum"};
@@ -375,9 +387,9 @@ constexpr std::string_view kDense[]{"up", "down", "up_q8", "down_q8"};
 constexpr std::string_view kProjection[]{"pack_rows",  "vec",  "tile",
                                          "tiled_gemm", "half", "half_gemm"};
 constexpr std::string_view kMtp[]{
-    "embed",         "joined",    "project",  "attention_norm",
-    "cache",         "attention", "residual", "ffn_norm",
-    "shortcut_norm", "ffn",       "combine",  "head"};
+    "embed", "insert images", "joined",   "project",  "attention_norm",
+    "cache", "attention",     "residual", "ffn_norm", "shortcut_norm",
+    "ffn",   "combine",       "head"};
 }  // namespace
 
 std::span<const std::string_view> ForwardKernels() {

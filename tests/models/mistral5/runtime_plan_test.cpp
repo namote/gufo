@@ -143,6 +143,8 @@ void TrunkOrder(const m5::Config& c, bool beside) {
           "expert blocks run their routed part beside the mixer");
   Require(names.front() == "embed" && names.back() == "head",
           "the pass embeds first and ends in the head");
+  Require((names.at(1) == "insert images") == c.vision.has_value(),
+          "vision patches are inserted before residual reads");
   std::size_t feeds = 0, mixers = 0;
   for (const auto& n : names) {
     feeds += n == "feed forward";
@@ -281,6 +283,13 @@ void Mtp(const m5::Config& c) {
           "on the shortcut of x, shared expert on res, norm, head");
   const auto cache = Names(
       gufo::core::plan::BuildPlan(rt::MtpList(false), Table(rt::MtpKernels())));
+  const auto visual = Names(gufo::core::plan::BuildPlan(
+      rt::MtpList(false, true), Table(rt::MtpKernels())));
+  Require(visual.at(1) == "insert images" && visual.at(2) == "joined" &&
+              !Has(Names(gufo::core::plan::BuildPlan(rt::MtpList(true, true),
+                                                     Table(rt::MtpKernels()))),
+                   "insert images"),
+          "only the prompt MTP cache joins visual features");
   const std::vector<std::string> want_cache{"embed", "joined", "project",
                                             "attention_norm", "cache"};
   Require(cache == want_cache,

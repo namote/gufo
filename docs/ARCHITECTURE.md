@@ -214,6 +214,16 @@ cache identity, framed by timestamp text. The patch transform reads the
 pair's two frames; an image repeats its one frame. Attention consumes Q/K/V from all chunks before their workspace is
 reused for the row-local residual projection and feed-forward block.
 
+Mistral 5 binds the checkpoint's embedded vision tower on its first admitted
+image. It uses the shared pre-normalized block, patch transforms, dense
+bidirectional attention, RMSNorm, BLAS projections and gated activation.
+The model defines its two-axis rotary layout, channel-major merge order and
+adapter. Its Tekken renderer binds a digest of normalized RGB, geometry and
+position to the prefix after each image starts. A live checkpoint uses only
+the identities through its actual position, including after cancellation.
+An explicit plan step inserts the projected rows into all residual streams
+after embedding. The MTP step uses the same rows shifted by one token.
+
 Block bindings declare slot codecs for snapshot regions and grouped state
 operations. Wide verification uses the codec plan to take and restore the
 recurrent and PLE bases. Its segment geometry fixes which GDN, convolution and

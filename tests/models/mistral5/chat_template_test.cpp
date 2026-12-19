@@ -8,6 +8,7 @@
 #include "src/models/mistral5/chat_template.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +18,9 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/media/image_generation.hpp"
+#include "src/core/media/image_resize.hpp"
+#include "src/models/mistral5/image.hpp"
 #include "tests/models/mistral5/fixture.hpp"
 
 namespace {
@@ -102,7 +106,22 @@ void TestGoldens(const ChatTemplate& chat) {
                          {ChatRole::kUser, "What is the weather in Paris?"}});
     request.tools = {WeatherTool()};
     request.reasoning.effort = gufo::ReasoningEffort::kMax;
-    Same(chat.Render(request), kSystemToolsMax, "system, tools, effort max");
+    ChatTemplate::Offsets offsets;
+    const auto ids = chat.Render(request, &offsets);
+    Same(ids, kSystemToolsMax, "system, tools, effort max");
+    Check(offsets.system == 77 && ids.at(offsets.system) == 36,
+          "shared checkpoint precedes the variable effort");
+    request.reasoning.effort = gufo::ReasoningEffort::kLow;
+    request.messages.back().content = "A different question.";
+    const auto other = chat.Render(request);
+    Check(std::equal(ids.begin(), ids.begin() + offsets.system, other.begin()),
+          "shared tools and system prefix survives a new question");
+    request.tools.clear();
+    (void)chat.Render(request, &offsets);
+    Check(offsets.system == 9, "leading system message alone");
+    request.messages.erase(request.messages.begin());
+    (void)chat.Render(request, &offsets);
+    Check(offsets.system == 0, "no instructions to checkpoint");
   }
   {
     ChatRequest request(
@@ -158,20 +177,22 @@ void TestFraming(const gufo::tokenization::TekkenTokenizer& tokenizer,
     ChatRequest request(
         {{ChatRole::kUser, "Hi"}, {ChatRole::kAssistant, "Hello  "}});
     request.continue_final_message = true;
-    std::size_t start = 0;
-    const auto ids = chat.Render(request, &start);
+    ChatTemplate::Offsets offsets;
+    const auto ids = chat.Render(request, &offsets);
     auto tail = text("Hello");
-    Check(start + tail.size() == ids.size(), "answer penalty prefix");
+    Check(offsets.continuation + tail.size() == ids.size(),
+          "answer penalty prefix");
     Check(ids.size() >= tail.size() &&
               Ids(ids.end() - static_cast<std::ptrdiff_t>(tail.size()),
                   ids.end()) == tail,
           "continued answer ends with its text, without spaces or </s>");
     request.messages.back() = {ChatRole::kAssistant, "", {}, "Let me"};
     request.continue_final_reasoning = true;
-    const auto open = chat.Render(request, &start);
+    const auto open = chat.Render(request, &offsets);
     tail = text("Let me");
     tail.insert(tail.begin(), 34U);
-    Check(start + tail.size() == open.size(), "thought penalty prefix");
+    Check(offsets.continuation + tail.size() == open.size(),
+          "thought penalty prefix");
     Check(Ids(open.end() - static_cast<std::ptrdiff_t>(tail.size()),
               open.end()) == tail,
           "continued thought is an open [THINK]");
@@ -196,7 +217,102 @@ void TestFraming(const gufo::tokenization::TekkenTokenizer& tokenizer,
         message.images.push_back({});
         (void)chat.Render(ChatRequest({message}));
       },
-      "image input", "image input before the vision encoder exists");
+      "image input", "image input with no vision encoder");
+}
+
+void TestImages(const ChatTemplate& chat) {
+  namespace m5 = gufo::models::mistral5;
+  const auto v = *m5::Config::Parse(Fixture()).vision;
+  chat.CheckImageTokens(v);
+  const auto png = [](std::uint8_t red) {
+    gufo::media::image::Image img{29, 55, {}};
+    for (int i = 0; i < img.width * img.height; ++i)
+      img.rgba.insert(img.rgba.end(), {red, 0, 128, 255});
+    return std::make_shared<const std::vector<std::uint8_t>>(
+        gufo::media::image::EncodePng(img));
+  };
+  const auto a = png(200), b = png(20);
+  ChatMessage msg(ChatRole::kUser, "A B");
+  msg.images = {{3, a}};
+  m5::ImageCache cache(1024 * 1024);
+  m5::ImagePrompt one;
+  m5::ImageRenderer renderer{v, 500, &one, &cache};
+  const auto render = [&] {
+    return chat.Render(ChatRequest({msg}), nullptr, &renderer);
+  };
+  const auto ids = render();
+  const auto first = one.images.at(0).first;
+  const Ids shape{10, 10, 12, 10, 10, 13};
+  Check(ids.at(first - 1) == 3 &&
+            std::equal(shape.begin(), shape.end(), ids.begin() + first) &&
+            ids.at(first + shape.size()) != 4,
+        "one trailing image precedes the text");
+  Check(one.CacheIdentity(first).empty() &&
+            one.CacheIdentity(first + 1).size() == 32,
+        "image identity begins with the first image token");
+  const auto first_pixels = one.images.at(0).Pixels(v);
+  const auto& rgb = first_pixels->rgb;
+  Check(
+      rgb.size() == 56 * 56 * 3 &&
+          std::abs(rgb[0] - (200.F / 255 - .48145466F) / .26862954F) < 1e-5 &&
+          std::abs(rgb[1] + .45782750F / .26130258F) < 1e-5 &&
+          std::abs(rgb.back() - (128.F / 255 - .40821073F) / .27577711F) < 1e-5,
+      "cubic RGB and channel normalization");
+  renderer.prompt = nullptr;
+  Check(render() == ids && cache.Stats().hits == 1,
+        "count path uses identical image tokens");
+  auto numbered = ChatRequest({msg, msg});
+  numbered.add_vision_id = true;
+  const auto numbered_ids = chat.Render(numbered, nullptr, &renderer);
+  std::string labels;
+  chat.DecodeGenerated(numbered_ids, &labels);
+  Check(labels.find("Picture 1: ") < labels.find("Picture 2: ") &&
+            labels.find("Picture 2: ") != std::string::npos,
+        "optional picture numbers continue across messages");
+  msg.images = {{0, a}, {1, b}, {1, a}};
+  m5::ImagePrompt three;
+  renderer.prompt = &three;
+  const auto multi = render();
+  const auto second = three.images.at(1).first;
+  Check(first == three.images.at(0).first && second > first + 6 &&
+            three.images.at(2).first == second + 6 &&
+            three.images.at(0).Pixels(v) == three.images.at(2).Pixels(v) &&
+            three.images.at(1).Pixels(v) != three.images.at(0).Pixels(v),
+        "interleaving and equal offsets preserve order");
+  Check(std::ranges::equal(three.CacheIdentity(second), one.cache_identity) &&
+            !std::ranges::equal(three.CacheIdentity(second + 1),
+                                one.cache_identity),
+        "prefix before the next image retains its identity");
+  msg.images[1].bytes = a;
+  m5::ImagePrompt other;
+  renderer.prompt = &other;
+  Check(render() == multi && other.cache_identity != three.cache_identity &&
+            std::ranges::equal(other.CacheIdentity(second),
+                               three.CacheIdentity(second)),
+        "identical visual tokens do not alias different pixels");
+  msg.role = ChatRole::kTool;
+  renderer.prompt = nullptr;
+  const auto tool = render();
+  Check(std::ranges::count(tool, 10U) == 12, "images in tool results");
+  msg.images[1].video = true;
+  Rejects([&] { (void)render(); }, "still image", "video is unsupported");
+  msg.images = {{3, a}, {0, b}};
+  Rejects([&] { (void)render(); }, "offset", "backward image offsets");
+  renderer.cancelled = [] { return true; };
+  Rejects([&] { (void)render(); }, "cancelled", "cancel before decoding");
+  renderer.cancelled = {};
+  renderer.limit = 4;
+  Rejects([&] { (void)render(); }, "context",
+          "check expansion before encoding");
+  renderer.cache = nullptr;
+  renderer.limit = 500;
+  msg.images = {{0, a}};
+  m5::ImagePrompt uncached;
+  renderer.prompt = &uncached;
+  (void)render();
+  const auto& span = uncached.images.at(0);
+  Check(span.cached.expired() && span.Pixels(v)->digest == first_pixels->digest,
+        "an evicted image is reconstructed from the request bytes");
 }
 
 void TestEffort() {
@@ -289,6 +405,7 @@ int main() {
   const ChatTemplate chat(tokenizer);
   TestGoldens(chat);
   TestFraming(tokenizer, chat);
+  TestImages(chat);
   TestEffort();
   TestGenerated(tokenizer, chat);
   if (failures)

@@ -51,6 +51,9 @@ public:
                 std::uint32_t expert = 0) const {
     const auto& t = Entry(scope, index, field, Part::kWeight, expert);
     Linear m{t.dtype, t.shape.at(0), t.shape.at(1), Data(t), nullptr, nullptr};
+    // A patch filter is [out, channels, patch height, patch width].
+    for (std::size_t i = 2; i < t.shape.size(); ++i)
+      m.cols *= t.shape[i];
     if (Has(scope, index, field, Part::kQscale, expert))
       m.qscale = Data(Entry(scope, index, field, Part::kQscale, expert));
     if (Has(scope, index, field, Part::kBlockScale, expert)) {
@@ -227,6 +230,27 @@ std::unique_ptr<CheckpointWeights> CheckpointWeights::Open(
     m->attention = bind.Attention(Scope::kMtp, 0);
     m->moe = bind.Moe(Scope::kMtp, 0, c.moe.experts);
     w->mtp = std::move(m);
+  }
+  if (c.vision) {
+    auto v = std::make_unique<VisionWeights>();
+    const auto matrix = [&](Tensor field, std::uint32_t i = 0) {
+      return bind.Matrix(Scope::kVision, i, field);
+    };
+    v->patch = matrix(Tensor::kVisionPatch);
+    v->pre_norm = bind.Floats(Scope::kVision, 0, Tensor::kVisionPreNorm);
+    v->merge_norm = bind.Floats(Scope::kVision, 0, Tensor::kVisionMergeNorm);
+    v->merge = matrix(Tensor::kVisionMerge);
+    v->adapter_in = matrix(Tensor::kAdapterIn);
+    v->adapter_out = matrix(Tensor::kAdapterOut);
+    for (unsigned i = 0; i < c.vision->layers; ++i)
+      v->layers.push_back(
+          {bind.Floats(Scope::kVision, i, Tensor::kVisionAttentionNorm),
+           bind.Floats(Scope::kVision, i, Tensor::kVisionFfnNorm),
+           matrix(Tensor::kVisionQ, i), matrix(Tensor::kVisionK, i),
+           matrix(Tensor::kVisionV, i), matrix(Tensor::kVisionOut, i),
+           matrix(Tensor::kVisionGate, i), matrix(Tensor::kVisionUp, i),
+           matrix(Tensor::kVisionDown, i)});
+    w->vision = std::move(v);
   }
   return w;
 }

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "src/core/json.hpp"
+#include "src/models/mistral5/image.hpp"
 
 namespace gufo::models::mistral5 {
 
@@ -66,12 +67,6 @@ std::uint32_t Special(const tokenization::TekkenTokenizer& tokenizer,
     throw std::invalid_argument("tekken vocabulary lacks the " +
                                 std::string(spelling) + " token");
   return *id;
-}
-
-void RejectImages(const ChatMessage& message) {
-  if (!message.images.empty())
-    throw std::invalid_argument(
-        "Mistral 5 image input is not supported by this build");
 }
 
 }  // namespace
@@ -135,6 +130,41 @@ void ChatTemplate::Text(std::string_view text,
   tokenizer_.Encode(text, ids);
 }
 
+void ChatTemplate::CheckImageTokens(const Vision& v) const {
+  if (Special(tokenizer_, "[IMG]") != v.image_token ||
+      Special(tokenizer_, "[IMG_BREAK]") != v.image_break_token ||
+      Special(tokenizer_, "[IMG_END]") != v.image_end_token)
+    throw std::invalid_argument(
+        "Mistral 5: tokenizer and vision image tokens differ");
+}
+
+void ChatTemplate::Content(const ChatMessage& message,
+                           const ImageRenderer* images, std::size_t* picture,
+                           std::vector<std::uint32_t>* ids) const {
+  const std::string_view content = message.content;
+  std::size_t at = 0;
+  for (const auto& part : message.images) {
+    if (part.offset < at || part.offset > content.size() ||
+        (part.offset < content.size() &&
+         (static_cast<unsigned char>(content[part.offset]) & 0xc0) == 0x80))
+      throw std::invalid_argument("Mistral 5: invalid image offset");
+    // Tekken v15 places a single trailing image before the text.
+    const auto offset =
+        message.images.size() == 1 && part.offset == content.size()
+            ? 0
+            : part.offset;
+    const auto prefix = content.substr(at, offset - at);
+    if (picture)
+      Text(std::string(prefix) + "Picture " + std::to_string(++*picture) + ": ",
+           ids);
+    else
+      Text(prefix, ids);
+    images->Append(part, *ids);
+    at = offset;
+  }
+  Text(content.substr(at), ids);
+}
+
 void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
                              bool prefix_reasoning,
                              std::vector<std::uint32_t>* ids) const {
@@ -188,7 +218,10 @@ void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
 }
 
 std::vector<std::uint32_t> ChatTemplate::Render(
-    const server::ChatRequest& request, std::size_t* continuation_start) const {
+    const server::ChatRequest& request, Offsets* offsets,
+    const ImageRenderer* images) const {
+  if (offsets)
+    *offsets = {};
   const auto effort = ResolveReasoningEffort(request.reasoning);
   if (request.continue_final_message &&
       (request.messages.empty() ||
@@ -203,9 +236,17 @@ std::vector<std::uint32_t> ChatTemplate::Render(
           : std::span<const tokenization::ChatTool>{request.tools};
 
   std::vector<std::uint32_t> ids{ids_.bos};
+  std::size_t picture = 0;
+  bool instructions = true;
+  auto* numbering = request.add_vision_id ? &picture : nullptr;
   for (auto message = request.messages.begin();
        message != request.messages.end(); ++message) {
-    RejectImages(*message);
+    if (!message->images.empty() &&
+        (!images || (message->role != ChatRole::kUser &&
+                     message->role != ChatRole::kTool)))
+      throw std::invalid_argument(
+          "Mistral 5: image input requires a vision encoder and a user or tool "
+          "message");
     switch (message->role) {
       case ChatRole::kSystem:
       case ChatRole::kDeveloper:
@@ -222,6 +263,10 @@ std::vector<std::uint32_t> ChatTemplate::Render(
             Text(ToolsJson(tools), &ids);
             ids.push_back(ids_.tools_end);
           }
+          // System instructions and tools have a stable token boundary.
+          // A change of effort or user content may reuse that entire prefix.
+          if (offsets && instructions && ids.size() > 1)
+            offsets->system = ids.size();
           auto settings = json::Value::object();
           settings["reasoning_effort"] = std::string(EffortName(effort));
           ids.push_back(ids_.settings);
@@ -229,21 +274,23 @@ std::vector<std::uint32_t> ChatTemplate::Render(
           ids.push_back(ids_.settings_end);
         }
         ids.push_back(ids_.inst);
-        Text(message->content, &ids);
+        Content(*message, images, numbering, &ids);
         ids.push_back(ids_.inst_end);
         break;
       case ChatRole::kAssistant: {
         const bool prefix = request.continue_final_message &&
                             message + 1 == request.messages.end();
-        if (prefix && continuation_start)
-          *continuation_start = ids.size();
+        instructions = false;
+        if (prefix && offsets)
+          offsets->continuation = ids.size();
         Assistant(*message, prefix, prefix && request.continue_final_reasoning,
                   &ids);
         break;
       }
       case ChatRole::kTool:
+        instructions = false;
         ids.push_back(ids_.results);
-        Text(message->content, &ids);
+        Content(*message, images, numbering, &ids);
         ids.push_back(ids_.results_end);
         break;
     }

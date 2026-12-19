@@ -138,6 +138,24 @@ individual request decode rates. Qwen27B's single-user peak uses the short-promp
 C1 workload. Audio excludes loading.
 Each model guide lists the required files and complete benchmark settings.
 
+### Mistral 5 Nano preview
+
+Point `--model` at the native NemoChonk-Nano-95B-A7B-Preview directory
+containing `params.json`, `tekken.json`, the weight index and all shards.
+The same checkpoint supplies the MTP head and still-image encoder. The
+encoder loads on the first image request.
+
+```sh
+./build/release/gufo serve llm --model /path/to/nemochonk-nano \
+  --context 32768 --speculative mtp --draft-tokens 7 --draft-policy adaptive \
+  --kv-cache-type kvarn-k4v4
+```
+
+The default KV format is `fp16`. The symmetric `kvarn-k4v4`, `kvarn-k6v6`
+and `kvarn-k8v8` options compress the main attention keys and values.
+The indexer and MTP keep FP16 caches. Use `--speculative off` for
+autoregressive decoding. The model reasons at `low`, `high` or `max` effort.
+
 ## Philosophy
 
 - Contributions are welcome! We need the help of Strix Halo community to keep improving gufo!

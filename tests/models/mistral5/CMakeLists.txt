@@ -42,6 +42,8 @@ target_link_libraries(mistral5_reference_probe PRIVATE
 if (ENGINE_ENABLE_HIP)
   add_executable(mistral5_device_probe EXCLUDE_FROM_ALL device_probe.cpp)
   target_link_libraries(mistral5_device_probe PRIVATE gufo_mistral5 gufo_text_models)
+  add_mistral5_test(vision_gpu gufo_mistral5_reference
+    "hip;gpu;gfx1151;external-model")
   # Greedy MTP decoding equals autoregressive decoding on the device.
   add_mistral5_test(mtp_greedy gufo_mistral5 "hip;gpu;gfx1151;external-model")
   # Capture, restore, fork and prefix reuse through the cache adapter equal

@@ -12,11 +12,11 @@ __device__ inline uint2 PatchCoordinate(unsigned token, unsigned grid_width,
 // ordering. Temporal frame t reads `pixels + t * frame_stride`; a zero stride
 // replicates one image over all frames. A partial patch reads the caller's
 // padding value.
-template<class T, class Normalize>
-void Patchify(const uint8_t* pixels, T* patches, unsigned width,
-              unsigned height, unsigned grid_width, unsigned size,
-              unsigned frames, unsigned merge, unsigned begin, unsigned rows,
-              float fill, hipStream_t stream, Normalize normalize,
+template<class T, class Normalize, class Pixel>
+void Patchify(const Pixel* pixels, T* patches, unsigned width, unsigned height,
+              unsigned grid_width, unsigned size, unsigned frames,
+              unsigned merge, unsigned begin, unsigned rows, float fill,
+              hipStream_t stream, Normalize normalize,
               size_t frame_stride = 0) {
   const unsigned plane = size * size, inner = 3 * frames * plane;
   elementwise::Transform(
@@ -60,15 +60,29 @@ __device__ float Position(const T* table, unsigned c, unsigned hidden,
   p = round(p + term(x0, y1, (1 - dx) * dy));
   return round(p + term(x1, y1, dx * dy));
 }
-template<class T>
+// A merge flattens either [patch,channel] or [channel,patch].
+template<bool ChannelFirst = false, class T>
 void MergePatches(const float* x, T* dst, unsigned width, unsigned hidden,
                   unsigned merge, unsigned first, unsigned out_stride,
                   size_t total, hipStream_t stream) {
   const size_t features = size_t(merge) * merge * hidden;
   elementwise::Transform(total, stream, [=] __device__(size_t i) {
     const auto cell = PatchCoordinate(i / hidden, width, merge);
-    dst[(i / features) * out_stride + i % features] =
+    const auto col =
+        ChannelFirst ? (i % hidden) * merge * merge + (i % features) / hidden
+                     : i % features;
+    dst[(i / features) * out_stride + col] =
         T(x[(size_t(first) + cell.y * width + cell.x) * hidden + i % hidden]);
   });
+}
+// Broadcast selected visual rows across the residual streams.
+inline void InjectRows(hipStream_t stream, float* hidden,
+                       const float* embedding, std::uint32_t rows,
+                       std::uint32_t width, std::uint32_t hc) {
+  ::gufo::hip::elementwise::Transform(
+      size_t(rows) * width * hc, stream, [=] __device__(size_t i) {
+        const auto row = i / (width * hc);
+        hidden[i] = embedding[row * width + i % width];
+      });
 }
 }  // namespace gufo::hip::vision

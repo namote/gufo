@@ -21,6 +21,8 @@
 
 namespace gufo::models::mistral5 {
 
+struct ImagePixels;
+
 struct ReferenceOptions {
   /// Quantize "MXFP8" weights to e4m3 with their qscale (definition); off
   /// uses the stored BF16 values.
@@ -44,9 +46,13 @@ class Reference {
 public:
   Reference(const CheckpointWeights& weights, ReferenceOptions options);
 
+  /// Normalized pixels to one text-width embedding per merged cell.
+  [[nodiscard]] std::vector<float> EncodeImage(const ImagePixels& image);
+
   /// Runs `token` at the next position; `logits` (vocab floats) receives the
   /// next-token logits.
-  void Step(std::int32_t token, std::span<float> logits);
+  void Step(std::int32_t token, std::span<float> logits,
+            std::span<const float> image_row = {});
   /// The final post-norm hidden of the last Step (MTP depth-1 input).
   [[nodiscard]] std::span<const float> Hidden() const noexcept {
     return hidden_;
@@ -55,7 +61,8 @@ public:
   /// One MTP application: `token` with `h_prev` (the target's Hidden() at
   /// depth 1, the previous h_out after). Appends to the MTP caches.
   void MtpStep(std::int32_t token, std::span<const float> h_prev,
-               std::span<float> logits, std::span<float> h_out);
+               std::span<float> logits, std::span<float> h_out,
+               std::span<const float> image_row = {});
 
   [[nodiscard]] std::size_t Position() const noexcept { return position_; }
   [[nodiscard]] std::size_t MtpPosition() const noexcept {
@@ -76,7 +83,8 @@ private:
   };
 
   void MatVec(const Linear& m, std::span<const float> x, std::span<float> y);
-  void Embed(std::int32_t token, std::span<float> out);
+  void Embed(std::int32_t token, std::span<float> out,
+             std::span<const float> image_row);
   void Read(std::span<const float> logits, std::span<const float> norm,
             std::span<float> out);
   void Write(const Connection& c, std::span<const float> u);

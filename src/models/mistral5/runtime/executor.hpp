@@ -20,6 +20,7 @@
 
 #include "src/core/quant/mxfp4.hpp"
 #include "src/models/mistral5/config.hpp"
+#include "src/models/mistral5/runtime/vision.hpp"
 
 namespace gufo::models::mistral5::runtime {
 
@@ -85,6 +86,7 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
     const std::filesystem::path& directory, const LoadOptions& options);
 const Config& ConfigOf(const DeviceModel& model);
 int KvarnBitsOf(const DeviceModel& model);
+VisionEncoder* VisionOf(const DeviceModel& model);
 /// Device bytes of the resident weights.
 std::size_t ResidentBytes(const DeviceModel& model);
 /// The load's capacities: positions per session and rows per pass.
@@ -131,7 +133,8 @@ public:
   /// session's position and advances it. Throws std::length_error past the
   /// context, std::runtime_error when a launch fails; a failed pass leaves the
   /// session reset to position zero.
-  void Forward(std::span<const std::int32_t> tokens, const PassOutput& out);
+  void Forward(std::span<const std::int32_t> tokens, const PassOutput& out,
+               ImageRows images = {});
   /// Back to position zero with empty state.
   void Reset();
 
@@ -227,7 +230,7 @@ public:
 
 private:
   void Pass(std::span<const std::int32_t> tokens, const PassOutput& out,
-            bool verify);
+            bool verify, ImageRows images = {});
   void Fail() noexcept;
   struct Impl;
   std::shared_ptr<const DeviceModel> model_;

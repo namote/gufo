@@ -1,5 +1,6 @@
 #include "src/models/mistral5/config.hpp"
 
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -186,6 +187,19 @@ Vision ReadVision(Object& v, std::uint32_t vocab) {
   v.Require("adapter_bias", false);
   v.Require("projector_gelu_tanh_approximate", true);
   v.CheckKeys();
+  Check(out.channels == 3, "vision input must be RGB");
+  const auto stride = std::uint64_t{out.patch} * out.merge;
+  Check(out.max_image_size % stride == 0 && out.image_size % stride == 0 &&
+            out.image_size <= out.max_image_size &&
+            std::uint64_t{out.max_image_size} * out.max_image_size <=
+                std::numeric_limits<std::uint32_t>::max() / out.channels &&
+            std::uint64_t{out.merge} * out.merge <=
+                std::numeric_limits<std::uint32_t>::max() / out.hidden,
+        "invalid vision patch grid");
+  Check(out.image_token != out.image_break_token &&
+            out.image_token != out.image_end_token &&
+            out.image_break_token != out.image_end_token,
+        "image tokens must be distinct");
   // 2D RoPE splits each head's frequencies between height and width.
   Check(out.hidden % out.heads == 0 && (out.hidden / out.heads) % 4 == 0,
         "vision head width must be a multiple of 4");

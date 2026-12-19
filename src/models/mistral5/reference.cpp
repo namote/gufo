@@ -121,7 +121,16 @@ void Reference::MatVec(const Linear& m, std::span<const float> x,
   });
 }
 
-void Reference::Embed(std::int32_t token, std::span<float> out) {
+void Reference::Embed(std::int32_t token, std::span<float> out,
+                      std::span<const float> image_row) {
+  if (!image_row.empty()) {
+    if (!c_.vision ||
+        token != static_cast<std::int32_t>(c_.vision->image_token) ||
+        image_row.size() != out.size())
+      throw std::invalid_argument("reference: invalid image row");
+    std::ranges::copy(image_row, out.begin());
+    return;
+  }
   if (token < 0 || static_cast<std::uint64_t>(token) >= w_.embedding.rows)
     throw std::out_of_range("token id outside the vocabulary");
   DecodeRow(w_.embedding, static_cast<std::uint64_t>(token), options_.nibbles,
@@ -291,10 +300,11 @@ void Reference::Routed(const MoeWeights& w, std::span<const float> x,
   MatVec(w.latent_up, r, out);
 }
 
-void Reference::Step(std::int32_t token, std::span<float> logits) {
+void Reference::Step(std::int32_t token, std::span<float> logits,
+                     std::span<const float> image_row) {
   const std::size_t dim = c_.hidden, streams = c_.residual.streams;
   std::vector<float> e(dim), x(dim), xs(dim), xf(dim), u(dim), u2(dim);
-  Embed(token, e);
+  Embed(token, e, image_row);
   for (std::size_t s = 0; s < streams; ++s)
     std::copy(e.begin(), e.end(), streams_.begin() + s * dim);
 
@@ -328,7 +338,8 @@ void Reference::Step(std::int32_t token, std::span<float> logits) {
 }
 
 void Reference::MtpStep(std::int32_t token, std::span<const float> h_prev,
-                        std::span<float> logits, std::span<float> h_out) {
+                        std::span<float> logits, std::span<float> h_out,
+                        std::span<const float> image_row) {
   if (!w_.mtp)
     throw std::logic_error("the checkpoint has no MTP module");
   if (h_prev.size() != c_.hidden || h_out.size() != c_.hidden ||
@@ -339,7 +350,7 @@ void Reference::MtpStep(std::int32_t token, std::span<const float> h_prev,
   std::vector<float> joined(2 * dim);
   const auto e = std::span(joined).first(dim);
   const auto hh = std::span(joined).subspan(dim, dim);
-  Embed(token, e);
+  Embed(token, e, image_row);
   RmsNorm(e, m.norm_embedding.data(), c_.norm_eps);
   std::copy(h_prev.begin(), h_prev.end(), hh.begin());
   RmsNorm(hh, m.norm_hidden.data(), c_.norm_eps);

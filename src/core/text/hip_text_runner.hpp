@@ -77,6 +77,16 @@ public:
     }
   }
 
+  MemoryCheck CheckRequestMemory(RequestMemoryClaim claim,
+                                 bool releasable_elsewhere) const override;
+  std::shared_ptr<void> ReserveRequestMemory(
+      const TextPromptContext* context) const override;
+
+protected:
+  virtual std::size_t DeferredRequestBytes() const { return 0; }
+  std::shared_ptr<RequestMemoryBudget> image_memory_ =
+      std::make_shared<RequestMemoryBudget>();
+
 private:
   hipStream_t probe_stream_{};
   void* probe_buffer_{};

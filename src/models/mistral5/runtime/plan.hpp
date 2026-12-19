@@ -167,7 +167,7 @@ Program AttentionCacheProgram(const KernelTable& kernels);
 /// the module's own MQA and indexer cache. `full` runs every step; otherwise
 /// the pass stores only its rows' attention cache (AttentionCacheProgram):
 /// the rows a later query attends to whose outputs nothing reads.
-LaunchList MtpList(bool full);
+LaunchList MtpList(bool full, bool vision = false);
 
 // ------------------------------------------------------------------ GDP
 
