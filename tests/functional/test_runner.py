@@ -901,6 +901,19 @@ class FunctionalRunnerTest(unittest.TestCase):
         self.assertEqual(requests[7]["messages"], requests[8]["messages"])
         self.assertEqual(requests[7]["messages"], requests[-1]["messages"])
 
+    def test_exact_cache_controls_close_required_thoughts(self):
+        from thinking import bounded, exact_answer_controls
+        self.assertEqual(exact_answer_controls(), {})
+        with patch("thinking._reasons_when_off", True):
+            requests, _ = self.run_cache_depth()
+            for body in requests:
+                sent = bounded({**body, **body["extra_body"]})
+                self.assertEqual(sent["reasoning_budget_tokens"], 0)
+            edited = bounded({"chat_template_kwargs": {"enable_thinking": False},
+                              **exact_answer_controls()})
+            self.assertEqual(edited["reasoning_budget_tokens"], 0)
+            self.assertTrue(edited["chat_template_kwargs"]["enable_thinking"])
+
     def test_cache_depth_records_one_concurrent_history_group(self):
         import metrics
         recorder = Recorder(None)

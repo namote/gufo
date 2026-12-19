@@ -59,6 +59,15 @@ def answer_room(tokens):
     return tokens + ROOM if _reasons_when_off else tokens
 
 
+def exact_answer_controls():
+    """Keep exact cache comparisons free of unconstrained thoughts.
+
+    For models that require an opener the server can immediately close
+    it. Other models retain the request's original thinking-off control.
+    """
+    return {"reasoning_budget_tokens": 0} if _reasons_when_off else {}
+
+
 def no_reasoning(value):
     """A thinking-off reply's reasoning (text or token count) is absent, or
     the model reasons anyway."""

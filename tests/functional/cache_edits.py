@@ -4,7 +4,7 @@ from copy import deepcopy
 import sys
 
 from cache_growth import check_unchanged_retry, log_offset
-from thinking import answer_room, no_reasoning
+from thinking import exact_answer_controls
 
 
 def check_cache_edits(client, model, checks, chat_result, server_log=None):
@@ -46,14 +46,16 @@ def check_cache_edits(client, model, checks, chat_result, server_log=None):
                     {"role": "user", "content": "Reply with only ALPHA."},
                 ]
         request = dict(model=model, messages=messages, temperature=0, seed=31,
-                       max_completion_tokens=answer_room(16), extra_body={
-                           "chat_template_kwargs": {"enable_thinking": False}})
+                       max_completion_tokens=16, extra_body={
+                           "chat_template_kwargs": {"enable_thinking": False},
+                           **exact_answer_controls()})
         if tools:
             request["tools"] = tools
 
         def chat(phase, body):
             result = chat_result(client, body)
             checks[label + "_" + phase] = result
+            assert not result["reasoning"] and not result["tools"] and result["finish"] == "stop", result
             print(f"CHECK {label}_{phase}", file=sys.stderr, flush=True)
             return result
 
@@ -73,6 +75,7 @@ def check_cache_edits(client, model, checks, chat_result, server_log=None):
         initial_request["extra_body"]["cache_prompt"] = False
         before_initial = log_offset(server_log)
         cold = chat("initial", initial_request)
+        assert cold["text"].strip() == ("BETA" if shape == "older_tool" else "ALPHA"), cold
         total, reused, prefilled = work(cold)
         assert total >= 2048 and reused == 0 and prefilled == total, cold
         before_warm = log_offset(server_log)
@@ -128,15 +131,27 @@ def check_cache_edits(client, model, checks, chat_result, server_log=None):
                 failures.append(f"{label}: less than half the prompt was reused: {evidence}")
         checks[label + "_evidence"] = evidence
 
-        # Bypass lookup after measuring the edit: cold controls can replace
-        # retained state and must never run before the request under test.
-        control_request = deepcopy(edited_request)
-        control_request["extra_body"]["cache_prompt"] = False
-        control = chat("cold_control", control_request)
-        assert work(control) == (prompt, 0, prompt), control
-        assert signature(edited) == signature(control), (edited, control)
-        assert edited["text"].strip() == "BETA" and no_reasoning(edited["reasoning"]) \
-            and not edited["tools"], edited
+        assert edited["text"].strip() == "BETA", edited
+        controls = [("cold_control", edited_request, edited)]
+        if shape == "older_tool":
+            # A shorter result alone can still give the right answer from
+            # stale state. Change the status too, keeping the same record count.
+            changed_request = deepcopy(edited_request)
+            tool = changed_request["messages"][-3]
+            tool["content"] = tool["content"].replace("BETA", "DELTA")
+            changed = chat("changed_status", changed_request)
+            total, cached, _ = work(changed)
+            assert cached * 2 >= total and changed["text"].strip() == "DELTA", changed
+            controls.append(("changed_status_cold", changed_request, changed))
+
+        # Run all warm branches before any control can replace retained state.
+        for phase, body, warm_result in controls:
+            control_request = deepcopy(body)
+            control_request["extra_body"]["cache_prompt"] = False
+            control = chat(phase, control_request)
+            total = warm_result["usage"]["prompt_tokens"]
+            assert work(control) == (total, 0, total), control
+            assert signature(warm_result) == signature(control), (warm_result, control)
 
     # Retain all reproductions and their cold output controls before failing.
     assert not failures, "\n".join(failures)

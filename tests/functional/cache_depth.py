@@ -5,12 +5,12 @@ from copy import deepcopy
 import sys
 
 from cache_growth import check_unchanged_retry, log_offset
-from thinking import answer_room, no_reasoning
+from thinking import exact_answer_controls
 
 
 def check_cache_depth(client, model, checks, chat_result, concurrency=4, server_log=None):
     request = dict(model=model, temperature=0, seed=31,
-                   max_completion_tokens=answer_room(16), reasoning_effort="none")
+                   max_completion_tokens=16, reasoning_effort="none")
     controls = []
 
     def signature(result):
@@ -19,9 +19,9 @@ def check_cache_depth(client, model, checks, chat_result, concurrency=4, server_
 
     def chat(label, messages, code, floor=0, cold=False, retry=None, record=True,
              window=None):
-        body = {**request, "messages": deepcopy(messages)}
+        body = {**request, "messages": deepcopy(messages), "extra_body": exact_answer_controls()}
         if cold:
-            body["extra_body"] = {"cache_prompt": False}
+            body["extra_body"]["cache_prompt"] = False
         result = chat_result(client, body)
         if record:
             checks[label] = result
@@ -31,7 +31,7 @@ def check_cache_depth(client, model, checks, chat_result, concurrency=4, server_
                                     usage["gufo"]["prefill_tokens"])
         assert all(type(n) is int and n >= 0 for n in (total, reused, prefilled)), usage
         assert reused + prefilled == total, usage
-        assert result["text"].strip() == code and no_reasoning(result["reasoning"]) \
+        assert result["text"].strip() == code and not result["reasoning"] \
             and not result["tools"] and result["finish"] == "stop", result
         if cold:
             assert reused == 0 and prefilled == total, result

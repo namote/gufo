@@ -726,8 +726,12 @@ that tasks complete, and that each next agent request reuses the previous one.
 
 Cache checks use real assistant replies and run cold controls after the warm
 history, so the controls cannot hide a missed checkpoint. `cache-edits` checks
-latest-message edits, shortened tool results and rewinds. `cache-growth` checks
-omitted, preserved and explicitly discarded reasoning, plus thinking off.
+latest-message edits, shortened tool results, changed tool values and rewinds.
+For models that always open a thought, `cache-edits` and `cache-depth` request
+a zero reasoning budget so full output equality compares the fixed answers
+without free-form reasoning. Both require empty reasoning and exact replay.
+`cache-growth` exercises actual thoughts with omitted, preserved and explicitly
+discarded reasoning, plus thinking off or bounded reasoning where required.
 Unchanged retries in `cache-growth`, `cache-depth`, `long-context`, reasoning-separator,
 tool-history, `tool-choice-cache`, schema edges, state edges, progress and metrics
 must prefill nothing, unless the runner's server log shows that memory pressure
