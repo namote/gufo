@@ -111,7 +111,8 @@ private:
                const ImageRenderer* images, std::size_t* picture,
                std::vector<std::uint32_t>* ids) const;
   void Assistant(const tokenization::ChatMessage& message, bool prefix,
-                 bool prefix_reasoning, std::vector<std::uint32_t>* ids) const;
+                 bool prefix_reasoning, Offsets* offsets,
+                 std::vector<std::uint32_t>* ids) const;
 
   const tokenization::TekkenTokenizer& tokenizer_;
   Ids ids_;

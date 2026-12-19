@@ -166,7 +166,7 @@ void ChatTemplate::Content(const ChatMessage& message,
 }
 
 void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
-                             bool prefix_reasoning,
+                             bool prefix_reasoning, Offsets* offsets,
                              std::vector<std::uint32_t>* ids) const {
   if (message.content.empty() && message.thought.empty() &&
       message.tool_calls.empty() && !prefix)
@@ -180,7 +180,16 @@ void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
     if (!open)
       ids->push_back(ids_.think_end);
   };
-  if (message.OrderedParts()) {
+  // Without a saved thought the answer still follows a closed thought.
+  // Otherwise the model may emit [/THINK] in the answer. Treat empty
+  // thinking blocks alike, regardless of how the client split the text.
+  const bool plain_answer =
+      prefix && !prefix_reasoning && message.thought.empty();
+  if (plain_answer)
+    thought({}, false);
+  if (prefix && offsets)
+    offsets->continuation = ids->size();
+  if (!plain_answer && message.OrderedParts()) {
     std::size_t text_at = 0;
     std::size_t thought_at = 0;
     for (std::size_t index = 0; index < message.parts.size(); ++index) {
@@ -203,7 +212,7 @@ void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
     std::string_view content = message.content;
     // A continued plain answer drops its trailing spaces, so the model
     // writes the space-led token that follows.
-    if (prefix && message.thought.empty())
+    if (plain_answer)
       content = content.substr(0, content.find_last_not_of(' ') + 1);
     Text(content, ids);
   }
@@ -281,10 +290,8 @@ std::vector<std::uint32_t> ChatTemplate::Render(
         const bool prefix = request.continue_final_message &&
                             message + 1 == request.messages.end();
         instructions = false;
-        if (prefix && offsets)
-          offsets->continuation = ids.size();
         Assistant(*message, prefix, prefix && request.continue_final_reasoning,
-                  &ids);
+                  offsets, &ids);
         break;
       }
       case ChatRole::kTool:

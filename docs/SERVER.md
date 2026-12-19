@@ -75,7 +75,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
-| `--kv-cache-type` | Model default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next |
+| `--kv-cache-type` | `kvarn-k4v2` on Qwen3.8-27B, `fp16` on Flash-Next and Mistral 5 Nano |
 | `--recurrent-state` | `fp32`; Qwen3.8-27B takes `fp16` and `bf16`, Flash-Next `fp16` |
 | `--hc-mode` | `fp16`; Flash-Next only |
 | `--ngram-table` | Off: the model file's own PLE n-gram table; Qwen4/Flash-Next only |
@@ -93,6 +93,12 @@ versions 5 and 6; checkpoints of the earlier 3 and 4 are refused), and `--kv-poo
 The type is part of the Qwen
 continuation identity (`kv_storage=` and the state ABI), so checkpoints made
 with one KV type are never restored into another.
+
+[Mistral 5 Nano](../README.md#mistral-5-nano-preview) also accepts
+`kvarn-k4v4`, `kvarn-k6v6` and `kvarn-k8v8`. Each session has its own KV
+storage. Leave `--kv-pool-bytes` at zero. The first 128 tokens and the
+unfinished group remain in FP16, as do the indexer and MTP caches. The
+checkpoint identity includes the KV type and draft configuration.
 
 `--recurrent-state fp32|fp16|bf16` selects how the GDN/DeltaNet recurrent
 state is stored; the arithmetic stays FP32. `fp16` widens the state on load
@@ -305,14 +311,21 @@ the flag. Streams carry it on the finishing chunk and the usage chunk (Chat and
 text completions) or on the final `response` object (Responses), never on a
 content delta.
 
-Qwen image identity is checked only for images consumed before each checkpoint.
+Qwen and Mistral 5 Nano check image identity only for images consumed
+before each checkpoint.
 Appending an image reuses the preceding text/image state, live or on disk;
 changing, removing or moving an earlier image invalidates checkpoints after it.
 New images get a checkpoint before assistant framing so later turns do not
 encode or prefill them again.
-With `preserve_thinking=false`, a new user turn removes reasoning from the
-preceding tool cycle. Gufo retains the state before that cycle and processes
-its changed suffix again.
+On Qwen with `preserve_thinking=false`, a new user turn removes reasoning
+from the preceding tool cycle. Gufo retains the state before that cycle and
+processes its changed suffix again. Mistral 5 Nano keeps the thoughts
+supplied in the request.
+
+Mistral 5 Nano uploads its embedded encoder on the first admitted image
+request. Omit `--mmproj`. The server reserves space for the upload before
+starting that request. Use image detail `low` to limit the longer side to
+504 pixels. The default limit is 1,540 pixels.
 
 A loaded Qwen vision sidecar is prepared while the model loads, before the
 cache is configured and before readiness: Gufo hashes the complete sidecar for image
@@ -1372,10 +1385,10 @@ ordinary continuation.
 
 ## Continuing a cut assistant turn
 
-Qwen-template models (including Qwen3.8 27B and Flash-Next) accept
+Mistral 5 Nano and Qwen-template models (including Qwen3.8 27B and Flash-Next) accept
 `continue_final_message: true` on Chat Completions. Supply the original
-conversation followed by the partial assistant message. This leaves that
-assistant turn open: no final `<|im_end|>` and no new generation prompt.
+conversation followed by the partial assistant message. The template leaves
+that assistant turn open and omits the end marker and new generation prompt.
 `add_generation_prompt` is implicitly false; explicit false is accepted, while
 true conflicts and returns 400 `invalid_continue_final_message`. Without
 continuation, `add_generation_prompt` remains ignored and Chat still adds its
@@ -1394,7 +1407,10 @@ normal generation prompt.
 }
 ```
 
-Partial answer whitespace is preserved, including spaces at the cut.
+Qwen preserves partial answer whitespace, including spaces at the cut.
+On Mistral 5 Nano a plain answer prefix without a saved thought starts
+after an empty closed thought. The template drops trailing spaces from
+that prefix so the next token can include its leading space.
 The response contains only new text. Prior assistant text counts as prompt
 usage; `max_tokens` and completion usage cover the new generation. The final
 assistant's **content field presence selects the phase**:
@@ -1421,10 +1437,10 @@ The OpenCode helper applies this normalization to its saved joined turn.
 If a stream disconnects before its final choice chunk, the final phase may
 be unknown when no answer text has arrived.
 
-Closed reasoning uses the completed template's trimmed reasoning and standard
-`\n</think>\n\n` close. This is the normal Qwen close; a nonstandard closing
-separator emitted by the model is not reproduced. Without reasoning, the
-partial answer follows the template's empty `<think>\n\n</think>\n\n` block.
+Qwen trims closed reasoning and appends its standard `\n</think>\n\n` close.
+Without reasoning the partial answer follows the empty
+`<think>\n\n</think>\n\n` block. Mistral 5 Nano preserves the saved thought
+between its `[THINK]` and `[/THINK]` tokens.
 Keep the original thinking, effort, history-preservation, tools, sampling and
 abliteration settings to preserve the original prompt and execution context.
 

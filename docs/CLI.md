@@ -24,6 +24,11 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 
 **Model identity**
 
+- For [Mistral 5 Nano](../README.md#mistral-5-nano-preview), give `--model`
+  the native checkpoint directory. The checkpoint includes the vision
+  encoder and the MTP head. Use `--image PATH` for a still image in
+  `prompt` or `chat`. The model always reasons and accepts `low`, `high`
+  (default) or `max` effort.
 - `servedModelName` — the name the server reports to clients (for example in
   `/v1/models`). In practice: what your client's "model" field should say.
   Repeat `--model PATH` to load several text models. Names supplied after a
@@ -45,13 +50,12 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
 - `kvCacheType` (`"fp16"` / `"kvarn-k4v2"` / `"kvarn-k4v4"` / `"kvarn-k6v6"` /
   `"kvarn-k8v8"`) — how attention
   keys and values are stored, for `serve llm`, `prompt`, `chat` and `bench`.
-  A model takes an explicit value only when it stores KV that way. Unset,
-  each model keeps its default: `kvarn-k4v2` on Qwen3.8-27B, `fp16` on
-  Flash-Next; pass `fp16` to compare with FP16 outputs. `kvarn-k4v2` and `kvarn-k4v4` (KVarN: 4-bit keys with
-  2- or 4-bit values) run on Qwen3.8-27B in `serve llm`, `prompt`, `chat`
-  and `bench`; the prefix cache keeps KVarN group records and the FP16 sink
-  and tail as their own component formats. Flash-Next accepts `fp16` and the
-  symmetric KVarN formats K4V4, K6V6 and K8V8. Qwen's `--cpu` route (FP32 KV) refuses any value, naming the model. Nothing falls back to another type silently.
+  Qwen3.8-27B defaults to `kvarn-k4v2` (4-bit keys, 2-bit values) and
+  also accepts `kvarn-k4v4` and `fp16`. Flash-Next and Mistral 5 Nano
+  default to `fp16` and support the symmetric formats `kvarn-k4v4`,
+  `kvarn-k6v6` and `kvarn-k8v8`. The prefix cache stores packed groups
+  separately from the FP16 sink and tail. Unsupported values produce an
+  error. Qwen's `--cpu` route uses FP32 KV and refuses this option.
 - `prefillChunk` — prompt tokens processed between active decode steps in
   HTTP serving. Model runtimes choose their own internal prefill batch sizes.
 - `maxTokens` — maximum number of tokens a request may generate. In practice:
@@ -97,10 +101,9 @@ The supported model types are LLM, image, video, audio (TTS, ASR), and text embe
   `"xhigh"`, `"max"`) — model instructions controlling reasoning depth,
   not a token limit. Auto selects Qwen `xhigh`; more effort
   can increase response time and generated tokens.
-- `preserveThinking` (`"on"` / `"off"` / `"auto"`) — whether earlier turns'
-  thinking is kept in the conversation history. In practice: keeping it can
-  help follow-up questions that build on the previous reasoning, at the cost
-  of eating context.
+- `preserveThinking` (`"on"` / `"off"` / `"auto"`) controls whether Qwen keeps
+  earlier turns' thinking. Mistral 5 Nano retains the thoughts supplied in
+  the conversation history.
 
 **Disk cache**
 
@@ -123,13 +126,14 @@ seed. Speed depends on acceptance and verification cost.
 - `speculative` — `dflash2` for Qwen3.8-27B, `mtp` for models with a
   supported MTP head, or `off`.
 - `dflashModel` — path to the DFlash2 companion draft.
-- `mtpModel` — path to the MTP draft model.
+- `mtpModel` — path to a separate MTP draft model. For Mistral 5 Nano
+  use `--speculative mtp` and omit `--mtp-model`.
 - `draftTokens` — maximum tokens drafted per step. Wider drafts go faster
   when the guesses are accepted and waste work when they are rejected.
-- `draftPolicy` (`"fixed"` / `"adaptive"`) — DFlash2 block-length policy;
-  defaults to adaptive.
-- `minDraftTokens` — minimum draft length where supported. DFlash2 and
-  Flash-Next MTP require the default of one.
+- `draftPolicy` (`"fixed"` / `"adaptive"`) — draft length policy for
+  DFlash2 and MTP. The default is adaptive.
+- `minDraftTokens` — minimum draft length where supported. DFlash2,
+  Flash-Next MTP and Mistral 5 Nano MTP require the default of one.
 
 **Server limits (protecting the machine from clients)**
 

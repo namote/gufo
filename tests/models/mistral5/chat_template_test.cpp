@@ -182,10 +182,31 @@ void TestFraming(const gufo::tokenization::TekkenTokenizer& tokenizer,
     auto tail = text("Hello");
     Check(offsets.continuation + tail.size() == ids.size(),
           "answer penalty prefix");
+    Check(offsets.continuation >= 2 && ids[offsets.continuation - 2] == 34U &&
+              ids[offsets.continuation - 1] == 35U,
+          "answer without a saved thought follows a closed thought");
     Check(ids.size() >= tail.size() &&
               Ids(ids.end() - static_cast<std::ptrdiff_t>(tail.size()),
                   ids.end()) == tail,
           "continued answer ends with its text, without spaces or </s>");
+    request.messages.back() = {ChatRole::kAssistant, ""};
+    const auto empty = chat.Render(request, &offsets);
+    Check(empty.size() == offsets.continuation && empty.size() >= 2 &&
+              empty[empty.size() - 2] == 34U && empty.back() == 35U,
+          "continue at the answer boundary without penalizing its framing");
+    auto& reply = request.messages.back();
+    reply.AppendThoughtPart("");
+    reply.AppendTextPart("Hel");
+    reply.AppendTextPart("lo  ");
+    const auto parts = chat.Render(request, &offsets);
+    Check(parts == ids && offsets.continuation + tail.size() == parts.size(),
+          "empty thought and split text resume like one plain answer");
+    reply = {ChatRole::kAssistant, "Hello", {}, "A thought"};
+    const auto saved = chat.Render(request, &offsets);
+    Check(std::ranges::count(saved, 34U) == 1 &&
+              std::ranges::count(saved, 35U) == 1 &&
+              saved.at(offsets.continuation) == 34U,
+          "a supplied thought counts toward the replayed prefix");
     request.messages.back() = {ChatRole::kAssistant, "", {}, "Let me"};
     request.continue_final_reasoning = true;
     const auto open = chat.Render(request, &offsets);
