@@ -154,10 +154,8 @@ def main():
                         help="Length of the synthetic shared system prefix")
     parser.add_argument("--case", action="append", choices=CASES,
                         help="Run only this case (repeatable for focused checks)")
-    parser.add_argument("--thinking-off-reasons", action="store_true",
-                        help="The model still thinks with thinking off (thinking.py)")
     args = parser.parse_args()
-    configure_thinking(args.thinking_off_reasons)
+    configure_thinking(args.url)
     TRACE.path = args.output.with_suffix(".requests.json")
     if args.append_image and not args.image:
         parser.error("--append-image requires --image")
@@ -276,7 +274,10 @@ def main():
                     messages.append(assistant)
                 messages.append({"role": "user", "content":
                     "." if args.discard_assistant else "Now reply with only the number 7."})
-                body.update(stream=False, max_tokens=12)
+                # A model that reasons when off spends its tokens on a thought
+                # first; the replayed reply needs its answer (answer_room).
+                body.update(stream=False,
+                            max_tokens=12 if thinking else answer_room(12))
                 resumed = call(args.url, body)
                 measured = metrics(resumed)
                 if measured["cached"] < 128:
@@ -310,7 +311,7 @@ def main():
                 followup_assistant = dict(resumed["choices"][0]["message"])
                 if not preserve or args.drop_reasoning:
                     followup_assistant.pop("reasoning_content", None)
-                followup_body = {**body, "max_tokens": 8, "messages": [
+                followup_body = {**body, "max_tokens": 8 if thinking else answer_room(8), "messages": [
                     *body["messages"], followup_assistant,
                     {"role": "user", "content": "What number did I ask you to reply with?"}]}
                 followup = call(args.url, followup_body)

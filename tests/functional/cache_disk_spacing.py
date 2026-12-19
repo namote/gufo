@@ -208,10 +208,8 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--restore", type=Path)
-    parser.add_argument("--thinking-off-reasons", action="store_true",
-                        help="The model still thinks with thinking off (thinking.py)")
     args = parser.parse_args()
-    configure_thinking(args.thinking_off_reasons)
+    configure_thinking(args.url)
     import continuation
     continuation.TRACE.path = args.output.with_suffix(".requests.json")
     if args.restore:

@@ -84,6 +84,13 @@ public:
         draft_tokens_(draft_tokens),
         width_mode_(width_mode) {
     tool_format_ = m5::kToolFormat;
+    // The model always reasons (ResolveReasoningEffort).
+    reasoning_can_be_disabled_ = false;
+    // A constrained answer (response format, tool arguments) follows the
+    // thought the model opens itself, as its generated text spells it
+    // (DecodeGenerated); without it the grammar forbade the thought.
+    reasoning_markup_ =
+        ReasoningGrammarMarkup{.open = "<think>", .close = "</think>"};
     vocab_size_ = rt::ConfigOf(*model_).vocab;
     // Every session decoding takes one batched pass; a one-token budget has
     // no drafts to verify and decodes autoregressively.
@@ -115,6 +122,10 @@ public:
                     .snapshot = true,
                     .fork = true,
                     .final_token_advance_required = false,
+                    // A token's piece is its bytes (DecodeGenerated): the
+                    // pieces concatenate to the decoded whole, so stop
+                    // sequences can cut the streamed text.
+                    .incremental_text_is_exact = true,
                     // MTP loads decode by cycles (Verify), every
                     // session's in one target pass.
                     .multi_token_decode = draft_tokens_ != 0,
@@ -138,6 +149,15 @@ public:
       cache::Adapter& adapter, cache::Slot& slot) const override {
     return std::make_unique<State>(m5::ContinuationAdapter::SlotOf(slot),
                                    adapter);
+  }
+  /// The model opens its thought itself (kAuto); a continued reply resumes
+  /// the phase it left off in.
+  [[nodiscard]] OutputPhase InitialOutputState(
+      const ChatRequest& request) const override {
+    if (!request.continue_final_message)
+      return OutputPhase::kAuto;
+    return request.continue_final_reasoning ? OutputPhase::kReasoning
+                                            : OutputPhase::kContent;
   }
   /// A prompt pass computes logits only at its prompt's end.
   [[nodiscard]] bool HasDecodeFrontier(

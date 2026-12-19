@@ -1,42 +1,56 @@
-"""Thinking off, for models that can't switch it off (PR #1340).
+"""Thinking off, for models that always reason.
 
 Suites ask for thinking off (`reasoning_effort: "none"`, `enable_thinking:
-false`, `reasoning.effort: "none"`) to get a short, fixed answer. Suites can
-allow models that always emit a thought:
+false`, `reasoning.effort: "none"`) to get a short, fixed answer. A server
+whose model always reasons says so in /props (`reasoning.can_disable`
+false) and rejects such a request. Against it the suites run the same cases
+with reasoning on, as a client of such a model would:
 
-
-* `bounded(body)` gives a thinking-off Chat Completions or Responses body
-  without a budget a reasoning budget of BUDGET tokens, as a client of such a
-  model would; `bound_thought` applies it to the SDK client's requests, and
-  the raw-HTTP scripts call it themselves.
+* `bounded(body)` turns a thinking-off Chat Completions or Responses body
+  into one with the lowest effort and a reasoning budget of BUDGET tokens
+  (when it has none); `bound_thought` applies it to the SDK client's
+  Chat Completions, Responses and Messages requests, and the raw-HTTP scripts call it themselves.
 * `answer_room(n)` is the cap of a reply that must finish: `n` tokens for
   the answer, plus the bounded thought. Caps that test the limit itself stay
   exact.
 * `no_reasoning(value)` replaces assertions that a thinking-off reply carries
   no reasoning (text or token count): it holds for any value when the model
-  may still think.
+  reasons anyway.
 
-The run sets this from the model's Devlab entry (`thinking_off_reasons`),
-passed as `--thinking-off-reasons`.
+Each script calls `configure(url)` with the server's root URL before its
+first request.
 """
 
 import json
+import urllib.request
 
 # The reasoning budget of a thinking-off request, and the room its cap gets
 # for the thought, the forced close and the answer block's framing.
 BUDGET = 1024
 ROOM = BUDGET + 16
+# The effort a thinking-off request asks for instead; models map it onto
+# their own lowest effort.
+LOWEST_EFFORT = "low"
 
 _reasons_when_off = False
 
 
-def configure(reasons_when_off):
+def configure(url):
+    """Read from the server's /props whether its model can stop reasoning;
+    a server without the field can."""
+    root = url.rstrip("/").removesuffix("/v1")
+    # Direct, as the harness's other local requests: no proxy from the environment.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(root + "/props", timeout=60) as response:
+        props = json.load(response)
+    reasoning = props.get("reasoning")
     global _reasons_when_off
-    _reasons_when_off = bool(reasons_when_off)
+    _reasons_when_off = (isinstance(reasoning, dict)
+                         and reasoning.get("can_disable") is False)
 
 
 def reasons_when_off():
-    """Whether a thinking-off request may still return a thought."""
+    """Whether a thinking-off request still returns a thought."""
     return _reasons_when_off
 
 
@@ -47,7 +61,7 @@ def answer_room(tokens):
 
 def no_reasoning(value):
     """A thinking-off reply's reasoning (text or token count) is absent, or
-    the model may still think."""
+    the model reasons anyway."""
     return _reasons_when_off or not value
 
 
@@ -63,18 +77,36 @@ def thinking_off(body):
 
 
 def bounded(body):
-    """A Chat Completions or Responses body, with a reasoning budget when it
-    turns thinking off on a model that may still think (and has none)."""
-    if (not _reasons_when_off or not isinstance(body, dict) or not thinking_off(body)
-            or "reasoning_budget_tokens" in body):
+    """A Chat Completions or Responses body; on a model that always reasons,
+    a thinking-off body asks for the lowest effort with a reasoning budget
+    (unless it has one) instead."""
+    if not _reasons_when_off or not isinstance(body, dict) or not thinking_off(body):
         return body
-    return {**body, "reasoning_budget_tokens": BUDGET}
+    body = dict(body)
+    if body.get("reasoning_effort") == "none":
+        body["reasoning_effort"] = LOWEST_EFFORT
+    kwargs = body.get("chat_template_kwargs")
+    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
+        body["chat_template_kwargs"] = {**kwargs, "enable_thinking": True}
+        body.setdefault("reasoning_effort", LOWEST_EFFORT)
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort") == "none":
+        body["reasoning"] = {**reasoning, "effort": LOWEST_EFFORT}
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        # Messages carries its budget in the thinking block.
+        body["thinking"] = {**thinking, "type": "enabled"}
+        body["thinking"].setdefault("budget_tokens", BUDGET)
+    else:
+        body.setdefault("reasoning_budget_tokens", BUDGET)
+    return body
 
 
 def bound_thought(request):
     """httpx request hook: `bounded` for the harness's SDK requests."""
     if (not _reasons_when_off or request.method != "POST"
-            or not request.url.path.endswith(("/chat/completions", "/responses"))):
+            or not request.url.path.endswith(("/chat/completions", "/responses",
+                                              "/messages", "/messages/count_tokens"))):
         return
     try:
         body = json.loads(request.content)

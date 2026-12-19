@@ -73,8 +73,6 @@ def command(group, binary, weights, output, tier="full", assets=None):
                 '--startup-timeout', '600', '--record-baseline', '--tier', tier]
         for suite in group['suites']:
             args += ['--suite', suite]
-        if model.get('thinking_off_reasons'):
-            args += ['--thinking-off-reasons']
         args += ['--'] + llm_command(key, binary, assets, mode=mode,
                                     context=settings['context'], sessions=settings['sessions'])
         return args

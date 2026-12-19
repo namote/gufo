@@ -55,7 +55,7 @@ SAMPLING = {
 }
 COMPARISON_FIELDS = ("comparison_command", "sampling_preset", "sampling_overrides", "request_timeout", "tier",
                      "vision", "speculative", "environment", "harness_sha256", "build_inputs_sha256",
-                     "expected_input_modalities", "thinking_off_reasons")
+                     "expected_input_modalities")
 
 
 HARNESS_ROOTS = ("run.py", "metrics.py", "progress.py", "stream_start.py", "prefill_scheduling.py", "server_metrics.py", "openai_sdk.py", "continuation.py",
@@ -274,8 +274,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
                         help="New report directory; existing results are never overwritten")
-    parser.add_argument("--thinking-off-reasons", action="store_true",
-                        help="The model still thinks with thinking off (tests/functional/thinking.py)")
     parser.add_argument("--sampling-preset", choices=("qwen38", "provider"), required=True,
                         help="Expected text defaults; provider reads the served model's own from /props")
     parser.add_argument("--suite", action="append", choices=("all", *SUITES), required=True,
@@ -378,9 +376,6 @@ def main():
               "allow_missing_progress": args.allow_missing_progress,
               "started_ns": time.time_ns(), "status": "running"}
     report["expected_input_modalities"] = args.expected_input_modalities
-    # Only with the flag, so earlier reports still compare.
-    if args.thinking_off_reasons:
-        report["thinking_off_reasons"] = True
     report_path = output / "report.json"
     write_json(report_path, report)
 
@@ -391,11 +386,7 @@ def main():
         write_json(report_path, report)
         try:
             with (output / (label + ".log")).open("w") as log:
-                # openai_sdk.py receives the flag with its own arguments.
-                extra = (["--thinking-off-reasons"] if args.thinking_off_reasons
-                         and script != "openai_sdk.py" else [])
-                result = subprocess.run([sys.executable, str(TESTS / script), *arguments,
-                                         *extra],
+                result = subprocess.run([sys.executable, str(TESTS / script), *arguments],
                     stdout=log, stderr=subprocess.STDOUT, timeout=args.suite_timeout)
             if result.returncode:
                 raise RuntimeError(f"exit {result.returncode}; see {label}.log")
@@ -482,8 +473,6 @@ def main():
                     sdk_args += ["--expected-input-modalities", args.expected_input_modalities]
                 if option(command, "--think") is not None:
                     sdk_args += ["--server-thinking", option(command, "--think")]
-                if args.thinking_off_reasons:
-                    sdk_args += ["--thinking-off-reasons"]
                 if suite in ("cache-bridge", "cache-pressure") and configured:
                     sdk_args += ["--snapshot-capacity-bytes", configured[1]]
                 if suite == through_suite:

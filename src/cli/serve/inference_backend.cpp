@@ -417,6 +417,16 @@ bool InferenceBackend::replays_turn_blocks() const {
 #endif
 }
 
+bool InferenceBackend::reasoning_can_be_disabled() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state == nullptr || state->scheduler == nullptr ||
+         state->scheduler->runner().ReasoningCanBeDisabled();
+#else
+  return true;
+#endif
+}
+
 std::string InferenceBackend::hc_mode() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();

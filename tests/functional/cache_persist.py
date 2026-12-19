@@ -39,9 +39,11 @@ def chat(url, model, history, persist=None):
     # The server echoes the value it applied, true by default.
     echoed = result.get("cache_persist")
     assert echoed is (persist is not False), f"cache_persist echo {echoed!r}"
+    message = result["choices"][0]["message"]
     return body, {"total": total, "cached": cached, "prefill": prefill,
                   "disk": usage["gufo"]["cache_disk_hit"],
-                  "text": result["choices"][0]["message"]["content"].strip()}
+                  "text": message["content"].strip(),
+                  "reasoning": message.get("reasoning_content") or ""}
 
 
 def send(url, model):
@@ -50,7 +52,12 @@ def send(url, model):
     assert first["text"] == "BETA", first
     # The flag only keeps checkpoints off disk; the session's live frontier
     # (Qwen27B/Flash-Next) or RAM snapshot (legacy) still serves the next turn.
-    follow = flagged + [{"role": "assistant", "content": first["text"]},
+    # The reply goes back whole: a model that reasons when off answered with
+    # a thought, and dropping it would rewrite the reply the frontier holds.
+    reply = {"role": "assistant", "content": first["text"]}
+    if first["reasoning"]:
+        reply["reasoning_content"] = first["reasoning"]
+    follow = flagged + [reply,
                         {"role": "user", "content": "Reply with only GAMMA."}]
     _, again = chat(url, model, follow, persist=False)
     assert again["text"] == "GAMMA", again
@@ -78,10 +85,8 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--restore", type=Path)
-    parser.add_argument("--thinking-off-reasons", action="store_true",
-                        help="The model still thinks with thinking off (thinking.py)")
     args = parser.parse_args()
-    configure_thinking(args.thinking_off_reasons)
+    configure_thinking(args.url)
     import continuation
     continuation.TRACE.path = args.output.with_suffix(".requests.json")
     if args.restore:

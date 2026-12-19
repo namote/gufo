@@ -584,6 +584,7 @@ void TestLlamaProps() {
   assert(params->find("han_scale")->as_double() == 1.0);
   assert(params->member_str("han_scale_scope") == "all");
   assert(!bare.find("modalities")->find("vision")->as_bool(true));
+  assert(bare.find("reasoning")->find("can_disable")->as_bool(false));
 
   // Typical acceptance is reported as a request without the field gets it:
   // on only when the default asks for it and the backend applies it.
@@ -624,6 +625,11 @@ void TestLlamaProps() {
              ->find("params")
              ->member_size("n_predict") == 512);
   assert(full.find("modalities")->find("vision")->as_bool());
+  // A model that always reasons says so.
+  server.backend->reasoning_optional = false;
+  assert(
+      !props("/props").find("reasoning")->find("can_disable")->as_bool(true));
+  server.backend->reasoning_optional = true;
 
   // ?model= is accepted and not required, as outside llama-server router mode.
   const auto named = props("/props?model=alias");

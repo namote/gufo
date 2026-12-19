@@ -355,6 +355,9 @@ public:
   /// parsing then joins a Responses reasoning item after an answer to that
   /// turn instead of starting a new one.
   [[nodiscard]] virtual bool replays_turn_blocks() const { return false; }
+  /// Whether a request can turn reasoning off
+  /// (TextModelRunner::ReasoningCanBeDisabled); /props reports it.
+  [[nodiscard]] virtual bool reasoning_can_be_disabled() const { return true; }
   /// The loaded LoRA adapters (`--lora`), in load order; empty without one
   /// or on a backend that cannot apply them.
   [[nodiscard]] virtual std::vector<std::string> lora_adapters() const {

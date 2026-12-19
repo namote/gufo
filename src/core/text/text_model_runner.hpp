@@ -606,6 +606,11 @@ public:
   /// follow answer text) and its renderer writes ChatMessage::parts in order
   /// (upstream #1427). Default false: one thought before the text.
   [[nodiscard]] bool ReplaysTurnBlocks() const { return replay_turn_blocks_; }
+  /// Whether a request can turn reasoning off. False for a model whose
+  /// definition always reasons; its template rejects disabled reasoning.
+  [[nodiscard]] bool ReasoningCanBeDisabled() const {
+    return reasoning_can_be_disabled_;
+  }
   /// The generated reasoning tokens of `generated` (usage reasoning_tokens)
   /// for a runner whose thoughts open in its own output.
   /// If empty, the host counts up to the template's </think>
@@ -965,6 +970,7 @@ protected:
   bool requires_final_prompt_row_{};
   bool continue_final_message_{}, scoring_{}, replay_turn_blocks_{},
       preview_first_token_{};
+  bool reasoning_can_be_disabled_{true};
 
 private:
   TokenDialect token_dialect_;

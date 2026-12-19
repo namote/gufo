@@ -1833,6 +1833,11 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   modalities["video"] = b.supports_videos();
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
+  // Gufo extension: whether a request can turn reasoning off; a model
+  // that always reasons rejects a thinking-off request.
+  json::Value reasoning = json::Value::object();
+  reasoning["can_disable"] = b.reasoning_can_be_disabled();
+  resp["reasoning"] = std::move(reasoning);
 
   // Gufo extension: the loaded abliteration profiles' geometry, request
   // defaults and detectors, never their direction vectors. A uniform

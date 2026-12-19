@@ -2975,8 +2975,6 @@ def main():
                         help="JSON object of explicit server sampling CLI values")
     parser.add_argument("--server-thinking", choices=("on", "off"),
                         help="Explicit --think setting on the server, if any")
-    parser.add_argument("--thinking-off-reasons", action="store_true",
-                        help="The model still thinks with thinking off (see thinking.py)")
     parser.add_argument("--output", type=Path, help="Write a partial report after every case")
     parser.add_argument("--through-case",
                         help="Replay the suite prefix and stop before the next request")
@@ -2993,7 +2991,6 @@ def main():
     parser.add_argument("--server-log", type=Path,
                         help="Server log; shows retry copies refused under memory pressure")
     args = parser.parse_args()
-    configure_thinking(args.thinking_off_reasons)
     if args.suite in ("discovery", "openai-count-tokens", "messages-image-counts", "all") and args.expected_input_modalities is None:
         parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities text or text,image")
     if args.suite in ("image-inputs", "image-count", "tool-images", "image-detail") and not args.vision:
@@ -3009,6 +3006,7 @@ def main():
             or url.path.rstrip("/") != "/v1" or url.username or url.password
             or url.query or url.fragment):
         parser.error("--base-url must be an explicit loopback HTTP /v1 endpoint")
+    configure_thinking(args.base_url)
 
     def local_only(request):
         assert request.url.host == url.hostname

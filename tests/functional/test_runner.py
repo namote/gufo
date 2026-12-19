@@ -164,6 +164,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                 argv = ["continuation.py", "--restore", str(source), "--output", str(output)]
                 with patch.object(sys, "argv", argv), \
                         patch.object(continuation.TRACE, "path", None), \
+                        patch.object(continuation, "configure_thinking"), \
                         patch.object(continuation, "call", side_effect=replies) as request, \
                         patch("http.client.HTTPConnection.request",
                               side_effect=AssertionError("HTTP is forbidden")) as http, \
@@ -233,6 +234,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                     argv.append("--drop-reasoning")
                 with patch.object(sys, "argv", argv), \
                         patch.object(continuation.TRACE, "path", None), \
+                        patch.object(continuation, "configure_thinking"), \
                         patch.object(continuation, "call", side_effect=capture) as request, \
                         patch("http.client.HTTPConnection.request",
                               side_effect=AssertionError("HTTP is forbidden")) as http:
@@ -456,6 +458,47 @@ class FunctionalRunnerTest(unittest.TestCase):
         ):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 check_snapshot_budget(output, available, sessions)
+
+    def test_thinking_off_on_a_model_that_always_reasons(self):
+        import thinking
+
+        def props(body):
+            response = io.BytesIO(json.dumps(body).encode())
+            opener = unittest.mock.MagicMock()
+            opener.open.return_value = contextlib.nullcontext(response)
+            return patch("urllib.request.build_opener", return_value=opener)
+
+        off = {"model": "m", "max_tokens": 8,
+               "chat_template_kwargs": {"enable_thinking": False,
+                                        "preserve_thinking": True}}
+        try:
+            for advertised in ({}, {"reasoning": {"can_disable": True}}):
+                with self.subTest(advertised=advertised), props(advertised):
+                    thinking.configure("http://x/v1")
+                    self.assertFalse(thinking.reasons_when_off())
+                    self.assertIs(thinking.bounded(off), off)
+                    self.assertEqual(thinking.answer_room(8), 8)
+            with props({"reasoning": {"can_disable": False}}) as build:
+                thinking.configure("http://x/v1/")
+            self.assertEqual(build.return_value.open.call_args.args[0], "http://x/props")
+            self.assertTrue(thinking.reasons_when_off())
+            on = thinking.bounded(off)
+            self.assertEqual(on["chat_template_kwargs"],
+                             {"enable_thinking": True, "preserve_thinking": True})
+            self.assertEqual(on["reasoning_effort"], "low")
+            self.assertEqual(on["reasoning_budget_tokens"], thinking.BUDGET)
+            self.assertFalse(off["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(thinking.bounded({"reasoning_effort": "none"})["reasoning_effort"],
+                             "low")
+            self.assertEqual(thinking.bounded({"reasoning": {"effort": "none"}})["reasoning"],
+                             {"effort": "low"})
+            self.assertEqual(thinking.bounded({"thinking": {"type": "disabled"}}),
+                             {"thinking": {"type": "enabled", "budget_tokens": thinking.BUDGET}})
+            enabled = {"chat_template_kwargs": {"enable_thinking": True}}
+            self.assertIs(thinking.bounded(enabled), enabled)
+        finally:
+            with props({}):
+                thinking.configure("http://x")
 
     def test_cache_persist_flags_only_its_prompt(self):
         def reply(text, total, cached, disk=False, persist=True):

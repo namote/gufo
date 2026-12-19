@@ -583,11 +583,13 @@ selection, matching production persistence (component caches have no RAM tier).
 The runner removes
 that disk cache when the run ends, keeping reports and logs. Checkpoints
 stream through the component cache's internal 1 MiB buffer.
-A model that can't switch thinking off runs with `--thinking-off-reasons`. Suites then bound a thinking-off
-request's thought with a reasoning budget, give replies that must finish room
-for it, accept a thought where they asserted none, and replay it where they
-check reuse of the generated frontier (`thinking.py`). Without the flag every
-request and assertion stays as before.
+A server whose model always reasons reports `reasoning.can_disable: false` in
+`/props` and rejects thinking-off requests. Each script reads it at start; the
+suites then send their thinking-off cases with the lowest effort and a
+reasoning budget, give replies that must finish room for the thought, accept a
+thought where they asserted none, and replay it where they check reuse of the
+generated frontier (`thinking.py`). Otherwise every request and assertion
+stays as before.
 For timing controls on revisions predating progress, use `--allow-missing-progress`
 with `--record-baseline`. Candidate qualification always requires progress events.
 Model runs stay outside hosted CI; CI checks the runner and measurement logic.

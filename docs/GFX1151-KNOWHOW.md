@@ -30,6 +30,47 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Functional suites on a model that always reasons (2026-12-19)
+
+Mistral 5 cannot disable reasoning (`ResolveReasoningEffort`), so the
+`cache` cases asking for thinking off got HTTP 400 (text-cancel,
+legacy-tool-cancel, disk-spacing, cache-persist). Runners now advertise
+`/props.reasoning.can_disable` (`TextModelRunner::ReasoningCanBeDisabled`,
+false for Mistral 5); the suites read it (`thinking.configure`) and send
+those cases with the lowest effort and room for the thought, replacing the
+`--thinking-off-reasons` flag. Running them exposed Mistral 5 serving
+defects, fixed:
+
+- a JSON-constrained answer (response format, tool arguments) forbade the
+  thought: the runner set no reasoning grammar markers (now `<think>` /
+  `</think>`, its generated spelling), and a continued reply now resumes
+  its own phase (`InitialOutputState`, as the HTTP layer maps it);
+- stop sequences were refused ("require exact incremental token
+  decoding"): a token's piece is its bytes (`DecodeGenerated`), so the
+  runner declares `incremental_text_is_exact`. This also turns on live
+  frontier alignment for Mistral 5 (`AlignToLiveFrontier`).
+
+And two harness assumptions: a 12/8-token resume left no room for the
+answer after the thought (now `answer_room`), and cache-persist dropped the
+returned thought from the replayed reply, rewriting the reply the live
+frontier holds (now sent back whole). Qwen request bytes are unchanged
+(`answer_room` is the identity when reasoning can be disabled; a
+thinking-off reply has no thought to send back).
+
+Found, not fixed: `reasoning_budget_tokens` is not applied on Mistral 5
+(`BuildReasoningBudget` tokenizes `<think>` as text, never the `[THINK]`
+special), so the suites' 1024-token budget is not enforced there and the
+low-effort thought only happens to fit; with `cache_persist=false` a
+rewritten reply on a recurrent model re-prefills the whole prompt (r41/r42
+of f2: `live_agreed=2437`, `reuse=none`: no in-memory prompt-end point is
+taken when the disk one is refused).
+
+Suites (`build/m5/dec/final.sh suitem5|suiteq4`, `--suite cache --suite
+long-context`, MTP): Qwen q4 pass (f2); Mistral 5 MTP adaptive, 50
+requests, 4940 drafts proposed: f2 3 failures (text-cancel, cache-persist,
+long-context), f3 long-context (stop sequences), f4 and f5 all 11 cases
+pass.
+
 ## Mistral 5 cohort cycle costs; commit without a host wait; narrow W8A8 split-K (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.
