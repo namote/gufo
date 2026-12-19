@@ -92,8 +92,13 @@ bool ComponentTextCache::CaptureBeforeReset(std::size_t index,
                              : Lease::Impl::CaptureMode::kReset;
     lease.impl_->persist = persist;
     try {
-      if (!lease.TryReserveSnapshot(lease.CaptureBytes(), tokens.size(), false,
-                                    SnapshotPurpose::kRetry, tokens))
+      // An unpersisted frontier has nowhere to go: a point held in memory
+      // would be dropped with the slot it is captured for.
+      if (!persist)
+        log("live_frontier_capture_refused", " cause=unpersisted");
+      else if (!lease.TryReserveSnapshot(lease.CaptureBytes(), tokens.size(),
+                                         false, SnapshotPurpose::kRetry,
+                                         tokens))
         log("live_frontier_capture_refused", " cause=no_disk_cache");
       else {
         (void)lease.PublishSnapshot(tokens, lease.Capture(), false);

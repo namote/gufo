@@ -1225,26 +1225,40 @@ void UnpersistedLiveFrontierStaysOffDisk() {
   }
   assert(ManagedBytes(temp.path()) == 0);
 }
-void UnpersistedCaptureIsRefused() {
-  // Every capture goes to disk: a request that stays off disk captures none.
+void UnpersistedPromptEndIsHeldInMemory() {
+  // A request that keeps its prompt off the disk writes nothing there, but
+  // still holds its complete prompt in memory (the held prompt end): the
+  // next turn, whose replayed reply differs from the generated one,
+  // restores it instead of prefilling the whole prompt again (the recurrent
+  // frontier past the reply cannot rewind).
   const TemporaryDirectory temp("gufo-component-unpersisted-capture-test");
   const std::filesystem::path directory = temp.path();
   const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
                                         .capacity_bytes = 1 << 20,
                                         .min_checkpoint_step_tokens = 1};
-  auto runner = std::make_shared<Runner>();
+  std::vector<TextRunnerToken> prompt(192);
+  std::iota(prompt.begin(), prompt.end(), 10);
   {
-    ComponentTextCache cache(runner, 1, disk);
-    std::vector<TextRunnerToken> prompt(64);
-    std::iota(prompt.begin(), prompt.end(), 10);
-    auto lease = cache.Acquire(prompt, {}, {}, true, 0, true, false);
-    auto& state = dynamic_cast<State&>(lease->state());
-    runner->adapter->Append(state.slot, prompt, prompt);
-    assert(lease->CaptureRefused(prompt.size()));
-    assert(!lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
-                                      false, SnapshotPurpose::kContinuation,
-                                      prompt));
-    lease->Invalidate();
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    const auto acquire = [&](const std::vector<TextRunnerToken>& tokens) {
+      return pool.Acquire(tokens, {}, {}, {}, true, 0, true, 0, false);
+    };
+    auto first = acquire(prompt);
+    Prefill(first);
+    const auto token = Generate(first);
+    for (int i = 0; i < 4; ++i)
+      (void)Generate(first);
+    assert(first.Commit().disk_queued_bytes == 0);
+    auto rewritten = prompt;
+    rewritten.push_back(token + 1000);
+    rewritten.push_back(7);
+    auto next = acquire(rewritten);
+    assert(next.cached_prompt_tokens() == prompt.size());
+    assert(!next.cache_disk_hit());
+    Prefill(next);
+    (void)Generate(next);
+    assert(next.Commit().disk_queued_bytes == 0);
   }
   assert(ManagedBytes(directory) == 0);
   std::filesystem::remove_all(directory);
@@ -6803,7 +6817,7 @@ int main(int argc, char** argv) {
       CASE(LoweredDiskBudgetEvictsOldestAtStartup()),
       CASE(UnpersistedRequestStaysOffDisk()),
       CASE(UnpersistedLiveFrontierStaysOffDisk()),
-      CASE(UnpersistedCaptureIsRefused()),
+      CASE(UnpersistedPromptEndIsHeldInMemory()),
       CASE(OrphansLeaveBeforeCheckpoints()),
       CASE(StagingIsInternal()),
       CASE(DiskDirectoryHasOneOwner()),

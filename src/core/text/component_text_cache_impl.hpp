@@ -2538,15 +2538,21 @@ struct ComponentTextCache::Lease::Impl {
                                    SnapshotPurpose capture_purpose) const {
     if (!PromptCapture(capture_purpose) || boundary <= cached)
       return false;
-    if (cache->queue && !whole_prompt)
+    if (WritesToDisk() && !whole_prompt)
       return boundary < prompt.size() && StableBoundary(boundary) &&
              boundary % cache->prefill_alignment == 0;
     return boundary == prompt.size() && !NearRewind(boundary);
   }
-  // On a cache without a disk it is kept in memory only (HeldBudget).
+  // Whether this request's captures go to the disk: a cache with one, and a
+  // request that does not keep its prompt off it (cache_persist=false).
+  [[nodiscard]] bool WritesToDisk() const { return persist && cache->queue; }
+  // Where nothing goes to the disk it is kept in memory only: a cache
+  // without a disk (HeldBudget), or a request that keeps its prompt off the
+  // disk (rewind arenas), so a follow-up that rewrites the reply still
+  // restores the prompt end of a recurrent state.
   [[nodiscard]] bool HeldEligible(std::size_t boundary,
                                   SnapshotPurpose capture_purpose) const {
-    return cache->HeldBudget() && !cache->queue &&
+    return cache->HeldBudget() && !WritesToDisk() &&
            RetryEligible(boundary, capture_purpose);
   }
   // A retry shares the disk capture's pieces if the adapter retains

@@ -409,7 +409,7 @@ bool ComponentTextCache::Lease::Impl::EvictHeld(
 std::unique_ptr<TextRunnerSnapshot>
 ComponentTextCache::Lease::Impl::CaptureRewind(RewindWrite write) {
   const bool as_held = HoldsRetryPoint(write);
-  const bool on_disk = as_held && cache->queue;
+  const bool on_disk = as_held && WritesToDisk();
   const auto started = Clock::now();
   const auto n = capture_tokens.size();
   auto& adapter = *cache->resources->adapter;
@@ -522,13 +522,18 @@ ComponentTextCache::Lease::Impl::CaptureRewind(RewindWrite write) {
   // room (held_capture_bytes), a quarter of it at most per point, so a
   // deep prompt whose rows the device cannot retain is not copied whole.
   // A disk-backed prompt end uses rewind arenas. The writer reads the
-  // same pieces, so keeping them for a retry needs no additional copy.
-  const bool in_memory = as_held && !on_disk;
+  // same pieces, so keeping them for a retry needs no additional copy. So
+  // does one a request keeps off a cache's disk (cache_persist=false): the
+  // held room exists only without a disk (Impl::snapshot_pool).
+  const bool held_room = as_held && !cache->queue;
   const auto budget =
-      in_memory ? cache->HeldBudget() : cache->RewindArenaBudget();
+      held_room ? cache->HeldBudget() : cache->RewindArenaBudget();
   auto& charged_bytes =
-      in_memory ? cache->held_arena_bytes : cache->rewind_arena_bytes;
-  if (staged.bytes + deferred.bytes > (in_memory ? budget / 4 : budget))
+      held_room ? cache->held_arena_bytes : cache->rewind_arena_bytes;
+  // A held point off a cache's disk (cache_persist=false) takes the same
+  // per-point quarter in the rewind arenas.
+  if (staged.bytes + deferred.bytes >
+      (as_held && !on_disk ? budget / 4 : budget))
     return refused("host_cap", staged.bytes + deferred.bytes);
   point->metadata =
       cache->ledger
@@ -593,7 +598,7 @@ ComponentTextCache::Lease::Impl::CaptureRewind(RewindWrite write) {
         return true;
       }
       // Reclaim a published copy before an unbacked retry point.
-      if (cache->queue && !in_memory && EvictHeld(charged_bytes, true, as_held))
+      if (cache->queue && !held_room && EvictHeld(charged_bytes, true, as_held))
         continue;
       if (held_prefix || !EvictHeld(charged_bytes, false))
         return false;
