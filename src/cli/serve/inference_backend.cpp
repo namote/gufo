@@ -112,6 +112,7 @@ struct InferenceBackend::Impl {
         std::optional<tokenization::ToolFormat> tool_format = {})
         : state_(std::move(model_state)),
           request_(std::move(scheduled_request)),
+          initial_(initial),
           tool_format_(tool_format) {
       if (initial == InitialOutputState::kReasoning)
         if (const auto tags = state_->scheduler->runner().ReasoningBudgetTags();
@@ -124,8 +125,8 @@ struct InferenceBackend::Impl {
                 const ProgressCallback& on_progress,
                 const StartCallback& on_start) override {
       auto result = request_.Wait(on_token, on_progress, on_start);
-      if (const auto counted =
-              state_->scheduler->runner().CountReasoningTokens(result.tokens))
+      if (const auto counted = state_->scheduler->runner().CountReasoningTokens(
+              result.tokens, initial_))
         result.reasoning_tokens = *counted;
       else if (!reasoning_end_.empty()) {
         const auto end =
@@ -146,6 +147,7 @@ struct InferenceBackend::Impl {
   private:
     std::shared_ptr<const State> state_;
     TextGenerationScheduler::Request request_;
+    InitialOutputState initial_;
     std::vector<TextRunnerToken> reasoning_end_;
     const std::optional<tokenization::ToolFormat> tool_format_;
   };
@@ -196,7 +198,7 @@ struct InferenceBackend::Impl {
             .stop_prefix = std::move(stop_prefix),
             .chat_template = chat_template,
             .align_live_frontier = align_live_frontier,
-            .starts_in_reasoning = initial == InitialOutputState::kReasoning,
+            .initial_phase = initial,
         });
     ScheduledGenerationRequest generation(std::move(current),
                                           std::move(request), initial);
@@ -1053,8 +1055,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .return_progress = request.return_progress,
           .chat_template = true,
           .align_live_frontier = !request.continue_final_message,
-          .starts_in_reasoning =
-              initial == TextGenerationBackend::InitialOutputState::kReasoning,
+          .initial_phase = initial,
       });
   return std::make_shared<Impl::ScheduledGenerationRequest>(
       state, std::move(scheduled_request), initial, tool_format);

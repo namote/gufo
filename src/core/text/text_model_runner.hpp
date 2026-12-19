@@ -621,12 +621,12 @@ public:
   [[nodiscard]] bool ReasoningCanBeDisabled() const {
     return reasoning_can_be_disabled_;
   }
-  /// The generated reasoning tokens of `generated` (usage reasoning_tokens)
-  /// for a runner whose thoughts open in its own output.
+  /// Generated reasoning tokens for usage accounting. A runner that opens
+  /// its own thoughts must also handle a prompt resuming a thought.
   /// If empty, the host counts up to the template's </think>
   /// when the prompt opened reasoning, else reports none.
   [[nodiscard]] virtual std::optional<std::size_t> CountReasoningTokens(
-      std::span<const TextRunnerToken> tokens) const {
+      std::span<const TextRunnerToken> tokens, OutputPhase) const {
     return token_dialect_.reasoning ? token_dialect_.reasoning(tokens)
                                     : std::nullopt;
   }

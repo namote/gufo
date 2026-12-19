@@ -84,6 +84,7 @@ public:
         draft_tokens_(draft_tokens),
         width_mode_(width_mode) {
     tool_format_ = m5::kToolFormat;
+    continue_final_message_ = true;
     // The model always reasons (ResolveReasoningEffort).
     reasoning_can_be_disabled_ = false;
     // A constrained answer (response format, tool arguments) follows the
@@ -204,6 +205,18 @@ public:
     const auto ids = template_.Render(request);
     return std::vector<TextRunnerToken>(ids.begin(), ids.end());
   }
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request,
+      const std::function<bool()>& = {}) const override {
+    if (!request.continue_final_message || request.raw_prompt)
+      return TextModelRunner::PreparePrompt(request);
+    std::size_t start = 0;
+    auto ids = template_.Render(request, &start);
+    auto prefix = std::make_shared<const std::vector<sampling::TokenId>>(
+        ids.begin() + start, ids.end());
+    return TextPreparedPrompt{.tokens = std::move(ids),
+                              .generated_prefix = std::move(prefix)};
+  }
   [[nodiscard]] std::optional<std::string> RenderPrompt(
       const ChatRequest& request) const override {
     if (request.raw_prompt)
@@ -225,9 +238,9 @@ public:
            tokenizer_->special(token).control;
   }
   [[nodiscard]] std::optional<std::size_t> CountReasoningTokens(
-      std::span<const TextRunnerToken> tokens) const override {
-    std::vector<std::uint32_t> ids(tokens.begin(), tokens.end());
-    return template_.CountReasoningTokens(ids);
+      std::span<const TextRunnerToken> tokens,
+      OutputPhase initial) const override {
+    return template_.CountReasoningTokens(tokens, initial);
   }
   /// The pieces the serving scanners see (DecodeGenerated), end of turn as
   /// the stop.

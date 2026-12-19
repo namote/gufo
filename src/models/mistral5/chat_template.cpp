@@ -188,7 +188,7 @@ void ChatTemplate::Assistant(const ChatMessage& message, bool prefix,
 }
 
 std::vector<std::uint32_t> ChatTemplate::Render(
-    const server::ChatRequest& request) const {
+    const server::ChatRequest& request, std::size_t* continuation_start) const {
   const auto effort = ResolveReasoningEffort(request.reasoning);
   if (request.continue_final_message &&
       (request.messages.empty() ||
@@ -235,6 +235,8 @@ std::vector<std::uint32_t> ChatTemplate::Render(
       case ChatRole::kAssistant: {
         const bool prefix = request.continue_final_message &&
                             message + 1 == request.messages.end();
+        if (prefix && continuation_start)
+          *continuation_start = ids.size();
         Assistant(*message, prefix, prefix && request.continue_final_reasoning,
                   &ids);
         break;
@@ -301,11 +303,14 @@ void ChatTemplate::EncodeGenerated(std::string_view text,
 }
 
 std::size_t ChatTemplate::CountReasoningTokens(
-    std::span<const std::uint32_t> ids) const {
-  if (ids.empty() || ids.front() != ids_.think)
+    std::span<const std::uint32_t> ids, server::OutputPhase initial) const {
+  if (initial == server::OutputPhase::kContent || ids.empty() ||
+      (initial == server::OutputPhase::kAuto && ids.front() != ids_.think))
     return 0;
-  return static_cast<std::size_t>(std::ranges::find(ids, ids_.think_end) -
-                                  ids.begin());
+  const auto end = std::ranges::find_if(ids, [&](auto id) {
+    return id == ids_.think_end || id == ids_.tool_calls;
+  });
+  return static_cast<std::size_t>(end - ids.begin());
 }
 
 }  // namespace gufo::models::mistral5

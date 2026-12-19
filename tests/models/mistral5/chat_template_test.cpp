@@ -158,17 +158,20 @@ void TestFraming(const gufo::tokenization::TekkenTokenizer& tokenizer,
     ChatRequest request(
         {{ChatRole::kUser, "Hi"}, {ChatRole::kAssistant, "Hello  "}});
     request.continue_final_message = true;
-    const auto ids = chat.Render(request);
+    std::size_t start = 0;
+    const auto ids = chat.Render(request, &start);
     auto tail = text("Hello");
+    Check(start + tail.size() == ids.size(), "answer penalty prefix");
     Check(ids.size() >= tail.size() &&
               Ids(ids.end() - static_cast<std::ptrdiff_t>(tail.size()),
                   ids.end()) == tail,
           "continued answer ends with its text, without spaces or </s>");
     request.messages.back() = {ChatRole::kAssistant, "", {}, "Let me"};
     request.continue_final_reasoning = true;
-    const auto open = chat.Render(request);
+    const auto open = chat.Render(request, &start);
     tail = text("Let me");
     tail.insert(tail.begin(), 34U);
+    Check(start + tail.size() == open.size(), "thought penalty prefix");
     Check(Ids(open.end() - static_cast<std::ptrdiff_t>(tail.size()),
               open.end()) == tail,
           "continued thought is an open [THINK]");
@@ -238,6 +241,17 @@ void TestGenerated(const gufo::tokenization::TekkenTokenizer& tokenizer,
   Check(chat.CountReasoningTokens(
             Ids(ids.begin() + think_end + 1, ids.end())) == 0,
         "output without [THINK] has no reasoning tokens");
+  using Phase = gufo::server::OutputPhase;
+  Check(chat.CountReasoningTokens(Ids{34, 1072, 9, 1002}) == 2,
+        "a direct call ends a generated thought");
+  Check(
+      chat.CountReasoningTokens(Ids{1072, 35, 1002}, Phase::kReasoning) == 1 &&
+          chat.CountReasoningTokens(Ids{1072, 9, 1002}, Phase::kReasoning) ==
+              1 &&
+          chat.CountReasoningTokens(Ids{1072, 1002}, Phase::kReasoning) == 2,
+      "a resumed thought counts just its generated continuation");
+  Check(chat.CountReasoningTokens(ids, Phase::kContent) == 0,
+        "a continued answer cannot reopen reasoning");
 
   // The server's markup reads back as the tokens the model writes: the
   // reasoning budget's tags are [THINK] (34) and [/THINK] (35), not text.

@@ -209,8 +209,7 @@ struct ScheduledRequest {
   std::size_t generated_output_bytes{0};
   StopSequenceFilter stop_filter;
   LogprobDecoder logprob_decoder;
-  /// Starts in an open reasoning block (RequestMetadata).
-  bool starts_in_reasoning{false};
+  OutputPhase initial_phase{OutputPhase::kContent};
   /// Loop detection over published tokens; created with the first one.
   /// Only the scheduler thread touches it.
   std::optional<GenerationLoopMonitor> loop_monitor;
@@ -2211,21 +2210,28 @@ struct TextGenerationScheduler::Impl {
     return true;
   }
 
-  const std::vector<std::uint32_t>& ReasoningEndTokens() {
-    if (!reasoning_end_tokens) {
-      std::vector<std::uint32_t> ends;
+  struct LoopMarkers {
+    std::optional<TextRunnerToken> opener;
+    std::vector<TextRunnerToken> ends;
+  };
+
+  const LoopMarkers& ReasoningMarkers() {
+    if (!loop_markers) {
+      LoopMarkers markers;
       try {
         const auto& runner = runner_pool->runner();
-        for (const auto end : runner.ReasoningBudgetTags().ends)
-          if (const auto tokens = runner.TokenizeMarkup(end);
-              tokens.size() == 1)
-            ends.push_back(tokens.front());
+        const auto tags = runner.ReasoningBudgetTags();
+        for (const auto end : tags.ends)
+          if (const auto ids = runner.TokenizeMarkup(end); ids.size() == 1)
+            markers.ends.push_back(ids.front());
+        if (const auto ids = runner.TokenizeMarkup(tags.start); ids.size() == 1)
+          markers.opener = ids.front();
       } catch (const std::exception&) {
-        // A runner that cannot tokenize its tags leaves the phase open.
+        // Unknown tags cannot change the monitor's phase.
       }
-      reasoning_end_tokens = std::move(ends);
+      loop_markers = std::move(markers);
     }
-    return *reasoning_end_tokens;
+    return *loop_markers;
   }
 
   // Feeds a published token to the request's loop monitor. A detection is
@@ -2237,11 +2243,14 @@ struct TextGenerationScheduler::Impl {
   void ObserveLoop(const std::shared_ptr<ScheduledRequest>& request,
                    const TextDecodeSelection& selection) {
     if (!request->loop_monitor) {
+      const auto initial = request->initial_phase;
+      const bool reasoning = initial == OutputPhase::kReasoning ||
+                             (initial == OutputPhase::kAuto &&
+                              ReasoningMarkers().opener == selection.token);
       request->loop_monitor.emplace(
-          request->prompt, request->starts_in_reasoning,
-          request->starts_in_reasoning ? ReasoningEndTokens()
-                                       : std::vector<std::uint32_t>{});
-      if (request->starts_in_reasoning && ReasoningEndTokens().empty() &&
+          request->prompt, reasoning,
+          reasoning ? ReasoningMarkers().ends : std::vector<TextRunnerToken>{});
+      if (reasoning && ReasoningMarkers().ends.empty() &&
           !reasoning_ends_warned) {
         reasoning_ends_warned = true;
         Logger::Warn("loop",
@@ -3469,8 +3478,8 @@ struct TextGenerationScheduler::Impl {
   std::shared_ptr<TextServerBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
   TextRunnerCapabilities capabilities;
-  /// The runner's single-token reasoning ends, resolved on first use.
-  std::optional<std::vector<std::uint32_t>> reasoning_end_tokens;
+  /// Runner-specific tags are resolved once, even for logging without a budget.
+  std::optional<LoopMarkers> loop_markers;
   bool reasoning_ends_warned{false};
   mutable std::mutex queue_mutex;
   std::condition_variable queue_condition;
@@ -3825,7 +3834,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   request->system_prefix_tokens = metadata.system_prefix_tokens;
   request->stop_at_eos = metadata.stop_at_eos;
-  request->starts_in_reasoning = metadata.starts_in_reasoning;
+  request->initial_phase = metadata.initial_phase;
   request->token_limit = scoring          ? metadata.score_tokens.size()
                          : max_tokens > 0 ? std::min(max_tokens, available)
                                           : available;

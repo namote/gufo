@@ -43,9 +43,11 @@ public:
 
   /// The prompt token IDs for `request`: BOS, then each message in order.
   /// Control tokens are inserted by ID; all message text is ordinary text.
+  /// For a continued answer, return its start in the prompt for penalties.
   /// Throws std::invalid_argument for a request the format cannot express.
   [[nodiscard]] std::vector<std::uint32_t> Render(
-      const server::ChatRequest& request) const;
+      const server::ChatRequest& request,
+      std::size_t* continuation_start = nullptr) const;
 
   /// Appends the text the serving scanners read for generated `ids`: the
   /// reasoning delimiters as this server's <think> and </think>, the
@@ -59,11 +61,11 @@ public:
   void EncodeGenerated(std::string_view text,
                        std::vector<std::uint32_t>* ids) const;
 
-  /// Generated reasoning tokens: from an opening [THINK] at the start of
-  /// `ids` up to, not including, its [/THINK] (all of them while it is
-  /// open); zero when the output does not open with [THINK].
+  /// Count only generated tokens of an opened or resumed thought, up to
+  /// the first [/THINK] or tool call. A generated [THINK] counts too.
   [[nodiscard]] std::size_t CountReasoningTokens(
-      std::span<const std::uint32_t> ids) const;
+      std::span<const std::uint32_t> ids,
+      server::OutputPhase initial = server::OutputPhase::kAuto) const;
 
   [[nodiscard]] std::uint32_t eos() const noexcept { return ids_.eos; }
 

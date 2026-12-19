@@ -322,6 +322,7 @@ struct FakeControl {
   bool preview_first_token{false};
   /// Nonzero: requests emit a loop of this many distinct tokens.
   std::size_t loop_period{0};
+  std::optional<std::size_t> loop_open_at;
   /// In a loop: emit `loop_end_token` (a reasoning end) as this generated
   /// token instead.
   std::optional<std::size_t> loop_end_at;
@@ -699,6 +700,8 @@ public:
       // The loop guard's forced reasoning end ("</think>" tokenizes to 8).
       if (const auto forced = sampler.ForcedToken())
         return {.token = *forced, .piece = "</think>"};
+      if (fake.decode_count == control_->loop_open_at)
+        return {.token = 7, .piece = "<think>"};
       if (control_->loop_end_at && fake.decode_count == *control_->loop_end_at)
         return {.token = control_->loop_end_token,
                 .piece =
@@ -1516,7 +1519,7 @@ void TestLoopGuardEndsALoopingAnswer() {
   budget->ends = {8};
   sampling.reasoning_budget = budget;
   gufo::server::TextRequestMetadata metadata;
-  metadata.starts_in_reasoning = true;
+  metadata.initial_phase = gufo::server::OutputPhase::kReasoning;
   const auto thinking =
       scheduler->Submit({4}, 3500, sampling, {}, false, metadata).Wait();
   const auto close = std::ranges::find(thinking.tokens, 8U);
@@ -1528,6 +1531,65 @@ void TestLoopGuardEndsALoopingAnswer() {
                                        FinishReason::kLoopDetected &&
              thinking.tokens.end() - close > 1024,
          "the answer starts fresh and is stopped by its own loop");
+}
+
+// In kAuto only the first token can open reasoning. A later literal opener
+// belongs to the answer. The monitor sees published tokens individually even
+// if the sampler has already accepted a whole speculative step.
+void TestLoopGuardGeneratedOpener() {
+  using Phase = gufo::server::OutputPhase;
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  for (const bool speculative : {false, true}) {
+    for (const bool opened : {true, false}) {
+      auto control = std::make_shared<FakeControl>();
+      control->max_context = 2048;
+      control->loop_period = 50;
+      control->loop_open_at = opened ? 0 : 1;
+      control->multi_token_decode = speculative;
+      auto scheduler = MakeScheduler(control, 1);
+      gufo::sampling::SamplingConfig sampling;
+      sampling.loop_guard = true;
+      sampling.reasoning_budget = scheduler->runner().BuildReasoningBudget(
+          gufo::sampling::ReasoningBudget::kUnlimited, {}, Phase::kAuto, true);
+      TextRequestMetadata metadata;
+      metadata.initial_phase = Phase::kAuto;
+      const auto result =
+          scheduler->Submit({1}, 1600, sampling, {}, false, metadata).Wait();
+      Expect(result.loop_detected && result.loop_closed_reasoning == opened,
+             "the loop guard follows the first generated token");
+      if (opened)
+        Expect(result.finish_reason == Finish::kLength &&
+                   std::ranges::count(result.tokens, 8U) == 1 &&
+                   result.tokens.back() != 8U,
+               "a generated thought closes once and the answer continues");
+      else
+        Expect(result.finish_reason == Finish::kLoopDetected &&
+                   std::ranges::count(result.tokens, 8U) == 0,
+               "a later opener does not turn an answer into a thought");
+    }
+  }
+}
+
+void TestGeneratedOpenerWithoutGuard() {
+  // Detection is also reported without a sampler budget or loop guard.
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 2048;
+  control->loop_period = 50;
+  control->loop_open_at = 0;
+  TextRequestMetadata metadata;
+  metadata.initial_phase = gufo::server::OutputPhase::kAuto;
+  std::ostringstream log;
+  auto* previous = std::clog.rdbuf(log.rdbuf());
+  TextGenerationScheduler::Result result;
+  {
+    auto scheduler = MakeScheduler(control, 1);
+    result = scheduler->Submit({1}, 1200, 0.0F, {}, false, metadata).Wait();
+  }
+  std::clog.rdbuf(previous);
+  Expect(result.loop_detected && result.tokens.size() == 1200 &&
+             log.str().find("phase=reasoning") != std::string::npos &&
+             log.str().find("action=none") != std::string::npos,
+         "the monitor logs the generated thought without stopping it");
 }
 
 // The generated index at which a loop of `period` distinct tokens is
@@ -1588,7 +1650,7 @@ void TestLoopGuardInSpeculativeSteps() {
       }
       sampling.reasoning_budget = budget;
       gufo::server::TextRequestMetadata metadata;
-      metadata.starts_in_reasoning = true;
+      metadata.initial_phase = gufo::server::OutputPhase::kReasoning;
       auto guarded =
           scheduler->Submit({1}, 4000, sampling, {}, false, metadata);
       std::optional<TextGenerationScheduler::Request> peer;
@@ -1663,7 +1725,7 @@ void TestPendingLoopIsLoggedAtTheEnd() {
   budget->ends = {8};
   sampling.reasoning_budget = budget;
   gufo::server::TextRequestMetadata metadata;
-  metadata.starts_in_reasoning = true;
+  metadata.initial_phase = gufo::server::OutputPhase::kReasoning;
   // The log stream is swapped only while no scheduler thread exists.
   std::ostringstream output;
   auto* previous = std::clog.rdbuf(output.rdbuf());
@@ -5315,6 +5377,8 @@ int main() {
   TestRunnerCanReuseExactIncrementalText();
   TestHeldTextEndsTheReply();
   TestLoopGuardEndsALoopingAnswer();
+  TestLoopGuardGeneratedOpener();
+  TestGeneratedOpenerWithoutGuard();
   TestLoopGuardInSpeculativeSteps();
   TestPendingLoopIsLoggedAtTheEnd();
   TestGenerationTraceRecordsPromptAndOutput();

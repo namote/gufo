@@ -419,11 +419,7 @@ static std::optional<PromptOptions> ParseTextOptions(
       *error_msg = "DFlash2 requires --dflash-model";
     return std::nullopt;
   }
-  if (backend == "mtp" && opt.mtp_model_path.empty()) {
-    if (error_msg != nullptr)
-      *error_msg = "MTP requires --mtp-model";
-    return std::nullopt;
-  }
+  // An MTP head can be embedded. The model loader checks its source.
 
   if (opt.draft_tokens == 0 || opt.min_draft_tokens == 0 ||
       opt.min_draft_tokens > opt.draft_tokens) {
@@ -591,9 +587,13 @@ int RunChat(std::span<const char* const> args) {
       std::cout << "<<< Assistant: ";
       auto answer = GenerateResponse(model, opt, request);
       tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-      if (model.loaded.runner->InitialOutputState(request) ==
-          server::OutputPhase::kReasoning) {
-        const auto tags = model.loaded.runner->ReasoningBudgetTags();
+      const auto phase = model.loaded.runner->InitialOutputState(request);
+      const auto tags = model.loaded.runner->ReasoningBudgetTags();
+      const bool opened = phase == server::OutputPhase::kAuto &&
+                          !tags.start.empty() && answer.starts_with(tags.start);
+      if (opened || phase == server::OutputPhase::kReasoning) {
+        if (opened)
+          answer.erase(0, tags.start.size());
         const auto end =
             tags.ends.empty() ? tags.forced_end : tags.ends.front();
         const auto boundary = answer.find(end);
@@ -602,7 +602,10 @@ int RunChat(std::span<const char* const> args) {
           reply.content = answer.substr(boundary + end.size());
       } else
         reply.content = std::move(answer);
-      request.messages.push_back(std::move(reply));
+      // A token budget can end on just the thought opener. A turn with
+      // no text or thought cannot be rendered back into every template.
+      if (!reply.thought.empty() || !reply.content.empty())
+        request.messages.push_back(std::move(reply));
       std::cout << '\n';
     }
     return 0;
