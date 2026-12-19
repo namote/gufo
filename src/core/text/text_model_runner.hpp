@@ -529,17 +529,27 @@ public:
   }
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] std::uint32_t VocabularySize() const { return vocab_size_; }
-  /// A budget for a prompt that opens reasoning, or null when the tags are not
-  /// single tokens in this vocabulary.
+  /// A budget for a reply starting in `initial`: a prompt that opens
+  /// reasoning (kReasoning) counts its reasoning so far, a reply that may
+  /// open it itself (kAuto) counts from its opening first token. Null for
+  /// kContent or when the tags (TokenizeMarkup) are not single tokens in this
+  /// vocabulary.
   /// `may_force` keeps the UTF-8 table an unlimited budget otherwise skips,
   /// for a request whose loop guard may force the end (ForceReasoningEnd).
   [[nodiscard]] std::shared_ptr<const sampling::ReasoningBudget>
   BuildReasoningBudget(std::size_t tokens,
                        std::span<const TextRunnerToken> prompt,
-                       bool may_force = false) const;
+                       OutputPhase initial, bool may_force = false) const;
 
   [[nodiscard]] virtual std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const = 0;
+  /// `text` in this server's markup (ReasoningBudgetTags, the text Decode
+  /// gives generated tokens): a marker spelled as Decode spells a control
+  /// token is that token. Tokenize, where it already reads the markers.
+  [[nodiscard]] virtual std::vector<TextRunnerToken> TokenizeMarkup(
+      std::string_view text) const {
+    return Tokenize(text);
+  }
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;
   /// `is_cancelled` lets slow preparation (media decoding) stop early for a

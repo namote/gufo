@@ -384,26 +384,34 @@ std::size_t TextModelRunner::PrepareConstraintVocabulary() const {
 std::shared_ptr<const sampling::ReasoningBudget>
 TextModelRunner::BuildReasoningBudget(std::size_t tokens,
                                       std::span<const TextRunnerToken> prompt,
+                                      OutputPhase initial,
                                       bool may_force) const {
+  if (initial == OutputPhase::kContent)
+    return nullptr;
   const auto tags = ReasoningBudgetTags();
-  const auto start = Tokenize(tags.start);
-  auto forced = Tokenize(tags.forced_end);
+  const auto start = TokenizeMarkup(tags.start);
+  auto forced = TokenizeMarkup(tags.forced_end);
   if (start.size() != 1 || forced.empty())
     return nullptr;
   auto budget = std::make_shared<sampling::ReasoningBudget>();
   budget->tokens = tokens;
   budget->forced.assign(forced.begin(), forced.end());
   for (const auto end : tags.ends) {
-    const auto token = Tokenize(end);
+    const auto token = TokenizeMarkup(end);
     if (token.size() != 1)
       return nullptr;
     budget->ends.push_back(token.front());
   }
-  // Count prompt tokens after the start tag, including any newline.
-  const auto opened =
-      std::ranges::find(prompt.rbegin(), prompt.rend(), start.front());
-  if (opened != prompt.rend())
+  // Count prompt tokens after the start tag, including any newline. A reply
+  // that opens reasoning itself counts from its own opener: earlier turns'
+  // thoughts in the prompt are not this reply's.
+  if (initial == OutputPhase::kAuto) {
+    budget->opener = start.front();
+  } else if (const auto opened = std::ranges::find(
+                 prompt.rbegin(), prompt.rend(), start.front());
+             opened != prompt.rend()) {
     budget->prompt.assign(opened.base(), prompt.end());
+  }
   // A phase-only budget never forces, so it needs no UTF-8 table.
   if (tokens == sampling::ReasoningBudget::kUnlimited && !may_force)
     return budget;

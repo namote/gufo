@@ -624,7 +624,9 @@ SamplerState SamplerState::WithoutConstraint() const {
   const bool forces =
       config_.reasoning_budget &&
       config_.reasoning_budget->tokens != ReasoningBudget::kUnlimited;
-  if ((phase_scoped() || forces) && InReasoning() && config_.constraint)
+  // Before an opening first token too: the copy follows the opener.
+  if ((phase_scoped() || forces) && reasoning_phase_ != ReasoningPhase::kOff &&
+      config_.constraint)
     copy.reasoning_grammar_ = config_.constraint;
   if (!copy.reasoning_grammar_)
     copy.constraint_state_.clear();
@@ -741,8 +743,11 @@ void SamplerState::StartReasoning() {
     return;
   reasoning_remaining_ = budget->tokens;
   reasoning_forced_ = 0;
-  reasoning_phase_ = budget->tokens == 0 ? ReasoningPhase::kForcing
-                                         : ReasoningPhase::kCounting;
+  if (budget->opener) {
+    reasoning_phase_ = ReasoningPhase::kOpening;
+    return;
+  }
+  OpenReasoning();
   // A continued reply's grammar has read the prompt's reasoning (its seeded
   // state), so it decides which call openers there end reasoning.
   const bool grammar = config_.constraint_initial_state && config_.constraint;
@@ -796,10 +801,22 @@ bool SamplerState::EndsReasoning(TokenId token, bool grammar) const {
          std::ranges::find(budget.forced, token) != budget.forced.end();
 }
 
+void SamplerState::OpenReasoning() {
+  reasoning_phase_ = config_.reasoning_budget->tokens == 0
+                         ? ReasoningPhase::kForcing
+                         : ReasoningPhase::kCounting;
+}
+
 void SamplerState::AdvanceReasoning(TokenId token, bool grammar) {
   const auto& budget = *config_.reasoning_budget;
   switch (reasoning_phase_) {
     case ReasoningPhase::kOff:
+      return;
+    case ReasoningPhase::kOpening:
+      if (token == *budget.opener)
+        OpenReasoning();
+      else
+        reasoning_phase_ = ReasoningPhase::kOff;
       return;
     case ReasoningPhase::kForcing:
       if (++reasoning_forced_ >= budget.forced.size())

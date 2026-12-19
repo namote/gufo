@@ -47,6 +47,10 @@ struct ReasoningBudget {
   std::vector<TokenId> forced;
   std::vector<TokenId> ends;
   std::vector<TokenId> prompt;
+  /// Set when the reply opens reasoning itself (the prompt did not): the
+  /// count starts after this token as the reply's first token, and any other
+  /// first token leaves the reply without a reasoning phase.
+  std::optional<TokenId> opener;
   /// Old free-form tokens cannot consume a forced close on a lower budget.
   bool prompt_is_continuation{false};
   /// Indexed by token: its text ends inside a UTF-8 character.
@@ -280,7 +284,9 @@ public:
   /// Whether the next token is still in the reply's reasoning phase. Always
   /// false without SamplingConfig::reasoning_budget.
   [[nodiscard]] bool InReasoning() const noexcept {
-    return reasoning_phase_ != ReasoningPhase::kOff;
+    return reasoning_phase_ == ReasoningPhase::kCounting ||
+           reasoning_phase_ == ReasoningPhase::kWaitingUtf8 ||
+           reasoning_phase_ == ReasoningPhase::kForcing;
   }
   /// The Han offset of the next token: config().han_bias(), or zero while
   /// reasoning when han_scale_scope is kAnswer. Every sampling path and
@@ -391,6 +397,8 @@ private:
                       bool has_full_softmax_sum = false);
   [[nodiscard]] SamplingDistribution SelectedDistribution();
   void StartReasoning();
+  /// Starts counting the budget (or forcing its end at zero).
+  void OpenReasoning();
   /// Whether `token` is a budget end that ends reasoning; with `grammar` (a
   /// constraint tracking the phase), only one the forced close contains.
   [[nodiscard]] bool EndsReasoning(TokenId token, bool grammar) const;
@@ -413,6 +421,9 @@ private:
   std::optional<TokenId> pending_sample_;
   enum class ReasoningPhase : std::uint8_t {
     kOff,
+    /// Before the reply's first token, which may open reasoning
+    /// (ReasoningBudget::opener); not yet reasoning.
+    kOpening,
     kCounting,
     kWaitingUtf8,
     kForcing,

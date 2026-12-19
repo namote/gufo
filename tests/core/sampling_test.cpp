@@ -49,6 +49,39 @@ std::shared_ptr<const ReasoningBudget> Budget(
   return budget;
 }
 
+// A reply that opens reasoning itself (ReasoningBudget::opener) counts the
+// budget from its opening first token; another first token means no thought.
+void TestReasoningBudgetOpenedByTheReply() {
+  SamplingConfig config;
+  auto budget = std::make_shared<ReasoningBudget>(*Budget(2));
+  budget->opener = 6;
+  config.reasoning_budget = budget;
+  SamplerState sampler(config);
+  Expect(!sampler.InReasoning() && !sampler.ForcedToken(),
+         "the reply has not opened reasoning before its first token");
+  sampler.Accept(6);
+  Expect(sampler.InReasoning(), "the opener starts the reasoning phase");
+  sampler.Accept(1);
+  sampler.Accept(2);
+  Expect(sampler.ForcedToken() == TokenId{3},
+         "two tokens after the opener exhaust a budget of two");
+  sampler.Accept(3);
+  Expect(!sampler.InReasoning(), "the forced end closes the phase");
+
+  SamplerState answer(config);
+  answer.Accept(1);
+  answer.Accept(6);
+  answer.Accept(2);
+  Expect(!answer.InReasoning() && !answer.ForcedToken(),
+         "a reply that does not open with the opener never reasons");
+
+  budget->tokens = 0;
+  SamplerState zero(config);
+  zero.Accept(6);
+  Expect(zero.ForcedToken() == TokenId{3},
+         "a zero budget forces the end right after the opener");
+}
+
 void TestReasoningBudgetForcesTheEnd() {
   SamplingConfig config;
   config.reasoning_budget = Budget(2);
@@ -760,6 +793,7 @@ int main() {
   TestContinuedConstraint();
   TestContinuedPenalties();
   TestReasoningBudgetForcesTheEnd();
+  TestReasoningBudgetOpenedByTheReply();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();
   TestReasoningBudgetKeepsLiteralAnswer();

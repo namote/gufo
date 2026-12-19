@@ -1,6 +1,7 @@
 #include "src/models/mistral5/chat_template.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -248,8 +249,16 @@ std::vector<std::uint32_t> ChatTemplate::Render(
   return ids;
 }
 
+std::array<ChatTemplate::Marker, 4> ChatTemplate::Markers() const {
+  return {{{ids_.think, "<think>"},
+           {ids_.think_end, "</think>"},
+           {ids_.tool_calls, tokenization::NamedJsonToolSyntax::kCallOpen},
+           {ids_.args, tokenization::NamedJsonToolSyntax::kArgumentsOpen}}};
+}
+
 void ChatTemplate::DecodeGenerated(std::span<const std::uint32_t> ids,
                                    std::string* text) const {
+  const auto markers = Markers();
   std::size_t run = 0;
   const auto flush = [&](std::size_t end) {
     if (end > run)
@@ -258,23 +267,37 @@ void ChatTemplate::DecodeGenerated(std::span<const std::uint32_t> ids,
           tokenization::TekkenTokenizer::SpecialRender::kOmitControl);
   };
   for (std::size_t index = 0; index < ids.size(); ++index) {
-    const auto id = ids[index];
-    std::string_view spelled;
-    if (id == ids_.think)
-      spelled = "<think>";
-    else if (id == ids_.think_end)
-      spelled = "</think>";
-    else if (id == ids_.tool_calls)
-      spelled = tokenization::NamedJsonToolSyntax::kCallOpen;
-    else if (id == ids_.args)
-      spelled = tokenization::NamedJsonToolSyntax::kArgumentsOpen;
-    else
+    const auto marker = std::ranges::find(markers, ids[index], &Marker::id);
+    if (marker == markers.end())
       continue;
     flush(index);
-    text->append(spelled);
+    text->append(marker->spelling);
     run = index + 1;
   }
   flush(ids.size());
+}
+
+void ChatTemplate::EncodeGenerated(std::string_view text,
+                                   std::vector<std::uint32_t>* ids) const {
+  const auto markers = Markers();
+  std::size_t run = 0;
+  for (std::size_t at = 0; at < text.size();) {
+    const auto marker =
+        std::ranges::find_if(markers, [&](const Marker& candidate) {
+          return text.substr(at).starts_with(candidate.spelling);
+        });
+    if (marker == markers.end()) {
+      ++at;
+      continue;
+    }
+    if (at > run)
+      Text(text.substr(run, at - run), ids);
+    ids->push_back(marker->id);
+    at += marker->spelling.size();
+    run = at;
+  }
+  if (text.size() > run)
+    Text(text.substr(run), ids);
 }
 
 std::size_t ChatTemplate::CountReasoningTokens(

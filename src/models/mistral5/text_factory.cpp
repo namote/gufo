@@ -91,6 +91,13 @@ public:
     // (DecodeGenerated); without it the grammar forbade the thought.
     reasoning_markup_ =
         ReasoningGrammarMarkup{.open = "<think>", .close = "</think>"};
+    // Budget tags in the same spelling (TokenizeMarkup reads them as
+    // [THINK] / [/THINK]); a call opener in a thought also ends it, so a
+    // spent budget never forces [/THINK] into a call.
+    reasoning_tags_ = {
+        "<think>",
+        "</think>",
+        {"</think>", tokenization::NamedJsonToolSyntax::kCallOpen}};
     vocab_size_ = rt::ConfigOf(*model_).vocab;
     // Every session decoding takes one batched pass; a one-token budget has
     // no drafts to verify and decodes autoregressively.
@@ -180,6 +187,14 @@ public:
       std::string_view text) const override {
     std::vector<std::uint32_t> ids;
     tokenizer_->Encode(text, &ids);
+    return {ids.begin(), ids.end()};
+  }
+  /// The reasoning and tool-call markers as the special tokens the model
+  /// writes ([THINK], [/THINK], ...), not their text.
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeMarkup(
+      std::string_view text) const override {
+    std::vector<std::uint32_t> ids;
+    template_.EncodeGenerated(text, &ids);
     return {ids.begin(), ids.end()};
   }
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(

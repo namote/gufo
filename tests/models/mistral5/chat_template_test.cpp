@@ -14,6 +14,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tests/models/mistral5/fixture.hpp"
@@ -237,6 +238,20 @@ void TestGenerated(const gufo::tokenization::TekkenTokenizer& tokenizer,
   Check(chat.CountReasoningTokens(
             Ids(ids.begin() + think_end + 1, ids.end())) == 0,
         "output without [THINK] has no reasoning tokens");
+
+  // The server's markup reads back as the tokens the model writes: the
+  // reasoning budget's tags are [THINK] (34) and [/THINK] (35), not text.
+  Ids encoded;
+  chat.EncodeGenerated(text, &encoded);
+  Same(encoded, Ids(ids.begin(), ids.end() - 1),
+       "generated text encodes back to its tokens");
+  for (const auto& [tag, id] :
+       {std::pair<std::string, std::uint32_t>{"<think>", 34},
+        {"</think>", 35}}) {
+    Ids tag_ids;
+    chat.EncodeGenerated(tag, &tag_ids);
+    Same(tag_ids, Ids{id}, tag + " is one special token");
+  }
 
   const auto& dialect =
       gufo::tokenization::ToolDialect::Of(gufo::models::mistral5::kToolFormat);

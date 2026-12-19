@@ -2217,7 +2217,8 @@ struct TextGenerationScheduler::Impl {
       try {
         const auto& runner = runner_pool->runner();
         for (const auto end : runner.ReasoningBudgetTags().ends)
-          if (const auto tokens = runner.Tokenize(end); tokens.size() == 1)
+          if (const auto tokens = runner.TokenizeMarkup(end);
+              tokens.size() == 1)
             ends.push_back(tokens.front());
       } catch (const std::exception&) {
         // A runner that cannot tokenize its tags leaves the phase open.

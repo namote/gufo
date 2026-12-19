@@ -3,6 +3,7 @@
 // Mistral 5 chat framing (tekken v15 instruct format), its reasoning effort
 // and the text its generated tokens decode to for the serving scanners.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -53,6 +54,11 @@ public:
   void DecodeGenerated(std::span<const std::uint32_t> ids,
                        std::string* text) const;
 
+  /// The inverse of DecodeGenerated: the marker spellings in `text` become
+  /// their tokens and the rest is ordinary text, appended to `ids`.
+  void EncodeGenerated(std::string_view text,
+                       std::vector<std::uint32_t>* ids) const;
+
   /// Generated reasoning tokens: from an opening [THINK] at the start of
   /// `ids` up to, not including, its [/THINK] (all of them while it is
   /// open); zero when the output does not open with [THINK].
@@ -80,6 +86,13 @@ private:
     std::uint32_t settings;
     std::uint32_t settings_end;
   };
+
+  /// A control token DecodeGenerated spells as text.
+  struct Marker {
+    std::uint32_t id;
+    std::string_view spelling;
+  };
+  [[nodiscard]] std::array<Marker, 4> Markers() const;
 
   void Text(std::string_view text, std::vector<std::uint32_t>* ids) const;
   void Assistant(const tokenization::ChatMessage& message, bool prefix,

@@ -43,10 +43,11 @@ std::shared_ptr<const sampling::TokenSet> PrepareHanTokens(
 std::shared_ptr<const sampling::ReasoningBudget> RequestReasoning(
     const ChatRequest& request, const sampling::SamplingConfig& sampling,
     const std::shared_ptr<const sampling::TokenSet>& han_tokens,
-    const TextModelRunner& runner, std::span<const TextRunnerToken> prompt) {
+    const TextModelRunner& runner, std::span<const TextRunnerToken> prompt,
+    OutputPhase initial) {
   const auto build = [&](std::size_t tokens) {
-    auto budget =
-        runner.BuildReasoningBudget(tokens, prompt, sampling.loop_guard);
+    auto budget = runner.BuildReasoningBudget(tokens, prompt, initial,
+                                              sampling.loop_guard);
     if (budget && request.continue_final_message) {
       auto resumed = std::make_shared<sampling::ReasoningBudget>(*budget);
       resumed->prompt_is_continuation = true;
@@ -116,7 +117,7 @@ struct InferenceBackend::Impl {
         if (const auto tags = state_->scheduler->runner().ReasoningBudgetTags();
             !tags.ends.empty())
           reasoning_end_ =
-              state_->scheduler->runner().Tokenize(tags.ends.front());
+              state_->scheduler->runner().TokenizeMarkup(tags.ends.front());
     }
 
     Result Wait(const TokenCallback& on_token,
@@ -911,10 +912,10 @@ InferenceBackend::Result InferenceBackend::chat(
   effective_sampling.typical_acceptance =
       effective_sampling.typical_acceptance &&
       state->supports_typical_acceptance;
-  if (initial == TextGenerationBackend::InitialOutputState::kReasoning)
-    effective_sampling.reasoning_budget =
-        RequestReasoning(request, effective_sampling, state->han_tokens,
-                         state->scheduler->runner(), prompt->tokens);
+  // A reply in reasoning, or one that may open it (BuildReasoningBudget).
+  effective_sampling.reasoning_budget =
+      RequestReasoning(request, effective_sampling, state->han_tokens,
+                       state->scheduler->runner(), prompt->tokens, initial);
   // A request that reuses nothing still writes the system-prompt checkpoint
   // when it persists (TextRunnerPool::Acquire), as a cold reusing one does.
   const std::size_t system_prefix_tokens =
@@ -1021,10 +1022,10 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   effective_sampling.typical_acceptance =
       effective_sampling.typical_acceptance &&
       state->supports_typical_acceptance;
-  if (initial == TextGenerationBackend::InitialOutputState::kReasoning)
-    effective_sampling.reasoning_budget =
-        RequestReasoning(request, effective_sampling, state->han_tokens,
-                         state->scheduler->runner(), prompt->tokens);
+  // A reply in reasoning, or one that may open it (BuildReasoningBudget).
+  effective_sampling.reasoning_budget =
+      RequestReasoning(request, effective_sampling, state->han_tokens,
+                       state->scheduler->runner(), prompt->tokens, initial);
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
   // Before Submit moves the tokens: argument evaluation order is unspecified.

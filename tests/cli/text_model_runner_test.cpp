@@ -1285,7 +1285,8 @@ void TestReasoningBudgetIncludesAssistantPrefix() {
     }
   } runner;
   const std::vector<TextRunnerToken> prompt{5, 10, 1, 2, 3};
-  const auto budget = runner.BuildReasoningBudget(4, prompt);
+  const auto budget = runner.BuildReasoningBudget(
+      4, prompt, gufo::server::OutputPhase::kReasoning);
   Expect(budget &&
              budget->prompt == std::vector<gufo::sampling::TokenId>({1, 2, 3}),
          "budget includes all prior reasoning after the prompt opener");
@@ -1295,6 +1296,16 @@ void TestReasoningBudgetIncludesAssistantPrefix() {
   sampler.Accept(4);
   Expect(sampler.ForcedToken() == gufo::sampling::TokenId{11},
          "the runner leaves only the unused reasoning budget");
+  // A reply that opens reasoning itself counts from its own opener, not from
+  // an earlier turn's thought in the prompt.
+  const auto opened =
+      runner.BuildReasoningBudget(4, prompt, gufo::server::OutputPhase::kAuto);
+  Expect(opened && opened->prompt.empty() &&
+             opened->opener == gufo::sampling::TokenId{10},
+         "a kAuto budget waits for the reply's opener");
+  Expect(!runner.BuildReasoningBudget(4, prompt,
+                                      gufo::server::OutputPhase::kContent),
+         "a content reply has no reasoning budget");
 }
 
 void TestHostSelectionPreservesNestedRowsAndErrors() {
