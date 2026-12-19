@@ -1047,9 +1047,8 @@ struct ComponentTextCache::Impl {
   std::vector<std::shared_ptr<DurableCapture>> pending_durable;
   std::size_t disk_capacity{}, disk_step{};
   // Under the mutex: published off-step prompt ends (kPromptEnd), oldest
-  // first. Each conversation keeps its latest one (a later prompt end it
-  // prefixes supersedes it), and at most kPromptEndsPerSession per session
-  // are kept in all (SupersedePromptEnds).
+  // first. The latest end and a possible nearby fork point count against
+  // the same kPromptEndsPerSession budget (SupersedePromptEnds).
   // Ids only: a prompt end retired another way leaves nothing charged here.
   std::vector<cache::CheckpointId> prompt_ends;
   static constexpr std::size_t kPromptEndsPerSession = 2;
@@ -1505,9 +1504,9 @@ struct ComponentTextCache::Impl {
   }
   // Queue worker, after off-step prompt end `capture` published: retires
   // the tracked prompt ends it continues (a strict prefix of it with the
-  // same inputs), so a growing conversation keeps only its latest; then,
-  // also without a capture (startup), the least recently used beyond
-  // kPromptEndsPerSession per session. A prompt end that is a slot's
+  // same inputs), except the closest usable parent of a short branch.
+  // Then, also without a capture (startup), retire the least recently used
+  // beyond kPromptEndsPerSession per session. A prompt end that is a slot's
   // durable ancestor stays (that slot's next capture shares its chunk
   // files), as does a pinned or busy one; each is retried at the next
   // publication. One retirement per hold of the mutex, its disk work after
@@ -1543,6 +1542,7 @@ struct ComponentTextCache::Impl {
           });
         };
         std::vector<std::pair<std::uint64_t, cache::CheckpointId>> others;
+        const cache::DiskManifest* parent = nullptr;
         for (const auto& description : listed) {
           const auto& m = description->Manifest();
           if (published(m.checkpoint))
@@ -1551,8 +1551,19 @@ struct ComponentTextCache::Impl {
               m.tokens.size() < capture->manifest.tokens.size() &&
               Prefixes(m.tokens, capture->manifest.tokens) &&
               m.input == At(capture->prompt_inputs, m.tokens.size())) {
-            if (!kept_by_slot(m.checkpoint))
-              victims.emplace_back(m.checkpoint, "superseded");
+            // The next sibling can arrive after this write completes.
+            // Within the rewind slack, keeping one long prefix serves
+            // every sibling and the original conversation. A shorter
+            // prompt can be replayed within the slack even from zero.
+            const auto n = m.tokens.size();
+            const auto* retire = &m;
+            if (n > kUncoveredCaptureTokens &&
+                n >= RewindFloor(capture->manifest) &&
+                CanRestore(n, capture->manifest.tokens.size(), false, false) &&
+                (!parent || n > parent->tokens.size()))
+              std::swap(parent, retire);
+            if (retire && !kept_by_slot(retire->checkpoint))
+              victims.emplace_back(retire->checkpoint, "superseded");
             continue;
           }
           others.emplace_back(catalog->LastUsed(m.checkpoint), m.checkpoint);
@@ -1563,6 +1574,11 @@ struct ComponentTextCache::Impl {
         std::ranges::sort(others, {}, [](const auto& other) {
           return std::pair{other.first, other.second.value};
         });
+        // Prefer the fork to older leaves, within the same cap. Leave
+        // catalog recency unchanged for unrelated evictions.
+        if (parent)
+          others.emplace_back(catalog->LastUsed(parent->checkpoint),
+                              parent->checkpoint);
         for (const auto& [used, id] : others) {
           if (kept <= cap)
             break;

@@ -122,8 +122,8 @@ This sample does not establish a general perplexity improvement.
   separately on every row and draft at KL below 1e-7 and on the shifted
   MTP keys and values at relative L2 below 1e-5 with the text substitution.
 - **Serving.** A one-slot native load without an explicit context
-  reported 1,048,576. This checks admission, not a million-token
-  prefill. With K4V4 and no drafts, budget 16 gave 15 reasoning
+  reported 1,048,576. This checks admission. A million-token prefill
+  was outside this measurement. With K4V4 and no drafts, budget 16 gave 15 reasoning
   tokens and the answer 42. Red / red / blue / red used 0 / 41 / 0 / 0
   of 41 prompt tokens and returned the right color each time. The
   empty-string assistant content in the original thought-resume probe
@@ -151,6 +151,92 @@ This sample does not establish a general perplexity improvement.
   two-second prompt-end wait for this case. A stalled writer reproduces
   the missing wait on CPU and now restores 262. A regular checkpoint
   with a 100-token gain and a winning nearby rewind still skip the wait.
+
+On release `3580f87af` (9c6ab450, same build recipe) the 17-image
+restart really did start from 259. Its follow-up waited 26.66 ms for
+262, restored them in 10.4 ms, prefilled 311, and matched all 260 output
+tokens. The other publication wait on this history was 147.32 ms for
+the exact 573-token retry. All 20 affected functional checks passed,
+including counting, image inputs, cancellations, persistence, spacing
+and their restarts. Restart requests proposed 2,382 draft tokens and
+accepted 1,838. An open thought resumed for nine reasoning tokens and
+answered 42. Empty, plain and saved-thought answer prefixes all completed
+with zero new reasoning tokens and no stray delimiters.
+
+The final image test used three passes, five passes and six passes
+including an isolated visual row. Text mean KL was 0.00281 / 0.00281 /
+0.00308, peak 0.0168 / 0.0168 / 0.0265. Forced grid means were 0.2091 /
+0.2091 / 0.1811. Generation-frontier KL was at most 3.33e-9 and first
+draft KL was 0.001914 / 0.002029 / 0.001005. Matched embedding, image
+placement and draft state checks passed on all layouts.
+
+**Disk formats.** Use the same directory across K4V4, FP16, K4V4 and
+FP16 server starts with one slot, 32,768 context, AR, a 14,863-token code
+prompt and 64 greedy output tokens. Both first uses missed. Each repeat
+and restart reused 14,863 with no prefill and reproduced its own cold
+output. The two formats produced different continuations. Size below is
+the restored checkpoint payload, independent of filesystem chunk reuse.
+
+| KV | Restored bytes | Cold / in-memory wall (s) | Memory restore (ms) | Disk restore (ms) | Restart wall (s) |
+|---|---:|---:|---:|---:|---:|
+| FP16 | 184,899,600 | 11.97 / 1.80 | 11.76 | 60.43 / 41.31 | 1.86 / 1.83 |
+| K4V4 | 96,579,600 | 12.51 / 1.96 | 10.85 | 36.20 / 35.38 | 2.00 / 1.99 |
+
+K4V4 reduces the restored payload by 47.77%. Snapshot totals for the
+two cold captures were 193,660,960 vs 369,532,960 bytes. For the deep
+cache histories, the server's input counter returned 16,218 with 1,200
+background records and 17,258 with 1,280. Use 1,280 to meet the original
+16,384-token minimum.
+
+**Standard benchmark.** Release `3580f87af`, one slot, context 10,241,
+`-p 2048 -n 128 -d 0,8192 -r 3 --temperature 0 --seed 42 --verbose`.
+Throughput in tok/s (mean ± sample deviation). The adaptive MTP runs
+use up to seven drafts. This is the built-in repeating sequence.
+
+| Format | Session bytes | PP2048 | TG128 | PP2048 after 8192 | TG128 after 8192 |
+|---|---:|---:|---:|---:|---:|
+| FP16 | 1,808,451,584 | 1672.11 ± 3.37 | 37.90 ± 0.01 | 1533.33 ± 1.47 | 35.95 ± 0.03 |
+| K4V4 | 1,766,926,336 | 1666.57 ± 1.05 | 37.72 ± 0.02 | 1448.66 ± 1.16 | 33.61 ± 0.01 |
+| K6V6 | 1,777,412,096 | 1662.02 ± 1.27 | 37.77 ± 0.01 | 1437.59 ± 1.74 | 33.39 ± 0.01 |
+| K8V8 | 1,787,897,856 | 1699.89 ± 0.71 | 37.77 ± 0.03 | 1459.18 ± 1.40 | 33.41 ± 0.01 |
+| FP16 MTP | 2,042,556,416 | 1667.44 ± 1.38 | 51.02 ± 0.26 | 1525.59 ± 0.95 | 93.38 ± 0.43 |
+| K4V4 MTP | 2,001,031,168 | 1635.78 ± 18.43 | 48.23 ± 0.39 | 1430.26 ± 1.02 | 94.34 ± 2.47 |
+
+All 36 output digests matched their depth's greedy AR control. MTP
+accepted 156/311 and 288/309 proposals with FP16, 135/257 and 292/309
+with K4V4. Repetition makes the deeper input especially easy to draft.
+K4V4 scalar vs batched PP256 gave rank 1, RMSE 0.35158, cosine 0.998061
+and max error 1.8946.
+
+**Editing and branching.** With K4V4 MTP, all 54 growth checks passed.
+When the client omitted earlier thoughts the fourth prompt reused
+2,905 of 3,096. Replaying Messages thoughts reused 3,124 of 3,313.
+Two further checks exposed different problems.
+
+- Truncating an older tool result while retaining the BETA status
+  restored 2,363 of 3,218 tokens. The answer was BETA on the warm
+  and cold paths, with different free-form thoughts (30 vs 44 total
+  tokens). Reproduced both complete outputs **without restoring any
+  rows** by changing where the branch checkpoint was learned. The
+  four passes of 2,048 + 315 + 838 + 17 reproduced the warm output.
+  The three passes of 2,048 + 315 + 855 reproduced the cold output.
+  The last 17 rows use different GEMM activation and recurrent paths.
+  Changing the value to DELTA restored 2,363, then 3,218, and gave
+  DELTA including on cold replay. Returning to BETA restored 3,218
+  and returned BETA. With a zero thought budget the two fixed answers
+  were identical (four tokens, no reasoning text). Use this budget for
+  the thinking-off exact controls on models with a mandatory opener.
+  Keep full signatures, add the changed-value check and require empty
+  reasoning text. Growth and cancellation still test actual thoughts.
+- With one and four slots, three 18,456-token replies branched from
+  18,440. Returning after a side request restored only 17,258 of
+  18,451. A new child had retired its parent, costing another 1,182
+  input tokens. Keep the closest usable off-step parent within the
+  existing 64-token rewind slack. It costs up to one additional private
+  state and partial chunk per short chain within the existing two
+  prompt ends per slot, without any additional writes. The CPU regression
+  closes the cache after each turn and restores 200 of 216 instead of
+  100. An unaligned nearer end and 64 vs 65 tokens of growth are covered.
 
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 

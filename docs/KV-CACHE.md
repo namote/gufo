@@ -552,8 +552,12 @@ or when the request keeps a rewind point
 within 64 tokens before it (`reason=min_step`), and is retired once the
 conversation's next prompt end, which it prefixes, publishes
 (`disk_evicted reason=superseded`), unless a slot in use still inherits chunks
-from it. At most two per session are kept (least recently used first,
-`reason=prompt_end_cap`). It costs one private part plus the partial chunk
+from it. For a short branch the closest aligned parent longer than 64
+tokens and at most 64 tokens behind the new end is kept ahead of older
+leaves. This lets another branch resume there even if it arrives after
+the first write finishes. Both ends count toward the same two-per-session
+limit. Other ends are evicted least recently used first
+(`reason=prompt_end_cap`). Each costs one private part plus the partial chunk
 per short turn (about 132 MB on Flash-Next); its completed
 chunks are shared with the next checkpoint. An older binary rejects these
 manifests at startup and its orphan recovery removes them. The functional
@@ -915,7 +919,7 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | `schema=component-cache-v1 event=live_frontier_unindexed` | a finished request's live frontier could not be indexed; its next turn restores from disk |
 | `schema=component-cache-v1 event=disk_evicted reason=budget` | Flash-Next: startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
 | `schema=component-cache-v1 event=disk_evicted reason=lru` | Qwen27B/Flash-Next: a publication evicted the least recently used checkpoint to stay inside `--cache-disk-bytes`: its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
-| `schema=component-cache-v1 event=disk_evicted reason=superseded` | An off-step prompt end was retired because the conversation's next prompt end, which it prefixes (`for_tokens`), published; `checkpoint_id`, `tokens`, `payload_bytes`. `reason=prompt_end_cap`: the least recently used prompt end beyond two per session |
+| `schema=component-cache-v1 event=disk_evicted reason=superseded` | An off-step prompt end was retired because the conversation's next prompt end, which it prefixes (`for_tokens`), published; `checkpoint_id`, `tokens`, `payload_bytes`. `reason=prompt_end_cap` enforces two per session, preferring the closest usable parent of a short branch over older leaves |
 | `schema=component-cache-v1 event=persistence_skipped` | A capture was not queued for disk: `reason` `disk_step` (another checkpoint landed within its step first), `pending_full` (every pending-write slot taken) or `queue_refused` (the persistence queue declined it); with `tokens` and `purpose` |
 | `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
 | `schema=component-cache-v1 event=disk_metadata_fit_failed` | Retiring checkpoints for the metadata allowance failed (`reason`); they stay, and serving continues |

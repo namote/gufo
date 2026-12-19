@@ -28,7 +28,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // off-step prompt end (CheckpointPurpose::kPromptEnd): an unchanged retry,
   // a discarded answer, or a follow-up whose client drops the generated
   // reasoning diverges exactly there. It anchors no spacing, and the next
-  // prompt end of the conversation supersedes it (SupersedePromptEnds).
+  // prompt end supersedes it unless it can serve a short branch
+  // (SupersedePromptEnds).
   bool off_step = false;
   if (purpose != SnapshotPurpose::kBranchPoint && !write_back &&
       cache->WithinDiskStep(capture_tokens, capture_input)) {

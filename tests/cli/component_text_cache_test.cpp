@@ -6062,6 +6062,59 @@ void FollowupWaitsForInheritedPromptEnd() {
          followup->cached_tokens() == prompt.size());
   followup->Invalidate();
 }
+void ShortBranchesKeepTheirRestorePoint(std::size_t sessions) {
+  // Each sibling arrives after the last write and its retirements finish.
+  // No live slot, queued sibling or in-place rewind can protect the fork.
+  const TemporaryDirectory temp("gufo-component-short-branches");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 24};
+  auto runner = std::make_shared<Runner>();
+  runner->alignment = 4;
+  using Tokens = std::vector<TextRunnerToken>;
+  const auto save = [&](const Tokens& prompt, std::size_t expected) {
+    ComponentTextCache cache(runner, sessions, disk);
+    auto turn = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(turn->cached_tokens() == expected);
+    CapturePrefix(*runner, *turn, prompt, expected,
+                  SnapshotPurpose::kContinuation);
+    turn->Invalidate();
+    assert(WaitWritten(cache));
+  };
+  const Tokens root(100, 1), earlier(180, 1), parent(200, 1);
+  save(root, 0);
+  save(earlier, root.size());
+  save(parent, earlier.size());
+  const auto branch = [&](TextRunnerToken token, std::size_t extra) {
+    auto tokens = parent;
+    tokens.resize(parent.size() + extra, token);
+    return tokens;
+  };
+  // An unaligned end is good for its own retry but cannot serve a branch.
+  save(branch(2, 2), parent.size());
+  const auto first = branch(2, 16);
+  const auto last = branch(4, 64);
+  save(first, parent.size());
+  save(branch(3, 16), parent.size());
+  save(last, parent.size());
+  {
+    ComponentTextCache cache(runner, sessions, disk);
+    assert(cache.CachedPrefixTokens(earlier, {}) == root.size());
+    assert(cache.CachedPrefixTokens(first, {}) ==
+           (sessions == 1 ? parent.size() : first.size()));
+    assert(cache.CachedPrefixTokens(last, {}) == last.size());
+    const auto next = branch(5, 11);
+    auto resume = cache.Acquire(next, {}, {}, true, 0, true);
+    assert(resume->restored_from_disk() &&
+           resume->cached_tokens() == parent.size());
+    const auto& state = dynamic_cast<State&>(resume->state());
+    assert(std::ranges::equal(runner->adapter->TargetRows(state.slot), parent));
+    resume->Invalidate();
+  }
+  // Beyond the existing rewind slack, normal supersession resumes.
+  save(branch(6, 65), parent.size());
+  ComponentTextCache cache(runner, sessions, disk);
+  assert(cache.CachedPrefixTokens(parent, {}) == root.size());
+}
 void DiskRestoreCommitsOnlyValidatedState(bool fallback) {
   // The bytes arrived, but validating the next token failed. Neither
   // the invalidated slot nor its restore metrics can describe a hit.
@@ -6879,6 +6932,8 @@ int main(int argc, char** argv) {
       CASE(ColdSystemPrefixWithinSlackIsNotShared()),
       CASE(ExactRetryWaitsForItsPromptEnd()),
       CASE(FollowupWaitsForInheritedPromptEnd()),
+      CASE(ShortBranchesKeepTheirRestorePoint(1)),
+      CASE(ShortBranchesKeepTheirRestorePoint(4)),
       CASE(WriteBackReusesPersistedChunks()),
       CASE(PagedRowsAdmitWaitAndReclaim()),
       CASE(PublishedCheckpointKeepsDiskStep()),
