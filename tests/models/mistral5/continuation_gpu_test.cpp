@@ -40,9 +40,24 @@ void Require(bool ok, const std::string& message) {
 }
 
 struct Guard final : cache::MutationGuard {
-  void BeforeOverwrite(cache::ComponentId, cache::Rows, cache::Rows) override {}
-  void BeforeRelease(cache::ComponentId, cache::Rows,
-                     cache::Rows) noexcept override {}
+  cache::ComponentId watched{};
+  cache::Rows first{}, end{};
+  bool refuse{}, released{};
+
+  void BeforeOverwrite(cache::ComponentId id, cache::Rows begin,
+                       cache::Rows limit) override {
+    if (id != watched)
+      return;
+    first = begin;
+    end = limit;
+    if (refuse)
+      throw std::runtime_error("borrower still reading");
+  }
+  void BeforeRelease(cache::ComponentId id, cache::Rows begin,
+                     cache::Rows limit) noexcept override {
+    if (id == watched)
+      released = begin == 0 && limit >= end;
+  }
 };
 
 struct Checkpoint {
@@ -96,7 +111,8 @@ Checkpoint Capture(m5::ContinuationAdapter& adapter, cache::Slot& slot,
 }
 
 void Restore(m5::ContinuationAdapter& adapter, cache::Slot& slot,
-             const Checkpoint& checkpoint, gufo::hip::TransferPool& pool) {
+             const Checkpoint& checkpoint, gufo::hip::TransferPool& pool,
+             const cache::Slot* lender = nullptr) {
   adapter.BeginRestore(slot, checkpoint.positions);
   Require(!slot.IsValid(), "a restoring slot reports itself valid");
   for (const auto& d : adapter.Components()) {
@@ -107,11 +123,13 @@ void Restore(m5::ContinuationAdapter& adapter, cache::Slot& slot,
       for (cache::Rows end = rows; end > 0;) {
         const auto first = end > 97 ? end - 97 : 0;
         auto stream = Acquire(pool);
-        Wait(adapter.CopyRowsIn(
-            slot, d.id, first, end,
-            std::span(bytes).subspan(first * d.row_bytes,
-                                     (end - first) * d.row_bytes),
-            *stream));
+        const auto data =
+            lender ? adapter.BorrowRowsView(*lender, d.id, first, end)
+                   : std::span(bytes).subspan(first * d.row_bytes,
+                                              (end - first) * d.row_bytes);
+        Require(data.size() == (end - first) * d.row_bytes,
+                "missing append range");
+        Wait(adapter.CopyRowsIn(slot, d.id, first, end, data, *stream));
         end = first;
       }
     } else {
@@ -127,6 +145,73 @@ void Restore(m5::ContinuationAdapter& adapter, cache::Slot& slot,
   Require(adapter.Validate(slot, checkpoint.positions), "restore refused");
   Require(adapter.Positions(slot) == checkpoint.positions,
           "restored positions differ from the checkpoint's");
+}
+
+// A borrower can refuse an overwrite while the old frontier is intact.
+// Release must still retire it, even on a reset inside the session.
+void CheckLending(m5::ContinuationAdapter& adapter,
+                  m5::ContinuationSlot& source, Guard& guard,
+                  const Checkpoint& checkpoint, gufo::hip::TransferPool& pool) {
+  const auto watch = [&](m5::ContinuationPart part) {
+    for (const auto& c : adapter.layout().Components()) {
+      if (c.part != part)
+        continue;
+      guard.watched = c.descriptor.id;
+      guard.first = guard.end = 0;
+      guard.released = false;
+      return checkpoint.positions.at(guard.watched.value - 1).valid_rows;
+    }
+    throw std::runtime_error("missing append component");
+  };
+  const auto blocked = [&](auto action) {
+    guard.refuse = true;
+    bool denied = false;
+    try {
+      action();
+    } catch (const std::runtime_error&) {
+      denied = true;
+    }
+    guard.refuse = false;
+    Require(denied, "overwrote borrowed rows");
+  };
+  if (adapter.layout().owed_rows()) {
+    const auto n = watch(m5::ContinuationPart::kMtpKey);
+    (void)adapter.BorrowRowsView(source, guard.watched, n - 1, n);
+    blocked([&] { source.Execute().MtpRewind(n - 1); });
+    Require(guard.first == n - 1 && guard.end == n &&
+                source.Execute().mtp_position() == n,
+            "unguarded MTP rewind");
+  }
+  const auto n =
+      watch(adapter.layout().kvarn_bits() ? m5::ContinuationPart::kKvarnRecords
+                                          : m5::ContinuationPart::kKey);
+  bool refused = false;
+  try {
+    (void)adapter.BorrowRowsView(source, guard.watched, n, n + 1);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  Require(refused, "lent an uncommitted row");
+  auto peer = adapter.CreateSlot(guard);
+  Restore(adapter, *peer, checkpoint, pool, &source);
+  const auto copy = Capture(adapter, *peer, pool);
+  for (const auto& d : adapter.Components())
+    if (d.kind == cache::ComponentKind::kAppendRows)
+      Require(copy.bytes[d.id.value - 1] == checkpoint.bytes[d.id.value - 1],
+              "borrowed rows changed in device transfer");
+  (void)adapter.BorrowRowsView(*peer, guard.watched, 0, n);
+  blocked([&] { adapter.BeginRestore(*peer, checkpoint.positions); });
+  Require(guard.first == 0 && guard.end == n &&
+              adapter.Positions(*peer) == checkpoint.positions,
+          "restore changed the guarded frontier");
+  adapter.SlotOf(*peer).Execute().Reset();
+  Require(guard.released, "direct reset bypassed guard");
+  Restore(adapter, *peer, checkpoint, pool);
+  (void)adapter.BorrowRowsView(*peer, guard.watched, 0, n);
+  guard.released = false;
+  peer.reset();
+  Require(guard.released, "slot destruction bypassed guard");
+  guard.watched = {};
 }
 
 /// Prompt passes of at most kChunk rows; the last one's logits in `logits`
@@ -282,6 +367,7 @@ bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
   auto source = slot();
   Prefill(*source, prompt);
   const auto at_prompt = Capture(adapter, *source, pool);
+  CheckLending(adapter, *source, guard, at_prompt, pool);
   const auto prompt_logits = source->logits;
   if (bits && drafts) {
     // The first two inputs would complete a record. Reject the second
@@ -337,7 +423,9 @@ bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
   // Fork: one checkpoint into two fresh slots, two suffixes.
   auto fork_a = slot(), fork_b = slot();
   Restore(adapter, *fork_a, at_prompt, pool);
-  Restore(adapter, *fork_b, at_prompt, pool);
+  // The lender has since advanced through a different suffix and decoded.
+  // Its original complete rows must still describe the prompt.
+  Restore(adapter, *fork_b, at_prompt, pool, source.get());
   Require(fork_a->logits == prompt_logits,
           tag + ": restored prompt logits differ");
   Prefill(*fork_b, tail(suffix_b));

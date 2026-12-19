@@ -1410,7 +1410,7 @@ struct Session::Impl {
     void project() { e.Project(w.input, e.joined, e.mtp_x, e.rows); }
     void attention_norm() { Norm(e.mtp_x, w.attention_norm, e.mixed); }
     /// The module's own cache: one lane of the pass's rows.
-    AttentionLane lane;
+    AttentionLane lane{};
     AttentionFrame Attention() {
       lane = {&e.mtp_attn, e.d_mtp_start, 0,
               e.rows,      e.mtp_start,   e.pass.sparse};
@@ -2009,9 +2009,11 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
   }
 }
 
-Session::Session(std::shared_ptr<const DeviceModel> model, hipStream_t stream)
+Session::Session(std::shared_ptr<const DeviceModel> model, hipStream_t stream,
+                 RowGuard* guard)
     : model_(std::move(model)),
       stream_(stream),
+      guard_(guard),
       impl_(std::make_unique<Impl>(*model_, stream)) {}
 Session::~Session() = default;
 
@@ -2290,10 +2292,14 @@ void Session::MtpRewind(std::uint32_t position) {
   if (i.verifying || position < i.last_start || position > i.mtp_entry)
     throw std::logic_error(
         "Mistral 5: MTP rewind past the held target hidden rows");
+  if (guard_ && position < i.mtp_entry)
+    guard_->BeforeRewind(position_, position);
   i.mtp_entry = position;
 }
 
 void Session::Reset() {
+  if (guard_)
+    guard_->ReleaseRows();
   impl_->Reset();
   position_ = 0;
 }
@@ -2390,6 +2396,8 @@ void Session::RestoreFrontier(std::uint32_t position, std::uint32_t mtp_entry,
   for (const auto t : owed_tokens)
     if (t < 0 || static_cast<std::uint32_t>(t) >= model_->config.vocab)
       throw std::out_of_range("Mistral 5: token id outside the vocabulary");
+  if (guard_ && (position < position_ || mtp_entry < i.mtp_entry))
+    guard_->BeforeRewind(position, mtp_entry);
   i.verifying = 0;
   i.mtp_start = 0;
   if (i.mtp) {

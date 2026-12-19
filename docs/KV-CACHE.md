@@ -27,18 +27,34 @@ that is correct for every model, including hybrid-recurrent ones. It costs the
 ability to trim a checkpoint: a saved snapshot can only be reused **whole**,
 and only when its tokens are an exact prefix of the new prompt.
 
-Qwen3.8-27B (AR and DFlash2) and Qwen3.8-Flash-Next serve through the
-component cache (`src/cache`), which keeps
-**no RAM checkpoints**: a request continues its session's live frontier, or
-restores a disk checkpoint, or prefills cold. Without `--cache-disk` only live
-frontiers are reused. See [component-cache budgets](#component-cache-budgets).
-A checkpoint holds target KV, convolution and recurrent state, image identity,
-sampled frontier and pending output tokens; DFlash2 adds private ring KV with
-its own injected frontier, pending target features and draft controller state.
-Every capture is a disk capture: completed KV rows are read from the session
-(or from rows the device retains), while private states, partial tails and
-rows the session cannot lend are first copied into bounded pinned host arenas.
+Qwen3.8-27B (AR and DFlash2), Qwen3.8-Flash-Next and Mistral 5 Nano
+use the component cache (`src/cache`). A session can continue its live
+frontier or restore a retained rewind or retry point. With `--cache-disk`
+it can also load a checkpoint from an earlier session or server run.
+See [component-cache budgets](#component-cache-budgets).
+Checkpoint contents vary by runner. They can include target KV,
+convolution and recurrent state, image identity and the information
+needed to resume decoding. DFlash2 adds private ring KV with its own
+injected frontier, pending target features and draft controller state.
+For disk captures, runners can lend completed KV rows to the writer or
+retain them on the device. Private states, partial tails and any rows the
+runner cannot supply this way are copied into bounded pinned host arenas.
 Disk transfers use fixed 1 MiB staging regardless of checkpoint size.
+
+On [Mistral 5 Nano](../README.md#mistral-5-nano-preview), the choice of
+`--kv-cache-type` applies to both live attention and saved checkpoints.
+The first 128 tokens and the incomplete group stay in FP16. Older
+complete groups use the selected format. The indexer and MTP keep
+their own FP16 rows. Changing the KV format, enabling or disabling
+MTP, or changing the maximum draft length starts a separate cache
+history, even in the same disk directory. Image identity is checked only
+up to the restored position. Mistral 5 saves the position and any
+available final logits. With MTP it also saves the hidden rows and token
+IDs needed to bring the draft cache up to date. The writer can reuse
+complete chunks from an earlier disk checkpoint and read newly completed
+KV, indexer and MTP chunks directly from the session. Rewinding or
+resetting the session protects any rows still being read. Private state,
+including the FP16 sink and tail, is copied separately.
 
 The RAM snapshot cache described in the sections below (grid checkpoints, RAM
 retention priorities, the 128-record pool, automatic RAM budget) belonged to the retired
@@ -80,10 +96,8 @@ flowchart LR
   COLD --> ALL[Prefill the whole prompt]
 ```
 
-The in-memory tier is always on: live session frontiers for every runner,
-plus retained RAM snapshots for legacy runners. Qwen27B and
-Flash-Next keep no RAM snapshots, so for them every checkpoint is on disk. The
-disk tier is opt-in, adds restart safety, and can additionally *learn*
+Live frontiers and retained session points last only while the server
+holds them. The disk tier is opt-in, adds restart safety, and can *learn*
 boundaries between conversations that merely share a prefix.
 
 ## Finding reuse
@@ -170,8 +184,9 @@ checkpoint, and each would prefill the shared tokens again. Prefill runs one
 request at a time, so the copies cost the sum of all prefills, and all
 requests finish together at the end.
 
-Instead, a cold request that shares a long prefix with a request already
-prefilling it waits for that one:
+A cold request can wait for another request already prefilling a shared
+prefix. This requires disk caching, a runner that can copy the shared
+rows, and a leader that allows its checkpoints to be persisted.
 
 ```mermaid
 sequenceDiagram
@@ -195,10 +210,9 @@ sequenceDiagram
    conversation continuing from its own retained turn therefore never waits
    for a newcomer that shares only its system prompt.
 3. The resident request stops its prefill at the shared position and
-   publishes a checkpoint there (Qwen27B and Flash-Next: a disk checkpoint;
-   the follower waits for its publication). A
-   checkpoint it already plans within 64 tokens is used instead. Identical
-   prompts share up to the leader's last prompt token or its stable boundary.
+   publishes a checkpoint there. A checkpoint already planned within 64
+   tokens can serve the same purpose. Identical prompts share up to the
+   leader's last prompt token or its stable boundary.
 4. The waiting request holds no session. Once the checkpoint is retained, or
    the leader passes the position, finishes or is cancelled, it is admitted
    ahead of newer requests and acquires its cache as usual.
@@ -316,12 +330,12 @@ prefix meets the configured minimum. It skips a copy if a retained
 checkpoint or independent queued write already covers the same position.
 A different input identity, including different images, cannot supply it.
 
-The system prompt is known without a second conversation. A request whose
-leading system and developer messages reach 128 tokens also keeps a checkpoint
-where they end: the first token at which its prompt and the same messages with
-an empty user turn differ. It is retained like a learned divergence point
-(on disk for Qwen27B and Flash-Next), so the first conversation under the same
-system prompt restores it instead of a cold prefill.
+The runner can identify a stable prefix before a second conversation
+arrives. At the default minimum of 128 tokens, that prefix is eligible
+for the same disk retention as a learned divergence point. Mistral 5
+reports the end of the leading system and developer instructions and
+tool definitions, before the reasoning settings. Changing the effort
+or the first question can therefore reuse that prefix.
 
 Execution and retention have separate limits. `--sessions N` allocates N
 mutable execution states and controls active request concurrency. A separate
@@ -432,15 +446,15 @@ loop stops rather than trying the next candidate, in both tiers **(source)**.
 
 Independent limits can each bind first. For legacy runners, payload memory is
 allocated only when captured; RAM-retained snapshots and their captures in
-progress share the RAM budget. Qwen27B and Flash-Next keep no RAM checkpoints
-(see [component-cache budgets](#component-cache-budgets)).
+progress share the RAM budget. Current runners use the separate
+[component-cache budgets](#component-cache-budgets).
 
 | Limit | Default | Set by |
 | --- | --- | --- |
 | Retained snapshot bytes, RAM (legacy runners only) | smaller of 32 GiB and half the available host RAM | automatic, no option |
 | RAM checkpoint records (legacy runners only) | 128, independent of `--sessions` | internal safety limit |
-| Capture host arenas (Qwen27B, Flash-Next) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
-| Cache metadata (Qwen27B, Flash-Next) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
+| Disk capture host arenas (component cache) | 4 GiB of pinned host memory, freed after 60 s unused | internal |
+| Cache metadata (component cache) | 256 MiB plus 1/64 of the disk budget, plus what the sessions pinned | internal |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
 | Paged KV pool bytes, device (Qwen27B, FP16 attention KV) | every session's full context | `--kv-pool-bytes` |
 
@@ -455,8 +469,9 @@ as it writes; a request is admitted once the pool holds its prompt plus
 pool is short, idle sessions the prompt does not continue return their
 blocks: empty slots first, then live frontiers, oldest first (an uncovered
 one is written to disk first when there is a disk cache). Otherwise admission
-waits for running requests. The pool must hold one full-context session; other
-models refuse a nonzero value.
+waits for running requests. The pool must hold one full-context session.
+Flash-Next also accepts a nonzero pool size and checks that it covers a
+full context. Mistral 5 uses per-session storage and requires zero.
 
 The legacy RAM budget below applies only to legacy runners; it has no option. With a DFlash2 draft, the Qwen3.8-27B sessions pin
 one prompt capture of about 400 MiB at startup, shared by every session,
@@ -520,20 +535,20 @@ global least-recently-used, without conversation or rebuild-cost awareness.
 
 ### Component-cache budgets
 
-Qwen27B and Flash-Next keep no RAM checkpoint tier. There is no
-`--cache-ram-bytes` or `--cache-tail-checkpoints` option, no committed backing
-pool and no RAM restore (`reuse` is `live`, `rewind`, `disk` or `none`). Reuse order is:
+The component cache bounds retained points on each session. There is no
+`--cache-ram-bytes` or `--cache-tail-checkpoints` option. The `reuse`
+field reports which source supplied the prefix.
 
-1. the session's live frontier, continued in place, or its rewind point
-   (see [the disk tier](#the-disk-tier)), restored in place;
-2. a disk checkpoint, restored through the 1 MiB staging buffer;
-3. cold prefill.
+- `live` continues the session in place.
+- `rewind` restores a retained point, including a held prompt end.
+- `disk` restores a disk checkpoint through the 1 MiB staging buffer.
+- `none` prefills the entire prompt.
 
-Every capture (prompt end, stable and learned shared boundaries, idle
-write-back, reassignment, pool reclaim) goes to the single disk writer.
-Completed KV rows are lent from the session, or read from rows the device
-retains, until the writer has read them. Private states (about 132 MB for a
-Flash-Next checkpoint), partial tails and rows the session cannot lend are
+Persistent captures of prompt ends, stable and learned shared boundaries,
+idle write-back, reassignment and pool reclaim use a single disk writer.
+If the runner supports lending or retaining rows, completed KV rows stay
+available to the writer on the device. Private states (about 132 MB for a
+Flash-Next checkpoint), partial tails and rows the runner cannot lend are
 copied first into pinned host arenas of 64 MiB (a larger piece takes its own),
 at most 4 GiB in all, returned when written and freed after 60 s unused. A
 capture that finds no arena room is held on its session until the writer reads
@@ -621,7 +636,7 @@ read directly.
 | Option | Meaning |
 | --- | --- |
 | `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
-| `--cache-disk DIR` | Owned by one Qwen27B or Flash-Next server. A second one fails at startup, before its sessions allocate, with an ownership error naming the directory. Other models do not take this lock. Startup removes earlier-release `*.kvc` and `.tmp-*` files from the directory, including those of another model's server sharing it. |
+| `--cache-disk DIR` | One component-cache server owns the directory at a time. A second server fails at startup with an ownership error naming the directory. Use a dedicated directory. Startup removes recognized legacy `*.kvc` and temporary `.tmp-*` files. |
 
 The startup line `schema=component-cache-v1 event=configured` reports
 `metadata_limit_bytes`, `staging_capacity_bytes`, `snapshot_capacity_bytes`
@@ -912,22 +927,22 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | Log line | Meaning |
 | --- | --- |
 | `event=snapshot_cache_configured` | legacy runners: retained RAM capacity at startup, with the automatic budget |
-| `schema=component-cache-v1 event=configured` | Qwen27B/Flash-Next: metadata limit, staging, capture-arena and disk budgets at startup |
-| `schema=component-cache-v1 event=capture_staging_refused` | Qwen27B/Flash-Next: the capture arenas had no room for a capture's private state and tails; the capture is held on its session (`held_write=true`) or skipped |
+| `schema=component-cache-v1 event=configured` | Metadata limit, staging, capture-arena and disk budgets at startup |
+| `schema=component-cache-v1 event=capture_staging_refused` | Staging ran out of room or the copy failed. With `held_write=true`, a capacity failure can fall back to holding the session for the writer. A copy failure still aborts the capture. |
 | `event=commit_failed` | a cache failure at request release; the request succeeds and its state is not cached |
 | `schema=component-cache-v1 event=publication_untracked` | a checkpoint was written but the index could not take it; it is found again at restart |
 | `schema=component-cache-v1 event=live_frontier_unindexed` | a finished request's live frontier could not be indexed; its next turn restores from disk |
 | `schema=component-cache-v1 event=disk_evicted reason=budget` | Flash-Next: startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
-| `schema=component-cache-v1 event=disk_evicted reason=lru` | Qwen27B/Flash-Next: a publication evicted the least recently used checkpoint to stay inside `--cache-disk-bytes`: its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
+| `schema=component-cache-v1 event=disk_evicted reason=lru` | A publication evicted the least recently used checkpoint to stay within `--cache-disk-bytes`. The log records its `checkpoint_id`, `tokens`, `payload_bytes`, the store's `managed_bytes` afterwards against `capacity_bytes`, and the incoming checkpoint's `for_tokens` |
 | `schema=component-cache-v1 event=disk_evicted reason=superseded` | An off-step prompt end was retired because the conversation's next prompt end, which it prefixes (`for_tokens`), published; `checkpoint_id`, `tokens`, `payload_bytes`. `reason=prompt_end_cap` enforces two per session, preferring the closest usable parent of a short branch over older leaves |
 | `schema=component-cache-v1 event=persistence_skipped` | A capture was not queued for disk: `reason` `disk_step` (another checkpoint landed within its step first), `pending_full` (every pending-write slot taken) or `queue_refused` (the persistence queue declined it); with `tokens` and `purpose` |
-| `schema=component-cache-v1 event=disk_evicted reason=metadata` | Qwen27B/Flash-Next: a disk checkpoint was retired for the disk metadata allowance: its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
+| `schema=component-cache-v1 event=disk_evicted reason=metadata` | The cache retired a disk checkpoint to stay within the metadata allowance. The log records its `checkpoint_id`, `tokens`, `payload_bytes`, and the catalog's `metadata_bytes` against `allowance_bytes`. At startup one summary line reports `entries` retired |
 | `schema=component-cache-v1 event=disk_metadata_fit_failed` | Retiring checkpoints for the metadata allowance failed (`reason`); they stay, and serving continues |
 | `schema=component-cache-v1 event=disk_over_metadata_allowance` | Warning at startup: recovered disk metadata still exceeds the allowance (for example, pinned or busy entries); later publications retire more |
 | `schema=component-cache-v1 event=disk_over_budget` | Flash-Next: the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
 | `schema=component-cache-v1 event=published` | A checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, and `purpose` is `prompt`, `generated`, `grid`, `learned` or `prompt_end`. Learned shared-prefix checkpoints and off-step prompt ends bypass ordinary disk spacing and do not anchor it. Older logs without `purpose` are treated as non-learned by the spacing checker. |
 | `schema=component-cache-v1 event=capture_refused reason=min_step` | A planned capture was skipped before copying because a compatible published or queued checkpoint anchors the disk spacing; `tokens` identifies the requested boundary. Learned captures and the complete prompt (written as a prompt end) are exempt. `reason=covered`: the complete prompt was not captured because a published or queued checkpoint holds exactly it |
-| `schema=component-cache-v1 event=rewind_captured` / `rewind_restored` / `rewind_persisted` | Qwen27B/Flash-Next: a request kept its stable boundary on its slot (`host_bytes`, `device_bytes`, `shared_pieces` reused from the slot's previous point), a rewritten reply's next turn restored it in place, or it was queued for disk before a reset (`reason`) |
+| `schema=component-cache-v1 event=rewind_captured` / `rewind_restored` / `rewind_persisted` | A request kept its stable boundary on its slot (`host_bytes`, `device_bytes`, `shared_pieces` reused from the slot's previous point), a rewritten reply's next turn restored it in place, or it was queued for disk before a reset (`reason`) |
 | `schema=component-cache-v1 event=rewind_released reason=idle` | an idle point has exact published disk coverage and no writer holding its arenas; `host_bytes` is its released host payload and `idle_s` the conversation's idle age. The arenas become eligible for the existing idle trim. |
 | `schema=component-cache-v1 event=rewind_refused` | the rewind point did not fit the rewind share of the snapshot arenas (`reason=host_cap` for its payload, `arena_budget` for the arenas all points and their queued writes occupy) or the arenas refused it; the boundary takes the ordinary disk capture |
 | `schema=component-cache-v1 event=persistence_refused reason=min_step` | A captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |

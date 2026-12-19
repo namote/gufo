@@ -153,8 +153,14 @@ encoder loads on the first image request.
 
 The default KV format is `fp16`. The symmetric `kvarn-k4v4`, `kvarn-k6v6`
 and `kvarn-k8v8` options compress the main attention keys and values.
-The indexer and MTP keep FP16 caches. Use `--speculative off` for
-autoregressive decoding. The model reasons at `low`, `high` or `max` effort.
+The indexer and MTP keep FP16 caches. Keep `fp16` for short chats.
+For long histories, `kvarn-k4v4` saves the most memory and disk space.
+It can slow decoding and change the generated text. For checkpoint
+reuse across restarts, set `--cache-disk DIR` and keep the same
+[KV and draft settings](docs/KV-CACHE.md#what-kv-cache-means-here).
+
+Use `--speculative off` for autoregressive decoding. The model reasons at
+`low`, `high` or `max` effort.
 To compare KV modes on the same prompt and output lengths, repeat the
 following command with each cache type. Verbose output includes the
 allocated session bytes and generated token digest.

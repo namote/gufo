@@ -121,7 +121,19 @@ struct PassOutput {
 /// keeps a prefix, and later passes overwrite the attention rows past it.
 class Session {
 public:
-  Session(std::shared_ptr<const DeviceModel> model, hipStream_t stream);
+  /// The committed target and MTP prefixes are append-only between these
+  /// calls. Uncommitted verification rows are never part of either prefix.
+  class RowGuard {
+  public:
+    virtual void BeforeRewind(std::uint32_t position,
+                              std::uint32_t mtp_entry) = 0;
+    virtual void ReleaseRows() noexcept = 0;
+
+  protected:
+    ~RowGuard() = default;
+  };
+  Session(std::shared_ptr<const DeviceModel> model, hipStream_t stream,
+          RowGuard* guard = nullptr);
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -235,6 +247,7 @@ private:
   struct Impl;
   std::shared_ptr<const DeviceModel> model_;
   hipStream_t stream_{};
+  RowGuard* guard_{};
   std::uint32_t position_{};
   std::unique_ptr<Impl> impl_;
 };

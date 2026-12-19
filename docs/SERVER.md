@@ -98,7 +98,8 @@ with one KV type are never restored into another.
 `kvarn-k4v4`, `kvarn-k6v6` and `kvarn-k8v8`. Each session has its own KV
 storage. Leave `--kv-pool-bytes` at zero. The first 128 tokens and the
 unfinished group remain in FP16, as do the indexer and MTP caches. The
-checkpoint identity includes the KV type and draft configuration.
+checkpoint identity includes the KV type, whether MTP is enabled and
+the maximum draft length.
 
 `--recurrent-state fp32|fp16|bf16` selects how the GDN/DeltaNet recurrent
 state is stored; the arithmetic stays FP32. `fp16` widens the state on load
@@ -262,12 +263,13 @@ hash; a new screenshot still needs vision encoding and prefill. Debug logs
 expose `event=image_cache` with whether reuse is enabled, entries, retained
 pixel/encoded bytes, hits, misses and evictions.
 
-Qwen27B and Flash-Next keep no RAM checkpoints: a request continues its
-session's live frontier, or restores a disk checkpoint (`--cache-disk`), or
-prefills cold. Every capture goes to disk; its private state and partial tails
-are copied first into pinned host arenas (at most 4 GiB, freed after 60 s
-unused), while completed KV rows are read from the session by the disk writer.
-Without `--cache-disk` only live frontiers are reused. A cache failure on the
+Qwen27B, Flash-Next and Mistral 5 Nano can reuse a live session or a
+retained rewind or retry point. With `--cache-disk`, a request can also
+restore a persistent checkpoint after a server restart. Disk captures
+stage private state and partial tails in pinned host arenas (at most
+4 GiB, freed after 60 s unused). The writer can read completed KV rows
+directly from runners that lend or retain them. Mistral 5 lends complete
+chunks of its attention, indexer and MTP caches. A cache failure on the
 request path leaves that state uncached and never fails the request. See
 [KV-CACHE.md](KV-CACHE.md#component-cache-budgets).
 Qwen27B sessions (FP16 rows or KVarN group records) map 256-token blocks from one device
@@ -301,8 +303,9 @@ the short suffix. System instructions, tool definitions and image identities
 must match the retained prefix.
 
 `cache_persist: false` on the same endpoints keeps the request's own
-checkpoints off [`--cache-disk`](KV-CACHE.md#the-disk-tier): Qwen27B and
-Flash-Next take none, and only the session's live frontier serves the next turn. The request can still restore disk
+checkpoints off [`--cache-disk`](KV-CACHE.md#the-disk-tier). The session
+can retain its live frontier and a prompt end in memory for a retry or a
+rewritten reply. The request can still restore disk
 checkpoints that other requests wrote, and a later request without the flag
 that sends the same prefix can write its own. `null` keeps the default, `true`.
 Each response echoes the value it applied as a top-level `cache_persist`

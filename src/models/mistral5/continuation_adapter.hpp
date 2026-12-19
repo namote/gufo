@@ -3,10 +3,9 @@
 
 // The serving cache's view of Mistral 5 sessions (cache::Adapter): one
 // session per slot, its components as ContinuationLayout declares them.
-// Captures copy device tensors to the cache's buffers on its transfer
-// streams; restores load them on the slot's own stream, then place the
-// frontier (Session::RestoreFrontier). No rows are lent or retained: every
-// checkpoint holds its own copy, so writes need no preservation.
+// A disk capture can read completed append rows in place. Private tensors,
+// including the FP16 sink and ring, and partial chunks go through the
+// transfer pool. Restore guards the old rows before loading any new ones.
 
 #include <memory>
 #include <vector>
@@ -23,10 +22,12 @@ namespace gufo::models::mistral5 {
 [[nodiscard]] ContinuationLayout LayoutOf(const runtime::DeviceModel& model);
 
 /// One cache slot: a session and the F32 logits of its last row.
-class ContinuationSlot final : public hip::TransferSlot {
+class ContinuationSlot final : public hip::TransferSlot,
+                               private runtime::Session::RowGuard {
 public:
   ContinuationSlot(cache::MutationGuard& guard,
                    std::shared_ptr<const runtime::DeviceModel> model,
+                   std::shared_ptr<const ContinuationLayout> layout,
                    std::shared_ptr<hip::SnapshotTransfer> restore);
   ~ContinuationSlot() override;
   [[nodiscard]] std::size_t ResidentDeviceBytes() const override;
@@ -40,7 +41,10 @@ public:
 
 private:
   friend class ContinuationAdapter;
+  void BeforeRewind(std::uint32_t position, std::uint32_t mtp_entry) override;
+  void ReleaseRows() noexcept override;
   std::shared_ptr<const runtime::DeviceModel> model_;
+  std::shared_ptr<const ContinuationLayout> layout_;
   hipStream_t stream_{};
   runtime::Session session_;
   /// Restore staging: the loaded metadata and logits, taken at commit.
@@ -57,7 +61,7 @@ public:
   [[nodiscard]] ContinuationSlot& SlotOf(
       cache::Slot& slot, const runtime::DeviceModel* owner = nullptr) const;
   [[nodiscard]] const ContinuationLayout& layout() const noexcept {
-    return layout_;
+    return *layout_;
   }
 
   [[nodiscard]] cache::Capabilities GetCapabilities() const override {
@@ -90,6 +94,9 @@ public:
   [[nodiscard]] cache::Completion CopyRowsOut(
       const cache::Slot&, cache::ComponentId, cache::Rows first,
       cache::Rows end, std::span<std::byte>, cache::Stream&) override;
+  [[nodiscard]] std::span<const std::byte> BorrowRowsView(
+      const cache::Slot&, cache::ComponentId, cache::Rows first,
+      cache::Rows end) const override;
   [[nodiscard]] cache::Completion CopyRowsIn(cache::Slot&, cache::ComponentId,
                                              cache::Rows first, cache::Rows end,
                                              std::span<const std::byte>,
@@ -113,7 +120,7 @@ private:
                                    const ContinuationComponent& c) const;
 
   std::shared_ptr<const runtime::DeviceModel> model_;
-  ContinuationLayout layout_;
+  std::shared_ptr<const ContinuationLayout> layout_;
   cache::Rows chunk_;
 };
 

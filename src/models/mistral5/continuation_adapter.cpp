@@ -70,17 +70,47 @@ ContinuationLayout LayoutOf(const runtime::DeviceModel& model) {
 ContinuationSlot::ContinuationSlot(
     cache::MutationGuard& guard,
     std::shared_ptr<const runtime::DeviceModel> model,
+    std::shared_ptr<const ContinuationLayout> layout,
     std::shared_ptr<hip::SnapshotTransfer> restore)
     : TransferSlot(guard, restore->Native(), restore),
       model_(std::move(model)),
+      layout_(std::move(layout)),
       stream_(CreateStream()),
-      session_(model_, stream_) {}
+      session_(model_, stream_, this) {}
 
 ContinuationSlot::~ContinuationSlot() {
   // Transfers read and write the session: settle them before it goes.
   Drain();
+  ReleaseRows();
   (void)hipStreamSynchronize(stream_);
   hip::LogCleanupError(hipStreamDestroy(stream_));
+}
+
+void ContinuationSlot::BeforeRewind(std::uint32_t position,
+                                    std::uint32_t mtp_entry) {
+  // BeginRestore already protected the entire old prefix before any loads.
+  if (restoring)
+    return;
+  const ContinuationFrontier old{session_.position(), session_.mtp_position()};
+  for (const auto& c : layout_->Components()) {
+    if (c.descriptor.kind != cache::ComponentKind::kAppendRows)
+      continue;
+    const auto first =
+        ContinuationLayout::RowsOf(c.part, {position, mtp_entry});
+    const auto end = ContinuationLayout::RowsOf(c.part, old);
+    if (first < end)
+      guard.BeforeOverwrite(c.descriptor.id, first, end);
+  }
+}
+
+void ContinuationSlot::ReleaseRows() noexcept {
+  // A failed pass or a cancelled restore may have no readable frontier.
+  const auto capacity = layout_->context();
+  for (const auto& c : layout_->Components())
+    if (c.descriptor.kind == cache::ComponentKind::kAppendRows)
+      guard.BeforeRelease(
+          c.descriptor.id, 0,
+          ContinuationLayout::RowsOf(c.part, {capacity, capacity}));
 }
 
 std::size_t ContinuationSlot::ResidentDeviceBytes() const {
@@ -98,9 +128,9 @@ ContinuationAdapter::ContinuationAdapter(
     std::shared_ptr<const runtime::DeviceModel> model, cache::Identity identity)
     : SlotAdapterBase(std::move(identity)),
       model_(std::move(model)),
-      layout_(LayoutOf(*model_)),
+      layout_(std::make_shared<const ContinuationLayout>(LayoutOf(*model_))),
       chunk_(runtime::ChunkRowsOf(*model_)) {
-  for (const auto& component : layout_.Components())
+  for (const auto& component : layout_->Components())
     descriptors_.push_back(component.descriptor);
 }
 
@@ -116,7 +146,7 @@ ContinuationSlot& ContinuationAdapter::SlotOf(
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   return std::make_unique<ContinuationSlot>(
-      guard, model_, std::make_shared<hip::SnapshotTransfer>());
+      guard, model_, layout_, std::make_shared<hip::SnapshotTransfer>());
 }
 
 ContinuationFrontier ContinuationAdapter::Readable(
@@ -126,19 +156,19 @@ ContinuationFrontier ContinuationAdapter::Readable(
         "Mistral 5: the cache slot holds no coherent frontier");
   const ContinuationFrontier f{slot.session_.position(),
                                slot.session_.mtp_position()};
-  if (!layout_.Valid(f))
+  if (!layout_->Valid(f))
     throw std::logic_error("Mistral 5: the session's frontier is not held");
   return f;
 }
 
 std::vector<cache::ComponentPosition> ContinuationAdapter::Positions(
     const cache::Slot& slot) const {
-  return layout_.Positions(Readable(SlotOf(const_cast<cache::Slot&>(slot))));
+  return layout_->Positions(Readable(SlotOf(const_cast<cache::Slot&>(slot))));
 }
 
 std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot&,
                                                    Rows first, Rows end) const {
-  if (first > end || end > layout_.context())
+  if (first > end || end > layout_->context())
     throw std::invalid_argument("invalid Mistral 5 prefill plan");
   return cache::PrefillChunks(first, end, chunk_);
 }
@@ -169,7 +199,7 @@ cache::Completion ContinuationAdapter::CapturePrivate(
     cache::Stream& stream) {
   const auto f = Readable(SlotOf(const_cast<cache::Slot&>(slot)));
   if (bytes.size() !=
-      cache::PrivateStateBytes(layout_.Component(id).descriptor, f.position))
+      cache::PrivateStateBytes(layout_->Component(id).descriptor, f.position))
     throw std::invalid_argument("incorrect Mistral 5 private buffer size");
   return CapturePrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -179,7 +209,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     std::span<std::byte> out, cache::Stream& stream) {
   auto& slot = SlotOf(const_cast<cache::Slot&>(slot_base));
   const auto f = Readable(slot);
-  const auto& c = layout_.Component(id);
+  const auto& c = layout_->Component(id);
   const auto total = cache::PrivateStateBytes(c.descriptor, f.position);
   if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || out.size() > total - offset)
@@ -207,7 +237,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       ContinuationMetadata m{
           f, !slot.logits.empty(), {owed.tokens.begin(), owed.tokens.end()}};
       metadata.resize(total);
-      layout_.EncodeMetadata(m, metadata);
+      layout_->EncodeMetadata(m, metadata);
       source = {metadata.data(), metadata.size(), true};
       break;
     }
@@ -262,7 +292,7 @@ cache::Completion ContinuationAdapter::LoadPrivate(
   if (!state.restoring || state.failed)
     throw std::logic_error("Mistral 5 load requires an unfailed restore");
   try {
-    const auto& d = layout_.Component(id).descriptor;
+    const auto& d = layout_->Component(id).descriptor;
     if (bytes.size() !=
         cache::PrivateStateBytes(d, state.expected.at(id.value - 1).valid_rows))
       throw std::invalid_argument("incorrect Mistral 5 private buffer size");
@@ -280,7 +310,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
   if (!slot.restoring || slot.failed)
     throw std::logic_error("Mistral 5 load requires an unfailed restore");
   try {
-    const auto& c = layout_.Component(id);
+    const auto& c = layout_->Component(id);
     const auto position = slot.expected.at(id.value - 1).valid_rows;
     const auto total = cache::PrivateStateBytes(c.descriptor, position);
     if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
@@ -309,7 +339,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
       case ContinuationPart::kKvarnValueTail:
         break;
       case ContinuationPart::kOwedHidden:
-        destination = session.OwedHiddenRows(layout_.owed_rows());
+        destination = session.OwedHiddenRows(layout_->owed_rows());
         break;
       default:
         throw std::invalid_argument("Mistral 5: not a private component");
@@ -339,6 +369,21 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
   }
 }
 
+std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
+    const cache::Slot& base, cache::ComponentId id, Rows first,
+    Rows end) const {
+  const auto& slot = SlotOf(const_cast<cache::Slot&>(base));
+  const auto& c = layout_->Component(id);
+  const auto frontier = ContinuationLayout::RowsOf(c.part, Readable(slot));
+  if (c.descriptor.kind != cache::ComponentKind::kAppendRows || first >= end ||
+      end > frontier)
+    throw std::invalid_argument("invalid Mistral 5 borrowed rows");
+  // Target, batch and draft passes have fenced their row stores. A commit
+  // can still have recurrent work queued, but never rewrites a lent row.
+  const auto row = c.descriptor.row_bytes;
+  return {RowBase(slot, c) + first * row, (end - first) * row};
+}
+
 cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot_base,
                                                    cache::ComponentId id,
                                                    Rows first, Rows end,
@@ -346,7 +391,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot_base,
                                                    cache::Stream& stream) {
   auto& slot = SlotOf(const_cast<cache::Slot&>(slot_base));
   const auto f = Readable(slot);
-  const auto& c = layout_.Component(id);
+  const auto& c = layout_->Component(id);
   const auto row = c.descriptor.row_bytes;
   const Rows frontier = ContinuationLayout::RowsOf(c.part, f);
   if (c.descriptor.kind != cache::ComponentKind::kAppendRows || first > end ||
@@ -369,7 +414,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(cache::Slot& slot_base,
   if (!slot.restoring || slot.failed)
     throw std::logic_error("Mistral 5 load requires an unfailed restore");
   try {
-    const auto& c = layout_.Component(id);
+    const auto& c = layout_->Component(id);
     const auto row = c.descriptor.row_bytes;
     if (c.descriptor.kind != cache::ComponentKind::kAppendRows || first > end ||
         end > slot.expected.at(id.value - 1).valid_rows ||
@@ -395,22 +440,23 @@ void ContinuationAdapter::PrepareRestore(
     cache::RestoreSlot& base,
     const std::vector<cache::ComponentPosition>& ordered) {
   auto& slot = static_cast<ContinuationSlot&>(base);
-  (void)layout_.FrontierOf(ordered);
+  (void)layout_->FrontierOf(ordered);
   if (slot.session_.verifying())
     throw std::logic_error("Mistral 5: a verification awaits its commit");
   // Staging first: a refusal here leaves the slot as it was. The session's
   // stream is idle after this wait (a commit's restore may still be queued
   // on it), so loads on the restore stream race nothing.
-  slot.metadata_.assign(layout_.MetadataBytes(), std::byte{});
+  slot.metadata_.assign(layout_->MetadataBytes(), std::byte{});
   slot.restored_logits_.assign(runtime::ConfigOf(*model_).vocab, 0.F);
   Check(hipStreamSynchronize(slot.session_.stream()));
+  slot.BeforeRewind(0, 0);
 }
 
 bool ContinuationAdapter::CommitRestore(cache::RestoreSlot& base) {
   auto& slot = static_cast<ContinuationSlot&>(base);
   ContinuationMetadata m;
-  if (!layout_.DecodeMetadata(slot.metadata_, &m) ||
-      m.frontier != layout_.FrontierOf(slot.expected))
+  if (!layout_->DecodeMetadata(slot.metadata_, &m) ||
+      m.frontier != layout_->FrontierOf(slot.expected))
     return false;
   slot.session_.RestoreFrontier(m.frontier.position, m.frontier.mtp_entry,
                                 m.owed_tokens);
