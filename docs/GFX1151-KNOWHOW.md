@@ -358,6 +358,165 @@ tiles in one launch. Splitting the pass into eight-row calls would
 take two launches per projection at nine rows and four at 32.
 The shared automatic selection for other callers stays in place.
 
+**Verification after the fix.** Release `20c86db05` (9aa06201),
+same toolchain. The device operator test compared the decode-order
+projection with the F32 dot at 1 / 8 / 9 / 16 / 17 / 33 / 1023 / 1024 /
+1025 rows, including a one-row offset and partial tiles. The shared
+projection and HC mixer suites passed. Across 630 small projections
+the largest scaled CPU dot error was 1.435e-6. Maximum relative L2
+on the W8A8 / F16 / HC-down replays against F32 was
+0.003983 / 0.000279 / 0.004200.
+The 16 shape probes agreed with isolated execution on every checked
+state and output row. The 20-token control kept all 760 greedy choices.
+All 2,280 greedy choices on the four natural questions matched the
+isolated run across the six combinations of row counts. All 46 server
+responses matched their own format's AR message and finish reason.
+Those include the 16-token warmups, solo controls and all concurrent
+orders. Active draft counts were checked for every response.
+
+| Corrected adaptive MTP | Two | Four | Mixed | Different / 14 |
+|---|---:|---:|---:|---:|
+| FP16 | 77.43 | 94.35 | 57.39 | 0 |
+| K4V4 | 74.23 | 94.88 | 56.34 | 0 |
+
+Against the original FP16 MTP build, two-way FP16 wall time rose
+5.57% and the four-way orders rose 4.28 / 3.96%. Two-way accepted
+drafts fell from 123/167 to 112/161. Four-way totals were 470/590 vs
+471/576 originally. K4V4 accepted 120/174 and 475/577 respectively.
+The mixed groups accepted 235/300 in FP16 and 218/281 in K4V4. These
+are single groups with different generated sequences on the broken
+path. Keep the consistent reduction regardless of that timing cost.
+The 46 HTTP calls included 4,992 generated tokens with 1,221/1,703
+drafts accepted in FP16 and 1,199/1,654 in K4V4. The full model greedy
+test passed all 24 solo cases (2,304 tokens) and the 8+1 and 4+5
+regressions in all four formats (760 predicted tokens). With fixed
+seven drafts at the top-k boundary and in sparse decode the accepted
+counts were 30/441 and 32/436 (FP16), 31/434 and 31/443 (K4), 32/427
+and 31/443 (K6), and 31/434 and 33/434 (K8).
+
+**Korean tool history.** K4V4 adaptive MTP, four slots, no disk,
+`cache_persist=false`, temperature zero. The strict tool call had the
+requested `서울-부산` value. The answer was `14:32` on the first lookup
+and on retry. A changed tool result gave `17:48` and returning to the
+first result gave `14:32`. Reuse on these four requests was
+0 / 625 / 0 / 625 out of 625. The retry and the rewind each restored
+37,695,532 bytes. The edit agreed on 620 tokens, with no complete
+checkpoint there, so the recurrent state was recomputed. A separate
+schema request gave the requested city 서울 and count 3. These six
+calls generated 157 tokens and accepted 90/158 draft tokens.
+
+With four slots, K4V4 and adaptive MTP, the affected shared-prefix,
+deep-branch and image-input checks all passed. The server completed
+53 requests (386,619 prompt tokens, 157,810 restored, 228,809 prefilled,
+1,148 generated, 572 / 1,102 drafts accepted). Eight disk restores and
+five rewinds. Three requests shared a decode pass. Three new 9,702-token
+tasks each reused 5,080. After three rewrites and an unrelated prompt,
+the long history restored 18,440 of 18,451 and then all 18,451 on retry.
+
+**Timing follow-up.** Alternated only the flagged K4V4 and production
+FP16 histories, two uncached requests per server as before. Three
+pairs per mode in order FP16 / K4, K4 / FP16, FP16 / K4. The first
+pair is from the six-question sequence. The two new pairs on
+`20c86db05` use the same warmup and only the affected questions.
+The decode-order fix is inactive at a single slot with seven drafts.
+Request hashes, lengths and per-format output hashes agreed across
+all runs. Adaptive calibration history differs on the shortened list.
+Median of the three pair means for each build, times in ms for
+128 generated tokens.
+
+| Mode, prompt tokens | PP FP16 / K4 | TG FP16 / K4 | TG change | Wall change |
+|---|---:|---:|---:|---:|
+| AR 3365 | 2185 / 2216 | 3494 / 3699 | +5.88% | +4.16% |
+| AR 7871 | 5159 / 5312 | 3527 / 3771 | +6.90% | +4.54% |
+| MTP 31 | 100 / 100 | 2032 / 2346 | +15.49% | +14.75% |
+| MTP 3365 | 2198 / 2242 | 2494 / 2546 | +2.06% | +2.08% |
+| MTP 7871 | 5182 / 5363 | 2417 / 2442 | +1.04% | +2.76% |
+
+AR TG losses were consistent (5.81–5.97% and 6.82–6.99%). The
+production MTP prefill of 7,871 tokens took 4,952 / 5,194 / 5,182 ms.
+The first pair's larger prefill gap did not repeat. With six requests
+per question the long prompts accepted 346/662 vs 345/607 and 374/727
+vs 376/619. The short hash-map question accepted 425/631 vs 344/611,
+TG cost +20.72 / +14.73 / +14.57%. The same input in AR changed less
+than 1%. The difference in draft yield dominates that question.
+
+**Long prefill.** Release `20c86db05`, one AR slot, built-in prompt,
+one warm pass and one timed pass, context 131,073, session bytes
+3,076,190,208 / 2,309,672,960. Rates in tok/s.
+
+| Prompt | FP16 | K4V4 | Time change |
+|---|---:|---:|---:|
+| 512 | 983.47 | 1324.78 | −25.76% |
+| 4,096 | 1597.49 | 1536.77 | +3.95% |
+| 32,768 | 1412.98 | 1295.73 | +9.05% |
+| 131,072 | 1118.42 | 1026.17 | +8.99% |
+
+Reversing order on the 512-token outlier, five timed passes with the
+benchmark's minimum context of 4,096, yielded 1334.83 ± 24.19 in K4V4
+(1,705,747,968 session bytes) and 1337.62 ± 32.12 in FP16 (1,710,401,024).
+Different allocation and overlapping timing ranges. No short-prompt
+speedup established.
+
+**Choice of precision.** Keep FP16 as default. At 131,072 capacity,
+K4V4 saves 731 MiB (24.91%) of one AR session including scratch.
+Incremental bytes per token fall 58.59% in AR and 52.08% with MTP,
+exceeding the 25% target. Keep the 0.01 mean KL limit and 10% decode
+latency allowance for the fixed-history comparisons. For optional
+compression with adaptive MTP and open-ended answers, change the
+10% per-question limit to 10% on the sum of decode times over the
+six questions, reporting individual losses too. Against production
+`b3260044f`, aggregate K4V4 decode latency rose 2.66% AR and 2.62%
+MTP. End-to-end time rose 2.70% and 4.33%. Accept the hash-map
+outlier (median +15.49%, worst +20.72%) for opt-in compression because
+the change in draft yield depends on the generated thought and the
+saving applies to every long context. Within each format greedy MTP
+must still match AR.
+
+**Other runners.** On the shared benchmark path, Qwen4-35B-A3B K8V8
+AR measured 1314.81 PP128 and 58.16 TG16 tok/s in a single run.
+PP32 validation was finite, scalar winner rank 1, RMSE 0.40, cosine
+0.99 and max error 2.32. The Qwen 27B projector advertised text,
+images and video. Discovery rejected it because the harness could
+express only text or text plus images. Add the third exact choice.
+An extra or missing video capability still fails.
+
+All four profiles passed the long-context and cache checks including
+cancellation and restart. The 27B run included still images. Four
+slots, K4V4 DFlash2 on 27B at 32,768 and K8V8 MTP7 at 65,536 for the
+other three. Totals include intentional disconnects during cancellation
+and requests after restart. Discovery is counted separately.
+
+| Profile | Checks | Requests / disconnects | Prompt / reused | Generated | Drafts accepted / proposed | Disk hits |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.8 27B | 16 | 90 / 11 | 186539 / 138898 | 617 | 460 / 900 | 12 |
+| Qwen4 35B | 11 | 50 / 5 | 286656 / 218747 | 503 | 333 / 437 | 11 |
+| Flash-Next GGUF | 11 | 50 / 3 | 288850 / 220386 | 451 | 325 / 382 | 10 |
+| Flash-Next EXL3 c03 | 11 | 50 / 4 | 288850 / 220386 | 574 | 402 / 529 | 11 |
+
+**119,389-token retrieval and restore.** Release `20c86db05`, one slot
+at 131,072, adaptive MTP7, same fresh 16 GiB directory across four
+servers. Place two dispatch words in 460,000 characters of source
+listings at approximately tokens 22,670 and 88,478. Ask for the first,
+retry, then edit the question to ask for the second. Both formats
+missed on first use and answered LANTERN, LANTERN, ORCHID. Both
+retries restored the entire prompt in memory. Both edits restored
+119,348 tokens from disk and prefilled 41. In K4 the thought on the
+second question differed (48 vs 50 generated tokens). First-request
+prefill took 100.158 vs 108.981 s (+8.81%). K4 reduced prompt checkpoint
+payload from 1,408,160,812 to 693,152,812 bytes (−50.78%). The shared
+system checkpoints held 1,407,688,492 and 692,680,492 bytes. Each
+cold request staged both payloads in host memory.
+
+After restart, all six calls restored exactly 119,389 tokens from
+their own format, prefilled zero, and reproduced the corresponding
+first-run choice including reasoning and finish reason. Wall times
+include local HTTP. Restore time excludes generation.
+
+| Mode | First / retry / edit (s) | Retry / edit restore (ms) | Restart, same order (s) | Restart restore (ms) | Accepted / proposed per round |
+|---|---:|---:|---:|---:|---:|
+| FP16 | 101.607 / 1.121 / 1.323 | 90.9 / 297.2 | 1.500 / 1.426 / 1.274 | 401.3 / 395.0 / 395.1 | 91 / 199 |
+| K4V4 | 110.401 / 1.179 / 1.391 | 89.8 / 248.3 | 1.325 / 1.258 / 1.238 | 227.9 / 226.8 / 227.2 | 89 / 178 |
+
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.

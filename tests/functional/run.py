@@ -26,6 +26,7 @@ import sys
 import time
 import traceback
 import zlib
+from discovery import add_input_modalities
 from metrics import compare, comparison_status, join_server_timings, timing_measurement
 
 TESTS = Path(__file__).resolve().parent
@@ -278,8 +279,7 @@ def main():
                         help="Expected text defaults; provider reads the served model's own from /props")
     parser.add_argument("--suite", action="append", choices=("all", *SUITES), required=True,
                         help="Repeat to select affected suites; use all for an explicit full run")
-    parser.add_argument("--expected-input-modalities", choices=("text", "text,image"),
-                        help="Expected loaded inputs for the discovery suite")
+    add_input_modalities(parser)
     parser.add_argument("--tier", choices=("pr", "full"), default="full",
                         help="pr trims each suite's transport matrix; full runs every combination")
     parser.add_argument("--startup-timeout", type=float, default=240)
@@ -301,7 +301,7 @@ def main():
     if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
         parser.error("--request-timeout must be finite and positive")
     if set(args.suite) & {"discovery", "openai-count-tokens", "messages-image-counts", "all"} and args.expected_input_modalities is None:
-        parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities text or text,image")
+        parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities")
     if args.allow_missing_progress and not args.record_baseline:
         parser.error("--allow-missing-progress is only for --record-baseline")
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -314,9 +314,9 @@ def main():
         parser.error("omit --api-key for the isolated loopback test server")
     # A native checkpoint can carry the encoder and adapter in its shards.
     vision = (option(command, "--mmproj") is not None
-              or args.expected_input_modalities == "text,image")
+              or "image" in (args.expected_input_modalities or "").split(","))
     if set(args.suite) & {"image-inputs", "image-count", "tool-images", "image-detail"} and not vision:
-        parser.error("image suites require --mmproj or --expected-input-modalities text,image")
+        parser.error("image suites require --mmproj or image in --expected-input-modalities")
     selected = args.suite
     if "all" in selected:
         if len(selected) != 1:

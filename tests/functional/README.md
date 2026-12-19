@@ -461,7 +461,7 @@ toolchain, weights, settings and preceding cache history.
 For a model other than Qwen3.8, use `provider`: `sampling-defaults` then expects the defaults the server reports
 in `/props`, in both thinking modes, and writes the thinking mode instead of a
 preset's default effort. Pass the model's normal speculative options for
-DFlash2 or MTP. Server sampling arguments become the expected defaults;
+DFlash2 or MTP. Server sampling arguments become the expected defaults.
 For image cases, pass the matching `--mmproj` to the server or use
 `--expected-input-modalities text,image` with a checkpoint that embeds its
 vision encoder. Keep informational server logging enabled.
@@ -523,9 +523,9 @@ RAM, disk and restart settings once their contracts pass.
 | `tool-agent-loop` | Bounded autonomous read/edit/verify loop; each turn checks cache reuse and detects repeated actions |
 | `tool-history` | Legacy names, result pairing, current-tool constraints, images, cached retry, stops/limits and sampled peers |
 | `messages-tools` | Messages `tool_use` call, `tool_result` replay with cache reuse, buffered and streamed events, and an uncached Chat control of the same prompt |
-| `openai-count-tokens` | Chat/Responses counts match complete generation prompt usage with system/history, Unicode, tools, reasoning, structured output and images; streaming request bodies, cold/warm caches, no inference side effects, over-context sizing and errors. Requires `--expected-input-modalities text,image` with a projector, or `text` for image rejection checks |
+| `openai-count-tokens` | Chat/Responses counts match complete generation prompt usage with system/history, Unicode, tools, reasoning, structured output and images; streaming request bodies, cold/warm caches, no inference side effects, over-context sizing and errors. Set `--expected-input-modalities` to the full list of inputs. Use `text` for image rejection checks |
 | `messages-count-tokens` | Counts match complete Messages prompt usage with system/history, Unicode, all tool choices and thinking; cold/warm cache counts, no inference side effects, over-context sizing and request errors |
-| `messages-image-counts` | Image counts match buffered/streamed Messages usage, including tool results, warm caches, PNG/JPEG/WebP, multiple images, Unicode and over-context sizing; no inference side effects; text-only models reject image counts and generation. Requires `--expected-input-modalities text,image` with a projector, or `text` for capability rejection checks |
+| `messages-image-counts` | Image counts match buffered/streamed Messages usage, including tool results, warm caches, PNG/JPEG/WebP, multiple images, Unicode and over-context sizing; no inference side effects; text-only models reject image counts and generation. Set `--expected-input-modalities` to the full list of inputs. Use `text` for capability rejection checks |
 | `tool-untyped` | Open/typed tools, refs and finite values: framing, arguments, streaming, turns, limits, stops/retry and sampled peers |
 | `tool-mixed` | JSON-only neighbors, annotated refs, extra keys, URI and nullable arguments across Chat/Responses; images, stops/retry and sampled peers; a union neighbor keeps native calls, so a replayed reasoning/call turn is reused in full |
 | `tool-native-schemas` | opencode's tool set beside each schema family that used to force a JSON envelope (pattern, oneOf, allOf, not, open objects), auto and required, strict: native calls, no prompt instruction, typed arguments and full reuse of the generated call; Chat/Responses |
@@ -558,9 +558,11 @@ RAM, disk and restart settings once their contracts pass.
 | `system-injection` | System/developer messages after the conversation start, in Chat and Responses: accepted, followed by the model and equal to uncached responses; the hoisted turn's reuse is recorded and the next turn must reuse it in full |
 | `cache-concurrency` | Concurrent identical prompts, shared-system fan-out with short and long tasks, short or no shared prefixes, a retained conversation beside a newcomer, and a cancelled leader; check waits, prefill work and uncached answers |
 
-For `discovery` (also included in `all`), pass `--expected-input-modalities text` or `text,image` before
-the server command. Projectors can load automatically beside the weights, so
-the expectation is explicit rather than inferred from `--mmproj`.
+For `discovery` (also included in `all`), pass `--expected-input-modalities`
+before the server command. Match the complete list in `/v1/models`. Use
+`text` for text only, `text,image` for Mistral 5 Nano with embedded vision
+or `text,image,video` for Qwen with a video-capable projector. Projectors
+can load automatically beside the weights.
 
 `image-inputs` and `image-count` use small fixed images. The `all` suite
 includes them when the server command names a projector or the expected

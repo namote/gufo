@@ -3,6 +3,12 @@
 import sys
 
 
+def add_input_modalities(parser):
+    parser.add_argument("--expected-input-modalities",
+                        choices=("text", "text,image", "text,image,video"),
+                        help="Exact list of inputs expected from /v1/models")
+
+
 def assert_model_listing(listing, model, context, input_modalities):
     assert listing["object"] == "list", listing
     entries = listing["data"]

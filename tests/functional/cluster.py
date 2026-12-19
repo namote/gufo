@@ -69,7 +69,7 @@ def command(group, binary, weights, output, tier="full", assets=None):
         settings = group['settings']
         args = [sys.executable, str(HERE / 'run.py'), '--output', str(output),
                 '--sampling-preset', model['sampling'], '--expected-input-modalities',
-                'text,image' if model.get('projector') else 'text',
+                model.get('input_modalities', 'text'),
                 '--startup-timeout', '600', '--record-baseline', '--tier', tier]
         for suite in group['suites']:
             args += ['--suite', suite]
@@ -78,7 +78,7 @@ def command(group, binary, weights, output, tier="full", assets=None):
         return args
     settings = group["settings"]
     args = [sys.executable, str(HERE / "run.py"), "--output", str(output),
-            "--sampling-preset", "qwen38", "--expected-input-modalities", "text,image",
+            "--sampling-preset", "qwen38", "--expected-input-modalities", "text,image,video",
             "--startup-timeout", "600", "--record-baseline", "--tier", tier]
     for suite in group["suites"]:
         args += ["--suite", suite]

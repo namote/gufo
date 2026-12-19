@@ -30,7 +30,7 @@ from thinking import answer_room, bound_thought, no_reasoning, reasons_when_off
 from thinking import configure as configure_thinking
 from tool_reasoning import check_reasoning_separator, check_tool_reasoning, response_result
 from tool_streaming import check_tool_streaming
-from discovery import check_discovery
+from discovery import add_input_modalities, check_discovery
 from logprobs import check_logprobs, check_responses_logprobs
 from image_inputs import check_image_count, check_image_detail, check_image_inputs
 from tool_images import check_tool_images
@@ -2968,8 +2968,7 @@ SDK_SUITES = ("discovery", "openai-count-tokens", "messages-count-tokens", "mess
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--expected-input-modalities", choices=("text", "text,image"),
-                        help="Expected loaded inputs for the discovery suite")
+    add_input_modalities(parser)
     parser.add_argument("--base-url", required=True, help="http://127.0.0.1:PORT/v1")
     parser.add_argument("--model", required=True, help="Gufo served model name")
     parser.add_argument("--request-timeout", type=float, default=120,
@@ -3002,7 +3001,7 @@ def main():
                         help="Server log; shows retry copies refused under memory pressure")
     args = parser.parse_args()
     if args.suite in ("discovery", "openai-count-tokens", "messages-image-counts", "all") and args.expected_input_modalities is None:
-        parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities text or text,image")
+        parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities")
     if args.suite in ("image-inputs", "image-count", "tool-images", "image-detail") and not args.vision:
         parser.error("image-inputs, image-count, tool-images, and image-detail require --vision and an image-capable model")
     if args.suite in ("all", "sampling-defaults") and not args.sampling_preset:

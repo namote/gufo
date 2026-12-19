@@ -392,6 +392,11 @@ class FunctionalRunnerTest(unittest.TestCase):
         assert_model_listing(listing, "test", 8192, ["text"])
         image = {**entry, "architecture": {"input_modalities": ["text", "image"]}}
         assert_model_listing({**listing, "data": [image]}, "test", 8192, ["text", "image"])
+        video = {**entry, "architecture": {"input_modalities": ["text", "image", "video"]}}
+        assert_model_listing({**listing, "data": [video]}, "test", 8192, ["text", "image", "video"])
+        for actual, expected in ((video, ["text", "image"]), (image, ["text", "image", "video"])):
+            with self.assertRaises(AssertionError):
+                assert_model_listing({**listing, "data": [actual]}, "test", 8192, expected)
         for invalid in (
             {**listing, "data": []}, {**listing, "data": [entry, entry]},
             {**listing, "data": [{k: v for k, v in entry.items() if k != "architecture"}]},

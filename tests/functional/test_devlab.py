@@ -118,6 +118,7 @@ class PlanTest(unittest.TestCase):
             args = cluster.command(plan['groups'][0], Path('/gufo'), None, Path('/out'), 'pr', assets)
             self.assertIn(draft, args)
             self.assertEqual(args[args.index('--sampling-preset')+1], 'qwen38')
+            self.assertEqual(args[args.index('--expected-input-modalities')+1], 'text,image,video')
             self.assertIn('--mmproj', args)
             self.assertIn('--record-baseline', args)
 
