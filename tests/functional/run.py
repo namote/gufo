@@ -312,15 +312,18 @@ def main():
             parser.error(f"the test runner owns {reserved}; omit it from the server command")
     if option(command, "--api-key") is not None:
         parser.error("omit --api-key for the isolated loopback test server")
-    if set(args.suite) & {"image-inputs", "image-count", "tool-images", "image-detail"} and option(command, "--mmproj") is None:
-        parser.error("image-inputs, image-count, tool-images, and image-detail require --mmproj in the server command")
+    # A native checkpoint can carry the encoder and adapter in its shards.
+    vision = (option(command, "--mmproj") is not None
+              or args.expected_input_modalities == "text,image")
+    if set(args.suite) & {"image-inputs", "image-count", "tool-images", "image-detail"} and not vision:
+        parser.error("image suites require --mmproj or --expected-input-modalities text,image")
     selected = args.suite
     if "all" in selected:
         if len(selected) != 1:
             parser.error("all cannot be combined with other suites")
         selected = [suite for suite in SUITES if suite not in (*INCLUDED_IN, "cache-bridge", "cache-compaction", "cache-transforms", "cache-pressure", "cache-messages-loop", "cache-stalls", "prefill-scheduling")
                     and (suite not in ("image-inputs", "image-count", "tool-images", "image-detail")
-                         or option(command, "--mmproj") is not None)]
+                         or vision)]
     selected = [suite for suite in dict.fromkeys(selected) if INCLUDED_IN.get(suite) not in selected]
     try:
         overrides = sampling_overrides(command)
@@ -359,7 +362,6 @@ def main():
     command += ["--cache-disk", str(output / "disk"),
                 "--cache-disk-bytes", str(8 * 1024**3)]
     model = option(command, "--served-model-name")
-    vision = option(command, "--mmproj") is not None
     speculative = option(command, "--speculative", "off")
     base_url = f"http://127.0.0.1:{port}"
     comparison_command = list(command[1:])

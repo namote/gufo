@@ -9,6 +9,7 @@ grid checkpoint, and must answer as uncached controls do.
 from copy import deepcopy
 import sys
 
+from thinking import answer_room
 from cache_concurrency import background, system_prompt
 
 CODES = ("ALPHA", "BETA", "GAMMA", "DELTA")
@@ -22,7 +23,7 @@ LEARN_MIN_TOKENS = 192
 
 def check_cache_shared_prefix(client, model, checks, chat_result):
     failures = []
-    request = dict(model=model, temperature=0, seed=31, max_completion_tokens=16,
+    request = dict(model=model, temperature=0, seed=31, max_completion_tokens=answer_room(16),
                    reasoning_effort="none")
 
     def chat(label, messages, cold=False):

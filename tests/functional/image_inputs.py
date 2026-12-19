@@ -6,7 +6,7 @@ import struct
 import sys
 import zlib
 
-from thinking import answer_room
+from thinking import answer_room, no_reasoning
 
 
 # Solid red, 128x128. Fixed fixtures keep this suite independent of image tools.
@@ -74,7 +74,7 @@ def gradient_png(width, height):
 
 def assert_color(result, color):
     assert re.fullmatch(color + r"[.!]?", result["text"].strip().lower()), result
-    assert not result["reasoning"] and result["finish"] == "stop", result
+    assert no_reasoning(result["reasoning"]) and result["finish"] == "stop", result
     usage = result["usage"]
     tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
     details = usage.get("input_tokens_details", usage.get("prompt_tokens_details"))
@@ -117,12 +117,12 @@ def check_image_inputs(client, model, checks, image_content, chat_result, respon
                 **common, messages=[{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": url}},
                     {"type": "text", "text": prompt}]}],
-                max_completion_tokens=16, reasoning_effort="none"), streaming)
+                max_completion_tokens=answer_room(16), reasoning_effort="none"), streaming)
         return response_result(client, dict(
             **common, input=[{"role": "user", "content": [
                 {"type": "input_image", "image_url": url},
                 {"type": "input_text", "text": prompt}]}],
-            max_output_tokens=16, reasoning={"effort": "none"}, store=False), streaming)
+            max_output_tokens=answer_room(16), reasoning={"effort": "none"}, store=False), streaming)
 
     # Existing PNG/JPEG requests come first, allowing matched timing controls on
     # servers that do not yet support the other spellings or WebP.
@@ -163,11 +163,25 @@ def check_image_detail(client, model, checks, chat_result):
         checks[f"image_detail_chat_{detail}"] = results[detail]
         print(f"CHECK image_detail_chat_{detail}", file=sys.stderr, flush=True)
     auto, low = results["auto"]["usage"], results["low"]["usage"]
-    # Under low this image is 512 x 320, which is 160 tokens, and under auto it
-    # is 1536 tokens. The requests differ only in the image. A low image has at
-    # least 64 tokens, so fewer than 64 cached tokens means the server reused
-    # only the template text before the image.
-    assert auto["prompt_tokens"] - low["prompt_tokens"] == 1536 - 160, (auto, low)
+    # Identify the grid with an independent 128px count fixture. A 32px grid
+    # has an 8x8 minimum and two control tokens. A 28px grid has 5x5 cells
+    # and five row delimiters. Keep the exact large-image test for each.
+    from messages_count_tokens import assert_count_response
+    sample = "data:image/png;base64," + base64.b64encode(gradient_png(128, 128)).decode()
+    body = {"model": model, **messages_color_requests(sample)[0][1]}
+    parts = body["messages"][0]["content"]
+
+    def count():
+        return assert_count_response(client.post(
+            "/messages/count_tokens", body=body, cast_to=object))
+
+    one = count()
+    parts.insert(0, parts[0])
+    extra = count() - one
+    checks["image_detail_control_tokens"] = extra
+    expected = {66: 1536 - 160, 30: 56 * 37 - 19 * 12}
+    assert extra in expected, extra
+    assert auto["prompt_tokens"] - low["prompt_tokens"] == expected[extra], (auto, low)
     assert low["prompt_tokens_details"]["cached_tokens"] < 64, (auto, low)
 
 
@@ -179,7 +193,7 @@ def check_messages_images(client, model, checks, image_content):
         for place, body in messages_color_requests(png):
             result = messages_tool_result(client, {"model": model, **body})
             assert re.fullmatch(color + r"[.!]?", result["text"].strip().lower()), result
-            assert not result["reasoning"] and result["finish"] == "end_turn", result
+            assert no_reasoning(result["reasoning"]) and result["finish"] == "end_turn", result
             assert result["usage"]["prompt_tokens"] > 0, result
             checks[f"image_inputs_messages_{place}_{color}"] = result
             print(f"CHECK image_inputs_messages_{place}_{color}", file=sys.stderr, flush=True)
@@ -207,9 +221,9 @@ def check_image_count(client, model, checks, image_content, chat_result, respons
                       extra_body={"seed": 354, "presence_penalty": 0, "frequency_penalty": 0})
         if endpoint == "chat":
             return dict(**common, messages=messages, reasoning_effort="none",
-                        max_completion_tokens=16)
+                        max_completion_tokens=answer_room(16))
         return dict(**common, input=messages, reasoning={"effort": "none"},
-                    max_output_tokens=16, store=False)
+                    max_output_tokens=answer_room(16), store=False)
 
     def save(name, result, color):
         checks[name] = result
@@ -226,6 +240,7 @@ def check_image_count(client, model, checks, image_content, chat_result, respons
 
     # Stable main/PR controls precede the newly supported cases, so timing
     # comparisons can stop here without asking main to accept >16 images.
+    controls = {}
     for count in (1, 16):
         body = request("chat", count, "red")
         for streaming in (False, True):
@@ -233,6 +248,7 @@ def check_image_count(client, model, checks, image_content, chat_result, respons
                           chat_result(client, body, streaming), "red")
             if streaming:
                 total, cached = counts(result)
+                controls[count] = total
                 assert cached == total, result
 
     for endpoint, call in (("chat", chat_result), ("responses", response_result)):
@@ -281,10 +297,12 @@ def check_image_count(client, model, checks, image_content, chat_result, respons
             checks["image_count_parallel"] = results
             print("CHECK image_count_parallel", file=sys.stderr, flush=True)
 
-    # Every 128px fixture expands to at least 64 image tokens. Admission
-    # must reject the expanded prompt before running the vision encoder.
+    # Use the measured cost including separators. Admission must reject the
+    # expanded prompt before running the vision encoder.
+    added, remainder = divmod(controls[16] - controls[1], 15)
+    assert not remainder and added > 0, controls
     try:
-        chat_result(client, request("chat", context // 64 + 1, "red"), False)
+        chat_result(client, request("chat", context // added + 1, "red"), False)
     except BadRequestError as error:
         assert error.code == "context_length_exceeded", error
         checks["image_count_context_limit"] = {"status": 400, "code": error.code}

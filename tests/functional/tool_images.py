@@ -3,6 +3,7 @@
 from copy import deepcopy
 import sys
 
+from thinking import answer_room, no_reasoning
 from cache_growth import check_unchanged_retry, log_offset
 
 
@@ -26,7 +27,7 @@ def check_tool_images(client, model, checks, image_content, chat_result, respons
 
     def check(result, expected):
         assert result["text"].strip().rstrip(".!").lower() == expected.lower(), result
-        assert not result["reasoning"] and not result["tools"] and result["finish"] == "stop", result
+        assert no_reasoning(result["reasoning"]) and not result["tools"] and result["finish"] == "stop", result
         return result
 
     def request(transport, history, cache=True):
@@ -35,9 +36,9 @@ def check_tool_images(client, model, checks, image_content, chat_result, respons
                                   "presence_penalty": 0, "frequency_penalty": 0})
         if transport == "chat":
             return dict(**common, messages=history, reasoning_effort="none",
-                        max_completion_tokens=32)
+                        max_completion_tokens=answer_room(32))
         return dict(**common, input=history, reasoning={"effort": "none"},
-                    max_output_tokens=32, store=False)
+                    max_output_tokens=answer_room(32), store=False)
 
     def run(transport, history, streaming=False, cache=True):
         call = chat_result if transport == "chat" else response_result

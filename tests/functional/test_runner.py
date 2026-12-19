@@ -310,7 +310,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                     for worker in workers:
                         worker.join(timeout=5)
 
-    def test_image_inputs_require_a_projector_before_starting_a_server(self):
+    def test_image_inputs_require_vision_before_starting_a_server(self):
         for suite in ("image-inputs", "image-count", "tool-images", "image-detail"):
             argv = ["run.py", "--output", "/unused", "--sampling-preset", "qwen38",
                     "--suite", suite, "--record-baseline", "--", "gufo", "serve", "llm"]
@@ -338,6 +338,10 @@ class FunctionalRunnerTest(unittest.TestCase):
             "prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 0},
             "gufo": {"prefill_tokens": 100}}}
         assert_color(result, "red")
+        with patch("thinking._reasons_when_off", True):
+            assert_color({**result, "reasoning": "Inspecting the pixels."}, "red")
+            with self.assertRaises(AssertionError):
+                assert_color({**result, "text": "blue", "reasoning": "red"}, "red")
         for change in ({"text": "blue"}, {"text": "not red"}, {"reasoning": "leaked"},
                        {"finish": "length"}, {"usage": {**result["usage"],
                         "prompt_tokens_details": {"cached_tokens": 100}}}):

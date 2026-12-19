@@ -462,7 +462,9 @@ For a model other than Qwen3.8, use `provider`: `sampling-defaults` then expects
 in `/props`, in both thinking modes, and writes the thinking mode instead of a
 preset's default effort. Pass the model's normal speculative options for
 DFlash2 or MTP. Server sampling arguments become the expected defaults;
-`--mmproj` enables image cases. Keep informational server logging enabled.
+For image cases, pass the matching `--mmproj` to the server or use
+`--expected-input-modalities text,image` with a checkpoint that embeds its
+vision encoder. Keep informational server logging enabled.
 
 Each invocation tests **one model and one mode**. Model-specific changes need
 only the affected target/modes. For shared text changes, run the affected suites
@@ -479,7 +481,9 @@ or timing margins; retain the original timeout failure when investigating it.
 | Qwen27B Q4_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Qwen27B Q8_K_XL | `off`, `dflash2` | `--dflash-model` |
 | Flash-Next Q4_K_XL | `off`, `mtp` | `--mtp-model` |
-Keep the sidecar path in the `off` command to test the explicit override.
+| Mistral 5 Nano preview | `off`, `mtp` | Embedded |
+
+For models with a sidecar, keep its path in the `off` command to test the explicit override.
 `report.json` checks the loaded mode and records observed draft counts; `off`
 must perform zero drafts. `state-edges` requires actual draft execution when
 enabled, so a loaded-but-unused sidecar cannot qualify that mode. Use the normal
@@ -558,18 +562,19 @@ For `discovery` (also included in `all`), pass `--expected-input-modalities text
 the server command. Projectors can load automatically beside the weights, so
 the expectation is explicit rather than inferred from `--mmproj`.
 
-For `image-inputs` and `image-count`, pass the model's `--mmproj`. Both use small
-fixed images and are included in `all` only with that option. `image-count`
+`image-inputs` and `image-count` use small fixed images. The `all` suite
+includes them when the server command names a projector or the expected
+modalities include images. `image-count`
 restarts the server for disk replay; its first four cases are 1/16-image timing
 controls usable on older main with `--through-case image-count:image_count_control_16_True`.
 
-`tool-images` also requires `--mmproj`. For matched existing-behavior timing
+For matched `tool-images` timing
 controls on main, stop at
 `--through-case tool-images:tool_images_control_complete`; full candidate runs
 continue into the newly supported image-bearing tool outputs. A text-only
 model must not qualify the image suite by skipping its assertions.
 
-`image-detail` also requires `--mmproj`. Each of its two requests leaves a new
+Each of the two `image-detail` generation requests leaves a new
 stable boundary in the RAM cache. Retry copies cannot displace stable
 boundaries, as [KV-CACHE.md](../../docs/KV-CACHE.md) describes, so in a full
 cache these two boundaries can make a later unchanged retry prefill its

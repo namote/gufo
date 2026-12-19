@@ -2967,7 +2967,7 @@ def main():
     parser.add_argument("--expect-reasoning", action="store_true")
     parser.add_argument("--suite", choices=("all", *SDK_SUITES), default="all")
     parser.add_argument("--vision", action="store_true",
-                        help="Add image checks; the server needs its matching --mmproj")
+                        help="Add image checks for an embedded or external vision encoder")
     parser.add_argument("--sampling-preset", choices=("qwen38", "provider"),
                         help="Expected text defaults; required for all/sampling-defaults. "
                              "provider reads the served model's own from /props")
@@ -2994,7 +2994,7 @@ def main():
     if args.suite in ("discovery", "openai-count-tokens", "messages-image-counts", "all") and args.expected_input_modalities is None:
         parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities text or text,image")
     if args.suite in ("image-inputs", "image-count", "tool-images", "image-detail") and not args.vision:
-        parser.error("image-inputs, image-count, tool-images, and image-detail require --vision and a loaded projector")
+        parser.error("image-inputs, image-count, tool-images, and image-detail require --vision and an image-capable model")
     if args.suite in ("all", "sampling-defaults") and not args.sampling_preset:
         parser.error("--sampling-preset is required for all/sampling-defaults")
     if not isinstance(args.sampling_overrides, dict):
