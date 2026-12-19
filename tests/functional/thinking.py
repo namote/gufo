@@ -82,6 +82,10 @@ def bounded(body):
     (unless it has one) instead."""
     if not _reasons_when_off or not isinstance(body, dict) or not thinking_off(body):
         return body
+    # An explicit effort combined with a disabled template is a negative
+    # test of conflicting controls. Preserve it for server validation.
+    if body.get("reasoning_effort") not in (None, "none"):
+        return body
     body = dict(body)
     if body.get("reasoning_effort") == "none":
         body["reasoning_effort"] = LOWEST_EFFORT
@@ -105,7 +109,8 @@ def bounded(body):
 def bound_thought(request):
     """httpx request hook: `bounded` for the harness's SDK requests."""
     if (not _reasons_when_off or request.method != "POST"
-            or not request.url.path.endswith(("/chat/completions", "/responses",
+            or not request.url.path.endswith(("/chat/completions", "/chat/completions/input_tokens",
+                                              "/responses", "/responses/input_tokens",
                                               "/messages", "/messages/count_tokens"))):
         return
     try:

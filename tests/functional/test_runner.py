@@ -498,8 +498,21 @@ class FunctionalRunnerTest(unittest.TestCase):
                              {"effort": "low"})
             self.assertEqual(thinking.bounded({"thinking": {"type": "disabled"}}),
                              {"thinking": {"type": "enabled", "budget_tokens": thinking.BUDGET}})
+            conflict = {**off, "reasoning_effort": "high"}
+            self.assertIs(thinking.bounded(conflict), conflict)
             enabled = {"chat_template_kwargs": {"enable_thinking": True}}
             self.assertIs(thinking.bounded(enabled), enabled)
+            for route in ("/chat/completions", "/responses"):
+                for suffix in ("", "/input_tokens"):
+                    with self.subTest(route=route, suffix=suffix), patch.dict(
+                            sys.modules, httpx=unittest.mock.MagicMock()):
+                        request = unittest.mock.MagicMock(method="POST", headers={},
+                                                          content=json.dumps(off).encode())
+                        request.url.path = "/v1" + route + suffix
+                        thinking.bound_thought(request)
+                        self.assertEqual(json.loads(request._content), on)
+                        self.assertEqual(int(request.headers["Content-Length"]),
+                                         len(request._content))
         finally:
             with props({}):
                 thinking.configure("http://x")
@@ -959,6 +972,7 @@ class FunctionalRunnerTest(unittest.TestCase):
             self.run_cache_rotation(contaminated=True)
 
     def run_cache_growth(self, pinned=False, missing_reasoning=False):
+        from thinking import bounded
         requests, checks, previous = [], {}, {}
 
         def chat_result(client, body):
@@ -974,9 +988,10 @@ class FunctionalRunnerTest(unittest.TestCase):
             else:
                 cached = 2995 if pinned and "drop_reasoning" in label else last - 5
             previous[label] = total
-            thinking = body["extra_body"].get("thinking", {}).get("type")
+            sent = bounded({**body, **body["extra_body"]})
+            thinking = sent.get("thinking", {}).get("type")
             enabled = (thinking == "enabled" if thinking is not None else
-                       body.get("reasoning_effort", "low") != "none")
+                       sent.get("reasoning_effort", "low") != "none")
             return {"text": "BETA", "reasoning": "The code word is BETA."
                     if enabled and not missing_reasoning else "",
                     "tools": [], "finish": "stop", "usage": {
@@ -996,7 +1011,7 @@ class FunctionalRunnerTest(unittest.TestCase):
                 last = self.previous.get(label, 0)
                 cached = total if total == last else min(total, last + 8) if last else 0
                 self.previous[label] = total
-                thinking = body["thinking"]["type"] == "enabled"
+                thinking = bounded(body)["thinking"]["type"] == "enabled"
                 blocks = ([{"type": "thinking", "thinking": "The code word is BETA.",
                             "signature": ""}] if thinking else [])
                 return {"content": blocks + [{"type": "text", "text": "BETA"}],
@@ -1031,6 +1046,24 @@ class FunctionalRunnerTest(unittest.TestCase):
                 if message["role"] == "assistant":
                     self.assertEqual("reasoning_content" in message,
                                      replay in ("keep_reasoning", "discard_reasoning"))
+
+    def test_cache_growth_tracks_bounded_reasoning_in_both_protocols(self):
+        from thinking import BUDGET
+        with patch("thinking._reasons_when_off", True):
+            requests, checks = self.run_cache_growth()
+        for prefix in ("cache_growth_", "cache_growth_messages_"):
+            label = prefix + "bounded_reasoning"
+            self.assertTrue(checks[label + "_turn_0"]["reasoning"])
+            self.assertTrue(checks[label + "_cold_control_3"]["reasoning"])
+            self.assertNotIn(prefix + "thinking_off_turn_0", checks)
+            controls = [body for body in requests
+                        if body["messages"][0]["content"].startswith(label)]
+            self.assertTrue(controls)
+            self.assertTrue(all(body["max_completion_tokens"] > BUDGET for body in controls))
+            if prefix == "cache_growth_messages_":
+                for body in controls:
+                    self.assertEqual(body["extra_body"]["thinking"], {"type": "enabled"})
+                    self.assertEqual(body["extra_body"]["reasoning_budget_tokens"], BUDGET)
 
     def test_cache_growth_rejects_a_frozen_checkpoint(self):
         with self.assertRaisesRegex(AssertionError, "cache did not advance"):

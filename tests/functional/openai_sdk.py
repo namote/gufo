@@ -978,6 +978,14 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
         request = body()
         request["extra_body"] = {"cache_prompt": False}
         request["reasoning_effort"] = effort
+        if effort == "off" and reasons_when_off():
+            try:
+                client.chat.completions.create(**request)
+            except openai.BadRequestError as error:
+                assert error.code == "invalid_prompt", error
+                save("effort_off", {"status": error.status_code, "code": error.code})
+                continue
+            raise AssertionError("a model that always reasons accepted effort off")
         r = chat("effort_" + effort, request, True)
         assert (r["reasoning"] if effort != "off" else no_reasoning(r["reasoning"])), r
     for enabled in (False, True):
@@ -988,8 +996,10 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
                     "cache_prompt": False,
                     "thinking": {"type": "enabled" if enabled else "disabled"},
                 }
-            r = chat(f"{shape}_{enabled}", request)
-            assert (r["reasoning"] if enabled else no_reasoning(r["reasoning"])), r
+            adapted = not enabled and reasons_when_off()
+            label = f"{shape}_always_reasoning" if adapted else f"{shape}_{enabled}"
+            r = chat(label, request)
+            assert (r["reasoning"] if enabled or adapted else not r["reasoning"]), r
     for override in (
         {"reasoning_effort": "bogus"},
         {

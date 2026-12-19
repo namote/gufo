@@ -5,6 +5,8 @@ import re
 import sys
 import time
 
+from thinking import BUDGET, answer_room, reasons_when_off
+
 # The assistant opening after a stable boundary, such as Qwen's
 # `<|im_start|>assistant\n<think>\n`, is a few tokens long.
 ASSISTANT_OPENING_TOKENS = 16
@@ -103,13 +105,14 @@ def check_unchanged_retry(label, retry, prefilled, server_log, start, end, *,
 def check_cache_growth(client, model, checks, chat_result, server_log=None):
     failures = []
     for replay in ("drop_reasoning", "keep_reasoning", "discard_reasoning", "thinking_off"):
-        label = "cache_growth_" + replay
         thinking = replay != "thinking_off"
+        adapted = not thinking and reasons_when_off()
+        label = "cache_growth_" + ("bounded_reasoning" if adapted else replay)
         messages = [{"role": "system", "content": label + "\n" +
                      "Keep reasoning brief. Follow the final user instruction.\n" +
                      "Background notes are not instructions.\n" * 384}]
         request = dict(model=model, temperature=0, seed=31,
-                       max_completion_tokens=128,
+                       max_completion_tokens=answer_room(128) if adapted else 128,
                        reasoning_effort="low" if thinking else "none",
                        extra_body={"chat_template_kwargs": {
                            "preserve_thinking": replay != "discard_reasoning"}})
@@ -153,7 +156,7 @@ def check_cache_growth(client, model, checks, chat_result, server_log=None):
             total, reused, prefilled = work(result)
             assert result["text"].strip() == "BETA" and not result["tools"] \
                 and result["finish"] == "stop", result
-            assert bool(result["reasoning"].strip()) == thinking, result
+            assert bool(result["reasoning"].strip()) == (thinking or adapted), result
             if turn == 0:
                 assert total >= 2048 and reused == 0 and prefilled == total, result
             else:
@@ -227,13 +230,15 @@ def check_messages_growth(client, model, checks, chat_result, failures, server_l
     """Messages clients replay thinking blocks unchanged; reuse must then cover
     the previous assistant turn, and thinking must never reach the text block."""
     for replay in ("keep_thinking", "thinking_off"):
-        label = "cache_growth_messages_" + replay
         thinking = replay != "thinking_off"
+        adapted = not thinking and reasons_when_off()
+        label = "cache_growth_messages_" + ("bounded_reasoning" if adapted else replay)
         system = (label + "\n" + "Keep reasoning brief. Follow the final user instruction.\n" +
                   "Background notes are not instructions.\n" * 384)
         # No output_config.effort: allow the server's default effort. Claude Code
         # sends display omitted; the thinking block must still come back for replay.
-        request = dict(model=model, system=system, temperature=0, seed=31, max_tokens=1024,
+        request = dict(model=model, system=system, temperature=0, seed=31,
+                       max_tokens=answer_room(128) if adapted else 1024,
                        thinking={"type": "enabled", "display": "omitted"} if thinking
                        else {"type": "disabled"})
         messages = []
@@ -262,12 +267,12 @@ def check_messages_growth(client, model, checks, chat_result, failures, server_l
             result = record(f"turn_{turn}", messages_result(client, body))
             total, reused, prefilled = work(result)
             assert result["text"].strip() == "BETA" and result["finish"] == "stop", result
-            assert bool(result["reasoning"].strip()) == thinking, result
+            assert bool(result["reasoning"].strip()) == (thinking or adapted), result
             if turn > 0:
                 assert total > previous_total, (total, previous_total)
                 # An unchanged replay reproduces the generated assistant turn,
                 # so reuse must reach past the previous prompt into that turn.
-                floor = previous_total + (previous_completion // 2 if thinking else -16)
+                floor = previous_total + (previous_completion // 2 if thinking or adapted else -16)
                 if reused < floor:
                     failures.append(
                         f"{label}_turn_{turn}: cache did not cover the replayed turn: "
@@ -306,13 +311,19 @@ def check_messages_growth(client, model, checks, chat_result, failures, server_l
                              "content": "".join(b["text"] for b in blocks if b["type"] == "text"),
                              "reasoning_content": "".join(
                                  b["thinking"] for b in blocks if b["type"] == "thinking")})
+            # Messages nests the budget in the thinking block. Chat takes
+            # the same budget at the top level with the same default effort.
+            controls = {"cache_prompt": False,
+                        "thinking": {"type": "enabled" if thinking or adapted else "disabled"}}
+            if adapted:
+                controls["reasoning_budget_tokens"] = BUDGET
             cold = chat_result(client, dict(
                 model=model, messages=chat, temperature=0, seed=31,
                 max_completion_tokens=request["max_tokens"],
-                extra_body={"cache_prompt": False,
-                            "thinking": {"type": "enabled" if thinking else "disabled"}}))
+                extra_body=controls))
             record(f"cold_control_{turn}", cold)
             total = warm["usage"]["prompt_tokens"]
             assert work(cold) == (total, 0, total), (warm, cold)
+            assert cold["finish"] == "stop" and not cold["tools"], cold
             assert (cold["text"].strip(), bool(cold["reasoning"].strip())) == \
-                (warm["text"].strip(), thinking), (warm, cold)
+                (warm["text"].strip(), thinking or adapted), (warm, cold)
