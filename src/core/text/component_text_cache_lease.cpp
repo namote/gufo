@@ -254,7 +254,8 @@ std::size_t ComponentTextCache::Lease::Commit(
     try {
       impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
           location, std::move(live), impl_->cache->identity,
-          At(impl_->input, impl_->prompt.size()), std::move(positions)});
+          At(impl_->entry->live_input, impl_->entry->live_tokens.size()),
+          std::move(positions)});
     } catch (const std::exception& error) {
       impl_->entry->live.reset();
       impl_->entry->live_tokens.clear();

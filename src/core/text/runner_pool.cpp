@@ -1432,8 +1432,9 @@ TextRunnerPool::Request::Cancel() noexcept {
         (impl_->decode_ready ||
          impl_->prefill_offset == impl_->snapshot_tokens.size() ||
          impl_->prefill_offset == impl_->fallback_position ||
-         (capabilities.partial_prefill_retention &&
-          impl_->prefill_offset > impl_->lease->cached_tokens()))) {
+         // A retry cancelled before its first new chunk still holds the
+         // previous request's complete, reusable prefix.
+         (capabilities.partial_prefill_retention && impl_->prefill_offset))) {
       if (impl_->decode_ready)
         impl_->runner->PrepareCancellation(state);
       checkpoint.assign(impl_->prompt.begin(),

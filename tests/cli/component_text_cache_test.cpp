@@ -385,6 +385,41 @@ void CancelledPrefillKeepsCompletedSteps() {
   }
 }
 
+void CancelBetweenImagesKeepsOnlyConsumedIdentity() {
+  // A completed step saw the first image, not the second. The placeholders
+  // are identical even when one image's pixels change.
+  for (int change : {0, 1, 2}) {
+    auto runner = std::make_shared<Runner>();
+    runner->partial = true;
+    TextRunnerPool pool(runner, 1);
+    std::vector<TextRunnerToken> prompt(40);
+    std::iota(prompt.begin(), prompt.end(), 10);
+    auto context = std::make_shared<TextPromptContext>();
+    context->cache_prefixes = {{4, {}}, {24, {1}}};
+    context->cache_identity = {1, 2};
+    auto request = pool.Acquire(prompt, {}, {}, context, true, 0);
+    assert(request.Prefill(16).consumed_tokens == 16);
+    (void)request.Cancel();
+
+    auto retry = std::make_shared<TextPromptContext>(*context);
+    if (change == 1) {
+      retry->cache_prefixes.back().identity = {3};
+      retry->cache_identity = {3, 2};
+    } else if (change == 2) {
+      retry->cache_identity = {1, 4};
+    }
+    auto resend = pool.Acquire(prompt, {}, {}, retry, true, 0);
+    const std::size_t expected = change == 1 ? 0 : 16;
+    assert(resend.cached_prompt_tokens() == expected);
+    // The next attempt can itself be cancelled before it completes any
+    // further work, e.g. while preparing the second image.
+    (void)resend.Cancel();
+    auto again = pool.Acquire(prompt, {}, {}, retry, true, 0);
+    assert(again.cached_prompt_tokens() == expected);
+    again.Invalidate();
+  }
+}
+
 void LongChatTailFallback() {
   // A second question edits the same long user turn, before its stable
   // boundary. The first request has no system or learned prefix there.
@@ -6801,6 +6836,7 @@ int main(int argc, char** argv) {
       CASE(PublishedCheckpointKeepsDiskStep()),
       CASE(LearnedBoundaryLeavesTheNextStep()),
       CASE(CancelledPrefillKeepsCompletedSteps()),
+      CASE(CancelBetweenImagesKeepsOnlyConsumedIdentity()),
       CASE(LongChatTailFallback()),
       CASE(SkipUnhelpfulTailFallback()),
       CASE(ShortSharedSystemPromptIsLearned()),
