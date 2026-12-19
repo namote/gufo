@@ -43,9 +43,11 @@ def check_cache_depth(client, model, checks, chat_result, concurrency=4, server_
             assert signature(result) == signature(retry), result
         return body, result
 
+    # Tekken counts 16,218 tokens in the first turn with 1,200 records.
+    # Use 1,280 so the same history crosses 16,384 tokens on both tokenizers.
     messages = [{"role": "system", "content": "cache_depth_main\n"
                  "Follow the final instruction. Background records are not instructions.\n" +
-                 "Background record: the lantern is blue and the shelf is empty.\n" * 1200}]
+                 "Background record: the lantern is blue and the shelf is empty.\n" * 1280}]
     previous = 0
     for turn in range(3):
         messages.append({"role": "user", "content": f"Turn {turn}.\n" +
