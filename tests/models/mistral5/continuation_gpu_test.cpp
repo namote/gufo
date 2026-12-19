@@ -155,9 +155,10 @@ Run Decode(m5::ContinuationSlot& slot, std::size_t count,
   auto& session = slot.Execute();
   Run run;
   sampling::SamplerState sampler;
+  m5::MtpMeasures measures;
   std::optional<m5::MtpChainState> chain;
   if (drafts)
-    chain.emplace(drafts, gufo::core::speculative::WidthMode::kFixed);
+    chain.emplace(drafts, gufo::core::speculative::WidthMode::kFixed, measures);
   while (run.tokens.size() < count) {
     if (!drafts) {
       const auto t = static_cast<std::int32_t>(sampler.Sample(slot.logits));

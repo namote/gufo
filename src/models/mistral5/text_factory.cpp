@@ -4,8 +4,9 @@
 // pass, or with --speculative mtp one MTP cycle per step (mtp_cycle.hpp).
 // The cache keeps each slot's continuation (continuation_adapter.hpp): prompt
 // checkpoints, forks and prefix reuse, in RAM or on disk. Slots of a pool
-// (-j N) are independent sessions on their own streams; the scheduler runs
-// their passes one after another (no batched decode across sessions).
+// (-j N) are sessions on their own streams; the decode steps of up to N of
+// them run as one batched pass (Session::ForwardBatch): decode rows, or each
+// request's MTP verification rows after its drafts.
 
 #include <algorithm>
 #include <chrono>
@@ -59,8 +60,8 @@ public:
   [[nodiscard]] const std::vector<float>& logits() const {
     return slot_->logits;
   }
-  /// The request's MTP width history and cycle costs (MTP loads only),
-  /// started by its prompt's first chunk or its reused prefix.
+  /// The request's MTP width history (MTP loads only), started by its
+  /// prompt's first chunk or its reused prefix.
   std::optional<m5::MtpChainState> chain;
 
 private:
@@ -84,9 +85,11 @@ public:
         width_mode_(width_mode) {
     tool_format_ = m5::kToolFormat;
     vocab_size_ = rt::ConfigOf(*model_).vocab;
-    // One session verifies at a time; a one-token budget has no drafts to
-    // verify and decodes autoregressively.
-    verification_width_ = draft_tokens_ ? 1 : 0;
+    // Every session decoding takes one batched pass; a one-token budget has
+    // no drafts to verify and decodes autoregressively.
+    const auto batch = rt::BatchSessionsOf(*model_);
+    SetBatchWidth(batch);
+    verification_width_ = draft_tokens_ ? batch : 0;
     single_token_ar_ = true;
     identity_ = m5::ContinuationIdentity(
         m5::LayoutOf(*model_), {.artifact_fingerprint = artifact_fingerprint,
@@ -112,10 +115,11 @@ public:
                     .snapshot = true,
                     .fork = true,
                     .final_token_advance_required = false,
-                    // MTP loads decode by cycles (Verify);
-                    // sessions run them one at a time.
+                    // MTP loads decode by cycles (Verify), every
+                    // session's in one target pass.
                     .multi_token_decode = draft_tokens_ != 0,
                     .batched_multi_token_decode = draft_tokens_ != 0,
+                    .batched_multi_token_decode_max_width = verification_width_,
                     .prefix_reuse = true,
                     .partial_prefill_retention = true},
             .persistence = persistence_};
@@ -149,7 +153,7 @@ public:
       throw std::logic_error(
           "Mistral 5: the reused prefix does not match the session");
     if (draft_tokens_)
-      state.chain.emplace(draft_tokens_, width_mode_);
+      state.chain.emplace(draft_tokens_, width_mode_, *measures_);
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -217,7 +221,7 @@ public:
     if (offset == 0 && session.position() != 0)
       session.Reset();
     if (offset == 0 && draft_tokens_)
-      state.chain.emplace(draft_tokens_, width_mode_);
+      state.chain.emplace(draft_tokens_, width_mode_, *measures_);
     if (offset != state.CheckpointPosition() || offset != session.position() ||
         offset >= prompt.size() || prompt.size() > max_context_)
       throw std::invalid_argument("Mistral 5: invalid prefill frontier");
@@ -262,19 +266,74 @@ public:
     state.set_position(state.CheckpointPosition() + 1);
   }
 
-  /// One MTP cycle per lane on its working sampler, its draws published to
-  /// the request's sampler.
+  /// One decode row per session in one pass.
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    std::vector<rt::Session::BatchRows> lanes;
+    std::vector<std::int32_t> tokens(advances.size());
+    std::vector<std::vector<float>> logits(advances.size());
+    RunAdvanceBatch(
+        advances,
+        [&](std::size_t i, const TextRunnerAdvance& lane) {
+          auto& state = lane.state.get().As<State>();
+          auto& session = state.session();
+          if (session.position() != state.CheckpointPosition())
+            throw std::logic_error(
+                "Mistral 5: the session is not at the request's frontier");
+          if (state.CheckpointPosition() >= max_context_)
+            throw std::length_error("Mistral 5: context exhausted");
+          const TextRunnerToken one[]{lane.token};
+          tokens[i] = Ids(one).front();
+          state.logits().clear();
+          logits[i].resize(vocab_size_);
+          lanes.push_back({&session, std::span(&tokens[i], 1), logits[i]});
+        },
+        [&] { rt::Session::ForwardBatch(lanes); },
+        [&](std::size_t, const TextRunnerAdvance& lane) {
+          auto& state = lane.state.get().As<State>();
+          const auto i = static_cast<std::size_t>(&lane - advances.data());
+          state.logits() = std::move(logits[i]);
+          state.set_position(state.CheckpointPosition() + 1);
+        });
+  }
+
+  /// One MTP cycle per lane on its working sampler, every lane's target
+  /// rows in one pass, its draws published to the request's sampler.
   void Verify(std::span<const TextRunnerDecode> decodes,
               std::span<sampling::SamplerState> working,
               std::span<TextDecodeStep> steps) const override {
+    using Task = m5::MtpCycleTask<rt::Session>;
+    std::vector<Task> tasks;
+    std::vector<std::size_t> lane_of;
     for (std::size_t i = 0; i < decodes.size(); ++i) {
       try {
-        steps[i] = Cycle(decodes[i], working[i]);
-        decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+        tasks.push_back(Prepare(decodes[i], working[i]));
+        lane_of.push_back(i);
       } catch (...) {
         steps[i] = {};
         steps[i].failure = std::current_exception();
       }
+    }
+    m5::RunMtpCycles<rt::Session>(
+        std::span<Task>(tasks),
+        [](std::span<const m5::MtpPassRows<rt::Session>> rows) {
+          std::vector<rt::Session::BatchRows> lanes;
+          for (const auto& r : rows)
+            lanes.push_back({r.target, r.tokens, r.logits, r.verify});
+          rt::Session::ForwardBatch(lanes);
+        });
+    for (std::size_t t = 0; t < tasks.size(); ++t) {
+      const auto i = lane_of[t];
+      steps[i] = {};
+      if (tasks[t].failure) {
+        steps[i].failure = tasks[t].failure;
+        continue;
+      }
+      steps[i] = Step(decodes[i], tasks[t].result);
+      decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+      if (tasks.size() > 1)
+        steps[i].execution_plan = {.kind = TextExecutionPlanKind::kBatched,
+                                   .physical_width = tasks.size()};
     }
   }
 
@@ -282,8 +341,10 @@ private:
   [[nodiscard]] std::string_view StateAbi() const {
     return draft_tokens_ ? kMtpStateAbi : kStateAbi;
   }
-  TextDecodeStep Cycle(const TextRunnerDecode& decode,
-                       sampling::SamplerState& sampler) const {
+  /// A lane's cycle: its session at the request's frontier, its width
+  /// history, frontier logits and working sampler.
+  m5::MtpCycleTask<rt::Session> Prepare(const TextRunnerDecode& decode,
+                                        sampling::SamplerState& sampler) const {
     auto& state = decode.state.get().As<State>();
     if (!state.chain)
       throw std::logic_error("Mistral 5: MTP decode without a prompt");
@@ -296,12 +357,20 @@ private:
           "text runner decode step budget must be at least one token");
     // A cycle that fails in or after its target pass resets the session:
     // the next step finds it off the request's frontier.
-    auto result =
-        m5::RunMtpCycle(session, *state.chain, state.logits(), sampler,
-                        {.max_tokens = decode.max_tokens,
-                         .eos = static_cast<std::int32_t>(template_.eos()),
-                         .stop_at_eos = state.stop_at_eos()});
-    state.set_position(session.position());
+    return {&session,
+            &*state.chain,
+            &state.logits(),
+            &sampler,
+            {.max_tokens = decode.max_tokens,
+             .eos = static_cast<std::int32_t>(template_.eos()),
+             .stop_at_eos = state.stop_at_eos()},
+            {},
+            {}};
+  }
+  TextDecodeStep Step(const TextRunnerDecode& decode,
+                      m5::MtpCycleResult& result) const {
+    auto& state = decode.state.get().As<State>();
+    state.set_position(state.session().position());
     TextDecodeStep step;
     for (std::size_t i = 0; i < result.tokens.size(); ++i) {
       const auto token = static_cast<TextRunnerToken>(result.tokens[i]);
@@ -334,6 +403,9 @@ private:
   std::string model_id_;
   std::uint32_t draft_tokens_;
   core::speculative::WidthMode width_mode_;
+  /// Cycle costs and confidence calibration, learned across requests.
+  std::unique_ptr<m5::MtpMeasures> measures_ =
+      std::make_unique<m5::MtpMeasures>();
   std::vector<std::uint8_t> identity_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
@@ -386,6 +458,8 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     rt::LoadOptions options;
     options.context = spec.max_context;
     options.draft_tokens = mtp ? speculative.max_draft_tokens : 0;
+    options.batch_sessions = static_cast<std::uint32_t>(
+        std::max<std::size_t>(spec.session_count, 1));
     auto model = rt::LoadDeviceModel(directory, options);
     // Best effort: a failed warm-up leaves the code objects to the first
     // request, which reports any real device failure itself.

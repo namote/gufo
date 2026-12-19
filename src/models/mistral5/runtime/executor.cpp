@@ -340,7 +340,8 @@ std::uint32_t PassRows(DeviceModel& model) {
   Require(model.options.draft_tokens < kPrefillPassRows,
           "a verification pass (1 + draft tokens rows) exceeds the default "
           "prefill pass");
-  const std::uint32_t least = model.options.draft_tokens + 1;
+  const std::uint32_t least = std::max(model.options.batch_sessions, 1U) *
+                              (model.options.draft_tokens + 1);
   auto& rows = model.options.chunk_rows;
   rows = 1;
   const std::size_t fixed = Session::DeviceBytes(model);
@@ -442,8 +443,16 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
                                    options.draft_vocab, r.draft_ids);
     std::vector<std::uint8_t>().swap(head);
   }
+  // A batched pass holds at most the sessions the recurrent batch kernel
+  // takes (GdnBatchLanes) and whose rows fit one pass; more sessions than
+  // that decode in several passes.
+  auto& batch = model->options.batch_sessions;
+  batch =
+      std::clamp(batch, 1U, hip::recurrent::GdnBatchLanes(c.gdp.conv_kernel));
   if (!model->options.chunk_rows)
     model->options.chunk_rows = PassRows(*model);
+  batch = std::min(
+      batch, model->options.chunk_rows / (model->options.draft_tokens + 1));
   Check(hip::moe::PrepareRouterModule(), "router module");
   Check(hip::moe::PrepareHalfTiles(), "half-input tile module");
   Check(hip::recurrent::PrepareGdnModule(), "recurrent module");
@@ -465,6 +474,9 @@ std::uint32_t ContextOf(const DeviceModel& model) {
 }
 std::uint32_t ChunkRowsOf(const DeviceModel& model) {
   return model.options.chunk_rows;
+}
+std::uint32_t BatchSessionsOf(const DeviceModel& model) {
+  return model.options.batch_sessions;
 }
 std::uint32_t VerifyRowsOf(const DeviceModel& model) {
   return model.mtp ? model.options.draft_tokens + 1 : 0;
@@ -578,7 +590,24 @@ struct Session::Impl {
   // pass state
   std::uint32_t rows{}, start{};
   PassClass pass{};
-  bool records{};  ///< the pass records its recurrent updates (Verify)
+  /// The sessions of the pass and their rows (this session alone for its
+  /// own pass): rows [offset, offset + rows) are `owner`'s at positions from
+  /// `start`; `records` keeps their recurrent updates (Verify).
+  struct Lane {
+    Impl* owner;
+    std::uint32_t offset, rows, start;
+    bool sparse, records;
+  };
+  std::vector<Lane> lanes;
+  /// Sessions of a batched pass (LoadOptions::batch_sessions) and, per
+  /// recurrent block, its slice of batch_cap recurrent batch items (mapped
+  /// host table, device view batch_device).
+  std::uint32_t batch_cap{};
+  std::vector<std::uint32_t> recurrent_slot;
+  hip::recurrent::GdnBatchItem *batch_items{}, *batch_device{};
+  /// Recorded on this session's stream before a batched pass on another
+  /// session's stream writes its state.
+  hipEvent_t batch_ready{};
 
   // MTP bookkeeping (Session's comment): the last target pass's first
   // position, the rows it kept and their tokens; the MTP entries done; the
@@ -812,7 +841,7 @@ struct Session::Impl {
   struct GdpFrame {
     Impl& e;
     const ResidentBlock& r;
-    GdpState& s;
+    std::uint32_t block;
     void qkv() { e.Project(r.qkv, e.mixed, e.qkv, e.rows); }
     void gate() { e.Project(r.gate, e.mixed, e.z, e.rows); }
     bool alpha() {
@@ -828,14 +857,57 @@ struct Session::Impl {
           hip::recurrent::GateActivation::kSilu,
           hip::recurrent::GateOrder::kGateFirst, true, e.c.norm_eps);
       const auto channels = r.qkv.rows;
+      if (e.lanes.size() > 1)
+        return batch(heads);
+      auto& s = e.gdp[block];
+      const bool records = e.lanes.front().records;
       return hip::recurrent::GatedDeltaNet(
           e.qkv, channels, e.z, r.gate.rows, e.ab, r.conv.As<float>(),
           r.a.As<float>(), r.dt.As<float>(), r.head_norm.As<float>(), s.history,
           e.conv_scratch, e.qn, e.kn, e.raw, s.state, e.gdn_out, nullptr,
-          e.records ? s.records : hip::recurrent::RollbackRows{},
-          e.records ? s.conv_records : hip::recurrent::RollbackRows{}, e.rows,
+          records ? s.records : hip::recurrent::RollbackRows{},
+          records ? s.conv_records : hip::recurrent::RollbackRows{}, e.rows,
           g.heads, g.heads, heads, g.conv_kernel, e.pass.prefill, false, 1e-6F,
           e.stream);
+    }
+    /// Several sessions' rows: each lane's recurrence on its own state,
+    /// convolution history and records (GatedDeltaNetBatch).
+    bool batch(const hip::recurrent::GdnHeads& heads) {
+      const auto& g = e.c.gdp;
+      const std::size_t channels = r.qkv.rows, value = r.gate.rows,
+                        gates = std::size_t{g.heads} * (1 + g.householder),
+                        keys = std::size_t{g.heads} * g.qk_head_dim;
+      const auto slot = std::size_t{e.recurrent_slot[block]} * e.batch_cap;
+      auto* items = e.batch_items + slot;
+      std::uint32_t most = 0;
+      for (std::size_t i = 0; i < e.lanes.size(); ++i) {
+        const auto& l = e.lanes[i];
+        auto& s = l.owner->gdp[block];
+        const std::size_t o = l.offset;
+        items[i] = {e.qkv + o * channels,
+                    e.z + o * value,
+                    e.ab + o * gates,
+                    s.history,
+                    e.conv_scratch + o * channels,
+                    e.qn + o * keys,
+                    e.kn + o * keys * g.householder,
+                    e.raw + o * value,
+                    s.state,
+                    e.gdn_out + o * value,
+                    l.records ? s.records : hip::recurrent::RollbackRows{},
+                    l.records ? s.conv_records : hip::recurrent::RollbackRows{},
+                    l.rows};
+        most = std::max(most, l.rows);
+      }
+      const auto n = static_cast<std::uint32_t>(e.lanes.size());
+      const std::uint32_t active =
+          n == std::numeric_limits<std::uint32_t>::digits ? ~0U : (1U << n) - 1;
+      return hip::recurrent::GatedDeltaNetBatch(
+          e.batch_device + slot, n, most, active,
+          static_cast<std::uint32_t>(channels),
+          static_cast<std::uint32_t>(value), r.conv.As<float>(),
+          r.a.As<float>(), r.dt.As<float>(), r.head_norm.As<float>(), g.heads,
+          g.heads, heads, 1e-6F, e.stream);
     }
     void out() { e.Project(r.gdp_out, e.gdn_out, e.block_out, e.rows); }
   };
@@ -852,43 +924,59 @@ struct Session::Impl {
     }
   }
   bool Gdp(const ResidentBlock& r, std::uint32_t block) {
-    GdpFrame f{*this, r, gdp[block]};
+    GdpFrame f{*this, r, block};
     return core::plan::ExecutePlan(gdp_program[pass.prefill], &f);
   }
 
   // -------------------------------------------------------- attention
+  /// One session's rows of an attention pass: its cache rows and first
+  /// position (device), rows [offset, offset + rows) of the pass from
+  /// `start`, and whether its queries select (SparseSelection).
+  struct AttentionLane {
+    AttentionState* s;
+    const std::uint32_t* d_start;
+    std::uint32_t offset, rows, start;
+    bool sparse;
+  };
+  std::vector<AttentionLane> attention_lanes;
   struct AttentionFrame {
     Impl& e;
     const ResidentBlock& r;
-    AttentionState& s;
-    /// The pass's first cache row (device and host) and the indexer.
-    const std::uint32_t* d_start;
-    std::uint32_t start;
+    std::span<const AttentionLane> lanes;
     const Indexer& ix;
     std::uint32_t KvRow() const {
       return e.c.attention.kv_heads * e.c.attention.head_dim;
     }
-    __half* K() const { return s.kv; }
-    __half* V() const {
-      return s.kv + std::size_t{e.m.options.context} * KvRow();
+    std::uint32_t QueryRow() const {
+      return e.c.attention.heads * e.c.attention.head_dim;
+    }
+    __half* K(const AttentionLane& l) const { return l.s->kv; }
+    __half* V(const AttentionLane& l) const {
+      return l.s->kv + std::size_t{e.m.options.context} * KvRow();
     }
     void project_q() { e.Project(r.wq, e.mixed, e.q, e.rows); }
     void project_k() { e.Project(r.wk, e.mixed, e.k, e.rows); }
     void project_v() { e.Project(r.wv, e.mixed, e.v, e.rows); }
     void store_k() {
-      hip::kv::StoreKv(e.k, K(), e.rows, KvRow(), d_start, e.stream);
+      for (const auto& l : lanes)
+        hip::kv::StoreKv(e.k + std::size_t{l.offset} * KvRow(), K(l), l.rows,
+                         KvRow(), l.d_start, e.stream);
     }
     void store_v() {
-      hip::kv::StoreKv(e.v, V(), e.rows, KvRow(), d_start, e.stream);
+      for (const auto& l : lanes)
+        hip::kv::StoreKv(e.v + std::size_t{l.offset} * KvRow(), V(l), l.rows,
+                         KvRow(), l.d_start, e.stream);
     }
     void index_key() {
       e.ProjectWide(r.index_k, e.mixed, e.ik, e.rows, e.stream);
     }
     void store_index() {
-      hip::attention::PoolIndexerBlocks(
-          e.ik, r.index_k_norm.As<float>(), s.index, nullptr, d_start, e.rows,
-          e.rows, 1, ix.head_dim, 0, 0.F, ix.norm_eps, 0, e.stream, nullptr, {},
-          nullptr, r.index_k_bias.As<float>());
+      for (const auto& l : lanes)
+        hip::attention::PoolIndexerBlocks(
+            e.ik + std::size_t{l.offset} * ix.head_dim,
+            r.index_k_norm.As<float>(), l.s->index, nullptr, l.d_start, l.rows,
+            l.rows, 1, ix.head_dim, 0, 0.F, ix.norm_eps, 0, e.stream, nullptr,
+            {}, nullptr, r.index_k_bias.As<float>());
     }
     void index_norm() {
       hip::LaunchLayerNormRows(e.mixed, r.index_q_norm.As<float>(),
@@ -904,13 +992,18 @@ struct Session::Impl {
       // the load's selection rows.
       const auto launch =
           hip::attention::ResolveSelection(ix.heads, ix.head_dim);
-      for (std::uint32_t first = 0; first < e.rows; first += e.sel_rows) {
-        const auto n = std::min(e.sel_rows, e.rows - first);
-        launch.For(n)(e.iq + std::size_t{first} * ix.heads * ix.head_dim,
-                      s.index, e.mask + std::size_t{first} * e.mask_words,
-                      e.scores, n, d_start, first, ix.heads, ix.head_dim, 1,
-                      ix.top_k, e.mask_words, e.m.options.context, e.stream, 0,
-                      nullptr, e.iw + std::size_t{first} * ix.heads);
+      for (const auto& l : lanes) {
+        if (!l.sparse)
+          continue;
+        for (std::uint32_t first = 0; first < l.rows; first += e.sel_rows) {
+          const auto n = std::min(e.sel_rows, l.rows - first);
+          const std::size_t row = l.offset + first;
+          launch.For(n)(e.iq + row * ix.heads * ix.head_dim, l.s->index,
+                        e.mask + row * e.mask_words, e.scores, n, l.d_start,
+                        first, ix.heads, ix.head_dim, 1, ix.top_k, e.mask_words,
+                        e.m.options.context, e.stream, 0, nullptr,
+                        e.iw + row * ix.heads);
+        }
       }
     }
     // The family's tiled layout emits WMMA ops over four row ranges
@@ -924,8 +1017,9 @@ struct Session::Impl {
       const auto run = hip::attention::ResolveWmmaAttention(
           hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
           false, 0);
-      return run && run(e.q, nullptr, K(), V(), nullptr, 0, e.ctx, e.rows,
-                        start, a.heads, a.kv_heads, a.head_dim, 1, e.stream,
+      const auto& l = lanes.front();
+      return run && run(e.q, nullptr, K(l), V(l), nullptr, 0, e.ctx, e.rows,
+                        l.start, a.heads, a.kv_heads, a.head_dim, 1, e.stream,
                         false, nullptr, nullptr, 0);
     }
     // Sparse prompt chunks: the masked WMMA tile over the token selection.
@@ -936,23 +1030,30 @@ struct Session::Impl {
       const auto run = hip::attention::ResolveWmmaAttention(
           hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
           true, 0);
-      return run && run(e.q, nullptr, K(), V(), e.mask, e.mask_words, e.ctx,
-                        e.rows, start, a.heads, a.kv_heads, a.head_dim,
+      const auto& l = lanes.front();
+      return run && run(e.q, nullptr, K(l), V(l), e.mask, e.mask_words, e.ctx,
+                        e.rows, l.start, a.heads, a.kv_heads, a.head_dim,
                         hip::attention::kWmmaTokenRatio, e.stream, false,
                         nullptr, nullptr, 0);
     }
     void per_query() {
       const auto& a = e.c.attention;
-      hip::attention::Attention(e.q, K(), V(), e.pass.sparse ? e.mask : nullptr,
-                                e.pass.sparse ? e.mask_words : 0, e.ctx,
-                                nullptr, 1, e.rows, d_start, a.heads,
-                                a.kv_heads, a.head_dim, 1, e.stream);
+      for (const auto& l : lanes)
+        hip::attention::Attention(
+            e.q + std::size_t{l.offset} * QueryRow(), K(l), V(l),
+            l.sparse ? e.mask + std::size_t{l.offset} * e.mask_words : nullptr,
+            l.sparse ? e.mask_words : 0,
+            e.ctx + std::size_t{l.offset} * QueryRow(), nullptr, 1, l.rows,
+            l.d_start, a.heads, a.kv_heads, a.head_dim, 1, e.stream);
     }
     void output() { e.Project(r.wo, e.ctx, e.block_out, e.rows); }
   };
   bool Attend(const ResidentBlock& r, std::uint32_t block) {
-    AttentionFrame f{*this,   r,     attn[block],
-                     d_start, start, c.attention.indexer};
+    attention_lanes.clear();
+    for (const auto& l : lanes)
+      attention_lanes.push_back({&l.owner->attn[block], l.owner->d_start,
+                                 l.offset, l.rows, l.start, l.sparse});
+    AttentionFrame f{*this, r, attention_lanes, c.attention.indexer};
     return core::plan::ExecutePlan(attn_program[pass.prefill][pass.sparse], &f);
   }
 
@@ -1128,9 +1229,12 @@ struct Session::Impl {
     }
     void project() { e.Project(w.input, e.joined, e.mtp_x, e.rows); }
     void attention_norm() { Norm(e.mtp_x, w.attention_norm, e.mixed); }
+    /// The module's own cache: one lane of the pass's rows.
+    AttentionLane lane;
     AttentionFrame Attention() {
-      return {e,           w.block,         e.mtp_attn, e.d_mtp_start,
-              e.mtp_start, e.c.mtp->indexer};
+      lane = {&e.mtp_attn, e.d_mtp_start, 0,
+              e.rows,      e.mtp_start,   e.pass.sparse};
+      return {e, w.block, std::span(&lane, 1), e.c.mtp->indexer};
     }
     bool cache() {
       auto f = Attention();
@@ -1267,13 +1371,14 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
   rows_cap = m.options.chunk_rows;
   mtp = m.mtp.has_value();
   verify_cap = mtp ? m.options.draft_tokens + 1 : 0;
+  batch_cap = std::max(m.options.batch_sessions, 1U);
   sel_rows = SelectionRows(m.options);
   mask_words = MaskWords(m.options.context);
   if (measure)
     return;
   Check(hipStreamCreateWithFlags(&side_stream, hipStreamNonBlocking),
         "side stream");
-  for (auto* event : {&side_fork, &side_done})
+  for (auto* event : {&side_fork, &side_done, &batch_ready})
     Check(hipEventCreateWithFlags(event, hipEventDisableTiming), "side event");
   Build();
   Allocate();
@@ -1281,7 +1386,7 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
 }
 
 Session::Impl::~Impl() {
-  for (auto event : {side_fork, side_done})
+  for (auto event : {side_fork, side_done, batch_ready})
     if (event)
       (void)hipEventDestroy(event);
   if (side_stream)
@@ -1478,12 +1583,18 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   f(block_out, R * H);
   f(ffn_out, R * H);
   f(hidden, R * H);
+  // A batched pass (ForwardBatch) holds batch_cap sessions' rows. Every
+  // session sizes them, as any may lead a batch: at 262144 logits, 8
+  // verification rows and 4 sessions 32 MiB of logits a session (a shared
+  // batch scratch would save 96 MiB of the 4 sessions' several GB).
+  const std::size_t batch_rows =
+      std::size_t{batch_cap} * std::max(1U, verify_cap);
   f(logits,
-    std::max<std::size_t>(m.options.all_row_logits ? R : 1, verify_cap) *
+    std::max<std::size_t>(m.options.all_row_logits ? R : 1, batch_rows) *
         c.vocab);
   add(q8_rows, hip::ggml::PackedRowsBytes(R, max_k));
   // The side lane runs decode and verification rows only.
-  add(q8_side, hip::ggml::PackedRowsBytes(std::max(1U, verify_cap), max_k));
+  add(q8_side, hip::ggml::PackedRowsBytes(batch_rows, max_k));
   add(staged, std::max(hip::w8a8::Q8TiledBytes(R, max_k),
                        std::size_t{R} * max_k * sizeof(__half)));
   f(qkv, R * channels);
@@ -1547,6 +1658,23 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   auto* base = static_cast<std::byte*>(arena.data());
   for (const auto& s : slots)
     *s.out = base + s.offset;
+  // The recurrent batch table (GatedDeltaNetBatch reads it on the device):
+  // batch_cap items per recurrent block.
+  recurrent_slot.assign(c.blocks.size(), 0);
+  std::uint32_t slot = 0;
+  for (std::size_t b = 0; b < c.blocks.size(); ++b)
+    if (c.blocks[b].kind.mixer.recurrent)
+      recurrent_slot[b] = slot++;
+  if (batch_cap > 1) {
+    Check(host_tables.Allocate(&batch_items,
+                               std::size_t{slot} * batch_cap *
+                                   sizeof(hip::recurrent::GdnBatchItem),
+                               hipHostMallocMapped),
+          "recurrent batch table");
+    Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&batch_device),
+                                  batch_items, 0),
+          "recurrent batch device table");
+  }
   if (!verify_cap)
     return L.total;
   // Mapped pointer tables of the records (RollbackRows): per recurrent
@@ -1606,8 +1734,8 @@ void Session::Impl::Run(std::span<const std::int32_t> tokens,
   CatchUp(tokens.front());
   rows = static_cast<std::uint32_t>(tokens.size());
   start = position;
-  records = verify;
   pass = PassClassOf(rows, position + rows, c.attention.indexer.top_k, verify);
+  lanes = {{this, 0, rows, start, pass.sparse, verify}};
   Check(hipMemcpyAsync(d_tokens, tokens.data(), tokens.size_bytes(),
                        hipMemcpyHostToDevice, stream),
         "token upload");
@@ -1765,6 +1893,131 @@ void Session::Commit(std::uint32_t keep) {
     throw;
   }
   position_ += keep;
+}
+
+void Session::ForwardBatch(std::span<const BatchRows> lanes) {
+  if (lanes.empty())
+    throw std::invalid_argument("Mistral 5: an empty batch");
+  if (lanes.size() == 1) {
+    const auto& l = lanes.front();
+    if (l.verify)
+      l.session->Verify(l.tokens, l.logits);
+    else
+      l.session->Advance(l.tokens.front(), l.logits);
+    return;
+  }
+  auto& lead = *lanes.front().session;
+  const auto& model = *lead.model_;
+  auto& e = *lead.impl_;
+  const auto vocab = model.config.vocab;
+  if (lanes.size() > e.batch_cap)
+    throw std::invalid_argument(
+        "Mistral 5: a batch holds more sessions than the load's capacity");
+  std::uint32_t total = 0;
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const auto& l = lanes[i];
+    auto* s = l.session;
+    if (!s || s->model_.get() != &model)
+      throw std::invalid_argument(
+          "Mistral 5: a batch lane is not a session of this model");
+    for (std::size_t j = 0; j < i; ++j)
+      if (lanes[j].session == s)
+        throw std::invalid_argument("Mistral 5: a session twice in a batch");
+    const auto n = l.tokens.size();
+    if (l.verify ? n < 2 || n > s->impl_->verify_cap : n != 1)
+      throw std::invalid_argument(
+          "Mistral 5: a batch lane takes one decode row or a verification");
+    if (l.logits.size() != n * vocab)
+      throw std::invalid_argument(
+          "Mistral 5: a batch lane takes one row of logits per token");
+    if (s->impl_->verifying)
+      throw std::logic_error("Mistral 5: a verification awaits its commit");
+    if (std::size_t{s->position_} + n > model.options.context)
+      throw std::length_error("Mistral 5: the pass runs past the context");
+    for (const auto t : l.tokens)
+      if (t < 0 || static_cast<std::uint32_t>(t) >= vocab)
+        throw std::out_of_range("Mistral 5: token id outside the vocabulary");
+    total += static_cast<std::uint32_t>(n);
+  }
+  const auto fail = [&] {
+    for (const auto& l : lanes)
+      l.session->Fail();
+  };
+  // Read by the token upload until the stream syncs, also on failure.
+  std::vector<std::int32_t> tokens;
+  tokens.reserve(total);
+  try {
+    // Each session's owed MTP entries end with its first token (Run).
+    for (const auto& l : lanes)
+      l.session->impl_->CatchUp(l.tokens.front());
+    e.lanes.clear();
+    bool sparse = false;
+    for (const auto& l : lanes) {
+      auto& o = *l.session->impl_;
+      const auto n = static_cast<std::uint32_t>(l.tokens.size());
+      o.start = l.session->position_;
+      const auto own = PassClassOf(n, o.start + n,
+                                   model.config.attention.indexer.top_k, true);
+      e.lanes.push_back({&o, static_cast<std::uint32_t>(tokens.size()), n,
+                         o.start, own.sparse, l.verify});
+      sparse = sparse || own.sparse;
+      tokens.insert(tokens.end(), l.tokens.begin(), l.tokens.end());
+      // The pass runs on the lead's stream and writes every lane's state:
+      // it waits for work still queued on the lane's own stream.
+      if (&o != &e) {
+        Check(hipEventRecord(o.batch_ready, o.stream), "batch event");
+        Check(hipStreamWaitEvent(e.stream, o.batch_ready, 0), "batch wait");
+      }
+      Check(hipMemcpyAsync(o.d_start, &o.start, sizeof(o.start),
+                           hipMemcpyHostToDevice, e.stream),
+            "position upload");
+    }
+    e.rows = total;
+    e.pass = {.prefill = false, .sparse = sparse};
+    Check(hipMemcpyAsync(e.d_tokens, tokens.data(),
+                         tokens.size() * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, e.stream),
+          "token upload");
+    const PassOutput out{.all_rows = true,
+                         .logits = lanes.front().logits.data()};
+    Session::Impl::Trunk t{e, &out, tokens};
+    Require(core::plan::ExecutePlan(
+                e.forward[0], &t, [&e] { return e.ForkSide(); },
+                [&e] { return e.JoinSide(); }),
+            "batched forward pass");
+    Check(hipGetLastError(), "batched forward launch");
+    const std::size_t hidden = model.config.hidden;
+    for (const auto& lane : e.lanes) {
+      const auto& l = lanes[&lane - e.lanes.data()];
+      Check(hipMemcpyAsync(
+                l.logits.data(), e.logits + std::size_t{lane.offset} * vocab,
+                l.logits.size_bytes(), hipMemcpyDeviceToHost, e.stream),
+            "logits download");
+      // MTP drafts read each session's hidden rows from its own scratch.
+      if (e.mtp && lane.owner != &e)
+        Check(hipMemcpyAsync(lane.owner->hidden,
+                             e.hidden + std::size_t{lane.offset} * hidden,
+                             std::size_t{lane.rows} * hidden * sizeof(float),
+                             hipMemcpyDeviceToDevice, e.stream),
+              "hidden rows");
+    }
+    Check(hipStreamSynchronize(e.stream), "batched forward pass");
+  } catch (...) {
+    e.lanes.clear();
+    fail();
+    throw;
+  }
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const auto& l = lanes[i];
+    auto& o = *l.session->impl_;
+    o.last_start = l.session->position_;
+    o.last_rows = static_cast<std::uint32_t>(l.tokens.size());
+    o.last_tokens.assign(l.tokens.begin(), l.tokens.end());
+    o.verifying = l.verify ? o.last_rows : 0;
+    if (!l.verify)
+      l.session->position_ += o.last_rows;
+  }
+  e.lanes.clear();
 }
 
 void Session::MtpRewind(std::uint32_t position) {

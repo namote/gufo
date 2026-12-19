@@ -30,6 +30,74 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 MTP chain rule from cycle costs; batched cross-session decode (2026-12-19)
+
+Pinned rocm 10.1 container, preflight before each part; production build
+compared against: 0900ad1c1 (`gufo_b0`). Scripts and raw results in
+`build/m5/mtpcost/` (`combined.sh`, `out/p2`, `out/p3`, client `c/conc5.py`).
+Single-session numbers: 7-prompt set, decode tok/s per prompt (acceptance).
+
+- **Chain rule from the model's cycle costs (kept for Mistral 5).** The
+  draft confidence of the Mistral 5 head is overconfident (fixed-7 log:
+  confidence 0.5-0.6 accepted 0.36, 0.7-0.8 0.48, 0.95-0.99 0.79, >= 0.99
+  0.96), and ChainHistory's AR backoff, set off by a noisy depth-0 average,
+  cost prompt 3 about 64 tokens. New shared `WidthPolicy::CostConfidence`:
+  keep a draft while it does not lower expected tokens per ms under the
+  model's cycle costs, draft another while one more of the same calibrated
+  acceptance would raise it; `ConfidenceCalibration` (12 log-odds bins,
+  prior 2 drafts, aging 1/4096, kept per loaded model across requests,
+  TEMPORARY(unmeasured) constants). No per-model thresholds. Offline replay
+  of the fixed-7 log (sum over 7 prompts): fixed 2 388.6, fixed 3 389.9,
+  threshold rule + backoff 404.5, cost rule 412.5. Live, greedy, all runs
+  equal to AR:
+
+  | run | p1 | p2 | p3 | p4 | p5 | p6 | p7 | sum |
+  |---|---|---|---|---|---|---|---|---|
+  | base adaptive 7 | 67.7 | 54.3 | 44.7 | 52.9 | 69.6 | 44.7 | 48.7 | 382.6 |
+  | base repeat | 68.0 | 54.3 | 44.7 | 52.9 | 69.3 | 44.6 | 48.5 | 382.3 |
+  | cand adaptive 7 | 65.9 | 55.1 | 49.2 | 53.3 | 71.1 | 44.2 | 47.6 | 386.4 |
+  | cand repeat | 66.0 | 55.1 | 49.3 | 53.5 | 67.4 | 47.2 | 47.9 | 386.4 |
+  | cand fixed 1 | 53.6 | 50.8 | 46.3 | 49.3 | 55.8 | 45.5 | 46.5 | 347.8 |
+  | cand fixed 2 | 62.4 | 50.6 | 47.8 | 52.2 | 64.9 | 45.9 | 47.9 | 371.7 |
+  | cand fixed 3 | 65.6 | 50.6 | 45.1 | 51.2 | 75.3 | 43.6 | 46.4 | 377.8 |
+  | AR | 35.1 | 35.2 | 35.2 | 35.2 | 34.8 | 33.9 | 32.9 | |
+
+  Net +1.0 % summed (382.5 -> 386.4), prompt 3 +10 %. Accepted losses:
+  p1 -2.7 % against base; p5 stays below fixed 3 (69.6/71.1/67.4 against
+  75.3, as on base) and p6/p7 within 3 % of the best fixed width.
+- **Cost rule for Qwen q4 (rejected, Qwen keeps its threshold rule).**
+  Same rule on Qwen4 Flash-Next q4 MTP, adaptive 7, greedy equal to AR:
+  sums 737.9/731.9 base, 732.6/740.2 cand (+0.2 %, noise), p2 -5 %, p5
+  +8 %. Not a gain; Qwen's verifier also needs at least one draft
+  (`Readback`: a dropped first draft failed requests with "invalid greedy
+  MTP verification request" until kept). Qwen code unchanged;
+  `WidthPolicy::Thresholds` stays for it. Final build, Qwen q4 adaptive 7:
+  126.1/100.4/85.9/155.0/109.3/76.1/80.6 (sum 733.4, base 737.9/731.9),
+  equal to AR.
+- **Batched cross-session decode for Mistral 5 (kept).** One target pass
+  over N sessions' rows (`Session::ForwardBatch`): recurrent state, conv
+  history and KV/indexer per session (`GatedDeltaNetBatch` items,
+  attention lanes), routed experts over the union of rows; MTP cycles of
+  all sessions in one verify pass (`RunMtpCycles`). `-j 4`, 256 tokens a
+  request, aggregate tok/s, every answer equal to its single-session
+  answer (ALL_EQUAL on all runs):
+
+  | run | solo p0-3 | c2 [0,1] | c2b [2,3] | c4 | c4 mix (+13k ctx) | c4 again |
+  |---|---|---|---|---|---|---|
+  | base AR (serial) | 36.2 | 35.7 | 36.0 | 36.2 | 32.7 | 35.9 |
+  | cand AR | 36.2 | 60.7 | 61.3 | 97.6 | 67.2 | 94.0 |
+  | base MTP adaptive (serial) | 45-77 | 47.7 | 57.3 | 52.9 | 42.7 | 52.3 |
+  | cand MTP adaptive | 46-79 | 65.6 | 63.9 | 99.3 | 73.4 | 95.1 |
+  | cand MTP fixed 1 | | 70.0 | 74.6 | 101.0 | 72.3 | 99.1 |
+  | cand MTP fixed 2 | | 65.7 | 75.7 | 94.9 | 69.5 | 96.9 |
+  | cand MTP fixed 3 | | 59.7 | 70.5 | 85.1 | 63.7 | 86.7 |
+
+  AR 1.7x at 2 sessions, 2.7x at 4; MTP 1.1-1.4x at 2, 1.9x at 4; single
+  session unchanged (AR 36.2 both). Open: adaptive at 2 sessions is 6-15 %
+  below fixed 1/2, the cohort cost rows still hold C1 prices
+  (TEMPORARY(unmeasured)); the batched GDN path takes 4-tap convolutions
+  only (`GdnBatchLanes`), a load clamps the sessions to it.
+
 ## W8A8 prefill GEMM against the Q8_0 x F16 tiles (2026-12-19)
 
 Base 8ee17cc86, candidate = 290f65035 (GDN spill fix below, kernel -1.5 %

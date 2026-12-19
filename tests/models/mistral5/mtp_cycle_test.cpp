@@ -183,7 +183,8 @@ Run Cycles(const std::vector<std::int32_t>& prompt,
   target.tokens = prompt;
   target.verify = drafts + 1;
   target.miss = miss;
-  m5::MtpChainState chain(drafts, mode);
+  m5::MtpMeasures measures;
+  m5::MtpChainState chain(drafts, mode, measures);
   sampling::SamplerState sampler(c);
   std::vector<float> frontier(kVocab);
   Logits(prompt, frontier);
@@ -246,6 +247,121 @@ void GreedyEqualsAutoregressive() {
           "the cycles drafted and verified and kept drafts");
 }
 
+/// Several requests' cycles with their target rows in one pass
+/// (RunMtpCycles): each request's tokens equal its own autoregressive run.
+void BatchedCyclesEqualAutoregressive() {
+  const std::vector<std::vector<std::int32_t>> prompts{
+      {1, 4, 9, 16}, {2, 3, 5}, {7, 7, 1, 8, 2}};
+  constexpr std::size_t kCount = 48;
+  m5::MtpMeasures measures;
+  std::vector<Target> targets(prompts.size());
+  std::vector<m5::MtpChainState> chains;
+  std::vector<sampling::SamplerState> samplers;
+  std::vector<std::vector<float>> frontiers;
+  std::vector<std::vector<std::int32_t>> got(prompts.size());
+  for (std::size_t i = 0; i < prompts.size(); ++i) {
+    targets[i].tokens = prompts[i];
+    targets[i].verify = 4;
+    targets[i].miss = 2 + static_cast<std::uint32_t>(i);
+    chains.emplace_back(3, spec::WidthMode::kAdaptive, measures);
+    samplers.emplace_back(Greedy(1.0F));
+    frontiers.emplace_back(kVocab);
+    Logits(prompts[i], frontiers.back());
+  }
+  std::size_t passes = 0;
+  for (bool open = true; open;) {
+    using Task = m5::MtpCycleTask<Target>;
+    std::vector<Task> tasks;
+    std::vector<std::size_t> of;
+    std::vector<sampling::SamplerState> working;
+    working.reserve(prompts.size());
+    for (std::size_t i = 0; i < prompts.size(); ++i)
+      if (got[i].size() < kCount) {
+        working.push_back(samplers[i]);
+        tasks.push_back({&targets[i],
+                         &chains[i],
+                         &frontiers[i],
+                         &working.back(),
+                         {.max_tokens = kCount - got[i].size(), .eos = -1},
+                         {},
+                         {}});
+        of.push_back(i);
+      }
+    m5::RunMtpCycles<Target>(
+        std::span<Task>(tasks),
+        [&](std::span<const m5::MtpPassRows<Target>> rows) {
+          Require(rows.size() == tasks.size(), "every task in one pass");
+          ++passes;
+          for (const auto& r : rows)
+            if (r.verify)
+              r.target->Verify(r.tokens, r.logits);
+            else
+              r.target->Advance(r.tokens.front(), r.logits);
+        });
+    for (std::size_t t = 0; t < tasks.size(); ++t) {
+      const auto i = of[t];
+      Require(!tasks[t].failure, "a batched cycle failed");
+      samplers[i].CopyDrawStateFrom(working[t]);
+      for (const auto token : tasks[t].result.tokens) {
+        samplers[i].Accept(static_cast<sampling::TokenId>(token));
+        got[i].push_back(token);
+      }
+    }
+    open = std::any_of(got.begin(), got.end(),
+                       [&](const auto& g) { return g.size() < kCount; });
+  }
+  for (std::size_t i = 0; i < prompts.size(); ++i) {
+    bool stopped = false;
+    Require(got[i] ==
+                Autoregressive(prompts[i], Greedy(1.0F), kCount, -1, &stopped),
+            "a batched request's greedy output equals its autoregressive "
+            "decoding");
+  }
+  Require(passes > 0 && passes < kCount, "the requests shared passes");
+}
+
+/// The cost-derived chain rule (WidthPolicy::CostConfidence) over cycle
+/// costs of 30 ms plus 5 ms a draft, with a fresh calibration (which reads
+/// the confidence as given) and after observed rejections.
+void CostRuleKeepsPayingDrafts() {
+  m5::MtpCycleCosts::Prices prices{};
+  for (std::size_t i = 0; i < prices.size(); ++i)
+    prices[i] = 30.0F + 5.0F * static_cast<float>(i);
+  spec::WidthPolicy::ConfidenceCalibration calibration;
+  const auto run = [&](std::initializer_list<double> probabilities) {
+    m5::MtpConfidenceRule rule{&prices, &calibration};
+    std::uint32_t kept = 0, depth = 0;
+    for (const double p : probabilities) {
+      const auto step = rule.Step(depth++, p);
+      if (!step.keep)
+        break;
+      ++kept;
+      if (!step.more)
+        break;
+    }
+    return kept;
+  };
+  // A first draft pays at an acceptance of 5 / 30.
+  Require(run({0.1}) == 0 && run({0.2}) == 1,
+          "a first draft is kept when it pays for its row");
+  // 0.9 then 0.5: reach 0.45 keeps the second draft; a third of the same
+  // acceptance would lower the rate.
+  Require(run({0.9, 0.5, 0.9}) == 2,
+          "reach 0.45 keeps the second draft and stops drafting");
+  Require(run({0.9, 0.1, 0.9}) == 1, "reach 0.09 drops the second draft");
+  Require(run({0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99}) == 7,
+          "near-certain drafts fill the chain");
+  Require(run({-1.0, 1.0}) == 0, "an unscored first draft is not verified");
+  for (int i = 0; i < 20; ++i)
+    calibration.Observe(0.9, false);
+  Require(calibration.Acceptance(0.9) < 0.1 &&
+              calibration.Acceptance(0.3) == 0.3 && run({0.9}) == 0 &&
+              run({0.3}) == 1,
+          "observed rejections calibrate the confidence of their bin");
+  Require(calibration.Acceptance(-1.0) == 0.0,
+          "an unscored draft has no acceptance");
+}
+
 void StopMatchesAutoregressive() {
   const std::vector<std::int32_t> prompt{2, 3};
   // A stop token the greedy chain reaches: the autoregressive run's tenth.
@@ -268,7 +384,8 @@ void DraftFailureRestores() {
   target.verify = 4;
   target.mtp = 2;
   target.fail_draft = true;
-  m5::MtpChainState chain(3, spec::WidthMode::kFixed);
+  m5::MtpMeasures measures;
+  m5::MtpChainState chain(3, spec::WidthMode::kFixed, measures);
   auto c = Greedy(1.0F);
   c.temperature = 0.8F;
   c.seed = 42;
@@ -302,7 +419,8 @@ void CommitFailureResets() {
   target.tokens = {5, 6, 7};
   target.verify = 4;
   target.fail_commit = true;
-  m5::MtpChainState chain(3, spec::WidthMode::kFixed);
+  m5::MtpMeasures measures;
+  m5::MtpChainState chain(3, spec::WidthMode::kFixed, measures);
   sampling::SamplerState sampler(Greedy(1.0F));
   std::vector<float> frontier(kVocab);
   Logits(target.tokens, frontier);
@@ -347,6 +465,8 @@ int main() {
   try {
     GreedyEqualsAutoregressive();
     StopMatchesAutoregressive();
+    BatchedCyclesEqualAutoregressive();
+    CostRuleKeepsPayingDrafts();
     DraftFailureRestores();
     CommitFailureResets();
     SampledCommitsVerifiedRows();

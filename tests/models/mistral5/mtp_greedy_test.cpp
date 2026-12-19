@@ -81,7 +81,8 @@ bool Cycles(const std::shared_ptr<const rt::DeviceModel>& model,
     session.Forward(std::span(prompt).subspan(first, n),
                     {.logits = frontier.data()});
   }
-  m5::MtpChainState chain(drafts, mode);
+  m5::MtpMeasures measures;
+  m5::MtpChainState chain(drafts, mode, measures);
   sampling::SamplerState sampler;
   std::vector<std::int32_t> got;
   std::size_t drafted = 0, accepted = 0;

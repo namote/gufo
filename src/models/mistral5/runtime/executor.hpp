@@ -63,6 +63,11 @@ struct LoadOptions {
   /// HeadPriorRows, gathered at load); zero or at least the vocabulary
   /// scores the whole head. Verification always scores the whole head.
   std::uint32_t draft_vocab{kDraftVocabRows};
+  /// Sessions whose decode or verification rows one pass may hold
+  /// (Session::ForwardBatch): sizes the side lane's packed rows, the logits
+  /// rows and the recurrent batch table of every session. One runs every
+  /// pass on its own session.
+  std::uint32_t batch_sessions{1};
   /// Which nibble of a stored MXFP4 byte holds the even element.
   quant::Mxfp4Nibbles nibbles{quant::Mxfp4Nibbles::kLowEven};
   /// Host threads encoding weights at load; zero uses the hardware's.
@@ -84,6 +89,8 @@ std::uint32_t ContextOf(const DeviceModel& model);
 std::uint32_t ChunkRowsOf(const DeviceModel& model);
 /// Rows of one MTP verification (1 + draft tokens); zero without MTP.
 std::uint32_t VerifyRowsOf(const DeviceModel& model);
+/// Sessions one batched pass may hold (LoadOptions::batch_sessions).
+std::uint32_t BatchSessionsOf(const DeviceModel& model);
 quant::Mxfp4Nibbles NibblesOf(const DeviceModel& model);
 
 /// What one pass returns: F32 logits ([rows][vocab]) of every row or of the
@@ -147,6 +154,23 @@ public:
   void Verify(std::span<const std::int32_t> tokens, std::span<float> rows);
   /// Keeps the first `keep` (1..rows) verified tokens and advances past them.
   void Commit(std::uint32_t keep);
+
+  /// One session's rows in a batched pass: a decode row (Advance), or with
+  /// `verify` a verification's anchor and drafts (Verify, then Commit).
+  /// `logits` receives one row per token.
+  struct BatchRows {
+    Session* session{};
+    std::span<const std::int32_t> tokens;
+    std::span<float> logits;
+    bool verify{};
+  };
+  /// Runs the rows of up to batch_sessions distinct sessions of one model in
+  /// one pass: the projections, experts and head over every row, each
+  /// session's recurrent state, convolution history, attention and indexer
+  /// rows its own. Each session ends as its own Advance or Verify would
+  /// leave it. Throws as those do before running anything; a failed pass
+  /// resets every session of the batch.
+  static void ForwardBatch(std::span<const BatchRows> lanes);
   /// MTP entries done (the draft module's cache frontier) and a rewind to
   /// an earlier one whose target hidden row the session still holds.
   [[nodiscard]] std::uint32_t mtp_position() const noexcept;

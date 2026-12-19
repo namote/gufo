@@ -337,6 +337,13 @@ struct GdnBatchItem {
   std::uint32_t n_tokens;
 };
 
+/// Sequences one GatedDeltaNetBatch launch takes (one bit of its active
+/// mask each) for a convolution of `conv_taps` taps: its four-tap kernel
+/// only, so one (no batch) for any other width.
+constexpr std::uint32_t GdnBatchLanes(std::uint32_t conv_taps) noexcept {
+  return conv_taps == kSsmConvTaps ? 32U : 1U;
+}
+
 /// Runs independent sequences selected by the active bit mask. Each sequence
 /// supplies its own token count, rollback rows and four-tap history. `items` is
 /// device-accessible; inactive requests are untouched. The caller zeros their

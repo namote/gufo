@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -53,8 +54,10 @@ namespace spec = core::speculative;
 // vocabulary", 2026-12-19). Each draft adds ~4.5-5 ms: one MTP pass with
 // the 32768-row draft head and one verification row (mostly its routed
 // experts). Rows at 4096 were measured near 3.4k positions, at 32768
-// extrapolated from 3.4k and 25k. The sessions run their cycles one at a
-// time, so every cohort prices as C1.
+// extrapolated from 3.4k and 25k. Concurrent sessions share one target
+// pass (RunMtpCycles); the cohort rows still hold the C1 prices
+// (TEMPORARY(unmeasured)) and the served cells replace them as cycles are
+// measured (CycleCosts).
 inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     {
         {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
@@ -92,20 +95,25 @@ using MtpLengthController =
     spec::WidthPolicy::ChainHistory<spec::MtpCostTable, kMtpCostDepths>;
 using MtpCycleCosts =
     spec::WidthPolicy::CycleCosts<spec::MtpCostTable, kMtpCostDepths>;
-/// TEMPORARY(unmeasured): the confidence thresholds Flash-Next measured for
-/// its MTP chain (qwen4exp MtpConfidenceRule); this model's are not
-/// calibrated yet.
 using MtpConfidenceRule =
-    spec::WidthPolicy::Confidence<spec::WidthPolicy::Thresholds{3, 0.3, 0.6,
-                                                                0.4, 0.9}>;
+    spec::WidthPolicy::CostConfidence<MtpCycleCosts::Prices>;
+
+/// What a loaded model learns from its cycles, kept across requests: the
+/// cycle costs measured on this server and the calibration of the draft
+/// head's confidence.
+struct MtpMeasures {
+  MtpCycleCosts costs{kMtpCosts};
+  spec::WidthPolicy::ConfidenceCalibration calibration;
+};
 
 /// A request's MTP state between cycles: the chain-length history (reset per
-/// request) and the cycle costs measured on its session.
+/// request) and the model's measures it prices and calibrates by.
 struct MtpChainState {
-  MtpChainState(std::uint32_t limit, spec::WidthMode mode)
-      : history(kMtpCosts, limit, 1, mode), costs(kMtpCosts), mode(mode) {}
+  MtpChainState(std::uint32_t limit, spec::WidthMode mode,
+                MtpMeasures& measures)
+      : history(kMtpCosts, limit, 1, mode), measures(&measures), mode(mode) {}
   MtpLengthController history;
-  MtpCycleCosts costs;
+  MtpMeasures* measures;
   spec::WidthMode mode;
 };
 
@@ -172,6 +180,11 @@ struct MtpLane {
   std::int32_t draft{};
   std::vector<spec::MtpProposal> proposals;
   MtpLengthController::Pricing pricing;
+  /// The confidence of each draft in the chain (DraftConfidence).
+  std::vector<double> confidence;
+  /// The confidence rule dropped a computed draft: the cycle paid a draft
+  /// pass its width does not price, so it measures no cost.
+  bool dropped{};
 };
 
 template<class Target>
@@ -181,6 +194,8 @@ struct MtpCycleRequest {
   sampling::SamplerState* sampler;
   const std::vector<float>* frontier;
   MtpCycleOptions options;
+  /// Requests whose cycles share this one's target pass.
+  std::uint32_t occupancy{1};
 };
 
 /// The model's work behind the shared MtpDraftProvider.
@@ -217,13 +232,15 @@ public:
         1, std::min<std::size_t>(
                {r.options.max_tokens, target.room(), target.verify_rows()}));
     const bool sampled = sampler.config().uses_random_sampling();
-    lane.pricing = spec::MtpCyclePricing(sampled, sampler.config().seed >= 0,
-                                         false, 1U, r.chain->costs);
-    const bool confidence =
-        r.chain->mode == spec::WidthMode::kAdaptive &&
-        spec::WidthPolicy::SerialCycle{
-            .sampled = sampled, .explored = history.State().explored_depth != 0}
-            .ConfidenceApplies();
+    lane.pricing =
+        spec::MtpCyclePricing(sampled, sampler.config().seed >= 0, false,
+                              r.occupancy, r.chain->measures->costs);
+    const bool confidence = r.chain->mode == spec::WidthMode::kAdaptive &&
+                            spec::WidthPolicy::SerialCycle{
+                                .sampled = sampled,
+                                .occupancy = r.occupancy,
+                                .explored = history.State().explored_depth != 0}
+                                .ConfidenceApplies();
     const auto width =
         history.VerificationRows(static_cast<unsigned>(cap), true, std::nullopt,
                                  confidence, target.position(), lane.pricing);
@@ -251,14 +268,24 @@ public:
     lane.head_ids = target.draft_ids();
     target.Draft(anchor, lane.head);
     Head(lane);
-    MtpConfidenceRule rule;
+    const auto prices = history.Prices(target.position(), lane.pricing);
+    MtpConfidenceRule rule{&prices, &r.chain->measures->calibration};
     (void)spec::ProposeMtpChain(
         lane,
-        [&]() -> MtpConfidenceRule::Decision {
-          if (!confidence)
-            return {true, true};
-          return rule.Step(static_cast<unsigned>(lane.chain.size() - 1),
-                           spec::DraftConfidence(lane.candidates, lane.draft));
+        [&]() -> spec::WidthPolicy::ChainStep {
+          // Every draft's confidence calibrates the rule, applied or not.
+          const auto p =
+              lane.sampled ? -1.0
+                           : spec::DraftConfidence(lane.candidates, lane.draft);
+          const auto step =
+              confidence
+                  ? rule.Step(static_cast<unsigned>(lane.chain.size() - 1), p)
+                  : spec::WidthPolicy::ChainStep{true, true};
+          if (step.keep)
+            lane.confidence.push_back(p);
+          else
+            lane.dropped = true;
+          return step;
         },
         [&] { Append(lane); }, [&] { return Stop(r, lane.chain.back()); },
         [] { return false; },
@@ -302,61 +329,112 @@ private:
   MtpLane* lane_;
 };
 
-/// Runs one cycle on `target` from `frontier` (the logits of the target's
-/// last committed row), which it replaces. `sampler` is the request's
-/// working sampler: it accepts the committed tokens and keeps the draws
-/// (a rejected sampled draft's residual as a deferred sample). A failure
-/// before the target pass restores the request's draws, width history and
-/// MTP frontier and rethrows; a failure in or after it leaves the target to
-/// its own recovery.
+/// One request's cycle in RunMtpCycles: its target, width history,
+/// frontier logits (replaced) and working sampler, and its outcome.
 template<class Target>
-MtpCycleResult RunMtpCycle(Target& target, MtpChainState& chain,
-                           std::vector<float>& frontier,
-                           sampling::SamplerState& sampler,
-                           const MtpCycleOptions& options) {
+struct MtpCycleTask {
+  Target* target;
+  MtpChainState* chain;
+  std::vector<float>* frontier;
+  sampling::SamplerState* sampler;
+  MtpCycleOptions options;
+  MtpCycleResult result;
+  std::exception_ptr failure;
+};
+
+/// One request's rows of a cycle's target pass: a decode row (Advance) or,
+/// with `verify`, the anchor and drafts (Verify, then Commit); `logits`
+/// receives one row per token.
+template<class Target>
+struct MtpPassRows {
+  Target* target;
+  std::span<const std::int32_t> tokens;
+  std::span<float> logits;
+  bool verify;
+};
+
+/// Runs one cycle for each task, every request's target rows in one pass:
+/// `pass(std::span<const MtpPassRows<Target>>)` runs them (several
+/// requests' rows in one batched pass, or each on its own target). Each
+/// task proposes from its frontier (the logits of its target's last
+/// committed row), which the cycle replaces; its sampler is the request's
+/// working sampler: it accepts the committed tokens and keeps the draws (a
+/// rejected sampled draft's residual as a deferred sample). A task that
+/// fails before the pass restores its draws, width history and MTP
+/// frontier; a failed pass fails every task in it, whose targets recover on
+/// their own; a failure after it resets that task's target. Failures go to
+/// the task's `failure`.
+template<class Target, class Pass>
+void RunMtpCycles(std::span<MtpCycleTask<Target>> tasks, Pass&& pass) {
   using Loop = spec::VerificationLoop;
   using Work = MtpCycleWork<Target>;
   const auto started = std::chrono::steady_clock::now();
-  const auto context = target.position();
-  const MtpCycleRequest<Target> request{&target, &chain, &sampler, &frontier,
-                                        options};
-  MtpLane lane;
-  spec::MtpDraftProvider<MtpCycleRequest<Target>, MtpLane, Work> provider(lane);
-  const auto vocab = target.vocab();
-  const auto logprobs = sampler.config().logprobs;
-  const auto is_stop = [&](std::int32_t token) {
-    return Work::Stop(request, token);
-  };
-  MtpCycleResult result;
-  bool touched = false;
-  std::vector<float> rows;
-  const auto verify = [&](MtpLane& l) {
-    const auto anchor = l.chain.front();
+  const auto occupancy = static_cast<std::uint32_t>(tasks.size());
+  std::vector<MtpLane> lanes(tasks.size());
+  std::vector<MtpCycleRequest<Target>> requests;
+  requests.reserve(tasks.size());
+  std::vector<std::uint32_t> contexts;
+  for (auto& t : tasks) {
+    requests.push_back(
+        {t.target, t.chain, t.sampler, t.frontier, t.options, occupancy});
+    contexts.push_back(t.target->position());
+  }
+  // Proposals: each request drafts its chain on its own target.
+  for (std::size_t i = 0; i < tasks.size(); ++i) {
+    spec::MtpDraftProvider<MtpCycleRequest<Target>, MtpLane, Work> provider(
+        lanes[i]);
+    const auto boundary = provider.Snapshot(requests[i]);
+    try {
+      (void)provider.ProposeForRequest(requests[i]);
+    } catch (...) {
+      provider.RestoreSnapshot(requests[i], boundary);
+      tasks[i].failure = std::current_exception();
+    }
+  }
+  // The target pass over every proposing request's rows.
+  std::vector<std::vector<float>> rows(tasks.size());
+  std::vector<MtpPassRows<Target>> run;
+  std::vector<std::size_t> in_pass;
+  for (std::size_t i = 0; i < tasks.size(); ++i) {
+    auto& l = lanes[i];
+    if (tasks[i].failure)
+      continue;
     if (l.stop) {
-      result.stop = true;
-      result.terminal_logprobs = std::move(l.anchor_logprobs);
-      return true;
+      tasks[i].result.stop = true;
+      tasks[i].result.terminal_logprobs = std::move(l.anchor_logprobs);
+      continue;
     }
-    touched = true;
-    const auto k = l.chain.size();
-    const auto position = target.position();
-    if (k == 1) {
-      target.Advance(anchor, frontier);
-      result.tokens = {anchor};
-      result.logprobs.push_back(std::move(l.anchor_logprobs));
-      // A chain the confidence rule cut back to its anchor was still a
-      // speculative cycle.
-      if (l.draft_sampler)
-        chain.history.Observe(0, 0, position, l.pricing);
-      else
-        chain.history.ObserveArToken();
-      return true;
+    rows[i].resize(l.chain.size() * std::size_t{tasks[i].target->vocab()});
+    run.push_back({tasks[i].target, l.chain, rows[i], l.chain.size() > 1});
+    in_pass.push_back(i);
+  }
+  bool passed = false;
+  if (!run.empty()) {
+    try {
+      pass(std::span<const MtpPassRows<Target>>(run));
+      passed = true;
+    } catch (...) {
+      for (const auto i : in_pass)
+        tasks[i].failure = std::current_exception();
     }
-    rows.resize(k * vocab);
-    target.Verify(l.chain, rows);
-    const auto row = [&](std::size_t i) {
-      return std::span<const float>(rows).subspan(i * vocab, vocab);
+  }
+  std::vector<spec::MtpCycleLane> samples;
+  for (const auto i : passed ? in_pass : std::vector<std::size_t>{}) {
+    auto& task = tasks[i];
+    auto& l = lanes[i];
+    auto& target = *task.target;
+    auto& chain = *task.chain;
+    auto& sampler = *task.sampler;
+    auto& result = task.result;
+    auto& frontier = *task.frontier;
+    const auto vocab = target.vocab();
+    const auto logprobs = sampler.config().logprobs;
+    const auto is_stop = [&](std::int32_t token) {
+      return Work::Stop(requests[i], token);
     };
+    const auto anchor = l.chain.front();
+    const auto k = l.chain.size();
+    const auto position = contexts[i];
     // A failure between the pass and its commit leaves recorded state the
     // session cannot keep: it starts over.
     struct Abandon {
@@ -372,66 +450,121 @@ MtpCycleResult RunMtpCycle(Target& target, MtpChainState& chain,
           }
       }
     } abandon{&target};
-    sampler.Accept(static_cast<sampling::TokenId>(anchor));
-    const auto prefix = Loop::ResolvePrepared(
-        std::span<const std::int32_t>(l.chain).subspan(1),
-        [&](std::size_t i, std::int32_t draft) -> Loop::TargetRow {
-          if (l.sampled) {
-            const auto v =
-                spec::VerifyMtpProposal(row(i), l.proposals[i], sampler);
-            const auto token = static_cast<std::int32_t>(v.token);
-            return {v.token, is_stop(token) ? Loop::RowKind::kStop
-                             : v.accepted   ? Loop::RowKind::kTarget
-                                            : Loop::RowKind::kResidual};
-          }
-          return spec::SelectDeferredTarget(
-              row(i), static_cast<sampling::TokenId>(draft), sampler, is_stop);
-        },
-        [&](std::size_t, std::int32_t token) {
-          sampler.Accept(static_cast<sampling::TokenId>(token));
-        });
-    const auto keep = static_cast<std::uint32_t>(prefix.CommittedInputs());
-    target.Commit(keep);
-    abandon.armed = false;
-    frontier.assign(row(keep - 1).begin(), row(keep - 1).end());
-    result.tokens.assign(l.chain.begin(), l.chain.begin() + keep);
-    result.logprobs.push_back(std::move(l.anchor_logprobs));
-    for (std::uint32_t i = 1; i < keep; ++i)
-      result.logprobs.push_back(sampling::CollectLogprobs(
-          row(i - 1), static_cast<sampling::TokenId>(l.chain[i]), logprobs,
-          vocab));
-    const auto drafts = k - 1, accepted = std::size_t{keep} - 1;
-    result.drafts = drafts;
-    result.accepted = accepted;
-    if (prefix.frontier && prefix.frontier->kind == Loop::RowKind::kStop) {
-      result.stop = true;
-      result.terminal_logprobs = sampling::CollectLogprobs(
-          row(keep - 1), prefix.frontier->token, logprobs, vocab);
+    try {
+      if (k == 1) {
+        frontier.assign(rows[i].begin(), rows[i].end());
+        result.tokens = {anchor};
+        result.logprobs.push_back(std::move(l.anchor_logprobs));
+        // A chain the confidence rule cut back to its anchor was still a
+        // speculative cycle.
+        if (l.draft_sampler)
+          chain.history.Observe(0, 0, position, l.pricing);
+        else
+          chain.history.ObserveArToken();
+      } else {
+        const auto row = [&](std::size_t r) {
+          return std::span<const float>(rows[i]).subspan(r * vocab, vocab);
+        };
+        sampler.Accept(static_cast<sampling::TokenId>(anchor));
+        const auto prefix = Loop::ResolvePrepared(
+            std::span<const std::int32_t>(l.chain).subspan(1),
+            [&](std::size_t r, std::int32_t draft) -> Loop::TargetRow {
+              if (l.sampled) {
+                const auto v =
+                    spec::VerifyMtpProposal(row(r), l.proposals[r], sampler);
+                const auto token = static_cast<std::int32_t>(v.token);
+                return {v.token, is_stop(token) ? Loop::RowKind::kStop
+                                 : v.accepted   ? Loop::RowKind::kTarget
+                                                : Loop::RowKind::kResidual};
+              }
+              return spec::SelectDeferredTarget(
+                  row(r), static_cast<sampling::TokenId>(draft), sampler,
+                  is_stop);
+            },
+            [&](std::size_t, std::int32_t token) {
+              sampler.Accept(static_cast<sampling::TokenId>(token));
+            });
+        const auto keep = static_cast<std::uint32_t>(prefix.CommittedInputs());
+        target.Commit(keep);
+        frontier.assign(row(keep - 1).begin(), row(keep - 1).end());
+        result.tokens.assign(l.chain.begin(), l.chain.begin() + keep);
+        result.logprobs.push_back(std::move(l.anchor_logprobs));
+        for (std::uint32_t r = 1; r < keep; ++r)
+          result.logprobs.push_back(sampling::CollectLogprobs(
+              row(r - 1), static_cast<sampling::TokenId>(l.chain[r]), logprobs,
+              vocab));
+        const auto drafts = k - 1, accepted = std::size_t{keep} - 1;
+        result.drafts = drafts;
+        result.accepted = accepted;
+        if (prefix.frontier && prefix.frontier->kind == Loop::RowKind::kStop) {
+          result.stop = true;
+          result.terminal_logprobs = sampling::CollectLogprobs(
+              row(keep - 1), prefix.frontier->token, logprobs, vocab);
+        }
+        if (prefix.frontier &&
+            prefix.frontier->kind == Loop::RowKind::kResidual)
+          sampler.DeferSample(prefix.frontier->token);
+        // A target stop ends the request: the proposals after it are
+        // unjudged.
+        const auto judged =
+            result.stop || accepted == drafts ? accepted : drafts;
+        chain.history.Observe(accepted, judged, position, l.pricing);
+        // Sampled proposals are judged by their own draws, not by the
+        // head's greedy confidence.
+        if (!l.sampled && l.confidence.size() == drafts)
+          for (std::size_t d = 0; d < std::min(judged, accepted + 1); ++d)
+            chain.measures->calibration.Observe(l.confidence[d], d < accepted);
+      }
+      abandon.armed = false;
+      samples.push_back({.completed = !l.dropped,
+                         .mtp = true,
+                         .drafts = static_cast<std::uint32_t>(result.drafts),
+                         .kind = l.pricing.kind});
+    } catch (...) {
+      if (k == 1)
+        abandon.armed = false;
+      task.failure = std::current_exception();
+      samples.push_back({});
     }
-    if (prefix.frontier && prefix.frontier->kind == Loop::RowKind::kResidual)
-      sampler.DeferSample(prefix.frontier->token);
-    // A target stop ends the request: the proposals after it are unjudged.
-    chain.history.Observe(accepted,
-                          result.stop || accepted == drafts ? accepted : drafts,
-                          position, l.pricing);
-    return true;
-  };
-  (void)Loop::RunPrepared(provider, request, verify, [&] { return !touched; });
+  }
+  if (tasks.empty())
+    return;
+  // The pass measures a cohort cycle when every task ran the same width in
+  // it (MtpCycleMeasures); each lane's draft passes fall inside the cycle.
+  auto& costs = tasks.front().chain->measures->costs;
   const std::chrono::duration<float, std::milli> took =
       std::chrono::steady_clock::now() - started;
-  const spec::MtpCycleLane sample{
-      .completed = touched,
-      .mtp = true,
-      .drafts = static_cast<std::uint32_t>(result.drafts),
-      .kind = lane.pricing.kind};
-  // Sessions run their cycles one at a time and each times its own: no
-  // other request's work falls inside this measurement.
+  const bool whole = samples.size() == tasks.size();
   if (const auto cell =
-          spec::MtpCycleMeasures(std::span(&sample, 1), std::nullopt, false))
-    chain.costs.Observe(1, context, cell->drafts, took.count(), cell->kind);
+          whole ? spec::MtpCycleMeasures(samples, std::nullopt, false)
+                : std::nullopt)
+    costs.Observe(occupancy, contexts.front(), cell->drafts, took.count(),
+                  cell->kind);
   else
-    chain.costs.SkipCycle();
-  return result;
+    costs.SkipCycle();
+}
+
+/// One cycle on one target: RunMtpCycles of one task, its pass on the
+/// target itself. Rethrows the task's failure.
+template<class Target>
+MtpCycleResult RunMtpCycle(Target& target, MtpChainState& chain,
+                           std::vector<float>& frontier,
+                           sampling::SamplerState& sampler,
+                           const MtpCycleOptions& options) {
+  MtpCycleTask<Target> task{&target, &chain, &frontier, &sampler,
+                            options, {},     {}};
+  RunMtpCycles<Target>(std::span(&task, 1),
+                       [](std::span<const MtpPassRows<Target>> rows) {
+                         for (const auto& r : rows) {
+                           if (r.verify)
+                             r.target->Verify(r.tokens, r.logits);
+                           else
+                             r.target->Advance(r.tokens.front(), r.logits);
+                         }
+                       });
+  if (task.failure)
+    std::rethrow_exception(task.failure);
+  return std::move(task.result);
 }
 
 }  // namespace gufo::models::mistral5

@@ -1375,7 +1375,7 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         float eps, hipStream_t stream, bool stable_conv,
                         GdnStateFormat state_format) {
   if (!items || !count ||
-      count > std::numeric_limits<decltype(active)>::digits || !max_tokens ||
+      count > GdnBatchLanes(kSsmConvTaps) || !max_tokens ||
       !k_heads || !v_heads || !GdnHeadsSupported(heads) ||
       max_tokens >
           std::numeric_limits<unsigned>::max() / std::max(k_heads, v_heads))

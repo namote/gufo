@@ -578,6 +578,18 @@ struct WidthPolicy {
 
     [[nodiscard]] std::uint32_t Limit() const noexcept { return limit_; }
 
+    /// The cycle costs `pricing` names at `context`: this server's measured
+    /// costs over the static table, or the table alone.
+    [[nodiscard]] typename CycleCosts<Costs, Depths>::Prices Prices(
+        std::uint32_t context, const Pricing& pricing) const noexcept {
+      const std::size_t concurrency =
+          pricing.concurrency == 0 ? concurrency_ : pricing.concurrency;
+      return pricing.measured
+                 ? pricing.measured->Price(concurrency, context, pricing.kind)
+                 : CycleCosts<Costs, Depths>::Prior(*costs_, concurrency,
+                                                    context, pricing.kind);
+    }
+
     [[nodiscard]] PrefixEvidence<Depths> State() const noexcept {
       return state_;
     }
@@ -611,13 +623,7 @@ struct WidthPolicy {
     [[nodiscard]] std::uint32_t BestLength(
         std::uint32_t cap, std::uint32_t context,
         const Pricing& pricing) const noexcept {
-      const std::size_t concurrency =
-          pricing.concurrency == 0 ? concurrency_ : pricing.concurrency;
-      const auto costs =
-          pricing.measured
-              ? pricing.measured->Price(concurrency, context, pricing.kind)
-              : CycleCosts<Costs, Depths>::Prior(*costs_, concurrency, context,
-                                                 pricing.kind);
+      const auto costs = Prices(context, pricing);
       float survival = 1.0F;
       float expected_tokens = 1.0F;  // The sampled target anchor.
       return WidthPolicy::Choose(WidthMode::kAdaptive, 0U,
@@ -718,6 +724,17 @@ struct WidthPolicy {
     const CycleCosts<Costs, Depths>* costs_;
   };
 
+  /// What a chain rule decides for the draft just computed: keep it (verify
+  /// it), and draft another after it.
+  struct ChainStep {
+    bool keep, more;
+  };
+
+  /// A chain's length by fixed reach thresholds a model measured for its
+  /// head: the reach is the product of the drafts' confidences; the first
+  /// draft is always kept, a draft at depth d is kept while the reach is at
+  /// least `keep` (`deep_keep` from depth `shallow`) and another drafted
+  /// while it is at least `more` (`deep_more`).
   struct Thresholds {
     unsigned shallow;
     double keep, more, deep_keep, deep_more;
@@ -725,13 +742,93 @@ struct WidthPolicy {
   template<Thresholds T>
   struct Confidence {
     double reach{1};
-    struct Decision {
-      bool keep, more;
-    };
+    using Decision = ChainStep;
     Decision Step(unsigned depth, double p) {
       reach *= p;
       return {depth == 0 || reach >= (depth < T.shallow ? T.keep : T.deep_keep),
               reach >= (depth + 1 < T.shallow ? T.more : T.deep_more)};
+    }
+  };
+
+  /// A draft head's confidence (DraftConfidence) calibrated online to the
+  /// acceptance its verified drafts met. Confidences fall in bins of their
+  /// base-2 log-odds; a bin's estimate is its accepted share with the
+  /// confidence itself as a prior worth kPrior drafts, so an unobserved bin
+  /// reads the confidence as given. A head's over- or under-confidence is a
+  /// property of the model, not of a request: callers keep one per loaded
+  /// model across requests. Every observation ages all bins by 1 / kWindow,
+  /// so the estimate follows a changed workload, and a bin the rule stopped
+  /// verifying (only kept drafts are observed) drifts back to its prior and
+  /// is tried again. The bin width, prior and window are the estimator's
+  /// resolution, not a model's thresholds (TEMPORARY(unmeasured): untuned).
+  class ConfidenceCalibration {
+  public:
+    static constexpr unsigned kBins = 12;
+    static constexpr double kPrior = 2.0, kWindow = 4096.0;
+    /// The probability that a draft of confidence `p` is accepted; zero for
+    /// an unscored draft (DraftConfidence -1).
+    [[nodiscard]] double Acceptance(double p) const noexcept {
+      if (!(p > 0.0))
+        return 0.0;
+      const auto& bin = bins_[Bin(p)];
+      return (bin.accepted + kPrior * std::min(p, 1.0)) / (bin.judged + kPrior);
+    }
+    void Observe(double p, bool accepted) noexcept {
+      if (!(p > 0.0))
+        return;
+      for (auto& b : bins_) {
+        b.judged *= 1.0 - 1.0 / kWindow;
+        b.accepted *= 1.0 - 1.0 / kWindow;
+      }
+      auto& bin = bins_[Bin(p)];
+      bin.judged += 1.0;
+      bin.accepted += accepted ? 1.0 : 0.0;
+    }
+
+  private:
+    /// Log-odds bins of p / (1 - p): [.., 1/8), [1/8, 1/4) .. [64, 128),
+    /// [128, ..); the near-certain drafts (most of a chain) in the upper
+    /// half.
+    static unsigned Bin(double p) noexcept {
+      if (p >= 1.0)
+        return kBins - 1;
+      const double odds = std::log2(p / (1.0 - p));
+      return static_cast<unsigned>(
+          std::clamp(std::floor(odds) + 4.0, 0.0, double{kBins - 1}));
+    }
+    struct Counts {
+      double judged{}, accepted{};
+    };
+    std::array<Counts, kBins> bins_{};
+  };
+
+  /// A chain's length decided draft by draft from the cycle costs (`costs`:
+  /// milliseconds of a cycle by drafts kept, [0] the plain step) and the
+  /// calibrated confidence of each draft. The chain's expected tokens are
+  /// the anchor and, per kept draft, the reach: the product of the kept
+  /// drafts' calibrated acceptances. A draft is kept while it does not lower
+  /// the expected tokens per millisecond; another is drafted while one more
+  /// of the same acceptance would raise them. A draft not kept was computed
+  /// but is not verified.
+  template<class Prices>
+  struct CostConfidence {
+    const Prices* costs;
+    const ConfidenceCalibration* calibration;
+    double expected{1.0}, reach{1.0};
+    ChainStep Step(unsigned depth, double p) {
+      const auto& c = *costs;
+      if (depth + 1 >= std::tuple_size_v<Prices>)
+        return {false, false};
+      const double q = calibration->Acceptance(p);
+      const double next = reach * q;
+      if ((expected + next) * c[depth] < expected * c[depth + 1])
+        return {false, false};
+      expected += next;
+      reach = next;
+      const bool more =
+          depth + 2 < std::tuple_size_v<Prices> &&
+          (expected + reach * q) * c[depth + 1] >= expected * c[depth + 2];
+      return {true, more};
     }
   };
   struct SerialCycle {
@@ -924,7 +1021,8 @@ struct MtpCycleSample {
 
 /// Softmax probability of a drafted `token` over the head's reported top
 /// candidates, or -1 when the token is not among them (the draft is their
-/// argmax, so this is not expected). The input of WidthPolicy::Confidence.
+/// argmax, so this is not expected). The input of
+/// WidthPolicy::CostConfidence.
 [[nodiscard]] inline double DraftConfidence(const MtpCandidateLogits& c,
                                             std::int32_t token) noexcept {
   std::size_t self = c.size;
