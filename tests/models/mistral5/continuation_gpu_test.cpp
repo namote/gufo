@@ -222,6 +222,7 @@ bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
   options.context = 4096;
   options.draft_tokens = drafts;
   options.kvarn_bits = bits;
+  options.batch_sessions = 2;
   const auto model = rt::LoadDeviceModel(path, options);
   const auto layout = m5::LayoutOf(*model);
   m5::ContinuationAdapter adapter(
@@ -291,8 +292,29 @@ bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
     const std::int32_t sample[]{1091, 1268, 6106, 1307};
     auto& v = verify->Execute();
     std::vector<float> rows(std::size(sample) * v.vocab());
-    v.Verify(sample, rows);
+    // A dense one-row lane on its own stream leads a sparse four-row
+    // verification across the group boundary. Its target and next draft
+    // must agree with an isolated session, including after the rejection.
+    auto peer = slot(), isolated = slot();
+    const auto short_prompt = Tokens(127, 5);
+    Prefill(*peer, short_prompt);
+    Prefill(*isolated, short_prompt);
+    const std::int32_t other[]{9106};
+    const rt::Session::BatchRows lanes[]{
+        {&peer->Execute(), other, peer->logits}, {&v, sample, rows, true}};
+    rt::Session::ForwardBatch(lanes);
     v.Commit(1);
+    isolated->Execute().Advance(other[0], isolated->logits);
+    const auto greedy = [](const auto& logits) {
+      return std::max_element(logits.begin(), logits.end()) - logits.begin();
+    };
+    Require(greedy(peer->logits) == greedy(isolated->logits),
+            "batched peer did not match isolated decode");
+    std::vector<float> mixed_draft(v.draft_rows()), solo_draft(v.draft_rows());
+    peer->Execute().Draft(1278, mixed_draft);
+    isolated->Execute().Draft(1278, solo_draft);
+    Require(greedy(mixed_draft) == greedy(solo_draft),
+            "batched peer did not match isolated draft");
     verify->logits.assign(rows.begin(), rows.begin() + v.vocab());
     Require(v.position() == 2559, "commit did not rewind the record");
     Restore(adapter, *resumed, Capture(adapter, *verify, pool), pool);
@@ -302,9 +324,6 @@ bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
         lane->Execute().Advance(token, lane->logits);
       Require(verify->logits == resumed->logits,
               "rejected group affected restored logits");
-      const auto greedy = [](const auto& logits) {
-        return std::max_element(logits.begin(), logits.end()) - logits.begin();
-      };
       Require(greedy(verify->logits) == greedy(ar->logits),
               "rejected group changed greedy output");
     }
