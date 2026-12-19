@@ -17,12 +17,11 @@ struct TextPendingPublication {
   std::uint64_t checkpoint_id{};
   std::size_t available_tokens{};
   std::size_t pending_tokens{};
-  // A short conversation has no usable prefix until this write publishes,
-  // even while its source is still decoding or settling cancellation.
+  // A short cold prompt or a prompt-end replay with a small gap.
   bool short_replay{};
-  // The write is the request's own complete prompt (an unchanged retry): a
+  // An unchanged retry or a follow-up needs the exact prompt end. A
   // shorter boundary publishing first must not cut the wait short.
-  bool exact_retry{};
+  bool prompt_end_replay{};
   // Of available_tokens, what any number of waiting requests can restore:
   // not an idle slot's live frontier or in-place point, which serves one.
   std::size_t shared_tokens{};
@@ -122,15 +121,14 @@ private:
 
 // A parked request's deadline after it re-polls its pending write (the
 // write's new cost bound `limit`): better usable cache or faster recent
-// prefill may shorten it, nothing extends it. An unchanged retry keeps it,
-// within the short-replay cap: a shorter boundary publishing first would
-// leave its last tokens to prefill in other passes than the request it
-// retries (other bits), while its own prompt end restores it exactly.
+// prefill may shorten it, nothing extends it. A prompt-end replay keeps
+// its deadline within the short-replay cap. An earlier boundary would
+// change the prefill passes and can change greedy output.
 [[nodiscard]] inline PublicationWaitEstimate::Milliseconds UpdatedWaitLimit(
     PublicationWaitEstimate::Milliseconds current,
     const TextPendingPublication& pending,
     PublicationWaitEstimate::Milliseconds limit) {
-  return pending.exact_retry
+  return pending.prompt_end_replay
              ? std::min(current,
                         PublicationWaitEstimate::Milliseconds(
                             PublicationWaitEstimate::kShortReplayMaximumWait))

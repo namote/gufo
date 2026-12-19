@@ -1146,36 +1146,40 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
         capture->manifest.input != At(input, tokens.size()) ||
         !std::equal(tokens.begin(), tokens.end(), prompt.begin()))
       continue;
-    // The queued capture is already known, independently of the live slot.
-    // A retry can arrive before the source's cancellation settles or while
-    // it still decodes. Waiting is bounded by the scheduler in either case.
-    // An unchanged retry whose own complete prompt is still queued restores
-    // it whole once it publishes, where an older stored boundary would
-    // re-prefill the gap: it waits as a short replay, up to the short-replay
-    // cap (the scheduler's PublicationLimit). A usable live frontier serves
-    // it without a restore.
-    const bool exact_retry = whole && tokens.size() == prompt.size() &&
-                             !indexed.live &&
-                             prompt.size() - std::min(prompt.size(), best) <=
-                                 TextPendingPublication::kMinimumGainTokens;
+    // Replaying an unchanged prompt, or extending its off-step end over
+    // a shorter disk prefix, should keep the same prefill passes. Otherwise
+    // the writer's timing decides whether the gap runs with the new turn.
+    // Aligned checkpoints on the ordinary disk cadence keep the cost rule.
+    const bool replay =
+        (whole && tokens.size() == prompt.size()) ||
+        (capture->manifest.purpose == cache::CheckpointPurpose::kPromptEnd &&
+         indexed.stored && indexed.stored < tokens.size() &&
+         tokens.size() < prompt.size());
+    const auto short_gap = [&](std::size_t from) {
+      return replay && tokens.size() - std::min(tokens.size(), from) <=
+                           TextPendingPublication::kMinimumGainTokens;
+    };
+    const bool prompt_end_replay = !indexed.live && short_gap(best);
     // If Acquire would still choose the in-place point after publication,
     // let this retry take it now. Other waiters may still need the write.
     const bool in_place =
         choice && choice->boundary >= Impl::RewindFloor(capture->manifest);
     const bool short_replay =
-        (exact_retry && !in_place) ||
+        (prompt_end_replay && !in_place) ||
         (best == 0 &&
          prompt.size() <= TextPendingPublication::kMinimumGainTokens);
     // The same, when only what every waiter can restore (`shared`) is left.
     const bool shared_short_replay =
-        (whole && tokens.size() == prompt.size() &&
-         prompt.size() - std::min(prompt.size(), shared) <=
-             TextPendingPublication::kMinimumGainTokens) ||
+        short_gap(shared) ||
         (shared == 0 &&
          prompt.size() <= TextPendingPublication::kMinimumGainTokens);
-    TextPendingPublication candidate{
-        id,          best,   tokens.size(),      short_replay,
-        exact_retry, shared, shared_short_replay};
+    TextPendingPublication candidate{id,
+                                     best,
+                                     tokens.size(),
+                                     short_replay,
+                                     prompt_end_replay,
+                                     shared,
+                                     shared_short_replay};
     if (!checkpoint_id && !candidate.WorthWaiting())
       continue;
     if (!selected || candidate.pending_tokens > selected->pending_tokens ||
@@ -1185,10 +1189,10 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
       selected->priority = capture->publication.lock();
     }
   }
-  // A query with a side effect: when an unchanged retry starts waiting (no
+  // A query with a side effect: when a prompt replay starts waiting (no
   // tracked job yet), its write stops yielding (Impl::hurry) for at most the
   // retry's longest wait. Re-polls do not renew it.
-  if (!checkpoint_id && selected && selected->exact_retry &&
+  if (!checkpoint_id && selected && selected->prompt_end_replay &&
       selected->WorthWaiting() && impl_->hurry != selected->checkpoint_id) {
     impl_->hurry = selected->checkpoint_id;
     impl_->hurry_until =

@@ -227,11 +227,16 @@ work units. Parked retries reserve admission capacity within that bound. Ordinar
 warm requests keep the existing cost-bounded wait policy. This does not change
 disk checkpoint spacing or restore a RAM checkpoint tier.
 
-An unchanged retry can wait up to two seconds for its exact prompt end.
-If the slot has a usable rewind point that would still win after publication,
-the retry takes it immediately. This includes an off-step prompt end longer
-than 64 tokens with an in-place point at most 64 tokens behind. Another
-request that cannot take that slot can still wait for the disk write.
+With at most 4,096 tokens to recover, an unchanged retry can wait up to
+two seconds for its exact prompt end. Larger gaps use the cost estimate.
+The same limit applies when a follow-up extends a queued off-step prompt
+end and only a shorter disk prefix is available. This keeps the last
+tokens of the previous prompt in their original prefill pass even if a
+client drops the previous reasoning. If an in-place rewind point would
+still win after publication, the request takes it immediately. This includes
+an off-step prompt end longer than 64 tokens with an in-place point at
+most 64 tokens behind. Other requests that cannot take that slot can
+still wait for the disk write.
 
 Measured on Flash-Next with `--sessions 4` and a 3.8k-token shared system
 prompt, four concurrent requests took 13.4 s with each prefilling 3.9k tokens.

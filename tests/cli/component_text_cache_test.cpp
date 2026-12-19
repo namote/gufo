@@ -6015,6 +6015,53 @@ void CommitWithReply(Runner& runner, ComponentTextCache::Lease& turn,
   runner.adapter->Append(state.slot, extra, extra);
   (void)turn.Commit({}, {}, prompt);
 }
+void FollowupWaitsForInheritedPromptEnd() {
+  // A follow-up without the previous reasoning diverges at the prompt end.
+  // The newest checkpoint inherits disk chunks and cannot serve the request
+  // from the queue. Prefilling the gap together with the new turn would
+  // change the prefill passes depending on when the writer finishes.
+  const TemporaryDirectory temp("gufo-component-followup-wait");
+  auto runner = std::make_shared<StallingWriterRunner>();
+  runner->gate->entered = true;
+  ComponentTextCache cache(
+      runner, 2,
+      TextRunnerDiskCacheOptions{.directory = temp.path().string(),
+                                 .capacity_bytes = 1 << 23});
+  std::vector<TextRunnerToken> prompt(262);
+  std::iota(prompt.begin(), prompt.end(), 100);
+  const auto head = std::span(prompt).first(259);
+  {
+    auto first = cache.Acquire(head, {}, {}, true, 0, true);
+    CapturePrefix(*runner, *first, head, 0, SnapshotPurpose::kContinuation);
+    first->Invalidate();
+    assert(WaitWritten(cache));
+  }
+  auto retry = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(retry->restored_from_disk() && retry->cached_tokens() == head.size());
+  runner->gate->entered = false;
+  StallRelease release{runner->gate};
+  CapturePrefix(*runner, *retry, prompt, head.size(),
+                SnapshotPurpose::kContinuation);
+  CommitWithReply(*runner, *retry, prompt);
+  auto next = prompt;
+  next.push_back(11);
+  const auto pending = cache.PendingPublication(next, {});
+  assert(pending && pending->priority && pending->short_replay &&
+         pending->available_tokens == head.size() &&
+         pending->prompt_end_replay &&
+         pending->pending_tokens == prompt.size() && pending->Gain() == 3 &&
+         pending->ForShared().WorthWaiting());
+  auto changed = next;
+  ++changed[head.size()];
+  assert(!cache.PendingPublication(changed, {}));
+  release.Release();
+  assert(WaitWritten(cache));
+  assert(!cache.PendingPublication(next, {}));
+  auto followup = cache.Acquire(next, {}, {}, true, 0, true);
+  assert(followup->restored_from_disk() &&
+         followup->cached_tokens() == prompt.size());
+  followup->Invalidate();
+}
 void DiskRestoreCommitsOnlyValidatedState(bool fallback) {
   // The bytes arrived, but validating the next token failed. Neither
   // the invalidated slot nor its restore metrics can describe a hit.
@@ -6480,7 +6527,7 @@ void RetryPrefersNearbyMemory(bool off_step, std::size_t gap) {
   const bool wait = !off_step || gap > 64;
   const auto tracked = cache.PendingPublication(prompt, {}, id);
   assert(tracked && tracked->available_tokens == head.size());
-  assert(tracked->exact_retry && tracked->ForShared().WorthWaiting());
+  assert(tracked->prompt_end_replay && tracked->ForShared().WorthWaiting());
   assert(tracked->WorthWaiting() == wait);
   assert(cache.PendingPublication(prompt, {}).has_value() == wait);
   if (!wait) {
@@ -6831,6 +6878,7 @@ int main(int argc, char** argv) {
       CASE(ColdNonReusingPassIgnoresDisk()),
       CASE(ColdSystemPrefixWithinSlackIsNotShared()),
       CASE(ExactRetryWaitsForItsPromptEnd()),
+      CASE(FollowupWaitsForInheritedPromptEnd()),
       CASE(WriteBackReusesPersistedChunks()),
       CASE(PagedRowsAdmitWaitAndReclaim()),
       CASE(PublishedCheckpointKeepsDiskStep()),

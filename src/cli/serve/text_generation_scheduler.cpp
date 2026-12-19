@@ -1340,11 +1340,10 @@ struct TextGenerationScheduler::Impl {
 
   [[nodiscard]] std::optional<detail::PublicationWaitEstimate::Milliseconds>
   PublicationLimit(const TextPendingPublication& pending) const {
-    // An unchanged retry waits up to the short-replay cap for its own
-    // queued prompt end, which restores the request it retries exactly (a
-    // shorter boundary would prefill its last tokens in other passes); its
-    // write does not yield meanwhile (ComponentTextCache::PendingPublication).
-    if (pending.exact_retry)
+    // A prompt-end replay waits up to the short-replay cap to preserve
+    // the prefill passes. The writer stops yielding for that interval
+    // (ComponentTextCache::PendingPublication).
+    if (pending.prompt_end_replay)
       return detail::PublicationWaitEstimate::Milliseconds(
           detail::PublicationWaitEstimate::kShortReplayMaximumWait);
     // A short retry must not wait behind a large active disk write longer
@@ -1429,7 +1428,7 @@ struct TextGenerationScheduler::Impl {
             if (Clock::now() - *request->publication_wait_start >=
                 request->publication_wait_limit) {
               const auto cap =
-                  waited.short_replay || waited.exact_retry
+                  waited.short_replay || waited.prompt_end_replay
                       ? detail::PublicationWaitEstimate::kShortReplayMaximumWait
                       : detail::PublicationWaitEstimate::kMaximumWait;
               EndPublicationWait(request, request->publication_wait_limit == cap

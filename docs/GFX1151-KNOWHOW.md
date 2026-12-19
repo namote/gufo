@@ -143,6 +143,14 @@ This sample does not establish a general perplexity improvement.
   and answered 'navy' on the unconstrained blue tool image. Apply the
   same reasoning controls to counting and generation, and ask for one
   of three primary color names, keeping the color check exact.
+- **Off-step prompt ends.** After restarting the server, the third turn
+  of a 17-image conversation restored 259 tokens and prefilled 314,
+  producing 182 tokens instead of the original 260 (262 restored,
+  311 prefilled). The new 262 checkpoint inherited 1,132,544 bytes
+  from disk and could not be read from the queue. Reuse the existing
+  two-second prompt-end wait for this case. A stalled writer reproduces
+  the missing wait on CPU and now restores 262. A regular checkpoint
+  with a 100-token gain and a winning nearby rewind still skip the wait.
 
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 

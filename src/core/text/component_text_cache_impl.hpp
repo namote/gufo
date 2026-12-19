@@ -1026,7 +1026,7 @@ struct ComponentTextCache::Impl {
   std::uint64_t clock{};
   std::unique_ptr<cache::DiskCatalog> catalog;
   std::unique_ptr<cache::StreamedStore> streaming;
-  // Under `mutex`: the queued prompt end an unchanged retry waits for
+  // Under `mutex`: the queued prompt end a replay waits for
   // (PendingPublication), or 0. While it is still queued and the retry's
   // longest wait lasts, the writer does not yield to model work. One slot: a
   // later retry's write replaces it.
@@ -1274,7 +1274,7 @@ struct ComponentTextCache::Impl {
           ledger, *streaming, persistence_depth, 1,
           [this] {
             const std::lock_guard lock(mutex);
-            // An unchanged retry waits for a queued prompt end
+            // A replay waits for a queued prompt end
             // (PendingPublication): the writes up to it do not yield. The
             // mark ends with its write (published, failed, superseded or
             // refused) or the retry's longest wait.
