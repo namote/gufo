@@ -590,7 +590,7 @@ struct Session::Impl {
   /// not; mixer_visit[shortcut], feed_visit[shortcut].
   Program forward[2];
   Program mixer_visit[2], feed_visit[2];
-  Program gdp_program[2], attn_program[2][2], moe_program[2], dense_ffn;
+  Program gdp_program[2][2], attn_program[2][2], moe_program[2], dense_ffn;
   RoutedMoe moe_split;
   Program mixer_rest, feed_shared, feed_finish;
   /// projection_half: prompt projections where hip::w8a8::Q8HalfTiles holds.
@@ -892,16 +892,11 @@ struct Session::Impl {
       const auto& g = e.c.gdp;
       const auto heads = Heads(e.c);
       const auto channels = r.qkv.rows;
-      if (e.lanes.size() > 1) {
-        if (fused && !alpha())
-          return false;
-        if (!batch(heads))
-          return false;
+      // Several sessions' rows: the plan (PassClass::sessions) never fuses.
+      if (e.pass.sessions) {
         if (fused)
-          Check(hip::ggml::PackRows(e.gdn_out, e.q8_rows, e.rows, r.gate.rows,
-                                    e.stream),
-                "Q8_1 row packing");
-        return true;
+          throw std::logic_error("Mistral 5: fused GDP in a batched pass");
+        return batch(heads);
       }
       auto& s = e.gdp[block];
       const bool records = e.lanes.front().records;
@@ -976,7 +971,8 @@ struct Session::Impl {
   }
   bool Gdp(const ResidentBlock& r, std::uint32_t block) {
     GdpFrame f{*this, r, block};
-    return core::plan::ExecutePlan(gdp_program[pass.prefill], &f);
+    return core::plan::ExecutePlan(gdp_program[pass.prefill][pass.sessions],
+                                   &f);
   }
 
   // -------------------------------------------------------- attention
@@ -1530,7 +1526,9 @@ void Session::Impl::Build() {
   feed_finish = core::plan::BuildPlan(FeedFinishList(), visit);
   for (bool prefill : {false, true}) {
     const PassClass p{prefill, false};
-    gdp_program[prefill] = GdpProgram(c, p, gdp_kernels);
+    for (bool sessions : {false, true})
+      gdp_program[prefill][sessions] =
+          GdpProgram(c, {prefill, false, sessions}, gdp_kernels);
     moe_program[prefill] = MoeProgram(p, moe_kernels);
     if (!prefill)
       moe_split = SplitRouted(moe_program[prefill]);
@@ -2039,7 +2037,8 @@ void Session::ForwardBatch(std::span<const BatchRows> lanes) {
             "position upload");
     }
     e.rows = total;
-    e.pass = {.prefill = false, .sparse = sparse};
+    e.pass = {
+        .prefill = false, .sparse = sparse, .sessions = e.lanes.size() > 1};
     Check(hipMemcpyAsync(e.d_tokens, tokens.data(),
                          tokens.size() * sizeof(std::int32_t),
                          hipMemcpyHostToDevice, e.stream),

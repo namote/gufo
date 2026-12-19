@@ -232,7 +232,8 @@ decoder::GdnGeometry GdpGeometry(const Config& c) {
 }
 
 unsigned GdpKey(PassClass pass) {
-  return decoder::kGdnProject | (pass.prefill ? decoder::kGdnPrefill : 0U);
+  return decoder::kGdnProject | (pass.prefill ? decoder::kGdnPrefill : 0U) |
+         (pass.sessions ? decoder::kGdnSessions : 0U);
 }
 
 Program GdpProgram(const Config& c, PassClass pass,

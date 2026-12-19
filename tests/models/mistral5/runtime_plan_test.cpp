@@ -169,6 +169,14 @@ void Gdp(const m5::Config& c) {
             "quantizes once, fuses decay/beta and packs the output rows; no "
             "prefetch");
   }
+  // Several sessions' rows: one batched recurrence over their states, chosen
+  // by the pass key, with the separate decay/beta and the float output.
+  const auto batched =
+      Names(rt::GdpProgram(c, {false, false, true}, Table(rt::GdpKernels())));
+  Require(batched == std::vector<std::string>{"quantize", "qkv_q8", "gate_q8",
+                                              "alpha", "recurrence", "out"},
+          "GDP program: a batched pass keeps decay/beta and the output "
+          "projection apart");
 }
 
 void Moe() {

@@ -48,6 +48,10 @@ enum GdnPassBit : unsigned {
   kGdnAdaptInput = 256,
   kGdnAdaptAlpha = 512,
   kGdnAdaptOutput = 1024,
+  /// Several sessions' rows in one pass: the batched recurrence (one launch
+  /// over every session's state) projects no decay/beta and writes float
+  /// rows, so the pass takes the separate alpha and the float output.
+  kGdnSessions = 2048,
 };
 
 struct GdnRecipe {
@@ -74,7 +78,7 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
       output = !g.half_padded     ? GdnOutput::kTiled
                : key & kGdnPadded ? GdnOutput::kHalfPadded
                                   : GdnOutput::kHalf;
-    else if (!matrix && g.q8)
+    else if (!matrix && g.q8 && !(key & kGdnSessions))
       output = GdnOutput::kQ8;
     else if (!matrix && g.decode_rotate)
       output = GdnOutput::kRotated;
@@ -86,11 +90,12 @@ inline GdnRecipe SelectGdnPlan(const GdnGeometry& g, unsigned key) {
       (input == GdnInput::kGroup && g.plain_alpha && !matrix && g.side) ||
       (input == GdnInput::kConvolved && g.prefill_side &&
        !(key & kGdnAdaptAlpha));
-  const auto alpha = input == GdnInput::kReady ? GdnAlpha::kReady
-                     : side                    ? GdnAlpha::kSide
-                     : g.fused_alpha && !matrix && !(key & kGdnAdaptAlpha)
-                         ? GdnAlpha::kFused
-                         : GdnAlpha::kMain;
+  const auto alpha =
+      input == GdnInput::kReady ? GdnAlpha::kReady
+      : side                    ? GdnAlpha::kSide
+      : g.fused_alpha && !matrix && !(key & (kGdnAdaptAlpha | kGdnSessions))
+          ? GdnAlpha::kFused
+          : GdnAlpha::kMain;
   return {input,
           alpha,
           output,
@@ -219,7 +224,7 @@ public:
   GdnPlanSet(const GdnGeometry& geometry,
              const core::plan::KernelTable& kernels)
       : PlanCache(
-            kGdnAdaptOutput * 2 - 1,
+            kGdnSessions * 2 - 1,
             [&](unsigned key) { return SelectGdnPlan(geometry, key); },
             [&](GdnRecipe layout) {
               return BuildGdnPlan(geometry, layout, kernels);

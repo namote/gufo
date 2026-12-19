@@ -44,6 +44,9 @@ using Program = std::vector<BoundLaunch>;
 struct PassClass {
   bool prefill{};
   bool sparse{};
+  /// Several sessions' rows (Session::ForwardBatch): their recurrences run
+  /// as one batched launch (decoder::kGdnSessions).
+  bool sessions{};
   auto operator<=>(const PassClass&) const = default;
 };
 
