@@ -35,12 +35,17 @@ constexpr core::plan::Kernel ExpertKernel = [](void* context,
 // consumer adds). `ungated`: experts and the shared expert are up ->
 // activation -> down (no gate projection, no add-terms); decode experts run
 // over expert tiles (topk_tiles, or route_tiles from given IDs).
+// `packed_activation`: on row passes the ungated dense shared expert on the
+// main lane (no side lane) has its activation write the down projection's
+// packed Q8_1 rows (SharedDown::kPacked:
+// "shared_up_q8", "shared_down_q8"), so the down projection packs nothing.
 struct MoeFeatures {
   bool exl3{}, tile_router{}, fused_router{}, half_router{}, shared_exl3{},
       shared_fast{}, shared_prefill{}, group_gate{}, can_fork{}, shared_q8{},
       down_half{}, down_tiled{}, stage_down{}, trim_final{}, pair{}, pair_q4{},
       gated_vector{}, wmma{}, wmma_adapted{}, defer_vec{}, shared_gate_terms{},
-      shared_down_terms{}, gate_terms{}, down_terms{}, latent{}, ungated{};
+      shared_down_terms{}, gate_terms{}, down_terms{}, latent{}, ungated{},
+      packed_activation{};
   auto operator<=>(const MoeFeatures&) const = default;
 };
 enum MoeBit : unsigned {
@@ -62,7 +67,7 @@ enum MoeBit : unsigned {
 };
 enum class MoeRouter { kReady, kDense, kTiles, kFused };
 enum class SharedMlp { kReady, kDedicated, kFast, kDense };
-enum class SharedDown { kFloat, kHalf, kNarrowHalf, kTiled };
+enum class SharedDown { kFloat, kHalf, kNarrowHalf, kTiled, kPacked };
 enum class RoutedMlp {
   kGatedVec,
   kGatedPreq,
@@ -130,7 +135,10 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
   const bool staged =
       !f.shared_down_terms && f.stage_down && !(prefill && f.group_gate);
   const auto down =
-      private_half ? (staged ? SharedDown::kHalf : SharedDown::kNarrowHalf)
+      !matrix && !side && f.ungated && f.packed_activation &&
+              !f.shared_gate_terms && !f.shared_down_terms
+          ? SharedDown::kPacked
+      : private_half ? (staged ? SharedDown::kHalf : SharedDown::kNarrowHalf)
       : staged && matrix && fits && f.down_tiled ? SharedDown::kTiled
                                                  : SharedDown::kFloat;
   const auto routed =
@@ -263,17 +271,21 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
     if (m.shared == SharedMlp::kFast)
       graph.Add("shared_fast", {x}, {shared}).lane = lane;
     if (m.shared == SharedMlp::kDense) {
+      const bool packed = m.shared_down == SharedDown::kPacked;
       const Buffer product{"shared_activation", 0,
                            m.shared_down == SharedDown::kHalf ? Format::kF16
-                           : m.shared_down == SharedDown::kTiled
+                           : m.shared_down == SharedDown::kTiled || packed
                                ? Format::kQ8
                                : Format::kF32};
-      constexpr std::string_view down_names[]{
-          "shared_down", "shared_half", "shared_narrow_half", "shared_tiled"};
+      constexpr std::string_view down_names[]{"shared_down", "shared_half",
+                                              "shared_narrow_half",
+                                              "shared_tiled", "shared_down_q8"};
       const auto name = down_names[static_cast<unsigned>(m.shared_down)];
       AppendDenseMlp(
           graph,
-          {.gate = {f.ungated ? "shared_up" : "shared_gate",
+          {.gate = {packed      ? "shared_up_q8"
+                    : f.ungated ? "shared_up"
+                                : "shared_gate",
                     Shape::PassRows(),
                     m.produce_half || m.half_input
                         ? std::vector<Buffer>{x, half}

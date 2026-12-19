@@ -105,8 +105,8 @@ void Trunk(const m5::Config& c) {
              finish = Names(split.finish);
   Require(Has(early, "router") && Has(early, "ungated_down") &&
               Has(early, "latent_norm") && early.back() == "latent_up" &&
-              !Has(early, "shared_up") && Has(shared, "shared_up") &&
-              Has(shared, "shared_down") && finish.empty() &&
+              !Has(early, "shared_up_q8") && Has(shared, "shared_up_q8") &&
+              Has(shared, "shared_down_q8") && finish.empty() &&
               early.size() + shared.size() == moe.size(),
           "the routed MoE part runs from the shortcut alone through the "
           "latent up projection, the shared expert before the join");
@@ -183,6 +183,11 @@ void Attention(const m5::Config& c) {
           !Has(names, "rope_q") && !Has(names, "norm_q") && !Has(names, "gate"),
           tag + ": NoPE, no Q/K norm, no gate");
       Require(names.back() == "output", tag + ": ends in the output");
+      Require(Has(names, "quantize") == !prefill &&
+                  Has(names, "project_q8_q") == !prefill &&
+                  Has(names, "project_q8_v") == !prefill &&
+                  Has(names, "project_q") == prefill,
+              tag + ": row passes project Q, K and V from one packed copy");
     }
 }
 
@@ -230,8 +235,12 @@ void Moe() {
 }
 
 void Dense() {
-  const auto names = Names(rt::DenseFfnProgram(Table(rt::DenseFfnKernels())));
-  Require(names == std::vector<std::string>{"up", "down"}, "dense FFN");
+  for (bool prefill : {false, true})
+    Require(Names(rt::DenseFfnProgram({prefill, false},
+                                      Table(rt::DenseFfnKernels()))) ==
+                (prefill ? std::vector<std::string>{"up", "down"}
+                         : std::vector<std::string>{"up_q8", "down_q8"}),
+            "dense FFN: row passes pack the down rows in the activation");
   for (bool prefill : {false, true}) {
     const auto key = rt::DenseKey({prefill, false});
     const auto recipe =

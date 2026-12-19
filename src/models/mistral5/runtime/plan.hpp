@@ -199,7 +199,9 @@ RoutedMoe SplitRouted(const Program& moe);
 
 // ------------------------------------------------------------ dense FFN
 
-Program DenseFfnProgram(const KernelTable& kernels);
+/// Row passes: the up projection's activation writes the down projection's
+/// packed Q8_1 rows ("up_q8", "down_q8"); prompt chunks keep float rows.
+Program DenseFfnProgram(PassClass pass, const KernelTable& kernels);
 
 // ----------------------------------------------------- dense projections
 

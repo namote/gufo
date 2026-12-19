@@ -25,6 +25,7 @@
 
 #include "src/core/quant/mxfp4.hpp"
 #include "src/kernels/rocm/activation/squared_relu.hpp"
+#include "src/kernels/rocm/ggml/rows.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
 #include "src/kernels/rocm/moe/mxfp4.hpp"
@@ -282,6 +283,18 @@ void CheckActivation() {
     }
   RelativeL2<float, double>(out, want, "clamped relu^2 F32", 1e-6);
   RelativeL2<float, double>(half_f, want, "clamped relu^2 F16", 1e-3);
+  // Packed Q8_1 rows in place of the F32 rows: byte-equal to packing them.
+  const auto bytes = gufo::hip::ggml::PackedRowsBytes(rows, width);
+  Buffer<std::uint8_t> packed(bytes), want_packed(bytes);
+  gufo::hip::activation::ClampedSquaredReluRows(d_in.get(), nullptr, nullptr,
+                                                rows, width, stride, 16.F,
+                                                nullptr, packed.get());
+  if (gufo::hip::ggml::PackRows(d_out.get(), want_packed.get(), rows, width,
+                                nullptr) != hipSuccess)
+    throw std::runtime_error("pack rows");
+  if (packed.Get(bytes) != want_packed.Get(bytes))
+    throw std::runtime_error("clamped relu^2 packed rows differ from PackRows");
+  std::cout << "clamped relu^2 packed rows: equal to PackRows\n";
 }
 
 // ----------------------------------------------------------------- MXFP4

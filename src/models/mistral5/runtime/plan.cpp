@@ -170,6 +170,8 @@ AttentionLayout SelectAttention(const Config& c, PassClass pass,
   AttentionLayout a;
   a.sparse = pass.sparse;
   a.prefetch = false;
+  // Row passes project Q, K and V from one packed copy of the input.
+  a.q8_inputs = pass.prefill ? 0U : 7U;
   const auto& h = c.attention;
   a.wmma = pass.prefill &&
            hip::attention::WmmaPrefillKernel(h.heads, h.kv_heads, h.head_dim) !=
@@ -274,6 +276,7 @@ decoder::MoeFeatures MoeFeaturesOf() {
   f.latent = true;
   f.ungated = true;
   f.wmma = true;
+  f.packed_activation = true;
   return f;
 }
 
@@ -327,13 +330,17 @@ RoutedMoe SplitRouted(const Program& moe) {
   return split;
 }
 
-Program DenseFfnProgram(const KernelTable& kernels) {
-  const Buffer x{"mix"}, act{"activation"}, out{"ffn result"};
+Program DenseFfnProgram(PassClass pass, const KernelTable& kernels) {
+  // The up projection's epilogue applies the clamped squared ReLU; on row
+  // passes it writes the down projection's packed rows.
+  const bool rows = !pass.prefill;
+  const Buffer x{"mix"}, out{"ffn result"},
+      act{"activation", 0, rows ? Format::kQ8 : Format::kF32};
   LaunchList list{{x}, {out}, {}};
   const decoder::RowLaunch op{};
-  // The up projection's epilogue applies the clamped squared ReLU.
   decoder::AppendDenseMlp(
-      list, {.gate = op("up", {x}, {act}), .down = op("down", {act}, {out})});
+      list, {.gate = op(rows ? "up_q8" : "up", {x}, {act}),
+             .down = op(rows ? "down_q8" : "down", {act}, {out})});
   return core::plan::BuildPlan(std::move(list), kernels);
 }
 
@@ -349,9 +356,10 @@ constexpr std::string_view kVisit[]{"read",  "shortcut",   "mixer",
                                     "ffn",   "ffn_shared", "add",
                                     "write", "write_sum"};
 constexpr std::string_view kAttention[]{
-    "project_q", "project_k",   "project_v",   "store_k",     "store_v",
-    "index_key", "store_index", "index_norm",  "index_query", "index_weights",
-    "select",    "wmma_dense",  "wmma_sparse", kPerQuery,     "output"};
+    "project_q", "project_k",    "project_v",    "store_k",     "store_v",
+    "index_key", "store_index",  "index_norm",   "index_query", "index_weights",
+    "select",    "wmma_dense",   "wmma_sparse",  kPerQuery,     "output",
+    "quantize",  "project_q8_q", "project_q8_k", "project_q8_v"};
 constexpr std::string_view kGdp[]{
     "qkv",      "gate",   "alpha",   "recurrence",       "out",
     "quantize", "qkv_q8", "gate_q8", "recurrence_alpha", "out_q8"};
@@ -359,8 +367,8 @@ constexpr std::string_view kMoe[]{
     "router",      "topk",       "shared_up",    "shared_down",   "latent_down",
     "route_tiles", "ungated_up", "ungated_down", "epilogue_vec",  "compact",
     "half_input",  "wmma_gate",  "wmma_down",    "epilogue_half", "latent_norm",
-    "latent_up",   "shared_add"};
-constexpr std::string_view kDense[]{"up", "down"};
+    "latent_up",   "shared_add", "shared_up_q8", "shared_down_q8"};
+constexpr std::string_view kDense[]{"up", "down", "up_q8", "down_q8"};
 constexpr std::string_view kProjection[]{"pack_rows",  "vec",  "tile",
                                          "tiled_gemm", "half", "half_gemm"};
 constexpr std::string_view kMtp[]{

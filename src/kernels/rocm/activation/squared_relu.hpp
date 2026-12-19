@@ -17,11 +17,13 @@ __host__ __device__ inline float ClampedSquaredRelu(float x, float clamp) {
 }
 
 /// out[r][c] = ClampedSquaredRelu(in[r * input_stride + c], clamp) for
-/// `rows` rows of `width`, into F32 `out` and/or F16 `half` (tight rows).
-/// Throws std::invalid_argument unless clamp > 0 and input_stride >= width.
+/// `rows` rows of `width`, into F32 `out`, F16 `half` (tight rows) and/or
+/// packed Q8_1 rows `q8_rows` (ggml::PackRows' layout, as a row projection
+/// reads; width % 32 == 0). Throws std::invalid_argument unless clamp > 0,
+/// input_stride >= width and, with `q8_rows`, width is whole 32-value blocks.
 void ClampedSquaredReluRows(const float* in, float* out, __half* half,
                             std::size_t rows, std::size_t width,
                             std::size_t input_stride, float clamp,
-                            hipStream_t stream);
+                            hipStream_t stream, void* q8_rows = nullptr);
 
 }  // namespace gufo::hip::activation

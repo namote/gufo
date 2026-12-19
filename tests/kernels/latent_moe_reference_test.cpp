@@ -253,12 +253,13 @@ void CheckLatentPlan() {
   using gufo::core::plan::ExecutePlan;
   using gufo::core::plan::PlanCache;
   static constexpr auto names = std::to_array<std::string_view>(
-      {"router",       "topk",         "topk_tiles",    "fused_router",
-       "latent_down",  "route_tiles",  "ungated_up",    "ungated_down",
-       "shared_up",    "shared_down",  "shared_half",   "shared_narrow_half",
-       "shared_tiled", "compact",      "half_input",    "wmma_gate",
-       "wmma_down",    "epilogue_vec", "epilogue_vec4", "epilogue_half",
-       "latent_norm",  "latent_up",    "shared_add"});
+      {"router",        "topk",         "topk_tiles",    "fused_router",
+       "latent_down",   "route_tiles",  "ungated_up",    "ungated_down",
+       "shared_up",     "shared_down",  "shared_half",   "shared_narrow_half",
+       "shared_tiled",  "compact",      "half_input",    "wmma_gate",
+       "wmma_down",     "epilogue_vec", "epilogue_vec4", "epilogue_half",
+       "latent_norm",   "latent_up",    "shared_add",    "shared_up_q8",
+       "shared_down_q8"});
   const auto kernels = gufo::test::KernelTableFor(names);
   const auto run = [&](const MoeFeatures& f, unsigned key) {
     PlanCache<MoeLayout> cache(
@@ -301,6 +302,17 @@ void CheckLatentPlan() {
                 "latent_down", "ungated_up", "ungated_down", "epilogue_vec",
                 "latent_norm", "latent_up"},
           "a deferred latent result leaves the shared add to its consumer");
+  auto packed = latent;
+  packed.packed_activation = true;
+  Require(run(packed, TilesReady | DeferredResult) ==
+              V{"router", "topk_tiles", "shared_up_q8", "shared_down_q8",
+                "latent_down", "ungated_up", "ungated_down", "epilogue_vec",
+                "latent_norm", "latent_up"},
+          "row passes: the shared activation packs the down projection's "
+          "rows");
+  Require(run(packed, PrefillMoe | WideRows | MatrixExperts | FitsMoe |
+                          HalfResult | FinalRow)[2] == "shared_up",
+          "prompt chunks keep the float shared activation");
   Require(run(latent, FuseRouter) ==
               V{"fused_router", "shared_up", "shared_down", "latent_down",
                 "route_tiles", "ungated_up", "ungated_down", "epilogue_vec",

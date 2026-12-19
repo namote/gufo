@@ -30,6 +30,72 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 AR decode loss table; pack-once attention and packed shared-down rows (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: 8e4c4c64d (`build/m5/dec/bins/c4`);
+candidate `bins/c8` (kept), experiments `bins/x0`, `x1` (upper bounds,
+garbage output), `c5`/`c6`/`c7` (rejected). Script
+`build/m5/dec/final5.sh`, raw results `build/m5/dec/out/f10..f13`,
+rejected patch `build/m5/dec/rejected-read-q8.patch`.
+
+- **Loss table (roctracer, decode, per token).** Serialized kernel sum
+  27.42 ms, 968 launches; ideal at 240 GB/s by bytes 22.59 ms. Measured /
+  ideal ms (efficiency): routed MXFP4 4.59 / 3.90 (85 %), GDP q/k/v 7.79 /
+  7.35 (94 %), attention q/o + shared expert 4.36 / 4.01 (92 %), head 3.72 /
+  3.57 (96 %), latent Q8 0.72 / 0.585 (81 %), GDP gate/out 1.50 / 1.39
+  (93 %), dense 1.45 / 1.34 (93 %), router BF16 0.435 / 0.367 (84 %).
+  Small kernels: Normalize 0.88 (129 launches, wide reads 8-10 us each),
+  fused GDP 0.53 (16.5 us x 32), RouterTopK 0.28, Pack 0.25 (185),
+  BuildTiles 0.21, WideWrite 0.13, Attention 0.125, Marker 0.10, Combine
+  0.09. Unserialized: big-GEMV union 25.0 ms of 29.46 traced wall;
+  bandwidth idle 4.4 ms, of which gaps 2.1 (about 1.5 ms is the host gap
+  at the token boundary, outside the probe's timing); on the main stream
+  Normalize 0.79, GDP 0.24, Pack 0.14, WideWrite 0.07. The side lane
+  (routed MoE) is never on the critical path. Ranked loss: dependent small
+  launches (~2-3 us each) > routed MXFP4 (85 %) > GEMV tails.
+- **Upper bounds (garbage output, timing only).** x0, all 129 main-stream
+  packs skipped: 26.44 -> 26.23 ms/token (-0.20, ~1.6 us a launch). x1, the
+  72 wide writes skipped: 26.46 -> 26.23 (-0.23, ~3.2 us a launch).
+- **Wide read publishes packed Q8_1 rows (rejected: slower).** The norm /
+  gathered wide read wrote the packed rows its consumer needs
+  (`kGdnInputQ8`, input_q8, read_q8), launches 968 -> 848. Per-element
+  quantize in the norm (c5): 26.60 ms (Q8 reads 9.5 -> 16.4 us
+  serialized); one lane per 32-value block (c6): 26.44-26.45 (no gain,
+  reads +3.5 us each); interleaved register lanes (c7): 26.85-26.87. The
+  read is latency-bound on its reduction; adding the block max/sum to it
+  costs more than the separate pack launch saves. Patch kept outside the
+  tree.
+- **Attention Q/K/V packed once; clamped ReLU^2 writes the down
+  projection's packed rows (kept).** Row passes set the shared attention
+  family's `q8_inputs = 7`: one `quantize` and three `project_q8_*` instead
+  of one pack per projection. The shared MoE family gains
+  `MoeFeatures::packed_activation` and `SharedDown::kPacked`: for an
+  ungated dense shared expert on the main lane (no side lane, no gate or
+  down terms) the plan emits `shared_up_q8` / `shared_down_q8`, and
+  `ClampedSquaredReluRows` quantizes its output with
+  `w8a8::QuantizeQ8_1Lane` (byte-equal to `PackRows`, checked in
+  `latent_moe_ops_test`). Mistral 5's dense FFN takes the same pair
+  (`up_q8` / `down_q8`) on row passes; prefill is unchanged. Launches -48 a
+  token. Decode (probe, median ms/token, c4 c8 c8 c4 c8 c4): 26.49 / 26.33
+  / 26.34 / 26.47 / 26.33 / 26.45 -> -0.5 %. Logits byte-identical to
+  production at rows 1, 16 and MTP (NLL 1.044248 / 1.048226, MTP 2.654043
+  36/87; F32 reference mean KL 0.00089, max 0.0132, top-1 89/89).
+  `mtp_greedy` (32/436) passes. Serving `-j 4` (candidate): AR c2 62.8, c4 100.2 /
+  97.7; MTP adaptive c2 71.1, c2b 72.6, c4 105.3 / 98.5 tok/s, ALL_EQUAL
+  (previous entry's production 63.2 / 100.1 / 98.7, noisy). Single session,
+  7 prompts, AR 36.7 -> 36.9 tok/s on the short prompts, MTP adaptive
+  equal; outputs production = candidate, AR = MTP on all 7. Qwen (shared
+  attention and MoE families touched, Qwen routes unchanged; c4 c8 c8 c4,
+  tg128): q4 AR 58.77 / 58.76 / 58.76 / 58.79, MTP 88.39 / 88.82 / 88.90 /
+  89.02; fng AR 27.34 (first-run outlier on production) / 31.17 / 31.17 /
+  31.23, MTP 40.76 / 41.01 / 41.18 / 41.12; c03 AR 33.55 / 33.55 / 33.55 /
+  33.56, MTP 50.91 / 50.79 / 50.90 / 50.85: equal.
+- **Next.** The wide write followed by the next layer's read is the largest
+  launch-bound pair left (x1: 0.23 ms); fuse them as one plan rule. Routed
+  MXFP4 at 85 % in the model against 92 % standalone is the largest
+  bandwidth loss (0.7 ms).
+
 ## Mistral 5 shared add in the wide write; routed MXFP4 wide lanes; four-strip users (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.

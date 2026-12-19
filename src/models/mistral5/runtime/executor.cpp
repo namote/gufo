@@ -593,7 +593,7 @@ struct Session::Impl {
   /// moe_program[prefill]: trunk feed-forward visits, whose write adds the
   /// returned shared rows; mtp_moe[prefill]: the MTP block's, whole.
   Program gdp_program[2][2], attn_program[2][2], moe_program[2], mtp_moe[2],
-      dense_ffn;
+      dense_ffn[2];
   RoutedMoe moe_split;
   Program mixer_rest, feed_shared, feed_finish;
   /// projection_half: prompt projections where hip::w8a8::Q8HalfTiles holds.
@@ -1015,6 +1015,21 @@ struct Session::Impl {
     void project_q() { e.Project(r.wq, e.mixed, e.q, e.rows); }
     void project_k() { e.Project(r.wk, e.mixed, e.k, e.rows); }
     void project_v() { e.Project(r.wv, e.mixed, e.v, e.rows); }
+    /// Row passes: the input packed once for Q, K and V.
+    void quantize() {
+      Check(
+          hip::ggml::PackRows(e.mixed, e.q8_rows, e.rows, r.wq.cols, e.stream),
+          "Q8_1 row packing");
+    }
+    void project_q8_q() {
+      ProjectPacked(r.wq, e.q8_rows, e.q, e.rows, e.stream);
+    }
+    void project_q8_k() {
+      ProjectPacked(r.wk, e.q8_rows, e.k, e.rows, e.stream);
+    }
+    void project_q8_v() {
+      ProjectPacked(r.wv, e.q8_rows, e.v, e.rows, e.stream);
+    }
     void store_k() {
       for (const auto& l : lanes)
         hip::kv::StoreKv(e.k + std::size_t{l.offset} * KvRow(), K(l), l.rows,
@@ -1126,10 +1141,21 @@ struct Session::Impl {
           r.dense_up.rows, e.c.activation_clamp, e.stream);
     }
     void down() { e.Project(r.dense_down, e.dense_act, e.ffn_out, e.rows); }
+    /// Row passes: the activation writes the down projection's packed rows
+    /// in place of its float rows.
+    void up_q8() {
+      e.Project(r.dense_up, e.mix, e.dense_act, e.rows);
+      hip::activation::ClampedSquaredReluRows(
+          e.dense_act, nullptr, nullptr, e.rows, r.dense_up.rows,
+          r.dense_up.rows, e.c.activation_clamp, e.stream, e.q8_rows);
+    }
+    void down_q8() {
+      ProjectPacked(r.dense_down, e.q8_rows, e.ffn_out, e.rows, e.stream);
+    }
   };
   bool Dense(const ResidentBlock& r) {
     DenseFrame f{*this, r};
-    return core::plan::ExecutePlan(dense_ffn, &f);
+    return core::plan::ExecutePlan(dense_ffn[pass.prefill], &f);
   }
 
   // -------------------------------------------------------------- MoE
@@ -1157,6 +1183,17 @@ struct Session::Impl {
     }
     void shared_down() {
       e.Project(r.shared_down, e.shared_act, e.shared, e.rows, q);
+    }
+    /// Row passes (SharedDown::kPacked): the activation writes the down
+    /// projection's packed rows in place of its float rows.
+    void shared_up_q8() {
+      e.Project(r.shared_up, e.mix, e.shared_act, e.rows, q);
+      hip::activation::ClampedSquaredReluRows(
+          e.shared_act, nullptr, nullptr, e.rows, r.shared_up.rows,
+          r.shared_up.rows, e.c.activation_clamp, q.stream, q.q8_rows);
+    }
+    void shared_down_q8() {
+      ProjectPacked(r.shared_down, q.q8_rows, e.shared, e.rows, q.stream);
     }
     void latent_down() {
       e.Project(r.latent_down, e.shortcut, e.latent, e.rows, q);
@@ -1498,7 +1535,11 @@ void Session::Impl::Build() {
       {"wmma_dense", FamilyKernel<&A::wmma_dense>},
       {"wmma_sparse", FamilyKernel<&A::wmma_sparse>},
       {kPerQuery, FamilyKernel<&A::per_query>},
-      {"output", FamilyKernel<&A::output>}};
+      {"output", FamilyKernel<&A::output>},
+      {"quantize", FamilyKernel<&A::quantize>},
+      {"project_q8_q", FamilyKernel<&A::project_q8_q>},
+      {"project_q8_k", FamilyKernel<&A::project_q8_k>},
+      {"project_q8_v", FamilyKernel<&A::project_q8_v>}};
   using M = MoeFrame;
   const core::plan::KernelTable moe_kernels{
       {"router", FamilyKernel<&M::router>},
@@ -1517,10 +1558,14 @@ void Session::Impl::Build() {
       {"epilogue_half", FamilyKernel<&M::epilogue_half>},
       {"latent_norm", FamilyKernel<&M::latent_norm>},
       {"latent_up", FamilyKernel<&M::latent_up>},
-      {"shared_add", FamilyKernel<&M::shared_add>}};
+      {"shared_add", FamilyKernel<&M::shared_add>},
+      {"shared_up_q8", FamilyKernel<&M::shared_up_q8>},
+      {"shared_down_q8", FamilyKernel<&M::shared_down_q8>}};
   const core::plan::KernelTable dense_kernels{
       {"up", FamilyKernel<&DenseFrame::up>},
-      {"down", FamilyKernel<&DenseFrame::down>}};
+      {"down", FamilyKernel<&DenseFrame::down>},
+      {"up_q8", FamilyKernel<&DenseFrame::up_q8>},
+      {"down_q8", FamilyKernel<&DenseFrame::down_q8>}};
   using P = Projection;
   const core::plan::KernelTable projection_kernels{
       {"pack_rows", FamilyKernel<&P::pack_rows>},
@@ -1550,6 +1595,7 @@ void Session::Impl::Build() {
     for (bool sparse : {false, true})
       attn_program[prefill][sparse] = AttentionProgram(
           c, {prefill, sparse}, m.options.context, attention_kernels);
+    dense_ffn[prefill] = DenseFfnProgram(p, dense_kernels);
   }
   // The feed-forward visits add the shared rows: the trunk's MoE programs
   // must return them, and the routed part must end the decode program.
@@ -1562,7 +1608,6 @@ void Session::Impl::Build() {
   projection_half = decoder::BuildDensePlan(
       decoder::SelectDense(kQ8HalfProjection, DenseKey({true, false})),
       projection_kernels);
-  dense_ffn = DenseFfnProgram(dense_kernels);
   if (!mtp)
     return;
   attn_cache = AttentionCacheProgram(attention_kernels);
