@@ -176,17 +176,9 @@ using qwen4exp::kKvarnRingTokens;
 using qwen4exp::KvarnCellStart;
 using qwen4exp::KvarnPlaneRow;
 
-/// A `kv_blocks` value for the K/V writers (PrepareAttention,
-/// AttentionF16Gemm, StoreKv) of a KVarN session: position p goes to row
-/// KvarnPlaneRow(p) of the session's FP16 sink and tail ring
-/// ([kKvarnPlaneTokens][kv row] per layer) instead of a block-table row.
-/// Readers never take it.
 using hip::attention::kKvarnFp16RowTag;
-inline const std::uint32_t* KvarnFp16Rows() noexcept {
-  return reinterpret_cast<const std::uint32_t*>(kKvarnFp16RowTag);
-}
-
 using hip::attention::kKvarnRingRows;
+using hip::attention::KvarnFp16Rows;
 using hip::attention::KvarnReadView;
 
 using hip::kv::KvarnQuantizeGroups;

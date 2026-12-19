@@ -130,38 +130,42 @@ int main() {
     options.draft_tokens = 7;
     // Room for a prompt past the indexer's keep and its decode.
     options.context = 8192;
-    const auto model = rt::LoadDeviceModel(path, options);
-    const auto top_k = rt::ConfigOf(*model).attention.indexer.top_k;
-    hipStream_t stream{};
-    if (hipStreamCreate(&stream) != hipSuccess)
-      throw std::runtime_error("cannot create a stream");
     bool ok = true;
-    // Dense contexts: up to three drafts (the narrow selection rows) and
-    // seven (the wide ones), fixed and adaptive widths.
-    const auto want = Autoregressive(model, stream, kPrompt);
-    for (const auto mode : {WidthMode::kFixed, WidthMode::kAdaptive})
-      for (const std::uint32_t drafts : {3U, 7U})
-        ok = Cycles(
-                 model, stream, kPrompt, drafts, mode, want,
-                 std::string(mode == WidthMode::kFixed ? "fixed" : "adaptive") +
-                     ", " + std::to_string(drafts) + " drafts") &&
-             ok;
-    // The boundary: verification passes whose earlier rows still see at
-    // most top-k positions while their last row sees more.
-    auto boundary = LongPrompt(top_k);
-    boundary.resize(top_k - 3);
-    ok = Cycles(model, stream, boundary, 7, WidthMode::kFixed,
-                Autoregressive(model, stream, boundary),
-                "top-k boundary, 7 drafts") &&
-         ok;
-    // Sparse contexts: verification rows past the indexer's keep.
-    auto prompt = LongPrompt(top_k);
-    if (prompt.size() + kTokens + 8 > options.context)
-      throw std::runtime_error("the sparse case needs a larger context");
-    ok = Cycles(model, stream, prompt, 7, WidthMode::kFixed,
-                Autoregressive(model, stream, prompt), "sparse, 7 drafts") &&
-         ok;
-    (void)hipStreamDestroy(stream);
+    for (const int bits : {0, 4, 6, 8}) {
+      options.kvarn_bits = bits;
+      std::cout << "MTP greedy kvarn=" << bits << std::endl;
+      const auto model = rt::LoadDeviceModel(path, options);
+      const auto top_k = rt::ConfigOf(*model).attention.indexer.top_k;
+      hipStream_t stream{};
+      if (hipStreamCreate(&stream) != hipSuccess)
+        throw std::runtime_error("cannot create a stream");
+      // Dense contexts: up to three drafts (the narrow selection rows) and
+      // seven (the wide ones), fixed and adaptive widths.
+      const auto want = Autoregressive(model, stream, kPrompt);
+      for (const auto mode : {WidthMode::kFixed, WidthMode::kAdaptive})
+        for (const std::uint32_t drafts : {3U, 7U})
+          ok = Cycles(model, stream, kPrompt, drafts, mode, want,
+                      std::string(mode == WidthMode::kFixed ? "fixed"
+                                                            : "adaptive") +
+                          ", " + std::to_string(drafts) + " drafts") &&
+               ok;
+      // The boundary: verification passes whose earlier rows still see at
+      // most top-k positions while their last row sees more.
+      auto boundary = LongPrompt(top_k);
+      boundary.resize(top_k - 3);
+      ok = Cycles(model, stream, boundary, 7, WidthMode::kFixed,
+                  Autoregressive(model, stream, boundary),
+                  "top-k boundary, 7 drafts") &&
+           ok;
+      // Sparse contexts: verification rows past the indexer's keep.
+      auto prompt = LongPrompt(top_k);
+      if (prompt.size() + kTokens + 8 > options.context)
+        throw std::runtime_error("the sparse case needs a larger context");
+      ok = Cycles(model, stream, prompt, 7, WidthMode::kFixed,
+                  Autoregressive(model, stream, prompt), "sparse, 7 drafts") &&
+           ok;
+      (void)hipStreamDestroy(stream);
+    }
     if (!ok)
       return 1;
     std::cout << "mistral5 mtp greedy: ok\n";

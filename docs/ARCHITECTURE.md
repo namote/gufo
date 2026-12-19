@@ -226,6 +226,17 @@ The input join stages new PLE n-gram history until the lane publishes.
 Batched draft writes acquire a lane epoch at their first cache write
 and publish through an append receipt after queue completion.
 
+The decoder also supports a direct KVarN ring for token-selected attention.
+Mistral 5 binds the same rotation, group quantizer, WMMA and per-query
+readers for prefill and verification. Each query reads complete 128-token
+groups before its own group. The first 128 tokens stay in FP16. The ring
+holds the leading partial group and a full prompt pass, so a 2,048-row
+pass needs no staging copies. A rewind exposes only complete groups of the
+accepted prefix. The next write recomputes any group that the discarded
+suffix had completed. Snapshots share the packed append rows and save
+the sink and current window separately. The token index and MTP use their
+own FP16 planes.
+
 **CPU-testable.** Plans are data. Tests build the plan for every model
 config, pass kind, ragged row count and add-term combination without a GPU
 and check invariants: every slot is written before it is read, in the format

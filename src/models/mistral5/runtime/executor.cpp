@@ -21,6 +21,8 @@
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/ggml/rows.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
+#include "src/kernels/rocm/kv/quantize_groups.hpp"
 #include "src/kernels/rocm/kv/store.hpp"
 #include "src/kernels/rocm/moe/exl3_projection.hpp"
 #include "src/kernels/rocm/moe/group.hpp"
@@ -153,6 +155,12 @@ class DeviceModel {
 public:
   Config config;
   LoadOptions options;
+  hip::kv::KvarnQuantizers quantizers{};
+  std::uint32_t KvPlaneRows() const {
+    return options.kvarn_bits
+               ? std::min(options.context, hip::attention::kKvarnPlaneTokens)
+               : options.context;
+  }
   WideMatrix embedding;
   Q8Matrix head;
   Bytes readout, final_norm;
@@ -365,6 +373,21 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
   Require(hip::residual::WideReadShape(c.residual.streams, c.hidden) &&
               hip::residual::WideWriteShape(c.residual.streams, c.hidden),
           "the wide residual kernels do not take this stream geometry");
+  if (const auto bits = options.kvarn_bits) {
+    const auto dim = c.attention.head_dim;
+    Require(hip::attention::SupportedKvarnBits(bits) &&
+                hip::KvarnSupportsHeadDim(dim),
+            "unsupported KVarN precision or head width");
+    // The direct writer must retain the incomplete group leading a pass,
+    // including after a speculative rewind. Longer prompts take more passes.
+    const auto limit = hip::attention::kKvarnDirectRows;
+    Require(options.draft_tokens < limit,
+            "verification rows exceed the KVarN ring");
+    model->options.chunk_rows = std::min(options.chunk_rows, limit);
+    model->quantizers = hip::kv::ResolveKvarnQuantizers(bits, dim);
+    Check(hip::attention::PrepareInputs(), "KVarN rotations module");
+    Check(hip::kv::PrepareQuantizer(), "KVarN quantizer module");
+  }
   Encoder enc(c, model->options, model->bytes);
   model->embedding = enc.Wide(checkpoint->embedding);
   std::uint32_t head_rows = 0;
@@ -416,8 +439,7 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
             "speculative decoding needs the checkpoint's MTP module");
     Require(c.mtp->layers == 1,
             "the MTP module must be one layer applied at every depth");
-    // The module's attention runs the trunk's attention programs and
-    // indexer scratch.
+    // The module shares indexer scratch and runs a plain cache program.
     Require(c.mtp->indexer.heads == c.attention.indexer.heads &&
                 c.mtp->indexer.head_dim == c.attention.indexer.head_dim,
             "the MTP indexer must have the trunk indexer's heads and head "
@@ -466,6 +488,9 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
 
 const Config& ConfigOf(const DeviceModel& model) {
   return model.config;
+}
+int KvarnBitsOf(const DeviceModel& model) {
+  return model.options.kvarn_bits;
 }
 std::size_t ResidentBytes(const DeviceModel& model) {
   return model.bytes;
@@ -542,6 +567,7 @@ struct Session::Impl {
   };
   struct AttentionState {
     __half *kv{}, *index{};  ///< kv: K rows then V rows
+    std::uint8_t* records{};
   };
   std::vector<GdpState> gdp;
   std::vector<AttentionState> attn;
@@ -598,7 +624,7 @@ struct Session::Impl {
   Program mixer_rest, feed_shared, feed_finish;
   /// projection_half: prompt projections where hip::w8a8::Q8HalfTiles holds.
   Program projection[2], projection_half;
-  Program mtp_program[2], attn_cache;
+  Program mtp_program[2], attn_cache, mtp_attention[2];
 
   // pass state
   std::uint32_t rows{}, start{};
@@ -1002,6 +1028,7 @@ struct Session::Impl {
     const ResidentBlock& r;
     std::span<const AttentionLane> lanes;
     const Indexer& ix;
+    int bits{};
     std::uint32_t KvRow() const {
       return e.c.attention.kv_heads * e.c.attention.head_dim;
     }
@@ -1010,7 +1037,20 @@ struct Session::Impl {
     }
     __half* K(const AttentionLane& l) const { return l.s->kv; }
     __half* V(const AttentionLane& l) const {
-      return l.s->kv + std::size_t{e.m.options.context} * KvRow();
+      const std::size_t rows = bits ? e.m.KvPlaneRows() : e.m.options.context;
+      return l.s->kv + rows * KvRow();
+    }
+    const std::uint32_t* StoreRows() const {
+      return bits ? hip::attention::KvarnFp16Rows() : nullptr;
+    }
+    hip::attention::KvarnReadView View(const AttentionLane& l) const {
+      // Each query reads exactly the records of groups ending at or
+      // before it, even inside a prompt pass or verification.
+      return {.k_fp16 = K(l),
+              .v_fp16 = V(l),
+              .records = l.s->records,
+              .kv_heads = e.c.attention.kv_heads,
+              .bits = bits};
     }
     void project_q() { e.Project(r.wq, e.mixed, e.q, e.rows); }
     void project_k() { e.Project(r.wk, e.mixed, e.k, e.rows); }
@@ -1033,13 +1073,39 @@ struct Session::Impl {
     void store_k() {
       for (const auto& l : lanes)
         hip::kv::StoreKv(e.k + std::size_t{l.offset} * KvRow(), K(l), l.rows,
-                         KvRow(), l.d_start, e.stream);
+                         KvRow(), l.d_start, e.stream, StoreRows());
     }
     void store_v() {
       for (const auto& l : lanes)
         hip::kv::StoreKv(e.v + std::size_t{l.offset} * KvRow(), V(l), l.rows,
-                         KvRow(), l.d_start, e.stream);
+                         KvRow(), l.d_start, e.stream, StoreRows());
     }
+    void rotate_kv() {
+      const auto& a = e.c.attention;
+      for (const auto& l : lanes)
+        hip::attention::RotateKvRows(K(l), V(l), l.rows, a.kv_heads, l.d_start,
+                                     e.stream, hip::attention::kKvarnRingRows,
+                                     a.head_dim);
+    }
+    void quant_boundary() {
+      // A rejected suffix may have completed a group. It becomes readable
+      // only when this frontier completes and rewrites that group again.
+      const auto heads = e.c.attention.kv_heads;
+      for (const auto& l : lanes) {
+        const auto before = hip::KvarnReadGroups(l.start);
+        const auto after = hip::KvarnReadGroups(l.start + l.rows);
+        if (after > before)
+          e.m.quantizers.groups(K(l), V(l), 0, l.s->records, 0, nullptr, heads,
+                                1, before + 1, after - before, e.stream,
+                                hip::attention::kKvarnRingRows);
+      }
+    }
+    void Rotate(float* x) {
+      const auto& a = e.c.attention;
+      hip::attention::RotateHeadRows(x, e.rows * a.heads, e.stream, a.head_dim);
+    }
+    void rotate_q() { Rotate(e.q); }
+    void rotate_context() { Rotate(e.ctx); }
     void index_key() {
       e.ProjectWide(r.index_k, e.mixed, e.ik, e.rows, e.stream);
     }
@@ -1074,50 +1140,45 @@ struct Session::Impl {
           launch.For(n)(e.iq + row * ix.heads * ix.head_dim, l.s->index,
                         e.mask + row * e.mask_words, e.scores, n, l.d_start,
                         first, ix.heads, ix.head_dim, 1, ix.top_k, e.mask_words,
-                        e.m.options.context, e.stream, 0, nullptr,
-                        e.iw + row * ix.heads);
+                        e.m.options.context, e.stream, l.start + first + n,
+                        nullptr, e.iw + row * ix.heads);
         }
       }
     }
-    // The family's tiled layout emits WMMA ops over four row ranges
-    // (sparse 0, 2; dense 1, 3). A pass is wholly dense or wholly sparse
-    // here, so range 1 attends a dense pass and range 0 a sparse one; the
-    // other ranges are empty.
-    bool wmma_dense(const BoundLaunch& op) {
-      if (op.shape.range != 1 || e.pass.sparse)
+    // A WMMA query tile shares its first row's KVarN source. Split
+    // the leading partial group; the aligned tiles that follow divide
+    // the group exactly. Every tile in a pass uses the same mask kind.
+    bool wmma(const BoundLaunch& op) {
+      const auto& l = lanes.front();
+      const auto ranges = decoder::AttentionTileShapes<hip::kKvarnGroupTokens>(
+          {l.start, l.rows, l.sparse ? 0U : l.rows, 0, bits != 0, false, true});
+      const auto tile = ranges.at(op.shape.range);
+      if (!tile.rows)
         return true;
       const auto& a = e.c.attention;
-      const auto run = hip::attention::ResolveWmmaAttention(
-          hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
-          false, 0);
-      const auto& l = lanes.front();
-      return run && run(e.q, nullptr, K(l), V(l), nullptr, 0, e.ctx, e.rows,
-                        l.start, a.heads, a.kv_heads, a.head_dim, 1, e.stream,
-                        false, nullptr, nullptr, 0);
-    }
-    // Sparse prompt chunks: the masked WMMA tile over the token selection.
-    bool wmma_sparse(const BoundLaunch& op) {
-      if (op.shape.range != 0)
-        return true;
-      const auto& a = e.c.attention;
-      const auto run = hip::attention::ResolveWmmaAttention(
-          hip::attention::WmmaPrefillKernel(a.heads, a.kv_heads, a.head_dim),
-          true, 0);
-      const auto& l = lanes.front();
-      return run && run(e.q, nullptr, K(l), V(l), e.mask, e.mask_words, e.ctx,
-                        e.rows, l.start, a.heads, a.kv_heads, a.head_dim,
-                        hip::attention::kWmmaTokenRatio, e.stream, false,
-                        nullptr, nullptr, 0);
+      const std::size_t first = tile.first_row;
+      const auto offset = first * QueryRow();
+      const auto view = View(l);
+      return hip::attention::WmmaCausalAttention(
+          e.q + offset, nullptr, K(l), V(l),
+          l.sparse ? e.mask + first * e.mask_words : nullptr,
+          l.sparse ? e.mask_words : 0, e.ctx + offset, tile.rows,
+          l.start + tile.first_row, a.heads, a.kv_heads, a.head_dim,
+          hip::attention::kWmmaTokenRatio, e.stream, false, nullptr,
+          bits ? &view : nullptr);
     }
     void per_query() {
       const auto& a = e.c.attention;
-      for (const auto& l : lanes)
+      for (const auto& l : lanes) {
+        const auto view = View(l);
         hip::attention::Attention(
             e.q + std::size_t{l.offset} * QueryRow(), K(l), V(l),
             l.sparse ? e.mask + std::size_t{l.offset} * e.mask_words : nullptr,
             l.sparse ? e.mask_words : 0,
             e.ctx + std::size_t{l.offset} * QueryRow(), nullptr, 1, l.rows,
-            l.d_start, a.heads, a.kv_heads, a.head_dim, 1, e.stream);
+            l.d_start, a.heads, a.kv_heads, a.head_dim, 1, e.stream, nullptr,
+            nullptr, 0, nullptr, bits ? &view : nullptr);
+      }
     }
     void output() { e.Project(r.wo, e.ctx, e.block_out, e.rows); }
   };
@@ -1126,7 +1187,8 @@ struct Session::Impl {
     for (const auto& l : lanes)
       attention_lanes.push_back({&l.owner->attn[block], l.owner->d_start,
                                  l.offset, l.rows, l.start, l.sparse});
-    AttentionFrame f{*this, r, attention_lanes, c.attention.indexer};
+    AttentionFrame f{*this, r, attention_lanes, c.attention.indexer,
+                     m.options.kvarn_bits};
     return core::plan::ExecutePlan(attn_program[pass.prefill][pass.sparse], &f);
   }
 
@@ -1336,8 +1398,7 @@ struct Session::Impl {
     }
     bool attention() {
       auto f = Attention();
-      return core::plan::ExecutePlan(
-          e.attn_program[e.pass.prefill][e.pass.sparse], &f);
+      return core::plan::ExecutePlan(e.mtp_attention[e.pass.sparse], &f);
     }
     void residual() {
       hip::LaunchBatchedResidualAdd(e.mtp_x, e.block_out, e.mtp_res, e.rows,
@@ -1532,8 +1593,12 @@ void Session::Impl::Build() {
       {"index_query", FamilyKernel<&A::index_query>},
       {"index_weights", FamilyKernel<&A::index_weights>},
       {"select", FamilyKernel<&A::select>},
-      {"wmma_dense", FamilyKernel<&A::wmma_dense>},
-      {"wmma_sparse", FamilyKernel<&A::wmma_sparse>},
+      {"rotate_kv", FamilyKernel<&A::rotate_kv>},
+      {"quant_boundary", FamilyKernel<&A::quant_boundary>},
+      {"rotate_q", FamilyKernel<&A::rotate_q>},
+      {"rotate_context", FamilyKernel<&A::rotate_context>},
+      {"wmma_dense", FamilyKernel<&A::wmma>},
+      {"wmma_sparse", FamilyKernel<&A::wmma>},
       {kPerQuery, FamilyKernel<&A::per_query>},
       {"output", FamilyKernel<&A::output>},
       {"quantize", FamilyKernel<&A::quantize>},
@@ -1593,8 +1658,9 @@ void Session::Impl::Build() {
     projection[prefill] = decoder::BuildDensePlan(
         decoder::SelectDense(kQ8Projection, DenseKey(p)), projection_kernels);
     for (bool sparse : {false, true})
-      attn_program[prefill][sparse] = AttentionProgram(
-          c, {prefill, sparse}, m.options.context, attention_kernels);
+      attn_program[prefill][sparse] =
+          AttentionProgram(c, {prefill, sparse}, m.options.context,
+                           attention_kernels, m.options.kvarn_bits != 0);
     dense_ffn[prefill] = DenseFfnProgram(p, dense_kernels);
   }
   // The feed-forward visits add the shared rows: the trunk's MoE programs
@@ -1611,6 +1677,10 @@ void Session::Impl::Build() {
   if (!mtp)
     return;
   attn_cache = AttentionCacheProgram(attention_kernels);
+  // A full MTP pass is one row. Its separate history stays FP16.
+  for (bool sparse : {false, true})
+    mtp_attention[sparse] = AttentionProgram(
+        c, {false, sparse}, m.options.context, attention_kernels);
   const core::plan::KernelTable mtp_kernels{
       {"embed", FamilyKernel<&MtpFrame::embed>},
       {"joined", FamilyKernel<&MtpFrame::joined>},
@@ -1685,7 +1755,14 @@ std::size_t Session::Impl::Allocate(bool allocate) {
       for (std::uint32_t r = 0; r + 1 < verify_cap; ++r)
         record_slots.push_back({b, r, true, L.Add(history * sizeof(float))});
     } else {
-      add(attn[b].kv, 2 * context * kv * sizeof(__half));
+      add(attn[b].kv, 2 * std::size_t{m.KvPlaneRows()} * kv * sizeof(__half));
+      if (const auto bits = m.options.kvarn_bits) {
+        const auto plane = hip::KvarnRecordPlane(
+            1, a.kv_heads, bits, hip::KvarnValueOrder::kTokenMajor, bits,
+            a.head_dim);
+        add(attn[b].records,
+            (1 + hip::KvarnReadGroups(m.options.context)) * plane.row_bytes);
+      }
       add(attn[b].index, context * ix.head_dim * sizeof(__half));
     }
   }
@@ -2028,14 +2105,8 @@ void Session::Commit(std::uint32_t keep) {
 void Session::ForwardBatch(std::span<const BatchRows> lanes) {
   if (lanes.empty())
     throw std::invalid_argument("Mistral 5: an empty batch");
-  if (lanes.size() == 1) {
-    const auto& l = lanes.front();
-    if (l.verify)
-      l.session->Verify(l.tokens, l.logits);
-    else
-      l.session->Advance(l.tokens.front(), l.logits);
-    return;
-  }
+  if (!lanes.front().session)
+    throw std::invalid_argument("Mistral 5: a batch needs a session");
   auto& lead = *lanes.front().session;
   const auto& model = *lead.model_;
   auto& e = *lead.impl_;
@@ -2068,6 +2139,14 @@ void Session::ForwardBatch(std::span<const BatchRows> lanes) {
       if (t < 0 || static_cast<std::uint32_t>(t) >= vocab)
         throw std::out_of_range("Mistral 5: token id outside the vocabulary");
     total += static_cast<std::uint32_t>(n);
+  }
+  if (lanes.size() == 1) {
+    const auto& l = lanes.front();
+    if (l.verify)
+      l.session->Verify(l.tokens, l.logits);
+    else
+      l.session->Advance(l.tokens.front(), l.logits);
+    return;
   }
   const auto fail = [&] {
     for (const auto& l : lanes)
@@ -2201,9 +2280,11 @@ Session::AttentionRows Session::Cache(std::uint32_t block) const {
   if (block >= i.attn.size() || !i.attn[block].kv)
     throw std::invalid_argument("Mistral 5: not an attention block");
   const auto& a = i.c.attention;
-  return RowsOf(i.attn[block].kv, i.attn[block].index,
-                std::size_t{a.kv_heads} * a.head_dim, a.indexer.head_dim,
-                model_->options.context);
+  auto rows = RowsOf(i.attn[block].kv, i.attn[block].index,
+                     std::size_t{a.kv_heads} * a.head_dim, a.indexer.head_dim,
+                     model_->KvPlaneRows());
+  rows.records = reinterpret_cast<std::byte*>(i.attn[block].records);
+  return rows;
 }
 
 Session::AttentionRows Session::MtpCache() const {
@@ -2248,8 +2329,8 @@ void Session::RestoreFrontier(std::uint32_t position, std::uint32_t mtp_entry,
   const auto owed = position - mtp_entry;
   if (position > model_->options.context || mtp_entry > position ||
       (!i.mtp && (mtp_entry || !owed_tokens.empty())) ||
-      (i.mtp &&
-       (owed > i.rows_cap || owed_tokens.size() != (owed ? owed - 1 : 0))))
+      (i.mtp && ((position && !owed) || owed > i.verify_cap ||
+                 owed_tokens.size() != (owed ? owed - 1 : 0))))
     throw std::invalid_argument("Mistral 5: invalid restored frontier");
   for (const auto t : owed_tokens)
     if (t < 0 || static_cast<std::uint32_t>(t) >= model_->config.vocab)

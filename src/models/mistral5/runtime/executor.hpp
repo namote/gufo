@@ -72,6 +72,8 @@ struct LoadOptions {
   quant::Mxfp4Nibbles nibbles{quant::Mxfp4Nibbles::kLowEven};
   /// Host threads encoding weights at load; zero uses the hardware's.
   unsigned workers{};
+  /// Symmetric KVarN bits for trunk attention. Zero stores FP16.
+  int kvarn_bits{};
 };
 
 class DeviceModel;
@@ -82,6 +84,7 @@ class DeviceModel;
 std::shared_ptr<const DeviceModel> LoadDeviceModel(
     const std::filesystem::path& directory, const LoadOptions& options);
 const Config& ConfigOf(const DeviceModel& model);
+int KvarnBitsOf(const DeviceModel& model);
 /// Device bytes of the resident weights.
 std::size_t ResidentBytes(const DeviceModel& model);
 /// The load's capacities: positions per session and rows per pass.
@@ -193,11 +196,12 @@ public:
   /// Recurrent block `block`'s state and convolution history.
   [[nodiscard]] StateSpan RecurrentState(std::uint32_t block) const;
   [[nodiscard]] StateSpan ConvolutionHistory(std::uint32_t block) const;
-  /// FP16 rows from row zero at the load's context: K, V and indexer keys of
+  /// K and V planes, FP16 index keys and optional packed records of
   /// attention block `block`, or of the MTP module (MtpCache).
   struct AttentionRows {
     std::byte *key{}, *value{}, *index{};
     std::size_t kv_row{}, index_row{};  ///< bytes per row
+    std::byte* records{};               ///< group zero reserved for the sink
   };
   [[nodiscard]] AttentionRows Cache(std::uint32_t block) const;
   [[nodiscard]] AttentionRows MtpCache() const;

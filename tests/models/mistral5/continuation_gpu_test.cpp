@@ -81,7 +81,8 @@ Checkpoint Capture(m5::ContinuationAdapter& adapter, cache::Slot& slot,
         first = end;
       }
     } else {
-      auto& bytes = result.bytes.emplace_back(d.state_bytes);
+      auto& bytes =
+          result.bytes.emplace_back(cache::PrivateStateBytes(d, rows));
       const auto half = bytes.size() / 2 + 3;
       auto second = Acquire(pool);
       Wait(adapter.CapturePrivatePiece(
@@ -215,11 +216,12 @@ std::vector<std::int32_t> Tokens(std::size_t count, std::int32_t seed) {
   return out;
 }
 
-bool RunMode(const std::string& path, std::uint32_t drafts) {
+bool RunMode(const std::string& path, std::uint32_t drafts, int bits = 0) {
   rt::LoadOptions options;
   options.chunk_rows = kChunk;
   options.context = 4096;
   options.draft_tokens = drafts;
+  options.kvarn_bits = bits;
   const auto model = rt::LoadDeviceModel(path, options);
   const auto layout = m5::LayoutOf(*model);
   m5::ContinuationAdapter adapter(
@@ -231,15 +233,32 @@ bool RunMode(const std::string& path, std::uint32_t drafts) {
   Guard guard;
   gufo::hip::TransferPool pool(8);
   const std::string tag =
-      drafts ? "mtp " + std::to_string(drafts) + " drafts" : "no mtp";
+      "drafts=" + std::to_string(drafts) + " kvarn=" + std::to_string(bits);
   const auto slot = [&] {
     return std::unique_ptr<m5::ContinuationSlot>(
         static_cast<m5::ContinuationSlot*>(
             adapter.CreateSlot(guard).release()));
   };
-  // A prompt of one chunk and a remainder: the boundary (700) is not a
-  // multiple of the chunk.
-  const auto prompt = Tokens(700, 0);
+  // In packed modes the ring has wrapped, the indexer is
+  // sparse and the next verification can straddle a group boundary.
+  const auto prompt = Tokens(bits ? 2558 : 700, 0);
+  {
+    auto owner = slot();
+    std::vector<float> output(owner->Execute().vocab());
+    const std::int32_t token = 1;
+    for (const auto& lane :
+         {rt::Session::BatchRows{nullptr, {&token, 1}, output},
+          rt::Session::BatchRows{&owner->Execute(), {}, output}}) {
+      bool refused = false;
+      try {
+        rt::Session::ForwardBatch({&lane, 1});
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      Require(refused && owner->Execute().position() == 0,
+              "invalid single lane accepted");
+    }
+  }
   const auto suffix_a = Tokens(61, 3), suffix_b = Tokens(45, 7);
   const auto tail = [](const std::vector<std::int32_t>& suffix) {
     return std::span(suffix).subspan(1);
@@ -247,7 +266,7 @@ bool RunMode(const std::string& path, std::uint32_t drafts) {
   bool ok = true;
 
   // Straight runs: the prompt with each suffix as one token stream, cut at
-  // the same pass ends the restored runs take (512, 700, then the suffix).
+  // the same pass ends the restored runs take.
   const auto straight = [&](const std::vector<std::int32_t>& suffix) {
     auto s = slot();
     Prefill(*s, prompt);
@@ -258,11 +277,41 @@ bool RunMode(const std::string& path, std::uint32_t drafts) {
   // The executor is deterministic: a second straight run is identical.
   ok = Same(straight(suffix_a), want_a, tag + ", repeat") && ok;
 
-  // Capture at 700 and continue the source slot itself.
+  // Capture the prompt and continue the source slot itself.
   auto source = slot();
   Prefill(*source, prompt);
   const auto at_prompt = Capture(adapter, *source, pool);
   const auto prompt_logits = source->logits;
+  if (bits && drafts) {
+    // The first two inputs would complete a record. Reject the second
+    // and replace it with a different token after checkpointing the rewind.
+    auto ar = slot(), verify = slot(), resumed = slot();
+    Restore(adapter, *ar, at_prompt, pool);
+    Restore(adapter, *verify, at_prompt, pool);
+    const std::int32_t sample[]{1091, 1268, 6106, 1307};
+    auto& v = verify->Execute();
+    std::vector<float> rows(std::size(sample) * v.vocab());
+    v.Verify(sample, rows);
+    v.Commit(1);
+    verify->logits.assign(rows.begin(), rows.begin() + v.vocab());
+    Require(v.position() == 2559, "commit did not rewind the record");
+    Restore(adapter, *resumed, Capture(adapter, *verify, pool), pool);
+    ar->Execute().Advance(sample[0], ar->logits);
+    for (const auto token : {1278, 1044, 1321}) {
+      for (auto* lane : {ar.get(), verify.get(), resumed.get()})
+        lane->Execute().Advance(token, lane->logits);
+      Require(verify->logits == resumed->logits,
+              "rejected group affected restored logits");
+      const auto greedy = [](const auto& logits) {
+        return std::max_element(logits.begin(), logits.end()) - logits.begin();
+      };
+      Require(greedy(verify->logits) == greedy(ar->logits),
+              "rejected group changed greedy output");
+    }
+    ok = Same(Decode(*verify, kDecode, 0), Decode(*resumed, kDecode, 0),
+              tag + ", overwritten record") &&
+         ok;
+  }
   Prefill(*source, tail(suffix_a));
   ok = Same(Decode(*source, kDecode, drafts), want_a, tag + ", source") && ok;
 
@@ -355,6 +404,9 @@ int main() {
   try {
     bool ok = RunMode(path, 0);
     ok = RunMode(path, 3) && ok;
+    ok = RunMode(path, 3, 4) && ok;
+    ok = RunMode(path, 0, 6) && ok;
+    ok = RunMode(path, 3, 8) && ok;
     return ok ? 0 : 1;
   } catch (const std::exception& e) {
     std::cerr << "mistral5 continuation: " << e.what() << '\n';

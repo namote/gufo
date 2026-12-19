@@ -73,17 +73,14 @@ constexpr WmmaPrefill WmmaPrefillKernel(std::uint32_t heads,
 }
 
 /// The masked WMMA tile reads its selection in blocks of this many tokens
-/// (one block per softmax lane), or token by token (kWmmaTokenRatio, plain
-/// F16 cache rows only). Other selection ratios attend their sparse rows
-/// with the per-query kernel.
+/// (one block per softmax lane), or token by token (kWmmaTokenRatio). Other
+/// selection ratios attend their sparse rows with the per-query kernel.
 inline constexpr std::uint32_t kWmmaMaskRatio = 4;
 inline constexpr std::uint32_t kWmmaTokenRatio = 1;
 
 /// Maximum extent of the selected-block mask for this WMMA tile geometry and
 /// selection ratio (the register-held union mask holds kWmmaMaskTokens /
-/// kWmmaMaskRatio blocks); 0 when the masked tile does not apply. Token
-/// selection reads plain F16 cache rows only (RunWmma refuses it over
-/// packed caches). The plan
+/// kWmmaMaskRatio blocks); 0 when the masked tile does not apply. The plan
 /// binds per-query attention for a larger sparse extent.
 [[nodiscard]] constexpr std::uint32_t WmmaPrefillContextLimit(
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t head_dim,

@@ -9,6 +9,15 @@ namespace gufo::hip::attention {
 inline constexpr std::uintptr_t kKvarnFp16RowTag = 1;
 inline constexpr std::uint32_t kKvarnRingRows = ~0U;
 
+/// A `kv_blocks` value for the K/V writers (PrepareAttention,
+/// AttentionF16Gemm, StoreKv) of a KVarN session: position p goes to row
+/// KvarnPlaneRow(p) of the session's FP16 sink and tail ring
+/// ([kKvarnPlaneTokens][kv row] per layer) instead of a block-table row.
+/// Readers never take it.
+inline const std::uint32_t* KvarnFp16Rows() noexcept {
+  return reinterpret_cast<const std::uint32_t*>(kKvarnFp16RowTag);
+}
+
 /// One layer's KVarN K/V as the attention kernels read it. Position j of a
 /// query at position p is
 ///   * a sink row for j < 128 (from staging in a chunk starting in the sink);

@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "src/cache/types.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 
 namespace gufo::families::decoder {
 
@@ -43,6 +44,22 @@ protected:
                            part,
                            layer,
                            attributes...});
+  }
+  // One append row per completed group, then the private FP16 sink
+  // and current window of each plane (cache::PrivateStateBytes).
+  void AddKvarnSlots(unsigned layer, unsigned heads, unsigned dim, int bits,
+                     unsigned window) {
+    using Part = decltype(Component::part);
+    const auto plane = hip::KvarnRecordPlane(
+        1, heads, bits, hip::KvarnValueOrder::kTokenMajor, bits, dim);
+    AddSlot(Part::kKvarnRecords, plane.row_bytes, 0, layer, 1, 1);
+    const auto width = std::size_t{heads} * dim * sizeof(std::uint16_t);
+    for (const auto part : {Part::kKvarnKeyTail, Part::kKvarnValueTail}) {
+      AddSlot(part, 0, hip::kKvarnSinkTokens * width, layer, 0, 2);
+      auto& d = components_.back().descriptor;
+      d.row_bytes = width;
+      d.rows_per_chunk = window;
+    }
   }
   auto SlotPositions(auto position) const {
     std::vector<cache::ComponentPosition> result;

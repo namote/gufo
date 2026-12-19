@@ -11,28 +11,13 @@ namespace gufo::models::qwen4exp {
 
 using hip::attention::SupportedKvarnBits;
 
-/// The `--kv-cache-type` spelling of a session's trunk KV storage.
-[[nodiscard]] constexpr std::string_view KvCacheTypeName(bool kvarn, int bits) {
-  if (!kvarn)
-    return "fp16";
-  switch (bits) {
-    case 4:
-      return "kvarn-k4v4";
-    case 6:
-      return "kvarn-k6v6";
-    case 8:
-      return "kvarn-k8v8";
-    default:
-      return "invalid";
-  }
-}
-
 using hip::attention::kKvarnCellTokens;
 using hip::attention::kKvarnPlaneTokens;
 using hip::attention::kKvarnRingTokens;
 using hip::attention::KvarnCellStart;
 using hip::attention::KvarnHeldStart;
 using hip::attention::KvarnPlaneRow;
+using hip::attention::KvCacheTypeName;
 
 /// The tail of a session resumed at `position` from a saved frontier: its
 /// records reach the group floor and its ring holds FP16 rows from the

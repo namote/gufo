@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <span>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "src/kernels/rocm/attention/selected.hpp"
+#include "src/kernels/rocm/kv/kvarn_layout.hpp"
 #include "tests/kernels/sparse_attention_reference.hpp"
 
 namespace {
@@ -373,6 +375,99 @@ void CheckSelectedAttention() {
     }
 }
 
+// A direct-ring pass straddling a group after wrap. Give the records
+// known nonzero codes and factors and the FP16 rows unrelated values.
+// Each query must pick the right representation, even inside one pass.
+void CheckPackedTokens(int bits) {
+  namespace h = gufo::hip;
+  constexpr unsigned heads = 16, dim = 256, stride = heads * dim;
+  constexpr unsigned start = 2557, rows = 10, words = 83;
+  const Heads shape{heads, 1, dim, 1.0 / 16.0};
+  const auto layout =
+      h::KvarnRecord(bits, h::KvarnValueOrder::kTokenMajor, bits, dim);
+  std::vector<__half> packed(20 * layout.bytes / 2);
+  for (unsigned g = 1; g < 20; ++g) {
+    auto* base = packed.data() + g * layout.bytes / 2;
+    std::memset(base, 0xff, layout.k_scale);
+    for (unsigned i = 0; i < dim; ++i) {
+      base[layout.k_scale / 2 + i] = __float2half(1.F / 512);
+      base[layout.k_zero / 2 + i] = __float2half((int(i % 15) - 7) / 16.F);
+      base[layout.v_column / 2 + i] = __float2half((i % 8 + 1) / 8.F);
+    }
+    for (unsigned t = 0; t < 128; ++t) {
+      base[layout.k_column / 2 + t] = __float2half((t % 7 + 1) / 8.F);
+      base[layout.v_scale / 2 + t] = __float2half(1.F / 512);
+      base[layout.v_zero / 2 + t] = __float2half((int((t + g) % 13) - 6) / 8.F);
+    }
+  }
+  const auto k = Half(Random(2432 * dim, 47)), v = Half(Random(2432 * dim, 48));
+  const auto q = Random(rows * stride, 49);
+  Buffer<__half> dk(k), dv(v), records(packed);
+  Buffer<float> dq(q), out(q.size());
+  const a::KvarnReadView view{
+      .k_fp16 = dk.get(),
+      .v_fp16 = dv.get(),
+      .records = reinterpret_cast<const std::uint8_t*>(records.get()),
+      .kv_heads = 1,
+      .bits = bits};
+  std::vector<float> keys((start + rows) * dim), values(keys.size()),
+      want(q.size());
+  std::vector<std::uint32_t> masks(rows * words);
+  for (unsigned t = 0; t < rows; ++t) {
+    const auto query = start + t;
+    std::vector<std::uint32_t> visible;
+    // A union beyond the compact list followed by sparse, ragged lists.
+    for (unsigned j = 0; j <= query; ++j) {
+      if (t >= 3 && (j + 3 * t) % 41 && j != query)
+        continue;
+      visible.push_back(j);
+      masks[t * words + j / 32] |= 1U << (j % 32);
+      const auto row = j < 128 ? j : 128 + (j - 128) % 2304;
+      for (unsigned i = 0; i < dim; ++i) {
+        const auto n = j * dim + i;
+        if (j < 128 || j / 128 == query / 128) {
+          keys[n] = __half2float(k[row * dim + i]);
+          values[n] = __half2float(v[row * dim + i]);
+        } else {
+          const float code = ((1 << bits) - 1) / 512.F;
+          keys[n] = __half2float(__float2half(
+              (code + (int(i % 15) - 7) / 16.F) * ((j % 128) % 7 + 1) / 8.F));
+          values[n] = __half2float(
+              __float2half((code + (int((j % 128 + j / 128) % 13) - 6) / 8.F) *
+                           (i % 8 + 1) / 8.F));
+        }
+      }
+    }
+    Attend(shape, q.data() + t * stride, keys.data(), values.data(), visible,
+           want.data() + t * stride);
+  }
+  Buffer<std::uint32_t> mask(masks), pos(std::span(&start, 1));
+  const auto compare = [&](const char* label) {
+    const auto got = out.Get(want.size());
+    double worst = 0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      Require(std::isfinite(got[i]), "nonfinite packed context");
+      worst = std::max(worst, std::abs(double(got[i]) - want[i]));
+    }
+    Require(worst < 0.01, std::string(label) + " bits=" + std::to_string(bits) +
+                              " max error=" + std::to_string(worst));
+  };
+  for (const auto first : {0U, 3U}) {
+    Require(a::WmmaCausalAttention(
+                dq.get() + first * stride, nullptr, dk.get(), dv.get(),
+                mask.get() + first * words, words, out.get() + first * stride,
+                first ? rows - first : 3, start + first, heads, 1, dim, 1,
+                nullptr, false, nullptr, &view),
+            "packed token selection rejected");
+  }
+  compare("token-selected WMMA");
+  CheckHip(hipMemset(out.get(), 0, q.size() * sizeof(float)), "clear context");
+  a::Attention(dq.get(), dk.get(), dv.get(), mask.get(), words, out.get(),
+               nullptr, 1, rows, pos.get(), heads, 1, dim, 1, nullptr, nullptr,
+               nullptr, 0, nullptr, &view);
+  compare("token-selected per query");
+}
+
 // --- WMMA prefill ---
 
 void CheckWmmaPrefill() {
@@ -537,6 +632,8 @@ int main() {
     CheckBlockSelection();
     CheckSelectedAttention();
     CheckWmmaPrefill();
+    for (int bits : {4, 6, 8})
+      CheckPackedTokens(bits);
     CheckUngatedPrep();
   } catch (const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << '\n';

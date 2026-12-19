@@ -6,7 +6,8 @@
 //   mistral5_device_probe --model DIR (--tokens 1,2,3 | --tokens-file F)
 //       [--rows N] [--decode-from P] [--prompt-len P] [--top N]
 //       [--dump-logits F] [--dump-hidden F] [--context C]
-//       [--nibbles low|high] [--mtp] [--dump-mtp-logits F]
+//       [--kv-cache-type TYPE] [--nibbles low|high] [--mtp] [--dump-mtp-logits
+//       F]
 //
 // --rows N runs the tokens in passes of N rows (1, 5, 16, ...: one decode
 // row or a prompt chunk); --decode-from P runs tokens [P..] one row per pass
@@ -28,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/text/storage.hpp"
 #include "src/models/mistral5/runtime/executor.hpp"
 #include "tests/models/mistral5/probe_common.hpp"
 
@@ -42,7 +44,8 @@ namespace {
                "--tokens-file F) [--rows N (0: the load's default)] "
                "[--decode-from P] [--prompt-len "
                "P] [--top N] [--dump-logits F] [--dump-hidden F] [--context "
-               "C] [--nibbles low|high] [--mtp] [--dump-mtp-logits F] "
+               "C] [--kv-cache-type TYPE] [--nibbles low|high] [--mtp] "
+               "[--dump-mtp-logits F] "
                "[--last-logits]\n"
                "--last-logits: a pass returns only its last row's logits (the "
                "serving shape); NLL then covers pass-final rows only\n";
@@ -103,6 +106,11 @@ int main(int argc, char** argv) {
       hidden_path = value();
     } else if (arg == "--context") {
       options.context = Count(value());
+    } else if (arg == "--kv-cache-type") {
+      const auto type = gufo::cli::ParseKvCacheType(value());
+      if (!type || *type == gufo::cli::KvCacheType::kKvarnK4V2)
+        Usage("expected FP16 or symmetric KVarN storage");
+      options.kvarn_bits = gufo::cli::SymmetricKvBits(type);
     } else if (arg == "--last-logits") {
       last_logits = true;
     } else if (arg == "--mtp") {
@@ -139,15 +147,16 @@ int main(int argc, char** argv) {
       options.chunk_rows = rows ? std::max<std::uint32_t>(rows, 2) : 0;
     }
     const auto loaded = rt::LoadDeviceModel(model, options);
-    if (!rows)
+    if (!rows || rows > rt::ChunkRowsOf(*loaded))
       rows = rt::ChunkRowsOf(*loaded);
     const auto& config = rt::ConfigOf(*loaded);
     hipStream_t stream{};
     if (hipStreamCreate(&stream) != hipSuccess)
       throw std::runtime_error("cannot create a stream");
     rt::Session session(loaded, stream);
-    std::printf("chunk rows %u, session device bytes %zu\n",
-                rt::ChunkRowsOf(*loaded), rt::Session::DeviceBytes(*loaded));
+    std::printf("chunk rows %u, session device bytes %zu, KVarN bits %d\n",
+                rt::ChunkRowsOf(*loaded), rt::Session::DeviceBytes(*loaded),
+                rt::KvarnBitsOf(*loaded));
     std::ofstream logits_out, hidden_out, mtp_out;
     if (!mtp_path.empty())
       mtp_out.open(mtp_path, std::ios::binary);

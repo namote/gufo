@@ -18,6 +18,7 @@
 #include "src/core/logging.hpp"
 #include "src/core/text/hip_text_runner.hpp"
 #include "src/core/text/model_load.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 #include "src/models/mistral5/chat_template.hpp"
 #include "src/models/mistral5/continuation_adapter.hpp"
 #include "src/models/mistral5/mtp_cycle.hpp"
@@ -119,10 +120,12 @@ public:
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    const auto bits = rt::KvarnBitsOf(*model_);
     return {.model_id = model_id_,
             .state_abi = std::string(StateAbi()),
             .max_context = max_context_,
-            .kv_cache_type = "f16",
+            .kv_cache_type =
+                std::string(hip::attention::KvCacheTypeName(bits != 0, bits)),
             .kv_layout_version = 1,
             .capabilities =
                 TextRunnerCapabilities{
@@ -155,8 +158,8 @@ public:
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
-    return std::make_unique<State>(m5::ContinuationAdapter::SlotOf(slot),
-                                   adapter);
+    auto& cache = dynamic_cast<m5::ContinuationAdapter&>(adapter);
+    return std::make_unique<State>(cache.SlotOf(slot, model_.get()), adapter);
   }
   /// The model opens its thought itself (kAuto); a continued reply resumes
   /// the phase it left off in.
@@ -484,8 +487,6 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
     return refuse("abliteration profiles are not supported");
   if (!spec.vision_model_path.empty())
     return refuse("image input is not supported");
-  if (spec.kv_cache_type && *spec.kv_cache_type != cli::KvCacheType::kFp16)
-    return refuse("only FP16 K/V is supported");
   if (spec.kv_pool_bytes)
     return refuse("a shared K/V block pool is not supported");
   if (!spec.model_options.empty())
@@ -505,6 +506,7 @@ bool Open(TextModelReader, const TextModelSpec& spec, LoadedTextModel& loaded,
         tokenization::TekkenTokenizer::FromFile(directory / m5::kTokenizer));
     rt::LoadOptions options;
     options.context = spec.max_context;
+    options.kvarn_bits = cli::SymmetricKvBits(spec.kv_cache_type);
     options.draft_tokens = mtp ? speculative.max_draft_tokens : 0;
     options.batch_sessions = static_cast<std::uint32_t>(
         std::max<std::size_t>(spec.session_count, 1));

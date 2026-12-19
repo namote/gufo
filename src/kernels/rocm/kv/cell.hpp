@@ -9,6 +9,22 @@ namespace gufo::hip::attention {
   return bits == 4 || bits == 6 || bits == 8;
 }
 
+/// The `--kv-cache-type` spelling of a session's trunk KV storage.
+[[nodiscard]] constexpr std::string_view KvCacheTypeName(bool kvarn, int bits) {
+  if (!kvarn)
+    return "fp16";
+  switch (bits) {
+    case 4:
+      return "kvarn-k4v4";
+    case 6:
+      return "kvarn-k6v6";
+    case 8:
+      return "kvarn-k8v8";
+    default:
+      return "invalid";
+  }
+}
+
 template<class Launch>
 inline void DispatchKvarnBits(int bits, Launch launch) {
   switch (bits) {
@@ -47,6 +63,29 @@ inline constexpr std::uint32_t kKvarnPlaneTokens =
 /// First FP16 ring row the frontier needs, excluding the sink.
 [[nodiscard]] constexpr std::uint32_t KvarnHeldStart(std::uint32_t position) {
   return std::max(kKvarnSinkTokens, KvarnCellStart(position));
+}
+
+/// An unstaged write must leave room for the partial group leading it.
+inline constexpr auto kKvarnDirectRows =
+    kKvarnRingTokens - (hip::kKvarnGroupTokens - 1);
+
+/// A checkpoint holds the FP16 sink, then the current window's live
+/// rows at their offsets in that window. Only these spans may be read
+/// from a reused ring. In the first window the sink occupies its own
+/// slot and any overlapping window offsets are padding.
+template<class Visit>
+inline void VisitKvarnTail(std::uint32_t position, std::uint32_t window,
+                           std::size_t width, Visit visit) {
+  const auto sink = std::min(position, kKvarnSinkTokens);
+  if (sink)
+    visit(0, 0, sink * width);
+  const auto first = position - position % window;
+  for (auto p = std::max(kKvarnSinkTokens, first); p < position;) {
+    const auto row = KvarnPlaneRow(p);
+    const auto n = std::min(position - p, kKvarnPlaneTokens - row);
+    visit((kKvarnSinkTokens + (p - first)) * width, row * width, n * width);
+    p += n;
+  }
 }
 
 struct KvarnCellPass {

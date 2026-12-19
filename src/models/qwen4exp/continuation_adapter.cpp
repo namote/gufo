@@ -551,24 +551,11 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto width = std::size_t{model_->config().AttentionKvDim()} * 2;
       auto* base = static_cast<std::byte*>(
           native.SlotData(component.part, component.layer));
-      const auto sink = std::min<Rows>(target, hip::kKvarnSinkTokens);
-      add(base, sink * width);
-      // The FP16 rows of the frontier's cell (a prompt chunk continuing it
-      // reads them, KvarnSource), with the partial group decode reads, in
-      // ring pieces split at group starts, where the ring may wrap.
-      // The payload holds them after the sink at their offset in the cell
-      // (cache::PrivateStateBytes: the sink and target % cell rows; in the
-      // first cell, the sink's own offsets stay unused).
-      const Rows cell = KvarnCellStart(static_cast<std::uint32_t>(target));
-      for (Rows p = std::max<Rows>(hip::kKvarnSinkTokens, cell); p < target;) {
-        const Rows piece = std::min<Rows>(
-            target, (p / hip::kKvarnGroupTokens + 1) * hip::kKvarnGroupTokens);
-        const auto physical =
-            std::size_t{KvarnPlaneRow(static_cast<std::uint32_t>(p))};
-        add(base + physical * width, (piece - p) * width, false,
-            (hip::kKvarnSinkTokens + (p - cell)) * width);
-        p = piece;
-      }
+      hip::attention::VisitKvarnTail(
+          static_cast<std::uint32_t>(target), kKvarnCellTokens, width,
+          [&](std::size_t out, std::size_t in, std::size_t n) {
+            add(base + in, n, false, out);
+          });
       break;
     }
     case ContinuationPart::kRawKeys:

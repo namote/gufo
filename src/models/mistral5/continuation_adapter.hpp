@@ -54,7 +54,8 @@ public:
   ContinuationAdapter(std::shared_ptr<const runtime::DeviceModel> model,
                       cache::Identity identity);
 
-  [[nodiscard]] static ContinuationSlot& SlotOf(cache::Slot& slot);
+  [[nodiscard]] ContinuationSlot& SlotOf(
+      cache::Slot& slot, const runtime::DeviceModel* owner = nullptr) const;
   [[nodiscard]] const ContinuationLayout& layout() const noexcept {
     return layout_;
   }

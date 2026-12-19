@@ -120,7 +120,7 @@ AttentionWidths AttentionWidthsOf(const Config& config);
 /// kWmmaTokenRatio). Decode rows and longer sparse contexts take the
 /// per-query kernel.
 AttentionLayout SelectAttention(const Config& config, PassClass pass,
-                                std::uint32_t context);
+                                std::uint32_t context, bool kvarn = false);
 /// Names the per-query launch in the attention program.
 inline constexpr std::string_view kPerQuery = "per_query";
 
@@ -148,7 +148,8 @@ struct TokenIndexSelection {
   }
 };
 Program AttentionProgram(const Config& config, PassClass pass,
-                         std::uint32_t context, const KernelTable& kernels);
+                         std::uint32_t context, const KernelTable& kernels,
+                         bool kvarn = false);
 /// The attention cache rows only: K/V and the indexer's normalized keys of
 /// every row, no query, selection or output. The MTP module's rows whose
 /// output no later step reads (DEFINITION h: a later query attends to their

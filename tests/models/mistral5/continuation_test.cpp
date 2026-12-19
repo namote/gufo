@@ -11,6 +11,7 @@
 
 #include "src/cache/ledger.hpp"
 #include "src/cache/prefix_index.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 #include "tests/models/mistral5/fixture.hpp"
 
 namespace m5 = gufo::models::mistral5;
@@ -123,7 +124,8 @@ void Components(const m5::Config& c) {
 
   // The serving cache's prefix index accepts both inventories (it refused
   // the empty one).
-  for (const auto* layout : {&plain, &mtp}) {
+  const m5::ContinuationLayout packed(c, kContext, 4, 4);
+  for (const auto* layout : {&plain, &mtp, &packed}) {
     cache::ResourceLedger ledger({1 << 30, 1 << 30, 1 << 20, 0});
     cache::PrefixIndex index(ledger);
     std::vector<cache::ComponentDescriptor> descriptors;
@@ -142,6 +144,70 @@ void Components(const m5::Config& c) {
   no_mtp.mtp.reset();
   Rejects([&] { (void)m5::ContinuationLayout(no_mtp, kContext, 4); },
           "geometry", "MTP rows without the module");
+}
+
+void Packed(const m5::Config& c) {
+  Rejects([&] { (void)m5::ContinuationLayout(c, kContext, 0, 5); }, "geometry",
+          "unsupported packed precision");
+  const std::string sha(64, 'b');
+  const auto identity = [&](int bits) {
+    return m5::ContinuationIdentity(
+        m5::ContinuationLayout(c, kContext, 4, bits),
+        {.artifact_fingerprint = sha, .draft_tokens = 3});
+  };
+  for (const auto bits : {4, 6, 8}) {
+    const m5::ContinuationLayout layout(c, kContext, 4, bits);
+    for (const auto other : {0, 4, 6, 8})
+      if (bits != other)
+        Check(identity(bits) != identity(other),
+              "KV storage isolates cache keys");
+    const auto& groups =
+        First(layout, ContinuationPart::kKvarnRecords).descriptor;
+    const auto& tail =
+        First(layout, ContinuationPart::kKvarnKeyTail).descriptor;
+    Check(!Count(layout, ContinuationPart::kKey) &&
+              !Count(layout, ContinuationPart::kValue) &&
+              Count(layout, ContinuationPart::kKvarnRecords) ==
+                  Count(layout, ContinuationPart::kIndexKeys),
+          "packed trunk has no full FP16 shadow");
+    // Two 128x256 code matrices and 1152 FP16 statistics.
+    Check(groups.row_bytes == 2 * 128 * 256 * bits / 8 + 2304 &&
+              groups.rows_per_chunk == 1,
+          "one record per packed append row");
+    for (const auto p : {1U, 127U, 128U, 129U, 255U, 256U, 257U, 2047U, 2048U,
+                         2431U, 2432U, 2433U, 8191U, 8192U}) {
+      const m5::ContinuationFrontier frontier{p, p - 1};
+      auto pos = layout.Positions(frontier);
+      auto& records = pos.at(groups.id.value - 1).valid_rows;
+      Check(records == (p >= 128 ? p / 128 - 1 : 0),
+            "only immutable groups in the prefix");
+      Check(cache::PrivateStateBytes(tail, p) == (128 + p % 128) * 512,
+            "only sink and partial group in private state");
+      Check(layout.FrontierOf(pos) == frontier, "packed frontier round trip");
+      ++records;
+      Rejects([&] { (void)layout.FrontierOf(pos); }, "inconsistent",
+              "torn packed record count");
+    }
+  }
+  // Exercise both window rules, including a cell spanning the end of the
+  // ring. No inactive row may enter the checkpoint.
+  for (const auto window : {128U, 2048U})
+    for (const auto p :
+         {0U, 1U, 127U, 128U, 129U, 2247U, 2433U, 4095U, 8001U}) {
+      std::vector<unsigned> payload(128 + p % window, ~0U);
+      gufo::hip::attention::VisitKvarnTail(
+          p, window, 1, [&](std::size_t out, std::size_t in, std::size_t n) {
+            for (std::size_t i = 0; i < n; ++i)
+              payload.at(out + i) = in + i;
+          });
+      for (unsigned i = 0; i < payload.size(); ++i) {
+        const auto token = i < 128 ? i : p - p % window + i - 128;
+        const auto expected = i < 128       ? (i < p ? i : ~0U)
+                              : token < 128 ? ~0U
+                                            : 128U + (token - 128U) % 2304U;
+        Check(payload[i] == expected, "tail spans cover only live FP16 rows");
+      }
+    }
 }
 
 void Frontiers(const m5::Config& c) {
@@ -203,6 +269,15 @@ void Metadata(const m5::Config& c) {
   Check(mtp.DecodeMetadata(bytes, &back) && back.frontier == record.frontier &&
             back.logits && back.owed_tokens == record.owed_tokens,
         "metadata round trip");
+  auto bad_token = bytes;
+  std::fill_n(bad_token.begin() + 16, 4, std::byte{0xff});
+  Check(!mtp.DecodeMetadata(bad_token, &back), "negative owed token");
+  Rejects(
+      [&] {
+        mtp.EncodeMetadata(
+            {{99, 97}, true, {static_cast<std::int32_t>(c.vocab)}}, bad_token);
+      },
+      "metadata", "owed token beyond the vocabulary");
   auto padded = bytes;
   padded.back() = std::byte{1};
   Check(!mtp.DecodeMetadata(padded, &back), "nonzero unused token slot");
@@ -275,6 +350,7 @@ int main() {
   try {
     const auto c = m5::Config::Parse(Fixture());
     Components(c);
+    Packed(c);
     Frontiers(c);
     Metadata(c);
     Identity(c);

@@ -167,6 +167,15 @@ void Attention(const m5::Config& c) {
           c, pass, 1U << 20, Table(rt::AttentionKernels())));
       const auto tag = std::string(prefill ? "prefill" : "decode") +
                        (sparse ? " sparse" : " dense");
+      const auto packed = Names(rt::AttentionProgram(
+          c, pass, 16384, Table(rt::AttentionKernels()), true));
+      for (const auto key :
+           {"rotate_kv", "quant_boundary", "rotate_q", "rotate_context"})
+        Require(!Has(names, key) && Has(packed, key),
+                tag + ": symmetric cache basis");
+      Require(Has(packed, "wmma_sparse") == (prefill && sparse) &&
+                  Has(packed, rt::kPerQuery) == !prefill,
+              tag + ": packed geometry uses the shared tile rules");
       Require(Has(names, "index_key") && Has(names, "store_index"),
               tag + ": every pass stores the indexer keys");
       Require(Has(names, "select") == sparse,

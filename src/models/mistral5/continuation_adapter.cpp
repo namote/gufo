@@ -7,6 +7,7 @@
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 
 namespace gufo::models::mistral5 {
 namespace {
@@ -33,11 +34,37 @@ struct Source {
   bool host{};
 };
 
+bool IsTail(ContinuationPart part) {
+  return part == ContinuationPart::kKvarnKeyTail ||
+         part == ContinuationPart::kKvarnValueTail;
+}
+
+// A transfer can start or end in a row, including in the sink's padding.
+template<class Copy>
+void TailPiece(const runtime::Session& session, const ContinuationComponent& c,
+               Rows position, std::size_t offset, std::size_t bytes,
+               Copy copy) {
+  const auto rows = session.Cache(c.layer);
+  auto* base =
+      c.part == ContinuationPart::kKvarnKeyTail ? rows.key : rows.value;
+  hip::attention::VisitKvarnTail(
+      static_cast<std::uint32_t>(position), c.descriptor.rows_per_chunk,
+      rows.kv_row,
+      [&](std::size_t logical, std::size_t physical, std::size_t count) {
+        const auto start = std::max(offset, logical);
+        const auto end = std::min(offset + bytes, logical + count);
+        if (start < end)
+          copy(start - offset, base + physical + (start - logical),
+               end - start);
+      });
+}
+
 }  // namespace
 
 ContinuationLayout LayoutOf(const runtime::DeviceModel& model) {
   return ContinuationLayout(runtime::ConfigOf(model), runtime::ContextOf(model),
-                            runtime::VerifyRowsOf(model));
+                            runtime::VerifyRowsOf(model),
+                            runtime::KvarnBitsOf(model));
 }
 
 ContinuationSlot::ContinuationSlot(
@@ -77,8 +104,13 @@ ContinuationAdapter::ContinuationAdapter(
     descriptors_.push_back(component.descriptor);
 }
 
-ContinuationSlot& ContinuationAdapter::SlotOf(cache::Slot& slot) {
-  return dynamic_cast<ContinuationSlot&>(slot);
+ContinuationSlot& ContinuationAdapter::SlotOf(
+    cache::Slot& slot, const runtime::DeviceModel* owner) const {
+  auto& state = dynamic_cast<ContinuationSlot&>(slot);
+  if (state.model_ != model_ || (owner && owner != model_.get()))
+    throw std::invalid_argument(
+        "Mistral 5: cache slot belongs to another model");
+  return state;
 }
 
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
@@ -116,6 +148,8 @@ std::byte* ContinuationAdapter::RowBase(const ContinuationSlot& slot,
   const auto rows = IsMtpRows(c.part) ? slot.session_.MtpCache()
                                       : slot.session_.Cache(c.layer);
   switch (c.part) {
+    case ContinuationPart::kKvarnRecords:
+      return rows.records + c.descriptor.row_bytes;
     case ContinuationPart::kKey:
     case ContinuationPart::kMtpKey:
       return rows.key;
@@ -133,7 +167,9 @@ std::byte* ContinuationAdapter::RowBase(const ContinuationSlot& slot,
 cache::Completion ContinuationAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream& stream) {
-  if (bytes.size() != layout_.Component(id).descriptor.state_bytes)
+  const auto f = Readable(SlotOf(const_cast<cache::Slot&>(slot)));
+  if (bytes.size() !=
+      cache::PrivateStateBytes(layout_.Component(id).descriptor, f.position))
     throw std::invalid_argument("incorrect Mistral 5 private buffer size");
   return CapturePrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -144,11 +180,21 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto& slot = SlotOf(const_cast<cache::Slot&>(slot_base));
   const auto f = Readable(slot);
   const auto& c = layout_.Component(id);
-  const auto total = c.descriptor.state_bytes;
+  const auto total = cache::PrivateStateBytes(c.descriptor, f.position);
   if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || out.size() > total - offset)
     throw std::invalid_argument("invalid Mistral 5 private piece");
   const auto& session = slot.session_;
+  if (IsTail(c.part)) {
+    return slot.Transfer(false, stream, [&](hip::TransferStream& transfer) {
+      std::ranges::fill(out, std::byte{});
+      TailPiece(session, c, f.position, offset, out.size(),
+                [&](std::size_t at, std::byte* src, std::size_t n) {
+                  Check(hip::CopySnapshotToHost(out.data() + at, src, n,
+                                                transfer.Native()));
+                });
+    });
+  }
   std::vector<std::byte> metadata;
   Source source;
   switch (c.part) {
@@ -212,9 +258,17 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
 cache::Completion ContinuationAdapter::LoadPrivate(
     cache::Slot& slot, cache::ComponentId id, std::span<const std::byte> bytes,
     cache::Stream& stream) {
-  if (bytes.size() != layout_.Component(id).descriptor.state_bytes) {
-    SlotOf(slot).failed = true;
-    throw std::invalid_argument("incorrect Mistral 5 private buffer size");
+  auto& state = SlotOf(slot);
+  if (!state.restoring || state.failed)
+    throw std::logic_error("Mistral 5 load requires an unfailed restore");
+  try {
+    const auto& d = layout_.Component(id).descriptor;
+    if (bytes.size() !=
+        cache::PrivateStateBytes(d, state.expected.at(id.value - 1).valid_rows))
+      throw std::invalid_argument("incorrect Mistral 5 private buffer size");
+  } catch (...) {
+    state.failed = true;
+    throw;
   }
   return LoadPrivatePiece(slot, id, 0, bytes, stream);
 }
@@ -227,7 +281,8 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     throw std::logic_error("Mistral 5 load requires an unfailed restore");
   try {
     const auto& c = layout_.Component(id);
-    const auto total = c.descriptor.state_bytes;
+    const auto position = slot.expected.at(id.value - 1).valid_rows;
+    const auto total = cache::PrivateStateBytes(c.descriptor, position);
     if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
         offset > total || in.size() > total - offset)
       throw std::invalid_argument("invalid Mistral 5 private piece");
@@ -250,6 +305,9 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
       case ContinuationPart::kConvolution:
         destination = session.ConvolutionHistory(c.layer).data;
         break;
+      case ContinuationPart::kKvarnKeyTail:
+      case ContinuationPart::kKvarnValueTail:
+        break;
       case ContinuationPart::kOwedHidden:
         destination = session.OwedHiddenRows(layout_.owed_rows());
         break;
@@ -263,7 +321,13 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
     return slot.Transfer(true, stream, [&](hip::TransferStream& transfer) {
       if (in.empty())
         return;
-      if (host)
+      if (IsTail(c.part))
+        TailPiece(session, c, position, offset, in.size(),
+                  [&](std::size_t at, std::byte* dst, std::size_t n) {
+                    Check(hip::CopySnapshotToDevice(dst, in.data() + at, n,
+                                                    transfer.Native()));
+                  });
+      else if (host)
         std::memcpy(destination + offset, in.data(), in.size());
       else
         Check(hip::CopySnapshotToDevice(destination + offset, in.data(),
@@ -284,7 +348,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot_base,
   const auto f = Readable(slot);
   const auto& c = layout_.Component(id);
   const auto row = c.descriptor.row_bytes;
-  const Rows frontier = IsMtpRows(c.part) ? f.mtp_entry : f.position;
+  const Rows frontier = ContinuationLayout::RowsOf(c.part, f);
   if (c.descriptor.kind != cache::ComponentKind::kAppendRows || first > end ||
       end > frontier || out.size() != (end - first) * row)
     throw std::invalid_argument("invalid Mistral 5 row capture");

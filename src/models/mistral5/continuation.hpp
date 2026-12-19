@@ -10,8 +10,8 @@
 //   - the F32 logits of its last row (private, host) and its metadata;
 //   - per GDP block its recurrent state and convolution history (private,
 //     FP32, at P);
-//   - per attention block its K, V and indexer-key rows (FP16 append rows,
-//     P rows);
+//   - per attention block its FP16 index keys and either FP16 K/V rows
+//     or immutable packed groups and the live half-precision sink and tail;
 //   - with the MTP module, the module's K, V and indexer-key rows (one row
 //     per MTP entry done, E <= P) and the target hidden rows of the entries
 //     [E, P) the session still owes (private, at most `owed_rows`), whose
@@ -45,6 +45,9 @@ enum class ContinuationPart : std::uint8_t {
   kMtpValue,
   kMtpIndexKeys,
   kOwedHidden,
+  kKvarnRecords,
+  kKvarnKeyTail,
+  kKvarnValueTail,
 };
 
 [[nodiscard]] constexpr bool IsMtpRows(ContinuationPart part) {
@@ -82,8 +85,11 @@ public:
   /// std::invalid_argument on an empty geometry or an MTP session of a
   /// checkpoint without the module.
   ContinuationLayout(const Config& config, std::uint32_t context,
-                     std::uint32_t owed_rows);
+                     std::uint32_t owed_rows, int kvarn_bits = 0);
 
+  [[nodiscard]] int kvarn_bits() const noexcept { return kvarn_bits_; }
+  [[nodiscard]] static cache::Rows RowsOf(ContinuationPart part,
+                                          ContinuationFrontier f);
   [[nodiscard]] bool mtp() const noexcept { return owed_rows_ != 0; }
   [[nodiscard]] std::uint32_t owed_rows() const noexcept { return owed_rows_; }
   [[nodiscard]] std::uint32_t context() const noexcept { return context_; }
@@ -117,7 +123,9 @@ public:
                                     ContinuationMetadata* metadata) const;
 
 private:
-  std::uint32_t context_, owed_rows_;
+  bool ValidTokens(std::span<const std::int32_t> tokens) const noexcept;
+  std::uint32_t context_, owed_rows_, vocab_;
+  int kvarn_bits_;
 };
 
 /// What a session's continuation depends on besides the token ids.

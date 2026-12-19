@@ -25,10 +25,7 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                        std::size_t state, std::uint32_t layer = 0,
                        std::uint32_t version = 1) {
     AddSlot(part, row, state, layer,
-            part == ContinuationPart::kKvarnRecords ? 1
-            : IsPoolPart(part)                      ? cache::Rows{256} / ratio_
-                                                    : 256,
-            version);
+            IsPoolPart(part) ? cache::Rows{256} / ratio_ : 256, version);
   };
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
@@ -44,23 +41,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     };
     const auto attention = [&] {
       if (kvarn) {
-        add(ContinuationPart::kKvarnRecords,
-            hip::KvarnRecordPlane(1, c.num_kv_heads, kvarn_bits,
-                                  hip::KvarnValueOrder::kTokenMajor, kvarn_bits,
-                                  c.head_dim)
-                .row_bytes,
-            0, layer);
-        // The FP16 sink, then the frontier cell's rows: private state that
-        // grows by one row per token and restarts at each cell
-        // (cache::PrivateStateBytes).
-        const auto width = std::size_t{c.AttentionKvDim()} * 2;
-        for (const auto part : {ContinuationPart::kKvarnKeyTail,
-                                ContinuationPart::kKvarnValueTail}) {
-          add(part, 0, hip::kKvarnSinkTokens * width, layer, 2);
-          auto& d = components_.back().descriptor;
-          d.row_bytes = width;
-          d.rows_per_chunk = kKvarnCellTokens;
-        }
+        AddKvarnSlots(layer, c.num_kv_heads, c.head_dim, kvarn_bits,
+                      kKvarnCellTokens);
       } else {
         add(ContinuationPart::kKey, std::size_t{c.AttentionKvDim()} * 2, 0,
             layer);

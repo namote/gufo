@@ -166,8 +166,9 @@ unsigned TokenIndexSelection::Width(Buffer b, const AttentionWidths& w) const {
 }
 
 AttentionLayout SelectAttention(const Config& c, PassClass pass,
-                                std::uint32_t context) {
+                                std::uint32_t context, bool kvarn) {
   AttentionLayout a;
+  a.kvarn = kvarn;
   a.sparse = pass.sparse;
   a.prefetch = false;
   // Row passes project Q, K and V from one packed copy of the input.
@@ -183,9 +184,9 @@ AttentionLayout SelectAttention(const Config& c, PassClass pass,
 }
 
 Program AttentionProgram(const Config& c, PassClass pass, std::uint32_t context,
-                         const KernelTable& kernels) {
-  return decoder::AttentionLaunches(SelectAttention(c, pass, context), kernels,
-                                    AttentionWidthsOf(c), kPerQuery,
+                         const KernelTable& kernels, bool kvarn) {
+  return decoder::AttentionLaunches(SelectAttention(c, pass, context, kvarn),
+                                    kernels, AttentionWidthsOf(c), kPerQuery,
                                     TokenIndexSelection{pass.sparse});
 }
 
@@ -356,10 +357,12 @@ constexpr std::string_view kVisit[]{"read",  "shortcut",   "mixer",
                                     "ffn",   "ffn_shared", "add",
                                     "write", "write_sum"};
 constexpr std::string_view kAttention[]{
-    "project_q", "project_k",    "project_v",    "store_k",     "store_v",
-    "index_key", "store_index",  "index_norm",   "index_query", "index_weights",
-    "select",    "wmma_dense",   "wmma_sparse",  kPerQuery,     "output",
-    "quantize",  "project_q8_q", "project_q8_k", "project_q8_v"};
+    "project_q",    "project_k",      "project_v",   "store_k",
+    "store_v",      "index_key",      "store_index", "index_norm",
+    "index_query",  "index_weights",  "rotate_kv",   "quant_boundary",
+    "rotate_q",     "rotate_context", "select",      "wmma_dense",
+    "wmma_sparse",  kPerQuery,        "output",      "quantize",
+    "project_q8_q", "project_q8_k",   "project_q8_v"};
 constexpr std::string_view kGdp[]{
     "qkv",      "gate",   "alpha",   "recurrence",       "out",
     "quantize", "qkv_q8", "gate_q8", "recurrence_alpha", "out_q8"};

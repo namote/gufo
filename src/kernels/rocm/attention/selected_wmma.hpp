@@ -53,9 +53,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     KvarnReadView kvarn = {}, std::uint32_t gate_stride = 0) {
   // The selection geometry is constant throughout the key sweep; the dense
   // window walks four-token blocks.
-  static_assert(kRatio == kWmmaMaskRatio ||
-                    (kPackHeads && kRatio == kWmmaTokenRatio && !kKvarn),
-                "four-token blocks, or plain-cache token selection");
+  static_assert(
+      kRatio == kWmmaMaskRatio || (kPackHeads && kRatio == kWmmaTokenRatio),
+      "four-token blocks, or individual tokens");
   constexpr std::uint32_t ratio = kRatio;
   const std::size_t kv_width = std::size_t{kv_heads} * kWmmaHeadDim;
   const std::size_t query_width = std::size_t{heads} * kWmmaHeadDim;
@@ -293,8 +293,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     // a block's keys have consecutive rows and sources (a KV block is
     // 256 keys, a record group 128, and the launcher keeps staging_first
     // and quant_end on 16-key tiles). Every query of the block lies in one
-    // KVarN cell (the caller splits a launch at a cell start), so the
-    // first query's record range holds for all of them.
+    // KVarN read window (callers align query tiles to the group or cell
+    // boundary), so the first query's record range holds for all of them.
     std::uint32_t row[kBlocksPerTile];
     std::uint32_t count;
     Members members;  // kMaskRows bits per block, compact lists only
@@ -800,9 +800,8 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
              std::uint32_t kv_heads, std::uint32_t, std::uint32_t ratio,
              hipStream_t stream, bool last_only, const std::uint32_t* kv_blocks,
              const KvarnReadView* kvarn, std::uint32_t gate_stride) {
-  // Token selection (ratio 1) reads plain F16 cache rows.
-  if (!n_tokens || (Masked && ratio != kWmmaMaskRatio &&
-                    (ratio != kWmmaTokenRatio || Bits != 0)))
+  if (!n_tokens ||
+      (Masked && ratio != kWmmaMaskRatio && ratio != kWmmaTokenRatio))
     return false;
   KvarnReadView view{};
   if constexpr (Bits) {
@@ -823,10 +822,10 @@ bool RunWmma(const float* q, const float* gate, const __half* k_cache,
   const unsigned heads_per_grid = heads / (Masked ? Pack : kWmmaHeads);
   const auto first = last_only ? (n_tokens - 1) / rows : 0;
   const dim3 grid((n_tokens + rows - 1) / rows - first, heads_per_grid);
-  if constexpr (Masked && Bits == 0) {
+  if constexpr (Masked) {
     if (ratio == kWmmaTokenRatio) {
       hipLaunchKernelGGL((WmmaCausalAttentionKernel<Pack, rows, kWmmaKeys, true,
-                                                    0, kWmmaTokenRatio>),
+                                                    Bits, kWmmaTokenRatio>),
                          grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                          v_cache, mask, mask_words, out, start_pos, n_tokens,
                          first, heads, kv_heads, kv_blocks, view, gate_stride);

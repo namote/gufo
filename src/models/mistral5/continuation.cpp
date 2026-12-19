@@ -9,6 +9,7 @@
 #include "src/cache/persistence_identity.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
+#include "src/kernels/rocm/kv/cell.hpp"
 
 namespace gufo::models::mistral5 {
 namespace {
@@ -35,12 +36,17 @@ std::uint32_t Get(std::span<const std::byte> in, std::size_t at) {
 }  // namespace
 
 ContinuationLayout::ContinuationLayout(const Config& c, std::uint32_t context,
-                                       std::uint32_t owed_rows)
-    : context_(context), owed_rows_(owed_rows) {
+                                       std::uint32_t owed_rows, int kvarn_bits)
+    : context_(context),
+      owed_rows_(owed_rows),
+      vocab_(c.vocab),
+      kvarn_bits_(kvarn_bits) {
   const auto& a = c.attention;
   if (!context || !c.vocab || c.blocks.empty() || !a.kv_heads || !a.head_dim ||
       !a.indexer.head_dim || !c.gdp.heads || !c.gdp.qk_head_dim ||
       !c.gdp.v_head_dim || c.gdp.conv_kernel < 2 ||
+      (kvarn_bits && (!hip::attention::SupportedKvarnBits(kvarn_bits) ||
+                      !hip::KvarnSupportsHeadDim(a.head_dim))) ||
       (owed_rows && (!c.mtp || !c.mtp->indexer.head_dim)))
     throw std::invalid_argument("invalid Mistral 5 continuation geometry");
   const std::size_t kv_row = std::size_t{a.kv_heads} * a.head_dim * 2;
@@ -62,8 +68,13 @@ ContinuationLayout::ContinuationLayout(const Config& c, std::uint32_t context,
       add(ContinuationPart::kConvolution, 0,
           std::size_t{g.conv_kernel - 1} * channels * sizeof(float), b);
     } else {
-      add(ContinuationPart::kKey, kv_row, 0, b);
-      add(ContinuationPart::kValue, kv_row, 0, b);
+      if (kvarn_bits) {
+        AddKvarnSlots(b, a.kv_heads, a.head_dim, kvarn_bits,
+                      hip::kKvarnGroupTokens);
+      } else {
+        add(ContinuationPart::kKey, kv_row, 0, b);
+        add(ContinuationPart::kValue, kv_row, 0, b);
+      }
       add(ContinuationPart::kIndexKeys, std::size_t{a.indexer.head_dim} * 2, 0,
           b);
     }
@@ -94,12 +105,19 @@ bool ContinuationLayout::Valid(ContinuationFrontier f) const noexcept {
                                f.position - f.mtp_entry <= owed_rows_;
 }
 
+cache::Rows ContinuationLayout::RowsOf(ContinuationPart part,
+                                       ContinuationFrontier f) {
+  if (part == ContinuationPart::kKvarnRecords)
+    return hip::KvarnReadGroups(f.position);
+  return IsMtpRows(part) ? f.mtp_entry : f.position;
+}
+
 std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
     ContinuationFrontier f) const {
   if (!Valid(f))
     throw std::invalid_argument("invalid Mistral 5 continuation frontier");
   return SlotPositions([&](const ContinuationComponent& c) -> cache::Rows {
-    return IsMtpRows(c.part) ? f.mtp_entry : f.position;
+    return RowsOf(c.part, f);
   });
 }
 
@@ -136,11 +154,18 @@ std::size_t ContinuationLayout::OwedTokens(
                                                 : 0;
 }
 
+bool ContinuationLayout::ValidTokens(
+    std::span<const std::int32_t> tokens) const noexcept {
+  return std::ranges::all_of(tokens, [&](auto t) {
+    return t >= 0 && static_cast<std::uint32_t>(t) < vocab_;
+  });
+}
+
 void ContinuationLayout::EncodeMetadata(const ContinuationMetadata& m,
                                         std::span<std::byte> out) const {
   const auto& f = m.frontier;
-  if (out.size() != MetadataBytes() || !Valid(f) ||
-      m.owed_tokens.size() != OwedTokens(f))
+  if (out.size() != MetadataBytes() || !Valid(f) || (m.logits && !f.position) ||
+      !ValidTokens(m.owed_tokens) || m.owed_tokens.size() != OwedTokens(f))
     throw std::invalid_argument("invalid Mistral 5 continuation metadata");
   std::fill(out.begin(), out.end(), std::byte{});
   Put(out, 0, kMetadataVersion);
@@ -165,6 +190,8 @@ bool ContinuationLayout::DecodeMetadata(std::span<const std::byte> in,
   if (owed)
     std::memcpy(tokens.data(), in.data() + kMetadataHeader,
                 owed * sizeof(std::int32_t));
+  if ((!f.position && Get(in, 12)) || !ValidTokens(tokens))
+    return false;
   // Unused slots are zero: anything else is not this record.
   for (std::size_t at = kMetadataHeader + owed * sizeof(std::int32_t);
        at < in.size(); ++at)
@@ -203,7 +230,10 @@ std::vector<std::uint8_t> ContinuationIdentity(
        .position_policy = "nope",
        .recurrent_state = "fp32",
        .process_instance = in.process_instance,
-       .layout = {{"kv_storage", "f16"},
+       .layout = {{"kv_storage", layout.kvarn_bits()
+                                     ? hip::attention::KvCacheTypeName(
+                                           true, layout.kvarn_bits())
+                                     : std::string_view("f16")},
                   {"indexer_keys", "f16"},
                   {"mxfp4_nibbles", in.nibbles == quant::Mxfp4Nibbles::kLowEven
                                         ? "low-even"

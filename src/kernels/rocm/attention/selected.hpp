@@ -235,7 +235,8 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                const KvarnReadView* kvarn = nullptr,
                std::uint32_t dense_prefix = 0);
 
-/// Causal WMMA over dense or selected four-token blocks. With last_only,
+/// Causal WMMA over dense keys, selected tokens or selected four-token
+/// blocks. KVarN query tiles must not cross a read window. With last_only,
 /// only the last query tile is written. A nonzero gate_stride reads packed
 /// [query,gate] head pairs from the token rows.
 bool WmmaCausalAttention(
