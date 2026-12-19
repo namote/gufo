@@ -12,8 +12,8 @@ constexpr unsigned kWriteThreads = 256;
 
 // One block per (row, width chunk), chunks of a row adjacent: one thread per
 // element updates every stream.
-template<class T>
-__global__ void WideWriteKernel(WideWrite<T> write, const float* update,
+template<class T, unsigned Count>
+__global__ void WideWriteKernel(WideWrite<T, Count> write, const float* update,
                                 std::size_t update_stride, const float* extra,
                                 std::size_t extra_stride, std::uint32_t width,
                                 std::uint32_t chunks) {
@@ -27,15 +27,35 @@ __global__ void WideWriteKernel(WideWrite<T> write, const float* update,
   write(row, c, u);
 }
 
+// Stream counts up to this take the compile-time operators (WideMix
+// Count); more streams take the run-time loop.
+constexpr unsigned kWideUnrolled = 4;
+
+template<class T, class F>
+void WithStreamCount(std::uint32_t count, F&& f) {
+  switch (count) {
+    case 1:
+      return f.template operator()<T, 1>();
+    case 2:
+      return f.template operator()<T, 2>();
+    case 3:
+      return f.template operator()<T, 3>();
+    case kWideUnrolled:
+      return f.template operator()<T, kWideUnrolled>();
+    default:
+      return f.template operator()<T, 0>();
+  }
+}
+
 template<class F>
-void WithStreamType(StreamType type, F&& f) {
+void WithStreamType(StreamType type, std::uint32_t count, F&& f) {
   switch (type) {
     case StreamType::kBF16:
-      return f.template operator()<hip_bfloat16>();
+      return WithStreamCount<hip_bfloat16>(count, f);
     case StreamType::kF16:
-      return f.template operator()<_Float16>();
+      return WithStreamCount<_Float16>(count, f);
     case StreamType::kF32:
-      return f.template operator()<float>();
+      return WithStreamCount<float>(count, f);
   }
   throw std::invalid_argument("unknown wide residual stream type");
 }
@@ -53,9 +73,9 @@ void LaunchWideRead(const WideStreams& s, const float* read,
     throw std::invalid_argument("wide residual read has no output");
   if (!rows)
     return;
-  WithStreamType(s.type, [&]<class T>() {
-    const WideMix<T> mix{static_cast<const T*>(s.data), read, s.row_stride,
-                         s.stream_stride, s.streams};
+  WithStreamType(s.type, s.streams, [&]<class T, unsigned Count>() {
+    const WideMix<T, Count> mix{static_cast<const T*>(s.data), read,
+                                s.row_stride, s.stream_stride, s.streams};
     norm::RmsRows<true>(nullptr, 0, weight, out.f32,
                         out.f32_stride ? out.f32_stride : s.width, s.width,
                         rows, eps, stream, static_cast<_Float16*>(out.half),
@@ -75,10 +95,10 @@ void LaunchWideWrite(const WideStreams& s, const float* decay,
     return;
   const std::uint32_t chunks = (s.width + kWriteThreads - 1) / kWriteThreads;
   const auto blocks = static_cast<unsigned>(rows * chunks);
-  WithStreamType(s.type, [&]<class T>() {
-    const WideWrite<T> write{static_cast<T*>(s.data), decay, gain,
-                             s.row_stride, s.stream_stride, s.streams};
-    WideWriteKernel<T><<<blocks, kWriteThreads, 0, stream>>>(
+  WithStreamType(s.type, s.streams, [&]<class T, unsigned Count>() {
+    const WideWrite<T, Count> write{static_cast<T*>(s.data), decay, gain,
+                                    s.row_stride, s.stream_stride, s.streams};
+    WideWriteKernel<T, Count><<<blocks, kWriteThreads, 0, stream>>>(
         write, update, update_stride, extra, extra_stride, s.width, chunks);
   });
 }

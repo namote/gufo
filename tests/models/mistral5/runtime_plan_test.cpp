@@ -159,10 +159,15 @@ void Gdp(const m5::Config& c) {
   for (bool prefill : {false, true}) {
     const auto names =
         Names(rt::GdpProgram(c, {prefill, false}, Table(rt::GdpKernels())));
-    const std::vector<std::string> want{"qkv", "gate", "alpha", "recurrence",
-                                        "out"};
+    const std::vector<std::string> want =
+        prefill ? std::vector<std::string>{"qkv", "gate", "alpha", "recurrence",
+                                           "out"}
+                : std::vector<std::string>{"quantize", "qkv_q8", "gate_q8",
+                                           "recurrence_alpha", "out_q8"};
     Require(names == want,
-            "GDP program: separate projections, F32 output, no prefetch");
+            "GDP program: prompt passes separate F32 projections; decode "
+            "quantizes once, fuses decay/beta and packs the output rows; no "
+            "prefetch");
   }
 }
 

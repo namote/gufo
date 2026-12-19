@@ -30,6 +30,82 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 AR decode: fused GDP decode, gathered wide reads (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: 553ec1622 (`build/m5/dec/bins/base`).
+Scripts and raw results in `build/m5/dec/` (`run.sh`, `final.sh`, `tr.py`,
+`tl.py`, `main.py`, `out/f1`, `out/f2`, `out/f3`). Decode timing:
+`mistral5_device_probe --rows 1 --prompt-len 1 --context 4096` on
+`nll_tokens.txt`, median ms/token of positions 20..88.
+
+**Profile of one token at 553ec1622** (roctracer, `SER=1`, 69 tokens; each
+family against its own ceiling):
+
+| family | launches | ms/token | % of ceiling |
+|---|---|---|---|
+| Q8_0 RowGemm (projections, head) | 285 | 20.41 | big GEMVs 211-229 GB/s, 88-95 % of 240; head 3.74 ms at 229 GB/s; router GEMV 25 us, 67-123 GB/s |
+| routed MXFP4 tile GEMV | 56 | 4.59 | ~204 GB/s, 85 % |
+| Normalize (wide residual reads included) | 129 | 1.45 | wide-read rows 11-15 us for ~3 us of bytes |
+| PackQ8Rows | 249 | 0.35 | launch bound |
+| GDP small kernels (AlphaBeta, Conv4, Prep, Gdn, GatedHeads) | 160 | 0.68 | launch bound |
+| RouterTopK / BuildTiles / WideWrite / Combine / attention | | 0.28 / 0.21 / 0.18 / 0.10 / 0.12 | |
+| kernel sum | 1188 | 28.77 | |
+
+Unserialized 30.3 ms traced wall: big-kernel union 25.09 ms, exposed small
+kernels 3.01 ms (Normalize alone 1.09), idle 2.2 ms (tracer inflated). The
+GEMV families are within 5-15 % of the bandwidth ceiling; the gap to the
+~22.5 ms byte ceiling is the small kernels on the main stream.
+
+- **GDP decode on the shared fused recurrent route (kept).** `GdpGeometry`
+  sets `fused_alpha`, `q8`, `q8_inputs = 3`, so the shared plan
+  (`BuildGdnPlan`) emits quantize, qkv_q8, gate_q8, recurrence_alpha,
+  out_q8 for decode and verification passes (prompt passes unchanged). One
+  `GdnDecodeFusedKernel` replaces AlphaBetaRows + Conv4 + Prep + Gdn +
+  GatedHeads and writes the output rows packed; the mixed rows are packed
+  once for qkv and gate. Launches 1188 -> 996 per token. 27.72 -> 27.30
+  ms/token (-1.5 %), logits bit-equal.
+- **Wide residual stream count at compile time (kept).** `WideMix` /
+  `WideWrite` take the stream count (1..4; run-time loop beyond) so an
+  element's stream loads issue together: serialized Normalize 11.2 -> 8.8 us
+  average (wide reads ~10.5 us), WideWrite 1.7 us a launch (0.18 ms/token
+  before). 27.30 -> 26.99 ms/token, bit-equal.
+- **Gathered Normalize source (kept).** The ISA of `Normalize<16,
+  WideMix<float,3>>` still showed one dependent round trip per cached
+  element (load 3, wait, FMA, next). `norm::GatheredSource` splits a source
+  into Load and Combine; a cached row issues all its loads first, gated to
+  `Cached * loads <= 64` (Normalize<32> over 3 / 4 streams spilled 2 / 36
+  VGPRs ungated). InputRows (every other user, Qwen included) unchanged.
+  26.99 -> 26.86 ms/token, bit-equal.
+- **Rejected: unguarded clamped reads in NormalizeValues** (each column
+  read at min(c, width - 1), no branch): 27.00 ms, no gain over 26.99; the
+  ISA showed the dependency was in the source's own load-then-FMA, not the
+  branch.
+- **Rejected: low-priority side stream for the routed experts**
+  (`hipStreamCreateWithPriority`): 26.99-27.03 against 26.99, no effect.
+
+Combined pass (f1/f2, base vs candidate alternated B C C B C B):
+decode 27.76 / 27.71 / 27.72 / 27.74 / 27.72 / 27.72 -> 26.86 / 26.87 /
+26.88 / 26.85 / 26.86 / 26.87 ms/token (-3.1 %). Probe NLL 1.044248 (rows
+1), 1.048226 (rows 16), MTP depth-1 2.654043 36/87: equal; logits
+byte-identical to base at rows 1, rows 16 and MTP; against the F32 reference
+mean KL 0.00089, max 0.0132 at 85, top-1 89/89. `mistral5_mtp_greedy_test`
+and `mistral5_continuation_gpu_test` pass. Serving `-j 4` (conc5.py): AR
+c2 61.6, c4 98.3 tok/s, MTP adaptive c2 69.8, c4 98.1-99.0, ALL_EQUAL.
+Single session, 7 prompts, sum of tok/s: AR 241.3 -> 247.7 (+2.7 %), MTP
+adaptive 391.9 -> 398.1 (+1.6 %), outputs equal base = candidate, AR = MTP.
+Qwen (shared wide/norm code; `gufo bench -p 16 -n 128`, B C C B):
+q4 AR 58.71/58.69 -> 58.78/58.67, MTP 88.73/88.86 -> 88.98/88.95; fng AR
+31.20/31.14 -> 31.27/31.24, MTP 41.24/40.90 -> 41.21/41.23; c03 AR
+33.58/33.58 -> 33.57/33.54, MTP 50.87/50.85 -> 50.83/50.83: equal within noise.
+
+Remaining gap to the ~22.5 ms byte ceiling (not done here): the routed
+MXFP4 GEMV at 85 %, the router GEMV (25 us at 67-123 GB/s), the remaining
+PackQ8Rows of attention/dense/shared inputs, and the shared-expert add
+folded into the wide write. Review note kept open: batched passes (lanes >
+1) undo the GDP fusion inside the frame (alpha + PackRows) rather than by a
+plan key bit.
+
 ## Functional suites on a model that always reasons (2026-12-19)
 
 Mistral 5 cannot disable reasoning (`ResolveReasoningEffort`), so the

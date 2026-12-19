@@ -222,6 +222,12 @@ decoder::GdnGeometry GdpGeometry(const Config& c) {
   geometry.conv = true;
   // No output prefetch (rule in plan.hpp, SelectAttention).
   geometry.prefetch = false;
+  // Decode and verification passes: the input quantized once for both
+  // projections, the decay/beta projection inside the recurrence launch,
+  // the recurrence writing the output projection's packed rows.
+  geometry.fused_alpha = true;
+  geometry.q8 = true;
+  geometry.q8_inputs = 3;
   return geometry;
 }
 
@@ -309,7 +315,9 @@ constexpr std::string_view kAttention[]{
     "project_q", "project_k",   "project_v",   "store_k",     "store_v",
     "index_key", "store_index", "index_norm",  "index_query", "index_weights",
     "select",    "wmma_dense",  "wmma_sparse", kPerQuery,     "output"};
-constexpr std::string_view kGdp[]{"qkv", "gate", "alpha", "recurrence", "out"};
+constexpr std::string_view kGdp[]{
+    "qkv",      "gate",   "alpha",   "recurrence",       "out",
+    "quantize", "qkv_q8", "gate_q8", "recurrence_alpha", "out_q8"};
 constexpr std::string_view kMoe[]{
     "router",       "topk",          "shared_up",   "shared_down",
     "latent_down",  "route_tiles",   "ungated_up",  "ungated_down",

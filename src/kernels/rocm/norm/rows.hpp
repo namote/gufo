@@ -2,6 +2,7 @@
 
 #include <hip/hip_bfloat16.h>
 
+#include <concepts>
 #include <stdexcept>
 #include <type_traits>
 
@@ -87,6 +88,23 @@ __device__ void NormalizeValues(std::size_t width, float eps, float* staged,
 struct InputRows {};
 template<class Source>
 inline constexpr bool kInputRows = std::is_same_v<Source, InputRows>;
+// A source that splits an element into its loads (Load: kLoads floats) and
+// its arithmetic (Combine). A cached row then issues every load of the row
+// before any arithmetic: computed in one step, each element's loads waited
+// for the previous element's arithmetic.
+template<class Source>
+concept GatheredSource = requires(const Source& s, float* raw) {
+  { Source::kLoads } -> std::convertible_to<unsigned>;
+  s.Load(std::size_t{}, std::size_t{}, raw);
+  { s.Combine(raw) } -> std::convertible_to<float>;
+};
+template<class Source>
+constexpr unsigned GatheredLoads() {
+  if constexpr (GatheredSource<Source>)
+    return Source::kLoads;
+  else
+    return 1;
+}
 
 template<unsigned Cached, bool Q8 = false, bool StoreSum = false,
          bool Plain = false, class Source = InputRows>
@@ -100,8 +118,24 @@ __global__ void Normalize(Rows rows, const std::uint32_t* signs, void* packed,
                            : rows.weight;
   extern __shared__ float scratch[];
   __shared__ float waves[8];
+  // Gathered loads stay in registers: past 64 a row spills (Normalize<32>
+  // over 3 streams: 2 VGPRs, over 4: 36).
+  constexpr bool kGathered = Cached && GatheredSource<Source> &&
+                             Cached * GatheredLoads<Source>() <= 64;
+  float loads[kGathered ? Cached : 1][GatheredLoads<Source>()];
+  if constexpr (kGathered) {
+#pragma unroll
+    for (unsigned j = 0; j < Cached; ++j) {
+      const auto c = j * 256 + threadIdx.x;
+      if (c < width)
+        source.Load(row, c, loads[j]);
+    }
+  }
   const auto read = [&](std::size_t c) {
-    if constexpr (!kInputRows<Source>) {
+    if constexpr (kGathered) {
+      // NormalizeValues reads cached element j at column j * 256 + tid.
+      return source.Combine(loads[(c - threadIdx.x) / 256]);
+    } else if constexpr (!kInputRows<Source>) {
       return source(row, c);
     } else {
       const float input = rows.input[base + c];

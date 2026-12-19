@@ -386,6 +386,8 @@ std::shared_ptr<const DeviceModel> LoadDeviceModel(
       const auto& g = w.gdp;
       r.qkv = enc.Q8({&g.q, &g.k, &g.v});
       r.gate = enc.Q8(g.gate);
+      // Decode packs the mixed rows once for both (quantize).
+      Require(r.gate.cols == r.qkv.cols, "GDP gate and qkv input widths");
       r.alpha = enc.Wide({&g.decay, &g.beta});
       r.gdp_out = enc.Q8(g.out);
       r.conv = enc.Table(g.conv);
@@ -566,6 +568,9 @@ struct Session::Impl {
   /// projection's input in its GEMM's form, tiled Q8 (W8A8) or F16 rows.
   void *q8_rows{}, *staged{}, *q8_side{};
   float *qkv{}, *z{}, *ab{}, *conv_scratch{}, *qn{}, *kn{}, *raw{}, *gdn_out{};
+  /// The fused decode recurrence's counters (GdnFusedStateBytes, zero
+  /// between launches).
+  void* gdn_fused{};
   float *q{}, *k{}, *v{}, *ctx{}, *ik{}, *xn{}, *iq{}, *iw{}, *scores{};
   std::uint32_t* mask{};
   float *router{}, *weights{}, *shared{}, *shared_act{}, *latent{},
@@ -700,11 +705,7 @@ struct Session::Impl {
       return true;
     }
     bool vec() {
-      const auto run = hip::ggml::ResolvePackedProjection(
-          hip::ggml::PackedOp::kProjection, GgmlType::kQ8_0, w.cols);
-      Require(run && run(w.w.data(), nullptr, q.q8_rows, out, w.rows, rows,
-                         w.cols, q.stream),
-              "packed Q8_0 projection");
+      e.ProjectPacked(w, q.q8_rows, out, rows, q.stream);
       return true;
     }
     bool tile() {
@@ -730,6 +731,14 @@ struct Session::Impl {
       return true;
     }
   };
+  /// `w` over rows already packed (hip::ggml::PackRows) at `q8`.
+  static void ProjectPacked(const Q8Matrix& w, const void* q8, float* out,
+                            std::uint32_t n, hipStream_t on) {
+    const auto run = hip::ggml::ResolvePackedProjection(
+        hip::ggml::PackedOp::kProjection, GgmlType::kQ8_0, w.cols);
+    Require(run && run(w.w.data(), nullptr, q8, out, w.rows, n, w.cols, on),
+            "packed Q8_0 projection");
+  }
   void Project(const Q8Matrix& w, const float* x, float* out, std::uint32_t n,
                Queue q) {
     Projection p{*this, w, x, out, n, q};
@@ -851,21 +860,49 @@ struct Session::Impl {
     std::uint32_t block;
     void qkv() { e.Project(r.qkv, e.mixed, e.qkv, e.rows); }
     void gate() { e.Project(r.gate, e.mixed, e.z, e.rows); }
-    bool alpha() {
-      return hip::recurrent::GdnAlphaBetaRows(
-          {r.alpha.w.data(), AlphaType(r.alpha.type), e.mixed, r.alpha.cols,
-           e.ab},
-          e.rows, r.alpha.rows, e.stream);
+    /// Decode: the mixed rows packed once for qkv_q8 and gate_q8.
+    void quantize() {
+      Check(
+          hip::ggml::PackRows(e.mixed, e.q8_rows, e.rows, r.qkv.cols, e.stream),
+          "Q8_1 row packing");
     }
-    bool recurrence() {
+    void qkv_q8() { ProjectPacked(r.qkv, e.q8_rows, e.qkv, e.rows, e.stream); }
+    void gate_q8() { ProjectPacked(r.gate, e.q8_rows, e.z, e.rows, e.stream); }
+    hip::recurrent::GdnAlphaBeta AlphaProjection() const {
+      return {r.alpha.w.data(), AlphaType(r.alpha.type), e.mixed, r.alpha.cols,
+              e.ab};
+    }
+    bool alpha() {
+      return hip::recurrent::GdnAlphaBetaRows(AlphaProjection(), e.rows,
+                                              r.alpha.rows, e.stream);
+    }
+    static hip::recurrent::GdnHeads Heads(const Config& c) {
+      const auto& g = c.gdp;
+      return {g.qk_head_dim,
+              g.v_head_dim,
+              g.householder,
+              hip::recurrent::GateActivation::kSilu,
+              hip::recurrent::GateOrder::kGateFirst,
+              true,
+              c.norm_eps};
+    }
+    /// `fused`: a decode pass's recurrence also projects decay/beta and
+    /// writes the output rows packed (recurrence_alpha).
+    bool advance(bool fused) {
       const auto& g = e.c.gdp;
-      const hip::recurrent::GdnHeads heads(
-          g.qk_head_dim, g.v_head_dim, g.householder,
-          hip::recurrent::GateActivation::kSilu,
-          hip::recurrent::GateOrder::kGateFirst, true, e.c.norm_eps);
+      const auto heads = Heads(e.c);
       const auto channels = r.qkv.rows;
-      if (e.lanes.size() > 1)
-        return batch(heads);
+      if (e.lanes.size() > 1) {
+        if (fused && !alpha())
+          return false;
+        if (!batch(heads))
+          return false;
+        if (fused)
+          Check(hip::ggml::PackRows(e.gdn_out, e.q8_rows, e.rows, r.gate.rows,
+                                    e.stream),
+                "Q8_1 row packing");
+        return true;
+      }
       auto& s = e.gdp[block];
       const bool records = e.lanes.front().records;
       return hip::recurrent::GatedDeltaNet(
@@ -875,8 +912,12 @@ struct Session::Impl {
           records ? s.records : hip::recurrent::RollbackRows{},
           records ? s.conv_records : hip::recurrent::RollbackRows{}, e.rows,
           g.heads, g.heads, heads, g.conv_kernel, e.pass.prefill, false, 1e-6F,
-          e.stream);
+          e.stream, nullptr, {}, 0, fused ? e.q8_rows : nullptr, false, nullptr,
+          hip::recurrent::GdnStateFormat::kFp32, fused ? e.gdn_fused : nullptr,
+          fused ? AlphaProjection() : hip::recurrent::GdnAlphaBeta{});
     }
+    bool recurrence() { return advance(false); }
+    bool recurrence_alpha() { return advance(true); }
     /// Several sessions' rows: each lane's recurrence on its own state,
     /// convolution history and records (GatedDeltaNetBatch).
     bool batch(const hip::recurrent::GdnHeads& heads) {
@@ -917,6 +958,9 @@ struct Session::Impl {
           g.heads, heads, 1e-6F, e.stream);
     }
     void out() { e.Project(r.gdp_out, e.gdn_out, e.block_out, e.rows); }
+    void out_q8() {
+      ProjectPacked(r.gdp_out, e.q8_rows, e.block_out, e.rows, e.stream);
+    }
   };
   static hip::recurrent::WeightType AlphaType(GgmlType type) {
     switch (type) {
@@ -1346,10 +1390,7 @@ void Session::Impl::Commit(std::uint32_t keep) {
   if (keep < 1 || keep > n)
     throw std::invalid_argument("Mistral 5: commit keeps 1..rows tokens");
   const auto& g = c.gdp;
-  const hip::recurrent::GdnHeads heads(
-      g.qk_head_dim, g.v_head_dim, g.householder,
-      hip::recurrent::GateActivation::kSilu,
-      hip::recurrent::GateOrder::kGateFirst, true, c.norm_eps);
+  const auto heads = GdpFrame::Heads(c);
   const auto channels = heads.Channels(g.heads, g.heads);
   // Queued, not awaited: later passes run on this stream or wait for it
   // (ForwardBatch), and a capture of the state waits for it
@@ -1428,7 +1469,12 @@ void Session::Impl::Build() {
       {"gate", FamilyKernel<&GdpFrame::gate>},
       {"alpha", FamilyKernel<&GdpFrame::alpha>},
       {"recurrence", FamilyKernel<&GdpFrame::recurrence>},
-      {"out", FamilyKernel<&GdpFrame::out>}};
+      {"out", FamilyKernel<&GdpFrame::out>},
+      {"quantize", FamilyKernel<&GdpFrame::quantize>},
+      {"qkv_q8", FamilyKernel<&GdpFrame::qkv_q8>},
+      {"gate_q8", FamilyKernel<&GdpFrame::gate_q8>},
+      {"recurrence_alpha", FamilyKernel<&GdpFrame::recurrence_alpha>},
+      {"out_q8", FamilyKernel<&GdpFrame::out_q8>}};
   using A = AttentionFrame;
   const core::plan::KernelTable attention_kernels{
       {"project_q", FamilyKernel<&A::project_q>},
@@ -1553,10 +1599,7 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   // Verification records: per recurrent block, row r of a pass holds
   // GdnRollbackRowFloats(r) floats and the convolution history after each
   // proper prefix one row of (kernel - 1) * channels.
-  const hip::recurrent::GdnHeads heads(
-      g.qk_head_dim, g.v_head_dim, g.householder,
-      hip::recurrent::GateActivation::kSilu,
-      hip::recurrent::GateOrder::kGateFirst, true, c.norm_eps);
+  const auto heads = GdpFrame::Heads(c);
   const std::size_t history = (g.conv_kernel - 1) * channels;
   struct RecordSlot {
     std::size_t block, row;
@@ -1612,6 +1655,7 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   f(kn, R * g.heads * g.householder * g.qk_head_dim);
   f(raw, R * value);
   f(gdn_out, R * value);
+  add(gdn_fused, hip::recurrent::GdnFusedStateBytes());
   f(q, R * qrow);
   f(k, R * kv);
   f(v, R * kv);
@@ -1726,6 +1770,9 @@ std::size_t Session::Impl::Allocate(bool allocate) {
 void Session::Impl::Reset() {
   last_start = last_rows = mtp_entry = draft_entry = verifying = 0;
   last_tokens.clear();
+  Check(hipMemsetAsync(gdn_fused, 0, hip::recurrent::GdnFusedStateBytes(),
+                       stream),
+        "fused recurrence counters");
   for (const auto& s : gdp)
     if (s.state) {
       const auto& g = c.gdp;
