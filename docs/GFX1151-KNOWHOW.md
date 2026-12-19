@@ -30,6 +30,66 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: 077770247 (`build/m5/dec/bins/c8`).
+Scripts `build/m5/rt/` (`b1.sh`..`b3.sh` bench, `h1.sh`/`h2.sh` serving
+under the host-call shim, `res.sh`/`dis.sh` register and ISA dumps), raw
+results `build/m5/mx/rt/`, `build/m5/rt/out/h1`, `h2`, traces
+`build/m5/dec/tr_c8ser`, `tr_c10ser`..`tr_c12ser`; rejected patch
+`build/m5/dec/rejected-write-read.patch`. No production code changed.
+
+- **Routed MXFP4 in the model (85 %) against the bench (92 %): address
+  translation, off the critical path (explained, no change).** Under
+  roctracer with `AMD_SERIALIZE_KERNEL=3` the bench's launches take the
+  same 77.2 us as its event timing, so serialization is not the gap. In the
+  serialized model trace the up launches split by layer into ~79 and ~83 us
+  (min 77.0), down ~81-85 (min 78.4); grid (10 tiles x 128 / 384 blocks),
+  tile rows (1) and inputs match the bench. `mxfp4_routed_bench` now takes
+  `banks` (one expert bank per layer, as the model holds them): 28 banks
+  alone 76.4-77.1 us (up) / 76.8-78.9 (down), uniform, and the same after
+  the model files filled the page cache (placement and fragmentation do not
+  matter); the banks in turn 78.3 / 80.8 us (random experts), 78.0 / 80.1
+  (consecutive experts): +1.2..3.1 us a launch for switching between
+  allocations, and the model reads ~5 GB of other weights between two
+  routed launches (+2..4 us more). Touching the next launch's experts ahead
+  on a side stream (one word every 64 KiB / 4 KiB) made it slower: 82.9 /
+  85.9 and 110 / 100 us (rejected). In the unserialized trace (`tr_c4un`)
+  the main lane waits for the routed side lane 0.010 ms a token: the routed
+  time is hidden behind the mixer and shared expert, and a stall that reads
+  no bytes leaves the bandwidth to the main lane. Nothing to gain here.
+- **Token boundary (measured, no change).** The "1.5 ms host gap" of the
+  probe trace is the probe's own work (partial sort over 262144 logits,
+  printf) outside its timing. Serving, single session AR, 3 x 256 tokens,
+  under the host-call shim (`hcalls.so`): with `logprobs` 27.19 ms a token
+  (36.9 tok/s), the host enqueues the pass in 1.83 ms (860 launches) while
+  the GPU runs, waits in the logits download, then works 0.81 ms with the
+  GPU idle; without `logprobs` 26.38 ms (38.06 tok/s) and the gap is 0.049
+  ms. The 0.76 ms is `sampling::CollectLogprobs` (FP64 `exp` over 262144
+  logits, 0.75 ms in a host microbench at the container's 2 GHz). So graph
+  replay or device sampling can win at most ~0.05 ms (+ the 1 MB download,
+  ~0.03 ms) a token: not built. A vectorized FP32-exp logsumexp did not
+  vectorize under GCC -O2 (0.92 ms) and would loosen the 1e-12 test
+  tolerances; not done (only requests that ask for logprobs pay it).
+- **Wide write fused into the next read (rejected: no gain).** Plan rule:
+  the forward list lowered every visit into forward-level `read` / block /
+  `write`, and `[add, write, read]` / `[write, read]` became one
+  `LaunchWideWriteRead` (a norm row source that loads streams, update and
+  addend, returns the read mix of the written values and stores them;
+  byte-equal to the two launches in `wide_residual_ops_test`). Launches
+  968 -> 896 a token. First form 26.69 / 26.67 ms against 26.33 / 26.36:
+  serialized fused Normalize 16 us against read 9.5 + write 1.9: F32 stream
+  stores may alias the coefficient tables, so each element reloaded them,
+  and a folded add waited per load step (ISA: `s_waitcnt vmcnt(0)` after
+  every element's loads). With the coefficients read once after the row's
+  loads, stores after the reduction and the update made opaque (no waits,
+  137 / 169 VGPRs, no spill): Normalize 9.0 us a launch average (1166 us a
+  token against 968 + 135 for read + write), decode 26.39 against 26.35
+  ms: a tie. One block now issues 5 loads an element instead of 3 and
+  that row's latency eats the saved launch. The x1 upper bound (-0.23 ms)
+  is not reachable this way; patch kept outside the tree.
+
 ## Mistral 5 AR decode loss table; pack-once attention and packed shared-down rows (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.
