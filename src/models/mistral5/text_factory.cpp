@@ -484,7 +484,9 @@ private:
       throw std::invalid_argument(
           "Mistral 5: image input requires a vision encoder and chat framing");
     if (request.raw_prompt)
-      return {.tokens = Tokenize(*request.raw_prompt)};
+      return {.tokens = Tokenize(*request.raw_prompt),
+              .context = {},
+              .generated_prefix = {}};
     std::shared_ptr<m5::ImagePrompt> context;
     std::optional<m5::ImageRenderer> renderer;
     if (images) {

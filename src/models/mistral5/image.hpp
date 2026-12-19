@@ -50,7 +50,7 @@ struct ImageRenderer {
   std::size_t limit;
   ImagePrompt* prompt{};
   ImageCache* cache{};
-  std::function<bool()> cancelled;
+  std::function<bool()> cancelled{};
 
   void Append(const tokenization::ChatMessage::ImagePart&,
               std::vector<std::uint32_t>& ids) const;

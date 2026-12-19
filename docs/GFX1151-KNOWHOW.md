@@ -30,6 +30,120 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 Nano cache, embedded vision and generation (2026-12-19)
+
+Compared production `b3260044f` on the Mistral branch with `a557a8ce4`
+using the same ROCm 10.1 container, compiler, Release configuration and
+NemoChonk-Nano-95B-A7B-Preview shards on gfx1151. Main has no runner for
+this checkpoint. The server control is HTTP because the earlier binary
+could not run this model's standalone benchmark. Session and numerical
+probes use the matching test build. Host preflight passed. Retained raw
+runs, commands and binary hashes are in `build/m5/next/{out,results}`.
+
+- **Cache.** A second cancellation at a restored image prefix lost the
+  checkpoint. Three starts reused 0, 16, 0 tokens. Keeping the consumed
+  frontier and its image identity gives 0, 16, 16. Changing a consumed
+  image misses. A later, unseen image can change without discarding the
+  prefix. Use the same rule when closing a component lease.
+- **Compression.** Across the eight attention blocks the continued
+  context costs 10,240 bytes/token in FP16 including index keys. The
+  symmetric K4V4, K6V6 and K8V8 layouts take 4,240 / 5,264 / 6,288.
+  MTP adds 1,280 bytes/token to each. Quantizing a completed group in
+  the same pass keeps a query's choice of representation independent
+  of prompt and verification widths. The first group stays in FP16.
+  Rejection may leave a completed record past the accepted frontier.
+  Quantize it again when its replacement fills. The shared KVarN read
+  test passed all 21 launches (max absolute error 0.000001).
+- **Continuation.** Real checkpoint capture, fork, restore, rejection,
+  mixed dense/sparse batches and torn-state refusal passed for FP16
+  AR and MTP, K4V4 MTP, K6V6 AR and K8V8 MTP. Packed cases use 2,558
+  prompt tokens, past the FP16 ring wrap. Fixed and adaptive 3 / 7
+  drafts plus fixed 7 across and past the 2,048-key boundary matched
+  greedy AR in the same format on all 4 × 6 × 96 tokens. Adaptive 7
+  accepted 33/57 proposals in FP16 and 42/65 in each packed mode on
+  the short fixture.
+- **Text accuracy.** Same 89-token history against the scalar F32
+  reference (`build/m5/probe`, 88 next-token targets). One-row and
+  5 / 16-row passes reproduce the control NLL of 1.044248 and
+  1.048226 / 1.048226 versus F32 1.043090. Mean KL 0.000889 /
+  0.001160 / 0.001160 nats, max 0.0132 / 0.0416 / 0.0416,
+  normalized centered logit error 3.07 / 3.14 / 3.14%, top-1
+  89 / 88 / 88 of 89 and top-5 overlap 97.53 / 97.98 / 97.98%.
+- **Memory and matched tokens.** Context 131,072, pass width 2,048,
+  AR, last logits only. All four runs have the same fixed scratch.
+  For each history prefill 7,936 tokens, force the same next 256 and
+  score the entire distribution at each of the 256 predicting positions.
+  Single timings from the probe include logit readback. The repetitive
+  `long8192` history (125 distinct tokens) has PPL 1.0000 in every
+  mode. PP / TG in FP16, K4, K6, K8 order are 1463 / 35.94,
+  1427 / 33.52, 1436 / 33.28 and 1408 / 33.18 tok/s. Top-1 256/256
+  in all three compressed formats, top-5 overlap 90.55 / 93.59 / 93.75%,
+  mean KL 1.12e-7 / 4.22e-8 / 5.21e-8 and normalized centered logit
+  error 7.39 / 5.53 / 5.46%. Use the more varied history below for
+  the quality decision.
+
+The varied history uses 8,192 tokens from the project documentation
+(2,256 distinct IDs, 152 in the scored suffix). Mean KL is in nats
+against FP16, TG includes readback. Session MiB includes scratch and
+excludes shared model weights.
+
+| KV | MiB | PP tok/s | TG tok/s | NLL | PPL | Mean KL | p95 / max KL | Same top-1 | Top-5 overlap | Centered error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FP16 | 2934.17 | 1448 | 35.97 | 2.72869 | 15.313 | — | — | — | — | — |
+| K4V4 | 2203.17 | 1399 | 33.75 | 2.72204 | 15.211 | 0.00503 | 0.01583 / 0.02894 | 243/256 | 95.39% | 6.70% |
+| K6V6 | 2331.17 | 1392 | 33.50 | 2.72450 | 15.249 | 0.00242 | 0.00738 / 0.01785 | 245/256 | 96.02% | 4.94% |
+| K8V8 | 2459.17 | 1372 | 33.47 | 2.72481 | 15.253 | 0.00223 | 0.00635 / 0.02159 | 245/256 | 96.56% | 4.55% |
+
+All three meet the 0.01 mean KL target, with no non-finite logits.
+This sample does not establish a general perplexity improvement.
+
+- **Vision calibration.** On the synthetic ten-token image prompt
+  without the model's settings, target mean KL against F32 was
+  0.03053 / 0.03053 / 0.02493 for one pass, four prefill passes and
+  five passes including an isolated visual row. Draft KL with token
+  1268 was 0.0673 / 0.0692 / 0.1126, or 0.0092 / 0.0082 / 0.2763
+  given the GPU target hidden state. Target KL between pass layouts
+  was 0 and 0.01272 (same top-1 on 10/10), draft 0.00051 and 0.13786.
+  Omitting the features gave 2.290 / 2.993 target / draft, feeding the
+  F32 features 0.0846 / 0.1568. Replacing four text embeddings through
+  the image path at matching pass boundaries gave 0 for both in all
+  three layouts.
+- Use a rendered 28-token low-effort question and the actual next
+  token 34. In the diagnostic the two layouts gave target KL
+  0.04701 / 0.04123, top-1 26 / 27 of 28. The peak 1.158 / 1.030
+  was inside a forced image grid, where the next token is prescribed.
+  The encoder cosines were 0.999950–0.999983, relative L2
+  0.00578–0.01088. Tighten those limits from 0.99 / 0.15 to
+  0.999 / 0.03. Split the old overall mean KL bound 0.02 into 0.02
+  for text (new peak 0.05) and 0.30 for the six forced image rows.
+  Keep 0.05 for the draft. Compare chunk layouts at 0.001 on all rows
+  for multi-row prefill and on the generation frontier for the mixed
+  single-row case. That case changes decoder arithmetic. Check placement
+  separately on every row and draft at KL below 1e-7 and on the shifted
+  MTP keys and values at relative L2 below 1e-5 with the text substitution.
+- **Serving.** A one-slot native load without an explicit context
+  reported 1,048,576. This checks admission, not a million-token
+  prefill. With K4V4 and no drafts, budget 16 gave 15 reasoning
+  tokens and the answer 42. Red / red / blue / red used 0 / 41 / 0 / 0
+  of 41 prompt tokens and returned the right color each time. The
+  empty-string assistant content in the original thought-resume probe
+  selected the answer phase (one token, no thought). Use null for an
+  open thought. A plain partial answer could include a closing thought
+  tag and repeat 42. Encode a closed empty thought before that prefix.
+  CLI chat completed two one-token turns. The still-image prompt
+  returned Red (21 tokens in 7.30 s including first vision use, 13/22
+  draft tokens accepted).
+- **HTTP, four slots at 32,768.** FP16 AR passed 16 checks including
+  conversation, long context, text / tool / image cancellation, spacing,
+  persistence and restart. In K4V4 adaptive MTP, long context restored
+  11,399 then 11,415 of 11,415 prompt tokens and recalled LANTERN.
+  The shared-prefix run restored 5,080 tokens across distinct branches.
+  High / low detail used 2,072 / 228 image tokens. The first run
+  missed the always-reasoning adaptation on two token-count routes
+  and answered 'navy' on the unconstrained blue tool image. Apply the
+  same reasoning controls to counting and generation, and ask for one
+  of three primary color names, keeping the color check exact.
+
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.
