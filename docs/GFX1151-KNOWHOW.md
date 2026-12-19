@@ -30,6 +30,76 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 shared add in the wide write; routed MXFP4 wide lanes; four-strip users (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: 4ea5ea90c (`build/m5/dec/bins/c2`);
+candidates `bins/c3` (wide lanes + shared add, rejected) and `bins/c4`
+(shared add, kept). Scripts `build/m5/dec/final4.sh`, standalone bench
+`build/m5/mx/bench.sh`; raw results `build/m5/dec/out/f8q` (27B), `f8`,
+`f8b` (c3, Qwen), `f9` (c4), `build/m5/mx/r1..r4.txt` (bench).
+
+- **Four-strip rows: every user (shared-path check of 4ea5ea90c).**
+  `WideRowStrips` changes only K = 1024 (2n + 1). Users: Qwen 27B EXL3
+  (F16 `in_proj_a/b`, 48 x 5120: now 4 strips), 27B GGUF (no float 2D
+  projection in UD-Q4_K_XL; route unchanged), MiniMax H3 (`LaunchRows` K
+  256 / 5376 / 96: route unchanged, not timed), Qwen3-ASR (no checkpoint
+  on this host: recorded skip, not a pass; 0.6B text K 1024/3072 would take
+  4 strips, 1.7B K 2048/6144 keeps 8), EXL3 reference path (c03 and 27B EXL3
+  load 0 reference tensors). `gufo bench -p 16 -n 128`, h0 (3faa8a5e0,
+  before) / c2 (4ea5ea90c), h0 c2 c2 h0: 27B GGUF AR 12.78 / 12.77 / 12.74 /
+  12.78 (equal), 27B DFlash2 25.14 / 25.20 / 25.26 / 25.23 (equal), 27B EXL3
+  AR 12.37 / 12.53 / 12.54 / 12.40 tok/s (+1.2 %). No regression; nothing
+  to fix.
+- **Shared-expert add folded into the wide write (kept).** The latent MoE
+  plan (`families/decoder/moe.hpp`) now emits `latent_up` (projection) and
+  `shared_add`; with `DeferredResult` (no side lane) it returns the shared
+  rows as a plan output instead (`MoeLayout::return_shared`). Mistral 5's
+  trunk programs take that key (`MoeKey(pass, to_write)`, MTP keeps the
+  whole program), its feed-forward visits emit `add` + `write`, and the
+  visit rule (`VisitRules`) rewrites them into `write_sum`
+  (`LaunchWideWrite` with the shared rows as `extra`, same `__fadd_rn` as
+  the separate add). The latent up projection now reads only routed rows,
+  so `SplitRouted` puts it on the side lane with the routed part and the
+  decode visit after the join is only the write. Launches -28 AddKernel a
+  token. Decode (probe, median ms/token, c2 c4 c4 c2 c4 c2): 26.69 / 26.44
+  / 26.45 / 26.69 / 26.44 / 26.69 -> -0.9 %. Logits byte-identical to
+  production at rows 1, 16 and MTP (NLL 1.044248 / 1.048226, MTP 2.654043
+  36/87; F32 reference mean KL 0.00089, top-1 89/89). `mtp_greedy` (32/436)
+  and `continuation_gpu` pass. Serving `-j 4`: AR c2 63.2, c4 100.1 / 98.7;
+  MTP adaptive c2 71.2, c2b 78.1, c4 101.9 / 96.7, ALL_EQUAL (production:
+  62.7 / 99.7 / 98.3 and 70.7 / 106.0 / 99.7, noisy). Single session, 7
+  prompts: AR sum 251.1 -> 252.2, MTP adaptive 404.1 -> 405.7 tok/s,
+  outputs equal production = candidate, AR = MTP on all 7. Qwen (shared
+  MoE plan only, layouts unchanged; c2 c3 c3 c2, tg128): q4 AR 58.75 /
+  58.83 / 58.84 / 58.62, MTP 88.81 / 88.96 / 88.90 / 88.85; fng AR 31.24 /
+  31.23 / 31.20 / 31.17, MTP 40.83 / 40.88 / 41.17 / 40.33; c03 AR 33.49 /
+  33.51 / 33.50 / 33.52, MTP 50.86 / 50.78 / 50.86 / 50.94: equal.
+- **Routed MXFP4 GEMV, wider lane loads (rejected: greedy MTP != AR).**
+  Standalone (`tools/bench/mxfp4_routed_bench.hip`, 10 of 512 experts,
+  us per launch, 240 GB/s ceiling = 71 us): up K=768 production (4 rows, 8
+  values a lane) 76.6 us, 222 GB/s, 92 %: no layout beat it (16 lanes x 16
+  values 77.4-77.9, 8 lanes x 32 values 76.6-77.3, 2 rows 82.9, 1 row 92,
+  4 or 16 waves a block equal, non-temporal loads 84-116). Down K=4096: a
+  lane reading a whole 32-value block (16 code bytes in one load, one
+  scale) 74.1 us (226 GB/s, 94 %) against 77.9 (2 rows, 8 values); at 2/4
+  tokens a tile 76.1 / 88.3 against 79.4 / 94.0, at 8 tokens it spills
+  (562). In the model (c3): decode 26.73 -> 26.29-26.33 ms/token (with the
+  shared add), mean KL 0.00089 equal, top-1 89/89, NLL against the
+  reference 1.0442 -> 1.0537 (per-position moves both ways), but greedy
+  MTP served 3 of 7 prompts different from AR: a sum's order depended on
+  the tile height (32-value lanes at 1-4 tokens, 8-value at 8), so the
+  verification rows did not reproduce AR. Loading each token's inputs where
+  used (no spill, order independent of height) costs 87 / 118 / 194 us at
+  2 / 4 / 8 tokens against 79.5 / 94.9 / 140 (8-value), so verification and
+  batched passes would lose more than decode gains. Not kept; the routed
+  GEMV stays at 92 % (up) / 90 % (down) standalone. In the serialized model
+  trace both run 82 us (85 %); the extra ~5 us a launch is not in the
+  kernel's lane layout.
+- **Output head (checked, no change).** 262144 x 3072 Q8_0 = 855.6 MB at
+  3.75 ms (unserialized trace `tr_g2un`) = 228 GB/s, 95 % of 240: already
+  the best of the big GEMVs (88-95 %); at most 0.18 ms left.
+
 ## Mistral 5 reasoning budget, unpersisted prompt end, batched GDP key, four-strip rows (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.

@@ -71,25 +71,61 @@ void Trunk(const m5::Config& c) {
   for (bool shortcut : {false, true}) {
     gufo::core::plan::BuildPlan(rt::MixerVisitList(shortcut),
                                 Table(rt::VisitKernels()));
-    gufo::core::plan::BuildPlan(rt::FeedVisitList(shortcut),
-                                Table(rt::VisitKernels()));
+    // An expert block's write adds the returned shared rows.
+    const auto feed = Names(gufo::core::plan::BuildPlan(
+        rt::FeedVisitList(shortcut), Table(rt::VisitKernels()),
+        rt::VisitRules()));
+    Require(
+        feed == (shortcut ? std::vector<std::string>{"read", "ffn", "write_sum"}
+                          : std::vector<std::string>{"read", "ffn", "write"}),
+        "the shared add folds into the feed-forward write");
   }
-  // The routed part reads only the shortcut; the shared expert and the
-  // latent up projection stay with the feed-forward visit.
-  const auto moe = rt::MoeProgram({false, false}, Table(rt::MoeKernels()));
+  // Unfused, the visit adds before the write.
+  Require(Names(gufo::core::plan::BuildPlan(rt::FeedVisitList(true),
+                                            Table(rt::VisitKernels()))) ==
+              std::vector<std::string>{"read", "ffn", "add", "write"},
+          "unfused feed-forward visit");
+  // The MTP block adds the shared rows inside its MoE program.
+  for (bool prefill : {false, true}) {
+    const auto whole =
+        Names(rt::MoeProgram({prefill, false}, Table(rt::MoeKernels()), false));
+    const auto trunk =
+        Names(rt::MoeProgram({prefill, false}, Table(rt::MoeKernels()), true));
+    Require(whole.back() == "shared_add" && trunk.back() == "latent_up" &&
+                whole.size() == trunk.size() + 1,
+            "the trunk's MoE program returns the shared rows");
+  }
+  // The routed part reads only the shortcut and carries the latent up
+  // projection; the shared expert stays with the feed-forward visit, whose
+  // write adds its rows after the join.
+  const auto moe =
+      rt::MoeProgram({false, false}, Table(rt::MoeKernels()), true);
   const auto split = rt::SplitRouted(moe);
   const auto early = Names(split.routed), shared = Names(split.shared),
              finish = Names(split.finish);
   Require(Has(early, "router") && Has(early, "ungated_down") &&
-              Has(early, "latent_norm") && !Has(early, "shared_up") &&
-              Has(shared, "shared_up") && Has(shared, "shared_down") &&
-              finish == std::vector<std::string>{"latent_up"} &&
-              early.size() + shared.size() + finish.size() == moe.size(),
-          "the routed MoE part runs from the shortcut alone, the shared "
-          "expert before the join, the latent up projection after it");
+              Has(early, "latent_norm") && early.back() == "latent_up" &&
+              !Has(early, "shared_up") && Has(shared, "shared_up") &&
+              Has(shared, "shared_down") && finish.empty() &&
+              early.size() + shared.size() == moe.size(),
+          "the routed MoE part runs from the shortcut alone through the "
+          "latent up projection, the shared expert before the join");
+  // A whole program (the shared add inside) keeps a finish after the join.
+  const auto whole = rt::SplitRouted(
+      rt::MoeProgram({false, false}, Table(rt::MoeKernels()), false));
+  Require(Names(whole.finish) == std::vector<std::string>{"shared_add"},
+          "a whole MoE program adds the shared rows after the join");
   gufo::core::plan::BuildPlan(rt::MixerRestList(), Table(rt::VisitKernels()));
   gufo::core::plan::BuildPlan(rt::FeedSharedList(), Table(rt::VisitKernels()));
-  gufo::core::plan::BuildPlan(rt::FeedFinishList(), Table(rt::VisitKernels()));
+  Require(Names(gufo::core::plan::BuildPlan(
+              rt::FeedFinishList(), Table(rt::VisitKernels()),
+              rt::VisitRules())) == std::vector<std::string>{"write_sum"},
+          "the feed finish writes the result with the shared rows");
+  for (bool prefill : {false, true})
+    Require(gufo::families::decoder::SelectMoe(
+                rt::MoeFeaturesOf(), rt::MoeKey({prefill, false}, true))
+                .return_shared,
+            "the trunk MoE program returns the shared rows");
 }
 
 void TrunkOrder(const m5::Config& c, bool beside) {
@@ -182,7 +218,7 @@ void Gdp(const m5::Config& c) {
 void Moe() {
   for (bool prefill : {false, true}) {
     const auto names =
-        Names(rt::MoeProgram({prefill, false}, Table(rt::MoeKernels())));
+        Names(rt::MoeProgram({prefill, false}, Table(rt::MoeKernels()), true));
     Require(Has(names, "latent_down") && Has(names, "latent_up") &&
                 Has(names, "latent_norm"),
             "latent MoE runs the latent projections");

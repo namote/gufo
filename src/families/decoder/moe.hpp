@@ -31,9 +31,10 @@ constexpr core::plan::Kernel ExpertKernel = [](void* context,
 // projection read the "shortcut" input; experts run on the latent rows;
 // the combine writes their weighted latent sum (no shared term), which is
 // normalized and projected up before the shared expert (on the "mix" input)
-// is added. `ungated`: experts and the shared expert are up -> activation
-// -> down (no gate projection, no add-terms); decode experts run over
-// expert tiles (topk_tiles, or route_tiles from given IDs).
+// is added (with DeferredResult the shared rows are a plan output that the
+// consumer adds). `ungated`: experts and the shared expert are up ->
+// activation -> down (no gate projection, no add-terms); decode experts run
+// over expert tiles (topk_tiles, or route_tiles from given IDs).
 struct MoeFeatures {
   bool exl3{}, tile_router{}, fused_router{}, half_router{}, shared_exl3{},
       shared_fast{}, shared_prefill{}, group_gate{}, can_fork{}, shared_q8{},
@@ -93,7 +94,7 @@ struct MoeLayout {
   RoutedMlp routed;
   MoeFinish finish;
   bool side, wide_map, trim, fused_gate, stage_gate, tiled_input, tiled_down,
-      half_input, produce_half, tiles;
+      half_input, produce_half, tiles, return_shared;
   auto operator<=>(const MoeLayout&) const = default;
 };
 inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
@@ -165,6 +166,9 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
   // The latent router reads the shortcut rows, the experts latent rows.
   const bool produce_half = !only && !f.latent && f.half_router &&
                             f.shared_q8 && matrix && fits && !(key & InputHalf);
+  // A latent result leaves the shared add to its consumer when the shared
+  // rows are joined by the plan's end.
+  const bool return_shared = f.latent && (key & DeferredResult) && !side;
   return {
       router,
       shared,
@@ -181,12 +185,13 @@ inline MoeLayout SelectMoe(const MoeFeatures& f, unsigned key) {
       wmma && !trim && !f.latent && (only || (f.shared_q8 && fits)) &&
           (produce_half || (key & InputHalf)),
       produce_half,
-      tiles};
+      tiles,
+      return_shared};
 }
 
 inline unsigned MoeShapeMask(const MoeFeatures& f) {
-  unsigned mask = PrefillMoe | WideRows | RoutedOnly |
-                  (f.latent ? 0U : FinalRow | DeferredResult);
+  unsigned mask = PrefillMoe | WideRows | RoutedOnly | DeferredResult |
+                  (f.latent ? 0U : FinalRow);
   if (!f.exl3 || f.shared_q8)
     mask |= MatrixExperts;
   if (!f.exl3)
@@ -235,6 +240,8 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   LaunchList graph{{x}, {result}, {}};
   if (f.latent)
     graph.inputs.push_back(sc);
+  if (m.return_shared)
+    graph.outputs.push_back(shared);
   const Buffer ex = f.latent ? z : x;
   const Lane lane = m.side ? Lane::kSide : Lane::kMain;
   if (m.produce_half)
@@ -386,10 +393,12 @@ inline std::vector<core::plan::BoundLaunch> BuildMoePlan(
   finish.join_before = m.side && !f.latent;
   AppendMoe(graph, {}, std::move(experts), std::move(finish));
   if (f.latent) {
-    // RMSNorm after the weighted sum, then the up projection adds the
-    // shared expert's rows.
+    // RMSNorm after the weighted sum, the up projection, then the shared
+    // expert's rows added (here, or by the consumer of a returned result).
     graph.Add("latent_norm", {latent_sum}, {latent_sum});
-    graph.Add("latent_up", {latent_sum, shared}, {result}).join_before = m.side;
+    graph.Add("latent_up", {latent_sum}, {result});
+    if (!m.return_shared)
+      graph.Add("shared_add", {result, shared}, {result}).join_before = m.side;
   }
   constexpr std::string_view pattern[]{"router", "topk"};
   const Rewrite router{

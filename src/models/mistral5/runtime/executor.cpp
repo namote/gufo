@@ -590,7 +590,10 @@ struct Session::Impl {
   /// not; mixer_visit[shortcut], feed_visit[shortcut].
   Program forward[2];
   Program mixer_visit[2], feed_visit[2];
-  Program gdp_program[2][2], attn_program[2][2], moe_program[2], dense_ffn;
+  /// moe_program[prefill]: trunk feed-forward visits, whose write adds the
+  /// returned shared rows; mtp_moe[prefill]: the MTP block's, whole.
+  Program gdp_program[2][2], attn_program[2][2], moe_program[2], mtp_moe[2],
+      dense_ffn;
   RoutedMoe moe_split;
   Program mixer_rest, feed_shared, feed_finish;
   /// projection_half: prompt projections where hip::w8a8::Q8HalfTiles holds.
@@ -764,11 +767,17 @@ struct Session::Impl {
                                   norm.As<float>(), c.norm_eps, rows,
                                   {.f32 = out}, stream);
   }
-  void Write(const ResidentConnection& conn, const float* update) {
+  void Write(const ResidentConnection& conn, const float* update,
+             const float* extra = nullptr) {
     const auto* t = conn.table.As<float>();
     const auto s = c.residual.streams;
     hip::residual::LaunchWideWrite(Streams(), t + s, t + 2 * s, update,
-                                   c.hidden, nullptr, 0, rows, stream);
+                                   c.hidden, extra, extra ? c.hidden : 0, rows,
+                                   stream);
+  }
+  /// The shared expert's rows added to the feed-forward result.
+  void AddShared(hipStream_t on) {
+    hip::LaunchBatchedResidualAdd(ffn_out, shared, ffn_out, rows, c.hidden, on);
   }
 
   // ----------------------------------------------------------- trunk
@@ -834,13 +843,15 @@ struct Session::Impl {
                  : e.Moe(r, e.moe_program[e.pass.prefill]);
     }
     bool ffn_shared() { return e.Moe(r, e.moe_split.shared); }
-    bool ffn_finish() { return e.Moe(r, e.moe_split.finish); }
+    void add() { e.AddShared(e.stream); }
     void write() {
       if (is_mixer)
         e.Write(r.mixer, e.block_out);
       else
         e.Write(r.ffn, e.ffn_out);
     }
+    /// The feed-forward write with the shared rows as its addend.
+    void write_sum() { e.Write(r.ffn, e.ffn_out, e.shared); }
   };
   bool Visit(std::uint32_t block, bool is_mixer) {
     const auto& kind = c.blocks[block].kind;
@@ -1236,9 +1247,8 @@ struct Session::Impl {
     }
     void latent_up() {
       e.Project(r.latent_up, e.latent_sum, e.ffn_out, e.rows, q);
-      hip::LaunchBatchedResidualAdd(e.ffn_out, e.shared, e.ffn_out, e.rows,
-                                    e.c.hidden, q.stream);
     }
+    void shared_add() { e.AddShared(q.stream); }
   };
   bool Moe(const ResidentBlock& r, const Program& program) {
     MoeFrame f{*this, r, Main()};
@@ -1298,7 +1308,7 @@ struct Session::Impl {
     }
     void ffn_norm() { Norm(e.mtp_res, w.ffn_norm, e.mix); }
     void shortcut_norm() { Norm(e.mtp_x, w.block.shortcut_norm, e.shortcut); }
-    bool ffn() { return e.Moe(w.block, e.moe_program[e.pass.prefill]); }
+    bool ffn() { return e.Moe(w.block, e.mtp_moe[e.pass.prefill]); }
     void combine() {
       hip::LaunchBatchedResidualAdd(e.mtp_res, e.ffn_out, e.mtp_hidden, e.rows,
                                     e.c.hidden, e.stream);
@@ -1458,8 +1468,9 @@ void Session::Impl::Build() {
       {"mixer", FamilyKernel<&I::VisitFrame::mixer>},
       {"ffn", FamilyKernel<&I::VisitFrame::ffn>},
       {"ffn_shared", FamilyKernel<&I::VisitFrame::ffn_shared>},
-      {"ffn_finish", FamilyKernel<&I::VisitFrame::ffn_finish>},
-      {"write", FamilyKernel<&I::VisitFrame::write>}};
+      {"add", FamilyKernel<&I::VisitFrame::add>},
+      {"write", FamilyKernel<&I::VisitFrame::write>},
+      {"write_sum", FamilyKernel<&I::VisitFrame::write_sum>}};
   const core::plan::KernelTable gdp_kernels{
       {"qkv", FamilyKernel<&GdpFrame::qkv>},
       {"gate", FamilyKernel<&GdpFrame::gate>},
@@ -1505,7 +1516,8 @@ void Session::Impl::Build() {
       {"wmma_down", FamilyKernel<&M::wmma_down>},
       {"epilogue_half", FamilyKernel<&M::epilogue_half>},
       {"latent_norm", FamilyKernel<&M::latent_norm>},
-      {"latent_up", FamilyKernel<&M::latent_up>}};
+      {"latent_up", FamilyKernel<&M::latent_up>},
+      {"shared_add", FamilyKernel<&M::shared_add>}};
   const core::plan::KernelTable dense_kernels{
       {"up", FamilyKernel<&DenseFrame::up>},
       {"down", FamilyKernel<&DenseFrame::down>}};
@@ -1519,17 +1531,18 @@ void Session::Impl::Build() {
       {"half_gemm", FamilyKernel<&P::half_gemm>}};
   for (bool expert : {false, true}) {
     mixer_visit[expert] = core::plan::BuildPlan(MixerVisitList(expert), visit);
-    feed_visit[expert] = core::plan::BuildPlan(FeedVisitList(expert), visit);
+    feed_visit[expert] =
+        core::plan::BuildPlan(FeedVisitList(expert), visit, VisitRules());
   }
   mixer_rest = core::plan::BuildPlan(MixerRestList(), visit);
   feed_shared = core::plan::BuildPlan(FeedSharedList(), visit);
-  feed_finish = core::plan::BuildPlan(FeedFinishList(), visit);
   for (bool prefill : {false, true}) {
     const PassClass p{prefill, false};
     for (bool sessions : {false, true})
       gdp_program[prefill][sessions] =
           GdpProgram(c, {prefill, false, sessions}, gdp_kernels);
-    moe_program[prefill] = MoeProgram(p, moe_kernels);
+    moe_program[prefill] = MoeProgram(p, moe_kernels, true);
+    mtp_moe[prefill] = MoeProgram(p, moe_kernels, false);
     if (!prefill)
       moe_split = SplitRouted(moe_program[prefill]);
     projection[prefill] = decoder::BuildDensePlan(
@@ -1538,6 +1551,14 @@ void Session::Impl::Build() {
       attn_program[prefill][sparse] = AttentionProgram(
           c, {prefill, sparse}, m.options.context, attention_kernels);
   }
+  // The feed-forward visits add the shared rows: the trunk's MoE programs
+  // must return them, and the routed part must end the decode program.
+  for (bool prefill : {false, true})
+    Require(decoder::SelectMoe(MoeFeaturesOf(), MoeKey({prefill, false}, true))
+                .return_shared,
+            "the trunk MoE program returns the shared rows");
+  Require(moe_split.finish.empty(), "the routed part returns the MoE result");
+  feed_finish = core::plan::BuildPlan(FeedFinishList(), visit, VisitRules());
   projection_half = decoder::BuildDensePlan(
       decoder::SelectDense(kQ8HalfProjection, DenseKey({true, false})),
       projection_kernels);

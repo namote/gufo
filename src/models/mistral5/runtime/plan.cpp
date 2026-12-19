@@ -41,8 +41,9 @@ LaunchList ForwardList(const Config& config, bool routed_beside_mixer) {
     }
     if (routed_beside_mixer &&
         std::ranges::find(op.reads, shortcut) != op.reads.end()) {
-      // The visit's read and shared expert run before the join; the
-      // latent up projection and the write after it.
+      // The visit's read and shared expert run before the join (the
+      // routed part ends in the latent up projection); the shared add and
+      // the write after it.
       // One physical buffer serves every block: unindexed slots let the
       // lane validation see the reuse.
       const Buffer shared{"shared"};
@@ -92,13 +93,16 @@ LaunchList MixerRestList() {
 
 LaunchList FeedVisitList(bool shortcut) {
   const Buffer residual{"residual"}, mix{"mix"}, sc{"shortcut"},
-      result{"ffn result"};
+      result{"ffn result"}, shared{"shared"};
   LaunchList list{{residual}, {residual}, {}};
   if (shortcut)
     list.inputs.push_back(sc);
   list.Add("read", {residual}, {mix});
-  list.Add("ffn", shortcut ? std::vector<Buffer>{mix, sc} : std::vector{mix},
-           {result});
+  if (shortcut) {
+    list.Add("ffn", {mix, sc}, {result, shared});
+    list.Add("add", {result, shared}, {result});
+  } else
+    list.Add("ffn", {mix}, {result});
   list.Add("write", {residual, result}, {residual});
   return list;
 }
@@ -112,12 +116,34 @@ LaunchList FeedSharedList() {
 }
 
 LaunchList FeedFinishList() {
-  const Buffer residual{"residual"}, shared{"shared"}, routed{"routed"},
-      result{"ffn result"};
-  LaunchList list{{residual, shared, routed}, {residual}, {}};
-  list.Add("ffn_finish", {shared, routed}, {result});
+  // The routed part returned the result (the latent up projection reads
+  // only routed rows); the visit adds the shared rows and writes.
+  const Buffer residual{"residual"}, shared{"shared"}, result{"ffn result"};
+  LaunchList list{{residual, shared, result}, {residual}, {}};
+  list.Add("add", {result, shared}, {result});
   list.Add("write", {residual, result}, {residual});
   return list;
+}
+
+std::span<const core::plan::Rewrite> VisitRules() {
+  using core::plan::Launch;
+  static constexpr std::string_view pattern[]{"add", "write"};
+  static constexpr core::plan::Rewrite rules[]{
+      {pattern, [](std::span<const Launch> ops) -> std::optional<Launch> {
+         const auto& add = ops[0];
+         const auto& write = ops[1];
+         // The add's sum is the write's update; its other operand becomes
+         // the write's addend.
+         if (add.reads.size() != 2 || add.writes.size() != 1 ||
+             add.reads[0] != add.writes[0] || write.reads.size() != 2 ||
+             write.reads[1] != add.writes[0])
+           return std::nullopt;
+         auto fused = write;
+         fused.kernel = "write_sum";
+         fused.reads.push_back(add.reads[1]);
+         return fused;
+       }}};
+  return rules;
 }
 
 AttentionWidths AttentionWidthsOf(const Config& c) {
@@ -251,13 +277,15 @@ decoder::MoeFeatures MoeFeaturesOf() {
   return f;
 }
 
-unsigned MoeKey(PassClass pass) {
-  return pass.prefill ? decoder::PrefillMoe : 0U;
+unsigned MoeKey(PassClass pass, bool to_write) {
+  return (pass.prefill ? decoder::PrefillMoe : 0U) |
+         (to_write ? decoder::DeferredResult : 0U);
 }
 
-Program MoeProgram(PassClass pass, const KernelTable& kernels) {
+Program MoeProgram(PassClass pass, const KernelTable& kernels, bool to_write) {
   const auto f = MoeFeaturesOf();
-  return decoder::BuildMoePlan(f, decoder::SelectMoe(f, MoeKey(pass)), kernels);
+  return decoder::BuildMoePlan(f, decoder::SelectMoe(f, MoeKey(pass, to_write)),
+                               kernels);
 }
 
 RoutedMoe SplitRouted(const Program& moe) {
@@ -275,6 +303,8 @@ RoutedMoe SplitRouted(const Program& moe) {
   const auto cut = std::ranges::find_if(rest, reads_routed);
   RoutedMoe split{std::move(routed), Program(rest.begin(), cut),
                   Program(cut, rest.end())};
+  // A program that returns its result whole from the routed part (the
+  // shared rows added by the consumer) has no finish; its consumer joins.
   // The routed part runs on the side lane until the finish joins it: the
   // shared part may not touch what the routed part reads or writes.
   std::vector<core::plan::Launch> lanes;
@@ -286,8 +316,13 @@ RoutedMoe SplitRouted(const Program& moe) {
       l.join_before = part == &split.finish && &op == &part->front();
       lanes.push_back(std::move(l));
     }
-  if (split.finish.empty())
-    throw std::logic_error("routed MoE part has no consumer to join");
+  if (split.routed.empty())
+    throw std::logic_error("MoE program has no routed part");
+  if (split.finish.empty()) {
+    core::plan::Launch join{};
+    join.join_before = true;
+    lanes.push_back(std::move(join));
+  }
   core::plan::ValidateLanes(lanes);
   return split;
 }
@@ -310,8 +345,9 @@ namespace {
 constexpr std::string_view kForward[]{
     "embed",     "mixer read",   "shortcut",    "routed",  "recurrent",
     "attention", "feed forward", "feed finish", "readout", "head"};
-constexpr std::string_view kVisit[]{"read",       "shortcut",   "mixer", "ffn",
-                                    "ffn_shared", "ffn_finish", "write"};
+constexpr std::string_view kVisit[]{"read",  "shortcut",   "mixer",
+                                    "ffn",   "ffn_shared", "add",
+                                    "write", "write_sum"};
 constexpr std::string_view kAttention[]{
     "project_q", "project_k",   "project_v",   "store_k",     "store_v",
     "index_key", "store_index", "index_norm",  "index_query", "index_weights",
@@ -320,10 +356,10 @@ constexpr std::string_view kGdp[]{
     "qkv",      "gate",   "alpha",   "recurrence",       "out",
     "quantize", "qkv_q8", "gate_q8", "recurrence_alpha", "out_q8"};
 constexpr std::string_view kMoe[]{
-    "router",       "topk",          "shared_up",   "shared_down",
-    "latent_down",  "route_tiles",   "ungated_up",  "ungated_down",
-    "epilogue_vec", "compact",       "half_input",  "wmma_gate",
-    "wmma_down",    "epilogue_half", "latent_norm", "latent_up"};
+    "router",      "topk",       "shared_up",    "shared_down",   "latent_down",
+    "route_tiles", "ungated_up", "ungated_down", "epilogue_vec",  "compact",
+    "half_input",  "wmma_gate",  "wmma_down",    "epilogue_half", "latent_norm",
+    "latent_up",   "shared_add"};
 constexpr std::string_view kDense[]{"up", "down"};
 constexpr std::string_view kProjection[]{"pack_rows",  "vec",  "tile",
                                          "tiled_gemm", "half", "half_gemm"};

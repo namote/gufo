@@ -66,13 +66,21 @@ LaunchList ForwardList(const Config& config, bool routed_beside_mixer);
 LaunchList MixerVisitList(bool shortcut);
 /// A mixer visit after its read: the mixer and the write.
 LaunchList MixerRestList();
-/// A feed-forward visit: read and norm, the block, the write.
+/// A feed-forward visit: read and norm, the block, the write. An expert
+/// block's MoE program returns the shared expert's rows beside its result
+/// (MoeKey's DeferredResult): "add" sums them, which the wide write takes
+/// as its addend ("write_sum", VisitRules).
 LaunchList FeedVisitList(bool shortcut);
 /// An expert block's feed-forward visit beside its routed part: read and
-/// norm, the MoE program's shared part; then, after the join, its finish
-/// and the write.
+/// norm, the MoE program's shared part; then, after the join, the shared add
+/// and the write (the routed part returns the result: SplitRouted leaves no
+/// finish for a program that returns the shared rows).
 LaunchList FeedSharedList();
 LaunchList FeedFinishList();
+/// Visit rewrite rules: an "add" of the shared rows into the result that
+/// only the following "write" reads becomes that write's addend
+/// (hip::residual::LaunchWideWrite `extra`, any WideWriteShape).
+std::span<const core::plan::Rewrite> VisitRules();
 
 /// A pass's class: prompt chunks of more than one row take the matrix
 /// routes; decode rows and verification rows (anchor and drafts, whose
@@ -173,13 +181,17 @@ Program GdpProgram(const Config& config, PassClass pass,
 /// (MXFP4 rows, hip::moe::ProjectHalfTiles), decode rows the MXFP4 tile
 /// GEMV.
 families::decoder::MoeFeatures MoeFeaturesOf();
-unsigned MoeKey(PassClass pass);
-Program MoeProgram(PassClass pass, const KernelTable& kernels);
+/// `to_write`: the result feeds a trunk residual write, which adds the
+/// returned shared rows (DeferredResult); the MTP block adds them itself.
+unsigned MoeKey(PassClass pass, bool to_write);
+Program MoeProgram(PassClass pass, const KernelTable& kernels, bool to_write);
 /// A MoE program in three parts: `routed`, the launches that read only the
 /// shortcut rows (router, selection, latent down projection, routed
 /// experts, their weighted sum and norm: core::plan::SplitReady); `shared`,
 /// the rest up to the first launch reading a routed write (shared expert);
-/// `finish`, the remainder (latent up projection).
+/// `finish`, the remainder (latent up projection and shared add; empty when
+/// the program returns the shared rows: the latent up projection reads only
+/// the routed rows and runs with them).
 struct RoutedMoe {
   Program routed, shared, finish;
 };

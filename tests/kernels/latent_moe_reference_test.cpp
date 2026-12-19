@@ -258,7 +258,7 @@ void CheckLatentPlan() {
        "shared_up",    "shared_down",  "shared_half",   "shared_narrow_half",
        "shared_tiled", "compact",      "half_input",    "wmma_gate",
        "wmma_down",    "epilogue_vec", "epilogue_vec4", "epilogue_half",
-       "latent_norm",  "latent_up"});
+       "latent_norm",  "latent_up",    "shared_add"});
   const auto kernels = gufo::test::KernelTableFor(names);
   const auto run = [&](const MoeFeatures& f, unsigned key) {
     PlanCache<MoeLayout> cache(
@@ -294,27 +294,36 @@ void CheckLatentPlan() {
   Require(run(latent, TilesReady) ==
               V{"router", "topk_tiles", "shared_up", "shared_down",
                 "latent_down", "ungated_up", "ungated_down", "epilogue_vec",
-                "latent_norm", "latent_up"},
+                "latent_norm", "latent_up", "shared_add"},
           "latent decode over router-built tiles");
+  Require(run(latent, TilesReady | DeferredResult) ==
+              V{"router", "topk_tiles", "shared_up", "shared_down",
+                "latent_down", "ungated_up", "ungated_down", "epilogue_vec",
+                "latent_norm", "latent_up"},
+          "a deferred latent result leaves the shared add to its consumer");
   Require(run(latent, FuseRouter) ==
               V{"fused_router", "shared_up", "shared_down", "latent_down",
                 "route_tiles", "ungated_up", "ungated_down", "epilogue_vec",
-                "latent_norm", "latent_up"},
+                "latent_norm", "latent_up", "shared_add"},
           "latent decode tiles its given IDs");
   Require(run(latent, PrefillMoe | WideRows | MatrixExperts | FitsMoe |
-                          DeferredResult | HalfResult | FinalRow) ==
+                          HalfResult | FinalRow) ==
               V{"router", "topk", "shared_up", "shared_down", "latent_down",
                 "compact", "half_input", "wmma_gate", "wmma_down",
-                "epilogue_half", "latent_norm", "latent_up"},
-          "latent prefill: unpaired WMMA on latent rows, no deferred or "
+                "epilogue_half", "latent_norm", "latent_up", "shared_add"},
+          "latent prefill: unpaired WMMA on latent rows, no half or "
           "trimmed result");
   auto forked = latent;
   forked.can_fork = forked.shared_q8 = true;
-  Require(run(forked, PrefillMoe | WideRows | MatrixExperts) ==
-              V{"router", "topk", "latent_down", "compact", "fork", "shared_up",
-                "shared_down", "half_input", "wmma_gate", "wmma_down",
-                "epilogue_half", "latent_norm", "join", "latent_up"},
-          "the shared lane joins before the latent up projection adds it");
+  Require(
+      run(forked, PrefillMoe | WideRows | MatrixExperts) ==
+          V{"router", "topk", "latent_down", "compact", "fork", "shared_up",
+            "shared_down", "half_input", "wmma_gate", "wmma_down",
+            "epilogue_half", "latent_norm", "latent_up", "join", "shared_add"},
+      "the shared lane joins before its rows are added");
+  Require(run(forked, PrefillMoe | WideRows | MatrixExperts | DeferredResult)
+                  .back() == "shared_add",
+          "a forked shared lane is joined inside the plan, not deferred");
   auto adapted = latent;
   adapted.gate_terms = true;
   bool refused = false;
