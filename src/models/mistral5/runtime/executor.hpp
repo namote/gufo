@@ -153,6 +153,8 @@ public:
   /// takes only Commit. A failed pass resets the session.
   void Verify(std::span<const std::int32_t> tokens, std::span<float> rows);
   /// Keeps the first `keep` (1..rows) verified tokens and advances past them.
+  /// The recurrent restore is queued on stream(), not awaited: readers of
+  /// RecurrentState/ConvolutionHistory on another stream wait for it.
   void Commit(std::uint32_t keep);
 
   /// One session's rows in a batched pass: a decode row (Advance), or with

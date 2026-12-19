@@ -30,6 +30,110 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 cohort cycle costs; commit without a host wait; narrow W8A8 split-K (2026-12-19)
+
+Pinned rocm 10.1 container, preflight OK, personal server stopped.
+Production build compared against: b94a0e0a9 (`gufo_hd`). Scripts and raw
+results in `build/m5/mtpcost/` (`m1sweep.sh`, `final.sh`, `c/cohort.py`,
+`c/m1parse.py`, `c/m1table.py`, `out/m1`, `out/f1`).
+
+- **Cohort cycle costs (measured, now in `mtp_cycle.hpp`).** Measurement
+  build with one timing line per cycle (`RunMtpCycles`, `AdvanceBatch`; not
+  committed), `-j 8`, greedy, `--draft-policy fixed --draft-tokens 1..7`
+  and AR, 2/4/8 concurrent requests at ~250, ~3.4k and ~25k positions
+  (`c/cohort.py`); median ms of cycles in which every session ran the same
+  width, width 1..8 (width 1 the AR step):
+
+  | cohort | ctx | w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | C2 | 250 | 32.2 | 42.0 | 51.2 | 60.1 | 69.3 | 77.7 | 84.6 | 90.5 |
+  | C2 | 3.4k | 33.8 | 43.8 | 52.5 | 60.9 | 70.0 | 78.7 | 86.1 | 92.3 |
+  | C2 | 25k | 35.8 | 45.7 | 54.6 | 63.5 | 70.9 | 79.8 | 87.3 | 94.4 |
+  | C4 | 250 | 41.3 | 62.8 | 81.3 | 95.8 | 111.6 | 125.8 | 138.8 | 150.7 |
+  | C4 | 3.4k | 43.5 | 62.4 | 81.5 | 95.2 | 109.9 | 124.0 | 137.5 | 149.7 |
+  | C4 | 25k | 47.1 | | | | | | | |
+  | C8 | 250 | 60.4 | 98.2 | 130.0 | 156.3 | 199.3 | 229.6 | 255.2 | 273.5 |
+  | C8 | 3.4k | 62.1 | 98.2 | 130.9 | 159.6 | 196.0 | 222.8 | 255.8 | 275.3 |
+
+  C1 at `-j 8`, width 2: 32.4 / 33.7 / 34.8, within 2 % of the C1 table.
+  Each session drafts its own chain (one MTP pass of ~4.5-5 ms per draft) before the shared verification, so the first draft
+  costs C1 +18 %, C2 +30 %, C4 +52 %, C8 +63 % of the AR cycle: the old C1
+  prices overvalued drafts in cohorts. Long-context MTP cohorts of 4 and 8
+  never formed (prefill 25k ~17 s against ~4 s of decode), so the 32768 row
+  of C4/C8 is the 3.4k cell plus N/2 times C2's long increment (AR, which
+  overlapped, measured 48.4/71.9 against 48.9/72.9 by that rule), C6 the
+  mean of C4 and C8. Simpler alternative stated: a fitted cost
+  base(N, ctx) + N (w - 1) x d fits these cells within ~8 % (d 4.9 ms at C2
+  width 2, 3.8 ms at C8 width 8) but needs code in the shared
+  `MtpCostTable`; the table is data only, kept.
+- **Confidence rule in cohort cycles (kept).** With the table alone, cohort
+  adaptive was still below fixed 1 (and C4 below base); the per-draft cost
+  confidence rule was off for occupancy > 1 (`SerialCycle`). In Mistral 5
+  every request drafts its own chain also in a cohort, so the rule now
+  judges each draft at the cohort's prices. `-j 4`, `c/conc5.py`, aggregate
+  tok/s, all ALL_EQUAL (every answer equal to its single-session answer):
+
+  | run | c2 [0,1] | c2b [2,3] | c4 | c4 mix | c4 again |
+  |---|---|---|---|---|---|
+  | base adaptive 7 | 65.7 | 63.9 | 99.3 | 72.6 | 97.3 |
+  | table only | 65.1 / 65.1 | 67.0 / 67.0 | 94.2 / 94.1 | 70.9 / 71.2 | 92.6 / 94.2 |
+  | table + rule (kept) | 69.1 / 69.0 | 70.2 / 73.6 | 104.1 / 98.1 | 75.0 / 74.1 | 99.3 / 97.4 |
+  | fixed 1 | 70.5 | 75.9 | 102.2 | 72.8 | 101.1 |
+  | fixed 2 | 66.2 | 76.2 | 95.7 | 70.0 | 97.0 |
+
+  Kept against base: c2 +5 %, c2b +10..15 %, c4 +0..5 %, mix +2..3 %. Gate
+  "adaptive >= best fixed within noise": c2 -2 %, c4 -1..-4 %, mix +2..3 %
+  hold; c2b stays 3-8 % below fixed 2 (its two runs differ by 5 %; one
+  session at ~45 % acceptance). Accepted as the remaining loss against an
+  oracle width; open.
+- **Single session (unchanged rule; table row C1 equal).** Adaptive 7,
+  7-prompt set, tok/s: base 65.6 54.8 49.2 52.8 70.5 46.8 47.7 (sum 387.4)
+  and 387.0; candidate 66.3 55.3 49.6 56.4 75.7 44.9 48.5 (396.7) and
+  393.8 (+2 %, p5/p6 noisy). Greedy output equal to AR on all 7 prompts,
+  both builds.
+- **MTP commit without a host wait (kept).** The commit's restore replays
+  the kept rows' updates onto all 32 GDP states (24 x 64 x 128 F32 = 0.79 MB
+  a layer, 25 MB read and written, 0.16-0.28 ms) and the host waited for it
+  after uploading the layer descriptors through a host callback. A
+  pointer/slot swap does not fit: the verification defers the state update
+  (records, not states), so swapping would need the state after every row
+  (rows x 25 MB written, more than the restore moves). The shared chained
+  state (`GdnChain`, Qwen's decode chain) would remove the restore's state
+  write but needs chain bookkeeping, flushes before prefill, batched passes
+  (`GatedDeltaNetBatch` takes no chain) and captures: several hundred lines
+  for <= 0.25 ms a cycle. Simpler, kept: the descriptor tables for every
+  kept length are built once at allocation, the commit only queues the
+  restore, captures of recurrent state/history wait for the session's
+  stream, batched passes already wait on each lane's stream, the session's
+  destructor waits on an event after the last restore. Fixed-width single
+  session cycle medians (ms, base / candidate, short / 3.4k / 25k): width 3
+  37.01 / 36.84, 38.68 / 38.50, 40.01 / 39.79; width 4 41.17 / 40.99,
+  42.90 / 42.64, 44.44 / 44.09 (-0.2..-0.35 ms). `mistral5.mtp_greedy` (32
+  of 436 drafts) and `mistral5.continuation_gpu` (with and without MTP)
+  pass; functional `cache` suite (`--sampling-preset provider --tier pr`,
+  MTP adaptive, `-j 4`): `thinking-tool-cancel` and
+  `thinking-tool-cancel-disk` pass, `text-cancel`, `legacy-tool-cancel`,
+  `disk-spacing` and `cache-persist` fail at their first request with HTTP
+  400 "Mistral 5 always reasons: reasoning cannot be disabled" (the suites
+  send thinking-off requests; independent of this change, open).
+- **Split-K for narrow W8A8 prefill projections (rejected).** Experiment:
+  the blocked W8A8 kernel with grid y splitting the K blocks (BK-aligned
+  spans) and atomic adds into a zeroed output, `w8a8_prefill_bench`, us at
+  2048 tokens, production / split 2 / 3 / 4 (128x128 tile): 768x3072 368 /
+  541 / 627 / 738; 512x3072 242 / 408 / 514 / 600; 256x8192 334 / 351 /
+  439 / 446; 320x10240 435 / 665 / 628 / 676; 640x2560 204 / 410 / 491 /
+  583; 512x2048 177 / 346 / 453 / 516 (64x128 tile no better); 8192 tokens
+  768x3072 1304 / 1884, 256x8192 1267 / 1379. The output traffic (zeroing
+  plus atomics) costs more than the tail it fills. A workspace reduction
+  instead moves S x 6 MB plus the reduce for 768x2048, ~0.1 ms against the
+  ~0.07 ms the tail could return at best: the same shapes at 8192 tokens
+  (four times the workgroups, no tail) reach only 52 % against 46 %, and
+  the narrow W8A8 shapes are ~1 % of a Mistral 5 prompt pass (55 of 5407 ms
+  serialized), so the ceiling of this route is ~0.1 % of prefill, below
+  run-to-run noise. Not built. Fixed tiles on these shapes: 128x128 beats
+  production on 512x3072 (235 vs 242) and 512x2048 (166 vs 177), loses on
+  256/320/640 outputs; not pursued for the same reason.
+
 ## Mistral 5 MTP chain rule from cycle costs; batched cross-session decode (2026-12-19)
 
 Pinned rocm 10.1 container, preflight before each part; production build

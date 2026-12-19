@@ -166,11 +166,15 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       break;
     }
     case ContinuationPart::kRecurrent: {
+      // A verification's commit may still be writing the state and history
+      // on the session's stream (Session::Commit).
+      Check(hipStreamSynchronize(session.stream()));
       const auto span = session.RecurrentState(c.layer);
       source = {span.data, span.bytes, false};
       break;
     }
     case ContinuationPart::kConvolution: {
+      Check(hipStreamSynchronize(session.stream()));
       const auto span = session.ConvolutionHistory(c.layer);
       source = {span.data, span.bytes, false};
       break;
@@ -331,7 +335,8 @@ void ContinuationAdapter::PrepareRestore(
   if (slot.session_.verifying())
     throw std::logic_error("Mistral 5: a verification awaits its commit");
   // Staging first: a refusal here leaves the slot as it was. The session's
-  // passes end synchronized, so loads on the restore stream race nothing.
+  // stream is idle after this wait (a commit's restore may still be queued
+  // on it), so loads on the restore stream race nothing.
   slot.metadata_.assign(layout_.MetadataBytes(), std::byte{});
   slot.restored_logits_.assign(runtime::ConfigOf(*model_).vocab, 0.F);
   Check(hipStreamSynchronize(slot.session_.stream()));

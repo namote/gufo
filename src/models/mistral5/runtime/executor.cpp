@@ -17,7 +17,6 @@
 #include "src/families/decoder/residual.hpp"
 #include "src/kernels/rocm/activation/squared_relu.hpp"
 #include "src/kernels/rocm/attention/selected.hpp"
-#include "src/kernels/rocm/descriptor_table.hpp"
 #include "src/kernels/rocm/embedding/lookup_ops.hpp"
 #include "src/kernels/rocm/gemm/fp32_projection.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
@@ -552,7 +551,13 @@ struct Session::Impl {
   std::int32_t* d_mtp_tokens{};
   float *mtp_embedding{}, *mtp_previous{}, *joined{}, *mtp_x{}, *mtp_res{},
       *mtp_hidden{}, *mtp_logits{};
+  /// The commit's restore descriptors (RestoreGdnLayers), filled at
+  /// allocation: table t (restore_layers entries) keeps t + 1 rows of a
+  /// longer verification and restores the convolution history after them;
+  /// the last table keeps a whole verification (history as the pass left
+  /// it).
   hip::recurrent::GdnRestoreLayer* restore_table{};
+  std::uint32_t restore_layers{};
   hip::HostAllocations host_tables;
   // pass scratch
   float *streams{}, *mixed{}, *shortcut{}, *mix{}, *block_out{}, *ffn_out{},
@@ -608,6 +613,8 @@ struct Session::Impl {
   /// Recorded on this session's stream before a batched pass on another
   /// session's stream writes its state.
   hipEvent_t batch_ready{};
+  /// After the last commit's restore (Commit), for the destructor.
+  hipEvent_t commit_done{};
 
   // MTP bookkeeping (Session's comment): the last target pass's first
   // position, the rows it kept and their tokens; the MTP entries done; the
@@ -1344,21 +1351,17 @@ void Session::Impl::Commit(std::uint32_t keep) {
       hip::recurrent::GateActivation::kSilu,
       hip::recurrent::GateOrder::kGateFirst, true, c.norm_eps);
   const auto channels = heads.Channels(g.heads, g.heads);
-  std::vector<hip::recurrent::GdnRestoreLayer> layers;
-  for (const auto& l : gdp)
-    if (l.state)
-      layers.push_back({l.state, nullptr, l.records, l.history,
-                        keep < n ? l.conv_records.rows[keep - 1] : nullptr});
-  gufo::kernels::rocm::UploadDescriptorTable(
-      restore_table, std::span<const hip::recurrent::GdnRestoreLayer>(layers),
-      stream);
+  // Queued, not awaited: later passes run on this stream or wait for it
+  // (ForwardBatch), and a capture of the state waits for it
+  // (ContinuationAdapter).
+  const auto table = std::size_t{keep < n ? keep - 1 : verify_cap - 1};
   hip::recurrent::RestoreGdnLayers(
-      std::span<const hip::recurrent::GdnRestoreLayer>(restore_table,
-                                                       layers.size()),
+      std::span<const hip::recurrent::GdnRestoreLayer>(
+          restore_table + table * restore_layers, restore_layers),
       hip::recurrent::GdnStateFormat::kFp32, keep, n, g.heads, g.heads, heads,
       std::size_t{g.conv_kernel - 1} * channels, stream);
   Check(hipGetLastError(), "recurrent commit");
-  Check(hipStreamSynchronize(stream), "recurrent commit");
+  Check(hipEventRecord(commit_done, stream), "recurrent commit");
   // The kept rows' hidden rows owe their MTP entries; the attention rows
   // past them are overwritten by later passes.
   last_rows = keep;
@@ -1378,7 +1381,7 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
     return;
   Check(hipStreamCreateWithFlags(&side_stream, hipStreamNonBlocking),
         "side stream");
-  for (auto* event : {&side_fork, &side_done, &batch_ready})
+  for (auto* event : {&side_fork, &side_done, &batch_ready, &commit_done})
     Check(hipEventCreateWithFlags(event, hipEventDisableTiming), "side event");
   Build();
   Allocate();
@@ -1386,7 +1389,11 @@ Session::Impl::Impl(const DeviceModel& model, hipStream_t s, bool measure)
 }
 
 Session::Impl::~Impl() {
-  for (auto event : {side_fork, side_done, batch_ready})
+  // A commit's restore may still be queued (Commit does not wait); the
+  // stream itself belongs to the session's owner.
+  if (commit_done)
+    (void)hipEventSynchronize(commit_done);
+  for (auto event : {side_fork, side_done, batch_ready, commit_done})
     if (event)
       (void)hipEventDestroy(event);
   if (side_stream)
@@ -1636,8 +1643,8 @@ std::size_t Session::Impl::Allocate(bool allocate) {
   add(buckets, std::size_t{bucket_capacity} * sizeof(hip::moe::Bucket));
   add(bucket_count, sizeof(unsigned));
   if (verify_cap)
-    add(restore_table,
-        recurrent_blocks * sizeof(hip::recurrent::GdnRestoreLayer));
+    add(restore_table, std::size_t{verify_cap} * recurrent_blocks *
+                           sizeof(hip::recurrent::GdnRestoreLayer));
   if (mtp) {
     const auto& mix = c.mtp->indexer;
     add(mtp_attn.kv, 2 * context * kv * sizeof(__half));
@@ -1701,6 +1708,18 @@ std::size_t Session::Impl::Allocate(bool allocate) {
     auto& rows = r.conv ? gdp[r.block].conv_records : gdp[r.block].records;
     rows.rows[r.row] = reinterpret_cast<float*>(base + r.offset);
   }
+  std::vector<hip::recurrent::GdnRestoreLayer> tables;
+  for (std::uint32_t t = 0; t < verify_cap; ++t)
+    for (const auto& l : gdp)
+      if (l.state)
+        tables.push_back(
+            {l.state, nullptr, l.records, l.history,
+             t + 1 < verify_cap ? l.conv_records.rows[t] : nullptr});
+  restore_layers = static_cast<std::uint32_t>(recurrent_blocks);
+  Check(
+      hipMemcpy(restore_table, tables.data(),
+                tables.size() * sizeof(tables.front()), hipMemcpyHostToDevice),
+      "restore tables");
   return L.total;
 }
 

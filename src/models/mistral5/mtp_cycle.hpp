@@ -48,37 +48,39 @@ namespace gufo::models::mistral5 {
 namespace spec = core::speculative;
 
 // Cycle costs (ms) by width (the anchor and width - 1 drafts) at context
-// 0, 4096 and 32768: median whole cycles (drafts, verification pass, host
-// selection) of greedy serving with --draft-policy fixed --draft-tokens
-// 1..7 on gfx1151, width 1 the AR decode step (KNOWHOW "MTP draft
-// vocabulary", 2026-12-19). Each draft adds ~4.5-5 ms: one MTP pass with
-// the 32768-row draft head and one verification row (mostly its routed
-// experts). Rows at 4096 were measured near 3.4k positions, at 32768
-// extrapolated from 3.4k and 25k. Concurrent sessions share one target
-// pass (RunMtpCycles); the cohort rows still hold the C1 prices
-// (TEMPORARY(unmeasured)) and the served cells replace them as cycles are
-// measured (CycleCosts).
+// 0, 4096 and 32768 for one session and for cohorts of 2/4/6/8 sessions in
+// one target pass (RunMtpCycles: each session drafts its own chain, one pass
+// verifies every chain). Median whole cycles of greedy serving with
+// --draft-policy fixed --draft-tokens 1..7 (width 1: the AR step) on
+// gfx1151, KNOWHOW "MTP draft vocabulary" (C1) and "Mistral 5 cohort cycle
+// costs" (C2-C8), 2026-12-19. Rows at 0 and 4096 were measured near 250 and
+// 3.4k positions; at 32768 C1 and C2 extrapolate the 3.4k and 25k cells, C4
+// and C8 add N/2 times C2's long-context increment to their 3.4k cells (AR
+// measured), and C6 is the mean of C4 and C8. A draft costs each session one
+// MTP pass (~4.5-5 ms) beside its verification row, so it costs more of a
+// cohort cycle than of a single one (C1 +18 %, C2 +30 %, C8 +63 % for the
+// first draft).
 inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     {
         {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
-        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
-        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
-        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
-        {27.9F, 33.0F, 37.9F, 42.1F, 46.6F, 50.8F, 55.1F, 59.0F},
+        {32.2F, 42.0F, 51.2F, 60.1F, 69.3F, 77.7F, 84.6F, 90.5F},
+        {41.3F, 62.8F, 81.3F, 95.8F, 111.6F, 125.8F, 138.8F, 150.7F},
+        {50.8F, 80.5F, 105.6F, 126.0F, 155.4F, 177.7F, 197.0F, 212.1F},
+        {60.4F, 98.2F, 130.0F, 156.3F, 199.3F, 229.6F, 255.2F, 273.5F},
     },
     {
         {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
-        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
-        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
-        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
-        {28.7F, 33.8F, 39.1F, 43.4F, 46.7F, 50.9F, 55.2F, 59.2F},
+        {33.8F, 43.8F, 52.5F, 60.9F, 70.0F, 78.7F, 86.1F, 92.3F},
+        {43.5F, 62.4F, 81.5F, 95.2F, 109.9F, 124.0F, 137.5F, 149.7F},
+        {52.8F, 80.3F, 106.2F, 127.4F, 153.0F, 173.4F, 196.7F, 212.5F},
+        {62.1F, 98.2F, 130.9F, 159.6F, 196.0F, 222.8F, 255.8F, 275.3F},
     },
     {
         {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
-        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
-        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
-        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
-        {29.9F, 35.6F, 40.9F, 45.2F, 47.5F, 51.3F, 55.9F, 60.0F},
+        {36.5F, 46.4F, 55.3F, 64.4F, 71.2F, 80.1F, 87.7F, 95.2F},
+        {48.4F, 67.6F, 87.1F, 102.2F, 112.3F, 126.8F, 140.7F, 155.5F},
+        {60.2F, 88.1F, 114.6F, 137.9F, 156.6F, 177.6F, 201.5F, 221.2F},
+        {71.9F, 108.6F, 142.1F, 173.6F, 200.8F, 228.4F, 262.2F, 286.9F},
     },
 };
 /// Greedy and sampled drafts read the same draft head: the same costs.
@@ -235,10 +237,13 @@ public:
     lane.pricing =
         spec::MtpCyclePricing(sampled, sampler.config().seed >= 0, false,
                               r.occupancy, r.chain->measures->costs);
+    // Each request drafts its own chain, also in a cohort pass, so the
+    // confidence rule judges its drafts at the cohort's prices
+    // (lane.pricing): the cycle is serial for the rule.
     const bool confidence = r.chain->mode == spec::WidthMode::kAdaptive &&
                             spec::WidthPolicy::SerialCycle{
                                 .sampled = sampled,
-                                .occupancy = r.occupancy,
+                                .occupancy = 1,
                                 .explored = history.State().explored_depth != 0}
                                 .ConfidenceApplies();
     const auto width =
