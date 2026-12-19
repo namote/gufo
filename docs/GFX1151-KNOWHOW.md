@@ -122,8 +122,8 @@ This sample does not establish a general perplexity improvement.
   separately on every row and draft at KL below 1e-7 and on the shifted
   MTP keys and values at relative L2 below 1e-5 with the text substitution.
 - **Serving.** A one-slot native load without an explicit context
-  reported 1,048,576. This checks admission. A million-token prefill
-  was outside this measurement. With K4V4 and no drafts, budget 16 gave 15 reasoning
+  reported 1,048,576. See “Near the native limit” below for the later
+  full-length test. With K4V4 and no drafts, budget 16 gave 15 reasoning
   tokens and the answer 42. Red / red / blue / red used 0 / 41 / 0 / 0
   of 41 prompt tokens and returned the right color each time. The
   empty-string assistant content in the original thought-resume probe
@@ -324,6 +324,70 @@ All three MTP runs also disagreed with AR on one of four 16-token
 warmup prompts even with 12/12 drafts accepted. No rejection occurred
 on that lane. Reject these results for concurrent generation.
 
+**Correction to the December 19 concurrency results.** The earlier
+`conc5.py` check compared only `message.content`. In the 24 saved
+`o_*j4*.json` files from `build/m5/{mtpcost,dec}/out`, all 120 solo
+and 384 concurrent responses had empty content after generating 256
+tokens each. The harness recorded 384 equalities without retaining
+the thoughts. Its `ALL_EQUAL` cannot establish equivalent generation.
+Keep the rates for those runs. For greedy verification, compare actual
+tokens or the complete message including reasoning and tool calls,
+check the finish reason, and require evidence of generation. A change
+in reasoning alone need not change the final answer.
+
+**Replay of the 256-token check.** Rebuilt the parent and child
+from their Git trees with the pinned release toolchain. All four
+revisions used the same input bodies as the original adaptive MTP7
+check. Four slots at 32,768, FP16, no disk, temperature zero. Warm
+on tea, run tea, hash map, compilers, primes and source summary
+individually, then submit the groups from the saved client. Compare
+each concurrent choice with the corresponding solo message and finish
+reason, preserving the thought. All five solo choices agreed between
+`0900ad1c1` and its child `b94a0e0a9`. This child first ran one target
+pass over several sessions. The parent used serial fallback. Both
+generated 4,096 tokens in the groups. On all 13 requests with identical
+reuse counts (five cold, eight fully reused), including the first
+two cold requests, only the child differed from solo. The other three
+requests had different reuse counts. The two four-way short groups
+rose from 52.77 / 51.70 to 99.13 / 97.02 tok/s, but the child changed
+all eight outputs. In this replay every change was in reasoning.
+
+Repeat the comparison on the starting and fixed revisions with
+`cache_prompt=false`, low effort, a 24-token reasoning budget and
+128-token cap to expose visible text. All 32 concurrent requests
+in this second comparison produced visible text with zero reuse.
+The earlier commits predate support for this budget. On `b3260044f`
+seven changed only text, three changed both text and reasoning.
+The changes affected tea, the hash map and compilers. These are
+divergent greedy sequences. The capped answers were not graded.
+
+Each comparison generated 16 full-length completions. The two pairs
+are tea with hash map and compilers with primes. The first four-way
+group uses both pairs. Swap primes for the source summary, then run
+the same four short prompts again. Rates are aggregate tok/s including
+HTTP and prefill. Time sums group wall times, excluding the five
+solo references and warmup. All revisions after the parent executed
+at width two or four for every concurrent request.
+
+| Release and cap | Cached / 3785 | Draft accepted / proposed | Pair 1 / 2 | Four / mixed / four | Time (s) | Changed / 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| `0900ad1c1`, 256 | 223 | 1794 / 3266 | 47.63 / 56.66 | 52.77 / 42.49 / 51.70 | 83.099 | 0 |
+| `b94a0e0a9`, 256 | 308 | 1722 / 3230 | 65.58 / 63.79 | 99.13 / 73.28 / 97.02 | 50.693 | 15 |
+| `b3260044f`, 256 | 280 | 1465 / 1910 | 67.63 / 70.09 | 99.92 / 75.37 / 100.62 | 48.886 | 12 |
+| `45c67dde7`, 256 | 222 | 1396 / 1845 | 66.81 / 77.18 | 98.61 / 75.70 / 92.99 | 49.221 | 0 |
+| `b3260044f`, 128 | 0 | 697 / 1013 | 67.58 / 65.92 | 96.40 / 56.10 / 95.38 | 27.477 | 10 |
+| `45c67dde7`, 128 | 0 | 727 / 1078 | 64.85 / 76.99 | 90.49 / 55.26 / 92.13 | 27.753 | 0 |
+
+Both sets of five solo outputs matched between the starting and fixed
+revisions. In the 256-token run the slowest change was the repeated
+four-way request (10.177 to 11.012 s). Reuse fell from 53 to 26
+tokens, peak TTFT rose from 250 to 388 ms and draft acceptance counts
+fell from 381 to 352. At 128 the first four-way group took 5.311 vs
+5.658 s (169 vs 160 accepted). The request bodies matched. The
+divergent continuations and variable cache histories make these noisy
+timing observations. Accept +0.68 / +1.00% total time on this one
+replay to keep deterministic greedy output.
+
 **Before packing.** Use the 89-token scalar reference history above at
 context 32,768 and width 2,048. Process 31 tokens together, then one
 at a time. No packed group is readable yet. The KVarN path rotates K
@@ -517,6 +581,155 @@ include local HTTP. Restore time excludes generation.
 | FP16 | 101.607 / 1.121 / 1.323 | 90.9 / 297.2 | 1.500 / 1.426 / 1.274 | 401.3 / 395.0 / 395.1 | 91 / 199 |
 | K4V4 | 110.401 / 1.179 / 1.391 | 89.8 / 248.3 | 1.325 / 1.258 / 1.238 | 227.9 / 226.8 / 227.2 | 89 / 178 |
 
+**Large checkpoint capture.** The initial implementation staged all
+new rows. At 1,048,576 positions the K4V4 and MTP planes alone require
+about 5.8 GB. A fresh prompt with no inherited chunks would exceed the
+4 GiB pinned arena limit, even before private state and page rounding.
+An idle write can hold a slot. An ordinary prompt capture cannot.
+
+Release `45c67dde7` (a5a7cb29) uses the component writer's existing
+loan mechanism for completed append chunks. The target prefix ends
+at its committed position, packed groups at the last completed group
+and MTP at its own frontier. Forward passes fence these stores before
+lending. Guard the old prefix before restore and the affected suffix
+on an MTP rewind. Drain readers on reset and destruction, including
+a failed pass or cancelled restore. Private tensors, ring and incomplete
+chunks still stage on the host. A retained in-memory retry can also
+take its own copy if it fits. The disk format stays the same.
+
+The device continuation checks passed for FP16 AR, FP16 MTP3,
+K4V4 MTP3, K6V6 AR and K8V8 MTP3. Those include direct copies of
+all append components, refusal before a restore or MTP rewind, direct
+reset and destruction, and a second fork using the original prefix
+after the lender decoded a different suffix. All 15 FP16 AR long-context
+and cache checks passed. Across four slots, including the restart,
+70 requests used 166,039 prompt tokens, 135,862 reused, 30,177 prefilled
+and 8,120 generated. There were 28 disk restores, 18 rewinds and 9 live
+hits. The 11,415-token question resumed at 11,399 and then 11,415.
+Qwen 27B discovery passed with the exact three modalities.
+
+K4V4 adaptive MTP7 passed 20 checks with four slots. The 132 requests
+including 12 intentional disconnects used 502,533 prompt tokens,
+227,371 restored, 275,162 prefilled and 11,310 generated. There were
+41 disk restores, 35 rewinds and seven live hits. Accepted 7,749 /
+10,384 draft tokens. Across AR and MTP, all 59 `capture_refused`
+events reported `covered`. Four live frontier captures also reported
+`unpersisted` at reassignment. No staging refusals. The 17-image restart
+follow-up waited 36.0 ms for 262, restored those in 10.7 ms, prefilled
+311 and matched the 260-token answer. Branches reused 18,446 / 18,440 /
+18,446. Resume / retry / cold restored 18,440 / 18,451 / 0 of 18,451,
+TTFT 116.7 / 103.9 / 13158.5 ms.
+
+The same eight FP16 HTTP requests as the edit controls above took
+13.898 s on one further run (TTFT sum 9.535 s). All eight choices,
+including reasoning, finish reason, token counts and reuse matched
+the third candidate run. Accepted 144/263 with 11,035 tokens reused
+and 14,085 prefilled. The per-request TTFTs were 1910.7 / 5.4 /
+575.0 / 1976.6 and 2175.0 / 63.6 / 691.7 / 2136.8 ms. Copied payload
+on the request path fell from 399,415,136 to 272,602,976 bytes (−31.75%).
+
+**119,389 tokens after lending.** Same input bytes, client order,
+settings and two fresh formats as above. All 12 choices, including
+thoughts and finish, matched the corresponding control. Counts for
+reuse, prefill, generation, accepted and proposed drafts matched too.
+The initial requests now staged 67,269,464 and 69,366,616 bytes in
+place of 2,815,849,304 and 1,385,833,304 (−97.61 / −94.99%). This
+measures foreground capture. The disk writer still reads full chunks
+and reassignment can require more host memory. First prefill took
+99.704 / 109.230 s.
+
+| Mode | First / retry / edit (s) | Retry / edit restore (ms) | Restart, same order (s) | Restart restore (ms) |
+|---|---:|---:|---:|---:|
+| FP16 | 100.804 / 2.390 / 1.434 | 406.8 / 409.2 | 1.722 / 1.574 / 1.431 | 605.7 / 551.0 / 551.1 |
+| K4V4 | 110.333 / 1.634 / 1.384 | 219.3 / 217.0 | 1.310 / 1.255 / 1.217 | 234.0 / 219.6 / 214.0 |
+
+An immediate retry on the same slot ran ahead of publication. The
+119,439-token generated frontier took 600.0 / 368.4 ms to snapshot,
+including 438.2 / 230.2 ms for arena allocation. Its 1,408,736,812 /
+692,960,812 bytes covered both pending writes. Restoring a queued
+point also read these copies. The retries cost an extra 1.268 / 0.455 s.
+FP16 on restart spent 403–430 ms in filesystem reads vs 186–275, with
+86–88 ms stream wait vs 87–104. No change to the disk reader.
+The six calls together took 108.250 → 109.354 s (+1.02%) and
+116.792 → 117.131 s (+0.29%). Accept those losses and the observed
+retry penalty for the reduced staging and ability to save a prompt
+beyond the host snapshot budget. These are single runs.
+
+**Batch checks with visible answers.** The maintained short reply
+test could also count two empty texts as a match. Harness `eab46efe9`
+uses the existing zero-budget control for models that always reason
+in these fixed-answer tasks. It checks the requested kind of output,
+including complete tool calls, and compares thoughts and stop reasons
+when checking greedy replays. Sampled rows still test validity. All
+six batch checks passed with embedded vision in FP16 AR and K4V4
+adaptive MTP7 at 32,768 on `45c67dde7`. This includes cross-endpoint
+requests, cancelled or rejected peers and two short-reply cases.
+In each mode all 16 grouped and 12 anchored short replies ran at
+physical width four, returned the exact requested words and stopped.
+Both runs used 2,196 prompt tokens and reused 858 across 68 successful
+HTTP statuses each. FP16 generated 1,617 without drafts, K4V4 generated
+1,830 and accepted 958/1,547 proposals including four disconnects.
+The two suites took 41.252 / 35.244 s with different cancellation
+points.
+
+Eight integer-array problems including Korean sorting were scored
+against computed answers on K4V4, context 8,192, zero reuse. All
+32 arrays were correct and stopped. The visible message, reasoning,
+tool list and finish agreed with solo AR in every case. Each of AR
+and MTP ran all eight problems singly then all eight together,
+465 input and 400 output tokens per group. Every response reported
+the requested physical width one or eight. MTP accepted 307/387 and
+168/197 drafts, AR proposed none.
+
+**Near the native limit.** Release `45c67dde7`, one slot, no explicit
+context, K4V4, adaptive MTP7, a fresh 32 GiB disk directory, temperature
+zero, low effort, thought budget 80 and cap 128. The model reported
+1,048,576 positions. Each question used 1,048,438 of them. Place two
+dispatch words in 4,228,970 characters of project source listings.
+Ask for LANTERN near the end, repeat immediately, then change the
+question to ask for ORCHID at approximately token 300,995.
+
+The cold request took 2,172.090 s, including 2,169.320 s of prompt
+processing at 483.3 tok/s. It copied 69,942,616 bytes on the request
+path. The writer read 5,821,180,972 bytes for the shared prefix
+and 35,207,468 for the full prompt thanks to chunk reuse. The complete
+prompt checkpoint restored 5,821,653,292 bytes (5.42 GiB). The initial
+11,642,834,264 bytes queued cover two logical checkpoints.
+
+The immediate retry arrived before publication. Its slot could not
+snapshot the 1,048,522-token generated frontier in the 4 GiB pool.
+The writer held that slot and finished the jobs in order. The retry
+restored every token from disk, with 20.538 s to first token including
+2.908 s for the read. The first question edit reused 1,048,397,
+prefilled 41 in 246.4 ms and returned the distant word. The retry
+and edit took 22.981 / 5.748 s. These are single requests. The time
+to publish can dominate an immediate retry on a single slot.
+
+After restart all three requests restored 1,048,438 tokens each from
+disk and prefilled zero. Read times were 2.988 / 2.961 / 2.995 s and
+total times 5.664 / 5.617 / 5.535 s. Both runs returned LANTERN,
+LANTERN, ORCHID and stopped after 84 / 84 / 85 tokens with 57/107,
+57/98 and 60/96 accepted drafts. The complete choices agreed across
+restarts. These two lookups test retrieval and continuation at this
+depth. They do not estimate general long-context accuracy.
+
+**Reading pre-change caches.** Serve `45c67dde7` against a copy of
+the third FP16 edit control directory from `b3260044f`. Four slots at
+32,768, adaptive MTP7, 8 GiB disk. Enable lookup, disable persistence.
+All four distinct prompts (2,982 / 2,982 / 3,378 / 3,218 tokens)
+restored in full and matched their original complete choices. Restored
+67,152,172 / 67,152,172 / 71,714,092 / 69,870,892 bytes in 339.7 /
+20.1 / 21.5 / 20.2 ms. The first transfer spent 304.5 ms waiting for
+the stream. HTTP took 1.115 / 0.542 / 0.600 / 0.585 s, with 61/113
+accepted drafts over 117 generated tokens.
+
+Switch to K4V4 on the same copy and repeat the two initial requests.
+Both missed, read zero bytes, prefilled 2,982 and 3,378 and returned
+ALPHA and BETA in 2.470 / 2.968 s. The tool case's thought differed
+(43 vs 30 generated tokens). K4V4 accepted 40/70 proposals. Across
+both servers the names and hashes of all 2,840 files under `v2/`
+stayed unchanged.
+
 ## Mistral 5 decode: routed MXFP4 gap, token boundary, wide write fused into the next read (2026-12-19)
 
 Pinned rocm 10.1 container, preflight OK, personal server stopped.
@@ -629,7 +842,7 @@ rejected patch `build/m5/dec/rejected-read-q8.patch`.
   production at rows 1, 16 and MTP (NLL 1.044248 / 1.048226, MTP 2.654043
   36/87; F32 reference mean KL 0.00089, max 0.0132, top-1 89/89).
   `mtp_greedy` (32/436) passes. Serving `-j 4` (candidate): AR c2 62.8, c4 100.2 /
-  97.7; MTP adaptive c2 71.1, c2b 72.6, c4 105.3 / 98.5 tok/s, ALL_EQUAL
+  97.7. MTP adaptive c2 71.1, c2b 72.6, c4 105.3 / 98.5 tok/s
   (previous entry's production 63.2 / 100.1 / 98.7, noisy). Single session,
   7 prompts, AR 36.7 -> 36.9 tok/s on the short prompts, MTP adaptive
   equal; outputs production = candidate, AR = MTP on all 7. Qwen (shared
@@ -680,7 +893,7 @@ candidates `bins/c3` (wide lanes + shared add, rejected) and `bins/c4`
   production at rows 1, 16 and MTP (NLL 1.044248 / 1.048226, MTP 2.654043
   36/87; F32 reference mean KL 0.00089, top-1 89/89). `mtp_greedy` (32/436)
   and `continuation_gpu` pass. Serving `-j 4`: AR c2 63.2, c4 100.1 / 98.7;
-  MTP adaptive c2 71.2, c2b 78.1, c4 101.9 / 96.7, ALL_EQUAL (production:
+  MTP adaptive c2 71.2, c2b 78.1, c4 101.9 / 96.7 (production:
   62.7 / 99.7 / 98.3 and 70.7 / 106.0 / 99.7, noisy). Single session, 7
   prompts: AR sum 251.1 -> 252.2, MTP adaptive 404.1 -> 405.7 tok/s,
   outputs equal production = candidate, AR = MTP on all 7. Qwen (shared
@@ -755,7 +968,7 @@ candidate `bins/c2`. Scripts `build/m5/dec/final2.sh` / `final3.sh`,
   now selects separate alpha + float output when the plan is built; same 4
   launches (alpha, batched recurrence, pack, GEMV). Serving `-j 4`
   (conc5.py): AR c2 62.7, c4 99.7 / 98.3 tok/s; MTP adaptive c2 70.7, c4
-  106.0 / 99.7; ALL_EQUAL (before: AR 61.6 / 98.3, MTP 69.8 / 98.1-99.0).
+  106.0 / 99.7 (before: AR 61.6 / 98.3, MTP 69.8 / 98.1-99.0).
 - **Four-strip wide rows for 1024-step K (kept, shared).** The 512 x 3072
   BF16 router (25 us, 67-123 GB/s) and the 3072-wide index projections ran
   one strip per lane step (K not a multiple of 2048). `WideRowStrips(k)`: 8
@@ -845,7 +1058,7 @@ decode 27.76 / 27.71 / 27.72 / 27.74 / 27.72 / 27.72 -> 26.86 / 26.87 /
 byte-identical to base at rows 1, rows 16 and MTP; against the F32 reference
 mean KL 0.00089, max 0.0132 at 85, top-1 89/89. `mistral5_mtp_greedy_test`
 and `mistral5_continuation_gpu_test` pass. Serving `-j 4` (conc5.py): AR
-c2 61.6, c4 98.3 tok/s, MTP adaptive c2 69.8, c4 98.1-99.0, ALL_EQUAL.
+c2 61.6, c4 98.3 tok/s, MTP adaptive c2 69.8, c4 98.1-99.0.
 Single session, 7 prompts, sum of tok/s: AR 241.3 -> 247.7 (+2.7 %), MTP
 adaptive 391.9 -> 398.1 (+1.6 %), outputs equal base = candidate, AR = MTP.
 Qwen (shared wide/norm code; `gufo bench -p 16 -n 128`, B C C B):
@@ -942,7 +1155,7 @@ results in `build/m5/mtpcost/` (`m1sweep.sh`, `final.sh`, `c/cohort.py`,
   confidence rule was off for occupancy > 1 (`SerialCycle`). In Mistral 5
   every request drafts its own chain also in a cohort, so the rule now
   judges each draft at the cohort's prices. `-j 4`, `c/conc5.py`, aggregate
-  tok/s, all ALL_EQUAL (every answer equal to its single-session answer):
+  tok/s. The historical equality check compared empty content fields.
 
   | run | c2 [0,1] | c2b [2,3] | c4 | c4 mix | c4 again |
   |---|---|---|---|---|---|
@@ -1054,8 +1267,8 @@ Single-session numbers: 7-prompt set, decode tok/s per prompt (acceptance).
   history and KV/indexer per session (`GatedDeltaNetBatch` items,
   attention lanes), routed experts over the union of rows; MTP cycles of
   all sessions in one verify pass (`RunMtpCycles`). `-j 4`, 256 tokens a
-  request, aggregate tok/s, every answer equal to its single-session
-  answer (ALL_EQUAL on all runs):
+  request, aggregate tok/s. The original comparison checked only empty
+  content fields. See the corrected concurrent verification above.
 
   | run | solo p0-3 | c2 [0,1] | c2b [2,3] | c4 | c4 mix (+13k ctx) | c4 again |
   |---|---|---|---|---|---|---|
