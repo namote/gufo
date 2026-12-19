@@ -20,7 +20,7 @@ spec = importlib.util.spec_from_file_location(
     "functional", ROOT / "tests/functional/run.py")
 functional = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(functional)
-from metrics import (CaseComplete, Recorder, canonical, compare, join_server_timings,
+from metrics import (CaseComplete, Recorder, batch_signature, canonical, compare, join_server_timings,
                      qualify, summarize, validate_tool_events)
 from progress import ProgressTrace
 from tool_reasoning import ARGUMENTS, assert_edit, assert_terminal_call, assert_no_envelope_framing
@@ -467,6 +467,29 @@ class FunctionalRunnerTest(unittest.TestCase):
         ):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 check_snapshot_budget(output, available, sessions)
+
+    def test_batch_signature_requires_an_answer_and_checks_the_whole_message(self):
+        result = dict(text="42", reasoning="Compute.", tools=[], finish="stop")
+        for text in ("", " \n"):
+            with self.assertRaises(AssertionError):
+                batch_signature(dict(result, text=text, finish="length"))
+        for change in (dict(reasoning="Recompute."), dict(finish="length"), dict(text="24")):
+            self.assertNotEqual(batch_signature(result), batch_signature(dict(result, **change)))
+        call = {"id": "1", "function": {"name": "lookup", "arguments": "{}"}}
+        tool = dict(result, text="", finish="tool_calls", tools=[call])
+        with self.assertRaises(AssertionError):
+            batch_signature(tool)
+        with self.assertRaises(AssertionError):
+            batch_signature(result, expect_tools=True)
+
+        def signature(call):
+            return batch_signature(dict(tool, tools=[call]), expect_tools=True)
+
+        self.assertEqual(signature(call), signature(dict(call, id="2")))
+        changed = dict(call, function=dict(call["function"], arguments='{"value":42}'))
+        self.assertNotEqual(signature(call), signature(changed))
+        with self.assertRaises(AssertionError):
+            batch_signature(dict(result, partial_tools=[call]))
 
     def test_thinking_off_on_a_model_that_always_reasons(self):
         import thinking
@@ -918,6 +941,9 @@ class FunctionalRunnerTest(unittest.TestCase):
                               **exact_answer_controls()})
             self.assertEqual(edited["reasoning_budget_tokens"], 0)
             self.assertTrue(edited["chat_template_kwargs"]["enable_thinking"])
+            for body in ({"reasoning_effort": "none"}, {"reasoning": {"effort": "none"}}):
+                sent = bounded({**body, **exact_answer_controls()})
+                self.assertEqual(sent["reasoning_budget_tokens"], 0)
 
     def test_cache_depth_records_one_concurrent_history_group(self):
         import metrics

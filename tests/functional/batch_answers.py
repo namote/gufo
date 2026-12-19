@@ -15,6 +15,7 @@ from openai import DefaultHttpxClient, OpenAI
 
 from openai_sdk import chat_result
 from run import check_loaded_mode
+from thinking import bound_thought, configure, exact_answer_controls
 
 
 def cases():
@@ -50,7 +51,8 @@ def run(client, model, tasks, width):
         prompt, expected = task
         prompt += " Output only a JSON array of integers without explanation or markdown."
         body = dict(model=model, temperature=0, seed=1, max_tokens=128, reasoning_effort="none",
-                    messages=[dict(role="user", content=prompt)], extra_body={"cache_prompt": False})
+                    messages=[dict(role="user", content=prompt)],
+                    extra_body={"cache_prompt": False, **exact_answer_controls()})
         barrier.wait(timeout=30)
         result = chat_result(client, body)
         return dict(prompt=prompt, expected=expected, result=result,
@@ -69,11 +71,14 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     check_loaded_mode(args.server_log, args.speculative)
+    url = f"http://127.0.0.1:{args.port}/v1"
+    configure(url)
     tasks = cases()
     passed = True
     with args.output.open("x", encoding="utf-8") as out, OpenAI(
-            base_url=f"http://127.0.0.1:{args.port}/v1", api_key="local-test",
-            max_retries=0, timeout=150, http_client=DefaultHttpxClient(trust_env=False)) as client:
+            base_url=url, api_key="local-test", max_retries=0, timeout=150,
+            http_client=DefaultHttpxClient(trust_env=False,
+                                           event_hooks={"request": [bound_thought]})) as client:
         for width in (1, len(tasks)):
             rows = run(client, args.model, tasks, width)
             usage = [row["result"]["usage"] for row in rows]

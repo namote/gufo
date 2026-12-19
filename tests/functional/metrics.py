@@ -21,6 +21,17 @@ class CaseComplete(BaseException):
     """Control flow, not an SDK connection error; stop before the next request."""
 
 
+def batch_signature(result, *, expect_tools=False):
+    """A visible chat answer or complete tool calls, including the thought and stop."""
+    assert not result.get("partial_tools"), result
+    if expect_tools:
+        assert result["tools"], result
+    else:
+        assert result["text"].strip() and not result["tools"], result
+    return (result["text"], result["reasoning"], result["finish"],
+            [call["function"] for call in result["tools"]])
+
+
 def canonical(value):
     """Ignore generated identifiers, never tool arguments or message text."""
     identifiers = {}

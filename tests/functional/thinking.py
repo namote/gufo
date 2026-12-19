@@ -60,7 +60,7 @@ def answer_room(tokens):
 
 
 def exact_answer_controls():
-    """Keep exact cache comparisons free of unconstrained thoughts.
+    """Keep exact cache and batch comparisons free of unconstrained thoughts.
 
     For models that require an opener the server can immediately close
     it. Other models retain the request's original thinking-off control.

@@ -25,8 +25,8 @@ import httpx
 import openai
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient, DefaultHttpxClient, OpenAI
 from openai.types import Completion, CompletionChoice
-from metrics import CaseComplete, Recorder
-from thinking import answer_room, bound_thought, no_reasoning, reasons_when_off
+from metrics import CaseComplete, Recorder, batch_signature
+from thinking import answer_room, bound_thought, exact_answer_controls, no_reasoning, reasons_when_off
 from thinking import configure as configure_thinking
 from tool_reasoning import check_reasoning_separator, check_tool_reasoning, response_result
 from tool_streaming import check_tool_streaming
@@ -699,6 +699,8 @@ def check_sampling_ranges(client, model, checks):
 
 def check_batches(client, model, checks, width, vision=False):
     """Different endpoints/samplers/grammars share a physical batch without state leakage."""
+    # Keep the short output limits and leave room for visible answers.
+    controls = exact_answer_controls()
     cases = []
     values = []
     for index in range(width):
@@ -712,6 +714,7 @@ def check_batches(client, model, checks, width, vision=False):
                     max_completion_tokens=128,
                     messages=[{"role": "user", "content": "Count from one to twenty."}],
                     extra_body={"cache_prompt": True, "top_k": 20,
+                                **controls,
                                 "chat_template_kwargs": {"enable_thinking": False}})
         if index % 3 == 1:
             body.update(tools=[{"type": "function", "function": {
@@ -746,21 +749,19 @@ def check_batches(client, model, checks, width, vision=False):
     assert max(row["usage"]["gufo"]["physical_execution_width"] for row in first) == width, first
     for index, (body, row) in enumerate(zip(cases, first)):
         replay = chat_result(client, body)
-        def signature(result):
-            return result["text"], result["reasoning"], result["finish"], [
-                call["function"] for call in result["tools"]]
+        actual, expected = (batch_signature(r, expect_tools=index % 3 == 1)
+                            for r in (row, replay))
         # A sampled row batched in a pass wider than eight rows samples from
         # logits that differ by rounding from its serial replay (accepted
         # 2026-12-11, docs/GFX1151-KNOWHOW.md): both must be valid, and only
         # greedy rows must match.
         if body["temperature"] == 0:
-            assert signature(row) == signature(replay), (row, replay)
+            assert actual == expected, (row, replay)
         assert replay["usage"]["cached_tokens"] > 0, replay
         for result in (row, replay):
             assert result["finish"] in ("stop", "length", "tool_calls"), result
-            assert result["text"] or result["tools"], result
             if index % 3 == 1:
-                assert result["tools"] and all(
+                assert all(
                     call["function"]["name"] == f"row_{index}"
                     and json.loads(call["function"]["arguments"]) == {"value": values[index]}
                     for call in result["tools"]), result
@@ -773,13 +774,14 @@ def check_batches(client, model, checks, width, vision=False):
         # other transports. Their prompt templates need not be byte-identical.
         if index % 3 == 0:
             value = chat_result(client, cases[0], True)
+            batch_signature(value)
             return (value["text"], value["reasoning"], value["finish"])
         if index % 3 == 1:
             request = dict(model=model, input="Count from one to twenty.", temperature=.7,
                            top_p=.85,
                            max_output_tokens=24, store=False,
                            reasoning={"effort": "none"}, extra_body={
-                               "seed": 101 + index})
+                               "seed": 101 + index, **controls})
             with client.responses.create(**request, stream=True) as stream:
                 events = list(stream)
             check_events(events, False)
@@ -799,7 +801,7 @@ def check_batches(client, model, checks, width, vision=False):
                 assert row == reference, (rows, references)
             else:
                 for result in (row, reference):
-                    assert result[0] and result[-1] in (
+                    assert result[0].strip() and result[-1] in (
                         "length", "stop", "completed", "incomplete"), (rows, references)
 
     indices = range(max(3, width))
@@ -851,7 +853,7 @@ def check_batches(client, model, checks, width, vision=False):
     short = [dict(model=model, temperature=0, seed=42, max_completion_tokens=32,
                   messages=[{"role": "user", "content":
                              f"Reply with exactly the words: {pair}"}],
-                  extra_body={"cache_prompt": False,
+                  extra_body={"cache_prompt": False, **controls,
                               "chat_template_kwargs": {"enable_thinking": False}})
              for pair in words]
     serial = [chat_result(client, body) for body in short]
@@ -864,11 +866,12 @@ def check_batches(client, model, checks, width, vision=False):
         # and at least one row must keep its serial text.
         matched = 0
         for row, reference in zip(rows, references, strict=True):
+            actual, expected = batch_signature(row), batch_signature(reference)
             if row["text"] == reference["text"]:
-                assert row["finish"] == reference["finish"], (row, reference)
+                assert actual == expected, (row, reference)
                 matched += 1
             else:
-                assert row["text"] and row["finish"] in ("stop", "length"), (row, reference)
+                assert row["finish"] in ("stop", "length"), (row, reference)
         assert matched, (rows, references)
         return matched
 
@@ -900,7 +903,7 @@ def check_batches(client, model, checks, width, vision=False):
     anchor_body = dict(model=model, temperature=0, seed=42, max_completion_tokens=4096,
                        messages=[{"role": "user", "content":
                                   "Count from 1 to 2000, one number per line."}],
-                       extra_body={"cache_prompt": False,
+                       extra_body={"cache_prompt": False, **controls,
                                    "chat_template_kwargs": {"enable_thinking": False}})
     peers = width - 1
     batched, references = [], []

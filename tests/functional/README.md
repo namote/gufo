@@ -172,6 +172,13 @@ greedy and sampled copies. These cases require accepted lookup tokens before
 client cancellation, confirm the server observed cancellation, and replay the
 same output from the cached image prompt without prefill.
 
+The `batch` suite requires visible text for plain replies and complete calls
+for tool requests. Equal empty answers cannot pass. Greedy replays compare
+reasoning, stop reason and tool arguments as well as text. The short EOS
+probe checks where matching replies stop and records differing words.
+For models that always reason, these fixed tasks and `batch_answers.py`
+use a zero reasoning budget to leave the output cap available for answers.
+
 `batch_answers.py` sends eight integer-list tasks individually and together
 to an idle eight-session server. It scores complete JSON arrays against
 calculated answers, checks the loaded mode in a fresh server log and records
