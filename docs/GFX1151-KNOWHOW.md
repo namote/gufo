@@ -30,6 +30,38 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Text model discovery (2026-12-20)
+
+Production `6a0a0e59b` and `6a0a0e59b-discovery-72fca23c` used the same
+ROCm 10.1 Release build settings and four-session Mistral 5 Nano profile.
+One warm-up followed by 40 loopback `GET /v1/models` calls per build gave
+p50/p95 **0.249/0.361 → 0.265/0.521 ms**. The response grew from 184 to
+631 bytes. Discoverable controls for tools, parallel calls and reasoning
+went from **0/3 to 3/3**. Accepted the observed median increase of 6.6%
+(0.016 ms) and p95 increase of 44.6% (0.161 ms) for this gain. Both
+stayed below the 10 ms floor of the 5% and 10 ms review threshold.
+This measures HTTP discovery only. The runner uses the existing template
+mapping and prepared grammar, with zero generation sessions or GPU launches
+per lookup. Retained samples and SDK checks in `build/discovery-20261220`.
+
+OpenAI SDK 2.41.1 strict list and single-model reads returned the same
+controls as `/models` and `/props` on all four profiles. Two profiles serving
+the same alias returned their own defaults. A greedy two-city request with
+parallel calls enabled and cache persistence disabled produced these results.
+
+| Profile | Mode | Default effort | Tool calls | Reasoning tokens | Draft accepted/proposed |
+| --- | --- | --- | ---: | ---: | ---: |
+| Qwen 3.8 27B | DFlash2 | low | 2 | 0 | 45/52 |
+| Flash-Next | MTP | xhigh | 2 | 0 | 45/50 |
+| Qwen4 35B | MTP | high | 1 | 0 | 22/23 |
+| Mistral 5 Nano | MTP | high | 2 | 269 | 111/201 |
+
+The three optional-thinking probes requested `none`. Qwen4 chose Seoul alone
+and missed the two-city expectation. The tagged grammar accepts single and
+consecutive calls with parallel enabled and rejects a second when disabled. The
+parser preserves both in fixed streaming and non-streaming fixtures.
+Mistral returned both cities and 269 reasoning tokens on each build.
+
 ## Mistral 5 Nano cache, embedded vision and generation (2026-12-19)
 
 Compared production `b3260044f` on the Mistral branch with `a557a8ce4`

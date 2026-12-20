@@ -70,6 +70,7 @@ void TestAuthorization() {
     assert(response.find("test-secret") == std::string::npos);
   }
   assert(secured.backend->calls == 0);
+  ExpectStatus(secured.Send("GET /v1/models/test HTTP/1.1\r\n\r\n"), 401);
   ExpectStatus(secured.Send("GET /v1/models HTTP/1.1\r\naUtHoRiZaTiOn: bEaReR  "
                             "test-secret\r\n\r\n"),
                200);
@@ -625,11 +626,17 @@ void TestLlamaProps() {
              ->find("params")
              ->member_size("n_predict") == 512);
   assert(full.find("modalities")->find("vision")->as_bool());
-  // A model that always reasons says so.
-  server.backend->reasoning_optional = false;
-  assert(
-      !props("/props").find("reasoning")->find("can_disable")->as_bool(true));
-  server.backend->reasoning_optional = true;
+  // An unusable default (thinking off on a model that always reasons)
+  // leaves the usable levels available for explicit requests.
+  server.backend->capabilities.can_disable_reasoning = false;
+  server.backend->capabilities.reasoning_efforts = {"low", "high"};
+  const auto forced = props("/props");
+  const auto* reasoning = forced.find("reasoning");
+  assert(!reasoning->find("can_disable")->as_bool(true));
+  assert(reasoning->find("supported_efforts")->dump() == R"(["low","high"])");
+  assert(!reasoning->contains("default_effort"));
+  server.backend->capabilities.can_disable_reasoning = true;
+  server.backend->capabilities.reasoning_efforts.clear();
 
   // ?model= is accepted and not required, as outside llama-server router mode.
   const auto named = props("/props?model=alias");
@@ -2344,11 +2351,88 @@ void TestModelInputModalities() {
     assert(model.member_size("context_length") == 65536);
     const auto* architecture = model.find("architecture");
     assert(architecture != nullptr);
+    assert(architecture->find("output_modalities")->dump() == R"(["text"])");
     const auto* modalities = architecture->find("input_modalities");
     assert(modalities != nullptr);
     assert(modalities->dump() ==
            (images ? R"(["text","image"])" : R"(["text"])"));
   }
+}
+
+void TestChatDiscovery() {
+  using Format = gufo::tokenization::ToolFormat;
+  auto basic = std::make_shared<FakeBackend>();
+  auto tools = std::make_shared<FakeBackend>(
+      std::vector<std::string>{"other", "team/model+v2"});
+  basic->capabilities = {.reasoning_efforts = {"low", "medium"},
+                         .default_reasoning_effort = "none"};
+  basic->tool_format = Format::kJson;  // No prepared grammar vocabulary.
+  tools->capabilities = {.structured_output = true,
+                         .stop_sequences = true,
+                         .can_disable_reasoning = false,
+                         .reasoning_efforts = {"low", "high", "max"},
+                         .default_reasoning_effort = "high"};
+  tools->tool_format = Format::kNamedJson;
+  RunningServer server({}, false, "127.0.0.1", {basic, tools});
+  const auto get = [&](const std::string& path) {
+    const auto response = server.Send("GET " + path + " HTTP/1.1\r\n\r\n");
+    ExpectStatus(response, 200);
+    return gufo::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+  };
+  const auto supports = [](const gufo::json::Value& model,
+                           std::string_view key) {
+    return std::ranges::any_of(
+        model.find("supported_parameters")->require_array(),
+        [&](const auto& value) { return value.require_string() == key; });
+  };
+  const auto check = [&](const auto& model, bool always) {
+    for (const auto* key : {"tools", "tool_choice", "parallel_tool_calls",
+                            "stop", "structured_outputs", "response_format"})
+      assert(supports(model, key) == always);
+    for (const auto* key : {"reasoning", "reasoning_effort", "temperature"})
+      assert(supports(model, key));
+    const auto* reasoning = model.find("reasoning");
+    assert(reasoning->find("can_disable")->as_bool(always) == !always);
+    assert(reasoning->find("supported_efforts")->dump() ==
+           (always ? R"(["low","high","max"])" : R"(["none","low","medium"])"));
+    assert(reasoning->member_str("default_effort") ==
+           (always ? "high" : "none"));
+  };
+  for (const auto* path : {"/v1/models", "/models"}) {
+    const auto listing = get(path);
+    const auto& entries = listing.find("data")->require_array();
+    assert(entries.size() == 3);
+    for (const auto& model : entries)
+      check(model, model.member_str("id") != "test");
+  }
+  check(get("/props?model=test"), false);
+  check(get("/props?model=other"), true);
+  check(get("/v1/models/other"), true);
+  for (const auto* path :
+       {"/v1/models/team/model+v2", "/v1/models/team%2Fmodel%2Bv2"}) {
+    const auto alias = get(path);
+    assert(alias.member_str("object") == "model" &&
+           alias.member_str("id") == "team/model+v2");
+    check(alias, true);
+  }
+  const auto missing = server.Send("GET /v1/models/absent HTTP/1.1\r\n\r\n");
+  ExpectStatus(missing, 404);
+  assert(missing.find("model_not_found") != std::string::npos);
+  assert(basic->calls == 0 && tools->calls == 0);
+
+  // The same served name can later refer to a different backend.
+  auto schema_only = std::make_shared<FakeBackend>();
+  schema_only->capabilities.structured_output = true;
+  RunningServer other({}, false, "127.0.0.1", {schema_only});
+  const auto response = other.Send("GET /v1/models/test HTTP/1.1\r\n\r\n");
+  ExpectStatus(response, 200);
+  const auto model =
+      gufo::json::parse(response.substr(response.find("\r\n\r\n") + 4));
+  assert(supports(model, "response_format"));
+  for (const auto* key :
+       {"tools", "parallel_tool_calls", "reasoning", "reasoning_effort"})
+    assert(!supports(model, key));
+  assert(!model.find("reasoning")->contains("default_effort"));
 }
 
 void TestServedModelNames() {
@@ -3949,6 +4033,8 @@ void TestEmbeddingService() {
     ExpectStatus(models, 200);
     assert(models.find("\"id\":\"embedding-test\"") != std::string::npos);
     assert(models.find("\"capability\":\"embedding\"") != std::string::npos);
+    assert(models.find("supported_parameters") == std::string::npos);
+    assert(models.find("reasoning") == std::string::npos);
     const auto ready = SendParts(
         "127.0.0.1", port,
         {"GET /ready HTTP/1.1\r\nAuthorization: Bearer test-secret\r\n\r\n"});
@@ -4346,6 +4432,7 @@ int main() {
   TestMessagesTurnBlocks();
   TestLoraRequests();
   TestModelInputModalities();
+  TestChatDiscovery();
   TestServedModelNames();
   TestMultipleModels();
   TestRawCompletionStreaming();

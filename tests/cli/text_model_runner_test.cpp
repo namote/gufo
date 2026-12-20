@@ -961,6 +961,38 @@ void TestCgroupAvailableCountsReclaimableCache() {
   fs::remove_all(root);
 }
 
+void TestNativeReasoningDiscovery() {
+  using Effort = gufo::ReasoningEffort;
+  class ReasoningRunner final : public FakeRunner {
+  public:
+    explicit ReasoningRunner(bool optional)
+        : FakeRunner(std::make_shared<FakeStats>()) {
+      reasoning_can_be_disabled_ = optional;
+    }
+    std::string_view NativeReasoningEffort(
+        const gufo::ReasoningOptions& reasoning) const override {
+      return reasoning.effort.value_or(Effort::kHigh) <= Effort::kLow ? "low"
+                                                                      : "high";
+    }
+  };
+  const ReasoningRunner optional(true);
+  const ReasoningRunner always(false);
+  const auto model = always.DescribeChat({});
+  Expect(
+      !model.can_disable_reasoning &&
+          model.reasoning_efforts == std::vector<std::string>{"low", "high"} &&
+          model.default_reasoning_effort == "high",
+      "discovery collapses aliases and uses the native default");
+  gufo::ReasoningOptions defaults;
+  defaults.effort = Effort::kMinimal;
+  Expect(optional.DescribeChat(defaults).default_reasoning_effort == "low",
+         "the configured effort maps to a native level");
+  defaults.enabled = false;
+  Expect(optional.DescribeChat(defaults).default_reasoning_effort == "none" &&
+             always.DescribeChat(defaults).default_reasoning_effort.empty(),
+         "only a model accepting disabled reasoning can default to none");
+}
+
 void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
   // Startup preparation changes when the vocabulary is built, not
   // what it allows: one build, reused by every binding, with the same masks
@@ -993,6 +1025,12 @@ void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
   Expect(size == 135 && prepared.PrepareConstraintVocabulary() == size &&
              prepared.builds == 1,
          "preparation builds the vocabulary once");
+  Expect(prepared.DescribeChat({}).structured_output &&
+             !lazy.DescribeChat({}).structured_output && lazy.builds == 0 &&
+             prepared.builds == 1 &&
+             prepared.DescribeChat({}).reasoning_efforts.empty(),
+         "discovery reads the loaded vocabulary without building one or "
+         "inventing reasoning");
   const auto grammar = gufo::sampling::JsonConstraint::Compile(
       gufo::json::parse(
           R"({"type":"object","properties":{"keyword":{"type":"string"},)"
@@ -1384,6 +1422,7 @@ int main() {
   TestReasoningBudgetIncludesAssistantPrefix();
   TestPromptCountingValidatesCapabilitiesBeforeInference();
   TestServerInstructionsAreFraming();
+  TestNativeReasoningDiscovery();
   TestPreparedConstraintVocabularyKeepsGrammarBehavior();
   TestDynamicAbliterationKeepsOnlyTheOffPrefix();
   TestCancellationRetainsOnlyCompletedWork();

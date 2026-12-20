@@ -20,9 +20,25 @@ def assert_model_listing(listing, model, context, input_modalities):
     assert entry["architecture"]["input_modalities"] == input_modalities, entry
 
 
+def assert_chat_capabilities(entry, can_disable):
+    """All current text servers have a tool grammar and native effort levels."""
+    assert entry["architecture"]["output_modalities"] == ["text"], entry
+    params = entry["supported_parameters"]
+    assert isinstance(params, list) and len(params) == len(set(params)), params
+    assert {"tools", "tool_choice", "parallel_tool_calls", "reasoning",
+            "reasoning_effort", "response_format", "structured_outputs"} <= set(params), params
+    reasoning = entry["reasoning"]
+    assert reasoning["can_disable"] is can_disable, reasoning
+    levels = reasoning["supported_efforts"]
+    assert isinstance(levels, list) and len(set(levels)) == len(levels), reasoning
+    assert ("none" in levels) == can_disable and "low" in levels, reasoning
+    assert reasoning["default_effort"] in levels, reasoning
+
+
 def check_discovery(client, model, checks, context, input_modalities):
     # Absolute URLs keep native probes outside the SDK's /v1 base path.
     import httpx
+    from thinking import reasons_when_off
 
     for path, expected in (
         ("/health", {"status": "ok"}), ("/v1/health", {"status": "ok"}),
@@ -42,3 +58,4 @@ def check_discovery(client, model, checks, context, input_modalities):
     print("CHECK discovery_models", file=sys.stderr, flush=True)
     assert response.status_code == 200, response.status_code
     assert_model_listing(listing, model, context, input_modalities)
+    assert_chat_capabilities(listing["data"][0], can_disable=not reasons_when_off())

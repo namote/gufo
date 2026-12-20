@@ -48,6 +48,15 @@ enum class OutputPhase : std::uint8_t {
 /// Most assistant-content tokens one `score_assistant` request may score.
 inline constexpr std::size_t kMaxScoredTokens = 1024;
 
+/// Loaded chat controls, independent of the name used to serve the model.
+struct ChatCapabilities {
+  bool structured_output{};
+  bool stop_sequences{};
+  bool can_disable_reasoning{true};
+  std::vector<std::string> reasoning_efforts;
+  std::string default_reasoning_effort;
+};
+
 struct ChatRequest {
   enum class ToolChoice : std::uint8_t {
     kAuto,

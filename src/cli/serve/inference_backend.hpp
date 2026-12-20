@@ -51,7 +51,7 @@ public:
   [[nodiscard]] bool supports_images() const override;
   [[nodiscard]] bool supports_videos() const override;
   [[nodiscard]] bool replays_turn_blocks() const override;
-  [[nodiscard]] bool reasoning_can_be_disabled() const override;
+  [[nodiscard]] ChatCapabilities chat_capabilities() const override;
   [[nodiscard]] std::vector<AbliterationInfo> abliteration_profiles()
       const override;
   [[nodiscard]] std::vector<std::string> lora_adapters() const override;

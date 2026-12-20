@@ -24,7 +24,7 @@ from metrics import (CaseComplete, Recorder, batch_signature, canonical, compare
                      qualify, summarize, validate_tool_events)
 from progress import ProgressTrace
 from tool_reasoning import ARGUMENTS, assert_edit, assert_terminal_call, assert_no_envelope_framing
-from discovery import assert_model_listing
+from discovery import assert_chat_capabilities, assert_model_listing
 from messages_count_tokens import assert_count_response, assert_prompt_count
 from image_inputs import assert_color, image_cases, invalid_image_cases
 from cache_concurrency import ADMISSION_SPACING, check_cache_concurrency, spaced_admission
@@ -407,6 +407,28 @@ class FunctionalRunnerTest(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid), self.assertRaises((AssertionError, KeyError)):
                 assert_model_listing(invalid, "test", 8192, ["text"])
+
+    def test_discovery_chat_capabilities(self):
+        params = ["tools", "tool_choice", "parallel_tool_calls", "reasoning",
+                  "reasoning_effort", "response_format", "structured_outputs"]
+        reasoning = {"can_disable": False, "supported_efforts": ["low", "high", "max"],
+                     "default_effort": "high"}
+        entry = {"supported_parameters": params, "reasoning": reasoning,
+                 "architecture": {"output_modalities": ["text"]}}
+        assert_chat_capabilities(entry, False)
+        optional = {**reasoning, "can_disable": True, "default_effort": "none",
+                    "supported_efforts": ["none", "low", "medium", "xhigh"]}
+        assert_chat_capabilities({**entry, "reasoning": optional}, True)
+        for invalid in (
+            *({"supported_parameters": [p for p in params if p != missing]} for missing in params),
+            {"supported_parameters": [*params, "tools"]},
+            {"reasoning": optional},
+            {"reasoning": {**reasoning, "supported_efforts": ["none", "low", "high"]}},
+            {"reasoning": {**reasoning, "default_effort": "medium"}},
+            {"architecture": {"output_modalities": ["image"]}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                assert_chat_capabilities({**entry, **invalid}, False)
 
     def test_discovery_fingerprints_ignore_only_creation_time(self):
         def measurement(value, endpoint="/v1/models"):

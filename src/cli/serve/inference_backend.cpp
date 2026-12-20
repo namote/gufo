@@ -87,6 +87,7 @@ struct InferenceBackend::Impl {
     /// load_logit_bias_profiles); null where its samplers ignore them.
     std::shared_ptr<const sampling::LogitBiasCatalog> logit_bias;
     ReasoningOptions reasoning_defaults;
+    ChatCapabilities chat;
     std::vector<adapt::LoraChoice> default_lora;
     std::string model_path;
     std::string build_info;
@@ -310,6 +311,8 @@ bool InferenceBackend::load(const TextModelBuilder& build,
     state->scheduler = std::make_shared<TextGenerationScheduler>(
         std::move(pool), prefill_policy, scheduler_policy,
         generation_counters());
+    state->chat =
+        state->scheduler->runner().DescribeChat(state->reasoning_defaults);
     const std::lock_guard lock(impl_->state_mutex);
     impl_->state = std::move(state);
     if (pending_device_bytes)
@@ -420,14 +423,12 @@ bool InferenceBackend::replays_turn_blocks() const {
 #endif
 }
 
-bool InferenceBackend::reasoning_can_be_disabled() const {
+ChatCapabilities InferenceBackend::chat_capabilities() const {
 #if defined(ENGINE_ENABLE_HIP)
-  const auto state = impl_->Snapshot();
-  return state == nullptr || state->scheduler == nullptr ||
-         state->scheduler->runner().ReasoningCanBeDisabled();
-#else
-  return true;
+  if (const auto state = impl_->Snapshot())
+    return state->chat;
 #endif
+  return {};
 }
 
 std::string InferenceBackend::hc_mode() const {
@@ -843,6 +844,7 @@ void InferenceBackend::set_reasoning_defaults(
   }
   auto updated = std::make_shared<Impl::State>(*impl_->state);
   updated->reasoning_defaults = reasoning;
+  updated->chat = updated->scheduler->runner().DescribeChat(reasoning);
   impl_->state = std::move(updated);
 #else
   (void)reasoning;

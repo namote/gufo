@@ -479,6 +479,10 @@ this lands.
   The request's `model` field selects the runner. A single model occupies
   one entry and may be selected by omitting the field. The number of
   models is a load-time capacity: one model per process was a fixed cap.
+- The loaded text runner reports chat capabilities from its prepared
+  constraint vocabulary and the prompt template's native reasoning levels.
+  Serving publishes these for every alias. Discovery opens no session
+  and runs no inference plan or kernel.
 
 **Replaces:** `InferenceBackend::load` with 17 parameters including
 `models::qwen4exp::HcMode`; the

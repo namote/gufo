@@ -616,11 +616,9 @@ public:
   /// follow answer text) and its renderer writes ChatMessage::parts in order
   /// (upstream #1427). Default false: one thought before the text.
   [[nodiscard]] bool ReplaysTurnBlocks() const { return replay_turn_blocks_; }
-  /// Whether a request can turn reasoning off. False for a model whose
-  /// definition always reasons; its template rejects disabled reasoning.
-  [[nodiscard]] bool ReasoningCanBeDisabled() const {
-    return reasoning_can_be_disabled_;
-  }
+  /// Reports the controls prepared at load, without rendering a prompt.
+  [[nodiscard]] ChatCapabilities DescribeChat(
+      const ReasoningOptions& defaults) const;
   /// Generated reasoning tokens for usage accounting. A runner that opens
   /// its own thoughts must also handle a prompt resuming a thought.
   /// If empty, the host counts up to the template's </think>
@@ -983,6 +981,12 @@ protected:
   bool reasoning_can_be_disabled_{true};
 
 private:
+  /// Native level selected by the prompt formatter for enabled reasoning.
+  /// Empty when the runner has no effort control.
+  [[nodiscard]] virtual std::string_view NativeReasoningEffort(
+      const ReasoningOptions&) const {
+    return {};
+  }
   TokenDialect token_dialect_;
   std::size_t serial_host_rows_{}, host_workers_{};
   mutable std::atomic_flag host_selection_active_{};

@@ -205,6 +205,10 @@ public:
     auto& cache = dynamic_cast<m5::ContinuationAdapter&>(adapter);
     return std::make_unique<State>(cache.SlotOf(slot, model_.get()), adapter);
   }
+  [[nodiscard]] std::string_view NativeReasoningEffort(
+      const ReasoningOptions& reasoning) const override {
+    return m5::EffortName(m5::ResolveReasoningEffort(reasoning));
+  }
   /// The model opens its thought itself (kAuto); a continued reply resumes
   /// the phase it left off in.
   [[nodiscard]] OutputPhase InitialOutputState(

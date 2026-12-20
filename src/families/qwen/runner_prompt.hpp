@@ -17,6 +17,8 @@ namespace gufo::server {
 class QwenChatRunner : public HipTextModelRunner {
 public:
   OutputPhase InitialOutputState(const ChatRequest&) const override;
+  std::string_view NativeReasoningEffort(
+      const ReasoningOptions& reasoning) const override;
   std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
     return tokenizer_.Encode(text);
   }

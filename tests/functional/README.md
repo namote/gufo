@@ -509,7 +509,7 @@ RAM, disk and restart settings once their contracts pass.
 
 | Suite | Checks |
 | --- | --- |
-| `discovery` | Health, readiness, model ID/context and advertised text/image inputs; no generation |
+| `discovery` | Health, readiness, ID, context, modalities, tool and parallel calls, structured output, reasoning levels and agreement with `/props` on disabling reasoning |
 | `responses` | SDK buffered, streaming and async Responses |
 | `logprobs` | Generated-token probabilities on Chat and raw Completions, buffered/streamed, greedy/sampled; verifies unchanged output, usage, candidate limits, finite values and UTF-8 bytes |
 | `responses-logprobs` | Responses token probabilities with counts 0/3/20, greedy/sampled, buffered and streamed; unchanged output/usage, SDK accumulation, per-item deltas/done events, finite scores and UTF-8 bytes |

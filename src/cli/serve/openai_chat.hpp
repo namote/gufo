@@ -60,8 +60,6 @@ std::optional<HttpResponse> ApplyMessagesPrefill(
     const json::Value& body, ChatRequest* chat,
     const TextGenerationBackend& backend);
 
-/// Shared effort names; each API applies its own thinking and alias rules.
-std::optional<ReasoningEffort> ParseReasoningEffortName(std::string_view value);
 /// True when a request body explicitly sets `typical_acceptance: true`.
 bool RequestsTypicalAcceptance(const json::Value& body);
 /// Logs a warning, once per process, when a generating request explicitly

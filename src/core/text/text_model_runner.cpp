@@ -381,6 +381,36 @@ std::size_t TextModelRunner::PrepareConstraintVocabulary() const {
   return constraint_vocabulary_ ? constraint_vocabulary_->size() : 0;
 }
 
+ChatCapabilities TextModelRunner::DescribeChat(
+    const ReasoningOptions& defaults) const {
+  ChatCapabilities result;
+  {
+    // The scheduler prepares this vocabulary before publishing the backend.
+    const std::lock_guard lock(constraint_mutex_);
+    result.structured_output =
+        constraint_vocabulary_ && constraint_vocabulary_->size() != 0;
+  }
+  result.stop_sequences = Descriptor().capabilities.incremental_text_is_exact;
+  result.can_disable_reasoning = reasoning_can_be_disabled_;
+  for (const auto& level : kReasoningEfforts) {
+    ReasoningOptions request;
+    request.effort = level.second;
+    const auto native = NativeReasoningEffort(request);
+    if (!native.empty() &&
+        std::ranges::find(result.reasoning_efforts, native) ==
+            result.reasoning_efforts.end())
+      result.reasoning_efforts.emplace_back(native);
+  }
+  if (!result.reasoning_efforts.empty()) {
+    if (defaults.enabled != false)
+      result.default_reasoning_effort = NativeReasoningEffort(defaults);
+    else if (reasoning_can_be_disabled_)
+      result.default_reasoning_effort = "none";
+    // A forced-off default on an always-reasoning model is not usable.
+  }
+  return result;
+}
+
 std::shared_ptr<const sampling::ReasoningBudget>
 TextModelRunner::BuildReasoningBudget(std::size_t tokens,
                                       std::span<const TextRunnerToken> prompt,

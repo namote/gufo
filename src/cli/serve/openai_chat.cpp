@@ -97,29 +97,6 @@ void WarnUnsupportedTypicalAcceptance(bool requested,
   }
 }
 
-std::optional<ReasoningEffort> ParseReasoningEffortName(
-    std::string_view value) {
-  if (value == "minimal") {
-    return ReasoningEffort::kMinimal;
-  }
-  if (value == "low") {
-    return ReasoningEffort::kLow;
-  }
-  if (value == "medium") {
-    return ReasoningEffort::kMedium;
-  }
-  if (value == "high") {
-    return ReasoningEffort::kHigh;
-  }
-  if (value == "xhigh") {
-    return ReasoningEffort::kXHigh;
-  }
-  if (value == "max") {
-    return ReasoningEffort::kMax;
-  }
-  return std::nullopt;
-}
-
 namespace {
 
 struct ParsedChatRequest {
@@ -748,7 +725,7 @@ bool AssignReasoningEffort(ReasoningOptions* options, std::string_view value,
   if (value == "off" || value == "none") {
     return AssignReasoningEnabled(options, false, error);
   }
-  const auto effort = ParseReasoningEffortName(value);
+  const auto effort = ParseReasoningEffort(value);
   if (!effort.has_value()) {
     *error =
         "reasoning_effort must be none, minimal, low, medium, high, xhigh, or "

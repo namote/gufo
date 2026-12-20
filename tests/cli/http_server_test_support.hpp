@@ -96,10 +96,15 @@ public:
   bool device_lost() const override { return lost.load(); }
   bool supports_images() const override { return image_support.load(); }
   std::atomic<bool> image_support{false};
-  bool reasoning_can_be_disabled() const override {
-    return reasoning_optional.load();
+  gufo::server::ChatCapabilities chat_capabilities() const override {
+    return capabilities;
   }
-  std::atomic<bool> reasoning_optional{true};
+  gufo::server::ChatCapabilities capabilities;
+  std::optional<gufo::tokenization::ToolFormat> model_tool_format()
+      const override {
+    return tool_format;
+  }
+  std::optional<gufo::tokenization::ToolFormat> tool_format;
   bool replays_turn_blocks() const override { return turn_blocks.load(); }
   std::atomic<bool> turn_blocks{false};
   bool supports_typical_acceptance() const override {

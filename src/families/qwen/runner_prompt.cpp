@@ -131,6 +131,24 @@ QwenChatRunner::BuildConstraintVocabulary() const {
       });
 }
 
+std::string_view QwenChatRunner::NativeReasoningEffort(
+    const ReasoningOptions& reasoning) const {
+  const auto options =
+      tokenization::ResolveQwenChatOptions(reasoning, false, chat_family_);
+  using Level = tokenization::QwenReasoningEffort;
+  switch (options.reasoning_effort) {
+    case Level::kLow:
+      return "low";
+    case Level::kMedium:
+      return "medium";
+    case Level::kHigh:
+      return "high";
+    case Level::kXHigh:
+      return "xhigh";
+  }
+  return {};
+}
+
 OutputPhase QwenChatRunner::InitialOutputState(
     const ChatRequest& request) const {
   const bool reasoning =

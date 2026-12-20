@@ -977,7 +977,8 @@ cache snapshots. HTTP handlers do not implement model kernels.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/v1/models` | List loaded model aliases and capabilities |
+| `GET` | `/v1/models`, `/models` | List loaded model aliases and capabilities |
+| `GET` | `/v1/models/{id}` | Retrieve one entry by its served name or alias |
 | `POST` | `/v1/responses` | Text/images, structured output, optional SSE streaming |
 | `POST` | `/v1/chat/completions` | Main chat, streaming, image and tool API |
 | `POST` | `/v1/completions` | Optional legacy text completion adapter |
@@ -2201,17 +2202,40 @@ Verify with `tests/functional/openai_sdk.py --suite tools`,
 
 ## Model Discovery
 
-`GET /v1/models` lists the configured text model and ready audio, video,
-image, and embedding services. Entries provide `id`, `object`, `created` and `owned_by`; the text
-entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
-for text-only serving or `["text", "image", "video"]` when a vision encoder is
-loaded and the model accepts video parts.
-Image support reflects the loaded projector, not the model name; launching a
-vision-capable model without its projector advertises text only. Audio/video
-entries describe their capability. Send the returned model ID in requests.
-Repeat `--served-model-name` to list the text model under several IDs; the
-first is primary, and responses report the ID the request named. Text
-requests naming another model return 404.
+`GET /v1/models` and `GET /models` list the configured text models and ready
+audio, video, image and embedding services. Each entry has `id`, `object`,
+`created` and `owned_by`. Use `GET /v1/models/{id}` for a single entry.
+Unknown IDs return HTTP 404 with `model_not_found`. Repeat `--served-model-name`
+to expose the same text model under several IDs. The first is primary.
+Every alias reports the same capabilities and echoes the requested ID.
+
+Text entries include `context_length` and `architecture`. The loaded encoder
+determines `input_modalities`, which can be `["text"]`, `["text","image"]` or
+`["text","image","video"]`. Their `output_modalities` is `["text"]`.
+Other services retain their own `capability` and omit chat controls.
+
+For each text model, read `supported_parameters` as a set of strings using
+the [OpenRouter discovery convention](https://openrouter.ai/docs/guides/overview/models#supported-parameters).
+`GET /props?model={id}` returns the same list and `reasoning` details.
+
+- `tools` and `tool_choice` indicate function calling. `parallel_tool_calls`
+  allows multiple calls in one reply. The model can still choose a single
+  call. The client executes the calls. A forced function name or a response
+  format constraint limits a reply to one call.
+- `response_format` and `structured_outputs` indicate support for constrained
+  JSON responses. Pass the schema in Chat's `response_format` or Responses'
+  `text.format`.
+- Use `reasoning_effort` on Chat Completions and `reasoning.effort` on
+  Responses. The list advertises these as `reasoning_effort` and `reasoning`.
+  The entry's `reasoning.supported_efforts` lists distinct native levels,
+  including `none` only when `can_disable` is true. `default_effort` reflects
+  the server options after template mapping. It is omitted if the configured
+  default is unusable. An explicit request can select any listed level.
+
+For example, a model that always reasons can report
+`"reasoning":{"can_disable":false,"supported_efforts":["low","high","max"],"default_effort":"high"}`.
+Clients can populate an effort selector from that list without sending a
+generation request.
 
 ## Errors
 

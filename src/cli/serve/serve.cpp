@@ -182,28 +182,6 @@ void ShutdownAfterDeviceLoss() {
   (void)std::raise(SIGTERM);
 }
 
-std::optional<ReasoningEffort> ParseReasoningEffort(std::string_view value) {
-  if (value == "minimal") {
-    return ReasoningEffort::kMinimal;
-  }
-  if (value == "low") {
-    return ReasoningEffort::kLow;
-  }
-  if (value == "medium") {
-    return ReasoningEffort::kMedium;
-  }
-  if (value == "high") {
-    return ReasoningEffort::kHigh;
-  }
-  if (value == "xhigh") {
-    return ReasoningEffort::kXHigh;
-  }
-  if (value == "max") {
-    return ReasoningEffort::kMax;
-  }
-  return std::nullopt;
-}
-
 // Server-level options are accepted on either side of the modality
 // subcommand. Registering them from one place keeps `gufo serve --help`, every
 // `gufo serve <modality> --help`, and the parser that actually consumes them

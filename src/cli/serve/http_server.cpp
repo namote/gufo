@@ -185,12 +185,12 @@ std::string ToLower(std::string_view s) {
   return out;
 }
 
-std::string UrlDecode(std::string_view s) {
+std::string UrlDecode(std::string_view s, bool query = true) {
   std::string out;
   out.reserve(s.size());
   for (std::size_t i = 0; i < s.size(); ++i) {
     const char c = s[i];
-    if (c == '+') {
+    if (query && c == '+') {
       out += ' ';
     } else if (c == '%' && i + 2 < s.size()) {
       auto hexval = [](char h) {
@@ -831,36 +831,79 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
 // Endpoint handlers
 // ---------------------------------------------------------------------------
 
+// Shared by model discovery and /props. Name the controls clients can send
+// on Chat or Responses, independently of the defaults in effect this turn.
+void DescribeChat(json::Value& model, const TextGenerationBackend& backend) {
+  const auto chat = backend.chat_capabilities();
+  auto parameters = json::Value::array();
+  for (const auto* name :
+       {"max_tokens", "max_completion_tokens", "temperature", "top_k", "top_p",
+        "min_p", "frequency_penalty", "presence_penalty", "seed", "logprobs",
+        "top_logprobs"})
+    parameters.push_back(name);
+  if (chat.stop_sequences)
+    parameters.push_back("stop");
+  if (backend.logit_bias_catalog())
+    parameters.push_back("logit_bias");
+  if (chat.structured_output) {
+    parameters.push_back("response_format");
+    parameters.push_back("structured_outputs");
+    // The shared tool grammar accepts one or more calls in every dialect.
+    if (backend.model_tool_format()) {
+      parameters.push_back("tools");
+      parameters.push_back("tool_choice");
+      parameters.push_back("parallel_tool_calls");
+    }
+  }
+  auto reasoning = json::Value::object();
+  reasoning["can_disable"] = chat.can_disable_reasoning;
+  if (!chat.reasoning_efforts.empty()) {
+    parameters.push_back("reasoning");
+    parameters.push_back("reasoning_effort");
+    parameters.push_back("reasoning_budget_tokens");
+    auto efforts = json::Value::array();
+    if (chat.can_disable_reasoning)
+      efforts.push_back("none");
+    for (const auto& effort : chat.reasoning_efforts)
+      efforts.push_back(effort);
+    reasoning["supported_efforts"] = std::move(efforts);
+    if (!chat.default_reasoning_effort.empty())
+      reasoning["default_effort"] = chat.default_reasoning_effort;
+  }
+  model["supported_parameters"] = std::move(parameters);
+  model["reasoning"] = std::move(reasoning);
+}
+
 HttpResponse ListModels(const TextBackends& backends,
                         const VideoJobService* video_jobs,
                         const TtsService* tts, const AsrService* asr,
                         const ImageService* images,
-                        const EmbeddingService* embeddings) {
+                        const EmbeddingService* embeddings,
+                        std::optional<std::string> requested) {
   json::Value resp = json::Value::object();
   resp["object"] = "list";
   json::Value data = json::Value::array();
   for (const auto& [primary, backend] : backends) {
     if (primary != backend->model_id())
       continue;
+    auto model = json::Value::object();
+    model["object"] = "model";
+    model["created"] = Now();
+    model["owned_by"] = "gufo";
+    if (const auto context = backend->max_context())
+      model["context_length"] = static_cast<std::size_t>(context);
+    auto architecture = json::Value::object();
+    architecture["input_modalities"].push_back("text");
+    if (backend->supports_images())
+      architecture["input_modalities"].push_back("image");
+    if (backend->supports_videos())
+      architecture["input_modalities"].push_back("video");
+    architecture["output_modalities"].push_back("text");
+    model["architecture"] = std::move(architecture);
+    DescribeChat(model, *backend);
     for (const auto& id : backend->model_ids()) {
-      json::Value model = json::Value::object();
       model["id"] = id;
-      model["object"] = "model";
-      model["created"] = Now();
-      model["owned_by"] = "gufo";
-      if (backend->max_context() > 0)
-        model["context_length"] =
-            static_cast<std::size_t>(backend->max_context());
-      json::Value input_modalities = json::Value::array();
-      input_modalities.push_back("text");
-      if (backend->supports_images())
-        input_modalities.push_back("image");
-      if (backend->supports_videos())
-        input_modalities.push_back("video");
-      json::Value architecture = json::Value::object();
-      architecture["input_modalities"] = std::move(input_modalities);
-      model["architecture"] = std::move(architecture);
-      data.push_back(std::move(model));
+      data.push_back(model);
     }
   }
   if (video_jobs != nullptr && video_jobs->ready()) {
@@ -912,6 +955,13 @@ HttpResponse ListModels(const TextBackends& backends,
     model["owned_by"] = "operator-supplied-gemma";
     model["capability"] = "embedding";
     data.push_back(std::move(model));
+  }
+  if (requested) {
+    for (const auto& model : data.items())
+      if (model.member_str("id") == *requested)
+        return Ok(model);
+    return Err(404, "Not Found", "requested model is not loaded",
+               "invalid_request_error", "model_not_found");
   }
   resp["data"] = std::move(data);
   return Ok(resp);
@@ -1346,7 +1396,7 @@ std::optional<HttpResponse> ReadMessagesOutputConfig(
     // formatters apply it only while thinking is on. Anthropic has no minimal
     // effort.
     const auto effort = value.is_string() && value.str() != "minimal"
-                            ? ParseReasoningEffortName(value.str())
+                            ? ParseReasoningEffort(value.str())
                             : std::nullopt;
     if (!effort.has_value())
       return InvalidCompatibilityRequest(
@@ -1833,11 +1883,7 @@ HttpResponse LlamaProps(const HttpRequest& req, TextGenerationBackend& b) {
   modalities["video"] = b.supports_videos();
   modalities["audio"] = false;
   resp["modalities"] = std::move(modalities);
-  // Gufo extension: whether a request can turn reasoning off; a model
-  // that always reasons rejects a thinking-off request.
-  json::Value reasoning = json::Value::object();
-  reasoning["can_disable"] = b.reasoning_can_be_disabled();
-  resp["reasoning"] = std::move(reasoning);
+  DescribeChat(resp, b);
 
   // Gufo extension: the loaded abliteration profiles' geometry, request
   // defaults and detectors, never their direction vectors. A uniform
@@ -2654,10 +2700,17 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     }
     return Ok(body);
   }
+  constexpr std::string_view model_prefix = "/v1/models/";
   if (req.method == "GET" &&
-      (req.path == "/v1/models" || req.path == "/models")) {
+      (req.path == "/v1/models" || req.path == "/models" ||
+       req.path.starts_with(model_prefix))) {
+    std::optional<std::string> requested;
+    if (req.path.starts_with(model_prefix))
+      requested =
+          UrlDecode(std::string_view(req.path).substr(model_prefix.size()),
+                    /*query=*/false);
     return ListModels(backends_, video_jobs_.get(), tts_.get(), asr_.get(),
-                      images_.get(), embeddings_.get());
+                      images_.get(), embeddings_.get(), std::move(requested));
   }
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
     if (!images_)
