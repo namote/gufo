@@ -37,7 +37,9 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
   ReadDraftDimensions(weights, schema, schema);
   config.rope_theta = schema.Float(gufo::config::rope_theta);
   const auto has_sections = schema.Has(gg::rope_sections);
-  std::uint32_t section_dim = 0;
+  // With neither a partial dimension nor sections, plain RoPE rotates
+  // the full head, as in a checkpoint with no partial_rotary_factor.
+  std::uint32_t section_dim = config.head_dim;
   if (has_sections) {
     const auto sections = schema.Array(gg::rope_sections);
     if (sections.size() != 4 || !sections[0] || sections[0] > UINT32_MAX / 2 ||

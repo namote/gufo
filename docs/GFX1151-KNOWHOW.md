@@ -30,6 +30,247 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Flash-Next c03 DFlash2 and YaRN ×2 (2026-12-21)
+
+**Definition and mapping.** The Inco AI [draft config](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/blob/a22a1744e85c17364dcc54a6a420af7135d4c7f6/config.json)
+and [Q8_0 weights](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/tree/4f5a39be8f0a9e9a573ac9824251830a8f4096d9)
+fit the Qwen family block executor, its noncausal eight-token block and the
+target's existing sampler, rollback and LoRA head terms. The new input is the
+F32 mean of the four residual streams **after** target layers 5/15/25/35/45.
+One shared elementwise transform per tap keeps the original mixer fusion.
+The target supplies BF16 embeddings and an EXL3 head through the existing
+projection. The first Q8 load rejected the GGUF's omitted RoPE width.
+Use the full 128-dimensional head for plain RoPE when both width and sections
+are absent. The five draft layers use a 2,048-token window and theta 10,000.
+The target applies YaRN. The draft uses its own absolute positions and
+unscaled RoPE, with the same bounded history. Its native maximum remains
+262,144. Only a validated extended target can bind more positions and only
+for windowed drafts. No edits to either checkpoint.
+
+**Controls.** Same C1–8, seven-case and unseeded workloads as the
+refactor comparison below, BF16 n-grams, 512K and K8V8 throughout. The
+last two columns are the active and wall rates of the first stream when
+an 8K prefill joins it. C2 sampled uses two reasoning prompts together.
+All rates are tokens/s. Source IDs are SHA-256 prefixes of the source patch
+over the Dec 20 production revision `292129689`.
+
+| Draft | Seven | Unseeded | C1 | C2 | C4 | C6 | C8 | C2 sampled | Active | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Off | — | — | 31.7 | 48.7 | 72.2 | 87.3 | 99.0 | — | — | — |
+| Production MTP | 44.83 | 48.19 | 47.5 | 74.5 | 91.8 | 93.2 | 105.9 | 52.7 | 37.03 | 21.31 |
+| Serial BF16 `6d3449c781` | 44.90 | 44.05 | — | — | — | — | — | — | — | — |
+| Serial Q8 `6d3449c781` | 45.79 | 44.01 | 37.8 | 54.2 | 56.7 | 55.2 | 57.5 | 51.5 | 38.78 | 22.11 |
+| Packed Q8 `f74d96d997` | 46.82 | 44.40 | 38.5 | 57.5 | 62.9 | 62.3 | 64.6 | 54.8 | 40.73 | 22.73 |
+| Packed + lookup and occupancy `cc62dc669e` | 48.39 | 45.50 | 38.1 | 62.5 | 74.1 | 73.5 | 84.3 | 58.1 | 45.70 | 24.22 |
+| One-tile greedy verification `cad6dab4e9` | 48.77 | 44.16 | 38.5 | 63.6 | 76.0 | 75.8 | 88.2 | 57.4 | 44.60 | 23.88 |
+| Packed context `5c14dba257` | 47.01 | 43.80 | 34.0 | 60.6 | 73.1 | 75.7 | 90.8 | 56.6 | 43.04 | 23.44 |
+
+One packed draft call replaces up to eight per cycle on one stream.
+Greedy prompt copies stay on the normal verifier and contribute no neural
+acceptance evidence. Copy throughput rose from 55.02 serial and 57.74
+packed to 102.13, close to MTP's 102.64. Occupancy pricing alone still
+verified wide groups. As in the Dec 11 and 15 observations, the solo AR
+answer differed on this greedy replay at C2–8 (MTP also differed at C4–8).
+The scheduled execution width matters even for the same prompt.
+
+Adaptive all-greedy DFlash2 groups now share one native verifier tile
+including prompt copies. At C5–8, when the anchors plus one draft each
+would overflow it, a probe uses two balanced passes. Rejections use the
+existing exponential backoff for one packed anchor pass per step until
+the next probe. A cache gap re-seeds before the probe. C8 rose 84.35 →
+88.15 while restoring exact AR text on 21/21 client replays. The simpler
+one-pass wide path differed on 20/21 (the MTP control differed on 17/21).
+GPU tests also cover shrinking cohorts at every width from eight to two.
+The counters report the actual target pass width, including probes.
+Mixed sampled batches still keep per-lane draws. The wide arithmetic
+caveat for mixed or fixed-width calls remains.
+
+**Reverse order.** Packing committed features on the target stream
+groups one encoder and ten K/V projections across sessions. At eight
+one-row commits it issues one group of 11 projections in place of
+eight groups of 11. A second run of the last two builds reversed the
+order using fresh caches and the same warm-up, seven prompts and cohorts.
+
+| Repeat | Seven | C1 | C2 | C4 | C6 | C8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Packed context | 44.22 | 34.26 | 61.77 | 71.23 | 74.37 | 90.68 |
+| One-tile | 45.46 | 33.35 | 60.62 | 70.57 | 73.06 | 86.10 |
+
+Across both orders C2–8 took 66.39 → 65.59 s wall (−1.2%) and
+58.69 → 57.32 s summing each cohort's longest active decode (−2.3%).
+C8 improved in both orders, 4.0% less wall time combined. Keep packed
+context, accepting 1.4% longer wall at each of C2 and C4, where the
+direction changed between runs. Solo latency was noisy too. One-tile
+C1 moved from 38.52 to 33.35 with identical work. All four runs matched
+the AR answer, reasoning and token counts on 25/25 greedy requests and
+accepted 794/1,702 neural proposals, excluding copies. Both builds
+answered all 16 calculated questions correctly at widths one and eight.
+
+**Deployment decision.** Use the Q8 draft for this operator's 512K
+Flash-Next profile. The engine default for other deployments stays
+unchanged. Against production `292129689` MTP with the same BF16 table,
+the first full run gained 4.9% on seven cases, 7.5% on two simultaneous
+sampled reasoning requests and 10.0% in client throughput during overlap.
+The longest stream gap during overlap grew from 573 to 647 ms. Solo
+copy gave 102.90 and prose 38.40 (MTP 102.64 and 47.63). Accept the
+observed 9.1% lower unseeded rate and 14.2–28.5% lower greedy replay
+rates at C1–8 for this requested switch. The latter restores greedy AR
+agreement at C4–8. Sampled outputs differ, the repeated seven-case
+rate fell to 44.22 and there is no general speed win.
+
+**Numerics.** GPU residual means matched independent F32 sums at
+1/8/9/2,056 rows, including the 2,048-row tail. Q8 draft vs F32
+normalized relative error / cosine was 0.006725 / 0.999977 for a
+contiguous prefix, 0.005433 / 0.999985 after a gap and 0.006717 / 0.999977
+across position 262,144. Selector errors were 0.005487 / 0.004238 /
+0.005509. Checked the final legal position, context truncation, snapshots
+and continuation. A KVarN in-pass checkpoint was refused on the first
+integration run. Test its supported end-of-pass checkpoint at 2,047
+and retain in-pass coverage for FP16. The 192-token greedy test matched
+AR with 140/266 drafts accepted in 52 rounds. On the dedicated copy test
+45/46 copied tokens and 12 neural tokens were accepted.
+
+**Shared regression tests.** Both final builds passed the F32 check and
+the 192-token Qwen4 35B-A3B greedy replay (141/275 accepted). With the
+head LoRA, 128 tokens matched AR and 36/211 proposals were accepted.
+The 27B GPU suite passed at C2–8 with ragged and full blocks, separate
+RNG and per-session policy. Pinned and pageable uploads completed before
+return and preserved their sources on the one-tile build. The shared
+residual test, four focused CPU tests and CLI checks also passed.
+
+**Extended generation.** Isolated Release `4e3f84ef83`, before the
+multi-request width change. Rendered counts from the server's own
+chat template, 128 generated tokens per request. A 474-token probe gave
+42.53 active tokens/s, 75/211 accepted, 0.589 s to first token. The first
+long turn recovered RIVER-5198 and the appended turn recovered the updated
+FOREST-7834. Identical requests replayed identical text. All proposals
+below were neural, zero copied. Both markers were near the ends of their turns.
+Recall over the entire document remains unmeasured.
+
+| Prompt | Reused | New input tokens/s | First token (s) | Decode tokens/s | Accepted/proposed |
+|---:|---:|---:|---:|---:|---:|
+| 266,106 | 0 | 1,187.45 | 224.516 | 34.19 | 63/127 |
+| 266,106 | 266,096 | 103.57 | 0.262 | 37.86 | 59/125 |
+| 524,027 | 266,234 | 791.06 | 326.322 | 34.56 | 58/120 |
+| 524,027 | 524,020 | 75.87 | 0.408 | 35.64 | 54/117 |
+
+**Live check.** The selected Release reached readiness in 52.23 s
+from supervisor start (50.52 s loading). All eight slots exposed
+524,288 positions and shared the 25 GiB K8V8 pool. Model discovery
+reported tools, parallel tool calls and reasoning effort. A synthetic
+two-city request produced both tool calls together with reasoning off
+and accepted 45/49 neural proposals. Low reasoning used 32 reasoning
+tokens, returned the correct integer and accepted 30/34. Both requests
+disabled prompt persistence. After these checks, retiring only the
+previous QFN continuation cache reclaimed 69.77 GiB.
+
+**Native control.** With the six-proposal short-context benchmark below,
+`cad6dab4e9` Q8 DFlash2 gave PP2048 1,482.28 ± 1.77 and TG128 57.75 ± 0.44.
+At depth 2,048 the same rates were 1,362.25 ± 0.61 and 48.44 ± 0.26.
+At depth zero 88/200 proposals were accepted in 40 cycles (zero copies).
+At depth 2,048 it was 84/202 in 44 cycles, including 25/30 copies. All
+three outputs matched within each depth. The generated sequences differ
+from MTP. The raw generation rates were 10.3% and 26.3% below BF16 MTP.
+
+## Flash-Next c03 before and after the refactor, original n-grams and shared GPU time (2026-12-21)
+
+Replayed the Dec 3 production executable (ELF prefix `105bf1dd`, verified
+against the operator's launch receipt) and the Dec 14, 17 and 20 deployments
+on the same gfx1151 host. ROCm 10.1 container, balanced power, one isolated
+loopback server at a time after host preflight. Fresh continuation directory
+per run, same c03 target and MTP, calibrated Q8 HC, K8V8 attention, 25 GiB
+shared KV pool, eight sessions, adaptive MTP up to seven, typical acceptance
+off. The 256 Ki-token runs use native context. The 512 Ki-token runs use
+static YaRN ×2. Only the n-gram table changes between the last two rows.
+Artifacts in `build/qfn-ngram-20261220/perf` include launch manifests,
+HTTP body and output hashes, counters, first-token times and stream gaps.
+
+Single-stream decode in tokens/s is total output over total active
+decode time. Seven cases after warm-up use seed 42, three greedy chat
+prompts (Python, prose and copy), two sampled reasoning prompts (Korean
+and Python), greedy reasoning and a sampled Korean reply. Four other
+reasoning prompts sample without a supplied seed, 384 output tokens each.
+Sampled settings are temperature 1, top-k 20 and top-p 0.95. C1–8 are
+aggregate HTTP wall tokens/s for 128 tokens per request on the same
+2,049-token prose prompt after a one-token priming request per client.
+Each replay processed nine prompt tokens, so these are partial cache hits.
+
+| Deployment | Context | N-grams | Seven | Unseeded | C1 | C2 | C4 | C6 | C8 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| Dec 3 `105bf1dd` ELF | 256K | K8 | 41.24 | 48.88 | 31.2 | 50.9 | 83.8 | 88.7 | 96.6 |
+| Dec 14 `89b4c349a` | 256K | K8 | 44.23 | 48.44 | 39.8 | 60.4 | 86.5 | 88.8 | 93.5 |
+| Dec 20 `292129689` | 256K | K8 | 43.91 | 49.65 | 40.0 | 59.1 | 88.4 | 87.1 | 98.5 |
+| Dec 17 `715d29d59` | 512K | K8 | 46.54 | 48.27 | 41.5 | 66.1 | 84.3 | 88.6 | 101.4 |
+| Dec 20 `292129689` | 512K | K8 | 46.20 | — | 41.3 | 64.0 | 85.1 | 89.4 | 99.9 |
+| Dec 20 `292129689` | 512K | BF16 | 44.83 | 48.19 | 47.5 | 74.5 | 91.8 | 93.2 | 105.9 |
+
+The seven answers, reasoning and draft counts match Dec 14 to Dec 20 at
+256K, and Dec 17 to Dec 20 at 512K with K8. Both active rates moved
+−0.7%. Individual short runs were noisy. Active decode on the 256K Python case took
+2,159→2,284 ms, with a longest gap of 170→227 ms. The 512K greedy
+reasoning case took 3,769→4,141 ms of active decode, with a longest gap of 172→378 ms.
+At 256K the current build beat Dec 3 by 6.5% over the seven,
+with different outputs. Two concurrent sampled reasoning requests gave
+55.0/50.5/51.1/53.3/53.1/52.7 aggregate HTTP tokens/s in table order.
+These are single histories. The unseeded runs also drew different samples.
+
+**An 8,183-token prompt arriving 700 ms into a 384-token reasoning stream.**
+All 16 input chunks ran beside a decoder. In table order, active decode
+versus observed HTTP tokens/s for the existing stream was 36.27/21.33,
+36.98/21.30, 36.87/21.26, 47.89/24.51, 46.56/24.15 and 37.03/21.31.
+The arriving prompt ran at 1,140/1,105/1,105/1,103/1,104/1,104 active
+tokens/s and waited 14.14/14.59/14.51/14.69/14.69/14.61 s for its first
+token. Changing tables at 512K changed the first stream's sampled text
+and accepted drafts from 170/206 (82.5%) to 112/150 (74.7%). The 512-token time-sharing
+rule in `9910a9f4c` predates the refactor. Each long prompt chunk earns
+roughly its own time for active generation. Decoder timing excludes time
+spent on the other prompt. The active-to-wall gap appears within each run.
+This reproduces the slowdown without a gateway.
+
+**Continuation.** The staged BF16 table has 128 tensors across 33 original
+shards (97.14 GiB). Source hashes matched and the native reader agreed with
+the independent reference for 1,472 sampled rows (235,520 floats).
+At 32K then 96K with a growing synthetic chat, K8→BF16 prompt throughput
+was 1,269→1,256 and 1,193→1,192 tokens/s. With 2,025 then 2,067 new tokens,
+decode was 48.2→42.0 and 47.9→48.6. Replaying those turns processed a
+short suffix and gave first-token times 137→136 and 164→165 ms, with
+49.6→42.6 and 48.3→49.1 active tokens/s. The xhigh code branch reused 0 tokens at
+32K and 32,768 at 96K. It needed 25.94→26.53 s and 54.95→55.50 s
+to first token (65,586 fresh tokens on the second branch).
+
+**Native control.** `gufo bench` with the same model and MTP, draft limit
+six, calibrated Q8 HC, K8V8, temperature 0, seed 42, top-k 20, top-p
+0.95, `-p 2048 -n 128 -d 0,2048 -r 3 --verbose`. The first generation
+uses a 16-token prefix. Mean and reported spread in tokens/s.
+
+| Deployment | PP2048 | TG128 | PP2048 at 2048 | TG128 at 2048 |
+|---|---:|---:|---:|---:|
+| Dec 3 K8 | 1446.71 ± 2.23 | 75.27 ± 0.73 | 1404.72 ± 0.70 | 65.78 ± 0.30 |
+| Dec 20 K8 | 1440.29 ± 0.98 | 50.66 ± 0.09 | 1398.57 ± 1.07 | 66.62 ± 0.17 |
+| Dec 20 BF16 | 1429.96 ± 1.08 | 64.37 ± 0.53 | 1389.33 ± 1.26 | 65.69 ± 0.05 |
+
+At depth zero Dec 3 emitted a run of zeros, accepted 85/88 drafts
+including 37/37 lookup proposals and took 43 cycles. Dec 20 K8 emitted
+prose, accepted 66/106 with zero lookup proposals and took 61 cycles.
+BF16 took 44 cycles with 83/108 accepted and no lookup proposals. At
+depth 2,048 both K8 deployments generated the same 128 tokens on all
+three runs (hash prefix `725bf1a6`, 39→38 cycles, 89/122→90/120 accepted).
+BF16 generated different tokens in 40 cycles with 88/122 accepted,
+including 29/33 lookup proposals. Compare answer and proposal counts when
+investigating short benchmark changes.
+
+**Quality.** The 512K AR controls scored identical teacher-forced token
+IDs on eight corpus-a01 windows, two each of English, Korean, code and
+chat, 512 characters of prefix and 512 scored tokens per window. Across
+4,096 tokens K8 → BF16 changed mean NLL 1.932311 → 1.938918 and perplexity
+6.90545 → 6.95123 (+0.66%). A single chat window moved by +0.06528 NLL.
+This small sample does not establish a quality gain. Use the original
+table per operator request. The seven-case speed loss was 3.0% versus
+K8 with the same MTP deployment. Greedy single-request outputs matched
+the corresponding AR control on all four deterministic prompts. The
+Dec 3 K8, Dec 20 BF16 MTP and both AR controls each answered all 16
+calculated integer-array questions correctly at widths one and eight.
+
 ## Text model discovery (2026-12-20)
 
 Production `6a0a0e59b` and `6a0a0e59b-discovery-72fca23c` used the same

@@ -2,7 +2,7 @@
 """Score greedy solo and concurrent answers against calculated integer arrays.
 
 Run explicitly against an idle local server with eight sessions. Use separate
-outputs for speculative off and mtp. Text differences alone do not fail a case.
+outputs for off, mtp and dflash2. Text differences alone do not fail a case.
 """
 
 import argparse
@@ -66,7 +66,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--speculative", required=True, choices=("off", "mtp"))
+    parser.add_argument("--speculative", required=True, choices=("off", "mtp", "dflash2"))
     parser.add_argument("--server-log", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -86,7 +86,7 @@ def main():
             covered = all(u["gufo"]["physical_execution_width"] == width and
                           u["cached_tokens"] == 0 and
                           0 <= u["draft_tokens_accepted"] <= u["draft_tokens"] and
-                          (u["draft_tokens"] > 0) == (args.speculative == "mtp") for u in usage)
+                          (u["draft_tokens"] > 0) == (args.speculative != "off") for u in usage)
             print(json.dumps(dict(model=args.model, speculative=args.speculative, width=width,
                                   covered=covered, rows=rows), ensure_ascii=False), file=out, flush=True)
             print(f"width {width} correct {hits}/{len(rows)} coverage {covered}")

@@ -207,6 +207,21 @@ void TestLoader(const fs::path& root,
                d.sliding_window == kWindow && d.num_layers == kLayers &&
                d.target_layer_ids == std::vector<std::uint32_t>{1, 3},
            "dflash config (layer outputs taken as written)");
+    Expect(
+        w->ContextCapacity(0) == 4096 && w->ContextCapacity(2048) == 4096 &&
+            w->ContextCapacity(8192) == 8192 && c.context_length == 4096,
+        "extension requires target opt-in and leaves native positions intact");
+    auto edge = *w;
+    edge.config.context_length = kWindow + kBlock;
+    Expect(edge.ContextCapacity(8192) == 8192, "window and block fit exactly");
+    for (auto length : {kWindow + kBlock - 1, kWindow - 1}) {
+      edge.config.context_length = length;
+      Expect(edge.ContextCapacity(8192) == length,
+             "oversized window or block cannot extend");
+    }
+    edge.dflash_config.sliding_window = 0;
+    Expect(edge.ContextCapacity(8192) == edge.config.context_length,
+           "unwindowed attention cannot extend");
     Expect(w->storage != nullptr && w->token_embedding.empty() &&
                w->output.empty(),
            "the checkpoint keeps its storage and has no embedding or head");

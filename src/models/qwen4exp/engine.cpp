@@ -333,6 +333,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (m->dflash_) {
     const auto& draft = m->dflash_->GetDFlashConfig();
     exec.dflash_layers = draft.target_layer_ids;
+    exec.dflash_hc_mean = options.dflash_hc_mean;
     // A drafter attends one window; a batch pass needs all of its rows.
     exec.dflash_rows =
         std::max(std::min(options.max_context, draft.sliding_window),
@@ -606,31 +607,25 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   // target's own device tensors. Its shared kernels read these formats.
   const auto& embedding = device_->token_embd();
   const auto& head = device_->output();
-  if (embedding.empty() || head.empty() ||
-      !qwen::SupportsBorrowedDraftRows(embedding.row_format(),
-                                       qwen::DraftRows::kEmbedding) ||
-      !qwen::SupportsBorrowedDraftRows(head.row_format(),
-                                       qwen::DraftRows::kOutput)) {
-    AssignError(error_msg,
-                "DFlash-2 cannot read this target embedding or head");
-    return false;
-  }
   const Config& c = config();
-  const auto ref = [](const rocm::DeviceTensor& tensor) {
-    return core::weights::TensorRef{
-        .data = tensor.data,
-        .type = tensor.type,
-        .num_elements = std::size_t{tensor.rows} * tensor.cols,
-    };
-  };
   hip::DFlashTargetBinding target{
-      .token_embedding = ref(embedding),
-      .output = ref(head),
+      .token_embedding =
+          qwen::BorrowDraftTensor(embedding, qwen::DraftRows::kEmbedding),
+      .output = qwen::BorrowDraftTensor(head, qwen::DraftRows::kOutput),
       .hidden_size = c.hidden_size,
       .vocab_size = c.vocab_size,
       .generation_vocab_size = c.GenerationVocabSize(),
       .num_layers = c.num_layers,
+      .extended_context =
+          options_.rope_scaling && options_.max_context > c.context_length
+              ? options_.max_context
+              : 0U,
   };
+  if (target.token_embedding.empty() || target.output.empty()) {
+    AssignError(error_msg,
+                "DFlash-2 cannot read this target embedding or head");
+    return false;
+  }
   if (embedding.cols != c.hidden_size || head.cols != c.hidden_size ||
       embedding.rows != c.vocab_size || head.rows != c.vocab_size) {
     AssignError(error_msg, "DFlash-2 target tensors have unexpected shapes");
@@ -639,6 +634,11 @@ bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   dflash_ = hip::QwenDFlashGpuModel::Create(path, std::move(target), error_msg);
   if (!dflash_)
     return false;
+  if (!dflash_->SupportsContext(options_.max_context)) {
+    AssignError(error_msg,
+                "context exceeds the DFlash-2 window's supported range");
+    return false;
+  }
   if (!dflash_->SupportsProposal(options_.max_draft_tokens)) {
     AssignError(error_msg, "DFlash capacity exceeds the draft block");
     dflash_.reset();
@@ -707,8 +707,10 @@ std::size_t Model::BaseSessionBytes(core::SessionMode mode,
   std::size_t draft = 0;
   if (dflash_ && mode == core::SessionMode::kSpeculative) {
     try {
-      const auto usage =
-          hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(*dflash_, context);
+      // Any slot can coordinate a typed DecodeBatch up to the executor's
+      // capacity, even when the server schedules fewer requests.
+      const auto usage = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
+          *dflash_, context, rocm::kBatchSessions, options_.max_draft_tokens);
       draft = usage.request_state_bytes + usage.temporary_scratch_bytes;
     } catch (const std::exception&) {
       draft = 0;  // CreateSession reports the invalid context
@@ -848,6 +850,9 @@ Session::~Session() = default;
 void Session::ResetDraftPolicy() {
   const ExecutionScope execution(continuation_hooks_);
   draft_length_.Reset();
+  if (dflash_length_)
+    dflash_length_->Reset();
+  split_backoff_ = {};
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
@@ -2051,13 +2056,14 @@ private:
   static bool AppendLookup(Session& session, PendingDecode& pending,
                            bool stop_at_eos, std::size_t minimum = 1,
                            bool require_resume = false);
-  /// DFlash-2 cycle after the anchor: one block proposes up
-  /// to cap - 1 drafts (`batch_drafts` when planned with peers).
-  static bool ProposeDFlash(const DecodeRequest& request,
-                            PendingDecode* pending, std::int32_t anchor,
-                            std::size_t cap,
-                            std::optional<std::uint32_t> batch_drafts,
+  /// Execute the active draft blocks together. Positions, draws and target
+  /// verification stay with each lane, including mixed AR/speculative calls.
+  static bool ProposeDFlash(std::span<const DecodeRequest> requests,
+                            std::span<PendingDecode> pending,
                             std::string* error_msg);
+  static bool FinishDFlash(const DecodeRequest& request, PendingDecode* pending,
+                           const core::speculative::DraftProposal& proposal,
+                           std::string* error_msg);
 };
 
 bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
@@ -2239,9 +2245,19 @@ bool Session::ProposalWork::ProposeOne(
           .occupancy = occupancy,
           .explored = session.draft_length_.State().explored_depth != 0}
           .ConfidenceApplies();
-  const auto width = session.draft_length_.VerificationRows(
-      cap, session.MtpEnabled(), batch_drafts, confidence_rule,
-      session.Position(), pending->pricing);
+  const auto base = session.Position();
+  const bool sampled = sampler.config().uses_random_sampling();
+  // A pass without taps (scoring or snapshot restore) needs one target
+  // step to re-seed the drafter. Greedy blocks pay the cost of the whole
+  // cohort. A sampled lane keeps the same width and draws with any peers.
+  const bool block = session.dflash_ && cap > 1 &&
+                     session.dflash_->GetInjectedContextLength() == base;
+  const auto width = block ? 1U + session.dflash_length_->Choose(
+                                      static_cast<std::uint32_t>(cap - 1), base,
+                                      sampled ? 1U : occupancy)
+                           : session.draft_length_.VerificationRows(
+                                 cap, session.MtpEnabled(), batch_drafts,
+                                 confidence_rule, base, pending->pricing);
   if (width == 0) {
     result->stop = true;
     return true;
@@ -2258,21 +2274,16 @@ bool Session::ProposalWork::ProposeOne(
   }
   if (anchor_logprobs)
     result->logprobs.push_back(std::move(*anchor_logprobs));
-  if (session.dflash_ != nullptr && cap > 1)
-    return ProposeDFlash(request, pending, anchor, cap, batch_drafts,
-                         error_msg);
-  if (!session.MtpEnabled() || width < 2) {
+  pending->chain = {anchor};
+  pending->base = base;
+  if (width < 2 || (!block && !session.MtpEnabled())) {
     if (session.MtpEnabled() && !defer_head &&
         !session.DraftCatchUp(anchor, false, error_msg)) {
       return false;
     }
-    pending->chain = {anchor};
-    pending->base = static_cast<std::uint32_t>(session.tokens_.size());
     return true;
   }
 
-  const std::uint32_t base = static_cast<std::uint32_t>(session.tokens_.size());
-  const bool sampled = sampler.config().uses_random_sampling();
   const bool gpu_greedy = sampler.config().temperature == 0.0F;
   const bool gpu_verification =
       gpu_greedy || rocm::Executor::CanCompactMtpVerification(sampler);
@@ -2282,10 +2293,8 @@ bool Session::ProposalWork::ProposeOne(
       sampled ? sampling::NextRandom(sampler.mutable_rng_state()) : 0;
   pending->draft_sampler = sampler.WithoutConstraint();
   pending->draft_sampler->Accept(static_cast<sampling::TokenId>(anchor));
-  pending->chain = {anchor};
   pending->draft = session.draft_token_;
   pending->width = width;
-  pending->base = base;
   pending->speculative = true;
   pending->sampled = sampled;
   pending->scaled_greedy = !sampled && (sampler.config().han_bias() != 0 ||
@@ -2301,7 +2310,12 @@ bool Session::ProposalWork::ProposeOne(
   // a peer must not change a sampled request's proposals or RNG sequence.
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
-  pending->lookup_cap = session.lookup_.Step(base) ? cap : 0;
+  // Sampled copies require an established match after a neural step.
+  // A diffusion block proposes all rows together and has no such step.
+  constexpr std::size_t min_copy = 3;
+  if ((!sampled || session.MtpEnabled()) && session.lookup_.Step(base) &&
+      (session.MtpEnabled() || cap > min_copy))
+    pending->lookup_cap = cap;
   if (pending->lookup_cap != 0) {
     session.lookup_.Extend(session.tokens_, sampled);
   }
@@ -2316,7 +2330,8 @@ bool Session::ProposalWork::ProposeOne(
   // (occupancy > 1) keeps it too, matching its batched execution. So does
   // a step taken while the server holds another request (residents > 1):
   // a peer that is queued or prefilling would wait for the whole wide pass.
-  pending->wide = session.model_->options_.width_mode ==
+  pending->wide = session.MtpEnabled() &&
+                  session.model_->options_.width_mode ==
                       core::speculative::WidthMode::kAdaptive &&
                   !defer_head && occupancy <= 1 && residents <= 1 &&
                   pending->lookup_cap != 0 &&
@@ -2334,9 +2349,13 @@ bool Session::ProposalWork::ProposeOne(
   // established its source and a full sampled match still holds. New or
   // short matches retain the neural proposal: replacing it based only on
   // shared syntax previously regressed an identical Pi code write by 9%.
-  if (AppendLookup(session, *pending, stop_at_eos, 3, sampled)) {
-    return defer_head || session.DraftCatchUp(anchor, false, error_msg);
+  if (AppendLookup(session, *pending, stop_at_eos, min_copy, sampled)) {
+    return block || defer_head ||
+           session.DraftCatchUp(anchor, false, error_msg);
   }
+  if (block)
+    return defer_head || ProposeDFlash(std::span(&request, 1),
+                                       std::span(pending, 1), error_msg);
   // Only a copy-only cycle verifies wide: MTP drafts keep the ordinary width.
   pending->lookup_cap = std::min(pending->lookup_cap, cap);
   if (allow_subset && !session.SyncDraftVocab(error_msg))
@@ -2611,8 +2630,6 @@ bool Session::PublishDecode(const DecodeRequest& request,
       },
       [&](std::size_t count) {
         hidden_base_ = base;
-        if (!InjectDFlash(base, pending.tap_row, count, error_msg))
-          return false;
         if (pending.speculative && MtpEnabled() &&
             count > exec.max_speculative()) {
           if (!exec.MtpForward(*session_,
@@ -2660,8 +2677,9 @@ bool Session::PublishDecode(const DecodeRequest& request,
         // A target stop ends the request; it does not classify the remaining
         // proposals as failed predictions.
         if (dflash_length_) {
-          // A target stop leaves the proposals after it unjudged.
-          dflash_length_->Observe(keep - 1, result->stop ? keep - 1 : k - 1);
+          // A copied suffix gives no evidence about diffusion proposals.
+          if (!pending.lookup)
+            dflash_length_->Observe(keep - 1, result->stop ? keep - 1 : k - 1);
         } else {
           draft_length_.Observe(observed,
                                 result->stop || mtp_all ? observed : mtp_drafts,
@@ -2675,8 +2693,11 @@ bool Session::PublishDecode(const DecodeRequest& request,
 }
 
 void Session::ForgetDFlash() noexcept {
-  if (dflash_)
+  if (dflash_) {
     dflash_->Reset();
+    dflash_length_->Reset();
+    split_backoff_ = {};
+  }
 }
 
 bool Session::InjectDFlash(std::uint32_t position, std::uint32_t pass_row,
@@ -2772,57 +2793,71 @@ MtpProposal DFlashProposal(std::span<const tokenization::TokenId> ids,
 }  // namespace
 
 bool Session::ProposalWork::ProposeDFlash(
-    const DecodeRequest& request, PendingDecode* pending, std::int32_t anchor,
-    std::size_t cap, std::optional<std::uint32_t> batch_drafts,
+    std::span<const DecodeRequest> requests, std::span<PendingDecode> pending,
     std::string* error_msg) {
-  auto& session = *request.session;
-  auto& sampler = *request.sampler;
-  rocm::Executor& exec = *session.model_->executor_;
-  const auto base = static_cast<std::uint32_t>(session.tokens_.size());
-  pending->chain = {anchor};
-  pending->base = base;
-  // A block reads every committed row's taps. After a pass that captured
-  // none (scoring, a restored snapshot), this step decodes one token and its
-  // pass restarts the drafter's history.
-  if (session.dflash_->GetInjectedContextLength() != base)
-    return true;
-  const auto budget = static_cast<std::uint32_t>(cap - 1);
-  const std::uint32_t drafts =
-      batch_drafts ? std::min(*batch_drafts, budget)
-                   : session.dflash_length_->Choose(budget, base);
-  if (drafts == 0)
-    return true;
-  const bool sampled = sampler.config().uses_random_sampling();
-  const bool gpu_greedy = sampler.config().temperature == 0.0F;
-  const bool gpu_verification =
-      gpu_greedy || rocm::Executor::CanCompactMtpVerification(sampler);
-  // The proposal stream is cycle-local (as for MTP drafts).
-  std::uint64_t rng =
-      sampled ? sampling::NextRandom(sampler.mutable_rng_state()) : 0;
-  pending->draft_rng = rng;
-  pending->draft_sampler = sampler.WithoutConstraint();
-  pending->draft_sampler->Accept(static_cast<sampling::TokenId>(anchor));
-  std::vector<float> uniforms;
-  if (sampled) {
-    uniforms.reserve(drafts);
-    for (std::uint32_t i = 0; i < drafts; ++i)
-      uniforms.push_back(static_cast<float>(sampling::Uniform(&rng)));
+  struct Lane {
+    std::size_t index;
+    std::vector<float> uniforms;
+  };
+  std::vector<Lane> lanes;
+  std::vector<hip::QwenDFlashBlockRequest> blocks;
+  lanes.reserve(requests.size());
+  blocks.reserve(requests.size());
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto& p = pending[i];
+    auto* executor = requests[i].session->dflash_.get();
+    if (!executor || !p.speculative || p.lookup)
+      continue;
+    const auto drafts = static_cast<std::uint32_t>(p.width - 1);
+    const auto anchor = static_cast<tokenization::TokenId>(p.chain.front());
+    auto& draws = lanes.emplace_back(Lane{i, {}}).uniforms;
+    if (p.sampled) {
+      auto rng = p.draft_rng;
+      draws.reserve(drafts);
+      for (std::uint32_t j = 0; j < drafts; ++j)
+        draws.push_back(static_cast<float>(sampling::Uniform(&rng)));
+    }
+    blocks.push_back(
+        {.executor = executor,
+         .anchor = anchor,
+         .position = p.base,
+         .draft_count = drafts,
+         .temperature =
+             p.sampled ? requests[i].sampler->config().temperature : 0.0F,
+         .uniforms = draws,
+         .trace = {},
+         .sampler = &*p.draft_sampler});
   }
-  std::vector<tokenization::TokenId> ids;
-  std::vector<float> probabilities;
-  std::vector<tokenization::TokenId> tokens;
+  if (blocks.empty())
+    return true;
   try {
-    // The selector ranks with the sampler's Han and logit-bias offsets and
-    // penalties (QwenDFlashGpuExecutor::PrepareDraftSampling).
-    tokens = session.dflash_->ForwardBlock(
-        static_cast<tokenization::TokenId>(anchor), base, drafts,
-        sampled ? sampler.config().temperature : 0.0F, uniforms, nullptr,
-        sampled ? &ids : nullptr, sampled ? &probabilities : nullptr, {},
-        &*pending->draft_sampler);
+    const auto proposals =
+        hip::QwenDFlashGpuExecutor::ForwardBlockBatch(blocks);
+    for (std::size_t j = 0; j < lanes.size(); ++j) {
+      const auto i = lanes[j].index;
+      const auto& request = requests[i];
+      auto* error = request.outcome ? &request.outcome->error : error_msg;
+      if (!FinishDFlash(request, &pending[i], proposals[j], error)) {
+        if (!request.outcome)
+          return false;
+        pending[i] = {};
+      }
+    }
+    return true;
   } catch (const std::exception& exception) {
     AssignError(error_msg, exception.what());
     return false;
   }
+}
+
+bool Session::ProposalWork::FinishDFlash(
+    const DecodeRequest& request, PendingDecode* pending,
+    const core::speculative::DraftProposal& proposal, std::string* error_msg) {
+  auto& session = *request.session;
+  const bool sampled = pending->sampled;
+  const auto& tokens = proposal.tokens;
+  const auto& ids = proposal.candidate_ids;
+  const auto& probabilities = proposal.candidate_probabilities;
   const auto logical = session.model_->config().GenerationVocabSize();
   const std::size_t top_k =
       session.dflash_->GetModel().GetDFlashConfig().selector_top_k;
@@ -2844,20 +2879,8 @@ bool Session::ProposalWork::ProposeDFlash(
     if (request.stop_at_eos && session.model_->IsStopToken(token))
       break;
   }
-  if (pending->chain.size() < 2) {
-    pending->chain.resize(1);
-    pending->proposals.clear();
-    return true;
-  }
   pending->width = pending->chain.size();
-  pending->speculative = true;
-  pending->sampled = sampled;
-  pending->gpu_greedy = gpu_greedy;
-  pending->gpu_verification = gpu_verification;
-  const auto logit_values =
-      std::size_t{exec.max_speculative()} * session.model_->VocabSize();
-  if (!gpu_verification && session.verify_logits_.size() < logit_values)
-    session.verify_logits_.resize(logit_values);
+  pending->speculative = pending->width >= 2;
   return true;
 }
 
@@ -2891,7 +2914,10 @@ bool Session::DecodeStep(std::size_t max_tokens,
     const auto finish = [&] {
       const bool ok = core::speculative::VerificationLoop::CommitPrefix(
           [&] { return ResolveDecode(request, pending, error_msg); },
-          [&](auto keep) { return RetainTarget(pending, keep, error_msg); },
+          [&](auto keep) {
+            return RetainTarget(pending, keep, error_msg) &&
+                   InjectDFlash(pending.base, pending.tap_row, keep, error_msg);
+          },
           [&](auto keep) {
             return PublishDecode(request, pending, keep, error_msg);
           });
@@ -3030,7 +3056,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
     // peer's mutation epoch: a peer whose epoch changed is not retried, so a
     // shared-pool exhaustion found later (ForwardBatch) failed every MTP peer
     // of the cohort. A batched decode writes at most ProposeOne's cap rows
-    // (it never verifies wide), and its MTP rows lie below them. A session
+    // for either draft provider, including copied proposals. A session
     // that cannot map them stays out of the batch, untouched, and is retried
     // alone below, where it maps only the rows its cycle uses.
     try {
@@ -3039,7 +3065,9 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
         const std::size_t cap = std::min<std::size_t>(
             {r.max_tokens, r.session->ContextSize() - r.session->Position(),
              r.session->model_->executor_->max_speculative()});
-        rows = r.session->MtpEnabled() ? cap : std::min<std::size_t>(cap, 1);
+        rows = r.session->MtpEnabled() || r.session->dflash_
+                   ? cap
+                   : std::min<std::size_t>(cap, 1);
       }
       r.session->session_->EnsureKvRows(r.session->Position() +
                                         static_cast<std::uint32_t>(rows));
@@ -3052,7 +3080,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   }
   // A plain trunk keeps its original base arithmetic beside an adapted
   // trunk. Head-only adapters use the plain trunk and still batch together.
-  std::span<const Request> pending = active;
+  std::span<Request> pending = active;
   while (!pending.empty()) {
     const bool body_terms = pending.front().session->session_->HasBodyTerms();
     const auto end = std::ranges::find_if(pending, [&](const Request& r) {
@@ -3063,7 +3091,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
     std::string shared_error;
     try {
       if constexpr (std::is_same_v<Request, DecodeRequest>)
-        (void)DecodeBatchImpl(group, &shared_error, cohort);
+        DecodeGroup(group, &shared_error, cohort);
       else
         (void)EvaluateBatchImpl(group, &shared_error);
     } catch (const std::exception& exception) {
@@ -3139,6 +3167,11 @@ Session::ProposalWork::ProposeBatch(
       r.outcome->error = exception.what();
       pending[i] = {};
     }
+  }
+  if (requests.front().session->model_->HasDFlash()) {
+    if (!ProposeDFlash(requests, pending, error_msg))
+      return std::nullopt;
+    return pending;
   }
   std::vector<AdvanceRequest> catchup;
   std::vector<std::uint8_t> propose;
@@ -3347,6 +3380,64 @@ private:
 
 }  // namespace
 
+void Session::DecodeGroup(std::span<DecodeRequest> group,
+                          std::string* error_msg, std::uint32_t residents) {
+  const auto& model = *group.front().session->model_;
+  const bool plan_blocks =
+      group.size() > 1 && model.HasDFlash() &&
+      model.options_.width_mode == core::speculative::WidthMode::kAdaptive &&
+      std::ranges::none_of(group, [](const auto& r) {
+        return r.sampler->config().uses_random_sampling();
+      });
+  if (!plan_blocks) {
+    (void)DecodeBatchImpl(group, error_msg, residents);
+    return;
+  }
+  // Greedy verification keeps the arithmetic of a single decode tile.
+  // Budget the entire chain before proposal so copies fit the same tile.
+  // A sampled block keeps its request-local width and draws.
+  constexpr std::size_t tile = rocm::kDecodeRows;
+  const auto blocks = static_cast<std::size_t>(std::ranges::count_if(
+      group, [](const auto& r) { return bool(r.session->dflash_); }));
+  const bool crowded = group.size() + blocks > tile;
+  // At high occupancy even one proposal per lane needs another weight
+  // read. Probe in balanced groups. A rejected probe defers the extra pass
+  // while all anchors fit together. Only committed trials affect backoff.
+  const bool split =
+      crowded && blocks && std::ranges::all_of(group, [](const auto& r) {
+        const auto& s = *r.session;
+        if (!s.dflash_)
+          return true;
+        return !s.split_backoff_.skip && r.max_tokens > 1 &&
+               s.ContextSize() - s.Position() > 1 &&
+               s.dflash_->GetInjectedContextLength() == s.Position();
+      });
+  const auto budget =
+      split ? 2U
+            : (!crowded && blocks ? 1 + (tile - group.size()) / blocks : 1U);
+  for (auto& r : group)
+    r.max_tokens = std::min<std::size_t>(r.max_tokens, budget);
+  const auto lanes = split ? tile / 2 : tile;
+  for (auto rest = group; !rest.empty();) {
+    const auto passes = (rest.size() + lanes - 1) / lanes;
+    const auto count = (rest.size() + passes - 1) / passes;
+    if (!DecodeBatchImpl(rest.first(count), error_msg, residents))
+      break;
+    rest = rest.subspan(count);
+  }
+  if (crowded) {
+    for (const auto& r : group) {
+      if (!r.session->dflash_ || !r.outcome->completed || r.result->stop)
+        continue;
+      auto& pause = r.session->split_backoff_;
+      if (split)
+        pause.Observe(r.result->tokens.size() == 1, tile);
+      else
+        (void)pause.Ready();
+    }
+  }
+}
+
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg, std::uint32_t residents) {
   auto& exec = *requests.front().session->model_->executor_;
@@ -3451,7 +3542,16 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         requests[i].outcome->error = e.what();
       }
     };
-    core::speculative::VerificationLoop::CommitBatch(
+    using Loop = core::speculative::VerificationLoop;
+    const auto retain = [&](std::size_t i, std::size_t count) {
+      const auto& r = requests[i];
+      const auto& p = pending[i];
+      return (!p.device_logits ||
+              exec.SelectBatchLogits(p.tap_row, p.chain.size(), nullptr,
+                                     &r.outcome->error)) &&
+             r.session->RetainTarget(p, count, &r.outcome->error);
+    };
+    Loop::CommitBatch(
         keeps,
         [&](auto visit) {
           for (std::size_t i = 0; i < requests.size(); ++i)
@@ -3482,18 +3582,58 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                      ? session.ResolveDecode(r, p, &r.outcome->error)
                      : 0;
         },
-        [&](std::size_t i, std::size_t count) {
-          const auto& r = requests[i];
-          const auto& p = pending[i];
-          return (!p.device_logits ||
-                  exec.SelectBatchLogits(p.tap_row, p.chain.size(), nullptr,
-                                         &r.outcome->error)) &&
-                 r.session->RetainTarget(p, count, &r.outcome->error);
+        [&](std::span<const std::size_t> counts) {
+          Loop::RetainEach(keeps, retain, failure);
+          if (!model.HasDFlash())
+            return;
+          // Taps span the full packed target pass. Gather only the
+          // retained prefixes and project them before publishing any
+          // lane. A rejected suffix must never enter the draft cache.
+          std::array<hip::QwenDFlashContextRequest, rocm::kBatchSessions>
+              contexts;
+          std::size_t used = 0;
+          for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto* draft = requests[i].session->dflash_.get();
+            if (!draft || !counts[i])
+              continue;
+            const auto& p = pending[i];
+            const auto width = draft->GetTargetFeaturesSize();
+            if (exec.DFlashTapFirstRow() ||
+                p.tap_row + counts[i] > exec.DFlashTapRows()) {
+              keeps[i] = 0;
+              requests[i].outcome->error =
+                  "DFlash-2 batch is missing target rows";
+              continue;
+            }
+            contexts[used++] = {
+                draft,
+                {exec.DFlashTaps() + std::size_t{p.tap_row} * width,
+                 counts[i] * width},
+                p.base,
+                {}};
+          }
+          if (!used)
+            return;
+          try {
+            hip::QwenDFlashGpuExecutor::InjectTargetContextBatch(
+                std::span(contexts).first(used),
+                hip::QwenDFlashContextRequest::Source::kSharedDevice);
+          } catch (...) {
+            // Retained AR peers have no draft cache and can still publish.
+            const auto error = std::current_exception();
+            for (std::size_t i = 0; i < requests.size(); ++i)
+              if (counts[i] && requests[i].session->dflash_) {
+                keeps[i] = 0;
+                failure(i, error);
+              }
+          }
         },
         [&](std::size_t i, std::size_t keep) {
           const auto& r = requests[i];
           r.outcome->completed =
               r.session->PublishDecode(r, pending[i], keep, &r.outcome->error);
+          if (r.outcome->completed)
+            r.result->physical_width = items.size();
         },
         failure);
     std::array<MtpCycleLane, rocm::kBatchSessions> lanes{};

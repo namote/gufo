@@ -313,7 +313,8 @@ struct Executor::TrunkCall : TargetOperands {
     // A DFlash-2 tap after the previous layer reads this layer's block
     // input: the F32 `mixed` rows HcMix (or the previous combine's fused
     // next mixer) writes.
-    const bool tap = session.dflash_taps_ && e.DFlashTapSlot(il).has_value();
+    const bool tap = session.dflash_taps_ && !e.options_.dflash_hc_mean && il &&
+                     e.DFlashTapSlot(il - 1).has_value();
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input
     // directly.
@@ -336,7 +337,7 @@ struct Executor::TrunkCall : TargetOperands {
     if (tap) {
       // A drafter attends one window: keep the pass's last rows.
       const auto rows = std::min(n, e.options_.dflash_rows);
-      e.CaptureDFlashTaps(il, scratch.mixed, n - rows, rows);
+      e.CaptureDFlashTaps(il - 1, scratch.mixed, n - rows, rows);
     }
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile. An
@@ -428,6 +429,10 @@ struct Executor::TrunkCall : TargetOperands {
         return false;
     } else if (!finish(n))
       return false;
+    if (session.dflash_taps_ && e.options_.dflash_hc_mean) {
+      const auto rows = std::min(n, e.options_.dflash_rows);
+      e.CaptureDFlashTaps(il, scratch.res, n - rows, rows);
+    }
     if (session.activation_observer_) {
       const std::uint32_t observed = session.observe_all_rows_ ? n : 1;
       std::vector<float> row(std::size_t{observed} * c.HcDim());

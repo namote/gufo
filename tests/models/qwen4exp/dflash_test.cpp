@@ -18,19 +18,22 @@
 //      take the session's head delta (F32 CPU reference), and greedy DFlash
 //      with the adapter equals greedy AR with it.
 // Usage: qwen4exp_dflash_test --model TARGET.gguf --dflash-model DRAFTER
-//        [--lora ADAPTER]
+//        [--lora ADAPTER | --dflash-tap hc-mean --ngram-table PATH]
 // (DRAFTER: the Q8_0 GGUF, or the Hugging Face directory / model.safetensors;
 // ADAPTER: a llama.cpp GGUF LoRA or a PEFT directory).
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "src/core/adapt/lora_reference.hpp"
@@ -42,6 +45,7 @@
 #include "src/models/qwen4exp/native_metadata.hpp"
 #include "src/models/qwen4exp/ngram.hpp"
 #include "src/models/qwen4exp/reference.hpp"
+#include "src/models/qwen4exp/rope_scaling.hpp"
 #include "src/models/qwen4exp/runtime/executor.hpp"
 #include "tests/models/qwen4exp/dflash_reference.hpp"
 
@@ -62,6 +66,16 @@ struct ExecutorTestAccess {
     return session.dflash_.get();
   }
   static const Executor& Target(const Model& model) { return *model.executor_; }
+  static auto PolicyState(const qwen4exp::Session& session) {
+    return std::tuple(session.dflash_length_->State(),
+                      session.dflash_length_->LastFullWidth(),
+                      session.split_backoff_.skip,
+                      session.split_backoff_.penalty);
+  }
+  static void SeedPolicy(qwen4exp::Session& session) {
+    session.dflash_length_->Restore(1.0F, 1);
+    session.split_backoff_.Observe(true, 1);
+  }
 };
 }  // namespace gufo::models::qwen4exp::rocm
 
@@ -105,6 +119,68 @@ std::vector<float> Features(std::size_t rows, std::size_t width,
   for (std::size_t i = 0; i < f.size(); ++i)
     f[i] = std::sin(static_cast<float>(i * 7 + salt * 131 + 3)) * 2.0F;
   return f;
+}
+
+/// Compute the mean independently on post-layer streams. Check layer, slot,
+/// row and tail offsets, including the transition to wide prompt passes.
+void TestMeanTaps(qfn::Model& model) {
+  const auto& c = model.config();
+  const auto& draft = Access::DFlash(model)->GetDFlashConfig();
+  const auto& layers = draft.target_layer_ids;
+  const std::size_t width = layers.size() * c.hidden_size;
+  const auto& exec = Access::Target(model);
+  std::string error;
+  auto session =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  Expect(session != nullptr, "mean tap session: " + error);
+  if (!session)
+    return;
+  std::vector<std::int32_t> ids;
+  for (unsigned n : {8U, 1U, 9U, draft.sliding_window + 8U}) {
+    const auto rows = std::min(n, draft.sliding_window);
+    std::vector<float> expected(rows * width), actual(rows * width);
+    std::size_t seen = 0;
+    session->SetActivationObserver(
+        [&](unsigned layer, std::span<const float> values) {
+          if (seen >= layers.size() || layers[seen] != layer)
+            return;
+          Expect(values.size() == std::size_t{n} * c.HcDim(),
+                 "observer pass length");
+          if (values.size() != std::size_t{n} * c.HcDim())
+            return;
+          for (unsigned row = 0; row < rows; ++row) {
+            const auto* data =
+                values.data() + std::size_t{n - rows + row} * c.HcDim();
+            for (unsigned col = 0; col < c.hidden_size; ++col) {
+              float sum = 0;
+              for (unsigned s = 0; s < c.hc_count; ++s)
+                sum += data[s * c.hidden_size + col];
+              expected[row * width + seen * c.hidden_size + col] =
+                  sum / c.hc_count;
+            }
+          }
+          ++seen;
+        },
+        true);
+    for (unsigned r = 0; r < n; ++r)
+      ids.push_back(1000 + (r * 37) % 5000);
+    const bool ok = n == 1 ? session->Evaluate(ids.back(), &error)
+                           : session->Sync(ids, &error);
+    Expect(ok, "mean tap forward: " + error);
+    session->SetActivationObserver({});
+    Expect(seen == layers.size() && exec.DFlashTapFirstRow() == n - rows &&
+               exec.DFlashTapRows() == rows,
+           "mean tap rows and slots");
+    Expect(hipMemcpy(actual.data(), exec.DFlashTaps(),
+                     actual.size() * sizeof(float),
+                     hipMemcpyDeviceToHost) == hipSuccess,
+           "mean tap download");
+    const auto diff = Compare(expected, actual);
+    Expect(diff.relative < 1e-6 && diff.cosine > 0.999999,
+           "captured features match CPU residual means");
+    std::cout << "  " << n << " rows, first=" << exec.DFlashTapFirstRow()
+              << " mean tap rel=" << diff.relative << '\n';
+  }
 }
 
 /// Test 0. The taps a speculative session's passes capture equal, for each
@@ -225,12 +301,21 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
     return;
   const auto& cfg = drafter_model->GetConfig();
   const auto& dcfg = drafter_model->GetDFlashConfig();
-  Expect(dcfg.causal && dcfg.block_size == 8 && cfg.hidden_size == 2048 &&
-             dcfg.target_layer_ids ==
-                 std::vector<std::uint32_t>{19, 23, 27, 31, 35},
-         "the Qwen4 drafter topology (causal, block 8, taps 19..35)");
-  auto executor =
-      gufo::hip::QwenDFlashGpuExecutor::Create(drafter_model, 4096, &error);
+  if (model.DFlashHcMean())
+    Expect(!dcfg.causal && dcfg.block_size == 8 && cfg.hidden_size == 2560 &&
+               cfg.rotary_dim == 128 && cfg.rope_theta == 10000 &&
+               cfg.context_length == 262144 && dcfg.sliding_window == 2048 &&
+               dcfg.target_layer_ids ==
+                   std::vector<std::uint32_t>{5, 15, 25, 35, 45},
+           "Flash-Next draft topology and full-head RoPE");
+  else
+    Expect(dcfg.causal && dcfg.block_size == 8 && cfg.hidden_size == 2048 &&
+               dcfg.target_layer_ids ==
+                   std::vector<std::uint32_t>{19, 23, 27, 31, 35},
+           "the Qwen4 drafter topology (causal, block 8, taps 19..35)");
+  auto executor = gufo::hip::QwenDFlashGpuExecutor::Create(
+      drafter_model, model.MaxContext(), &error,
+      Access::Target(model).stream());
   Expect(executor != nullptr, "drafter executor: " + error);
   if (!executor)
     return;
@@ -238,14 +323,15 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
   const std::size_t width = executor->GetTargetFeaturesSize();
   const std::size_t vocab = cfg.vocab_size;
   const auto check_block = [&](std::uint32_t position, std::int32_t anchor,
-                               std::string_view label) {
+                               std::string_view label,
+                               std::uint32_t offset = 0) {
     std::map<std::string, std::vector<float>, std::less<>> trace;
     const auto tokens = executor->ForwardBlock(
         anchor, position, dcfg.block_size - 1, 0.0F, {}, nullptr, nullptr,
         nullptr, [&](std::string_view name, std::span<const float> v) {
           trace[std::string(name)].assign(v.begin(), v.end());
         });
-    const auto out = reference.Block(trace["embedding"], position);
+    const auto out = reference.Block(trace["embedding"], position - offset);
     const auto hidden = Compare(out.normalized, trace["normalized"]);
     const auto selector =
         Compare(out.selector_hidden, trace["selector_hidden"]);
@@ -257,9 +343,7 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
            std::string(label) + ": block hidden matches the F32 reference");
     Expect(selector.relative < 5e-2 && selector.cosine > 0.999,
            std::string(label) + ": selector projection matches");
-    // The selector chain on the GPU's logits and projection. A different
-    // choice is accepted only where both scores tie, after which the chains
-    // diverge and the comparison ends.
+    // Independently rank every step from the GPU's logits and projection.
     const auto expected = reference.GreedySelect(
         trace["logits"], trace["selector_hidden"],
         static_cast<std::uint32_t>(anchor), vocab, cfg.GenerationVocabSize());
@@ -269,8 +353,8 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
       if (static_cast<std::uint32_t>(tokens[i]) != expected[i]) {
         std::cout << "  " << label << ": row " << i << " GPU " << tokens[i]
                   << " reference " << expected[i] << '\n';
-        Expect(i > 0, std::string(label) +
-                          ": the first proposal equals the reference");
+        Expect(false,
+               std::string(label) + ": selector chain differs from reference");
         break;
       }
     }
@@ -293,12 +377,60 @@ void TestDraftForward(const qfn::Model& model, const std::string& path) {
   Expect(executor->InjectTargetContextDevice(device_later, 50, 8),
          "inject 50..57");
   Expect(hipDeviceSynchronize() == hipSuccess, "inject 50..57 completes");
-  (void)hipFree(device_later);
   Expect(executor->GetHistoryFloor() == 50,
          "the drafter floor follows the gap");
   reference.Inject(later, 50, 8);
   Expect(reference.Floor() == 50, "the reference floor follows the gap");
   check_block(58, 2024, "after a gap");
+  if (model.MaxContext() > cfg.context_length) {
+    // The same eight features straddle the native boundary and ring wrap.
+    // The CPU reference uses small positions with identical relative offsets.
+    const auto start = cfg.context_length - 4;
+    // A second lane supplies the coordinator's scratch. Its unrelated
+    // prefix must not change the rows or positions of this block.
+    auto peer = gufo::hip::QwenDFlashGpuExecutor::Create(
+        drafter_model, 4096, &error, Access::Target(model).stream());
+    Expect(peer != nullptr, "device batch peer: " + error);
+    if (!peer) {
+      hipFree(device_later);
+      return;
+    }
+    using Context = gufo::hip::QwenDFlashContextRequest;
+    const std::array contexts{
+        Context{peer.get(), {device_later + width, 3 * width}, 12, {}},
+        Context{executor.get(), {device_later, 8 * width}, start, {}}};
+    auto invalid = contexts;
+    invalid.back().features = invalid.back().features.first(8 * width - 1);
+    bool rejected = false;
+    try {
+      gufo::hip::QwenDFlashGpuExecutor::InjectTargetContextBatch(
+          invalid, Context::Source::kSharedDevice);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    Expect(rejected && peer->GetInjectedContextLength() == 0 &&
+               peer->GetHistoryFloor() == 0 &&
+               executor->GetInjectedContextLength() == 58 &&
+               executor->GetHistoryFloor() == 50,
+           "an incomplete peer row cannot change any draft cache");
+    gufo::hip::QwenDFlashGpuExecutor::InjectTargetContextBatch(
+        contexts, Context::Source::kSharedDevice);
+    Expect(peer->GetHistoryFloor() == 12 &&
+               peer->GetInjectedContextLength() == 15 &&
+               executor->GetHistoryFloor() == start &&
+               executor->GetInjectedContextLength() == start + 8,
+           "each device batch member resumes at its own position");
+    check_block(start + 8, 2024, "extended positions", start - 50);
+    const auto end = model.MaxContext();
+    Expect(executor->InjectTargetContextDevice(device_later, end - 10, 8) &&
+               executor->ForwardBlock(2024, end - 2, 7).size() == 1,
+           "truncate to the final proposal");
+    Expect(executor->InjectTargetContextDevice(device_later, end - 2, 1) &&
+               executor->ForwardBlock(2024, end - 1, 7).empty() &&
+               !executor->InjectTargetContextDevice(device_later, end - 1, 2),
+           "no proposal or injection past the last position");
+  }
+  (void)hipFree(device_later);
 }
 
 std::vector<std::int32_t> Decode(qfn::Session& session, std::size_t count,
@@ -329,6 +461,98 @@ std::vector<std::int32_t> GreedyAr(qfn::Model& model,
     return {};
   gufo::sampling::SamplerState greedy;
   return Decode(*session, count, greedy);
+}
+
+void TestPromptCopies(qfn::Model& model, std::span<const std::int32_t> other) {
+  const auto prompt = model.Tokenize(
+      "<|im_start|>user\nCopy the following text exactly, with no "
+      "introduction.\n\n"
+      "The quiet river runs north through the old town. At the bridge it turns "
+      "west, past the wooden market and a small field of red flowers. Three "
+      "children are sitting under the trees, watching the ducks swim to the "
+      "other bank. A boat passes the bridge before sunset. A family crosses "
+      "the river on the way to the library.<|im_end|>\n"
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+  const auto ar = GreedyAr(model, prompt, 80);
+  std::string error;
+  auto spec =
+      model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096, &error);
+  Expect(spec && spec->Sync(prompt, &error), "copy session: " + error);
+  if (!spec)
+    return;
+  const auto initial = Access::PolicyState(*spec);
+  gufo::sampling::SamplerState greedy;
+  Expect(Decode(*spec, 80, greedy) == ar, "prompt copies must match AR");
+  const auto& stats = spec->Statistics();
+  Expect(stats.lookup_accepted > 0 && stats.accepted > stats.lookup_accepted,
+         "both prompt copies and neural proposals were accepted");
+  std::cout << "  copy: accepted=" << stats.accepted
+            << " lookup=" << stats.lookup_accepted << "/" << stats.lookup
+            << '\n';
+  Access::SeedPolicy(*spec);
+  Expect(Access::PolicyState(*spec) != initial, "seed block history");
+  spec->ResetDraftPolicy();
+  Expect(Access::PolicyState(*spec) == initial,
+         "new request clears block acceptance history");
+  spec.reset();
+
+  // Constrain only the total remaining output. The planner must keep each
+  // greedy lane exact as peers finish, including a long copy beside prose.
+  constexpr std::size_t lanes = qfn::rocm::kBatchSessions;
+  const auto prose = GreedyAr(model, other, 64);
+  std::vector<std::unique_ptr<qfn::Session>> sessions;
+  std::vector<gufo::sampling::SamplerState> samplers(lanes);
+  std::vector<std::size_t> offsets(lanes);
+  for (std::size_t i = 0; i < lanes; ++i) {
+    auto lane = model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096,
+                                    &error);
+    if (!lane || !lane->Sync(i ? other : std::span(prompt), &error)) {
+      Expect(false, "greedy group sync: " + error);
+      return;
+    }
+    sessions.push_back(std::move(lane));
+  }
+  // As after restoring a snapshot without draft state, one lane has a
+  // gap. The cohort should re-seed together, then try real proposals.
+  Access::MutableDrafter(*sessions.front())->Reset();
+  for (std::size_t width = lanes; width > 1; --width) {
+    for (unsigned step = 0; step < 4; ++step) {
+      std::vector<qfn::Session::DecodeResult> results(width);
+      std::vector<qfn::Session::BatchOutcome> outcomes(width);
+      std::vector<qfn::Session::DecodeRequest> requests;
+      for (std::size_t i = 0; i < width; ++i)
+        requests.push_back({sessions[i].get(), 64 - offsets[i], &samplers[i],
+                            &results[i], true, &outcomes[i]});
+      if (!qfn::Session::DecodeBatch(requests, &error)) {
+        Expect(false, "greedy group decode: " + error);
+        return;
+      }
+      if (width == lanes && step == 0)
+        Expect(results.back().physical_width == lanes &&
+                   sessions.back()->Statistics().drafted == 0,
+               "re-seeding keeps a single target pass");
+      if (width == lanes && step == 1)
+        Expect(results.back().physical_width == lanes / 2 &&
+                   sessions.back()->Statistics().drafted == 1,
+               "re-seeding does not defer the first crowded probe");
+      for (std::size_t i = 0; i < width; ++i) {
+        const auto& expected = i ? prose : ar;
+        const auto& got = results[i].tokens;
+        Expect(
+            outcomes[i].completed && !got.empty() &&
+                offsets[i] + got.size() <= expected.size() &&
+                std::equal(got.begin(), got.end(),
+                           expected.begin() + offsets[i]),
+            "greedy lane matches AR at concurrency " + std::to_string(width));
+        offsets[i] += got.size();
+      }
+    }
+  }
+  Expect(sessions.front()->Statistics().lookup_accepted > 0 &&
+             sessions[1]->Statistics().accepted >
+                 sessions[1]->Statistics().lookup_accepted &&
+             sessions.back()->Statistics().drafted > 0,
+         "crowded probes, mixed prompt copies and neural drafts all ran");
 }
 
 /// Test 2.
@@ -379,6 +603,10 @@ void TestGreedyEquality(qfn::Model& model,
   // A prompt that already holds part of the reply prefills in one Sync; the
   // continuation matches AR from the same prefilled prompt. (Prefill and
   // decode passes round differently, so the reference must prefill too.)
+  if (ar.size() < kTokens / 2) {
+    Expect(false, "short AR continuation cannot exercise prefilled decode");
+    return;
+  }
   std::vector<std::int32_t> extended(prompt.begin(), prompt.end());
   extended.insert(extended.end(), ar.begin(), ar.begin() + kTokens / 2);
   const auto ar_prefilled = GreedyAr(model, extended, kTokens - kTokens / 2);
@@ -405,7 +633,6 @@ void TestMixedBatch(qfn::Model& model,
     // A narrow cohort: a DFlash greedy row and an AR greedy row, each step's
     // budget capped so the pass stays within kDecodeRows rows, decode
     // exactly as they do alone.
-    constexpr std::size_t kBudget = qfn::rocm::kDecodeRows / 2;
     auto spec = model.CreateSession(gufo::core::SessionMode::kSpeculative, 4096,
                                     &error);
     auto ar = model.CreateSession(gufo::core::SessionMode::kAutoregressive,
@@ -424,9 +651,8 @@ void TestMixedBatch(qfn::Model& model,
       std::vector<qfn::Session::DecodeRequest> requests;
       for (std::size_t i = 0; i < 2; ++i)
         if (got[i].size() < kTokens)
-          requests.push_back({members[i],
-                              std::min(kBudget, kTokens - got[i].size()),
-                              &samplers[i], &results[i], true, &outcomes[i]});
+          requests.push_back({members[i], kTokens - got[i].size(), &samplers[i],
+                              &results[i], true, &outcomes[i]});
       if (requests.empty())
         break;
       (void)qfn::Session::DecodeBatch(requests, &error);
@@ -472,6 +698,19 @@ void TestMixedBatch(qfn::Model& model,
   sampled_config.temperature = 0.8F;
   sampled_config.top_p = 0.95F;
   sampled_config.seed = 7;
+  qfn::Session::DecodeResult solo;
+  {
+    auto lane = model.CreateSession(modes[3], 4096, &error);
+    gufo::sampling::SamplerState sampler(sampled_config);
+    Expect(lane && lane->Sync(prompts[0], &error) &&
+               lane->DecodeStep(2, sampler, &solo, &error),
+           "sampled control: " + error);
+  }
+  const auto* coordinator = Access::Drafter(*sessions[0]);
+  const auto initial = coordinator->GetMemoryUsage().TotalBytes();
+  const auto budget = gufo::hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
+                          coordinator->GetModel(), 4096, sessions.size())
+                          .TotalBytes();
   std::vector<gufo::sampling::SamplerState> samplers(3);
   samplers.emplace_back(sampled_config);
   std::vector<std::vector<std::int32_t>> outputs(4);
@@ -493,13 +732,23 @@ void TestMixedBatch(qfn::Model& model,
     for (std::size_t i = 0; i < 4; ++i) {
       if (done[i])
         continue;
-      requests.push_back({sessions[i].get(), kTokens - outputs[i].size(),
+      // The first ragged batch stays within the narrow verification route.
+      // Its AR member must be absent from the packed proposal rows.
+      constexpr std::size_t first[] = {2, 3, 1, 2};
+      requests.push_back({sessions[i].get(),
+                          step ? kTokens - outputs[i].size() : first[i],
                           &samplers[i], &results[i], true, &outcomes[i]});
       index.push_back(i);
     }
     if (requests.empty())
       break;
     (void)qfn::Session::DecodeBatch(requests, &error);
+    if (!step) {
+      Expect(!solo.tokens.empty() && results[3].tokens == solo.tokens,
+             "sampled first cycle matches the solo lane across an AR gap");
+      Expect(coordinator->GetMemoryUsage().TotalBytes() > initial,
+             "the first drafter packed its peers");
+    }
     std::uint64_t rows = 0;
     for (const auto i : index)
       rows += 1 + sessions[i]->Statistics().drafted - drafted[i];
@@ -519,10 +768,13 @@ void TestMixedBatch(qfn::Model& model,
       done[i] = results[i].stop || outputs[i].size() >= kTokens;
     }
   }
+  Expect(coordinator->GetMemoryUsage().TotalBytes() <= budget,
+         "packed drafter scratch stays within its estimate");
   for (std::size_t i = 0; i < 3; ++i) {
     const auto n = std::min({exact[i], outputs[i].size(), expected[i].size()});
-    Expect(std::equal(outputs[i].begin(), outputs[i].begin() + n,
-                      expected[i].begin()) &&
+    Expect(n &&
+               std::equal(outputs[i].begin(), outputs[i].begin() + n,
+                          expected[i].begin()) &&
                (wide || outputs[i] == expected[i]),
            "batched greedy row " + std::to_string(i) + " equals AR (" +
                std::to_string(n) + " tokens before a wide cohort)");
@@ -570,6 +822,31 @@ void TestInPassCheckpoint(const std::shared_ptr<qfn::Model>& model) {
     for (std::int32_t i = 0; i < 2052; ++i)
       prompt.push_back(1000 + (i * 37) % 5000);
     constexpr std::uint32_t kBoundary = 2047;
+    if (model->Kvarn()) {
+      // KVarN can capture at the end of a pass. Split the prompt at the
+      // same boundary, restore it and compare the continuation.
+      auto& session = adapter.GetSession(*slot);
+      std::string error;
+      Expect(session.Sync(std::span(prompt).first(kBoundary), &error),
+             "KVarN prefix: " + error);
+      auto prefix = session.SaveSnapshot(
+          &error, qfn::Session::SnapshotMode::kMaterialized);
+      Expect(prefix && session.Sync(prompt, &error), "KVarN suffix: " + error);
+      if (!prefix)
+        return;
+      gufo::sampling::SamplerState greedy, replay;
+      const auto expected = Decode(session, 16, greedy);
+      Expect(session.RestoreSnapshot(*prefix, &error) &&
+                 session.Position() == kBoundary &&
+                 Access::Drafter(session)->GetInjectedContextLength() == 0,
+             "KVarN prefix restore clears old draft history: " + error);
+      Expect(session.Sync(prompt, &error) &&
+                 Access::Drafter(session)->GetHistoryFloor() == kBoundary,
+             "KVarN suffix restarts draft history: " + error);
+      Expect(!expected.empty() && Decode(session, 16, replay) == expected,
+             "KVarN restored continuation");
+      return;
+    }
     const auto predicted = adapter.PrefillCheckpointPositions(*slot, kBoundary);
     bool called = false;
     adapter.PrefillThrough(*slot, prompt, kBoundary, [&] {
@@ -676,15 +953,32 @@ void TestLora(qfn::Model& model, std::span<const std::int32_t> prompt) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if ((argc != 5 && argc != 7) || std::string_view(argv[1]) != "--model" ||
+  const bool mean = argc == 9 && std::string_view(argv[5]) == "--dflash-tap" &&
+                    std::string_view(argv[6]) == "hc-mean" &&
+                    std::string_view(argv[7]) == "--ngram-table";
+  if ((argc != 5 && argc != 7 && !mean) ||
+      std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--dflash-model" ||
       (argc == 7 && std::string_view(argv[5]) != "--lora")) {
-    std::cerr << "Usage: qwen4exp_dflash_test --model TARGET.gguf "
-                 "--dflash-model DRAFTER [--lora ADAPTER]\n";
+    std::cerr << "Usage: qwen4exp_dflash_test --model TARGET "
+                 "--dflash-model DRAFTER [--lora ADAPTER | "
+                 "--dflash-tap hc-mean --ngram-table PATH]\n";
     return 77;
   }
   std::string error;
   qfn::ModelOptions options{.max_context = 4096, .dflash_model_path = argv[4]};
+  options.decode_concurrency = 4;
+  if (mean) {
+    options.decode_concurrency = qfn::rocm::kBatchSessions;
+    options.dflash_hc_mean = true;
+    options.hc_mode = qfn::HcMode::kQ8Calibrated;
+    options.ngram_table_path = argv[8];
+    options.kvarn = true;
+    options.kvarn_bits = 8;
+    options.max_context = 524288;
+    options.rope_scaling =
+        qfn::RopeScalingForContext(options.max_context, 262144);
+  }
   if (argc == 7)
     options.lora.push_back({.name = "test", .path = argv[6], .scale = 1.0F});
   auto model = qfn::Model::Load(argv[2], options, &error);
@@ -702,8 +996,11 @@ int main(int argc, char** argv) {
       model->Tokenize("The quick brown fox jumps over the lazy dog. "
                       "Once upon a time, in a small village by the sea,"),
   };
-  std::cout << "taps vs reference block inputs\n";
-  {
+  if (mean) {
+    std::cout << "taps vs CPU residual means\n";
+    TestMeanTaps(*model);
+  } else {
+    std::cout << "taps vs reference block inputs\n";
     // A short prompt: the scalar reference decodes every weight per token.
     const auto& full = prompts[1];
     TestTaps(*model, argv[2],
@@ -713,9 +1010,11 @@ int main(int argc, char** argv) {
   TestDraftForward(*model, argv[4]);
   std::cout << "greedy DFlash vs AR\n";
   TestGreedyEquality(*model, prompts[0]);
+  if (mean)
+    TestPromptCopies(*model, prompts[0]);
   std::cout << "mixed batch\n";
   TestMixedBatch(*model, prompts);
-  std::cout << "in-pass prefill checkpoint\n";
+  std::cout << "prefill checkpoint\n";
   TestInPassCheckpoint(model);
   if (argc == 7) {
     std::cout << "LoRA on the drafter head\n";

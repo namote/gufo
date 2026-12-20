@@ -203,6 +203,32 @@ the
 and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
+`--speculative dflash2 --dflash-model PATH` loads a matching DFlash2 GGUF
+or safetensors drafter. For the
+[Flash-Next drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF),
+add `--dflash-tap hc-mean --draft-tokens 7`. It reads the mean of the
+target residual streams after each tapped layer. The Qwen4 35B-A3B
+drafter uses the default `--dflash-tap next-input`, the following block's
+mixed input. Choose the feature the drafter was trained on. Neither file
+format identifies it. The log reports `event=dflash_tap`, and changing
+the selection separates disk cache entries.
+
+For `--context 524288 --enable-yarn`, the target applies YaRN ×2.
+The Flash-Next drafter keeps its original RoPE frequencies and 2,048-token
+attention window. Its positions advance with the target. Extension requires
+sliding attention in every draft layer and enough native context for the
+window plus a complete block. The target verifies each proposal, including
+beyond the drafter's native 262,144 tokens.
+
+Adaptive DFlash2 on Flash-Next and Qwen4 35B-A3B budgets greedy requests
+together. Each target pass fits one decode tile, including the first token
+of each request and any prompt copies. When the tile cannot hold one draft
+per request, the engine tries smaller groups. After a rejection it can
+temporarily serve all requests together without proposals. A single
+request can therefore see a mix of speculative and ordinary steps.
+`usage.gufo.physical_execution_width` is the largest number of requests
+that shared a target pass during that reply.
+
 `--ngram-table PATH` reads the per-layer-embedding n-gram table of Qwen4
 (and Flash-Next) from the original release's BF16 safetensors instead of the
 model file, whose UD GGUF stores it as IQ4_NL. `PATH` is the release's
@@ -239,12 +265,20 @@ identity includes it (`hc_mode=`), so states computed in one mode are never
 restored into another.
 
 Each model chooses its prefill chunk. `--prefill-chunk` limits prompt work
-between active decode rounds without changing a lone request's kernel policy.
-Prompt chunks and active decoders share device time, not turns: after a chunk
-that took at least 10 ms, decoders keep running until they have used as much
-time as the chunk (at most 1 s), so a long prompt prefills at about half speed
-while anything decodes. A different short prompt waiting for its priority turn
-ends the decoders' share early.
+between active decode rounds (default 512 tokens) without changing a lone
+request's kernel policy. After a chunk that took at least 10 ms, decoders
+keep running until they have used as much time as the chunk (at most 1 s).
+An ongoing reply and a long incoming prompt can each run at roughly half
+their solo speed during overlap. A different short prompt waiting for its
+priority turn ends the decoders' share early.
+
+The server log's `decode_tps` uses time spent decoding that request. Time
+spent prefilling another request is excluded. To diagnose pauses in a
+Chat Completions stream, request `stream_options.include_usage` and check
+`usage.gufo.mean_inter_token_ms` and `max_inter_token_ms`. These measure
+gaps at the server. Compare them with event arrival times at the client.
+The incoming request's `usage.gufo.active_decode_prefill_chunks` counts
+the chunks it processed alongside active decoders.
 
 Qwen image requests reuse decoded and resized RGB pixels using a fast lookup
 hash and exact encoded-byte comparison under the preprocessing version and
@@ -1554,10 +1588,13 @@ checks must run in a separate authorized window, not beside live production.
 - `max_tokens` or `max_completion_tokens`
 - `temperature`
 - `top_p`
-- `seed`: greedy output is reproducible, also under concurrency; seeded
-  sampling is reproducible for a request served alone, while under
-  concurrency with speculative decoding batch peers may change its sampled
-  output
+- `seed` controls sampling. Reproducing a solo run also requires matching
+  session state and cache history. Concurrent speculative decoding can
+  change sampled output. On Flash-Next EXL3, more than eight verification
+  rows in a single pass can change the order of arithmetic and a close
+  greedy choice. This can happen with MTP, fixed-width drafting or a mix
+  of sampled and greedy requests. Adaptive all-greedy DFlash2 batches
+  stay within the eight-row boundary.
 - `stop`: null, one string, or an array of up to four strings
 - `stream`
 - `stream_options.include_usage`

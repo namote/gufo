@@ -184,6 +184,8 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Build(
                                std::move(allocations), packed_bytes));
     model->target_owner_ = target.owner;
     model->tokenizer_ = target.tokenizer;
+    model->context_capacity_ =
+        model->weights_.ContextCapacity(target.extended_context);
     return model;
   } catch (const std::exception& ex) {
     for (void* ptr : allocations) {

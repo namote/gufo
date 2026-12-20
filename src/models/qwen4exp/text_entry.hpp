@@ -10,6 +10,12 @@ bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
 inline constexpr TextModelOption kOptions[]{
     models::qwen4exp::kHcModeOption,
+    {"--dflash-tap",
+     "Target feature used to train the DFlash-2 drafter, hc-mean (mean "
+     "of the residual streams) or next-input (next block input, default)",
+     "--dflash-tap expects hc-mean or next-input",
+     [](std::string_view v) { return v == "hc-mean" || v == "next-input"; },
+     "FEATURE"},
     {"--ngram-table",
      "Read Qwen4's PLE n-gram table from the original safetensors instead "
      "of the model file: model.safetensors.index.json, one of its shard "

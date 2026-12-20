@@ -84,6 +84,21 @@ struct QwenDFlashWeights {
   speculative::DFlashDecoderConfig config;
   QwenDFlashConfig dflash_config;
 
+  /// Only plain RoPE with a sliding window on every layer is supported.
+  /// Translating every Q/K position together preserves relative rotations.
+  /// A target with validated context extension may therefore advance the
+  /// window farther, provided the entire window and block fit natively.
+  [[nodiscard]] std::uint32_t ContextCapacity(
+      std::uint32_t extended_target_context) const noexcept {
+    const auto native = config.context_length;
+    const auto& d = dflash_config;
+    if (extended_target_context > native && d.block_size >= 2 &&
+        d.sliding_window >= d.block_size && d.sliding_window <= native &&
+        d.block_size <= native - d.sliding_window)
+      return extended_target_context;
+    return native;
+  }
+
   // Feature fusion encoder: compresses multi-layer target hidden states
   core::weights::TensorRef
       fc_projection;  // [n_target_layers * hidden_size, draft_hidden_size]

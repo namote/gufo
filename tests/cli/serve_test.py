@@ -96,6 +96,13 @@ def main():
               "kvarn-k6v6 or kvarn-k8v8")
     # Flash-Next HyperConnection mode: one spelling each, fp16 by default.
     assert "--hc-mode" in help_text
+    assert "--dflash-tap" in help_text
+    for feature in ("hc-mean", "next-input"):
+        check(["serve", "llm", "--dflash-tap", feature, "--speculative", "dflash2",
+               "--dflash-model", "draft.gguf", "--model", "missing.gguf"],
+              1, "Error loading model 'missing.gguf'")
+    check(["serve", "llm", "--dflash-tap", "unknown", "--model", "missing.gguf"],
+          2, "--dflash-tap expects hc-mean or next-input")
     for mode in ("fp16", "q8", "q8-calibrated"):
         check(["serve", "llm", "--hc-mode", mode, "--model", "missing.gguf"],
               1, "Error loading model 'missing.gguf'")

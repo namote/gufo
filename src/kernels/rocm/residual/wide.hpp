@@ -43,6 +43,12 @@ struct WideReadOutput {
   void* q8{};
 };
 
+/// Average packed F32 residuals [row][stream][width] into a strided
+/// column range of the output. Strides are in elements.
+void LaunchStreamMean(const float* residual, float* output, std::size_t rows,
+                      std::uint32_t streams, std::uint32_t width,
+                      std::size_t output_stride, hipStream_t stream);
+
 /// RMSNorm(sum_s read[s] * S_s) * weight for `rows` rows in one launch.
 /// `read` holds `streams` device floats. Requires WideReadShape, plus
 /// WideReadQ8 for `q8` and HalfFragmentWidth for fragment-major `half`;

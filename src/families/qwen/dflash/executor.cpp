@@ -199,8 +199,7 @@ QwenDFlashGpuExecutor::~QwenDFlashGpuExecutor() {
 std::unique_ptr<QwenDFlashGpuExecutor> QwenDFlashGpuExecutor::Create(
     std::shared_ptr<const QwenDFlashGpuModel> model, std::uint32_t max_context,
     std::string* error_msg, hipStream_t stream) {
-  if (model == nullptr || max_context == 0 ||
-      max_context > model->GetConfig().context_length) {
+  if (model == nullptr || !model->SupportsContext(max_context)) {
     if (error_msg != nullptr) {
       *error_msg = "DFlash GPU executor context is invalid";
     }
@@ -520,8 +519,7 @@ MemoryUsage QwenDFlashGpuExecutor::GetMemoryUsage() const noexcept {
 MemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
     const QwenDFlashGpuModel& model, std::uint32_t max_context,
     std::size_t max_batch_width, std::uint32_t draft_tokens) {
-  if (max_context == 0 || max_context > model.GetConfig().context_length ||
-      max_batch_width == 0)
+  if (!model.SupportsContext(max_context) || max_batch_width == 0)
     throw std::invalid_argument("DFlash memory estimate has invalid limits");
   const auto& config = model.GetConfig();
   const auto& draft = model.GetDFlashConfig();
@@ -556,11 +554,11 @@ MemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
   if (block > kDFlashMaxSharedBatch)
     usage.temporary_scratch_bytes +=
         block * config.intermediate_size * sizeof(hip_bfloat16);
+  // The coordinating session can be shorter than any of its peers.
   if (max_batch_width > 1 && config.head_dim <= 256)
     usage.temporary_scratch_bytes += BatchScratchBytes(
-        model, max_batch_width *
-                   std::min<std::size_t>(
-                       {block, max_context, std::size_t{draft_tokens} + 1}));
+        model,
+        max_batch_width * std::min(block, std::size_t{draft_tokens} + 1));
   return usage;
 }
 

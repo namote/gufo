@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "src/kernels/rocm/elementwise/transform.hpp"
 #include "src/kernels/rocm/norm/rows.hpp"
 #include "src/kernels/rocm/residual/wide_device.hpp"
 
@@ -61,6 +62,22 @@ void WithStreamType(StreamType type, std::uint32_t count, F&& f) {
 }
 
 }  // namespace
+
+void LaunchStreamMean(const float* residual, float* output, std::size_t rows,
+                      std::uint32_t streams, std::uint32_t width,
+                      std::size_t output_stride, hipStream_t stream) {
+  if (!streams || !width || output_stride < width)
+    throw std::invalid_argument("invalid residual mean shape");
+  elementwise::Transform(rows * width, stream, [=] __device__(std::size_t i) {
+    const auto row = i / width;
+    const auto column = i % width;
+    const auto* first = residual + row * streams * width + column;
+    float sum = 0;
+    for (std::uint32_t s = 0; s < streams; ++s)
+      sum += first[std::size_t{s} * width];
+    output[row * output_stride + column] = sum / static_cast<float>(streams);
+  });
+}
 
 void LaunchWideRead(const WideStreams& s, const float* read,
                     const float* weight, float eps, std::size_t rows,

@@ -1627,6 +1627,30 @@ static void CheckResidentExecutionPolicy() {
           !qwen::SupportsBorrowedDraftRows(std::nullopt,
                                            qwen::DraftRows::kOutput),
       "borrowed draft rows lost their role-specific compatibility");
+  std::uint16_t storage{};
+  gufo::quant::exl3::DeviceLinear view;
+  view.trellis = &storage;
+  view.k = 128;
+  view.n = 256;
+  gufo::core::weights::DeviceTensor head{
+      .data = &storage, .cols = view.k, .rows = view.n, .exl3 = &view};
+  const auto borrow = [&] {
+    return qwen::BorrowDraftTensor(head, qwen::DraftRows::kOutput);
+  };
+  const auto ref = borrow();
+  Require(
+      ref.exl3 == &view && ref.data == &storage &&
+          ref.num_elements == view.k * view.n &&
+          qwen::BorrowDraftTensor(head, qwen::DraftRows::kEmbedding).empty(),
+      "draft projection needs the full descriptor, lookup needs rows");
+  head.output_begin = 1;
+  Require(borrow().empty(), "draft cannot project an offset view");
+  head.output_begin = 0;
+  --head.rows;
+  Require(borrow().empty(), "draft cannot project a short view");
+  ++head.rows;
+  head.experts = 2;
+  Require(borrow().empty(), "draft cannot project an expert bank");
 }
 
 static void CheckActivationStorage() {

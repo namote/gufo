@@ -130,6 +130,8 @@ public:
                              .max_tokens = max_draft_tokens_};
       if (model_->HasMtp())
         provider.backend = "qfn-mtp-v1";
+      else if (model_->DFlashHcMean())
+        provider.backend = "dflash2-hc-mean-gfx1151-v1";
       else if (model_->HasDFlash())
         provider.backend = "dflash2-gfx1151-v1";
       draft = provider;
@@ -749,9 +751,6 @@ public:
     }
     std::string error;
     (void)QwenFlashNextSession::DecodeBatch(requests, &error);
-    const auto active_count = static_cast<std::size_t>(std::count_if(
-        results.begin(), results.end(),
-        [](const auto& result) { return !result.tokens.empty(); }));
     for (std::size_t i = 0; i < count; ++i) {
       if (!outcomes[i].completed) {
         steps[i].failure = std::make_exception_ptr(
@@ -762,9 +761,9 @@ public:
       decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
       auto& step = steps[i];
       FinishVerification(state, before[i], results[i], &step);
-      if (active_count > 1 && !results[i].tokens.empty()) {
+      if (results[i].physical_width > 1 && !results[i].tokens.empty()) {
         step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
-                               .physical_width = active_count};
+                               .physical_width = results[i].physical_width};
       }
     }
   }
@@ -1281,6 +1280,11 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
       spec.speculative_config.backend == TextSpeculativeBackend::kMtp;
   const bool dflash =
       spec.speculative_config.backend == TextSpeculativeBackend::kDFlash;
+  const auto tap = spec.model_options.find("dflash-tap");
+  if (tap != spec.model_options.end() && !dflash) {
+    SetError(error, "--dflash-tap requires --speculative dflash2");
+    return false;
+  }
   if (spec.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
       !mtp && !dflash) {
     SetError(error,
@@ -1326,6 +1330,8 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
               spec.speculative_config.backend == TextSpeculativeBackend::kDFlash
                   ? spec.speculative_config.draft_model_path
                   : std::string{},
+          .dflash_hc_mean =
+              tap != spec.model_options.end() && tap->second == "hc-mean",
           .width_mode = spec.speculative_config.width_mode,
           .max_draft_tokens = spec.speculative_config.max_draft_tokens,
           .vision_model_path = spec.vision_model_path,
@@ -1436,6 +1442,10 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   Logger::Info("loader",
                "event=hc_mode mode=" +
                    std::string(models::qwen4exp::HcModeName(model->hc_mode())));
+  if (model->HasDFlash())
+    Logger::Info("loader",
+                 std::string("event=dflash_tap feature=") +
+                     (model->DFlashHcMean() ? "hc-mean" : "next-input"));
   if (!ngram_table.empty())
     Logger::Info("loader", "event=ngram_table format=" +
                                std::string(model->NgramTableName()) +

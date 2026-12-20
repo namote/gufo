@@ -47,6 +47,7 @@ using DFlashTrace =
 class QwenDFlashGpuExecutor;
 
 struct QwenDFlashContextRequest {
+  enum class Source { kHost, kSharedDevice };
   QwenDFlashGpuExecutor* executor{nullptr};
   std::span<const float> features;
   std::uint32_t position{0};
@@ -118,6 +119,8 @@ struct DFlashTargetBinding {
   /// Keeps the target's device tensors alive while the drafter exists.
   std::shared_ptr<const void> owner;
   const tokenization::QwenTokenizer* tokenizer{nullptr};
+  /// Validated extended session capacity, zero for native positions only.
+  std::uint32_t extended_context{};
 };
 
 /// Immutable GPU-visible DFlash / DFlash-2 model weights and topology.
@@ -155,6 +158,9 @@ public:
   [[nodiscard]] bool SupportsProposal(std::uint32_t requested) const noexcept {
     return requested && requested < GetDFlashConfig().block_size;
   }
+  [[nodiscard]] bool SupportsContext(std::uint32_t requested) const noexcept {
+    return requested && requested <= context_capacity_;
+  }
   [[nodiscard]] std::uint32_t ProposalCapacity(std::uint32_t requested) const {
     if (!SupportsProposal(requested))
       throw std::invalid_argument(
@@ -187,6 +193,7 @@ private:
   speculative::QwenDFlashWeights weights_;
   std::vector<void*> allocations_;
   std::size_t packed_weight_bytes_{0};
+  std::uint32_t context_capacity_{};
 };
 
 class QwenDFlashGpuDraftBackend;
@@ -235,8 +242,12 @@ public:
 
   /// Projects committed features together and writes each private cache at
   /// its original absolute positions. Reuses the coordinator's scalar scratch.
+  /// Shared device features are ordered on one target stream. As with
+  /// InjectTargetContextDevice, a gap starts a new attended history.
   static void InjectTargetContextBatch(
-      std::span<const QwenDFlashContextRequest> requests);
+      std::span<const QwenDFlashContextRequest> requests,
+      QwenDFlashContextRequest::Source source =
+          QwenDFlashContextRequest::Source::kHost);
 
   /// Executes non-causal parallel block diffusion drafting.
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardBlock(

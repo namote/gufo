@@ -340,12 +340,41 @@ void CheckShapes() {
   Expect(refused, "Q8 read of a width without whole blocks");
 }
 
+void CheckStreamMean() {
+  constexpr std::size_t rows = 9;
+  for (unsigned streams : {3, 4})
+    for (unsigned width : {63, 2560}) {
+      const std::size_t stride = 5 * width;
+      std::vector<float> input(rows * streams * width);
+      std::vector<float> expected(rows * stride, -777.0F);
+      Device in(input.size() * sizeof(float)),
+          out(expected.size() * sizeof(float));
+      out.Put(expected.data(), expected.size() * sizeof(float));
+      for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<float>(static_cast<int>(i % 257) - 128);
+      for (std::size_t row = 0; row < rows; ++row)
+        for (unsigned col = 0; col < width; ++col) {
+          float sum = 0;
+          for (unsigned stream = 0; stream < streams; ++stream)
+            sum += input[(row * streams + stream) * width + col];
+          expected[row * stride + 2 * width + col] = sum / streams;
+        }
+      in.Put(input.data(), input.size() * sizeof(float));
+      r::LaunchStreamMean(in.As<float>(), out.As<float>() + 2 * width, rows,
+                          streams, width, stride, nullptr);
+      const auto actual = out.Get<float>(expected.size());
+      for (std::size_t i = 0; i < expected.size(); ++i)
+        if (!(std::abs(actual[i] - expected[i]) < 1e-5F))
+          throw std::runtime_error("stream mean or adjacent tap mismatch");
+    }
+}
 }  // namespace
 
 int main() {
   try {
     std::mt19937 rng(20261218);
     CheckShapes();
+    CheckStreamMean();
     for (std::size_t rows : {1, 8, 9, 33, 4096})
       for (std::size_t streams : {3, 4})
         for (std::size_t width : {3072, 1000})

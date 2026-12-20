@@ -111,10 +111,12 @@ std::size_t QwenDFlashGpuExecutor::BatchScratchBytes(
 }
 
 void QwenDFlashGpuExecutor::InjectTargetContextBatch(
-    std::span<const QwenDFlashContextRequest> requests) {
+    std::span<const QwenDFlashContextRequest> requests,
+    QwenDFlashContextRequest::Source source) {
   if (requests.empty() || requests.front().executor == nullptr)
     throw std::invalid_argument("DFlash2 context batch requires a coordinator");
   auto& coordinator = *requests.front().executor;
+  const bool device = source == QwenDFlashContextRequest::Source::kSharedDevice;
   const auto& config = coordinator.model_->GetConfig();
   const auto feature_width = coordinator.GetTargetFeaturesSize();
   std::vector<ContextRows> lanes;
@@ -124,7 +126,8 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     const auto& request = requests[index];
     const auto* executor = request.executor;
     if (executor == nullptr || executor->model_ != coordinator.model_ ||
-        request.position != executor->injected_context_len_ ||
+        (device ? executor->stream_ != coordinator.stream_ || request.trace
+                : request.position != executor->injected_context_len_) ||
         request.position > executor->max_context_ ||
         request.features.size() % feature_width != 0 ||
         request.features.size() / feature_width >
@@ -148,16 +151,22 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
       config.head_dim > 256) {
     for (std::size_t index = 0; index < requests.size(); ++index) {
       const auto& request = requests[index];
-      if (!request.executor->InjectTargetContext(
-              request.features, request.position, lanes[index].count,
-              request.trace))
+      const auto count = lanes[index].count;
+      const auto ok =
+          device
+              ? request.executor->InjectTargetContextDevice(
+                    request.features.data(), request.position, count)
+              : request.executor->InjectTargetContext(
+                    request.features, request.position, count, request.trace);
+      if (!ok)
         throw std::runtime_error("DFlash2 context injection failed");
     }
     return;
   }
   const auto stream = coordinator.stream_;
-  for (const auto& request : requests)
-    HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
+  if (!device)
+    for (const auto& request : requests)
+      HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
   BatchCompletion completion{stream};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     if (lanes[index].count == 0)
@@ -165,13 +174,20 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     HIP_CHECK(hipMemcpyAsync(
         coordinator.d_target_features_ + lanes[index].first * feature_width,
         requests[index].features.data(), requests[index].features.size_bytes(),
-        hipMemcpyHostToDevice, stream));
+        device ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice, stream));
   }
   coordinator.ProjectTargetContext(coordinator.d_target_features_, rows, lanes);
-  HIP_CHECK(hipStreamSynchronize(stream));
+  if (!device)
+    HIP_CHECK(hipStreamSynchronize(stream));
   completion.completed = true;
-  for (std::size_t index = 0; index < requests.size(); ++index)
-    requests[index].executor->injected_context_len_ += lanes[index].count;
+  for (const auto& lane : lanes) {
+    if (!lane.count)
+      continue;
+    auto& executor = lane.executor;
+    if (lane.position != executor.injected_context_len_)
+      executor.history_floor_ = lane.position;
+    executor.injected_context_len_ = lane.position + lane.count;
+  }
 }
 
 struct QwenDFlashGpuExecutor::ProposalPass {
@@ -478,8 +494,10 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const auto proposal_rows = rows - requests.size();
   const auto capacity = std::bit_ceil(rows);
   const auto stream = coordinator.stream_;
-  if (requests.size() > 1)
-    for (const auto& request : requests)
+  // Context injection and this block are already ordered on a shared
+  // target stream. Private streams still need a dependency before use.
+  for (const auto& request : requests)
+    if (request.executor->stream_ != stream)
       HIP_CHECK(hipStreamSynchronize(request.executor->stream_));
   std::vector<std::uint32_t> tokens(rows, draft.mask_token_id);
   const bool sampled = std::ranges::any_of(

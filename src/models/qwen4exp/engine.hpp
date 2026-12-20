@@ -76,6 +76,8 @@ struct ModelOptions {
   /// --dflash-model PATH`): its Q8_0 GGUF or Hugging Face checkpoint
   /// (directory or model.safetensors). Exclusive with mtp_model_path.
   std::string dflash_model_path;
+  /// The feature the draft was trained to read at each target layer.
+  bool dflash_hc_mean{false};
   /// DFlash-2 block length policy (`--draft-policy`).
   core::speculative::WidthMode width_mode =
       core::speculative::WidthMode::kAdaptive;
@@ -233,6 +235,9 @@ public:
   /// A DFlash-2 drafter is loaded (ModelOptions::dflash_model_path):
   /// speculative sessions draft with it.
   [[nodiscard]] bool HasDFlash() const noexcept { return dflash_ != nullptr; }
+  [[nodiscard]] bool DFlashHcMean() const noexcept {
+    return HasDFlash() && options_.dflash_hc_mean;
+  }
   /// The loaded profiles now, in load (file name) order.
   [[nodiscard]] AbliterationProfileSet AbliterationProfiles() const;
   /// The loaded profiles now, as a request snapshots them: a later
@@ -460,13 +465,14 @@ public:
     bool stop{false};
     std::vector<sampling::TokenLogprobs> logprobs;
     std::optional<sampling::TokenLogprobs> terminal_logprobs;
+    std::size_t physical_width{1};  ///< Sessions in this target pass.
   };
   /// Greedy decoding verifies deterministic drafts. Sampled decoding draws
-  /// compact MTP proposals and uses target/draft rejection with a residual
+  /// compact proposals and uses target/draft rejection with a residual
   /// correction. Prompt lookup appends copied tokens to the chain as
   /// point-mass proposals. History contains only committed tokens; stochastic
   /// RNG consumption includes proposal and verification draws. A
-  /// one-token budget or a model without MTP uses ordinary decoding.
+  /// one-token budget or a session without a drafter uses ordinary decoding.
   /// Benchmarks may continue past EOS by setting stop_at_eos to false.
   /// A greedy step prices its drafts as one of `occupancy` decoding requests,
   /// as DecodeBatch does for an unplanned cohort of that width. `residents`
@@ -730,6 +736,8 @@ private:
   template<class Request>
   static bool RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg);
+  static void DecodeGroup(std::span<DecodeRequest> group,
+                          std::string* error_msg, std::uint32_t residents);
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg, std::uint32_t residents);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
@@ -770,7 +778,8 @@ private:
   /// drafter: its cache executor (on the target's stream) and block policy.
   std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash_;
   std::optional<speculative::BlockAcceptance> dflash_length_;
-  /// Index of tokens_ for prompt lookup (single-session MTP drafts).
+  core::speculative::WidthPolicy::Backoff split_backoff_;
+  /// Index of tokens_ for request-local prompt lookup.
   speculative::PromptLookup<> lookup_;
   /// Verification rows (anchor included) the next copy-only cycle of a
   /// session decoding alone may use; 0 before the first. Two whole copies

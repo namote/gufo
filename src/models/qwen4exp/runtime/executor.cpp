@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <iterator>
 
 #include "src/core/hip/kvarn_checkpoint.hpp"
 #include "src/kernels/rocm/gemm/prefill_fp16.hpp"
 #include "src/kernels/rocm/moe/exl3_projection.hpp"
 #include "src/kernels/rocm/moe/half.hpp"
+#include "src/kernels/rocm/residual/wide.hpp"
 #include "src/models/qwen4exp/kernels/rocm/code_objects.hpp"
 #include "src/models/qwen4exp/kvarn_plane.hpp"
 #include "src/models/qwen4exp/runtime/executor_internal.hpp"
@@ -960,11 +962,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   }
   e->context_capacity_ = std::max(c.context_length, options.max_context);
   if (!options.dflash_layers.empty()) {
-    if (options.dflash_rows == 0 ||
-        !std::is_sorted(options.dflash_layers.begin(),
-                        options.dflash_layers.end()) ||
-        options.dflash_layers.back() + 1 >= c.num_layers) {
-      // A tap is read as the next layer's block input.
+    if (options.dflash_rows == 0 || !c.num_layers ||
+        std::ranges::adjacent_find(options.dflash_layers,
+                                   std::greater_equal<>{}) !=
+            options.dflash_layers.end() ||
+        options.dflash_layers.back() >= c.num_layers - 1) {
+      // The final layer can skip rows and has no following block input.
       AssignError(error_msg, "invalid DFlash-2 tap layers");
       return nullptr;
     }
@@ -1431,30 +1434,31 @@ hip::KvBlockGeometry Executor::KvGeometry(core::SessionMode mode,
 
 std::optional<std::uint32_t> Executor::DFlashTapSlot(
     std::uint32_t il) const noexcept {
-  // Tap layer L's output enters the drafter as layer L + 1 reads it.
   const auto& layers = options_.dflash_layers;
-  if (il == 0)
-    return std::nullopt;
-  const auto it = std::lower_bound(layers.begin(), layers.end(), il - 1);
-  if (it == layers.end() || *it != il - 1)
+  const auto it = std::lower_bound(layers.begin(), layers.end(), il);
+  if (it == layers.end() || *it != il)
     return std::nullopt;
   return static_cast<std::uint32_t>(it - layers.begin());
 }
 
-void Executor::CaptureDFlashTaps(std::uint32_t il, const float* mixed,
+void Executor::CaptureDFlashTaps(std::uint32_t il, const float* input,
                                  std::uint32_t first,
                                  std::uint32_t rows) const {
   const auto slot = DFlashTapSlot(il);
   if (!slot || rows == 0)
     return;
   const std::uint32_t hidden = config().hidden_size;
-  // One launch: tap row r's slot takes mixed row first + r. Both buffers
-  // exist and rows <= dflash_rows, so the launch has valid operands.
-  (void)hip::moe::CopyRows2D(
-      mixed + std::size_t{first} * hidden, hidden,
-      dflash_taps_ + std::size_t{*slot} * hidden,
-      static_cast<std::uint32_t>(options_.dflash_layers.size()) * hidden, rows,
-      hidden, stream_);
+  auto* out = dflash_taps_ + std::size_t{*slot} * hidden;
+  const auto stride =
+      static_cast<std::uint32_t>(options_.dflash_layers.size()) * hidden;
+  if (options_.dflash_hc_mean) {
+    hip::residual::LaunchStreamMean(
+        input + std::size_t{first} * config().HcDim(), out, rows,
+        config().hc_count, hidden, stride, stream_);
+  } else {
+    (void)hip::moe::CopyRows2D(input + std::size_t{first} * hidden, hidden, out,
+                               stride, rows, hidden, stream_);
+  }
 }
 
 namespace {
