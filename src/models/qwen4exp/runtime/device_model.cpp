@@ -444,12 +444,18 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
       *error_msg = message;
     return false;
   };
-  if (output_.empty() || output_.rows == 0 ||
-      (output_.has_rows() && output_bytes_ % output_.rows != 0))
+  const bool full = prefix_rows == output_.rows;
+  if (full && !specials.empty())
+    return fail("a full draft head cannot have extra rows");
+  // Only a table needs row-addressable source weights. For a full copy
+  // the encoder's own shape rule decides whether packing is supported.
+  if (!full && (output_.empty() || output_.rows == 0 ||
+                (output_.has_rows() && output_bytes_ % output_.rows != 0)))
     return fail("draft vocabulary needs a row-addressable output head");
-  if (prefix_rows == 0 || prefix_rows >= config_.GenerationVocabSize())
+  if (prefix_rows == 0 ||
+      (!full && prefix_rows >= config_.GenerationVocabSize()))
     return fail("draft vocabulary prefix must leave rows out");
-  if (prefix_rows % output_.RowAlignment() != 0)
+  if (!full && prefix_rows % output_.RowAlignment() != 0)
     return fail("draft prefix must cover complete Hadamard segments");
   for (const auto id : specials) {
     if (id < static_cast<std::int32_t>(prefix_rows) ||
@@ -501,14 +507,15 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
       draft_output_.type = encoder->resident;
       draft_output_.exl3 = nullptr;
       draft_output_.device_exl3 = nullptr;
-      BuildDraftSketch();
+      if (!full)
+        BuildDraftSketch();
     } else {
       (void)hipFree(copy);
       // The "qwen38_flash_next:" prefix is the package's old name, kept so
       // the user-visible log line stays byte-identical.
       std::fprintf(stderr,
                    "qwen38_flash_next: packed draft head copy skipped (%s); "
-                   "drafts read the head prefix in place\n",
+                   "drafts read the head in place\n",
                    failure.c_str());
     }
   }

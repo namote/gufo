@@ -128,9 +128,11 @@ public:
     if (use_mtp_) {
       DraftIdentity provider{.fingerprint = draft_fingerprint,
                              .max_tokens = max_draft_tokens_};
+      // Full-v2 stores the same target and MTP state whether the
+      // optional draft projection survives memory admission or not.
       if (model_->HasMtp())
         provider.backend =
-            model_->HasMtpDraftSubset() ? "qfn-mtp-v1" : "qfn-mtp-full-v1";
+            model_->HasMtpDraftSubset() ? "qfn-mtp-v1" : "qfn-mtp-full-v2";
       else if (model_->DFlashHcMean())
         provider.backend = "dflash2-hc-mean-gfx1151-v1";
       else if (model_->HasDFlash())
@@ -310,7 +312,7 @@ public:
   }
 
   std::size_t ReleaseOptionalDeviceMemory() override {
-    // Drafts then read the EXL3 head prefix in place.
+    // Drafts then read the original head in place.
     const auto freed = model_->ReleaseDraftHeadCopy();
     if (freed)
       Logger::Info("loader", "event=draft_head_copy_released bytes=" +
@@ -1457,7 +1459,8 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
                  std::string("event=mtp_vocab mode=") +
                      (model->HasMtpDraftSubset() ? "adaptive" : "full") +
                      " generation_tokens=" +
-                     std::to_string(model->config().GenerationVocabSize()));
+                     std::to_string(model->config().GenerationVocabSize()) +
+                     (model->HasFullDraftCopy() ? " full_copy=q4_k" : ""));
   if (model->HasDFlash())
     Logger::Info("loader",
                  std::string("event=dflash_tap feature=") +

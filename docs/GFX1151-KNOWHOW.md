@@ -30,6 +30,342 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Flash-Next c03 full MTP projection and greedy verification (2026-12-21)
+
+**Scope.** The control is the installed 7a97f66f9 (ELF 4e40c75e), c03
+EXL3 on gfx1151, ROCm 10.1 Release, balanced power, Q8 HC calibration,
+512K static YaRN ×2, K8V8, original BF16 n-gram table, eight sessions
+sharing 25 GiB. MTP scores the full vocabulary, adaptive depth up to
+seven, typical acceptance off. One local server at a time passed host
+preflight, with identical model mounts, isolated fresh caches and warm-up.
+Decode rates use total tokens over total active decode time. Concurrent
+wall rates include input, queuing and streaming. The acceptance budget
+before timing was a C1 win, at most 3% pooled secondary loss, investigation
+of phase changes over 5% and 10 ms, zero greedy drift from AR and no
+answer, isolation or vocabulary loss.
+
+**Reproduction.** Reconstructed a Korean reporting workflow locally with
+a system prompt, 56 tool schemas, simulated tool replies, a prior HTML
+file and the same chat turns. The original wire payload was unavailable.
+Prompt sizes of 19,519, 20,027 and 25,089 matched the first three stages.
+The original Dec 3 binary's observed requests for form creation, editing
+and a later turn produced 2,561 / 4,685 / 3,162 tokens at 55.0 / 62.6 /
+43.1 tok/s. Their fresh inputs were 70 / 1,441 / 129 tokens. The replay
+had different tool history and cache boundaries. Nothing executed the
+generated calls. Only request and response digests and counters were
+needed for the report comparison.
+
+**Historical control.** Verified the Dec 3 ELF 105bf1dd against its
+launch record. Matched 7a97f66f9 to its 256K native context, default
+n-grams and adaptive MTP vocabulary, including the same seven-token
+limit. Identical request bodies used greedy xhigh and a separate seeded
+temperature-1 edit (top-k 20, top-p 0.95, seed 42). Fixed output budgets
+measure prefixes. Different output hashes prevent attributing the full
+difference to compute speed.
+
+| Request | Output | Dec 3 | 7a97f66f9 matched | Dec 3 / matched reasoning tokens |
+|---|---:|---:|---:|---:|
+| Greeting | 80 | 42.21 | 45.07 | 29 / 30 |
+| Create form | 1,024 | 56.96 | 53.65 | 147 / 368 |
+| Edit | 1,536 | 54.61 | 45.23 | 339 / 949 |
+| Create and edit | 2,560 | 55.53 | 48.26 | 486 / 1,317 |
+| Sampled edit | 5,120 | 46.39 | 45.15 | 548 / 242 |
+| Export | 384 | 42.03 | 49.68 | 380 / 205 |
+
+The Dec 3 launcher at `8cac84bd5` pins this ELF and shows a default
+of six. The 52 retained runs of that binary, including the replay
+configuration, passed seven. Its MTP controller already selected a
+depth and waited 16 ordinary tokens after a zero-depth decision.
+Creation and editing verified 1,007 neural proposals in 260 rounds
+and 1,418 in 413 (3.87 and 3.43 per round). A limit of seven did
+not imply that every round proposed seven.
+
+The greedy edit used 17 → 129 ordinary tokens (output less accepted
+proposals and draft rounds). Neural acceptance was 1,049/1,418 →
+839/1,311. The nearest 50-token progress samples around the reasoning
+count split the old reply into 350 at 40.9 and 1,186 at 60.6, and the
+matched reply into 952 at 38.5 and 584 at 63.2. These are approximate
+phase boundaries. With reasoning disabled the 1,024-token edit gave
+57.33 → 57.07, on different outputs. For matched bodies, outputs and
+proposal counts, a 128-token copy gave 105.03 → 110.19, a 384-token
+numeric sequence 102.07 → 105.69 and a 512-token HTML copy 116.24 →
+122.57. The last used 438 lookup proposals, the numeric sequence only
+eight. A second copy request stopped after 28 matching tokens at 47.36 →
+51.89 and was too short to establish a rate. The slower 256K case is
+sensitive to what the model generates.
+
+**Change.** Bind a full draft copy with the model's existing EXL3/Q8_0
+encoder and the shared Q4_K row projection, one launch in place of the
+original projection. This needs no new kernel or extra launch. The
+physical 248,320 × 2,560 head needs 357,580,800 bytes at 144 bytes per
+256 values, plus 4,096 bytes of tail padding. At 240 GB/s its read floor
+is 1.49 ms. The selection limit remains 248,077, with no sketch, table
+or ID remapping. The target, correction and n-gram table keep their
+original precision. Unsupported heads and memory admission can use the
+original projection. Both full paths share the full-v2 continuation
+identity. The adaptive prefix retains its own identity.
+
+**Cost probe.** The private probe uses the same full sampled head,
+4,224-row prefill capacity, shallow synthetic history, two warm-ups and
+the median-total run of three. Each phase synchronizes. C counts streams,
+D proposals per stream. Times in ms per batch include catch-up and the
+entire target verifier. HTTP rates appear separately below.
+
+| C | Original D0/1/3/7 | Packed D0/1/3/7 | D7 projection, original → packed | D7 whole draft, original → packed | D7 target, original → packed |
+|---:|---|---|---|---|---|
+| 1 | 29.45 / 38.02 / 53.10 / 78.69 | 29.54 / 36.88 / 49.66 / 69.79 | 20.44 → 11.98 | 25.56 → 17.16 | 53.13 → 52.63 |
+| 2 | 37.18 / 49.12 / 69.25 / 115.49 | 37.22 / 47.86 / 65.73 / 105.51 | 20.99 → 12.46 | 27.54 → 18.99 | 87.95 → 86.53 |
+| 4 | 45.65 / 61.92 / 99.76 / 165.65 | 45.70 / 60.86 / 97.25 / 154.33 | 22.12 → 14.30 | 30.96 → 23.02 | 134.69 → 131.31 |
+| 8 | 58.01 / 92.52 / 151.11 / 262.56 | 58.03 / 92.03 / 148.12 / 255.19 | 24.48 → 20.58 | 36.56 → 32.50 | 226.01 → 222.69 |
+
+Seven serial heads account for 80% of original C1 drafting time.
+The new single head takes 1.71 ms. The original and new number of
+accepted proposals needed per lane to beat D0 at D7 is 1.67 → 1.36
+at C1 and 3.53 → 3.40 at C8. At C8 target verification dominates.
+
+**Seven is a ceiling.** Earlier same-host controls on 7a97f66f9 used
+the same deployment settings. C1 greedy Korean fiction, 512 tokens,
+gave AR 33.29, adaptive 38.44, fixed seven 25.21. Python, 128 tokens,
+gave 33.67 / 52.02 / 47.94. Sampled fiction, 256 tokens, gave 33.16 /
+32.17 / 24.02. Sampled reasoning gave adaptive 47.17 and fixed 60.32.
+The incomplete fixed-width trial also had greedy mismatches. At C2/C4/C8
+its fiction wall rates were 32.47 / 41.33 / 48.45, against AR 47.91 /
+70.26 / 94.42. At C2/C4, sampled fiction gave 32.49 / 41.34 against
+48.08 / 69.97 and Python 68.66 / 82.53 against 49.79 / 73.17.
+Retain adaptive lengths and ordinary-token backoff.
+
+**Paired single-stream replay.** All greedy requests matched AR in
+answer text, reasoning, tool arguments, token counts and finish reason.
+These were fixed lengths, including partial tool arguments. Columns
+follow run order. Control A and B are the installed binary. Packed
+isolates the head change, Split adds the first tile plan and Final
+uses the revised plan. The AR run supplies a correctness reference.
+
+| Request | Tokens | Control A | Packed | Split | Control B | Final | Final gain | AR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Greeting | 80 | 47.73 | 55.15 | 53.67 | 49.58 | 53.32 | +9.6% | 32.25 |
+| Form | 1,024 | 61.19 | 66.64 | 66.65 | 61.14 | 66.59 | +8.9% | 31.85 |
+| Edit | 1,536 | 58.14 | 62.52 | 62.56 | 58.14 | 62.54 | +7.6% | 31.94 |
+| Export | 384 | 46.04 | 48.88 | 48.91 | 46.06 | 48.87 | +6.1% | 32.61 |
+| Form and edit | 2,560 | 59.32 | 64.10 | 64.13 | 59.30 | 64.10 | +8.1% | 31.90 |
+| All four | 3,024 | 56.87 | 61.41 | 61.39 | 56.93 | 61.34 | +7.8% | 32.00 |
+
+Final gains use the pooled production controls. In column order up to
+Final, time to first token in seconds was
+15.459 / 15.532 / 15.649 / 15.471 / 15.706 for the cold greeting,
+0.687 / 0.690 / 0.690 / 0.689 / 0.690 for creation,
+4.402 / 4.404 / 4.427 / 4.449 / 4.362 for editing,
+2.131 / 2.136 / 2.092 / 2.094 / 2.093 for export.
+Warm inputs reused 19,512 tokens for creation, 20,020 for the edit
+and 25,084 for export. The cold greeting had 19,519 prompt tokens.
+The AR column uses the same 512K target with MTP off.
+
+For creation plus editing, the controls took 43.155 and 43.169 seconds
+of active decode time. Packed, Split and Final took 39.937, 39.918 and
+39.938. Including input processing, the two controls delivered 53.06
+and 52.99 tok/s and Final 56.89 tok/s. Creation had 75 and editing 390
+reasoning tokens in every greedy 512K run. Edit ran at 42.2 → 44.2 tok/s
+up to the progress sample nearest that boundary, then 67.3 → 73.4.
+Acceptance including copies was 56.3% → 57.4% early and 78.6% → 79.1%
+later. Neural acceptances across both jobs were 1,769 of 2,450 →
+1,772 of 2,443. Both used 32 ordinary tokens. This isolates a cheaper
+draft step at very similar acceptance.
+
+**Sampling.** Before changing multi-request verification, the isolated
+packed projection (source patch ea75cff0a4, ELF 00f17338) and the
+production binary ran a longer edit with seed 42 at temperature 1. Both
+hit 5,120 tokens and decoded at 45.47 → 49.22. The sample changed,
+including 1,204 → 585 reasoning tokens. An unseeded run of both stages
+used the same temperature and top-k/p with 8,192 and 12,288 budgets.
+
+| Completed call | Control tokens | Packed tokens | Control tok/s | Packed tok/s | First 500 tok/s, control → packed |
+|---|---:|---:|---:|---:|---:|
+| Form | 4,111 | 3,303 | 58.38 | 60.17 | 46.0 → 55.2 |
+| Edit | 7,013 | 6,095 | 57.43 | 58.49 | 36.0 → 40.8 |
+| Both | 11,124 | 9,398 | 57.78 | 59.07 | — |
+
+All four completed with a parseable write call containing Korean HTML,
+a closing tag, CSS and print rules. The control edit accepted 43.9% in
+the first 500 tokens and 72.6% thereafter. That reproduces 30–40 tok/s
+on loopback at C1. No causal estimate uses these differing texts. The
+two seeded early prefixes with incomplete tool arguments ended by length
+and are timing probes only.
+
+**Short and long controls.** Single-request decode tok/s. Prior control
+used the same installed build and the same request bodies in the earlier
+full-vocabulary window. Control A followed the four-turn replay. Keep the
+two histories separate. The 32,770-token prompt took 26.148 / 26.414 s
+to first token on Split / Final. Reusing 32,760 tokens took 284 / 281 ms.
+Final wall rates were 7.58 cold and 33.84 warm. All greedy outputs
+matched their solo AR references, including the replayed prefix.
+
+| Case | AR | Prior control | Control A | Packed | Split | Final |
+|---|---:|---:|---:|---:|---:|---:|
+| Story, 512 | 33.29 | 38.44 | 38.49 | 38.71 | 38.78 | 38.75 |
+| Python, 128 | 33.67 | 52.02 | 54.34 | 58.82 | 57.71 | 56.83 |
+| Sampled story, 256 | 33.16 | 32.17 | 32.98 | 33.19 | 33.27 | 33.12 |
+| Korean prose, 128 | 33.01 | 44.24 | 44.52 | 46.78 | 46.97 | 46.41 |
+| Sampled reasoning, 192 | — | 47.17 | 47.08 | 49.90 | 50.17 | 49.35 |
+| 32K cold, 256 | 32.59 | 33.00 | — | — | 34.82 | 35.20 |
+| 32K replay, 128 | 32.80 | 33.03 | — | — | 36.64 | 36.63 |
+
+The standard Release bench used the same harness, c03, BF16 table, full
+MTP, K8V8, native RoPE and six-token budget as the earlier control.
+Three repeats of pp2048 and tg128 at depths 0 and 2,048 gave the same
+greedy output digests at each depth.
+
+| Depth | Control PP | Final PP | Change | Control TG | Final TG | Change |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1,434.29 ± 1.69 | 1,430.29 ± 1.46 | −0.28% | 57.56 ± 0.34 | 61.03 ± 0.33 | +6.0% |
+| 2,048 | 1,395.23 ± 1.22 | 1,390.40 ± 0.86 | −0.35% | 60.32 ± 0.04 | 62.84 ± 0.07 | +4.2% |
+
+Full server loads used 97,789 → 98,182 MiB on the device (+393 MiB)
+and kept the 25 GiB shared pool. The final isolated host reported
+20,404 MiB available on load. Admission limits stayed in place.
+
+**Concurrent correctness.** A wide target pass can use different matrix
+reductions. Only 17/42 streams on production matched solo greedy AR in
+the 96-token story and sort controls at C1/2/4/6/8. Packing just the
+projection gave 20/42. A correct accept/reject step still depends on the
+arithmetic of the target that it sees.
+
+The first tile-limited build (Split, patch a1e4aff51f, ELF 85b99a09)
+extended the existing adaptive greedy DFlash-2 plan to MTP. It scored
+42/42, and computed all 16 integer arrays correctly. It failed coverage.
+Eight requests with high acceptance kept running in groups of four.
+Throughput fell 22.2% on C6 code and 16.2% on C8 code, with a pooled
+3.02% loss. Reject always splitting a crowded cohort after a success.
+
+The final adaptive greedy plan counts each anchor against the shared
+decode tile. On the eight-row tile, C2 has space for up to three
+proposals per lane and C4 for one. At C5–7, assign spare rows to the
+eligible sessions that have waited the most passes. Reset waits with
+the request and after restoring history. At C8, even two fully accepted
+C4/D1 passes cost 121.72 ms for 16 tokens against 116.06 ms for two
+C8/D0 passes. Keep the initial split probe and space out further probes
+even on success. Lower occupancy immediately opens up draft space.
+
+Mixed groups with greedy peers and fixed-width calls retain their
+original proposal budgets and occupancy. Split oversized verification
+passes at actual chain boundaries after proposing. Rebase readbacks
+and taps before each pass. Splitting by maximum budget alone would
+separate two lanes with budgets 8 and 3 even when both actual chains
+fit together. Fully sampled groups keep the original plan.
+
+Concurrent wall tok/s below includes prefill and streaming, with each
+aggregate computed from total tokens divided by total elapsed time.
+The correctness column counts entire responses matching solo AR.
+
+| Workload | C | Control | Packed | Split | Final | Final gain | Greedy matches in order |
+|---|---:|---:|---:|---:|---:|---:|---|
+| story | 1 | 33.99 | 31.49 | 32.66 | 32.69 | -3.8% | 1/1 → 1/1 → 1/1 → 1/1 |
+| story | 2 | 52.17 | 56.69 | 57.80 | 57.88 | +10.9% | 2/2 → 2/2 → 2/2 → 2/2 |
+| story | 4 | 75.31 | 80.23 | 79.88 | 81.61 | +8.4% | 1/4 → 4/4 → 4/4 → 4/4 |
+| story | 6 | 87.19 | 85.47 | 82.61 | 87.37 | +0.2% | 2/6 → 2/6 → 6/6 → 6/6 |
+| story | 8 | 95.67 | 95.09 | 92.75 | 94.46 | -1.3% | 1/8 → 2/8 → 8/8 → 8/8 |
+| code | 1 | 49.27 | 51.72 | 57.88 | 57.93 | +17.6% | 1/1 → 1/1 → 1/1 → 1/1 |
+| code | 2 | 80.01 | 83.23 | 87.12 | 88.27 | +10.3% | 2/2 → 2/2 → 2/2 → 2/2 |
+| code | 4 | 107.03 | 103.79 | 103.92 | 103.75 | -3.1% | 4/4 → 2/4 → 4/4 → 4/4 |
+| code | 6 | 116.08 | 111.15 | 90.34 | 99.86 | -14.0% | 3/6 → 2/6 → 6/6 → 6/6 |
+| code | 8 | 121.73 | 119.77 | 101.99 | 99.92 | -17.9% | 0/8 → 2/8 → 8/8 → 8/8 |
+| sampled | 1 | 29.89 | 29.82 | 30.46 | 30.50 | +2.0% | — |
+| sampled | 2 | 51.34 | 51.47 | 51.55 | 51.58 | +0.5% | — |
+| sampled | 4 | 69.94 | 69.80 | 69.58 | 69.82 | -0.2% | — |
+| sampled | 6 | 80.70 | 80.52 | 80.63 | 80.53 | -0.2% | — |
+| sampled | 8 | 86.61 | 86.58 | 86.59 | 86.56 | -0.1% | — |
+| All |  | 81.85 | 81.76 | 79.38 | 80.57 | -1.6% | 17/42 → 20/42 → 42/42 → 42/42 |
+
+The revised assignment recovered C6 story from 82.61 to 87.37 and C6
+code from 90.34 to 99.86. Pooled story went 76.84 → 78.50, code
+104.96 → 96.06, sampled 70.87 → 71.00. Identical short code requests
+lost throughput at C6/8. Production ran wider chains and matched only
+3/6 and 0/8 at these widths. At C8 the final verifier spends most
+passes on anchors, with 65/68 accepted proposals for 768 tokens against
+457/567 on the control. The prior C8 AR rate was 100.96 tok/s. At C6
+there were only two spare rows, with 148/162 accepted against 374/458.
+The more predictable the code, the larger the cost of giving up those
+extra proposals. Sampled wall rates at C4–8 stayed within 0.2%.
+
+**Flagged histories.** A fresh pair ran the flagged short cases in
+the same order on each build. Mix alternated story and code within
+one cohort. Each row reports 96 tokens per client, with no prompt reuse.
+
+| Case | C | Control wall | Final wall | Change | Greedy matches |
+|---|---:|---:|---:|---:|---|
+| code | 1 | 49.92 | 52.75 | +5.7% | 1/1 → 1/1 |
+| story | 2 | 51.91 | 56.44 | +8.7% | 2/2 → 2/2 |
+| code | 2 | 69.25 | 69.18 | -0.1% | 1/2 → 2/2 |
+| story | 4 | 75.52 | 81.26 | +7.6% | 1/4 → 4/4 |
+| code | 6 | 107.96 | 100.14 | -7.2% | 1/6 → 6/6 |
+| code | 8 | 118.44 | 99.97 | -15.6% | 4/8 → 8/8 |
+| mix | 6 | 82.41 | 90.28 | +9.5% | 0/6 → 6/6 |
+| mix | 8 | 94.85 | 92.69 | -2.3% | 0/8 → 8/8 |
+
+All 37 outputs matched AR on Final, 10 on the control. Aggregate wall
+throughput for these cases was 87.95 → 87.01 (−1.1%). At C2, code
+changed direction across the two runs, so its magnitude is uncertain.
+At C6/8, code lost 7–18% in both windows. The mixed groups gave +9.5%
+and −2.3%. These results distinguish the cost of repeated code under
+full load from the single-stream report gain.
+
+**Fixed seven on the new head.** A separate 512K load used
+`--draft-policy fixed` with the same ceiling of seven. Greedy output
+remained identical. Greeting, form and edit decoded at 47.23, 59.53
+and 51.93 tok/s. Form plus edit gave 54.72 vs 64.10 adaptive, 49.30
+vs 56.89 including input. Relative to adaptive, moving from 687 to 624
+rounds and from 32 ordinary tokens to zero raised proposals from 2,527
+to 4,362. Only 95 more were accepted (1,841 → 1,936 including lookup),
+so active decode grew from 39.94 to 46.78 s. The 512-token Korean story
+also fell from 38.75 to 28.02, below AR 33.29. Keep adaptive scheduling.
+At C2/4 the same 96-token code test delivered 51.94 / 55.91 wall
+tok/s and story 27.92 / 29.84. All 12 streams matched AR.
+
+**Validation.** Pinned ROCm 10.1 Release patch aedf5276c2 over 7a97f66f9,
+ELF ea113df8. Seven CPU checks passed. GPU top-k ordering, ties, padding
+guards and graph replay passed for the physical and logical vocabulary.
+English and Korean probes examined the seven pre-verification steps and
+their candidates. Greedy AR, seeded snapshot replay and restoring a
+materialized prefix after releasing the optional head passed. Shrinking
+groups, reversed mixed order, a fresh request on a reused slot and two
+eligible lanes with five ordinary neighbors matched 234 greedy tokens
+on c03 and 220 on Qwen4 35B-A3B. The c03 adaptive-prefix batch suite
+passed failure isolation, pool exhaustion, lookup, logits, sampler state
+and rollback checks. DFlash-2 passed on c03 with the HC-mean tap and on
+Qwen4 with a LoRA. The HTTP integer-array suite passed 8/8 solo and
+8/8 at eight active lanes. All eight reached width eight, with 63
+proposals across the cohort.
+
+**Live checks.** The production model was ready in 50.2 s, with the
+packed projection resident and 20,395 MiB host memory available on load.
+The model list advertised parallel tools and reasoning. Two mock tool
+calls and a separate arithmetic reasoning request passed. Four Korean
+tokens above the old prefix produced the exact expected phrase with
+two accepted neural proposals and no lookup.
+
+A separate 61-token Korean HTML prompt generated 256 greedy tokens
+with reasoning off. All 18 requests matched in answer and draft counts
+(196/215, 60 rounds). L is loopback, P is direct from the gateway host
+and G is through the gateway. HTTP clocks ran on the caller. The first
+cycle had no cache reuse and gave 70.72 / 70.11 / 68.96 wall tok/s
+in L / P / G order. The next two G calls reused 52 tokens while L and P
+reused none. Their respective rates were 72.06 / 70.67 / 74.21 and
+75.62 / 75.10 / 75.65. Keep these partially cached runs out of the paired result.
+
+With all three paths reusing 52 tokens, the three rotated runs per
+path had median wall rates of 77.02 / 76.60 / 75.71 tok/s and
+median first token latencies of 94 / 122 / 137 ms. Median time beyond
+server duration was 0.6 / 20.0 / 60.0 ms. This checks a short
+stream. Long client tool histories and postprocessing can add other costs.
+
+**Decision.** Adopt the full draft projection and tile-limited greedy
+plan on c03. With identical greedy output, the primary form and edit
+improved 8.1% in active decode and 7.3% including input. The secondary
+wall-rate loss was 1.56% against the 3% budget. Accept the isolated
+C6/8 code losses to restore greedy correctness. The earlier higher
+rates produced different answers. No threshold changed. Keep 512K,
+YaRN ×2, BF16 n-grams, full MTP coverage, adaptive depth up to seven,
+eight slots and the existing pool.
+
 ## Flash-Next c03 Korean generation and full-vocabulary MTP (2026-12-21)
 
 **What the client saw.** Production `a8fb8c625` used DFlash2 Q8, static

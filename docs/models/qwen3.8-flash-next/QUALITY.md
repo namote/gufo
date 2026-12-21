@@ -1,5 +1,14 @@
 # Qwen3.8 Flash-Next quality
 
+## Full-vocabulary MTP and greedy verification, December 21, 2026
+
+All 3,024 greedy report-workflow tokens matched the AR reference, as did
+42/42 short concurrent outputs (17/42 on the control). The integer-array
+check passed 16/16 with the requested physical widths. Full-head probes
+checked the logical vocabulary before verification, followed by seeded
+replay and a cross-load restore without the optional draft copy.
+[Measurement details](../../GFX1151-KNOWHOW.md#flash-next-c03-full-mtp-projection-and-greedy-verification-2026-12-21).
+
 ## Packed GDN, December 13, 2026
 
 Packed FP16 now checks output, deferred state and partial and full replay

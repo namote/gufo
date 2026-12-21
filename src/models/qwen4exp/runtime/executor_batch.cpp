@@ -1040,7 +1040,7 @@ struct Executor::MtpHeadPass {
       // A sampled row scores its prefix from the 4-bit copy, as it would
       // alone, so seeded output does not depend on batch occupancy.
       if (Q4kDraftRow(items[i]) &&
-          !e.DraftPrefixQ4K(
+          !e.ProjectDraftCopy(
               base.mixed + std::size_t{slot[i]} * e.config().hidden_size,
               logits_of(i), error))
         return false;
@@ -1066,11 +1066,11 @@ struct Executor::MtpHeadPass {
     float* staged = e.batch_logits_ + kBatchSessions * vocab -
                     std::size_t{subset_rows} * prefix;
     // A Q8_0 head's rows read its copy in one launch (each row's logits
-    // are its isolated e.DraftPrefixQ4K's: a batch member matches its
+    // are its isolated e.ProjectDraftCopy's: a batch member matches its
     // isolated session), else the head's own prefix rows. Five to eight
     // rows run as two 4-token planes of the copy.
     if (!(e.model_->has_draft_copy()
-              ? e.DraftPrefixQ4K(base.mixed, staged, error, subset_rows)
+              ? e.ProjectDraftCopy(base.mixed, staged, error, subset_rows)
               : e.DenseBatch(prefix_head, base.mixed, staged, subset_rows,
                              error, head_input)) ||
         !Check(
@@ -1103,6 +1103,8 @@ struct Executor::MtpHeadPass {
   bool full() {
     if (!active)
       return true;
+    if (e.model_->has_full_draft_copy())
+      return e.ProjectDraftCopy(base.mixed, e.batch_logits_, error, n);
     return e.DenseBatch(full_head, base.mixed, e.batch_logits_, n, error,
                         head_input);
   }
@@ -1443,6 +1445,7 @@ Executor::MtpHeadLayout Executor::LayOutMtpHeads(
             ? a++
             : b++;
   if (diagnostics_active_ && model_->output().has_descriptor() &&
+      !model_->has_full_draft_copy() &&
       (layout.mixed || layout.subset_rows == 0))
     cycle_diagnostics_.head_segments += (vocab + 127) / 128;
   return layout;

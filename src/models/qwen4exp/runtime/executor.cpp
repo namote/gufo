@@ -1713,7 +1713,7 @@ std::unique_ptr<Session> Executor::CreateSession(
         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
                      error_msg, &s->allocated_bytes_);
     s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
-    if (!model_->draft_output().empty()) {
+    if (model_->has_draft_table()) {
       s->mtp_.draft_rows = Alloc<std::uint8_t>(
           a,
           std::size_t{kMtpDraftExtraRows} * model_->output_row_bytes() + 4096,
@@ -1898,7 +1898,7 @@ std::size_t Executor::SessionBytes(
          // The MTP predictor's state (CreateSession: mtp_enabled_ only).
          (mode == core::SessionMode::kSpeculative && has_mtp()
               ? index + hidden_rows * c.HcDim() * sizeof(float) +
-                    (model_->draft_output().empty()
+                    (!model_->has_draft_table()
                          ? 0
                          : std::size_t{kMtpDraftExtraRows} *
                                    (model_->output_row_bytes() +

@@ -208,12 +208,19 @@ For Flash-Next and Qwen4 35B-A3B, `--speculative mtp --mtp-model PATH
 The default `adaptive` mode can use a 98,304-row prefix, special tokens
 and a table of tokens seen in the request. It returns to the full head when
 the request introduces unfamiliar tokens in quick succession. Full mode
-skips the prefix copy, sketch and per-session table. The target verifies
-against the full vocabulary in either mode. Prompt lookup and the draft
-policy retain their settings. An adaptive policy can choose a different
-draft length to account for the head cost. Check `event=mtp_vocab` at startup for
-the bound mode and generation vocabulary size. The two modes use separate
-continuation cache identities.
+skips the sketch and per-session table. On supported EXL3 and Q8_0 heads
+it can pack a Q4_K copy of all rows for draft scoring (341 MiB on c03).
+Selection excludes padding. The target still verifies with its original
+weights and full vocabulary. The two modes use separate continuation
+cache identities.
+
+Check `event=mtp_vocab` at startup for the mode and generation vocabulary
+size. `full_copy=q4_k` means the copy was built. If memory admission later
+logs `event=draft_head_copy_released`, drafts use the original head and
+keep full coverage. Prompt lookup and the draft length policy remain
+independent of the vocabulary setting. With adaptive greedy decoding,
+concurrent proposals share the target's decode tile. The server can
+shorten chains or split passes as more requests become active.
 
 `--speculative dflash2 --dflash-model PATH` loads a matching DFlash2 GGUF
 or safetensors drafter. For the

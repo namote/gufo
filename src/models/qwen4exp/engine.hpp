@@ -233,6 +233,7 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  [[nodiscard]] bool HasFullDraftCopy() const noexcept;
   [[nodiscard]] bool HasMtpDraftSubset() const noexcept {
     return draft_subset_;
   }
@@ -743,7 +744,8 @@ private:
   static void DecodeGroup(std::span<DecodeRequest> group,
                           std::string* error_msg, std::uint32_t residents);
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
-                              std::string* error_msg, std::uint32_t residents);
+                              std::string* error_msg, std::uint32_t residents,
+                              bool one_draft = false);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
                                 std::string* error_msg);
   struct PendingDecode;
@@ -765,8 +767,9 @@ private:
   /// attends past.
   bool InjectDFlash(std::uint32_t position, std::uint32_t pass_row,
                     std::uint32_t rows, std::string* error_msg);
-  /// The drafter's cache no longer matches tokens_ (reset, restore).
-  void ForgetDFlash() noexcept;
+  /// Invalidate the draft table, diffusion cache and split probe history
+  /// whenever reset or restore replaces the committed token history.
+  void ForgetDraftContext() noexcept;
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
@@ -783,6 +786,7 @@ private:
   std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash_;
   std::optional<speculative::BlockAcceptance> dflash_length_;
   core::speculative::WidthPolicy::Backoff split_backoff_;
+  std::uint32_t spare_wait_{};  ///< eligible passes waiting for a spare row
   /// Index of tokens_ for request-local prompt lookup.
   speculative::PromptLookup<> lookup_;
   /// Verification rows (anchor included) the next copy-only cycle of a
@@ -806,8 +810,6 @@ private:
   MtpDraftVocab draft_vocab_;
   bool draft_vocab_stale_{false};
   std::vector<std::int32_t> draft_added_;
-  /// After the token history is replaced: the table restarts from it.
-  void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.
   bool SyncDraftVocab(std::string* error_msg);
   [[nodiscard]] bool MtpEnabled() const noexcept;

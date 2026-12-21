@@ -9,8 +9,8 @@
 
 namespace gufo::models::qwen4exp {
 
-/// Full proposals use the existing target projection on every neural
-/// draft step. Only adaptive proposals can bind a prefix and a rare table.
+/// Full proposals score every generation ID on every neural draft step.
+/// Only adaptive proposals can bind a prefix and a rare table.
 enum class MtpVocabMode { kAdaptive, kFull };
 
 /// Output rows the MTP draft head scores. Each draft token projects through

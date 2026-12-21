@@ -85,11 +85,15 @@ public:
   /// for the draft tables and the Q4_K draft copy; without one, output() is
   /// this same tensor. Empty for any other head format.
   const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }
-  /// The leading output() rows the MTP draft head scores (see
-  /// draft_vocab.hpp): a Q4_K copy of an EXL3 or Q8_0 head
-  /// (has_draft_copy()), else those rows in place; empty when the draft
-  /// projects the full vocabulary.
+  /// A prefix with per-session extras, or a packed copy of the entire
+  /// physical head. Only the prefix needs a table and ID remapping.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
+  bool has_draft_table() const noexcept {
+    return draft_output_.rows && draft_output_.rows < output_.rows;
+  }
+  bool has_full_draft_copy() const noexcept {
+    return has_draft_copy() && draft_output_.rows == output_.rows;
+  }
   /// Whether draft_output() is the Q4_K copy (SetDraftVocab).
   [[nodiscard]] bool has_draft_copy() const noexcept {
     return draft_copy_bytes_ != 0;
@@ -112,7 +116,8 @@ public:
   std::size_t output_row_bytes() const noexcept {
     return output_.rows == 0 ? 0 : output_bytes_ / output_.rows;
   }
-  /// Drafts score output() rows [0, prefix_rows) plus a per-session table
+  /// Passing output().rows packs a full draft head without a table or sketch.
+  /// Otherwise drafts score rows [0, prefix_rows) plus a per-session table
   /// that starts with `specials`. The prefix rows of an EXL3 or Q8_0 head
   /// are converted to a GGML Q4_K copy once, here (draft_output() then has
   /// type kQ4_K and no EXL3 descriptor), with its two-bit sketch beside it;

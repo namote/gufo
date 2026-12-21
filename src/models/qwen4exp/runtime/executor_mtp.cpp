@@ -117,7 +117,7 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
         AssignError(error_msg, "compact draft head sketch failed");
         return false;
       }
-    } else if (!DraftPrefixQ4K(x, logits, error_msg)) {
+    } else if (!ProjectDraftCopy(x, logits, error_msg)) {
       return false;
     }
   }
@@ -147,14 +147,14 @@ bool Executor::DraftLogitsBase(const Session& session, const float* x,
   return true;
 }
 
-bool Executor::DraftPrefixQ4K(const float* x, float* logits,
-                              std::string* error_msg,
-                              std::uint32_t rows) const {
-  const auto& prefix = model_->draft_output();
-  if (!gufo::hip::ggml::ProjectRows(prefix.type, prefix.data, x, logits, rows,
-                                    prefix.rows, prefix.cols, prefix.cols,
-                                    prefix.rows, stream_)) {
-    AssignError(error_msg, "compact draft head projection failed");
+bool Executor::ProjectDraftCopy(const float* x, float* logits,
+                                std::string* error_msg,
+                                std::uint32_t rows) const {
+  const auto& copy = model_->draft_output();
+  if (!gufo::hip::ggml::ProjectRows(copy.type, copy.data, x, logits, rows,
+                                    copy.rows, copy.cols, copy.cols, copy.rows,
+                                    stream_)) {
+    AssignError(error_msg, "packed draft head projection failed");
     return false;
   }
   return true;
@@ -167,7 +167,9 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
   const std::uint32_t prefix = model_->draft_output().rows;
   const std::uint32_t rows = draft != nullptr ? prefix + kMtpDraftExtraRows
                                               : config().GenerationVocabSize();
-  if (diagnostics_active_ && draft == nullptr && format_.descriptor_workspace)
+  const bool packed = model_->has_full_draft_copy();
+  if (diagnostics_active_ && draft == nullptr && !packed &&
+      format_.descriptor_workspace)
     cycle_diagnostics_.head_segments += (model_->output().rows + 127) / 128;
   HcMixed mixed;
   if (!HcMix(head, res, s_.mixed, nullptr, 1, error_msg, false, false, {},
@@ -177,8 +179,10 @@ bool Executor::MtpHead(const Session& session, const DeviceMixer& head,
             // sampled ones; sketched greedy drafts through its sketch.
             ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg, !token,
                           sketch && token, mixed)
-            : Dense({stream_, exl3_, nullptr, mixed}, model_->output(),
-                    s_.mixed, s_.logits, 1, error_msg) &&
+            : (packed
+                   ? ProjectDraftCopy(s_.mixed, s_.logits, error_msg)
+                   : Dense({stream_, exl3_, nullptr, mixed}, model_->output(),
+                           s_.mixed, s_.logits, 1, error_msg)) &&
                   HeadLora(session, s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }

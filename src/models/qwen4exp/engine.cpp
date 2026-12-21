@@ -300,8 +300,13 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->device_) {
     return nullptr;
   }
-  if (m->mtp_weights_ &&
-      BindMtpDraftSubset(options.mtp_vocab, c.GenerationVocabSize())) {
+  if (m->mtp_weights_ && options.mtp_vocab == MtpVocabMode::kFull) {
+    // Pack complete physical rows for the existing projection operator.
+    // Candidate selection still stops at the logical generation vocabulary.
+    if (!m->device_->SetDraftVocab(m->device_->output().rows, {}, error_msg))
+      return nullptr;
+  } else if (m->mtp_weights_ &&
+             BindMtpDraftSubset(options.mtp_vocab, c.GenerationVocabSize())) {
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = kMtpDraftVocab; id < c.GenerationVocabSize(); ++id)
       if (m->tokenizer_->IsSpecialToken(id))
@@ -603,6 +608,10 @@ bool Model::HasMtp() const noexcept {
   return device_->has_mtp();
 }
 
+bool Model::HasFullDraftCopy() const noexcept {
+  return device_->has_full_draft_copy();
+}
+
 bool Model::LoadDFlash(const std::string& path, std::string* error_msg) {
   // The drafter embeds its block and scores its proposals through the
   // target's own device tensors. Its shared kernels read these formats.
@@ -854,6 +863,7 @@ void Session::ResetDraftPolicy() {
   if (dflash_length_)
     dflash_length_->Reset();
   split_backoff_ = {};
+  spare_wait_ = 0;
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
@@ -891,8 +901,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   valid_ = false;
   session_->Reset(reuse_mtp);
   tokens_.clear();
-  ForgetDraftVocab();
-  ForgetDFlash();
+  ForgetDraftContext();
   lookup_.Clear();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -1305,9 +1314,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
     return false;
   }
   tokens_ = std::move(tokens);
-  ForgetDraftVocab();
-  // Snapshots carry no drafter cache: it restarts from the next pass's rows.
-  ForgetDFlash();
+  ForgetDraftContext();
   lookup_.Restore(header.lookup);
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
@@ -2693,11 +2700,14 @@ bool Session::PublishDecode(const DecodeRequest& request,
       });
 }
 
-void Session::ForgetDFlash() noexcept {
+void Session::ForgetDraftContext() noexcept {
+  draft_vocab_stale_ = true;
+  split_backoff_ = {};
+  spare_wait_ = 0;
+  // Snapshots carry no diffusion cache. Re-seed it on the next target pass.
   if (dflash_) {
     dflash_->Reset();
     dflash_length_->Reset();
-    split_backoff_ = {};
   }
 }
 
@@ -3384,55 +3394,92 @@ private:
 void Session::DecodeGroup(std::span<DecodeRequest> group,
                           std::string* error_msg, std::uint32_t residents) {
   const auto& model = *group.front().session->model_;
-  const bool plan_blocks =
-      group.size() > 1 && model.HasDFlash() &&
-      model.options_.width_mode == core::speculative::WidthMode::kAdaptive &&
-      std::ranges::none_of(group, [](const auto& r) {
+  constexpr std::size_t tile = rocm::kDecodeRows;
+  static_assert(rocm::kBatchSessions <= tile);
+  const auto drafts = [](const auto& r) {
+    return r.session->MtpEnabled() || r.session->dflash_;
+  };
+  if (group.size() == 1 ||
+      model.options_.width_mode == core::speculative::WidthMode::kFixed ||
+      model.executor_->max_speculative() > tile ||
+      std::ranges::any_of(group, [](const auto& r) {
         return r.sampler->config().uses_random_sampling();
-      });
-  if (!plan_blocks) {
+      })) {
+    (void)DecodeBatchImpl(group, error_msg, residents);
+    return;
+  }
+  const auto drafters =
+      static_cast<std::size_t>(std::ranges::count_if(group, drafts));
+  if (!drafters) {
     (void)DecodeBatchImpl(group, error_msg, residents);
     return;
   }
   // Greedy verification keeps the arithmetic of a single decode tile.
   // Budget the entire chain before proposal so copies fit the same tile.
   // A sampled block keeps its request-local width and draws.
-  constexpr std::size_t tile = rocm::kDecodeRows;
-  const auto blocks = static_cast<std::size_t>(std::ranges::count_if(
-      group, [](const auto& r) { return bool(r.session->dflash_); }));
-  const bool crowded = group.size() + blocks > tile;
+  const auto spare = tile - group.size();
+  const bool crowded = drafters > spare;
+  if (crowded && spare && model.HasMtp()) {
+    // Grant the few spare rows to the longest-waiting eligible lanes.
+    // Only committed passes advance this request-local count. The order
+    // of arrivals, ordinary lanes and acceptance do not starve a peer.
+    std::array<std::uint32_t, rocm::kBatchSessions> wait{};
+    for (std::size_t i = 0; i < group.size(); ++i) {
+      auto& r = group[i];
+      const auto& s = *r.session;
+      if (s.MtpEnabled() && r.max_tokens > 1 &&
+          s.ContextSize() - s.Position() > 1)
+        wait[i] = s.spare_wait_ + 1;
+      r.max_tokens = 1;
+    }
+    for (std::size_t i = 0; i < spare; ++i) {
+      auto next = std::ranges::max_element(wait);
+      if (!*next)
+        break;
+      group[next - wait.begin()].max_tokens = 2;
+      *next = 0;
+    }
+    (void)DecodeBatchImpl(group, error_msg, residents, true);
+    for (std::size_t i = 0; i < group.size(); ++i)
+      if (group[i].outcome->completed)
+        group[i].session->spare_wait_ = wait[i];
+    return;
+  }
   // At high occupancy even one proposal per lane needs another weight
   // read. Probe in balanced groups. A rejected probe defers the extra pass
   // while all anchors fit together. Only committed trials affect backoff.
   const bool split =
-      crowded && blocks && std::ranges::all_of(group, [](const auto& r) {
+      crowded && std::ranges::all_of(group, [&](const auto& r) {
         const auto& s = *r.session;
-        if (!s.dflash_)
+        if (!drafts(r))
           return true;
         return !s.split_backoff_.skip && r.max_tokens > 1 &&
                s.ContextSize() - s.Position() > 1 &&
-               s.dflash_->GetInjectedContextLength() == s.Position();
+               (!s.dflash_ ||
+                s.dflash_->GetInjectedContextLength() == s.Position());
       });
-  const auto budget =
-      split ? 2U
-            : (!crowded && blocks ? 1 + (tile - group.size()) / blocks : 1U);
+  const auto budget = split ? 2U : 1 + spare / drafters;
   for (auto& r : group)
     r.max_tokens = std::min<std::size_t>(r.max_tokens, budget);
   const auto lanes = split ? tile / 2 : tile;
   for (auto rest = group; !rest.empty();) {
     const auto passes = (rest.size() + lanes - 1) / lanes;
     const auto count = (rest.size() + passes - 1) / passes;
-    if (!DecodeBatchImpl(rest.first(count), error_msg, residents))
+    if (!DecodeBatchImpl(rest.first(count), error_msg, residents, split))
       break;
     rest = rest.subspan(count);
   }
   if (crowded) {
     for (const auto& r : group) {
-      if (!r.session->dflash_ || !r.outcome->completed || r.result->stop)
+      if (!drafts(r) || !r.outcome->completed || r.result->stop)
         continue;
       auto& pause = r.session->split_backoff_;
+      // At full occupancy even perfect one-token MTP probes only fill
+      // two tiles with two passes. Amortize the extra draft work while
+      // continuing to probe as the group changes.
       if (split)
-        pause.Observe(r.result->tokens.size() == 1, tile);
+        pause.Observe(r.session->MtpEnabled() || r.result->tokens.size() == 1,
+                      tile);
       else
         (void)pause.Ready();
     }
@@ -3440,7 +3487,8 @@ void Session::DecodeGroup(std::span<DecodeRequest> group,
 }
 
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
-                              std::string* error_msg, std::uint32_t residents) {
+                              std::string* error_msg, std::uint32_t residents,
+                              bool one_draft) {
   auto& exec = *requests.front().session->model_->executor_;
   if (requests.size() == 1 || exec.max_speculative() > rocm::kDecodeRows) {
     // Long proposals use the per-session verifier and its full rollback
@@ -3463,11 +3511,17 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     batch_context = std::max(batch_context, r.session->Position());
   auto& model = *requests.front().session->model_;
   auto& cycle_costs = *model.cycle_costs_;
-  if (std::ranges::all_of(
-          requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
-      std::ranges::none_of(requests, [](const auto& request) {
-        return request.sampler->config().uses_random_sampling();
-      })) {
+  const auto sampled = [](const auto& r) {
+    return r.sampler->config().uses_random_sampling();
+  };
+  // A one-row anchor budget contributes no draft, and must not suppress
+  // a peer's allocated row through the joint minimum budget.
+  if (one_draft && model.HasMtp()) {
+    batch_drafts = 1U;
+  } else if (std::ranges::all_of(
+                 requests,
+                 [](const auto& r) { return r.session->MtpEnabled(); }) &&
+             std::ranges::none_of(requests, sampled)) {
     std::array<MtpBatchController::Row, rocm::kBatchSessions> rows{};
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
@@ -3490,12 +3544,18 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   MtpDraftProvider<DecodeRequest, PendingDecode, ProposalWork> provider{
       proposals, error_msg,    static_cast<std::uint32_t>(requests.size()),
       residents, batch_drafts, requests};
-  const auto verify = [&](std::span<PendingDecode> pending,
-                          const auto& layout) {
+  const auto verify_pass = [&](std::size_t first,
+                               std::span<PendingDecode> pending,
+                               const auto& layout) {
+    const auto pass = requests.subspan(first, pending.size());
+    const auto offset = [&](std::size_t i) {
+      return static_cast<std::uint32_t>(layout.First(first + i) -
+                                        layout.First(first));
+    };
     std::vector<rocm::Executor::LaneRequest> items;
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      const auto& r = requests[i];
-      if (layout.Count(i) != 0) {
+    for (std::size_t i = 0; i < pass.size(); ++i) {
+      const auto& r = pass[i];
+      if (layout.Count(first + i) != 0) {
         items.push_back({.session = r.session->session_.get(),
                          .tokens = pending[i].chain,
                          .targets = {},
@@ -3510,14 +3570,13 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     // alone (ResolveDecode).
     std::vector<rocm::BatchReadback> reads;
     std::vector<std::size_t> readers;
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      const auto& r = requests[i];
-      if (layout.Count(i) == 0 || pending[i].chain.empty() ||
+    for (std::size_t i = 0; i < pass.size(); ++i) {
+      const auto& r = pass[i];
+      if (layout.Count(first + i) == 0 || pending[i].chain.empty() ||
           !r.outcome->error.empty() || r.session->session_->Cancelled())
         continue;
       try {
-        reads.push_back(r.session->PrepareResolve(
-            r, pending[i], static_cast<std::uint32_t>(layout.First(i))));
+        reads.push_back(r.session->PrepareResolve(r, pending[i], offset(i)));
         readers.push_back(i);
       } catch (const std::exception& e) {
         r.outcome->error = e.what();
@@ -3534,18 +3593,18 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         std::span(read_errors));
     for (std::size_t j = 0; j < reads.size(); ++j)
       if (!read_errors[j].empty())
-        requests[readers[j]].outcome->error = std::move(read_errors[j]);
-    std::vector<std::size_t> keeps(requests.size());
+        pass[readers[j]].outcome->error = std::move(read_errors[j]);
+    std::vector<std::size_t> keeps(pass.size());
     auto failure = [&](std::size_t i, std::exception_ptr err) {
       try {
         std::rethrow_exception(err);
       } catch (const std::exception& e) {
-        requests[i].outcome->error = e.what();
+        pass[i].outcome->error = e.what();
       }
     };
     using Loop = core::speculative::VerificationLoop;
     const auto retain = [&](std::size_t i, std::size_t count) {
-      const auto& r = requests[i];
+      const auto& r = pass[i];
       const auto& p = pending[i];
       return (!p.device_logits ||
               exec.SelectBatchLogits(p.tap_row, p.chain.size(), nullptr,
@@ -3555,14 +3614,14 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     Loop::CommitBatch(
         keeps,
         [&](auto visit) {
-          for (std::size_t i = 0; i < requests.size(); ++i)
+          for (std::size_t i = 0; i < pass.size(); ++i)
             visit(i);
         },
         [&](std::size_t i) -> std::size_t {
           auto& p = pending[i];
-          const auto& r = requests[i];
+          const auto& r = pass[i];
           auto& session = *r.session;
-          const auto row_offset = static_cast<std::uint32_t>(layout.First(i));
+          const auto row_offset = offset(i);
           pending[i].tap_row = row_offset;
           if (!r.outcome->error.empty())
             return 0;
@@ -3593,8 +3652,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           std::array<hip::QwenDFlashContextRequest, rocm::kBatchSessions>
               contexts;
           std::size_t used = 0;
-          for (std::size_t i = 0; i < requests.size(); ++i) {
-            auto* draft = requests[i].session->dflash_.get();
+          for (std::size_t i = 0; i < pass.size(); ++i) {
+            auto* draft = pass[i].session->dflash_.get();
             if (!draft || !counts[i])
               continue;
             const auto& p = pending[i];
@@ -3602,8 +3661,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
             if (exec.DFlashTapFirstRow() ||
                 p.tap_row + counts[i] > exec.DFlashTapRows()) {
               keeps[i] = 0;
-              requests[i].outcome->error =
-                  "DFlash-2 batch is missing target rows";
+              pass[i].outcome->error = "DFlash-2 batch is missing target rows";
               continue;
             }
             contexts[used++] = {
@@ -3622,15 +3680,15 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           } catch (...) {
             // Retained AR peers have no draft cache and can still publish.
             const auto error = std::current_exception();
-            for (std::size_t i = 0; i < requests.size(); ++i)
-              if (counts[i] && requests[i].session->dflash_) {
+            for (std::size_t i = 0; i < pass.size(); ++i)
+              if (counts[i] && pass[i].session->dflash_) {
                 keeps[i] = 0;
                 failure(i, error);
               }
           }
         },
         [&](std::size_t i, std::size_t keep) {
-          const auto& r = requests[i];
+          const auto& r = pass[i];
           r.outcome->completed =
               r.session->PublishDecode(r, pending[i], keep, &r.outcome->error);
           if (r.outcome->completed)
@@ -3638,27 +3696,47 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         },
         failure);
     std::array<MtpCycleLane, rocm::kBatchSessions> lanes{};
-    for (std::size_t i = 0; i < requests.size(); ++i) {
+    for (std::size_t i = 0; i < pass.size(); ++i) {
       const auto& p = pending[i];
-      const auto& session = *requests[i].session;
-      lanes[i] = {
-          .completed = layout.Count(i) != 0 && requests[i].outcome->completed,
-          .mtp = session.MtpEnabled() && !session.dflash_length_,
-          .lookup = p.lookup,
-          .drafts = p.speculative && !p.chain.empty()
-                        ? static_cast<std::uint32_t>(p.chain.size() - 1)
-                        : 0U,
-          .kind = p.pricing.kind};
+      const auto& session = *pass[i].session;
+      lanes[i] = {.completed = layout.Count(first + i) != 0 &&
+                               pass[i].outcome->completed,
+                  .mtp = session.MtpEnabled() && !session.dflash_length_,
+                  .lookup = p.lookup,
+                  .drafts = p.speculative && !p.chain.empty()
+                                ? static_cast<std::uint32_t>(p.chain.size() - 1)
+                                : 0U,
+                  .kind = p.pricing.kind};
     }
     if (const auto sample =
-            MtpCycleMeasures(std::span(lanes).first(requests.size()),
-                             batch_drafts, residents > requests.size())) {
-      cycle_costs.Observe(requests.size(), batch_context, sample->drafts,
+            MtpCycleMeasures(std::span(lanes).first(pass.size()), batch_drafts,
+                             residents > pass.size())) {
+      cycle_costs.Observe(pass.size(), batch_context, sample->drafts,
                           std::chrono::duration<float, std::milli>(
                               std::chrono::steady_clock::now() - cycle_start)
                               .count(),
                           sample->kind);
       measured_cycle = true;
+    }
+    return true;
+  };
+  const auto verify = [&](std::span<PendingDecode> pending,
+                          const auto& layout) {
+    // A mixed or fixed-width group must keep the proposals it made at
+    // the original occupancy. Split only the actual target rows, and
+    // finish each pass before the next reuses its logits and tap buffer.
+    constexpr auto tile = rocm::kDecodeRows;
+    if (layout.Total() <= tile || std::ranges::all_of(requests, sampled))
+      return verify_pass(0, pending, layout);
+    for (std::size_t first = 0; first < pending.size();) {
+      // Each short chain fits one tile. Longer chains use DecodeStep.
+      auto end = first + 1;
+      while (end < pending.size() &&
+             layout.First(end + 1) - layout.First(first) <= tile)
+        ++end;
+      if (!verify_pass(first, pending.subspan(first, end - first), layout))
+        return false;
+      first = end;
     }
     return true;
   };

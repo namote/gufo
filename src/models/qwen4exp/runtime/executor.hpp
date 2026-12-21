@@ -1696,7 +1696,7 @@ private:
                 std::span<const MoeSumRun> sum_runs = {});
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
-    return requested && !model_->draft_output().empty() &&
+    return requested && model_->has_draft_table() &&
            session.mtp_.draft_rows != nullptr;
   }
   /// The session's draft table as a weight of kMtpDraftExtraRows rows.
@@ -1718,11 +1718,11 @@ private:
                        std::string* error_msg, bool q4k_prefix,
                        bool sketch = false, ConvertedRows input = {});
   decltype(&Executor::DraftLogitsBase<false>) draft_head_launch_{};
-  /// Logits of the Q4_K draft head prefix copy (DeviceModel::draft_output())
-  /// for `rows` input rows `x`, [rows][prefix]. Each
+  /// Logits of the Q4_K draft copy (DeviceModel::draft_output())
+  /// for `rows` input rows `x`, [rows][physical projection rows]. Each
   /// row's logits are the same at any `rows`.
-  bool DraftPrefixQ4K(const float* x, float* logits, std::string* error_msg,
-                      std::uint32_t rows = 1) const;
+  bool ProjectDraftCopy(const float* x, float* logits, std::string* error_msg,
+                        std::uint32_t rows = 1) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs. `sketch`: see DraftLogits.

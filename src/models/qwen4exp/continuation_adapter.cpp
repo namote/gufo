@@ -503,8 +503,7 @@ void ContinuationAdapter::PrepareRestore(
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
   state.session->lookup_.Clear();
   state.session->tokens_.resize(target);
-  state.session->ForgetDraftVocab();
-  state.session->ForgetDFlash();
+  state.session->ForgetDraftContext();
   state.session->logits_.resize(model_->VocabSize());
 }
 

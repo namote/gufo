@@ -1,5 +1,15 @@
 # Qwen3.8 Flash-Next experiments
 
+## Full-vocabulary MTP and greedy verification, December 21, 2026
+
+Reuse the Q4_K proposal encoder for the complete EXL3 head. The seven
+serial projections at C1 took 11.98 ms against 20.44 ms. Keep adaptive
+widths. Fit greedy verification into one decode tile, give spare rows to
+eligible requests waiting longest, and space out extra passes at full
+occupancy. Splitting every successful C8 probe kept the maximum width at
+four and missed the aggregate performance budget.
+[Measurement details](../../GFX1151-KNOWHOW.md#flash-next-c03-full-mtp-projection-and-greedy-verification-2026-12-21).
+
 ## Packed GDN, December 13, 2026
 
 Expose empty serial checkpoint and chain inputs to the device compiler

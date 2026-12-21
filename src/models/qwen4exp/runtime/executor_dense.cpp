@@ -771,9 +771,9 @@ void Executor::PrepareDensePlans(const DeviceTensor* packed_kv) {
     layer(model_->mtp());
   mixer(model_->hc_head());
   bind(model_->output(), model_->output(), !model_->output_q6k().empty());
-  draft_table_basis_ = model_->output();
-  draft_table_basis_.rows = kMtpDraftExtraRows;
-  if (model_->has_mtp()) {
+  if (model_->has_draft_table()) {
+    draft_table_basis_ = model_->output();
+    draft_table_basis_.rows = kMtpDraftExtraRows;
     bind(draft_table_basis_, draft_table_basis_);
     // The Q4_K draft copy has its own operator. If it is released, Dense
     // consumes this prefix as a view of the original head.

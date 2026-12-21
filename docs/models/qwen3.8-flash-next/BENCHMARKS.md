@@ -1,5 +1,14 @@
 # Qwen3.8 Flash-Next benchmarks
 
+## Full-vocabulary MTP and greedy verification, December 21, 2026
+
+On c03 at 512K, replaying a single Korean HTML form and edit at equal
+output raised decode from 59.31 to 64.10 tok/s (+8.1%). Including input
+processing, throughput rose from 53.02 to 56.89 tok/s. Across 15 short
+C1/2/4/6/8 cases the pooled wall rate fell 1.6%, with the largest loss
+on eight simultaneous copies of a code task (−17.9%).
+[Measurement details](../../GFX1151-KNOWHOW.md#flash-next-c03-full-mtp-projection-and-greedy-verification-2026-12-21).
+
 ## Packed GDN, December 13, 2026
 
 C4 EXL3 AR reached 67.54 tok/s vs 66.78 before and 66.77 installed.

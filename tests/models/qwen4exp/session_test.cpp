@@ -214,6 +214,10 @@ struct ExecutorTestAccess {
   static std::size_t DraftHeadCopyBytes(const Model& model) {
     return model.device_->DraftHeadCopyBytes();
   }
+  static bool HasDraftExtras(const Model& model) {
+    return model.device_->has_draft_table() ||
+           model.device_->draft_sketch().codes != nullptr;
+  }
 };
 }  // namespace gufo::models::qwen4exp::rocm
 
@@ -1906,8 +1910,13 @@ std::size_t RareTokens(std::span<const std::int32_t> tokens) {
 // adaptive mode. A full-vocabulary load must skip it across cache restores.
 void CheckFullMtpVocab(const std::shared_ptr<qfn::Model>& model) {
   using gufo::core::SessionMode;
+  using Access = qfn::rocm::ExecutorTestAccess;
   Require(model->HasMtp() && !model->HasMtpDraftSubset(),
           "expected MTP with no draft subset");
+  Require(
+      !Access::HasDraftExtras(*model) &&
+          model->HasFullDraftCopy() == (Access::DraftHeadCopyBytes(*model) > 0),
+      "full projection must not allocate a table or sketch");
   std::string error;
   const auto korean =
       model->Tokenize("서울에 첫눈이 내리던 날, 소녀는 낡은 편지를");
@@ -1920,6 +1929,27 @@ void CheckFullMtpVocab(const std::shared_ptr<qfn::Model>& model) {
       Require(session && session->Sync(prompt, &error), error);
       return session;
     };
+    // Test proposals before target verification can hide a padding error.
+    const auto logical = model->config().GenerationVocabSize();
+    const auto valid = [logical](auto id) {
+      return static_cast<std::uint32_t>(id) < logical;
+    };
+    {
+      auto session = start(SessionMode::kSpeculative);
+      sampling::SamplerState greedy;
+      const auto anchor = greedy.Sample(session->Logits().first(logical));
+      qfn::Session::DraftProbe probe;
+      Require(session->ProbeDraftChain(anchor, 7, &probe, &error), error);
+      Require(!probe.small_head && probe.depth == 7 &&
+                  std::ranges::all_of(probe.tokens, valid),
+              "full MTP proposed a padded token");
+      for (const auto& row : probe.candidates) {
+        Require(
+            row.size > 0 && row.size <= row.ids.size() &&
+                std::ranges::all_of(std::span(row.ids).first(row.size), valid),
+            "full MTP candidates include padding");
+      }
+    }
     for (float temperature : {0.0F, 0.8F}) {
       sampling::SamplerState sampler(
           {.temperature = temperature, .top_k = 20, .seed = 11},
@@ -1929,6 +1959,8 @@ void CheckFullMtpVocab(const std::shared_ptr<qfn::Model>& model) {
       Require(snapshot != nullptr, error);
       auto live = sampler;
       const auto expected = gufo::test::DecodeMtpReplay(*session, live, 32);
+      Require(std::ranges::all_of(expected.tokens, valid),
+              "full projection emitted a padded token");
       Require(expected.drafted > session->Statistics().lookup &&
                   session->Statistics().small_head_cycles == 0,
               "full MTP must exercise the neural head without a subset");
@@ -1947,6 +1979,185 @@ void CheckFullMtpVocab(const std::shared_ptr<qfn::Model>& model) {
     }
   }
   std::cout << "Full MTP vocabulary, greedy AR and snapshot replay passed\n";
+}
+
+// Even a correct proposal can change a greedy answer if the target pass
+// switches to matrix reductions. Check every committed token as peers leave.
+void CheckGreedyMtpTiles(const std::shared_ptr<qfn::Model>& model) {
+  using gufo::core::SessionMode;
+  using Session = qfn::Session;
+  constexpr std::size_t lanes = qfn::rocm::kBatchSessions;
+  constexpr std::size_t tile = qfn::rocm::kDecodeRows;
+  std::string error;
+  const auto prompt = model->Tokenize("겨울 바닷가 마을에 폭설이 내리던 밤,");
+  auto start = [&](SessionMode mode) {
+    auto s = model->CreateSession(mode, 256, &error);
+    Require(s && s->Sync(prompt, &error), error);
+    return s;
+  };
+  sampling::SamplerState greedy({.temperature = 0, .seed = 42});
+  auto reference = greedy;
+  const auto ar = gufo::test::DecodeMtpReplay(
+                      *start(SessionMode::kAutoregressive), reference, 96)
+                      .tokens;
+  std::vector<std::unique_ptr<Session>> sessions;
+  std::vector<sampling::SamplerState> samplers(lanes, greedy);
+  for (std::size_t i = 0; i < lanes; ++i)
+    sessions.push_back(start(SessionMode::kSpeculative));
+  std::size_t verified = 0;
+  for (std::size_t n = lanes; n > 1; --n) {
+    std::vector<unsigned> trials(n);
+    for (int step = 0; step < 4; ++step) {
+      std::vector<Session::DecodeResult> out(n);
+      std::vector<Session::DecodeRequest> requests;
+      std::vector<Session::SpeculativeStats> before;
+      for (std::size_t i = 0; i < n; ++i) {
+        before.push_back(sessions[i]->Statistics());
+        const auto budget = step == 3 && i + 1 == n ? 1U : tile;
+        requests.push_back(
+            {sessions[i].get(), budget, &samplers[i], &out[i], false});
+      }
+      Require(Session::DecodeBatch(requests, &error), error);
+      std::size_t pass_end = 0, pass_width = 0, pass_rows = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto stats = sessions[i]->Statistics();
+        const auto rows = 1 + stats.drafted - before[i].drafted;
+        const auto width = out[i].physical_width;
+        if (i == pass_end) {
+          pass_width = width;
+          pass_end = i + width;
+          pass_rows = 0;
+        }
+        pass_rows += rows;
+        Require(width > 0 && width == pass_width && pass_end <= n &&
+                    pass_rows <= tile,
+                "greedy MTP exceeded a target tile");
+        if (n == tile && step == 0)
+          Require(width < n && rows == 2, "missing initial MTP probe");
+        if (n == tile && step == 1)
+          Require(width == n && rows == 1, "missing full MTP anchor pass");
+        if (n > tile / 2 && n < tile && step < 3) {
+          Require(width == n && rows <= 2 && (i + 1 != n || pass_rows == tile),
+                  "greedy MTP did not fill the remaining rows");
+          trials[i] += rows - 1;
+        }
+        const auto tokens = sessions[i]->Tokens().subspan(prompt.size());
+        Require(!out[i].tokens.empty() &&
+                    out[i].tokens.size() <= requests[i].max_tokens &&
+                    tokens.size() <= ar.size() &&
+                    std::equal(tokens.begin(), tokens.end(), ar.begin()),
+                "concurrent greedy MTP differs from AR");
+        verified += out[i].tokens.size();
+      }
+    }
+    if (3 * (tile - n) == n)
+      Require(std::ranges::all_of(trials, [](auto v) { return v == 1; }),
+              "spare MTP rows did not rotate over the group");
+  }
+  // A long seeded neighbor keeps its isolated draws, including when the
+  // two requests arrive in reverse order. The greedy lane stays on AR.
+  auto peer = start(SessionMode::kSpeculative);
+  auto serial = start(SessionMode::kSpeculative);
+  sampling::SamplerState random({.temperature = 0.8F, .top_k = 20, .seed = 43});
+  auto solo = random;
+  bool mixed_split = false;
+  for (int step = 0; step < 4; ++step) {
+    std::array<Session::DecodeResult, lanes> out;
+    Session::DecodeResult expected;
+    std::vector<Session::DecodeRequest> requests;
+    for (std::size_t i = 0; i + 1 < lanes; ++i)
+      requests.push_back(
+          {sessions[i].get(), tile, &samplers[i], &out[i], false});
+    requests.push_back({peer.get(), tile, &random, &out.back(), false});
+    if (step % 2)
+      std::ranges::reverse(requests);
+    Require(serial->DecodeStep(tile, solo, &expected, &error, false) &&
+                Session::DecodeBatch(requests, &error),
+            error);
+    mixed_split |= out.back().physical_width < lanes;
+    Require(out.back().tokens == expected.tokens &&
+                random.rng_state() == solo.rng_state(),
+            "mixed MTP batch changed seeded draws");
+    for (std::size_t i = 0; i + 1 < lanes; ++i) {
+      const auto tokens = sessions[i]->Tokens().subspan(prompt.size());
+      Require(!out[i].tokens.empty() && tokens.size() <= ar.size() &&
+                  std::equal(tokens.begin(), tokens.end(), ar.begin()),
+              "mixed MTP batch changed greedy output");
+      verified += out[i].tokens.size();
+    }
+  }
+  Require(mixed_split, "mixed MTP group never split verification");
+  // One spare row and only two eligible peers. A reused slot must
+  // forget the wait it accumulated before the new request.
+  const auto narrow = tile - 1;
+  for (std::size_t i = 2; i < narrow; ++i)
+    sessions[i] = start(SessionMode::kAutoregressive);
+  for (int step = 0; step < 5; ++step) {
+    if (step <= 1)
+      for (std::size_t i = 0; i < 2; ++i)
+        sessions[i]->ResetDraftPolicy();
+    std::vector<Session::DecodeResult> out(narrow);
+    std::vector<Session::DecodeRequest> requests;
+    std::array<std::uint64_t, 2> before{};
+    for (std::size_t i = 0; i < narrow; ++i) {
+      if (i < before.size())
+        before[i] = sessions[i]->Statistics().drafted;
+      requests.push_back(
+          {sessions[i].get(), tile, &samplers[i], &out[i], false});
+    }
+    Require(Session::DecodeBatch(requests, &error), error);
+    for (std::size_t i = 0; i < narrow; ++i) {
+      const auto tokens = sessions[i]->Tokens().subspan(prompt.size());
+      Require(out[i].physical_width == narrow && tokens.size() <= ar.size() &&
+                  std::equal(tokens.begin(), tokens.end(), ar.begin()),
+              "ordinary neighbors changed greedy MTP verification");
+      if (i < before.size()) {
+        const auto granted = step == 0 ? 0U : (step - 1) % 2;
+        Require(sessions[i]->Statistics().drafted == before[i] + (i == granted),
+                "ordinary neighbors or stale waits skewed MTP rotation");
+      }
+      verified += out[i].tokens.size();
+    }
+  }
+  std::cout << "Greedy MTP tiles matched AR on " << verified << " tokens\n";
+}
+
+// The full projection is optional at admission. A materialized prefix from
+// a packed run must still be valid when a fresh load releases the copy.
+void CheckFullDraftRelease(
+    std::shared_ptr<qfn::Model>& model,
+    const std::function<std::shared_ptr<qfn::Model>()>& reload) {
+  if (!model->HasFullDraftCopy())
+    return;
+  using gufo::core::SessionMode;
+  using Access = qfn::rocm::ExecutorTestAccess;
+  std::string error;
+  const auto prompt = model->Tokenize("보고서 제목과 주요 내용을 작성하세요.");
+  auto session = model->CreateSession(SessionMode::kSpeculative, 256, &error);
+  Require(session && session->Sync(prompt, &error), error);
+  sampling::SamplerState greedy({.temperature = 0, .seed = 42});
+  (void)gufo::test::DecodeMtpReplay(*session, greedy, 8);
+  const auto snapshot =
+      session->SaveSnapshot(&error, qfn::Session::SnapshotMode::kMaterialized);
+  Require(snapshot != nullptr, error);
+  auto replay = greedy;
+  const auto expected = gufo::test::DecodeMtpReplay(*session, greedy, 32);
+  Require(model->ReleaseDraftHeadCopy() == 0, "freed a bound draft copy");
+  session.reset();
+  model.reset();
+  model = reload();
+  const auto bytes = Access::DraftHeadCopyBytes(*model);
+  Require(model->WarmUp(&error), error);
+  Require(bytes && model->ReleaseDraftHeadCopy() == bytes &&
+              !model->HasFullDraftCopy() && !Access::HasDraftExtras(*model),
+          "failed to release full projection before serving");
+  session = model->CreateSession(SessionMode::kSpeculative, 256, &error);
+  Require(session && session->RestoreSnapshot(*snapshot, &error), error);
+  const auto restored = gufo::test::DecodeMtpReplay(*session, replay, 32);
+  Require(restored.drafted > session->Statistics().lookup &&
+              restored.tokens == expected.tokens,
+          "greedy continuation changed after full projection release");
+  std::cout << "Full draft release and cross-load restore passed\n";
 }
 
 // The reduced draft head serves one-session greedy requests (and planned
@@ -3199,18 +3410,23 @@ int main(int argc, char** argv) {
   }
   try {
     std::string error;
-    auto model = qfn::Model::Load(
-        argv[2],
-        {.max_context = execution_only ? execution_tokens + 16 : 6145,
-         .mtp_model_path = argv[4],
-         .mtp_vocab = full_vocab_only ? qfn::MtpVocabMode::kFull
-                                      : qfn::MtpVocabMode::kAdaptive,
-         .max_draft_tokens = 7,
-         .decode_concurrency = (draft_vocab_only || full_vocab_only) ? 1U : 8U},
-        &error);
-    Require(model != nullptr, error);
+    const qfn::ModelOptions initial_options{
+        .max_context = execution_only ? execution_tokens + 16 : 6145,
+        .mtp_model_path = argv[4],
+        .mtp_vocab = full_vocab_only ? qfn::MtpVocabMode::kFull
+                                     : qfn::MtpVocabMode::kAdaptive,
+        .max_draft_tokens = 7,
+        .decode_concurrency = (draft_vocab_only || full_vocab_only) ? 1U : 8U};
+    const auto initial_load = [&] {
+      auto loaded = qfn::Model::Load(argv[2], initial_options, &error);
+      Require(loaded != nullptr, error);
+      return loaded;
+    };
+    auto model = initial_load();
     if (full_vocab_only) {
       CheckFullMtpVocab(model);
+      CheckGreedyMtpTiles(model);
+      CheckFullDraftRelease(model, initial_load);
       return 0;
     }
     const auto load = [&](std::uint32_t decode_concurrency) {

@@ -89,6 +89,13 @@ and its date.
 
 ## Draft heads
 
+- Time the serial head projections separately from the draft body. Packing
+  all physical rows for proposal scoring cut seven projections from 20.44
+  to 11.98 ms at C1. Bound candidate selection by the logical vocabulary
+  and check it before verification. At saturation, compare two smaller
+  draft passes with two full anchor passes even at perfect acceptance
+  (121.72 vs 116.06 ms for 16 tokens, "Flash-Next c03 full MTP projection
+  and greedy verification", 2026-12-21).
 - Calibrate an MTP head with the runtime's own input alignment ("Correction:
   target Gufo MTP semantics differ from pinned Kyojin", 2026-11-06).
 - A drafter head quantized at load with the reference rule can match the
