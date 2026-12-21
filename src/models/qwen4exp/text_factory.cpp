@@ -129,7 +129,8 @@ public:
       DraftIdentity provider{.fingerprint = draft_fingerprint,
                              .max_tokens = max_draft_tokens_};
       if (model_->HasMtp())
-        provider.backend = "qfn-mtp-v1";
+        provider.backend =
+            model_->HasMtpDraftSubset() ? "qfn-mtp-v1" : "qfn-mtp-full-v1";
       else if (model_->DFlashHcMean())
         provider.backend = "dflash2-hc-mean-gfx1151-v1";
       else if (model_->HasDFlash())
@@ -1280,6 +1281,11 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
       spec.speculative_config.backend == TextSpeculativeBackend::kMtp;
   const bool dflash =
       spec.speculative_config.backend == TextSpeculativeBackend::kDFlash;
+  const auto vocab = spec.model_options.find("mtp-vocab");
+  if (vocab != spec.model_options.end() && !mtp) {
+    SetError(error, "--mtp-vocab requires --speculative mtp");
+    return false;
+  }
   const auto tap = spec.model_options.find("dflash-tap");
   if (tap != spec.model_options.end() && !dflash) {
     SetError(error, "--dflash-tap requires --speculative dflash2");
@@ -1326,6 +1332,10 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
               spec.speculative_config.backend == TextSpeculativeBackend::kMtp
                   ? spec.speculative_config.draft_model_path
                   : std::string{},
+          .mtp_vocab =
+              vocab != spec.model_options.end() && vocab->second == "full"
+                  ? models::qwen4exp::MtpVocabMode::kFull
+                  : models::qwen4exp::MtpVocabMode::kAdaptive,
           .dflash_model_path =
               spec.speculative_config.backend == TextSpeculativeBackend::kDFlash
                   ? spec.speculative_config.draft_model_path
@@ -1442,6 +1452,12 @@ bool Open(TextModelReader reader, const TextModelSpec& requested,
   Logger::Info("loader",
                "event=hc_mode mode=" +
                    std::string(models::qwen4exp::HcModeName(model->hc_mode())));
+  if (model->HasMtp())
+    Logger::Info("loader",
+                 std::string("event=mtp_vocab mode=") +
+                     (model->HasMtpDraftSubset() ? "adaptive" : "full") +
+                     " generation_tokens=" +
+                     std::to_string(model->config().GenerationVocabSize()));
   if (model->HasDFlash())
     Logger::Info("loader",
                  std::string("event=dflash_tap feature=") +

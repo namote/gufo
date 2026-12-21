@@ -9,6 +9,10 @@
 
 namespace gufo::models::qwen4exp {
 
+/// Full proposals use the existing target projection on every neural
+/// draft step. Only adaptive proposals can bind a prefix and a rare table.
+enum class MtpVocabMode { kAdaptive, kFull };
+
 /// Output rows the MTP draft head scores. Each draft token projects through
 /// the output head; over all 248,320 rows that is a 675 MB read, about 3 ms
 /// on gfx1151 and 12-18% of decode time. Byte-level BPE numbers tokens in
@@ -23,6 +27,12 @@ namespace gufo::models::qwen4exp {
 /// full vocabulary, so greedy output is unchanged. Sampled proposals are
 /// corrected against the distribution they were drawn from.
 inline constexpr std::uint32_t kMtpDraftVocab = 98304;
+
+[[nodiscard]] constexpr bool BindMtpDraftSubset(
+    MtpVocabMode mode, std::uint32_t generation_vocab_size) noexcept {
+  return mode == MtpVocabMode::kAdaptive &&
+         generation_vocab_size > kMtpDraftVocab;
+}
 
 /// Rows of the per-request table: the special tokens, then the request's own
 /// tokens above kMtpDraftVocab in first-use order.

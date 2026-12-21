@@ -7,6 +7,11 @@
 
 namespace qfn = gufo::models::qwen4exp;
 
+static_assert(!qfn::BindMtpDraftSubset(qfn::MtpVocabMode::kFull, 248077));
+static_assert(qfn::BindMtpDraftSubset(qfn::MtpVocabMode::kAdaptive, 248077));
+static_assert(!qfn::BindMtpDraftSubset(qfn::MtpVocabMode::kAdaptive,
+                                       qfn::kMtpDraftVocab));
+
 void Require(bool condition, const char* message) {
   if (!condition)
     throw std::runtime_error(message);

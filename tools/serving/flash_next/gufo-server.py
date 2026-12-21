@@ -23,11 +23,10 @@ STATE = ROOT / 'server-state.json'
 IMAGE = 'ai-tools/gufo-eval:native-exl3-vision-rocm101'
 IMAGE_ID = 'sha256:e7a761a40187efb13515a0275362ab09d084a129f4544aa4300ec5cccb8c7468'
 MODEL = '/home/m2on/projects/models/llm/flash-next-exl3-gufo-c03'
-RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261221-qfn-dflash2-5c14dba257'
-GUFO_SHA256 = '04d8dda1e42693b30aac54a971341c3d5c938cb8c7e6364a331345821e0f121d'
+RUNTIME = '/home/m2on/.local/share/gufo/runtime-20261221-qfn-mtpfull-e361e48d79'
+GUFO_SHA256 = '4e40c75e7e4133fee739c722d9390d7bbb24dc79793a1bbca53ea02767089715'
 HC_MODE = 'q8-calibrated'
-DFLASH_ROOT = '/home/m2on/projects/models/llm/flash-next-dflash2'
-DFLASH_MODEL = 'gguf/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf'
+MTP_VOCAB = 'full'
 # Abliteration profiles shipped in RUNTIME/abliteration (docs/SERVER.md, Dynamic
 # abliteration). fnx: refusal, writer, layer-36 direction, attention 2, mlp 0.5;
 # requests enable it per call. pol-avg: political, layer-19 direction, residual 1,
@@ -148,14 +147,13 @@ def build_command(state):
                '--mount', f'type=bind,src={MODEL},dst=/models/fnx,readonly',
                '--mount', f'type=bind,src={RUNTIME},dst=/candidate,readonly',
                '--mount', 'type=volume,src=gufo-nix,dst=/nix,readonly',
-               '--mount', f'type=bind,src={DFLASH_ROOT},dst=/models/draft,readonly',
                '--entrypoint', '/candidate/gufo']
     for gid in sorted({Path('/dev/kfd').stat().st_gid, *[p.stat().st_gid for p in Path('/dev/dri').glob('renderD*')]}):
         command += ['--group-add', str(gid)]
     command += [IMAGE_ID, 'serve', 'llm', '--host', BIND_HOST, '--port', '18740',
                 '--model', '/models/fnx/', '--served-model-name', 'gufo-flash-next',
-                '--speculative', 'dflash2', '--dflash-model', '/models/draft/' + DFLASH_MODEL,
-                '--dflash-tap', 'hc-mean', '--draft-tokens', str(DRAFT_TOKENS), '--think', 'on',
+                '--speculative', 'mtp', '--mtp-model', '/models/fnx/', '--mtp-vocab', MTP_VOCAB,
+                '--draft-tokens', str(DRAFT_TOKENS), '--think', 'on', '--typical-acceptance', 'off',
                 '--reasoning-effort', REASONING_EFFORT,
                 *(['--enable-yarn'] if ENABLE_YARN else []), '--context', str(CONTEXT), '--sessions', str(SESSIONS),
                 '--kv-cache-type', KV_CACHE_TYPE,
@@ -183,7 +181,7 @@ def supervise():
              'pid': os.getpid(), 'status': 'preflight', 'image': IMAGE, 'image_id': IMAGE_ID,
              'model': MODEL, 'runtime': RUNTIME, 'elf_sha256': GUFO_SHA256, 'temperature': TEMPERATURE,
              'han_scale': HAN_SCALE, 'han_scale_scope': HAN_SCALE_SCOPE,
-             'speculative': 'dflash2', 'dflash_tap': 'hc-mean', 'dflash_model': DFLASH_MODEL,
+             'speculative': 'mtp', 'mtp_vocab': MTP_VOCAB,
              'draft_tokens': DRAFT_TOKENS, 'url': URL, 'bind_host': BIND_HOST, 'logs': str(out), 'seconds': None,
              'supervisor_script': str(Path(__file__).resolve()),
              'request_timeout_ms': 0, 'stall_timeout_ms': 0, 'max_tokens': -1,
@@ -372,8 +370,9 @@ def status():
             'reasoning_effort', 'request_timeout_ms', 'stall_timeout_ms',
             'max_tokens', 'max_output_bytes', 'max_request_bytes', 'expires_epoch', 'logs', 'error']
     report = {k: state.get(k) for k in keys}
-    if 'dflash_model' in state:
-        report.update(speculative=state['speculative'], dflash_tap=state['dflash_tap'], dflash_model=state['dflash_model'])
+    for key in ('speculative', 'mtp_vocab', 'dflash_tap', 'dflash_model'):
+        if key in state:
+            report[key] = state[key]
     report['supervisor_alive'] = supervisor_alive(state)
     report['container_running'] = bool(info and info['State']['Running'])
     if not report['supervisor_alive'] and not report['container_running']:

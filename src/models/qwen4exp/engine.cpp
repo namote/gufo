@@ -300,7 +300,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->device_) {
     return nullptr;
   }
-  if (m->mtp_weights_ && c.GenerationVocabSize() > kMtpDraftVocab) {
+  if (m->mtp_weights_ &&
+      BindMtpDraftSubset(options.mtp_vocab, c.GenerationVocabSize())) {
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = kMtpDraftVocab; id < c.GenerationVocabSize(); ++id)
       if (m->tokenizer_->IsSpecialToken(id))

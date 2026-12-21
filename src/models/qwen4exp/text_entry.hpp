@@ -10,6 +10,11 @@ bool Open(TextModelReader, const TextModelSpec&, LoadedTextModel&,
           std::string*);
 inline constexpr TextModelOption kOptions[]{
     models::qwen4exp::kHcModeOption,
+    {"--mtp-vocab",
+     "MTP proposal vocabulary, adaptive (default) or full (all generation "
+     "tokens on every neural draft step)",
+     "--mtp-vocab expects adaptive or full",
+     [](std::string_view v) { return v == "adaptive" || v == "full"; }, "MODE"},
     {"--dflash-tap",
      "Target feature used to train the DFlash-2 drafter, hc-mean (mean "
      "of the residual streams) or next-input (next block input, default)",

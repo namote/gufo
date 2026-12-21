@@ -30,6 +30,123 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Flash-Next c03 Korean generation and full-vocabulary MTP (2026-12-21)
+
+**What the client saw.** Production `a8fb8c625` used DFlash2 Q8, static
+YaRN ×2, 512K, K8V8, BF16 n-grams, a 25 GiB pool and eight slots. HTTP
+timers ran on the calling host. L is loopback, P is a direct call from the
+gateway host and G goes through that host's normal gateway and LiteLLM.
+Tests used the same seeded streaming bodies. Only single-client samples
+whose token counts and server traces agreed enter the table. The first
+three rows are medians of three rotated runs per path, with equal output,
+reasoning, cache and draft counts. Rates include prefill and transport.
+
+| Request | Output tokens | L / P / G wall tok/s | L / P / G first token, ms |
+|---|---:|---|---|
+| Korean instruction, Python answer | 192 | 47.09 / 45.03 / 44.91 | 133 / 160 / 174 |
+| Reasoning, xhigh, all tokens internal | 192 | 57.01 / 56.55 / 55.90 | 93 / 125 / 147 |
+| Korean document | 144 | 39.76 / 39.50 / 39.07 | 98 / 124 / 143 |
+| Korean fiction, 148 of 156 cached | 512 | 28.15 / 28.21 / 28.32 | 131 / 178 / 179 |
+| Fiction, 8,196 cold | 256 | 17.04 / 17.06 / 16.61 | 5,815 / 5,846 / 6,210 |
+| Fiction, 32,770 cold | 512 | — / — / 11.06 | — / — / 27,321 |
+| Fiction, 32,760 of 32,770 cached | 512 | 27.14 / 27.02 / 26.94 | 308 / 377 / 432 |
+
+For the first three rows the median client wall time beyond the server
+was 0.6–0.9 ms locally, 17.6–27.0 ms from P and 57.9–65.6 ms via G.
+While other requests ran, the same 192 reasoning tokens from P took
+5.01 and 6.37 s (38.32 and 30.13 tok/s). Overlap also gave 15.14–26.29
+wall tok/s on five short stories and 7.39 / 10.63 on the two cold 32K
+L / P calls. These are observations under mixed load, with varying
+outputs. DFlash2 accepted 128/782 neural proposals on the short story,
+71/381 at 8K cold, 53/358 warm, 109/588 at 32K cold and 98/571 warm.
+Active generation was 28.36–28.66, 27.83–27.95, 27.52, 27.05 and
+27.56–27.62 tok/s respectively.
+
+**Vocabulary.** The c03 tokenizer has 248,077 generation IDs, with
+248,320 physical rows. Of 6,793 pieces containing a complete Hangul
+syllable, 266 are in the first 98,304. The 55,661-token Han penalty mask
+does not include any of those Hangul pieces. A separate DFlash2 logprob
+probe produced 445 such pieces among 512 generated tokens with 135/795
+neural proposals accepted and zero lookup copies. At most 67 accepted
+pieces could lack a Hangul syllable, so at least 68 contained one. The
+continuous Korean probe gave at least 22 of 30 accepted (268 proposed,
+184 of 192 outputs containing Hangul). The adaptive MTP prefix also
+includes a request table and falls back to the full projection on misses.
+
+**Change.** Model option `--mtp-vocab full` skips the single load-time
+subset binding in qwen4exp. This reuses the existing full projection,
+sampler, verification and batching paths without new kernels or launches.
+The Flash-Next supervisor selects it explicitly. Other profiles keep
+their settings. The generic adaptive mode still serves prefix-friendly
+text. The two MTP policies get separate draft cache IDs. Full vocabulary
+leaves prompt lookup and adaptive length enabled. The latter can use
+16 ordinary tokens between probes when the estimated draft benefit falls
+to zero. In particular a temperature-1 story in adaptive mode used only
+22 draft rounds for 256 output tokens.
+
+**Controlled replay.** All three modes used one ROCm 10.1 gfx1151 Release
+(`a8fb8c625` plus source patch `e361e48d79`, ELF `4e40c75e`), the same
+model and 512K profile, isolated caches and loopback. MTP had a seven-token
+limit and typical acceptance off. Each process warmed up first. Rates are
+active decode tok/s and neural accepted/proposed, excluding lookup.
+The 156-token fiction prompt requested 512 output tokens. Its sampled
+variant used 256. The 32,770-token background requested 256, then 128
+with 32,760 inputs cached. Python and prose requested 128 each. Sampled
+rows used seed 42, temperature 1, top-k 20 and top-p 0.95.
+
+| Request | AR | MTP adaptive | MTP full | Neural, both MTP modes |
+|---|---:|---:|---:|---:|
+| Fiction | 33.29 | 38.22 | 38.44 | 176/358 |
+| Fiction, sampled | 33.16 | 32.96 | 32.17 | 10/24 |
+| Fiction, 32K cold | 32.59 | 33.28 | 33.00 | 39/100 |
+| Fiction, 32K replay | 32.80 | 33.99 | 33.03 | 27/64 |
+| Python merge | 33.67 | 57.00 | 52.02 | 88/118 |
+| English prose | 33.01 | 48.36 | 44.24 | 71/116 |
+| Korean xhigh, 192 reasoning tokens | — | 48.57 | 47.17 | 38/62 |
+
+Cold prefill ran at 1,318 / 1,250 / 1,253 tok/s with first tokens in
+24.96 / 26.30 / 26.33 s. Replay processed 10 tokens in 267 / 284 / 285 ms
+to first token. The xhigh case also accepted 55/57 lookup copies. A
+simultaneous sampled fiction and Python pair on full MTP gave 46.24
+wall tok/s combined (96 tokens each, 6/14 and 54/62 total accepted).
+
+All five greedy responses (1,152 tokens) matched AR in both modes. All
+seven responses, reasoning and draft counts matched between MTP modes.
+Across the five greedy rows active decode was 33.09 / 38.73 / 38.01
+tok/s. For the seven MTP rows it was 38.59 / 37.80. Full coverage costs
+2.0% on this mix including 8.7% on Python and 8.5% on prose relative to
+adaptive. Short fiction gained 0.6%, within run noise. Both MTP modes
+accepted the same number of proposals on this story. The sampled fiction
+loss versus AR was 3.0% on different sampled text. These are single
+histories. The GPU one-session test checked English and high-ID Korean
+greedy tokens against AR, seeded sampling and replay with zero subset
+cycles. The 512K server passed the eight calculated answers at widths
+one and eight with actual drafts (16/16).
+
+**Decision and live check.** The requested supervisor uses full MTP.
+The explicit coverage guarantee costs throughput on prefix-friendly
+inputs. Its standard single-stream `bench -p 2048 -n 128 -d 0,2048 -r 3`
+with six drafts, K8V8, BF16 and no YaRN gave prefill 1,434.29 ± 1.69 /
+1,395.23 ± 1.22 and decode 57.56 ± 0.34 / 60.32 ± 0.04 tok/s. This
+synthetic test has different text and settings from the serving profiles.
+
+The live server was ready in 49.22 s. All eight slots expose 524,288
+positions sharing 6,721 blocks. Discovery, two parallel tool calls
+(43/44 neural proposals accepted) and the low-reasoning integer check
+(32 reasoning tokens, 30/35 neural) passed. The four generated pieces
+of `봄 여름 가을 겨울` had IDs 169204, 183177, 196287, 186549. Two of
+four proposals were accepted with no copies, directly demonstrating
+high-ID Korean predictions. A four-token budget excluded the stop token
+that made the first, longer-budget logprob count inconclusive.
+
+Matched short fiction on L / P decoded at 38.75 / 38.51 tok/s, up
+36.6% / 35.2% from DFlash2 with identical text. Wall rates were
+38.47 / 38.18. Cold 32K with 512 outputs gave 34.19 / 34.06 active,
+12.58 / 12.53 wall and 25.71 / 25.84 s to first token. The gateway
+helper refused the new connection, so there is no matching G sample
+for this load. Raw results live under `build/qfn-gateway-20261221`,
+`build/qfn-mtp-20261221` and `build/qfn-ngram-20261220/perf/mtp21-*`.
+
 ## Flash-Next c03 DFlash2 and YaRN ×2 (2026-12-21)
 
 **Definition and mapping.** The Inco AI [draft config](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/blob/a22a1744e85c17364dcc54a6a420af7135d4c7f6/config.json)

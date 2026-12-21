@@ -203,6 +203,18 @@ the
 and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
+For Flash-Next and Qwen4 35B-A3B, `--speculative mtp --mtp-model PATH
+--mtp-vocab full` scores every generation token on each neural draft step.
+The default `adaptive` mode can use a 98,304-row prefix, special tokens
+and a table of tokens seen in the request. It returns to the full head when
+the request introduces unfamiliar tokens in quick succession. Full mode
+skips the prefix copy, sketch and per-session table. The target verifies
+against the full vocabulary in either mode. Prompt lookup and the draft
+policy retain their settings. An adaptive policy can choose a different
+draft length to account for the head cost. Check `event=mtp_vocab` at startup for
+the bound mode and generation vocabulary size. The two modes use separate
+continuation cache identities.
+
 `--speculative dflash2 --dflash-model PATH` loads a matching DFlash2 GGUF
 or safetensors drafter. For the
 [Flash-Next drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF),

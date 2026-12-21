@@ -72,6 +72,7 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off.
   std::string mtp_model_path;
+  MtpVocabMode mtp_vocab = MtpVocabMode::kAdaptive;
   /// Optional DFlash-2 block drafter (`--speculative dflash2
   /// --dflash-model PATH`): its Q8_0 GGUF or Hugging Face checkpoint
   /// (directory or model.safetensors). Exclusive with mtp_model_path.
@@ -232,6 +233,9 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  [[nodiscard]] bool HasMtpDraftSubset() const noexcept {
+    return draft_subset_;
+  }
   /// A DFlash-2 drafter is loaded (ModelOptions::dflash_model_path):
   /// speculative sessions draft with it.
   [[nodiscard]] bool HasDFlash() const noexcept { return dflash_ != nullptr; }

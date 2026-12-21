@@ -1902,6 +1902,53 @@ std::size_t RareTokens(std::span<const std::int32_t> tokens) {
       }));
 }
 
+// One session lets even English greedy decoding use the reduced head in
+// adaptive mode. A full-vocabulary load must skip it across cache restores.
+void CheckFullMtpVocab(const std::shared_ptr<qfn::Model>& model) {
+  using gufo::core::SessionMode;
+  Require(model->HasMtp() && !model->HasMtpDraftSubset(),
+          "expected MTP with no draft subset");
+  std::string error;
+  const auto korean =
+      model->Tokenize("서울에 첫눈이 내리던 날, 소녀는 낡은 편지를");
+  Require(RareTokens(korean) > 0, "Korean prompt needs a high token ID");
+  for (const auto& prompt :
+       {model->Tokenize("def merge_sort(values):\n    if len(values)"),
+        korean}) {
+    const auto start = [&](SessionMode mode) {
+      auto session = model->CreateSession(mode, 256, &error);
+      Require(session && session->Sync(prompt, &error), error);
+      return session;
+    };
+    for (float temperature : {0.0F, 0.8F}) {
+      sampling::SamplerState sampler(
+          {.temperature = temperature, .top_k = 20, .seed = 11},
+          std::vector<sampling::TokenId>(prompt.begin(), prompt.end()));
+      auto session = start(SessionMode::kSpeculative);
+      const auto snapshot = session->SaveSnapshot(&error);
+      Require(snapshot != nullptr, error);
+      auto live = sampler;
+      const auto expected = gufo::test::DecodeMtpReplay(*session, live, 32);
+      Require(expected.drafted > session->Statistics().lookup &&
+                  session->Statistics().small_head_cycles == 0,
+              "full MTP must exercise the neural head without a subset");
+      Require(session->RestoreSnapshot(*snapshot, &error), error);
+      auto replay = sampler;
+      Require(gufo::test::DecodeMtpReplay(*session, replay, 32) == expected &&
+                  session->Statistics().small_head_cycles == 0,
+              "full MTP replay changed after restore");
+      if (temperature == 0) {
+        session.reset();
+        auto ar = start(SessionMode::kAutoregressive);
+        Require(gufo::test::DecodeMtpReplay(*ar, sampler, 32).tokens ==
+                    expected.tokens,
+                "full MTP greedy output differs from AR");
+      }
+    }
+  }
+  std::cout << "Full MTP vocabulary, greedy AR and snapshot replay passed\n";
+}
+
 // The reduced draft head serves one-session greedy requests (and planned
 // batches); on a multi-session model an unplanned greedy request keeps the
 // full head, so this check needs a one-session model. Greedy prompt lookup can
@@ -3102,6 +3149,8 @@ void CheckLogprobs(const std::shared_ptr<qfn::Model>& model) {
 int main(int argc, char** argv) {
   const bool draft_vocab_only =
       argc == 6 && std::string_view(argv[5]) == "--draft-vocab-only";
+  const bool full_vocab_only =
+      argc == 6 && std::string_view(argv[5]) == "--full-vocab-only";
   const bool logprobs_only =
       argc == 6 && std::string_view(argv[5]) == "--logprobs-only";
   const bool lookup_only =
@@ -3127,13 +3176,14 @@ int main(int argc, char** argv) {
   if ((argc != 5 && !batch_only && !prefill_only && !sampling_only &&
        !cache_only && !eos_only && !serving_sampling_only && !execution_only &&
        !lookup_only && !draft_vocab_only && !logprobs_only && !pool_only &&
-       !graph_only) ||
+       !graph_only && !full_vocab_only) ||
       std::string_view(argv[1]) != "--model" ||
       std::string_view(argv[3]) != "--mtp-model") {
     std::cerr << "Usage: session_test --model FIRST.gguf --mtp-model MTP.gguf "
                  "[--batch-only | --prefill-only | --sampling-only | "
                  "--cache-only | --eos-only | --serving-sampling-only | "
-                 "--lookup-only | --draft-vocab-only | --logprobs-only | "
+                 "--lookup-only | --draft-vocab-only | --full-vocab-only | "
+                 "--logprobs-only | "
                  "--pool-only | --graph-only | --execution-only TOKENS]\n";
     return 77;
   }
@@ -3153,10 +3203,16 @@ int main(int argc, char** argv) {
         argv[2],
         {.max_context = execution_only ? execution_tokens + 16 : 6145,
          .mtp_model_path = argv[4],
+         .mtp_vocab = full_vocab_only ? qfn::MtpVocabMode::kFull
+                                      : qfn::MtpVocabMode::kAdaptive,
          .max_draft_tokens = 7,
-         .decode_concurrency = draft_vocab_only ? 1U : 8U},
+         .decode_concurrency = (draft_vocab_only || full_vocab_only) ? 1U : 8U},
         &error);
     Require(model != nullptr, error);
+    if (full_vocab_only) {
+      CheckFullMtpVocab(model);
+      return 0;
+    }
     const auto load = [&](std::uint32_t decode_concurrency) {
       model.reset();
       model = qfn::Model::Load(argv[2],
