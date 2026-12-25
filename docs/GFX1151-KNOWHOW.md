@@ -30,6 +30,136 @@ experiment loop. Reusable, model-agnostic lessons are distilled from this log
 into the skill's `references/` files with a citation back to the entry here;
 when an entry teaches something general, update the matching reference too.
 
+## Mistral 5 Nano Preview, eight Crucible streams (2026-12-25)
+
+Changed only `--streams 4` to `8` on the v0.57.0 service below. Ready
+54 s after restart (engine load 51.84 s). System GTT at warm-up rose
+from 57,282 to 58,274 MiB, CPU/GPU edge 44/43 °C at eight. Each stream
+still permits 1,048,576 tokens. The shared dynamic KV pool started with
+two segments and allows 89 × 1,024 pages × 64 tokens = 5,832,704
+positions, or 729,088 each if eight independent contexts split it
+evenly. We did not fill the pool. No preemptions or pressure evictions.
+
+The eight codes stayed separate on all 24 replies, including reasoning
+checks for foreign codes. Shared, follow-up and replay batches took
+2.49/1.62/0.89 s and reused 13,538/15,625, 15,625/15,804 and
+15,625/15,625 input tokens. After an 8.37 s seed, all eight tool
+calls used the right number (3.11–8.29 s, 16,384/17,702 cached each).
+One sample showed eight active streams, 275 shared pages and 117,120
+saved positions.
+
+The 128-token cap test missed its fixed-length target. One of eight
+prompts stopped at 73 in both batches and gave the same response solo
+with cache bypass. Actual totals were 969 tokens per batch, 74.21 tok/s
+fresh and 207.27 with reuse. Only the retry had eight overlapping outputs.
+
+With a 1,280 cap and full prompt reuse, the first four requests and
+their first 128 token IDs matched across all three runs. Four clients
+also reproduced all four full responses on eight slots. The table
+uses the first-128 timing method below and separate full-run rates.
+
+| Active / slots | First 128, total tok/s | Median to token 128 (s) | Full run, total tok/s |
+|---|---:|---:|---:|
+| 4 / 4 | 153.78 | 3.28 | 157.51 |
+| 4 / 8 | 154.43 | 3.27 | 158.74 |
+| 8 / 8 | 180.46 | 5.24 | 197.71 |
+
+Kept eight slots for capacity. With all eight busy, first-128 throughput
+rose 17.3% over four busy slots and median time to that token rose 60%.
+Single samples, balanced profile. Local evidence is in
+`artifacts/model-bench/mistral5-serving-20261225/streams8/`.
+
+## Mistral 5 Nano Preview, four HTTP clients on Strix Halo (2026-12-25)
+
+One live sequence per server on the same Ryzen AI Max+ 395, balanced,
+four 1,048,576-token slots, native Preview files, vision, greedy low effort,
+no disk checkpoints. Gufo Release `292129689` (ROCm 10.1, K4V4, adaptive
+MTP7) ran first. Then [Crucible v0.57.0](https://github.com/jaedync/crucible-strix-halo/releases/tag/v0.57.0)
+(`8cb5bf2`, ROCm 10.2, default weight packing, lookup 7, 4,096 MiB
+conversation cache, checkpoints every 8,192 tokens) loaded in 73.0 s.
+CPU/GPU edge at warm-up was 43/41 vs 47/46 °C. System GTT in use was
+86,166 vs 57,282 MiB. Crucible grows its pool with demand. Raw counters,
+hashes and scripts are in `artifacts/model-bench/mistral5-serving-20261225/`.
+
+Four requests submitted together, one code per conversation. Times are
+seconds to the last completion. The short replies did not always overlap.
+
+| Request | Gufo cached tokens | Crucible cached tokens | Gufo s | Crucible s |
+|---|---:|---:|---:|---:|
+| Shared system prompt, four new codes | 0 | 5,802 | 7.506 | 1.691 |
+| Follow-ups asking for the codes | 7,813 | 7,813 | 2.268 | 0.819 |
+| Original prompts after four unrelated histories | 0 | 7,813 | 7.500 | 0.491 |
+
+All 16 codes per engine were correct including four uncached solo controls.
+Each engine matched its own solo outputs, reasoning and finish on the
+initial requests. With a separate 17,702-token tool prompt on Crucible,
+one seed took 7.79 s. Four simultaneous branches changed the ticket
+number at the end of the system message. Each reused 16,384 tokens and
+returned its own number in valid tool arguments (2.79–4.21 s). The pool
+reported four active streams, 275 shared pages and 51,584 saved positions
+at one sample. Korean arithmetic, chart reading, a named function call,
+Responses and Messages each returned the expected answer. The Crucible
+server uses `/health`. Gufo's `/ready` and `/props` returned 404 and
+`reasoning_budget_tokens: 0` returned 400.
+
+**Throughput.** Four distinct 1,953–1,955-token prompts (7,816 total),
+512 generated tokens divided by elapsed time from first submission until
+all clients received 128 reasoning tokens each. On Gufo we timed the
+last streamed text delta with a 128-token cap and checked usage.
+Crucible's default answer reserve closes reasoning at token one at that
+cap, so we also measured its first 128 streamed token IDs with a 1,280
+cap. All four streams overlapped. No prompt reuse gave 45.76 vs 70.33
+tok/s, full reuse 104.92 vs 153.78. First-128 ID hashes matched across
+Crucible's bypass and reuse runs. Full 1,280-token runs gave 141.65 and
+157.51 tok/s with 3,032 accepted drafts over 7,000 speculative rounds.
+
+With identical 128-token caps Crucible gave 72.26 / 177.22 tok/s but
+counted only 23 reasoning tokens per reply. Median first streamed text
+on the warm retry took 98 ms on Gufo vs 151 ms on Crucible. Both engines
+reproduced their respective four solo and four retry outputs. Introducing
+7,629 fresh tokens during two 256-token streams gave 503 vs 249 ms
+maximum client text gaps and 12.72 vs 4.26 s to the new prompt's first
+text, also with different reasoning lengths. The latency and gap metrics
+include streamed reasoning. Gufo spent the entire retry and mixed-load
+caps on reasoning without emitting a visible final answer. These are single observations
+of deployed configurations. The runs do not establish a quality ranking
+or test four full contexts.
+
+## Mistral 5 Nano Preview on the running HTTP server (2026-12-25)
+
+Installed Release from `292129689` (ELF SHA-256 prefix `f1347e8b386e`),
+native NemoChonk Nano 95B-A7B Preview, ROCm 10.1, Ryzen AI Max+ 395,
+balanced, CPU/GPU edge 42/41 °C at the first probe. Four 1,048,576-token
+slots, one active request, K4V4, adaptive MTP up to seven drafts, greedy,
+zero prompt reuse, disk checkpoints off. Ready in 112.5 s after dropping
+the page cache. The 29-token Korean smoke prompt generated 74 tokens at
+64.2 tok/s, including reasoning. Local counters and hashes are in
+`artifacts/model-bench/live-mistral5-0b5b42610e6d/`.
+
+Two [Strix benchmark inputs](https://github.com/JohannesBertens/strix-benchmarks/tree/2d8f48f7e1b88fb267011e51359a336b9186e528/data/speed)
+matched the published prompt hashes and token counts. Low effort, one
+16-token warm-up, three alternating trials on the same server. All 128
+tokens were reasoning in each trial. Output hashes matched within each
+case. Client prefill divides input tokens by time to first streamed text.
+Decode divides 127 by seconds from first to last text.
+
+| Input | Tokens | Median prefill (tok/s) | Decode trials (tok/s) | Median decode (tok/s) |
+|---|---:|---:|---:|---:|
+| prose_4k | 3,378 | 1,415.2 | 50.98 / 50.85 / 50.98 | 50.98 |
+| code_4k | 4,248 | 1,370.6 | 57.18 / 57.47 / 57.38 | 57.38 |
+
+Separate server decode samples at default high effort vs a zero reasoning
+budget (tok/s) were 57.13 / 52.28 on synthetic prose (2,038 in, 128 out,
+prefill 1,631 / 1,639), 53.22 / 43.80 on Korean travel writing (79 in,
+512 out) and 55.87 / 66.62 on Python (70 in, 512 out). High spent each
+entire cap on reasoning. Zero budget counted one reasoning token per call.
+
+On one 63-token Korean itinerary question, high / low / zero budget took
+19.16 / 8.18 / 0.23 s to first visible answer and 21.57 / 10.31 / 6.52 s
+to finish. They generated 1,116 / 485 / 273 tokens at 52.05 / 47.64 /
+42.67 tok/s, including 975 / 376 / 1 reasoning tokens. The last response
+echoed the question. These live samples establish no quality ranking.
+
 ## Flash-Next c03 full MTP projection and greedy verification (2026-12-21)
 
 **Scope.** The control is the installed 7a97f66f9 (ELF 4e40c75e), c03
